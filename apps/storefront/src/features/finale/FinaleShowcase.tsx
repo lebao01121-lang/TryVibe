@@ -32,6 +32,11 @@ const TRUST_PILLARS = [
   },
 ] as const;
 
+const UNIFIED_SHOWROOM_INFO =
+  '28 Tràng Tiền, Hoàn Kiếm, Hà Nội & 14 Xuân Thủy, Thảo Điền, TP.HCM · 09:00 – 21:00 mỗi ngày';
+const STALE_FINALE_RE =
+  /may\s*đo|đặt\s*may|ghé\s*xưởng|xưởng\s*may|nhà\s*may|phan\s*đình\s*phùng|hàng\s*trống/i;
+
 export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const wordRef = useRef<HTMLHeadingElement | null>(null);
@@ -98,6 +103,26 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
     };
   }, [cameraActive, reducedMotion, isLowPower]);
 
+  const safeEyebrow = STALE_FINALE_RE.test(finale.eyebrow)
+    ? 'Showroom & Phòng Thử Đồ AI'
+    : finale.eyebrow;
+  const safeLeadMain = STALE_FINALE_RE.test(finale.leadMain)
+    ? 'Ghé showroom hoặc ướm thử trực tuyến —'
+    : finale.leadMain;
+  const safeLeadEmphasis = STALE_FINALE_RE.test(finale.leadEmphasis)
+    ? 'chọn chuẩn phom dáng ngay từ lần đầu.'
+    : finale.leadEmphasis;
+  const safeShowroomInfo = STALE_FINALE_RE.test(finale.showroomInfo)
+    ? UNIFIED_SHOWROOM_INFO
+    : finale.showroomInfo;
+  const safeVoices = finale.featuredVoices.map((voice) => ({
+    ...voice,
+    quote: voice.quote
+      .replace(/đặt\s+may/gi, 'đặt mua')
+      .replace(/nhà\s+may\s+thủ\s+công/gi, 'thời trang cao cấp')
+      .replace(/may\s+đo\s+thủ\s+công/gi, 'may sẵn cao cấp'),
+  }));
+
   return (
     <section
       ref={sectionRef}
@@ -106,21 +131,23 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
       data-nav-theme="dark"
     >
       <div className="mx-auto max-w-7xl">
-        {/* Verified Fit Reviews (.voices) */}
-        <div className="voices">
-          <p className="eyebrow">Lời khách · Verified Fit Reviews</p>
-          <ul className="voices__list">
-            {finale.featuredVoices.map((voice) => (
-              <li key={voice.author} className="voice">
-                <blockquote>&ldquo;{voice.quote}&rdquo;</blockquote>
-                <cite>{voice.author}</cite>
-                <p className="mt-1.5 text-xs text-[#FBF7EF]/60">
-                  {voice.fitMeta}
-                </p>
-              </li>
-            ))}
-          </ul>
-        </div>
+        {/* Verified Fit Reviews (.voices) — only render when live verified voices exist */}
+        {safeVoices.length > 0 ? (
+          <div className="voices">
+            <p className="eyebrow">Đánh giá khách hàng · Verified Fit Reviews</p>
+            <ul className="voices__list">
+              {safeVoices.map((voice) => (
+                <li key={voice.author} className="voice">
+                  <blockquote>&ldquo;{voice.quote}&rdquo;</blockquote>
+                  <cite>{voice.author}</cite>
+                  <p className="mt-1.5 text-xs text-[#FBF7EF]/60">
+                    {voice.fitMeta}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
         {/* 3 Minimalist Trust Pillars */}
         <div className="mb-14 grid gap-4 border-y border-[#B08A4A]/20 py-8 sm:grid-cols-3">
@@ -137,11 +164,11 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
         {/* Finale CTA (.finale__inner) */}
         <div className="finale__inner">
           <div className="finale__intro">
-            <p className="eyebrow">{finale.eyebrow}</p>
+            <p className="eyebrow">{safeEyebrow}</p>
             <p className="finale__lead">
-              {finale.leadMain}
+              {safeLeadMain}
               <br />
-              <em>{finale.leadEmphasis}</em>
+              <em>{safeLeadEmphasis}</em>
             </p>
           </div>
 
@@ -149,11 +176,11 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
             <MagneticButton
               href="/bo-suu-tap"
               className="btn btn--gold"
-              cursorLabel="Khám phá"
+              cursorLabel="Mua sắm"
             >
               {finale.ctaLabel}
             </MagneticButton>
-            <span className="finale__info">{finale.showroomInfo}</span>
+            <span className="finale__info">{safeShowroomInfo}</span>
           </div>
         </div>
 
@@ -168,11 +195,14 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
         {/* Clean Customer Footer (.foot) */}
         <footer className="foot">
           <span>
-            © 2026 {finale.wordmark.normalize('NFC')} Fashion Atelier · May đo thủ công tại Hà Nội
+            © 2026 {finale.wordmark.normalize('NFC')} Fashion Store · 28 Tràng Tiền, Hoàn Kiếm, Hà Nội &amp; 14 Xuân Thủy, Thảo Điền, TP.HCM
           </span>
           <div className="flex flex-wrap items-center gap-5">
             <Link href="/bo-suu-tap" className="hover:text-[#EBCF8F]">
               Bộ sưu tập
+            </Link>
+            <Link href="/khuyen-mai" className="hover:text-[#EBCF8F]">
+              Ưu đãi
             </Link>
             <Link href="/phoi-do" className="hover:text-[#EBCF8F]">
               Phối đồ

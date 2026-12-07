@@ -31,6 +31,7 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONRequest,
+    VtonUpstreamBusyError,
     build_english_garment_prompt,
     cloth_type_to_step_category,
     get_provider_display_badge,
@@ -561,7 +562,9 @@ class TestProviderRouterAndAdapters:
             )
         assert len(tier1.calls) == 0  # Tier 1 was NEVER billed/called!
 
-        # Tier 1 fails -> Tier 1B fails -> Tier 3 fails -> Tier 2 fails -> Tier 4 immortal succeeds!
+        # Stage 1 Permanent Purge: when all generative tiers fail (even in `auto` mode and even
+        # when legacy `allow_photometric_fallback=True` is passed), router NEVER routes to 2D
+        # paste PhotometricInpaintWarpProvider — raises honest VtonUpstreamBusyError instead!
         failing_fal = StubSuccessVtonProvider(error=RuntimeError("429 quota exceeded"))
         failing_fal.fal_key = "k-fal"  # type: ignore[attr-defined]
         failing_fal.fal_vton_model = "fal-ai/cat-vton"  # type: ignore[attr-defined]
@@ -585,16 +588,28 @@ class TestProviderRouterAndAdapters:
             local_gpu_provider=failing_gpu,  # type: ignore[arg-type]
             hf_provider=failing_hf,  # type: ignore[arg-type]
             photometric_provider=tier4_ok,  # type: ignore[arg-type]
+            allow_photometric_fallback=True,  # MUST be ignored unconditionally!
         )
-        res = await router.synthesize(
-            TryOnGenerationRequest(person_bytes=portrait_bytes, garment_bytes=garment_bytes)
-        )
-        assert res.provider_type == "PHOTOMETRIC_INPAINT"
+        assert router.allow_photometric_fallback is False
+        with pytest.raises(VtonUpstreamBusyError) as busy_err:
+            await router.synthesize(
+                TryOnGenerationRequest(person_bytes=portrait_bytes, garment_bytes=garment_bytes)
+            )
+        assert busy_err.value.code == "VTON_UPSTREAM_TEMPORARILY_BUSY"
+        assert len(tier4_ok.calls) == 0  # ZERO 2D paste fallback calls!
         assert router.circuit_breaker.is_open("fal") is True
-        assert router.circuit_breaker.is_open("local_gpu") is True
+        # Stage 1 P0-2 Smart CB: local_gpu respects failure_threshold=2 on transient connection refused
+        assert router.circuit_breaker.is_open("local_gpu") is False
         assert router.circuit_breaker.is_open("hf_gradio") is True
+        # A second consecutive local_gpu failure trips it OPEN with dedicated short 20s cooldown
+        router.circuit_breaker.record_failure("local_gpu", "connection refused #2")
+        assert router.circuit_breaker.is_open("local_gpu") is True
+        assert router.circuit_breaker.remaining_cooldown_seconds("local_gpu") <= 20.5
         status_snap = router.status_snapshot()
-        assert status_snap["tiers"]["tier4_photometric_inpaint"]["immortal"] is True
+        assert status_snap["allowPhotometricFallback"] is False
+        assert status_snap["tiers"]["tier4_photometric_inpaint"]["enabled"] is False
+        assert status_snap["tiers"]["tier4_photometric_inpaint"]["immortal"] is False
+        assert status_snap["tiers"]["tier4_photometric_inpaint"]["circuit"] == "DISABLED"
         assert await router.health_check() is True
 
         # Provider registry & factory variants
@@ -634,12 +649,16 @@ class TestProviderRouterAndAdapters:
         fal = FalCatVtonProvider(fal_key="fk")
         mock_client = AsyncMock()
         post_r = MagicMock(status_code=200)
-        post_r.json.return_value = {"request_id": "req-1", "status_url": "https://s", "response_url": "https://r"}
+        post_r.json.return_value = {
+            "request_id": "req-1",
+            "status_url": "https://queue.fal.run/fal-ai/cat-vton/requests/req-1/status",
+            "response_url": "https://queue.fal.run/fal-ai/cat-vton/requests/req-1",
+        }
         st_r = MagicMock(status_code=200)
         st_r.json.return_value = {"status": "COMPLETED"}
         res_r = MagicMock(status_code=200)
         res_r.raise_for_status = MagicMock()
-        res_r.json.return_value = {"image": {"url": "https://cdn/out.webp"}}
+        res_r.json.return_value = {"image": {"url": "https://fal.media/files/out.webp"}}
         img_r = MagicMock(status_code=200, content=webp_out)
         img_r.raise_for_status = MagicMock()
         mock_client.post = AsyncMock(return_value=post_r)
@@ -647,7 +666,11 @@ class TestProviderRouterAndAdapters:
         mock_cm = AsyncMock()
         mock_cm.__aenter__.return_value = mock_client
 
-        with patch("app.providers.fal_provider.httpx.AsyncClient", return_value=mock_cm):
+        fake_public_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with (
+            patch("app.providers.fal_provider.httpx.AsyncClient", return_value=mock_cm),
+            patch("app.security.vton_security_shield.socket.getaddrinfo", return_value=fake_public_dns),
+        ):
             fal_res = await fal.synthesize(req)
         assert fal_res.provider_type == "FAL_CATVTON" and fal_res.external_job_id == "req-1"
         assert await fal.health_check() is True
@@ -658,7 +681,7 @@ class TestProviderRouterAndAdapters:
         f_post = MagicMock(status_code=200)
         f_post.json.return_value = {"id": "pred-42"}
         f_st = MagicMock(status_code=200)
-        f_st.json.return_value = {"status": "completed", "output": ["https://fashn/out.webp"]}
+        f_st.json.return_value = {"status": "completed", "output": ["https://cdn.fashn.ai/out.webp"]}
         f_img = MagicMock(status_code=200, content=webp_out)
         f_img.raise_for_status = MagicMock()
         f_client.post = AsyncMock(return_value=f_post)
@@ -666,7 +689,10 @@ class TestProviderRouterAndAdapters:
         f_cm = AsyncMock()
         f_cm.__aenter__.return_value = f_client
 
-        with patch("app.providers.fashn_provider.httpx.AsyncClient", return_value=f_cm):
+        with (
+            patch("app.providers.fashn_provider.httpx.AsyncClient", return_value=f_cm),
+            patch("app.security.vton_security_shield.socket.getaddrinfo", return_value=fake_public_dns),
+        ):
             fashn_res = await fashn.synthesize(req)
         assert fashn_res.provider_type == "FASHN_VTON" and fashn_res.external_job_id == "fashn_pred-42"
 

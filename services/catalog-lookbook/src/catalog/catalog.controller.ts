@@ -60,24 +60,35 @@ const CreateAdminProductSchema = z.object({
   name: z.string().trim().min(2).max(200),
   subtitle: z.string().max(300).nullable().optional(),
   brandName: z.string().max(120).optional(),
-  description: z.string().trim().min(2).max(4000).default('Thiết kế thủ công tại TryVibe Atelier.'),
+  brandId: z.string().nullable().optional(),
+  productLineId: z.string().nullable().optional(),
+  description: z.string().trim().min(2).max(4000).default('Thiết kế may sẵn cao cấp tại TryVibe.'),
   fabricComposition: z.string().trim().min(2).max(300).default('100% Lụa tơ tằm Bảo Lộc'),
   fitType: FitTypeSchema.optional(),
   stretchLevel: StretchLevelSchema.optional(),
   fabricWeight: z.union([z.number(), z.string()]).optional(),
   gender: GenderSchema.optional(),
   isTryonEnabled: z.boolean().optional(),
+  allowTryon: z.boolean().optional(),
   tryonGarmentCategory: TryOnGarmentCategorySchema.optional(),
   tryonFlatAssetUrl: z.string().nullable().optional(),
+  tryonFlatAspectRatio: z.string().max(16).nullable().optional(),
+  licenseId: z.string().max(128).nullable().optional(),
+  licenseExpiresAt: z.string().nullable().optional(),
+  ngayHetHan: z.string().nullable().optional(),
   fitCalibrationNote: z.string().max(500).nullable().optional(),
   status: ProductStatusSchema.optional(),
   sizeChartId: z.string().nullable().optional(),
   occasionSlugs: z.array(z.string()).optional(),
   seasonSlugs: z.array(z.string()).optional(),
+  seoTitle: z.string().max(180).nullable().optional(),
+  seoDescription: z.string().max(1000).nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
   variants: z
     .array(
       z.object({
         colorName: z.string().min(1),
+        colorFamily: z.string().max(48).nullable().optional(),
         colorHex: z.string().min(4).max(16),
         lookbookMainUrl: z.string().nullable().optional(),
         tryonFlatPreviewUrl: z.string().nullable().optional(),
@@ -123,6 +134,9 @@ const UpdateAdminProductSchema = z.object({
   categorySlug: z.string().min(1).optional(),
   name: z.string().trim().min(2).max(200).optional(),
   subtitle: z.string().max(300).nullable().optional(),
+  brandName: z.string().max(120).optional(),
+  brandId: z.string().nullable().optional(),
+  productLineId: z.string().nullable().optional(),
   description: z.string().max(4000).optional(),
   fabricComposition: z.string().max(300).optional(),
   fitType: FitTypeSchema.optional(),
@@ -130,14 +144,22 @@ const UpdateAdminProductSchema = z.object({
   fabricWeight: z.union([z.number(), z.string()]).optional(),
   gender: GenderSchema.optional(),
   isTryonEnabled: z.boolean().optional(),
+  allowTryon: z.boolean().optional(),
   tryonGarmentCategory: TryOnGarmentCategorySchema.optional(),
   tryonFlatAssetUrl: z.string().nullable().optional(),
+  tryonFlatAspectRatio: z.string().max(16).nullable().optional(),
+  licenseId: z.string().max(128).nullable().optional(),
+  licenseExpiresAt: z.string().nullable().optional(),
+  ngayHetHan: z.string().nullable().optional(),
   fitCalibrationNote: z.string().max(500).nullable().optional(),
   status: ProductStatusSchema.optional(),
   isActive: z.boolean().optional(),
   sizeChartId: z.string().nullable().optional(),
   occasionSlugs: z.array(z.string()).optional(),
   seasonSlugs: z.array(z.string()).optional(),
+  seoTitle: z.string().max(180).nullable().optional(),
+  seoDescription: z.string().max(1000).nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
   variantId: z.string().nullable().optional(),
   lookbookMainUrl: z.string().nullable().optional(),
   rackFrontAssetId: z.string().nullable().optional(),
@@ -164,6 +186,9 @@ const CreateOccasionBodySchema = z.object({
   isActive: z.boolean().optional(),
   spuIds: z.array(z.string().min(1)).optional(),
   productSlugs: z.array(z.string().min(1)).optional(),
+  seoTitle: z.string().max(180).nullable().optional(),
+  seoDescription: z.string().max(1000).nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
 });
 
 const UpdateOccasionBodySchema = CreateOccasionBodySchema.partial();
@@ -200,6 +225,9 @@ const CreateSeasonBodySchema = z.object({
   isActive: z.boolean().optional(),
   spuIds: z.array(z.string().min(1)).optional(),
   productSlugs: z.array(z.string().min(1)).optional(),
+  seoTitle: z.string().max(180).nullable().optional(),
+  seoDescription: z.string().max(1000).nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
 });
 
 const UpdateSeasonBodySchema = CreateSeasonBodySchema.partial();
@@ -209,6 +237,9 @@ const CreateCategoryBodySchema = z.object({
   slug: z.string().trim().min(2).max(120).optional(),
   name: z.string().trim().min(2).max(180),
   description: z.string().max(1000).nullable().optional(),
+  seoTitle: z.string().max(180).nullable().optional(),
+  seoDescription: z.string().max(1000).nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
   sortOrder: z.coerce.number().int().optional(),
   isActive: z.boolean().optional(),
 });
@@ -278,6 +309,7 @@ const AddProductVariantBodySchema = z.object({
   size: SizeCodeSchema.optional(),
   sizeCode: SizeCodeSchema.optional(),
   colorName: z.string().trim().min(1).max(100),
+  colorFamily: z.string().trim().max(48).nullable().optional(),
   colorHex: z.string().trim().min(4).max(16).optional(),
   priceVnd: z.coerce.number().int().nonnegative().optional(),
   basePriceVnd: z.coerce.number().int().nonnegative().optional(),
@@ -412,6 +444,15 @@ function parseOptionalInt(val: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+function extractOptionalString(...values: unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
 function extractHeader(headers: HeaderBag, name: string): string | undefined {
   const raw = headers[name] ?? headers[name.toLowerCase()];
   if (Array.isArray(raw)) {
@@ -494,11 +535,28 @@ export class CatalogController {
 
   @Get('rack-showcase')
   async getRackShowcase(
+    @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getRackShowcase']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.catalog.getRackShowcase();
+    const data = await this.catalog.getRackShowcase({
+      brandSlug: extractOptionalString(query.brandSlug, query.thuongHieu),
+      productLineSlug: extractOptionalString(
+        query.productLineSlug,
+        query.lineSlug,
+        query.dong,
+      ),
+      productLineId: extractOptionalString(query.productLineId),
+    });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Get('rack')
+  async getRack(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getRackShowcase']>>>> {
+    return this.getRackShowcase(query, headers);
   }
 
   @Get('occasions')
@@ -516,10 +574,13 @@ export class CatalogController {
   @Get('occasions/:id')
   async getOccasion(
     @Param('id') id: string,
+    @Query('activeOnly') activeOnlyRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getOccasionByIdOrSlug']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.catalog.getOccasionByIdOrSlug(id);
+    const data = await this.catalog.getOccasionByIdOrSlug(id, {
+      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+    });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
@@ -586,10 +647,13 @@ export class CatalogController {
   @Get('seasons/:id')
   async getSeason(
     @Param('id') id: string,
+    @Query('activeOnly') activeOnlyRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getSeasonByIdOrSlug']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.catalog.getSeasonByIdOrSlug(id);
+    const data = await this.catalog.getSeasonByIdOrSlug(id, {
+      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+    });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
@@ -681,7 +745,7 @@ export class CatalogController {
           ? query.category.trim()
           : undefined;
 
-    const inStockOnly = parseOptionalBoolean(query.inStockOnly);
+    const inStock = parseOptionalBoolean(query.inStock ?? query.inStockOnly);
     const rawSize =
       typeof query.size === 'string' && query.size.trim()
         ? query.size.trim().toUpperCase()
@@ -689,7 +753,7 @@ export class CatalogController {
     const rawInStockSize =
       typeof query.inStockSize === 'string' && query.inStockSize.trim()
         ? query.inStockSize.trim().toUpperCase()
-        : inStockOnly && rawSize
+        : inStock && rawSize
           ? rawSize
           : undefined;
 
@@ -699,6 +763,14 @@ export class CatalogController {
 
     const result = await this.catalog.listProducts({
       q: typeof query.q === 'string' ? query.q.trim() : undefined,
+      brandId: extractOptionalString(query.brandId),
+      brandSlug: extractOptionalString(query.brandSlug, query.thuongHieu),
+      productLineId: extractOptionalString(query.productLineId),
+      productLineSlug: extractOptionalString(
+        query.productLineSlug,
+        query.lineSlug,
+        query.dong,
+      ),
       categoryId:
         typeof query.categoryId === 'string' && query.categoryId.trim()
           ? query.categoryId.trim()
@@ -706,7 +778,12 @@ export class CatalogController {
       categorySlug,
       size: rawSize,
       inStockSize: rawInStockSize,
+      inStock,
       color: typeof query.color === 'string' ? query.color.trim() : undefined,
+      colorFamily:
+        typeof query.colorFamily === 'string' && query.colorFamily.trim()
+          ? query.colorFamily.trim()
+          : undefined,
       occasion:
         typeof query.occasion === 'string' ? query.occasion.trim() : undefined,
       season:
@@ -773,6 +850,17 @@ export class CatalogController {
       traceparent,
     );
     return createApiResponse(result, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Post('products/:id/publish')
+  @HttpCode(HttpStatus.OK)
+  async publishProductPost(
+    @Param('id') id: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['publishAdminProduct']>>>> {
+    const correlationId = getOrCreateCorrelationId(headers);
+    const published = await this.catalog.publishAdminProduct(id);
+    return createApiResponse(published, { correlationId, service: SERVICE_NAME });
   }
 
   @Post('products/:id/archive')
@@ -867,6 +955,29 @@ export class CatalogController {
       traceparent,
     );
     return createApiResponse(result, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Get('feeds/products')
+  async getSocialFeedProducts(
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getSocialFeedProducts']>>>> {
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.catalog.getSocialFeedProducts();
+    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Get('products/:slugOrId/similar')
+  async getSimilarProducts(
+    @Param('slugOrId') slugOrId: string,
+    @Query('limit') limitRaw: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getSimilarProducts']>>>> {
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.catalog.getSimilarProducts(
+      slugOrId,
+      parseOptionalInt(limitRaw) ?? 6,
+    );
+    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Get('products/:slug')
@@ -1084,6 +1195,14 @@ export class CatalogController {
     );
     const result = await this.catalog.listProducts({
       q: typeof query.q === 'string' ? query.q.trim() : undefined,
+      brandId: extractOptionalString(query.brandId),
+      brandSlug: extractOptionalString(query.brandSlug, query.thuongHieu),
+      productLineId: extractOptionalString(query.productLineId),
+      productLineSlug: extractOptionalString(
+        query.productLineSlug,
+        query.lineSlug,
+        query.dong,
+      ),
       categoryId:
         typeof query.categoryId === 'string' && query.categoryId.trim()
           ? query.categoryId.trim()
@@ -1155,6 +1274,15 @@ export class CatalogController {
     }
     const updated = await this.catalog.updateAdminProduct(id, parsed.data);
     return createApiResponse(updated, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Post('admin/products/:id/publish')
+  @HttpCode(HttpStatus.OK)
+  async publishAdminProduct(
+    @Param('id') id: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['publishAdminProduct']>>>> {
+    return this.publishProductPost(id, headers);
   }
 
   @Post('admin/products/:id/variants')
@@ -1353,6 +1481,13 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['seedAndSync']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     this.requireInternalSecret(headers);
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    if (!isTestEnv) {
+      throw new ForbiddenException({
+        code: ErrorCode.FORBIDDEN,
+        message: 'Internal demo reseed endpoint is disabled outside test environments.',
+      });
+    }
     const summary = await this.catalog.seedAndSync(true);
     return createApiResponse(summary, { correlationId, service: SERVICE_NAME });
   }

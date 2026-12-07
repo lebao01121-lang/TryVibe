@@ -5,17 +5,16 @@ export const BOUNDED_CONTEXT = 'media-pipeline';
 export const DEFAULT_PORT = 4003;
 export const DATABASE_ENV_VAR = 'MEDIA_DATABASE_URL';
 export const EXPECTED_DATABASE_NAME = 'media_db';
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB hard limit
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB hard limit for images
+export const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024; // 25MB hard limit for MP4/WebM videos
 
 const DEFAULT_CORS_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:3001',
-  'http://localhost:3002',
   'http://localhost:4000',
   'http://localhost:4003',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
-  'http://127.0.0.1:3002',
   'http://127.0.0.1:4000',
   'https://localhost',
   'https://admin.localhost',
@@ -29,6 +28,7 @@ export interface MediaPipelineConfig {
   nodeEnv: string;
   publicBaseUrl: string;
   maxUploadBytes: number;
+  maxVideoUploadBytes: number;
   corsAllowedOrigins: string[];
   internalServiceSecret: string;
   database: {
@@ -50,9 +50,11 @@ export interface MediaPipelineConfig {
     minioConfigured: boolean;
     buckets: {
       public: string;
+      assets: string;
       garments: string;
       privateTryOn: string;
     };
+    paymentPromoServiceUrl: string;
     rabbitmqUrl: string;
     rabbitmqConfigured: boolean;
   };
@@ -107,7 +109,7 @@ export function isAllowedCorsOrigin(
   if (allowedOrigins.includes(normalized)) {
     return true;
   }
-  if (/^https?:\/\/(localhost|127\.0\.0\.1):(3000|3001|3002|4000|4003)$/i.test(normalized)) {
+  if (/^https?:\/\/(localhost|127\.0\.0\.1):(3000|3001|4000|4003)$/i.test(normalized)) {
     return true;
   }
   if (/^https:\/\/([a-z0-9-]+\.)*localhost(:\d+)?$/i.test(normalized)) {
@@ -160,18 +162,54 @@ export function loadMediaPipelineConfig(): MediaPipelineConfig {
   ).replace(/\/+$/, '');
   const rabbitmqUrl =
     process.env.RABBITMQ_URL?.trim() || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
+  const paymentPromoServiceUrl = (
+    process.env.PAYMENT_PROMO_SERVICE_URL?.trim() ||
+    `http://127.0.0.1:${parsePort(process.env.PAYMENT_PROMO_PORT, 4007)}`
+  ).replace(/\/+$/, '');
+  const publicBucket = process.env.MINIO_BUCKET_PUBLIC?.trim() || 'atelier-public';
+  const assetsBucket = process.env.MINIO_BUCKET_ASSETS?.trim() || publicBucket;
+
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const internalServiceSecret =
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
+  const database = parseIsolatedDatabaseTarget(process.env.MEDIA_DATABASE_URL);
+
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === 'Atelier_Internal_Svc_2026!' ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (!process.env.MINIO_ROOT_PASSWORD?.trim() || minioSecretKey === 'Atelier_Minio2026!') {
+      violations.push('MINIO_ROOT_PASSWORD');
+    }
+    if (!database.configured || database.url.includes('Atelier_Media2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (rabbitmqUrl.includes('Atelier_Mq2026!')) {
+      violations.push('RABBITMQ_URL');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
 
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
     port,
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    nodeEnv,
     publicBaseUrl,
     maxUploadBytes: MAX_UPLOAD_BYTES,
+    maxVideoUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
     corsAllowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS),
-    internalServiceSecret:
-      process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!',
-    database: parseIsolatedDatabaseTarget(process.env.MEDIA_DATABASE_URL),
+    internalServiceSecret,
+    database,
     infra: {
       minioEndpoint,
       minioPort,
@@ -186,10 +224,12 @@ export function loadMediaPipelineConfig(): MediaPipelineConfig {
           minioSecretKey,
       ),
       buckets: {
-        public: process.env.MINIO_BUCKET_PUBLIC?.trim() || 'atelier-public',
+        public: publicBucket,
+        assets: assetsBucket,
         garments: process.env.MINIO_BUCKET_GARMENTS?.trim() || 'atelier-garments',
         privateTryOn: process.env.MINIO_BUCKET_PRIVATE_TRYON?.trim() || 'atelier-private-tryon',
       },
+      paymentPromoServiceUrl,
       rabbitmqUrl,
       rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
     },

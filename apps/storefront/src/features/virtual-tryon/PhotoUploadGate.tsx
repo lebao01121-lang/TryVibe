@@ -1,14 +1,19 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { installMediaPipeConsoleGuard } from './lib/mediapipeConsoleGuard';
+import { hasFullBodyPoseLandmarks } from './vton/sessionPersonStore';
 import type {
   NormalizedPoseLandmark,
   SessionPersonFrame,
 } from './vton/types';
 
 export interface PhotoUploadGateProps {
+  privacyConsent: boolean;
+  onPrivacyConsentChange: (checked: boolean) => void;
+  fullBodyRequired?: boolean;
+  retentionSeconds?: number;
   onFrameCaptured: (frame: SessionPersonFrame) => void;
-  onSwitchToPresets: () => void;
 }
 
 const TARGET_WIDTH = 768 as const;
@@ -52,11 +57,9 @@ async function detectImageMimeFromMagicBytes(
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 12) return null;
 
-  // JPEG: FF D8 FF
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg';
   }
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&
@@ -69,7 +72,6 @@ async function detectImageMimeFromMagicBytes(
   ) {
     return 'image/png';
   }
-  // WebP: RIFF....WEBP
   if (
     bytes[0] === 0x52 &&
     bytes[1] === 0x49 &&
@@ -117,25 +119,26 @@ function buildHeuristic33Landmarks(): NormalizedPoseLandmark[] {
     visibility: 0.2,
   }));
 
-  landmarks[0] = { x: 0.5, y: 0.2, z: -0.05, visibility: 0.94 }; // nose
-  landmarks[7] = { x: 0.43, y: 0.19, z: 0.02, visibility: 0.88 }; // left ear
-  landmarks[8] = { x: 0.57, y: 0.19, z: 0.02, visibility: 0.88 }; // right ear
-  landmarks[9] = { x: 0.475, y: 0.24, z: -0.04, visibility: 0.9 }; // mouth left
-  landmarks[10] = { x: 0.525, y: 0.24, z: -0.04, visibility: 0.9 }; // mouth right
-  landmarks[11] = { x: 0.34, y: 0.35, z: 0, visibility: 0.95 }; // left shoulder
-  landmarks[12] = { x: 0.66, y: 0.35, z: 0, visibility: 0.95 }; // right shoulder
-  landmarks[13] = { x: 0.27, y: 0.55, z: 0.01, visibility: 0.88 }; // left elbow
-  landmarks[14] = { x: 0.73, y: 0.55, z: 0.01, visibility: 0.88 }; // right elbow
-  landmarks[15] = { x: 0.28, y: 0.73, z: -0.02, visibility: 0.82 }; // left wrist
-  landmarks[16] = { x: 0.72, y: 0.73, z: -0.02, visibility: 0.82 }; // right wrist
-  landmarks[23] = { x: 0.39, y: 0.74, z: 0.01, visibility: 0.9 }; // left hip
-  landmarks[24] = { x: 0.61, y: 0.74, z: 0.01, visibility: 0.9 }; // right hip
+  landmarks[0] = { x: 0.5, y: 0.2, z: -0.05, visibility: 0.94 };
+  landmarks[7] = { x: 0.43, y: 0.19, z: 0.02, visibility: 0.88 };
+  landmarks[8] = { x: 0.57, y: 0.19, z: 0.02, visibility: 0.88 };
+  landmarks[9] = { x: 0.475, y: 0.24, z: -0.04, visibility: 0.9 };
+  landmarks[10] = { x: 0.525, y: 0.24, z: -0.04, visibility: 0.9 };
+  landmarks[11] = { x: 0.34, y: 0.35, z: 0, visibility: 0.95 };
+  landmarks[12] = { x: 0.66, y: 0.35, z: 0, visibility: 0.95 };
+  landmarks[13] = { x: 0.27, y: 0.55, z: 0.01, visibility: 0.88 };
+  landmarks[14] = { x: 0.73, y: 0.55, z: 0.01, visibility: 0.88 };
+  landmarks[15] = { x: 0.28, y: 0.73, z: -0.02, visibility: 0.82 };
+  landmarks[16] = { x: 0.72, y: 0.73, z: -0.02, visibility: 0.82 };
+  landmarks[23] = { x: 0.39, y: 0.74, z: 0.01, visibility: 0.9 };
+  landmarks[24] = { x: 0.61, y: 0.74, z: 0.01, visibility: 0.9 };
 
   return landmarks;
 }
 
 async function createImageLandmarkerSafe(): Promise<ImagePoseLandmarkerHandle | null> {
   if (typeof window === 'undefined') return null;
+  installMediaPipeConsoleGuard();
 
   const task = (async (): Promise<ImagePoseLandmarkerHandle | null> => {
     try {
@@ -232,23 +235,22 @@ function computeSmartPortraitCrop(
   srcW: number,
   srcH: number,
   rawLandmarks: RawLandmark[] | null,
+  fullBodyRequired = false,
 ): { cropX: number; cropY: number; cropW: number; cropH: number } {
   const srcAspect = srcW / Math.max(1, srcH);
   let cropW: number;
   let cropH: number;
 
   if (srcAspect > TARGET_ASPECT) {
-    // Source wider than 3:4
     cropH = srcH;
     cropW = Math.round(srcH * TARGET_ASPECT);
   } else {
-    // Source taller than 3:4
     cropW = srcW;
     cropH = Math.round(srcW / TARGET_ASPECT);
   }
 
   let centerX = srcW * 0.5;
-  let topY = Math.max(0, (srcH - cropH) * 0.22);
+  let topY = Math.max(0, (srcH - cropH) * (fullBodyRequired ? 0.11 : 0.22));
 
   if (rawLandmarks && rawLandmarks.length >= 25) {
     const nose = rawLandmarks[0];
@@ -256,6 +258,8 @@ function computeSmartPortraitCrop(
     const rs = rawLandmarks[12];
     const lh = rawLandmarks[23];
     const rh = rawLandmarks[24];
+    const la = rawLandmarks[27];
+    const ra = rawLandmarks[28];
 
     if (
       ls &&
@@ -266,10 +270,13 @@ function computeSmartPortraitCrop(
       const shMidX = ((ls.x + rs.x) * 0.5) * srcW;
       const shMidY = ((ls.y + rs.y) * 0.5) * srcH;
       const shSpanPx = Math.hypot((ls.x - rs.x) * srcW, (ls.y - rs.y) * srcH);
+      const hasAnkles =
+        Boolean(la && ra) &&
+        (la?.visibility ?? 0) >= 0.45 &&
+        (ra?.visibility ?? 0) >= 0.45;
 
-      // Only zoom into upper/three-quarter torso when subject is small in a wide photo;
-      // preserve full 3:4 framing for already well-composed studio portraits
-      if (shSpanPx / Math.max(1, cropW) < 0.24) {
+      // Never crop in tightly onto upper body when full-body framing is needed or ankles are present
+      if (!fullBodyRequired && !hasAnkles && shSpanPx / Math.max(1, cropW) < 0.24) {
         const idealCropW = clamp(shSpanPx / 0.34, cropW * 0.52, cropW);
         const idealCropH = idealCropW / TARGET_ASPECT;
         if (idealCropW <= srcW && idealCropH <= srcH) {
@@ -279,20 +286,30 @@ function computeSmartPortraitCrop(
       }
 
       centerX = shMidX;
-      const noseY = nose && (nose.visibility ?? 0.8) > 0.4 ? nose.y * srcH : shMidY - shSpanPx * 0.55;
+      const noseY =
+        nose && (nose.visibility ?? 0.8) > 0.4
+          ? nose.y * srcH
+          : shMidY - shSpanPx * 0.55;
       const hipY =
         lh && rh && (lh.visibility ?? 0) > 0.45 && (rh.visibility ?? 0) > 0.45
           ? ((lh.y + rh.y) * 0.5) * srcH
           : shMidY + shSpanPx * 1.4;
 
-      // Place nose around ~19% from top while keeping hips inside frame
-      const idealTopFromNose = noseY - cropH * 0.19;
-      const idealTopFromTorso = (shMidY + hipY) * 0.5 - cropH * 0.54;
-      topY = idealTopFromNose * 0.65 + idealTopFromTorso * 0.35;
+      if (fullBodyRequired || hasAnkles) {
+        topY = noseY - cropH * 0.11;
+      } else {
+        const idealTopFromNose = noseY - cropH * 0.19;
+        const idealTopFromTorso = (shMidY + hipY) * 0.5 - cropH * 0.54;
+        topY = idealTopFromNose * 0.65 + idealTopFromTorso * 0.35;
+      }
     }
   }
 
-  const cropX = clamp(Math.round(centerX - cropW * 0.5), 0, Math.max(0, srcW - cropW));
+  const cropX = clamp(
+    Math.round(centerX - cropW * 0.5),
+    0,
+    Math.max(0, srcW - cropW),
+  );
   const cropY = clamp(Math.round(topY), 0, Math.max(0, srcH - cropH));
 
   return { cropX, cropY, cropW, cropH };
@@ -314,7 +331,6 @@ function sampleAmbientRgb(
   let bSum = 0;
   let count = 0;
 
-  // Stride by 16 pixels for sub-millisecond ambient RGB estimate
   for (let i = 0; i < data.length; i += 64) {
     rSum += data[i] ?? 180;
     gSum += data[i + 1] ?? 170;
@@ -331,13 +347,16 @@ function sampleAmbientRgb(
 }
 
 /**
- * Quiet Luxury drag-and-drop / file picker portrait upload gate.
- * Validates real JPEG/PNG/WebP magic bytes <= 10MB, detects pose landmarks in browser,
- * smart-crops to 768×1024 (3:4), samples ambientRgb, and computes SHA-256 frameHash.
+ * Quiet Luxury portrait upload gate for Generative VTON.
+ * Enforces explicit 15-minute `privacyConsent`, validates real JPEG/PNG/WebP magic bytes <= 10MB,
+ * strips EXIF on canvas re-encode to 768×1024 (3:4), and computes SHA-256 frameHash.
  */
 export function PhotoUploadGate({
+  privacyConsent,
+  onPrivacyConsentChange,
+  fullBodyRequired = false,
+  retentionSeconds = 900,
   onFrameCaptured,
-  onSwitchToPresets,
 }: PhotoUploadGateProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const landmarkerRef = useRef<ImagePoseLandmarkerHandle | null>(null);
@@ -347,6 +366,7 @@ export function PhotoUploadGate({
   const [processing, setProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const retentionMinutes = Math.max(1, Math.round(retentionSeconds / 60));
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -363,9 +383,16 @@ export function PhotoUploadGate({
 
   const processSelectedFile = useCallback(
     async (file: File) => {
+      if (!privacyConsent) {
+        setErrorMessage(
+          `Vui lòng tích chọn đồng ý bảo mật ${retentionMinutes} phút trước khi tải ảnh lên Cổng AI Tạo Sinh.`,
+        );
+        return;
+      }
+
       setErrorMessage(null);
       setProcessing(true);
-      setStatusMessage('Đang kiểm tra định dạng ảnh...');
+      setStatusMessage('Đang kiểm tra định dạng ảnh (Magic Bytes)...');
 
       try {
         if (file.size <= 0) {
@@ -380,7 +407,7 @@ export function PhotoUploadGate({
         const realMime = await detectImageMimeFromMagicBytes(file);
         if (!realMime) {
           throw new Error(
-            'Định dạng tệp chưa được hỗ trợ — vui lòng tải lên ảnh JPEG, PNG hoặc WebP.',
+            'Magic Bytes không hợp lệ — vui lòng tải lên ảnh JPEG, PNG hoặc WebP thực.',
           );
         }
 
@@ -388,7 +415,6 @@ export function PhotoUploadGate({
         const img = await loadImageElementFromFile(file);
         if (unmountedRef.current) return;
 
-        // Run MediaPipe PoseLandmarker (IMAGE mode) when available
         let rawLandmarks: RawLandmark[] | null = null;
         try {
           if (!landmarkerRef.current) {
@@ -405,12 +431,13 @@ export function PhotoUploadGate({
         }
 
         if (unmountedRef.current) return;
-        setStatusMessage('Đang chuẩn hóa khung chân dung 768×1024 (3:4)...');
+        setStatusMessage('Đang chuẩn hóa khung 768×1024 & xóa EXIF...');
 
         const { cropX, cropY, cropW, cropH } = computeSmartPortraitCrop(
           img.naturalWidth,
           img.naturalHeight,
           rawLandmarks,
+          fullBodyRequired,
         );
 
         const canvas = document.createElement('canvas');
@@ -451,8 +478,16 @@ export function PhotoUploadGate({
               return { x: 0.5, y: 0.5, z: 0, visibility: 0.1 };
             }
             return {
-              x: clamp((lm.x * img.naturalWidth - cropX) / Math.max(1, cropW), -0.15, 1.15),
-              y: clamp((lm.y * img.naturalHeight - cropY) / Math.max(1, cropH), -0.15, 1.15),
+              x: clamp(
+                (lm.x * img.naturalWidth - cropX) / Math.max(1, cropW),
+                -0.15,
+                1.15,
+              ),
+              y: clamp(
+                (lm.y * img.naturalHeight - cropY) / Math.max(1, cropH),
+                -0.15,
+                1.15,
+              ),
               z: Number.isFinite(lm.z) ? (lm.z as number) : 0,
               visibility: clamp(lm.visibility ?? 0.9, 0, 1),
             };
@@ -468,6 +503,8 @@ export function PhotoUploadGate({
           .trim()
           .slice(0, 40);
 
+        const isFullBodyCaptured = hasFullBodyPoseLandmarks(poseLandmarks);
+
         const frame: SessionPersonFrame = {
           frameId: `upload-${now}-${frameHash.slice(0, 8)}`,
           frameHash,
@@ -478,6 +515,7 @@ export function PhotoUploadGate({
           label: cleanName || 'Ảnh chân dung của bạn',
           poseLandmarks,
           ambientRgb,
+          isFullBodyCaptured,
           capturedAt: now,
           expiresAt: now + SESSION_TTL_MS,
         };
@@ -496,13 +534,58 @@ export function PhotoUploadGate({
         );
       }
     },
-    [onFrameCaptured],
+    [fullBodyRequired, onFrameCaptured, privacyConsent, retentionMinutes],
   );
+
+  const handleClipboardPasteItems = useCallback(
+    (items: DataTransferItemList | null | undefined): boolean => {
+      if (!items) return false;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item && item.kind === 'file' && item.type.startsWith('image/')) {
+          const pastedFile = item.getAsFile();
+          if (pastedFile) {
+            void processSelectedFile(pastedFile);
+            return true;
+          }
+        }
+      }
+      return false;
+    },
+    [processSelectedFile],
+  );
+
+  // Allow direct Ctrl+V clipboard image paste whenever PhotoUploadGate is open
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onWindowPaste = (event: ClipboardEvent) => {
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      if (handleClipboardPasteItems(event.clipboardData?.items)) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [handleClipboardPasteItems]);
 
   return (
     <div
       data-testid="photo-upload-gate"
-      className="flex h-full w-full flex-col items-center justify-center"
+      tabIndex={0}
+      onPaste={(event) => {
+        if (handleClipboardPasteItems(event.clipboardData?.items)) {
+          event.preventDefault();
+        }
+      }}
+      className="flex h-full w-full flex-col items-center justify-center outline-none"
     >
       <div
         onDragEnter={(event) => {
@@ -529,13 +612,12 @@ export function PhotoUploadGate({
             void processSelectedFile(dropped);
           }
         }}
-        className={`relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col items-center justify-between overflow-hidden rounded-2xl border px-5 py-6 text-center text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] transition-colors ${
+        className={`relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col items-center justify-between overflow-y-auto rounded-2xl border px-5 py-5 text-center text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] transition-colors ${
           dragActive
             ? 'border-[#EBCF8F] bg-[#2B2019]/95'
             : 'border-dashed border-[#B08A4A]/48 bg-[#1C1410]/92'
         }`}
       >
-        {/* Hidden real file input */}
         <input
           ref={inputRef}
           type="file"
@@ -551,21 +633,19 @@ export function PhotoUploadGate({
           }}
         />
 
-        {/* Top Privacy Pill */}
         <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/40 bg-[#241A14]/90 px-3 py-1 text-[10px] font-medium tracking-[0.16em] uppercase text-[#EBCF8F]">
           <span aria-hidden="true">🔒</span>
-          <span>TỰ ĐỘNG XÓA ẢNH SAU 15 PHÚT</span>
+          <span>TỰ ĐỘNG XÓA ẢNH SAU {retentionMinutes} PHÚT</span>
         </span>
 
-        {/* Center Dropzone Graphic & CTA */}
-        <div className="my-auto flex w-full max-w-[320px] flex-col items-center">
-          <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#2B2019]/85 text-2xl text-[#EBCF8F] shadow-inner">
+        <div className="my-auto flex w-full max-w-[332px] flex-col items-center py-2">
+          <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#2B2019]/85 text-2xl text-[#EBCF8F] shadow-inner">
             {processing ? (
               <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-[#EBCF8F]/30 border-t-[#EBCF8F]" />
             ) : (
               <svg
-                width="28"
-                height="28"
+                width="26"
+                height="26"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -581,27 +661,72 @@ export function PhotoUploadGate({
             )}
           </div>
 
-          <h3 className="mt-4 font-editorial text-2xl font-medium text-[#FBF7EF]">
+          <h3 className="mt-3 font-editorial text-2xl font-medium text-[#FBF7EF]">
             {processing ? 'Đang xử lý ảnh chân dung' : 'Tải Ảnh Của Bạn'}
           </h3>
 
-          <p className="mt-1.5 text-xs leading-relaxed text-[#FBF7EF]/72">
+          <p className="mt-1 text-xs leading-relaxed text-[#FBF7EF]/72">
             {processing && statusMessage
               ? statusMessage
-              : 'Kéo thả ảnh chân dung vào đây hoặc chọn từ thiết bị. Hệ thống tự nhận diện dáng vai và chuẩn hóa tỷ lệ 3:4.'}
+              : fullBodyRequired
+                ? 'Kéo thả, dán Ctrl+V hoặc chọn ảnh toàn thân chính diện (rõ từ vai tới gấu) để AI Tạo Sinh dựng trọn dáng Đầm / Quần.'
+                : 'Kéo thả ảnh chân dung, dán Ctrl+V hoặc chọn từ thiết bị. Hệ thống kiểm tra Magic Bytes, xóa EXIF và chuẩn hóa tỷ lệ 3:4.'}
           </p>
+
+          {fullBodyRequired ? (
+            <p
+              data-testid="tryon-fullbody-framing-reminder"
+              className="mt-2.5 w-full rounded-xl border border-amber-400/45 bg-amber-950/50 px-3 py-1.5 text-left text-[10.5px] leading-snug text-amber-100"
+            >
+              <strong className="text-[#EBCF8F]">Lưu ý toàn thân:</strong> Mẫu
+              đang chọn là Đầm liền hoặc Quần — nên dùng ảnh toàn thân để AI tạo
+              sinh chuẩn phom.
+            </p>
+          ) : null}
+
+          <label
+            className={`mt-3 flex w-full cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-left text-[10.5px] leading-snug transition-colors ${
+              privacyConsent
+                ? 'border-[#EBCF8F]/70 bg-[#2B2019]/90 text-[#FBF7EF]'
+                : 'border-[#B08A4A]/38 bg-[#16100C]/85 text-[#F4EBDA]/88 hover:border-[#EBCF8F]/60'
+            }`}
+          >
+            <input
+              type="checkbox"
+              data-testid="tryon-upload-privacy-checkbox"
+              checked={privacyConsent}
+              onChange={(event) => {
+                onPrivacyConsentChange(event.target.checked);
+                if (event.target.checked) setErrorMessage(null);
+              }}
+              className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[#EBCF8F]"
+            />
+            <span>
+              Tôi đồng ý gửi ảnh qua{' '}
+              <strong className="text-[#EBCF8F]">Cổng AI Tạo Sinh</strong> và
+              xác nhận ảnh được xóa sạch EXIF, tự hủy sau{' '}
+              <strong className="text-[#EBCF8F]">
+                {retentionMinutes} phút
+              </strong>
+              .
+            </span>
+          </label>
 
           <button
             type="button"
-            disabled={processing}
+            disabled={processing || !privacyConsent}
             data-testid="tryon-photo-upload-btn"
             onClick={() => inputRef.current?.click()}
-            className="mt-5 w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2.5 text-xs font-semibold tracking-[0.14em] uppercase text-[#1C1410] shadow-[0_12px_28px_-10px_rgba(235,207,143,0.55)] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-55"
+            className="mt-3.5 w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2.5 text-xs font-semibold tracking-[0.14em] uppercase text-[#1C1410] shadow-[0_12px_28px_-10px_rgba(235,207,143,0.55)] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {processing ? 'Đang phân tích...' : 'Chọn ảnh từ thiết bị'}
+            {processing
+              ? 'Đang phân tích...'
+              : privacyConsent
+                ? 'Chọn ảnh từ thiết bị'
+                : 'Tích đồng ý bảo mật để chọn ảnh'}
           </button>
 
-          <p className="mt-2.5 text-[10px] tracking-[0.1em] text-[#EBD9B4]/65">
+          <p className="mt-2 text-[10px] tracking-[0.1em] text-[#EBD9B4]/65">
             Hỗ trợ JPEG · PNG · WebP · Tối đa 10MB
           </p>
 
@@ -609,29 +734,19 @@ export function PhotoUploadGate({
             <div
               data-testid="tryon-photo-upload-error"
               role="alert"
-              className="mt-3 w-full rounded-xl border border-amber-400/50 bg-amber-950/55 px-3 py-2 text-[11px] leading-snug text-amber-100"
+              className="mt-2.5 w-full rounded-xl border border-amber-400/50 bg-amber-950/55 px-3 py-2 text-[11px] leading-snug text-amber-100"
             >
               {errorMessage}
             </div>
           ) : null}
         </div>
 
-        {/* Bottom Framing Tips + Quick Preset Fallback */}
-        <div className="w-full space-y-2.5">
+        <div className="w-full space-y-2">
           <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#B08A4A]/22 bg-[#241A14]/72 p-2 text-[10px] text-[#F4EBDA]/80">
             <span>Chụp chính diện</span>
-            <span>Rõ hai vai & eo</span>
+            <span>{fullBodyRequired ? 'Rõ toàn thân' : 'Rõ hai vai & eo'}</span>
             <span>Ánh sáng đều</span>
           </div>
-
-          <button
-            type="button"
-            data-testid="tryon-upload-switch-presets"
-            onClick={onSwitchToPresets}
-            className="cursor-pointer text-[11px] text-[#EBCF8F]/90 underline decoration-[#B08A4A]/60 underline-offset-4 transition-colors hover:text-[#EBCF8F]"
-          >
-            Chưa có ảnh sẵn? Thử ngay trên Dáng Mẫu Atelier →
-          </button>
         </div>
       </div>
     </div>

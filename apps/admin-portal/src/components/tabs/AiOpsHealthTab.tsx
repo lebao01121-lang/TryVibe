@@ -1,7 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Role } from '@atelier/contracts';
+import {
+  Role,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
+} from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
   LiveEcgIcon,
@@ -9,7 +13,10 @@ import {
   LiveStreamProgressBar,
 } from '@atelier/motion-kit';
 import { adminFetch } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '@/components/PortalToastBanner';
+import { KaggleLiveTunnelCard } from './KaggleLiveTunnelCard';
 
 export interface AiOpsHealthTabProps {
   roles: readonly Role[];
@@ -287,14 +294,16 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
         mergedMap.set(q.name, q);
       }
       setDlqQueues(Array.from(mergedMap.values()));
-    } else if (dlqQueues.length === 0) {
-      setDlqQueues(
-        DEFAULT_DLQ_NAMES.map((name) => ({
-          name,
-          messageCount: 0,
-          state: 'unavailable',
-          messages: [],
-        })),
+    } else {
+      setDlqQueues((prev) =>
+        prev.length === 0
+          ? DEFAULT_DLQ_NAMES.map((name) => ({
+              name,
+              messageCount: 0,
+              state: 'unavailable',
+              messages: [],
+            }))
+          : prev,
       );
     }
     if (funnelRes.ok && funnelRes.data) {
@@ -308,7 +317,7 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       );
     }
     setLoading(false);
-  }, [dlqQueues.length]);
+  }, []);
 
   useEffect(() => {
     void loadOpsData();
@@ -382,8 +391,8 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       olFunnel?.activeMainModel ??
       olCluster?.activeMainModel ??
       funnel?.copilot?.modelUsed ??
-      'qwen2.5:3b';
-    const activeFastModel = olFunnel?.activeFastModel ?? 'qwen2.5:3b';
+      'qwen3.5:4b';
+    const activeFastModel = olFunnel?.activeFastModel ?? 'qwen3.5:4b';
     const activeEmbedModel =
       olFunnel?.activeEmbedModel ??
       olCluster?.activeEmbedModel ??
@@ -668,7 +677,13 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
   const upCount = servicesList.filter(
     (s) => normalizeStatus(s.status) === 'UP',
   ).length;
-  const rmaRows = funnel?.rmaSizeExchangeByProduct ?? [];
+  const rmaRows = useMemo(
+    () => funnel?.rmaSizeExchangeByProduct ?? [],
+    [funnel?.rmaSizeExchangeByProduct],
+  );
+  const rmaRowsPag = usePagination(rmaRows, {
+    defaultPageSize: 15,
+  });
   const cacheSavingsPct =
     funnel?.cacheHitSavingsPct ?? funnel?.tryon?.cacheHitSavingsPct ?? 0;
   const estAiCostPerOrder = funnel?.estimatedAiCostPerOrderUsd ?? 0;
@@ -804,6 +819,9 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
           )}
         </div>
       </section>
+
+      {/* 0.5. 1-Click Kaggle T4 x2 Live Video Tunnel Hot-Connect Card */}
+      <KaggleLiveTunnelCard roles={roles} />
 
       {/* 1. 11-Service Cluster Health Grid & Infra Strip */}
       <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
@@ -979,17 +997,30 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
               Quan sát toàn bộ bản tin rơi vào <code>order.saga.dlq</code>,{' '}
               <code>payment.webhook.dlq</code>, <code>notify.zns.dlq</code>,{' '}
               <code>tryon.jobs.dlq</code>. Quyền Replay / Purge bị khóa nghiêm
-              ngặt cho <code>SUPER_ADMIN</code> đã xác thực 2FA.
+              ngặt cho{' '}
+              <strong
+                title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
+              >
+                {formatRoleLabelVi(Role.SUPER_ADMIN)}
+              </strong>{' '}
+              đã xác thực 2FA.
             </p>
           </div>
 
           {!canManageDlq ? (
-            <span className="rounded-full border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-1.5 font-mono text-[10px] text-[#8B2E2E]">
-              READ-ONLY · Cần SUPER_ADMIN + 2FA để Replay / Purge
+            <span
+              title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
+              className="rounded-full border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-1.5 text-[11px] font-medium text-[#8B2E2E]"
+            >
+              CHỈ ĐỌC · Cần {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA để
+              Replay / Purge
             </span>
           ) : (
-            <span className="rounded-full border border-[#2E6B47]/40 bg-[#F2FBF6] px-3.5 py-1.5 font-mono text-[10px] font-semibold text-[#1E4B32]">
-              SUPER_ADMIN 2FA UNLOCKED
+            <span
+              title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
+              className="rounded-full border border-[#2E6B47]/40 bg-[#F2FBF6] px-3.5 py-1.5 text-[11px] font-semibold text-[#1E4B32]"
+            >
+              {formatRoleLabelVi(Role.SUPER_ADMIN)} · Đã mở khóa 2FA
             </span>
           )}
         </div>
@@ -1058,46 +1089,14 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                 </div>
 
                 {messages.length > 0 ? (
-                  <div className="mt-3 space-y-2 border-t border-[#B08A4A]/20 pt-3">
-                    {messages.map((msg, idx) => {
-                      const key = `${queue.name}-${idx}`;
-                      const expanded = expandedPayloadKey === key;
-                      return (
-                        <div
-                          key={key}
-                          className="rounded-xl border border-[#B08A4A]/25 bg-white p-3"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
-                            <span className="text-[#8A672C]">
-                              corrId: {msg.correlationId ?? '—'}
-                            </span>
-                            <span className="text-[#8B2E2E]">
-                              retry: {msg.retryCount ?? 0} ·{' '}
-                              {msg.failureReason ?? 'UNKNOWN_FAILURE'}
-                            </span>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedPayloadKey(expanded ? null : key)
-                            }
-                            className="mt-1.5 text-[11px] font-medium text-[#1C1410] underline underline-offset-4"
-                          >
-                            {expanded
-                              ? 'Ẩn JSON payload'
-                              : 'Xem chi tiết JSON payload'}
-                          </button>
-
-                          {expanded ? (
-                            <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-[#1C1410] p-3 font-mono text-[10px] text-[#EBCF8F]">
-                              {JSON.stringify(msg.payload ?? msg, null, 2)}
-                            </pre>
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <DlqMessagesList
+                    queueName={queue.name}
+                    messages={messages}
+                    expandedPayloadKey={expandedPayloadKey}
+                    onToggleExpand={(key) =>
+                      setExpandedPayloadKey(expandedPayloadKey === key ? null : key)
+                    }
+                  />
                 ) : null}
               </article>
             );
@@ -1302,60 +1301,147 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
             Tỷ lệ Đổi Size RMA theo Sản phẩm (RMA Size-Exchange Rate by Product)
           </p>
 
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
-                <tr>
-                  <th className="px-4 py-2.5">Sản phẩm / SKU</th>
-                  <th className="px-4 py-2.5 text-right">Tổng RMA</th>
-                  <th className="px-4 py-2.5 text-right">Tỷ lệ Đổi Size</th>
-                  <th className="px-4 py-2.5">Nguyên nhân chính</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
-                {rmaRows.length === 0 ? (
+          <div className="mt-3 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+            <div className="overflow-x-auto w-full">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
                   <tr>
-                    <td
-                      colSpan={4}
-                      className="px-4 py-6 text-center text-xs text-[#7A6A5B]"
-                    >
-                      Chưa có số liệu đổi size RMA theo sản phẩm trong kỳ thống
-                      kê hiện tại.
-                    </td>
+                    <th className="px-4 py-2.5">Sản phẩm / SKU</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Tổng RMA</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Tỷ lệ Đổi Size</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">Nguyên nhân chính</th>
                   </tr>
-                ) : (
-                  rmaRows.map((row) => (
-                    <tr key={`${row.productId}-${row.skuCode ?? ''}`}>
-                      <td className="px-4 py-2.5 font-medium text-[#1C1410]">
-                        {row.productName || row.productId.slice(0, 12)}
-                        {row.skuCode ? (
-                          <span className="ml-2 font-mono text-[10px] text-[#7A6A5B]">
-                            ({row.skuCode})
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono">
-                        {row.totalRmas ?? row.sizeExchangeCount ?? 0}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-[#8A672C]">
-                        {(
-                          row.sizeExchangeRatePct ??
-                          row.returnRatePct ??
-                          0
-                        ).toFixed(1)}
-                        %
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-[#5C4B41]">
-                        {row.dominantReasonCode ?? '—'}
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {rmaRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="px-4 py-6 text-center text-xs text-[#7A6A5B]"
+                      >
+                        Chưa có số liệu đổi size RMA theo sản phẩm trong kỳ thống
+                        kê hiện tại.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    rmaRowsPag.paginatedItems.map((row) => {
+                      const prodTitle = row.productName || row.productId.slice(0, 12);
+                      return (
+                      <tr key={`${row.productId}-${row.skuCode ?? ''}`}>
+                        <td className="px-4 py-2.5 font-medium text-[#1C1410]">
+                          <div className="flex items-center gap-2">
+                            <span className="max-w-[260px] truncate" title={prodTitle}>
+                              {prodTitle}
+                            </span>
+                            {row.skuCode ? (
+                              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[#7A6A5B]">
+                                ({row.skuCode})
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums">
+                          {row.totalRmas ?? row.sizeExchangeCount ?? 0}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-[#8A672C]">
+                          {(
+                            row.sizeExchangeRatePct ??
+                            row.returnRatePct ??
+                            0
+                          ).toFixed(1)}
+                          %
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] text-[#5C4B41]">
+                          {row.dominantReasonCode ?? '—'}
+                        </td>
+                      </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={rmaRowsPag.page}
+              pageSize={rmaRowsPag.pageSize}
+              totalItems={rmaRowsPag.totalItems}
+              onPageChange={rmaRowsPag.setPage}
+              onPageSizeChange={rmaRowsPag.setPageSize}
+              pageSizeOptions={rmaRowsPag.pageSizeOptions}
+              itemLabel="sản phẩm"
+              loading={loading}
+            />
           </div>
         </div>
       </section>
+    </div>
+  );
+}
+
+interface DlqMessagesListProps {
+  queueName: string;
+  messages: readonly DlqMessageItem[];
+  expandedPayloadKey: string | null;
+  onToggleExpand: (key: string) => void;
+}
+
+function DlqMessagesList({
+  queueName,
+  messages,
+  expandedPayloadKey,
+  onToggleExpand,
+}: DlqMessagesListProps) {
+  const pag = usePagination(messages, { defaultPageSize: 10 });
+
+  return (
+    <div className="mt-3 space-y-2 border-t border-[#B08A4A]/20 pt-3">
+      {pag.paginatedItems.map((msg, idx) => {
+        const globalIdx = pag.startIndex + idx;
+        const key = `${queueName}-${globalIdx}`;
+        const expanded = expandedPayloadKey === key;
+        return (
+          <div
+            key={key}
+            className="rounded-xl border border-[#B08A4A]/25 bg-white p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
+              <span className="max-w-[220px] truncate text-[#8A672C]" title={msg.correlationId ?? '—'}>
+                corrId: {msg.correlationId ?? '—'}
+              </span>
+              <span className="whitespace-nowrap text-[#8B2E2E] tabular-nums">
+                retry: {msg.retryCount ?? 0} ·{' '}
+                {msg.failureReason ?? 'UNKNOWN_FAILURE'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onToggleExpand(key)}
+              className="mt-1.5 text-[11px] font-medium text-[#1C1410] underline underline-offset-4"
+            >
+              {expanded ? 'Ẩn JSON payload' : 'Xem chi tiết JSON payload'}
+            </button>
+
+            {expanded ? (
+              <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-[#1C1410] p-3 font-mono text-[10px] text-[#EBCF8F]">
+                {JSON.stringify(msg.payload ?? msg, null, 2)}
+              </pre>
+            ) : null}
+          </div>
+        );
+      })}
+      <div className="overflow-hidden rounded-xl border border-[#B08A4A]/20">
+        <PaginationBar
+          page={pag.page}
+          pageSize={pag.pageSize}
+          totalItems={pag.totalItems}
+          onPageChange={pag.setPage}
+          onPageSizeChange={pag.setPageSize}
+          pageSizeOptions={pag.pageSizeOptions}
+          itemLabel="bản tin lỗi"
+          compact
+        />
+      </div>
     </div>
   );
 }

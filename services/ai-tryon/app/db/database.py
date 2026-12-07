@@ -120,9 +120,11 @@ class _ThreadedAsyncSession:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is not None:
-            await self.rollback()
-        await self.close()
+        try:
+            if exc_type is not None:
+                await self.rollback()
+        finally:
+            await self.close()
 
     def add(self, instance: object) -> None:
         self._ensure_sync().add(instance)

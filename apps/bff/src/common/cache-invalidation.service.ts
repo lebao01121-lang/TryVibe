@@ -5,11 +5,40 @@ import { HttpProxyService } from './http-proxy.service';
 import { BffRedisService } from './redis.service';
 
 export const STOREFRONT_BOOTSTRAP_CACHE_KEY = 'storefront:bootstrap:v1';
+export const STOREFRONT_HOME_STAGE_CACHE_KEY = 'storefront:home-stage:live';
+export const STOREFRONT_HOME_STAGE_CACHE_PATTERN = 'storefront:home-stage*';
+export const STOREFRONT_BRAND_CACHE_PATTERN = 'storefront:brand*';
+export const HOME_STAGE_DEFAULT_TTL_SECONDS = 60;
 export const STOREFRONT_RACK_CACHE_KEY = 'storefront:rack:v1';
 export const STOREFRONT_OCCASIONS_CACHE_KEY = 'storefront:occasions:v1';
 export const STOREFRONT_SEASONS_CACHE_KEY = 'storefront:seasons:v1';
 export const STOREFRONT_CATEGORIES_CACHE_KEY = 'bff:storefront:categories';
 export const STOREFRONT_PROMOTIONS_CACHE_KEY = 'bff:storefront:promotions';
+
+/**
+ * Dynamic Redis TTL calculator for `storefront:home-stage:live` (0s transition lag).
+ * Caps TTL between 1s and 60s, expiring right on `nearestTransitionAt` so scheduled
+ * campaign takeovers / expirations flip on the exact second without manual flush.
+ */
+export function calculateHomeStageDynamicTtlSeconds(
+  nearestTransitionAt: string | Date | null | undefined,
+  nowMs: number = Date.now(),
+): number {
+  if (!nearestTransitionAt) {
+    return HOME_STAGE_DEFAULT_TTL_SECONDS;
+  }
+  const targetMs =
+    nearestTransitionAt instanceof Date
+      ? nearestTransitionAt.getTime()
+      : new Date(nearestTransitionAt).getTime();
+  if (!Number.isFinite(targetMs)) {
+    return HOME_STAGE_DEFAULT_TTL_SECONDS;
+  }
+  return Math.max(
+    1,
+    Math.min(HOME_STAGE_DEFAULT_TTL_SECONDS, Math.floor((targetMs - nowMs) / 1000)),
+  );
+}
 
 export interface RevalidationResult {
   deletedKeys: number;
@@ -35,16 +64,22 @@ export class CacheInvalidationService {
     correlationId?: string,
     extraPatterns: string[] = [],
   ): Promise<RevalidationResult> {
-    const patternDeletes = [
-      this.redis.delByPatternSafe('bff:storefront:*'),
-      ...Array.from(new Set(extraPatterns.filter((p) => p.trim().length > 0))).map((pattern) =>
-        this.redis.delByPatternSafe(pattern),
-      ),
-    ];
+    const uniquePatterns = Array.from(
+      new Set([
+        'bff:storefront:*',
+        STOREFRONT_HOME_STAGE_CACHE_PATTERN,
+        STOREFRONT_BRAND_CACHE_PATTERN,
+        ...extraPatterns.map((p) => p.trim()).filter((p) => p.length > 0),
+      ]),
+    );
+    const patternDeletes = uniquePatterns.map((pattern) =>
+      this.redis.delByPatternSafe(pattern),
+    );
 
     const [fixedDeleted, ...patternCounts] = await Promise.all([
       this.redis.delSafe(
         STOREFRONT_BOOTSTRAP_CACHE_KEY,
+        STOREFRONT_HOME_STAGE_CACHE_KEY,
         STOREFRONT_RACK_CACHE_KEY,
         STOREFRONT_OCCASIONS_CACHE_KEY,
         STOREFRONT_SEASONS_CACHE_KEY,
@@ -117,16 +152,33 @@ export class CacheInvalidationService {
     correlationId?: string,
   ): Promise<RevalidationResult> {
     return this.invalidateAndRevalidate(
-      ['storefront', 'promotions', 'bootstrap', 'products'],
-      ['/', '/san-pham', '/bo-suu-tap'],
+      ['storefront', 'promotions', 'bootstrap', 'products', 'home-stage'],
+      ['/', '/san-pham', '/bo-suu-tap', '/khuyen-mai'],
       correlationId,
       [
+        STOREFRONT_HOME_STAGE_CACHE_PATTERN,
         'promotions:*',
         'promo:active*',
         'atelier:promotions:*',
         'payment:promo*',
         'storefront:promotions*',
         'bff:storefront:promotions*',
+      ],
+    );
+  }
+
+  async invalidateHomeStageAndRevalidate(
+    extraPaths: string[] = [],
+    correlationId?: string,
+  ): Promise<RevalidationResult> {
+    return this.invalidateAndRevalidate(
+      ['storefront', 'home-stage', 'campaigns', 'bootstrap', 'editorial', 'brands'],
+      ['/', '/khuyen-mai', ...extraPaths],
+      correlationId,
+      [
+        STOREFRONT_HOME_STAGE_CACHE_PATTERN,
+        STOREFRONT_BRAND_CACHE_PATTERN,
+        'storefront:editorial*',
       ],
     );
   }

@@ -20,14 +20,17 @@ from app.api.tryon_v1 import (
     TryOnApiError,
     build_api_error_response,
     internal_router,
+    v1_internal_router,
     v1_router,
 )
 from app.cache_quota.quota import TryOnCacheQuota
 from app.config import Settings, get_settings
 from app.db.database import TryOnDatabase
-from app.db.seed_demand import seed_baseline_demand_signals
+from app.preprocessing.multilayer_parser import OfflineMultilayerGarmentParser
 from app.preprocessing.normalizer import GarmentNormalizer
 from app.providers.mock_provider import get_vton_provider
+from app.security.vton_security_shield import VtonSecurityError
+from app.services.demand_signal import DemandSignalService
 from app.services.lookbook_studio import LookbookStudioService
 from app.storage.minio_client import MinioStorageClient
 from app.tasks.auto_purge import TryOnAutoPurgeTask
@@ -101,11 +104,19 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         "fal_timeout_seconds": settings.fal_timeout_seconds,
         "fashn_api_key": getattr(settings, "fashn_api_key", ""),
         "fashn_api_url": getattr(settings, "fashn_api_url", "https://api.fashn.ai/v1/run"),
+        "fashn_model": getattr(settings, "fashn_model", "tryon-v1.6"),
         "hf_token": settings.hf_token,
         "hf_vton_timeout_seconds": settings.hf_vton_timeout_seconds,
         "hf_vton_enabled": settings.hf_vton_enabled,
         "local_vton_endpoint": getattr(settings, "local_vton_endpoint", ""),
-        "total_timeout_seconds": getattr(settings, "tryon_total_timeout_seconds", 45.0),
+        "local_vton_worker_secret": getattr(settings, "local_vton_worker_secret", ""),
+        "local_vton_timeout_seconds": getattr(settings, "local_vton_timeout_seconds", 90.0),
+        "local_vton_circuit_breaker_seconds": getattr(
+            settings, "local_vton_circuit_breaker_seconds", 20.0
+        ),
+        "engine_strategy": getattr(settings, "tryon_engine_strategy", "auto"),
+        "allow_zerogpu_fallback": getattr(settings, "tryon_allow_zerogpu_fallback", True),
+        "total_timeout_seconds": getattr(settings, "tryon_total_timeout_seconds", 105.0),
         "circuit_breaker_seconds": getattr(settings, "tryon_circuit_breaker_seconds", 180),
         "tmp_dir": getattr(settings, "tryon_tmp_dir", None),
         "models_dir": getattr(settings, "tryon_models_dir", None),
@@ -151,7 +162,9 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         cache_quota=cache_quota,
         private_bucket=settings.minio_bucket_private_tryon,
         ttl_minutes=settings.tryon_purge_ttl_minutes,
+        retention_seconds=settings.tryon_retention_seconds,
         interval_seconds=settings.tryon_purge_interval_seconds,
+        gradio_temp_dir=settings.gradio_temp_dir,
     )
     lookbook_studio = LookbookStudioService(
         minio=minio,
@@ -164,6 +177,23 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         hf_token=settings.hf_token,
         hf_vton_enabled=settings.hf_vton_enabled,
         hf_vton_timeout_seconds=settings.hf_vton_timeout_seconds,
+        local_vton_endpoint=settings.local_vton_endpoint,
+        local_vton_worker_secret=settings.local_vton_worker_secret,
+        local_vton_lora_path=settings.local_vton_lora_path,
+        local_vton_timeout_seconds=settings.local_vton_timeout_seconds,
+        engine_strategy=settings.tryon_engine_strategy,
+        lookbook_vton_timeout_seconds=settings.local_vton_timeout_seconds,
+    )
+    multilayer_parser = OfflineMultilayerGarmentParser(
+        models_dir=settings.tryon_models_dir,
+        catalog_url=settings.catalog_service_url,
+        idle_unload_seconds=120.0,
+    )
+    demand_signal_service = DemandSignalService(
+        db=db,
+        cache_quota=cache_quota,
+        catalog_url=settings.catalog_service_url,
+        inventory_url=settings.inventory_service_url,
     )
 
     app.state.settings = settings
@@ -175,6 +205,8 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
     app.state.worker_consumer = worker_consumer
     app.state.auto_purge = auto_purge
     app.state.lookbook_studio = lookbook_studio
+    app.state.multilayer_parser = multilayer_parser
+    app.state.demand_signal_service = demand_signal_service
 
 
 @asynccontextmanager
@@ -187,7 +219,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     cache_quota: TryOnCacheQuota = app.state.cache_quota
 
     await db.initialize()
-    await seed_baseline_demand_signals(db)
     await minio.ensure_buckets()
     await worker.start()
     if settings.tryon_enable_background_purge:
@@ -195,10 +226,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await auto_purge.stop()
-        await worker.stop()
-        await cache_quota.close()
-        await db.close()
+        multilayer_parser = getattr(app.state, "multilayer_parser", None)
+        closers: list[tuple[str, Any]] = [
+            ("auto_purge.stop", auto_purge.stop),
+            ("worker.stop", worker.stop),
+            ("cache_quota.close", cache_quota.close),
+            ("db.close", db.close),
+        ]
+        if multilayer_parser is not None and hasattr(multilayer_parser, "unload"):
+            closers.append(("multilayer_parser.unload", multilayer_parser.unload))
+        for label, closer in closers:
+            try:
+                res = closer()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.warning("Lifespan shutdown step '%s' failed: %s", label, exc)
 
 
 async def _probe_minio_health(endpoint_url: str) -> tuple[bool, int]:
@@ -259,14 +302,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             details=exc.details,
         )
 
+    @application.exception_handler(VtonSecurityError)
+    async def handle_vton_security_error(
+        request: Request,
+        exc: VtonSecurityError,
+    ) -> Response:
+        return build_api_error_response(
+            status_code=exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            request=request,
+            details=exc.details,
+        )
+
     @application.exception_handler(RequestValidationError)
     async def handle_validation_error(
         request: Request,
         exc: RequestValidationError,
     ) -> Response:
         errors = exc.errors()
-        if request.url.path.startswith("/v1/tryon") or request.url.path.startswith(
-            "/internal/tryon"
+        if (
+            request.url.path.startswith("/v1/tryon")
+            or request.url.path.startswith("/internal/tryon")
+            or request.url.path.startswith("/v1/internal")
         ):
             is_consent_err = any(
                 "privacyConsent" in str(err.get("loc", ""))
@@ -457,6 +515,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(tryon_router)
     application.include_router(v1_router)
     application.include_router(internal_router)
+    application.include_router(v1_internal_router)
     return application
 
 

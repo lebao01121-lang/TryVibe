@@ -1,13 +1,7 @@
 import {
-  FitType,
-  Gender,
-  ProductStatus,
-  SizeCode,
-  StockStatusSummary,
-  StretchLevel,
-  TryOnGarmentCategory,
+  COLOR_FAMILY_CATALOG,
+  normalizeColorFamily,
   type ProductSpuDto,
-  type SizeChartDto,
 } from '@atelier/contracts';
 
 export interface OccasionCard {
@@ -40,402 +34,306 @@ export interface PackagingTier {
 export interface CategoryNavItem {
   slug: string;
   name: string;
+  count?: number;
+}
+
+export interface CatalogFacetBucket {
+  slug: string;
+  label: string;
+  count: number;
+}
+
+export interface CatalogColorFamilyBucket extends CatalogFacetBucket {
+  hex: string;
+}
+
+export interface CatalogFacetDistribution {
+  categories: CatalogFacetBucket[];
+  colorFamilies: CatalogColorFamilyBucket[];
+  occasions: CatalogFacetBucket[];
+  seasons: CatalogFacetBucket[];
+  priceRange: {
+    minVnd: number;
+    maxVnd: number;
+  } | null;
+}
+
+export interface CatalogQueryResult {
+  items: ProductSpuDto[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  facetDistribution: CatalogFacetDistribution;
+}
+
+export interface ActiveFlashSaleItemView {
+  id?: string;
+  flashSaleId: string;
+  flashSaleTitle?: string;
+  startsAt?: string;
+  endsAt: string;
+  skuId: string;
+  productId?: string;
+  productSlug?: string;
+  productName?: string;
+  imageUrl?: string | null;
+  flashPriceVnd: number;
+  originalPriceVnd?: number;
+  flashQuota: number;
+  soldQty: number;
+  maxPerUser?: number;
+}
+
+export interface ActiveFlashSaleEventView {
+  id: string;
+  campaignId?: string | null;
+  title: string;
+  slug?: string | null;
+  status: string;
+  startsAt: string;
+  endsAt: string;
+  items: ActiveFlashSaleItemView[];
+}
+
+export interface StorefrontCampaignView {
+  id: string;
+  code?: string;
+  slug: string;
+  name: string;
+  subtitle?: string | null;
+  description?: string | null;
+  type?: string;
+  campaignType?: string;
+  status: string;
+  isEnded?: boolean;
+  endedMessage?: string | null;
+  exploreCollectionUrl?: string | null;
+  heroBannerUrl?: string | null;
+  mobileBannerUrl?: string | null;
+  heroImageUrl?: string | null;
+  bannerImageUrl?: string | null;
+  heroVideoUrl?: string | null;
+  videoDesktopUrl?: string | null;
+  videoMobileUrl?: string | null;
+  themeColorHex?: string | null;
+  ctaLabel?: string | null;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  targetCategorySlugs?: string[];
+  targetProductIds?: string[];
+  targetProductSlugs?: string[];
+  featuredProductSlugs?: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
+  flashSales?: ActiveFlashSaleEventView[];
+  products?: ProductSpuDto[];
 }
 
 export const FORMAT_VND = (amount: number): string =>
   `${new Intl.NumberFormat('vi-VN').format(amount)}₫`;
 
-export const CATEGORY_TABS: CategoryNavItem[] = [
-  { slug: 'ao-blazer', name: 'Áo & Blazer' },
-  { slug: 'ao-so-mi', name: 'Áo Sơ Mi' },
-  { slug: 'quan-chan-vay', name: 'Quần & Chân Váy' },
-  { slug: 'dam-du-tiec', name: 'Đầm Dự Tiệc' },
-  { slug: 'ao-khoac', name: 'Áo Khoác' },
-  { slug: 'phu-kien', name: 'Phụ Kiện' },
-];
-
-export const OCCASION_CATALOG: OccasionCard[] = [
-  {
-    key: 'cong-so-hien-dai',
-    slug: 'cong-so-hien-dai',
-    title: 'Công sở hiện đại',
-    tagline: 'Đường cắt tinh gọn, chất liệu lụa và linen thoáng nhẹ suốt 8 giờ.',
-    paletteBg: '#F4EBDA',
-    paletteInk: '#2B2019',
-    accentHex: '#B08A4A',
-    featuredCount: 4,
-  },
-  {
-    key: 'du-tiec-toi',
-    slug: 'du-tiec-toi',
-    title: 'Dự tiệc tối',
-    tagline: 'Phom dáng đầm lụa satin ánh champagne, khâu tay tinh xảo dưới ánh nến.',
-    paletteBg: '#1C1410',
-    paletteInk: '#FBF7EF',
-    accentHex: '#EBCF8F',
-    featuredCount: 3,
-  },
-  {
-    key: 'cuoi-tuan-thu-thai',
-    slug: 'cuoi-tuan-thu-thai',
-    title: 'Cuối tuần thư thái',
-    tagline: 'Phom suông tự do, dễ phối nhiều lớp cùng áo khoác nhẹ.',
-    paletteBg: '#EFE7DA',
-    paletteInk: '#2B2019',
-    accentHex: '#8A672C',
-    featuredCount: 4,
-  },
-  {
-    key: 'nghi-duong-bien',
-    slug: 'nghi-duong-bien',
-    title: 'Nghỉ dưỡng biển',
-    tagline: 'Vải tơ tằm Bảo Lộc và linen hữu cơ mềm rủ theo gió biển.',
-    paletteBg: '#F7F0E3',
-    paletteInk: '#2B2019',
-    accentHex: '#B08A4A',
-    featuredCount: 3,
-  },
-  {
-    key: 'trien-lam-nghe-thuat',
-    slug: 'trien-lam-nghe-thuat',
-    title: 'Triển lãm nghệ thuật',
-    tagline: 'Bản sắc Quiet Luxury tối giản cùng chất liệu dệt thủ công.',
-    paletteBg: '#FBF7EF',
-    paletteInk: '#2B2019',
-    accentHex: '#9C7535',
-    featuredCount: 3,
-  },
-  {
-    key: 'le-cuoi-thanh-lich',
-    slug: 'le-cuoi-thanh-lich',
-    title: 'Lễ cưới thanh lịch',
-    tagline: 'Bảng màu trung tính trang nhã, đi kèm hộp quà và thiệp viết tay.',
-    paletteBg: '#EFE4D3',
-    paletteInk: '#2B2019',
-    accentHex: '#8A672C',
-    featuredCount: 3,
-  },
-];
-
-export const SEASON_DROPS: SeasonDrop[] = [
-  {
-    slug: 'xuan-tam-xuan',
-    months: 'Tháng 1 – 2',
-    title: 'Xuân TryVibe',
-    note: 'Tơ tằm dệt nổi và phom cổ trụ thanh thoát.',
-    isCurrent: false,
-  },
-  {
-    slug: 'ha-pho-co',
-    months: 'Tháng 3 – 4',
-    title: 'Hạ Phố Cổ',
-    note: 'Sợi linen hữu cơ màu cát ngà, thoáng mát và ít nhăn.',
-    isCurrent: false,
-  },
-  {
-    slug: 'resort-ban-mai',
-    months: 'Tháng 5 – 6',
-    title: 'Resort Ban Mai',
-    note: 'Đầm bias-cut rủ nhẹ ôm chuyển động cơ thể.',
-    isCurrent: false,
-  },
-  {
-    slug: 'thu-hoang-hon',
-    months: 'Tháng 7 – 8',
-    title: 'Thu Hoàng Hôn',
-    note: 'Blazer không dựng vai cứng kết hợp quần tây xếp ly chuẩn mực.',
-    isCurrent: false,
-  },
-  {
-    slug: 'dong-cashmere',
-    months: 'Tháng 9 – 10',
-    title: 'Đông Cashmere',
-    note: 'Len Merino và Tweed dệt thủ công giữ ấm thanh mảnh.',
-    isCurrent: false,
-  },
-  {
-    slug: 'atelier-di-san',
-    months: 'Tháng 11 – 12',
-    title: 'Atelier Di Sản',
-    note: 'Sắc cacao trầm, vàng champagne và đính kết thủ công.',
-    isCurrent: true,
-  },
-];
-
-export const PACKAGING_TIERS: PackagingTier[] = [
-  {
-    id: 'tui-vai-linen-moc',
-    name: 'Túi vải Dustbag Linen tiêu chuẩn',
-    description: 'Chống bụi thoáng khí cho trang phục lụa & wool, tặng kèm đơn hàng.',
-    priceVnd: 0,
-    swatchHex: '#E8DEC8',
-  },
-  {
-    id: 'hop-lua-co-dien',
-    name: 'Hộp cứng Signature Ivory + Giấy nến',
-    description: 'Hộp ép kim logo Atelier kèm giấy lót không axit bảo quản sợi vải.',
-    priceVnd: 80000,
-    swatchHex: '#FBF7EF',
-  },
-  {
-    id: 'hop-qua-khac-ten-gold',
-    name: 'Hộp quà Cocoa + Nơ lụa & Thiệp viết tay',
-    description: 'Kèm xịt hương vải trà trắng và thiệp viết tay cá nhân hóa.',
-    priceVnd: 150000,
-    swatchHex: '#1C1410',
-  },
-];
-
-const DEFAULT_MINIO_PUBLIC = (
-  process.env.NEXT_PUBLIC_MINIO_URL ||
-  process.env.MINIO_PUBLIC_URL ||
-  'http://127.0.0.1:9000'
-).replace(/\/$/, '');
-
-function getSeedRealAssetUrl(
-  slug: string,
-  kind: 'lookbook' | 'flat-preview' | 'rack-2x3' | 'rack-back-2x3',
-): string {
-  return `${DEFAULT_MINIO_PUBLIC}/atelier-public/seed/${slug}-${kind}.webp`;
+export function resolveColorFamilyFallback(
+  rawColorName: string,
+  rawHex?: string | null,
+): { slug: string; label: string; hex: string } {
+  const canonical = normalizeColorFamily(rawColorName);
+  const catalogEntry = COLOR_FAMILY_CATALOG.find((c) => c.slug === canonical.slug);
+  return {
+    slug: canonical.slug,
+    label: canonical.label,
+    hex: catalogEntry?.hex || canonical.hex || rawHex || '#B08A4A',
+  };
 }
 
-const FALLBACK_SIZE_CHART_TOPS: SizeChartDto = {
-  id: 'chart-fallback-tops',
-  code: 'TOPS_WOMEN_VN',
-  name: 'Bảng số đo Áo & Blazer chuẩn Atelier',
-  gender: Gender.WOMEN,
-  garmentCategory: 'UPPER',
-  fitNote: 'Form dáng tiêu chuẩn Atelier; nếu thích mặc rộng chọn tăng 1 cỡ.',
-  rows: [
-    { sizeCode: SizeCode.XS, heightMinCm: 148, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 47, bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 36, lengthCm: 60 },
-    { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 164, weightMinKg: 46, weightMaxKg: 53, bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37.5, lengthCm: 62 },
-    { sizeCode: SizeCode.M, heightMinCm: 160, heightMaxCm: 169, weightMinKg: 52, weightMaxKg: 60, bustCm: 88, waistCm: 70, hipCm: 94, shoulderCm: 39, lengthCm: 64 },
-    { sizeCode: SizeCode.L, heightMinCm: 165, heightMaxCm: 175, weightMinKg: 59, weightMaxKg: 68, bustCm: 93, waistCm: 75, hipCm: 99, shoulderCm: 40.5, lengthCm: 66 },
-    { sizeCode: SizeCode.XL, heightMinCm: 170, heightMaxCm: 182, weightMinKg: 67, weightMaxKg: 78, bustCm: 98, waistCm: 80, hipCm: 104, shoulderCm: 42, lengthCm: 68 },
-  ],
-};
-
-function buildFallbackSkus(variantId: string, prefix: string, price: number) {
-  return [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL].map(
-    (sizeCode, idx) => ({
-      id: `${variantId}-${sizeCode}`,
-      variantId,
-      skuCode: `${prefix}-${sizeCode}`,
-      sizeCode,
-      basePriceVnd: price,
-      salePriceVnd: price,
-      weightGrams: 320 + idx * 15,
-      inStock: sizeCode !== SizeCode.XL || prefix.includes('BLZ'),
-      isReturnable: true,
-    }),
-  );
+function prettifySlug(slug: string): string {
+  return slug
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
 }
 
-export const FALLBACK_PRODUCTS: ProductSpuDto[] = [
-  {
-    id: 'fallback-blazer-linen',
-    categoryId: 'cat-ao-blazer',
-    categorySlug: 'ao-blazer',
-    categoryName: 'Áo & Blazer',
-    slug: 'ao-blazer-linen-dang-suong',
-    name: 'Áo Blazer Linen Dáng Suông',
-    subtitle: 'Linen hữu cơ dệt thưa · Dựng vai mềm không gò bó',
-    brandName: 'TryVibe Atelier',
-    description:
-      'Thiết kế blazer một hàng khuy cúc sừng tự nhiên, lót nửa thân bằng lụa Habotai thoáng khí cho ngày công sở và dạo phố.',
-    fabricComposition: '100% Linen Hữu Cơ 240gsm · Lót lụa Habotai',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: '240gsm',
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    tryonFlatAssetUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'flat-preview'),
-    fitCalibrationNote: 'Phom suông nhẹ — giữ đúng size quen thuộc.',
-    minPriceVnd: 3250000,
-    stockStatusSummary: StockStatusSummary.IN_STOCK,
-    status: ProductStatus.PUBLISHED,
-    sizeChartId: FALLBACK_SIZE_CHART_TOPS.id,
-    sizeChart: FALLBACK_SIZE_CHART_TOPS,
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['thu-hoang-hon', 'ha-pho-co'],
-    variants: [
-      {
-        id: 'var-blz-ivory',
-        productId: 'fallback-blazer-linen',
-        colorName: 'Kem Ngà',
-        colorHex: '#EFE7DA',
-        lookbookMainUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'lookbook'),
-        rackFrontAssetId: null,
-        rackBackAssetId: null,
-        rackFrontUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'rack-2x3'),
-        rackBackUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'rack-back-2x3'),
-        studioLayerAssetId: null,
-        tryonFlatPreviewUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'flat-preview'),
-        layerSpecJsonb: null,
-        skus: buildFallbackSkus('var-blz-ivory', 'AT-BLZ-IVR', 3250000),
-      },
-      {
-        id: 'var-blz-cocoa',
-        productId: 'fallback-blazer-linen',
-        colorName: 'Nâu Cacao',
-        colorHex: '#2A1E17',
-        lookbookMainUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'lookbook'),
-        rackFrontAssetId: null,
-        rackBackAssetId: null,
-        rackFrontUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'rack-2x3'),
-        rackBackUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'rack-back-2x3'),
-        studioLayerAssetId: null,
-        tryonFlatPreviewUrl: getSeedRealAssetUrl('ao-blazer-linen-dang-suong', 'flat-preview'),
-        layerSpecJsonb: null,
-        skus: buildFallbackSkus('var-blz-cocoa', 'AT-BLZ-COC', 3250000),
-      },
-    ],
-    createdAt: '2026-11-20T00:00:00.000Z',
-    updatedAt: '2026-11-20T00:00:00.000Z',
-  },
-  {
-    id: 'fallback-silk-shirt',
-    categoryId: 'cat-ao-so-mi',
-    categorySlug: 'ao-so-mi',
-    categoryName: 'Áo Sơ Mi',
-    slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
-    subtitle: 'Lụa Bảo Lộc 19 momme · Nẹp giấu khuy tối giản',
-    brandName: 'TryVibe Atelier',
-    description:
-      'Chất lụa tơ tằm bóng mờ tự nhiên, đường may lộn giấu chỉ bên trong tinh xảo.',
-    fabricComposition: '100% Lụa Tơ Tằm Bảo Lộc 19 momme',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: '19 momme',
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    tryonFlatAssetUrl: getSeedRealAssetUrl('ao-so-mi-lua-to-tam-tam-xuan', 'flat-preview'),
-    fitCalibrationNote: 'Vải lụa không co giãn — ưu tiên thoải mái vùng vai.',
-    minPriceVnd: 1850000,
-    stockStatusSummary: StockStatusSummary.IN_STOCK,
-    status: ProductStatus.PUBLISHED,
-    sizeChartId: FALLBACK_SIZE_CHART_TOPS.id,
-    sizeChart: FALLBACK_SIZE_CHART_TOPS,
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['xuan-tam-xuan', 'thu-hoang-hon'],
-    variants: [
-      {
-        id: 'var-sml-champagne',
-        productId: 'fallback-silk-shirt',
-        colorName: 'Vàng Champagne',
-        colorHex: '#EBD9B4',
-        lookbookMainUrl: getSeedRealAssetUrl('ao-so-mi-lua-to-tam-tam-xuan', 'lookbook'),
-        rackFrontAssetId: null,
-        rackBackAssetId: null,
-        rackFrontUrl: getSeedRealAssetUrl('ao-so-mi-lua-to-tam-tam-xuan', 'rack-2x3'),
-        rackBackUrl: getSeedRealAssetUrl('ao-so-mi-lua-to-tam-tam-xuan', 'rack-back-2x3'),
-        studioLayerAssetId: null,
-        tryonFlatPreviewUrl: getSeedRealAssetUrl('ao-so-mi-lua-to-tam-tam-xuan', 'flat-preview'),
-        layerSpecJsonb: null,
-        skus: buildFallbackSkus('var-sml-champagne', 'AT-SML-CHP', 1850000),
-      },
-    ],
-    createdAt: '2026-11-20T00:00:00.000Z',
-    updatedAt: '2026-11-20T00:00:00.000Z',
-  },
-  {
-    id: 'fallback-evening-gown',
-    categoryId: 'cat-dam-du-tiec',
-    categorySlug: 'dam-du-tiec',
-    categoryName: 'Đầm Dự Tiệc',
-    slug: 'dam-du-tiec-lua-satin-co-do',
-    name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-    subtitle: 'Cắt chéo sợi 45° tôn đường cong mềm mại',
-    brandName: 'TryVibe Atelier',
-    description:
-      'Phom đầm bias-cut rủ dọc tự nhiên theo chuyển động, phù hợp tiệc tối và sự kiện trang trọng.',
-    fabricComposition: '100% Silk Satin 22 momme',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: '22 momme',
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.OVERALL,
-    tryonFlatAssetUrl: getSeedRealAssetUrl('dam-du-tiec-lua-satin-co-do', 'flat-preview'),
-    fitCalibrationNote: 'Cắt bias ôm nhẹ phần eo, nên chọn đúng cỡ thực tế.',
-    minPriceVnd: 3450000,
-    stockStatusSummary: StockStatusSummary.IN_STOCK,
-    status: ProductStatus.PUBLISHED,
-    sizeChartId: FALLBACK_SIZE_CHART_TOPS.id,
-    sizeChart: FALLBACK_SIZE_CHART_TOPS,
-    occasionSlugs: ['du-tiec-toi', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['atelier-di-san'],
-    variants: [
-      {
-        id: 'var-ddt-cocoa',
-        productId: 'fallback-evening-gown',
-        colorName: 'Cacao Trầm',
-        colorHex: '#1C1410',
-        lookbookMainUrl: getSeedRealAssetUrl('dam-du-tiec-lua-satin-co-do', 'lookbook'),
-        rackFrontAssetId: null,
-        rackBackAssetId: null,
-        rackFrontUrl: getSeedRealAssetUrl('dam-du-tiec-lua-satin-co-do', 'rack-2x3'),
-        rackBackUrl: getSeedRealAssetUrl('dam-du-tiec-lua-satin-co-do', 'rack-back-2x3'),
-        studioLayerAssetId: null,
-        tryonFlatPreviewUrl: getSeedRealAssetUrl('dam-du-tiec-lua-satin-co-do', 'flat-preview'),
-        layerSpecJsonb: null,
-        skus: buildFallbackSkus('var-ddt-cocoa', 'AT-DDT-COC', 3450000),
-      },
-    ],
-    createdAt: '2026-11-20T00:00:00.000Z',
-    updatedAt: '2026-11-20T00:00:00.000Z',
-  },
-  {
-    id: 'fallback-tailored-trousers',
-    categoryId: 'cat-quan-chan-vay',
-    categorySlug: 'quan-chan-vay',
-    categoryName: 'Quần & Chân Váy',
-    slug: 'quan-tay-ong-suong-xep-ly-doi',
-    name: 'Quần Tây Ống Suông Xếp Ly Đôi',
-    subtitle: 'Cạp cao hai ly sâu · Wool lạnh thoáng nhẹ',
-    brandName: 'TryVibe Atelier',
-    description:
-      'Quần tây ống suông tạo tỷ lệ thanh thoát, ít nhăn khi di chuyển và ngồi làm việc.',
-    fabricComposition: '65% Wool Lạnh · 35% Tencel',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: '210gsm',
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    tryonFlatAssetUrl: getSeedRealAssetUrl('quan-tay-ong-suong-xep-ly-doi', 'flat-preview'),
-    fitCalibrationNote: 'Cạp cao ngang rốn — đo chuẩn vòng eo nhỏ nhất.',
-    minPriceVnd: 2150000,
-    stockStatusSummary: StockStatusSummary.IN_STOCK,
-    status: ProductStatus.PUBLISHED,
-    sizeChartId: FALLBACK_SIZE_CHART_TOPS.id,
-    sizeChart: FALLBACK_SIZE_CHART_TOPS,
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
-    variants: [
-      {
-        id: 'var-qt-sand',
-        productId: 'fallback-tailored-trousers',
-        colorName: 'Cát Ngà',
-        colorHex: '#E6D6BC',
-        lookbookMainUrl: getSeedRealAssetUrl('quan-tay-ong-suong-xep-ly-doi', 'lookbook'),
-        rackFrontAssetId: null,
-        rackBackAssetId: null,
-        rackFrontUrl: getSeedRealAssetUrl('quan-tay-ong-suong-xep-ly-doi', 'rack-2x3'),
-        rackBackUrl: getSeedRealAssetUrl('quan-tay-ong-suong-xep-ly-doi', 'rack-back-2x3'),
-        studioLayerAssetId: null,
-        tryonFlatPreviewUrl: getSeedRealAssetUrl('quan-tay-ong-suong-xep-ly-doi', 'flat-preview'),
-        layerSpecJsonb: null,
-        skus: buildFallbackSkus('var-qt-sand', 'AT-QT-SND', 2150000),
-      },
-    ],
-    createdAt: '2026-11-20T00:00:00.000Z',
-    updatedAt: '2026-11-20T00:00:00.000Z',
-  },
-];
+function parseFacetBuckets(
+  raw: unknown,
+  labelHints: Map<string, string>,
+): CatalogFacetBucket[] {
+  if (Array.isArray(raw)) {
+    const out: CatalogFacetBucket[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const slug = String(rec.slug ?? rec.value ?? rec.key ?? '').trim();
+      if (!slug) continue;
+      const label =
+        String(rec.label ?? rec.name ?? rec.title ?? '').trim() ||
+        labelHints.get(slug) ||
+        prettifySlug(slug);
+      const count = Number(rec.count ?? rec.total ?? 0);
+      out.push({ slug, label, count: Number.isFinite(count) ? count : 0 });
+    }
+    return out;
+  }
+
+  if (raw && typeof raw === 'object') {
+    const out: CatalogFacetBucket[] = [];
+    for (const [slug, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!slug) continue;
+      if (typeof val === 'number') {
+        out.push({
+          slug,
+          label: labelHints.get(slug) || prettifySlug(slug),
+          count: val,
+        });
+      } else if (val && typeof val === 'object') {
+        const rec = val as Record<string, unknown>;
+        out.push({
+          slug,
+          label:
+            String(rec.label ?? rec.name ?? '').trim() ||
+            labelHints.get(slug) ||
+            prettifySlug(slug),
+          count: Number(rec.count ?? 0),
+        });
+      }
+    }
+    return out.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'vi'));
+  }
+
+  return [];
+}
+
+function parseColorFamilyBuckets(raw: unknown): CatalogColorFamilyBucket[] {
+  if (Array.isArray(raw)) {
+    const out: CatalogColorFamilyBucket[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const slug = String(rec.slug ?? rec.value ?? rec.key ?? '').trim();
+      if (!slug) continue;
+      const fallback = resolveColorFamilyFallback(
+        String(rec.label ?? rec.name ?? slug),
+        typeof rec.hex === 'string' ? rec.hex : undefined,
+      );
+      out.push({
+        slug,
+        label: String(rec.label ?? rec.name ?? '').trim() || fallback.label,
+        hex:
+          (typeof rec.hex === 'string' && rec.hex.trim()) ||
+          (typeof rec.colorHex === 'string' && rec.colorHex.trim()) ||
+          fallback.hex,
+        count: Number(rec.count ?? 0),
+      });
+    }
+    return out;
+  }
+
+  if (raw && typeof raw === 'object') {
+    const out: CatalogColorFamilyBucket[] = [];
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!key) continue;
+      const resolved = resolveColorFamilyFallback(key);
+      if (typeof val === 'number') {
+        out.push({
+          slug: key,
+          label: resolved.label,
+          hex: resolved.hex,
+          count: val,
+        });
+      } else if (val && typeof val === 'object') {
+        const rec = val as Record<string, unknown>;
+        out.push({
+          slug: String(rec.slug ?? key),
+          label: String(rec.label ?? rec.name ?? resolved.label),
+          hex:
+            (typeof rec.hex === 'string' && rec.hex.trim()) ||
+            (typeof rec.colorHex === 'string' && rec.colorHex.trim()) ||
+            resolved.hex,
+          count: Number(rec.count ?? 0),
+        });
+      }
+    }
+    return out.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'vi'));
+  }
+
+  return [];
+}
+
+export function deriveFacetsFromProducts(
+  products: ProductSpuDto[],
+): CatalogFacetDistribution {
+  const catMap = new Map<string, CatalogFacetBucket>();
+  const colorMap = new Map<string, CatalogColorFamilyBucket>();
+  const occMap = new Map<string, CatalogFacetBucket>();
+  const seasonMap = new Map<string, CatalogFacetBucket>();
+  let minVnd = Number.POSITIVE_INFINITY;
+  let maxVnd = 0;
+
+  for (const product of products) {
+    if (product.categorySlug) {
+      const prev = catMap.get(product.categorySlug);
+      catMap.set(product.categorySlug, {
+        slug: product.categorySlug,
+        label: product.categoryName || prev?.label || prettifySlug(product.categorySlug),
+        count: (prev?.count ?? 0) + 1,
+      });
+    }
+
+    const productColorFamilies = new Set<string>();
+    for (const variant of product.variants ?? []) {
+      const ext = variant as typeof variant & { colorFamily?: string | null };
+      const fam = resolveColorFamilyFallback(
+        ext.colorFamily || variant.colorName,
+        variant.colorHex,
+      );
+      if (!productColorFamilies.has(fam.slug)) {
+        productColorFamilies.add(fam.slug);
+        const prev = colorMap.get(fam.slug);
+        colorMap.set(fam.slug, {
+          slug: fam.slug,
+          label: fam.label,
+          hex: prev?.hex || fam.hex,
+          count: (prev?.count ?? 0) + 1,
+        });
+      }
+    }
+
+    for (const occSlug of product.occasionSlugs ?? []) {
+      if (!occSlug) continue;
+      const prev = occMap.get(occSlug);
+      occMap.set(occSlug, {
+        slug: occSlug,
+        label: prev?.label || prettifySlug(occSlug),
+        count: (prev?.count ?? 0) + 1,
+      });
+    }
+
+    for (const seasonSlug of product.seasonSlugs ?? []) {
+      if (!seasonSlug) continue;
+      const prev = seasonMap.get(seasonSlug);
+      seasonMap.set(seasonSlug, {
+        slug: seasonSlug,
+        label: prev?.label || prettifySlug(seasonSlug),
+        count: (prev?.count ?? 0) + 1,
+      });
+    }
+
+    if (Number.isFinite(product.minPriceVnd) && product.minPriceVnd > 0) {
+      minVnd = Math.min(minVnd, product.minPriceVnd);
+      maxVnd = Math.max(maxVnd, product.minPriceVnd);
+    }
+  }
+
+  return {
+    categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count),
+    colorFamilies: Array.from(colorMap.values()).sort((a, b) => b.count - a.count),
+    occasions: Array.from(occMap.values()).sort((a, b) => b.count - a.count),
+    seasons: Array.from(seasonMap.values()).sort((a, b) => b.count - a.count),
+    priceRange:
+      Number.isFinite(minVnd) && maxVnd > 0 ? { minVnd, maxVnd } : null,
+  };
+}
 
 export function extractProductArray(raw: unknown): ProductSpuDto[] {
   if (Array.isArray(raw)) {
@@ -456,25 +354,311 @@ export function extractProductArray(raw: unknown): ProductSpuDto[] {
   return [];
 }
 
+export function extractCatalogQueryResult(
+  raw: unknown,
+  requestedPage = 1,
+  requestedPageSize = 12,
+): CatalogQueryResult {
+  const items = extractProductArray(raw);
+  const derived = deriveFacetsFromProducts(items);
+  const categoryHints = new Map(
+    items
+      .filter((p) => p.categorySlug && p.categoryName)
+      .map((p) => [p.categorySlug, p.categoryName]),
+  );
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    const total = items.length;
+    const totalPages = Math.max(1, Math.ceil(total / Math.max(1, requestedPageSize)));
+    return {
+      items,
+      total,
+      page: requestedPage,
+      pageSize: requestedPageSize,
+      totalPages,
+      facetDistribution: derived,
+    };
+  }
+
+  const rec = raw as Record<string, unknown>;
+  const total =
+    typeof rec.total === 'number' && Number.isFinite(rec.total)
+      ? rec.total
+      : typeof rec.estimatedTotalHits === 'number'
+        ? rec.estimatedTotalHits
+        : items.length;
+  const page =
+    typeof rec.page === 'number' && rec.page > 0 ? rec.page : requestedPage;
+  const pageSize =
+    typeof rec.pageSize === 'number' && rec.pageSize > 0
+      ? rec.pageSize
+      : typeof rec.limit === 'number' && rec.limit > 0
+        ? rec.limit
+        : requestedPageSize;
+  const totalPages =
+    typeof rec.totalPages === 'number' && rec.totalPages > 0
+      ? rec.totalPages
+      : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+
+  const rawFacet = (rec.facetDistribution ?? rec.facets) as
+    | Record<string, unknown>
+    | undefined;
+
+  if (!rawFacet || typeof rawFacet !== 'object') {
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages,
+      facetDistribution: derived,
+    };
+  }
+
+  const parsedCategories = parseFacetBuckets(
+    rawFacet.categories ?? rawFacet.categorySlug,
+    categoryHints,
+  );
+  const parsedColorFamilies = parseColorFamilyBuckets(
+    rawFacet.colorFamilies ?? rawFacet.colorFamily ?? rawFacet.colors,
+  );
+  const parsedOccasions = parseFacetBuckets(
+    rawFacet.occasions ?? rawFacet.occasionSlugs,
+    new Map(),
+  );
+  const parsedSeasons = parseFacetBuckets(
+    rawFacet.seasons ?? rawFacet.seasonSlugs,
+    new Map(),
+  );
+
+  const rawRange = rawFacet.priceRange as
+    | { minVnd?: number; maxVnd?: number; min?: number; max?: number }
+    | undefined;
+  const priceRange =
+    rawRange &&
+    typeof (rawRange.minVnd ?? rawRange.min) === 'number' &&
+    typeof (rawRange.maxVnd ?? rawRange.max) === 'number'
+      ? {
+          minVnd: Number(rawRange.minVnd ?? rawRange.min),
+          maxVnd: Number(rawRange.maxVnd ?? rawRange.max),
+        }
+      : derived.priceRange;
+
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages,
+    facetDistribution: {
+      categories: parsedCategories.length > 0 ? parsedCategories : derived.categories,
+      colorFamilies:
+        parsedColorFamilies.length > 0 ? parsedColorFamilies : derived.colorFamilies,
+      occasions: parsedOccasions.length > 0 ? parsedOccasions : derived.occasions,
+      seasons: parsedSeasons.length > 0 ? parsedSeasons : derived.seasons,
+      priceRange,
+    },
+  };
+}
+
+export function extractActiveFlashSales(raw: unknown): ActiveFlashSaleEventView[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? ((raw as { items?: unknown[]; flashSales?: unknown[]; events?: unknown[] })
+          .items ??
+        (raw as { flashSales?: unknown[] }).flashSales ??
+        (raw as { events?: unknown[] }).events ??
+        [])
+      : [];
+  if (!Array.isArray(list)) return [];
+
+  const nowMs = Date.now();
+  const out: ActiveFlashSaleEventView[] = [];
+
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const rec = row as Record<string, unknown>;
+    const id = String(rec.id ?? '').trim();
+    const endsAt = String(rec.endsAt ?? rec.ends_at ?? '').trim();
+    const startsAt = String(rec.startsAt ?? rec.starts_at ?? '').trim();
+    if (!id || !endsAt) continue;
+    if (Date.parse(endsAt) <= nowMs) continue;
+    if (startsAt && Date.parse(startsAt) > nowMs) continue;
+
+    const rawItems = Array.isArray(rec.items) ? rec.items : [];
+    const items: ActiveFlashSaleItemView[] = [];
+    for (const rawIt of rawItems) {
+      if (!rawIt || typeof rawIt !== 'object') continue;
+      const it = rawIt as Record<string, unknown>;
+      const skuId = String(it.skuId ?? it.sku_id ?? '').trim();
+      const flashPriceVnd = Number(it.flashPriceVnd ?? it.flash_price_vnd ?? 0);
+      const flashQuota = Number(it.flashQuota ?? it.flash_quota ?? 0);
+      const soldQty = Number(
+        it.flashSold ?? it.flash_sold ?? it.soldQty ?? it.sold_qty ?? 0,
+      );
+      if (!skuId && !it.productId && !it.productSlug) continue;
+      items.push({
+        id: it.id ? String(it.id) : undefined,
+        flashSaleId: id,
+        flashSaleTitle: String(rec.name ?? rec.title ?? 'Flash Sale TryVibe'),
+        startsAt: startsAt || undefined,
+        endsAt,
+        skuId,
+        productId: it.productId ? String(it.productId) : it.product_id ? String(it.product_id) : undefined,
+        productSlug: it.productSlug ? String(it.productSlug) : it.product_slug ? String(it.product_slug) : undefined,
+        productName: it.productName ? String(it.productName) : undefined,
+        imageUrl: typeof it.imageUrl === 'string' ? it.imageUrl : null,
+        flashPriceVnd,
+        originalPriceVnd:
+          typeof it.originalPriceVnd === 'number'
+            ? it.originalPriceVnd
+            : typeof it.basePriceVnd === 'number'
+              ? it.basePriceVnd
+              : undefined,
+        flashQuota,
+        soldQty,
+        maxPerUser:
+          typeof it.perUserLimit === 'number'
+            ? it.perUserLimit
+            : typeof it.maxPerUser === 'number'
+              ? it.maxPerUser
+              : undefined,
+      });
+    }
+
+    out.push({
+      id,
+      campaignId: rec.campaignId ? String(rec.campaignId) : null,
+      title: String(rec.name ?? rec.title ?? 'Flash Sale TryVibe'),
+      slug: rec.slug ? String(rec.slug) : null,
+      status: String(rec.status ?? 'ACTIVE'),
+      startsAt: startsAt || new Date().toISOString(),
+      endsAt,
+      items,
+    });
+  }
+
+  return out;
+}
+
+export function buildFlashSaleLookup(events: ActiveFlashSaleEventView[]): {
+  bySkuId: Map<string, ActiveFlashSaleItemView>;
+  byProductId: Map<string, ActiveFlashSaleItemView>;
+  byProductSlug: Map<string, ActiveFlashSaleItemView>;
+} {
+  const bySkuId = new Map<string, ActiveFlashSaleItemView>();
+  const byProductId = new Map<string, ActiveFlashSaleItemView>();
+  const byProductSlug = new Map<string, ActiveFlashSaleItemView>();
+
+  for (const ev of events) {
+    for (const item of ev.items) {
+      if (item.skuId) {
+        const existing = bySkuId.get(item.skuId);
+        if (!existing || item.flashPriceVnd < existing.flashPriceVnd) {
+          bySkuId.set(item.skuId, item);
+        }
+      }
+      if (item.productId) {
+        const existing = byProductId.get(item.productId);
+        if (!existing || item.flashPriceVnd < existing.flashPriceVnd) {
+          byProductId.set(item.productId, item);
+        }
+      }
+      if (item.productSlug) {
+        const existing = byProductSlug.get(item.productSlug);
+        if (!existing || item.flashPriceVnd < existing.flashPriceVnd) {
+          byProductSlug.set(item.productSlug, item);
+        }
+      }
+    }
+  }
+
+  return { bySkuId, byProductId, byProductSlug };
+}
+
+export function findFlashSaleForProduct(
+  product: ProductSpuDto,
+  lookup: ReturnType<typeof buildFlashSaleLookup>,
+): ActiveFlashSaleItemView | null {
+  if (product.flashSale && product.flashSale.endsAt) {
+    const endMs = Date.parse(product.flashSale.endsAt);
+    if (Number.isFinite(endMs) && endMs > Date.now()) {
+      return {
+        flashSaleId: product.flashSale.flashSaleId,
+        flashSaleTitle: product.flashSale.name ?? 'Flash Sale TryVibe',
+        startsAt: product.flashSale.startsAt,
+        endsAt: product.flashSale.endsAt,
+        skuId: product.flashSale.skuId ?? product.variants[0]?.skus[0]?.id ?? '',
+        productId: product.id,
+        productSlug: product.slug,
+        productName: product.name,
+        flashPriceVnd: product.flashSale.flashPriceVnd,
+        originalPriceVnd: product.flashSale.originalPriceVnd ?? product.minPriceVnd,
+        flashQuota: product.flashSale.flashQuota,
+        soldQty: product.flashSale.flashSold,
+        maxPerUser: product.flashSale.perUserLimit,
+      };
+    }
+  }
+  const byId = lookup.byProductId.get(product.id);
+  if (byId) return byId;
+  const bySlug = lookup.byProductSlug.get(product.slug);
+  if (bySlug) return bySlug;
+
+  let best: ActiveFlashSaleItemView | null = null;
+  for (const variant of product.variants ?? []) {
+    for (const sku of variant.skus ?? []) {
+      if (sku.flashSale && sku.flashSale.endsAt && Date.parse(sku.flashSale.endsAt) > Date.now()) {
+        const candidate: ActiveFlashSaleItemView = {
+          flashSaleId: sku.flashSale.flashSaleId,
+          flashSaleTitle: sku.flashSale.name ?? 'Flash Sale TryVibe',
+          startsAt: sku.flashSale.startsAt,
+          endsAt: sku.flashSale.endsAt,
+          skuId: sku.id,
+          productId: product.id,
+          productSlug: product.slug,
+          productName: product.name,
+          flashPriceVnd: sku.flashSale.flashPriceVnd,
+          originalPriceVnd: sku.flashSale.originalPriceVnd ?? sku.basePriceVnd,
+          flashQuota: sku.flashSale.flashQuota,
+          soldQty: sku.flashSale.flashSold,
+          maxPerUser: sku.flashSale.perUserLimit,
+        };
+        if (!best || candidate.flashPriceVnd < best.flashPriceVnd) {
+          best = candidate;
+        }
+      }
+      const match = lookup.bySkuId.get(sku.id);
+      if (match && (!best || match.flashPriceVnd < best.flashPriceVnd)) {
+        best = match;
+      }
+    }
+  }
+  return best;
+}
+
 export function getPrimaryVariantImage(
   product: ProductSpuDto,
   variantIndex = 0,
 ): { lookbookUrl: string; flatUrl: string } {
   const variant = product.variants[variantIndex] ?? product.variants[0];
-  const fallbackLookbook = getSeedRealAssetUrl(product.slug, 'lookbook');
-  const fallbackFlat = getSeedRealAssetUrl(product.slug, 'flat-preview');
 
   const lookbookUrl =
     variant?.lookbookMainUrl ||
     variant?.rackFrontUrl ||
+    variant?.studioLayerUrl ||
+    variant?.tryonFlatPreviewUrl ||
     product.tryonFlatAssetUrl ||
-    fallbackLookbook;
+    '';
 
   const flatUrl =
     variant?.tryonFlatPreviewUrl ||
     product.tryonFlatAssetUrl ||
     variant?.lookbookMainUrl ||
-    fallbackFlat;
+    variant?.rackFrontUrl ||
+    variant?.studioLayerUrl ||
+    '';
 
   return { lookbookUrl, flatUrl };
 }

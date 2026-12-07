@@ -1,0 +1,15 @@
+# Exclude heavy dependencies, build caches, local runtime data, and Python virtualenvs
+node_modules/**
+**/node_modules/**
+.next/**
+**/.next/**
+dist/**
+**/dist/**
+.turbo/**
+**/.turbo/**
+.project-data/**
+**/.project-data/**
+**/.venv/**
+.local-pgdata/**
+.local-minio/**
+coverage/**

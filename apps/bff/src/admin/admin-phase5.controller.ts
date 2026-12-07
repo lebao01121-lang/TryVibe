@@ -11,7 +11,6 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
   createApiErrorResponse,
   createApiResponse,
@@ -31,7 +30,11 @@ import {
   type ProxyResponseResult,
 } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
-import { buildCanonicalQueryString } from '../common/sanitize';
+import {
+  buildCanonicalQueryString,
+  redactBffLayer5Fields,
+  sanitizeMarginGuardResponse,
+} from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import {
@@ -102,10 +105,14 @@ export class AdminPhase5Controller {
       method: 'GET',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/orders${qs ? `?${qs}` : ''}`,
       req,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -125,7 +132,11 @@ export class AdminPhase5Controller {
       req,
       body,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await this.audit.record({
@@ -140,7 +151,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -160,7 +171,11 @@ export class AdminPhase5Controller {
       req,
       body,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await this.audit.record({
@@ -175,7 +190,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -195,7 +210,11 @@ export class AdminPhase5Controller {
       req,
       body,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await this.audit.record({
@@ -210,7 +229,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -230,7 +249,11 @@ export class AdminPhase5Controller {
       req,
       body,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await this.audit.record({
@@ -245,7 +268,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -262,10 +285,14 @@ export class AdminPhase5Controller {
       method: 'GET',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma${qs ? `?${qs}` : ''}`,
       req,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -282,10 +309,14 @@ export class AdminPhase5Controller {
       method: 'GET',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma/stats${qs ? `?${qs}` : ''}`,
       req,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -305,7 +336,11 @@ export class AdminPhase5Controller {
       req,
       body,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await this.audit.record({
@@ -320,7 +355,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -334,13 +369,25 @@ export class AdminPhase5Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const forwardedBody = {
+      ...bodyObj,
+      inspectorId: user.sub,
+    };
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma/${encodeURIComponent(rmaId)}/qc-complete`,
       req,
-      body,
+      body: forwardedBody,
       correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+      },
     });
     if (upstream.ok) {
       await Promise.all([
@@ -362,7 +409,7 @@ export class AdminPhase5Controller {
       ]);
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -444,12 +491,13 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
   @Post('promotions/ai-clearance-draft')
   @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
     Permission.CATALOG_PRODUCT_WRITE,
     Permission.INVENTORY_PO_CREATE,
     Permission.ORDER_MANAGE,
@@ -468,7 +516,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      sanitizeMarginGuardResponse(payload, user.roles),
     );
   }
 
@@ -488,7 +536,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -506,7 +554,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -530,7 +578,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -550,7 +598,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -569,7 +617,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -625,7 +673,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -645,7 +693,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -693,7 +741,55 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
+    );
+  }
+
+  @Post('procurement/purchase-orders/:id/confirm')
+  @RequirePermissions(Permission.INVENTORY_PO_APPROVE)
+  async confirmPurchaseOrderInternal(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const beforeRes = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.inventoryServiceUrl}/v1/procurement/purchase-orders/${encodeURIComponent(id)}`,
+      req,
+      correlationId,
+      timeoutMs: 3000,
+      extraHeaders: { 'x-user-id': user.sub },
+    });
+    const beforeJsonb = beforeRes.ok ? extractDataObject(beforeRes.body) : null;
+
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.inventoryServiceUrl}/v1/procurement/purchase-orders/${encodeURIComponent(id)}/confirm`,
+      req,
+      body,
+      correlationId,
+      extraHeaders: { 'x-user-id': user.sub, 'x-user-email': user.email },
+    });
+
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'PROCUREMENT_PO_CONFIRMED',
+        resourceType: 'purchase_order',
+        resourceId: id,
+        beforeJsonb,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -713,7 +809,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -766,7 +862,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -786,7 +882,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -810,7 +906,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -827,7 +923,9 @@ export class AdminPhase5Controller {
       req,
       extraHeaders: { 'x-user-id': user.sub },
     });
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
+    );
   }
 
   @Get('catalog/products/:id/lookbooks')
@@ -845,7 +943,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactRestrictedFields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (Array.isArray(rec.data)) {
@@ -897,7 +995,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactRestrictedFields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {
@@ -1065,7 +1163,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactRestrictedFields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles);
       let enriched = redacted;
       if (prewarmInfo && redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
@@ -1171,7 +1269,7 @@ export class AdminPhase5Controller {
 
     if (!upstream.ok) {
       this.proxy.sendProxyResponse(res, upstream, (payload) =>
-        redactRestrictedFields(payload, user.roles),
+        redactBffLayer5Fields(payload, user.roles),
       );
       return;
     }
@@ -1310,7 +1408,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactRestrictedFields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {
@@ -1383,12 +1481,13 @@ export class AdminPhase5Controller {
       body,
       timeoutMs: 65_000,
       extraHeaders: {
+        'x-internal-secret': this.config.internalServiceSecret,
         'x-user-id': user.sub,
         'x-actor-roles': user.roles.join(','),
       },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1458,13 +1557,14 @@ export class AdminPhase5Controller {
       correlationId,
       timeoutMs: 15_000,
       extraHeaders: {
+        'x-internal-secret': this.config.internalServiceSecret,
         'x-user-id': user.sub,
         'x-actor-roles': user.roles.join(','),
         'x-user-email': user.email,
       },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 }

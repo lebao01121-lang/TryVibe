@@ -436,19 +436,19 @@ export function SizeGuideModal({
           </div>
 
           {/* Reference Size Chart Table */}
-          <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/25 bg-white">
-            <table className="w-full text-left text-xs">
+          <div className="w-full overflow-x-auto rounded-2xl border border-[#B08A4A]/25 bg-white">
+            <table className="w-full min-w-[440px] text-left text-xs">
               <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] tracking-[0.14em] uppercase text-[#8A672C]">
                 <tr>
-                  <th className="px-3 py-2">Size</th>
-                  <th className="px-3 py-2">Cao (cm)</th>
-                  <th className="px-3 py-2">Nặng (kg)</th>
-                  <th className="px-3 py-2">Ngực</th>
-                  <th className="px-3 py-2">Eo</th>
-                  <th className="px-3 py-2">Hông</th>
+                  <th className="whitespace-nowrap px-3 py-2">Size</th>
+                  <th className="whitespace-nowrap px-3 py-2">Cao (cm)</th>
+                  <th className="whitespace-nowrap px-3 py-2">Nặng (kg)</th>
+                  <th className="whitespace-nowrap px-3 py-2">Ngực</th>
+                  <th className="whitespace-nowrap px-3 py-2">Eo</th>
+                  <th className="whitespace-nowrap px-3 py-2">Hông</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15 font-mono text-[11px]">
+              <tbody className="divide-y divide-[#B08A4A]/15 font-mono text-[11px] tabular-nums">
                 {ATELIER_SIZE_BANDS.map((row) => {
                   const isRec = row.size === computation.recommendedSize;
                   return (
@@ -456,14 +456,14 @@ export function SizeGuideModal({
                       key={row.size}
                       className={isRec ? 'bg-[#EBD9B4]/40 font-semibold text-[#1C1410]' : 'text-[#5C4B3E]'}
                     >
-                      <td className="px-3 py-1.5 font-sans font-semibold">
+                      <td className="whitespace-nowrap px-3 py-1.5 font-sans font-semibold">
                         {row.size} {isRec ? '✦' : ''}
                       </td>
-                      <td className="px-3 py-1.5">{row.heightRange}</td>
-                      <td className="px-3 py-1.5">{row.weightRange}</td>
-                      <td className="px-3 py-1.5">{row.bust}</td>
-                      <td className="px-3 py-1.5">{row.waist}</td>
-                      <td className="px-3 py-1.5">{row.hip}</td>
+                      <td className="whitespace-nowrap px-3 py-1.5">{row.heightRange}</td>
+                      <td className="whitespace-nowrap px-3 py-1.5">{row.weightRange}</td>
+                      <td className="whitespace-nowrap px-3 py-1.5">{row.bust}</td>
+                      <td className="whitespace-nowrap px-3 py-1.5">{row.waist}</td>
+                      <td className="whitespace-nowrap px-3 py-1.5">{row.hip}</td>
                     </tr>
                   );
                 })}

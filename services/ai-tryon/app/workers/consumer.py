@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import io
 import json
 import logging
@@ -34,13 +35,25 @@ from app.db.models import (
     utcnow,
 )
 from app.providers.base import (
+    LocalVtonWorkerOfflineError,
     PoseTooCloseError,
     TryOnGenerationRequest,
     VTONProvider,
     VTONRequest,
     VTONStepCategory,
+    VtonUpstreamBusyError,
     get_provider_display_badge,
     normalize_cloth_type,
+)
+from app.providers.local_gpu_provider import _serialize_vision_hints
+from app.security.vton_security_shield import (
+    MAX_IMAGE_BYTES,
+    SAFE_STOREFRONT_STATIC_PREFIXES,
+    InvalidImageMagicBytesError,
+    MagicBytesAndPillowSanitizer,
+    OutboundUrlAndSsrfGuard,
+    SsrfUrlBlockedError,
+    VtonSecurityError,
 )
 from app.storage.minio_client import MinioStorageClient
 
@@ -82,7 +95,7 @@ def _normalize_output_768x1024(image_bytes: bytes, content_type: str = "image/we
                 rgb,
                 (768, 1024),
                 method=Image.Resampling.LANCZOS,
-                centering=(0.5, 0.35),
+                centering=(0.5, 0.50),
             )
             buf = io.BytesIO()
             if content_type == "image/png":
@@ -146,6 +159,9 @@ class TryOnQueuedTask:
     traceparent: str = ""
     simulate_failure: bool = False
     pose_landmarks: dict[str, Any] | list[dict[str, Any]] | None = None
+    garment_category: str | None = None
+    requires_full_body_framing: bool = False
+    vision_hints: dict[str, Any] | None = None
     # Stage 2 async multi-step fields (fully backwards-compatible defaults)
     is_stage2: bool = False
     cache_key: str = ""
@@ -175,6 +191,9 @@ class TryOnQueuedTask:
             "traceparent": self.traceparent,
             "simulate_failure": bool(self.simulate_failure),
             "pose_landmarks": self.pose_landmarks,
+            "garment_category": self.garment_category,
+            "requires_full_body_framing": bool(self.requires_full_body_framing),
+            "vision_hints": self.vision_hints,
             "is_stage2": bool(self.is_stage2),
             "cache_key": self.cache_key,
             "person_frame_sha256": self.person_frame_sha256,
@@ -223,6 +242,9 @@ class TryOnQueuedTask:
             traceparent=str(data.get("traceparent") or ""),
             simulate_failure=bool(data.get("simulate_failure", False)),
             pose_landmarks=data.get("pose_landmarks"),
+            garment_category=data.get("garment_category"),
+            requires_full_body_framing=bool(data.get("requires_full_body_framing", False)),
+            vision_hints=_serialize_vision_hints(data.get("vision_hints")),
             is_stage2=bool(data.get("is_stage2", False)),
             cache_key=str(data.get("cache_key") or ""),
             person_frame_sha256=str(data.get("person_frame_sha256") or ""),
@@ -281,6 +303,7 @@ class TryOnWorkerConsumer:
 
         self._queue: asyncio.Queue[TryOnQueuedTask] = asyncio.Queue()
         self._worker_tasks: list[asyncio.Task[None]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._catalog_image_cache: dict[str, str] = {}
         self._catalog_slug_by_id: dict[str, str] = {}
@@ -405,7 +428,9 @@ class TryOnWorkerConsumer:
         self._worker_transport = "in_memory_fallback"
         if self._main_queue is not None and self._consumer_tag:
             try:
-                await self._main_queue.cancel(self._consumer_tag)
+                cancel_res = self._main_queue.cancel(self._consumer_tag)
+                if inspect.isawaitable(cancel_res):
+                    await asyncio.wait_for(cancel_res, timeout=3.0)
             except Exception:
                 pass
         self._consumer_tag = None
@@ -414,22 +439,33 @@ class TryOnWorkerConsumer:
         self._dlx_exchange = None
         self._domain_exchange = None
         if self._channel is not None:
-            try:
-                if not getattr(self._channel, "is_closed", False):
-                    await self._channel.close()
-            except Exception:
-                pass
+            ch = self._channel
             self._channel = None
-        if self._connection is not None:
             try:
-                if not getattr(self._connection, "is_closed", False):
-                    await self._connection.close()
+                if not getattr(ch, "is_closed", False):
+                    close_res = ch.close()
+                    if inspect.isawaitable(close_res):
+                        await asyncio.wait_for(close_res, timeout=5.0)
             except Exception:
                 pass
+        if self._connection is not None:
+            conn = self._connection
             self._connection = None
+            try:
+                if not getattr(conn, "is_closed", False):
+                    close_res = conn.close()
+                    if inspect.isawaitable(close_res):
+                        await asyncio.wait_for(close_res, timeout=5.0)
+            except Exception:
+                pass
 
     async def stop(self) -> None:
         self._running = False
+        for bg in list(self._bg_tasks):
+            bg.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
         await self._close_rabbitmq_resources()
         for task in self._worker_tasks:
             task.cancel()
@@ -578,9 +614,9 @@ class TryOnWorkerConsumer:
                 exc.__class__.__name__,
             )
 
-        # 2. Mirror to RabbitMQ domain topic exchange (non-fatal)
+        # 2. Mirror to RabbitMQ domain topic exchange (non-fatal, tracked for clean lifespan stop)
         rmq_routing = event_name.replace(":", ".")
-        asyncio.create_task(
+        bg_task = asyncio.create_task(
             self._publish_rabbitmq_nonfatal(
                 exchange_name=self.topology.domain_exchange,
                 exchange_type="topic",
@@ -594,6 +630,8 @@ class TryOnWorkerConsumer:
                 },
             )
         )
+        self._bg_tasks.add(bg_task)
+        bg_task.add_done_callback(self._bg_tasks.discard)
 
     @staticmethod
     def _pick_best_garment_url(prod: dict[str, Any], var: dict[str, Any] | None = None) -> str:
@@ -691,67 +729,133 @@ class TryOnWorkerConsumer:
             return None
 
         cleaned = image_url.strip()
+        lower = cleaned.lower()
 
         # 0. Inline base64 data URL
-        if cleaned.lower().startswith("data:") and "," in cleaned:
+        if lower.startswith("data:") and "," in cleaned:
             try:
                 b64_part = cleaned.split(",", 1)[1].strip()
                 raw = base64.b64decode(b64_part)
+                if len(raw) > MAX_IMAGE_BYTES:
+                    raise InvalidImageMagicBytesError(
+                        f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
+                    )
                 if raw and len(raw) > 128:
                     return raw
+            except VtonSecurityError:
+                raise
             except Exception:
                 return None
 
-        # 1. Handle relative storefront asset paths (`/images/...`, `/seasons-lookbook/...`)
+        # 1. Handle relative storefront asset paths strictly under `/images/`, `/media/`
+        is_internal_storefront_path = False
         if cleaned.startswith("/"):
+            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
+                cleaned,
+                allowed_prefixes=SAFE_STOREFRONT_STATIC_PREFIXES,
+            )
             public_dir = (REPO_ROOT / "apps" / "storefront" / "public").resolve()
-            rel_path = cleaned.split("?", 1)[0].lstrip("/")
-            try:
-                candidate = (public_dir / rel_path).resolve()
-                candidate.relative_to(public_dir)
-                if candidate.is_file():
-                    data = candidate.read_bytes()
-                    if data and len(data) > 128:
-                        return data
-            except Exception:
-                pass
+            rel_path = safe_rel.lstrip("/")
+            top_segment = rel_path.split("/", 1)[0]
+            allowed_root = (public_dir / top_segment).resolve()
+            candidate = (public_dir / rel_path).resolve()
+            if not candidate.is_relative_to(public_dir) or not candidate.is_relative_to(allowed_root):
+                raise SsrfUrlBlockedError(
+                    f"Blocked path traversal outside allowed static directory: '{cleaned}'.",
+                    details={"path": cleaned},
+                )
+            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
+                data = candidate.read_bytes()
+                if data and len(data) > 128:
+                    return data
 
-            # Fallback to live Storefront HTTP on 127.0.0.1:3000
+            # Fallback to live Storefront HTTP ONLY for validated safe static paths
             sf_base = (storefront_url or "http://127.0.0.1:3000").rstrip("/").replace(
                 "http://localhost:", "http://127.0.0.1:"
             )
-            cleaned = f"{sf_base}{cleaned}"
+            cleaned = f"{sf_base}{safe_rel}"
+            lower = cleaned.lower()
+            is_internal_storefront_path = True
 
-        # 2. Handle minio://bucket/key directly
-        if cleaned.startswith("minio://") and self.minio is not None:
-            parsed = urlparse(cleaned)
-            bucket = parsed.netloc
-            key = parsed.path.lstrip("/")
-            if bucket and key:
+        # 2. Handle minio://bucket/key strictly locked to public/garment buckets (403 on atelier-private-tryon!)
+        if lower.startswith("minio://"):
+            allowed_buckets = (
+                (self.minio.garments_bucket, self.minio.public_bucket)
+                if self.minio is not None
+                else None
+            )
+            private_bucket = self.minio.private_bucket if self.minio is not None else None
+            bucket, key = OutboundUrlAndSsrfGuard.validate_minio_garment_uri(
+                cleaned,
+                allowed_buckets=allowed_buckets,
+                private_bucket=private_bucket,
+            )
+            if self.minio is not None:
                 try:
                     return await self.minio.get_object_bytes(bucket=bucket, key=key)
                 except Exception:
                     pass
+            return None
 
-        # 3. Normalize localhost -> 127.0.0.1 for reliable Windows loopback HTTP fetch
-        fetch_url = cleaned.replace("http://localhost:", "http://127.0.0.1:")
-        if fetch_url.startswith("http://") or fetch_url.startswith("https://"):
+        # 3. Enforce Shield 2 (Anti-SSRF + MinIO public/garment bucket lock) on external HTTP(S) URLs
+        if lower.startswith("http://") or lower.startswith("https://"):
+            if is_internal_storefront_path:
+                try:
+                    async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+                        async with client.stream("GET", cleaned, follow_redirects=False) as r:
+                            if r.status_code == 200:
+                                buf = bytearray()
+                                async for chunk in r.aiter_bytes():
+                                    if not chunk:
+                                        continue
+                                    if len(buf) + len(chunk) > MAX_IMAGE_BYTES:
+                                        raise InvalidImageMagicBytesError(
+                                            f"Downloaded storefront asset exceeds {MAX_IMAGE_BYTES} bytes."
+                                        )
+                                    buf.extend(chunk)
+                                if len(buf) > 128:
+                                    return bytes(buf)
+                except VtonSecurityError:
+                    raise
+                except Exception:
+                    pass
+                return None
+
+            allowed_buckets = (
+                (self.minio.garments_bucket, self.minio.public_bucket)
+                if self.minio is not None
+                else None
+            )
+            private_bucket = self.minio.private_bucket if self.minio is not None else None
+            validated_url = OutboundUrlAndSsrfGuard.validate_garment_source_url(
+                cleaned,
+                minio_endpoint_url=self.minio.endpoint_url if self.minio else None,
+                allowed_minio_buckets=allowed_buckets,
+                private_bucket=private_bucket,
+            )
             try:
-                async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-                    r = await client.get(fetch_url)
-                    if r.status_code == 200 and r.content and len(r.content) > 128:
-                        return r.content
+                data = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
+                    validated_url,
+                    allow_configured_minio=True,
+                    minio_endpoint_url=self.minio.endpoint_url if self.minio else None,
+                    max_bytes=MAX_IMAGE_BYTES,
+                    timeout_seconds=6.0,
+                    max_redirects=0,
+                )
+                if data and len(data) > 128:
+                    return data
+            except VtonSecurityError:
+                raise
             except Exception:
                 pass
 
-            # 4. Direct MinIO S3 fallback if URL points to known MinIO buckets
+            # 4. Direct MinIO S3 fallback strictly restricted to public/garment buckets (NEVER private_bucket!)
             if self.minio is not None:
-                parsed = urlparse(fetch_url)
+                parsed = urlparse(validated_url)
                 parts = [p for p in parsed.path.lstrip("/").split("/") if p]
                 if len(parts) >= 2 and parts[0] in (
                     self.minio.garments_bucket,
                     self.minio.public_bucket,
-                    self.minio.private_bucket,
                 ):
                     try:
                         return await self.minio.get_object_bytes(
@@ -761,29 +865,6 @@ class TryOnWorkerConsumer:
                     except Exception:
                         pass
         return None
-
-    def _load_real_manifest_fallback(self, product_id: str) -> tuple[bytes | None, str | None]:
-        """Fallback to real processed RGBA flat-lay cutout from local real-assets-cache manifest."""
-        slug = self._catalog_slug_by_id.get(product_id, product_id).strip()
-        processed_dir = REPO_ROOT / "infra" / "seeds" / "real-assets-cache" / "processed"
-        manifest_path = processed_dir / "manifest.json"
-        if not manifest_path.exists():
-            return None, None
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            products_map = manifest.get("products") or {}
-            entry = products_map.get(slug)
-            if not isinstance(entry, dict):
-                return None, None
-            rel = entry.get("tryonFlat") or entry.get("rackFront")
-            if not rel:
-                return None, None
-            asset_path = processed_dir / str(rel)
-            if asset_path.exists():
-                return asset_path.read_bytes(), str(asset_path)
-        except Exception:
-            pass
-        return None, None
 
     async def _resolve_garment_image(
         self,
@@ -842,11 +923,6 @@ class TryOnWorkerConsumer:
             if fetched:
                 return fetched, image_url, self._catalog_slug_by_id.get(product_id, product_id)
 
-        # Real processed RGBA flat-lay fallback from local real-assets-cache manifest
-        manifest_bytes, manifest_path = self._load_real_manifest_fallback(product_id)
-        if manifest_bytes:
-            return manifest_bytes, image_url or manifest_path, self._catalog_slug_by_id.get(product_id, product_id)
-
         return None, image_url, product_id
 
     async def _invoke_provider_step(
@@ -864,6 +940,9 @@ class TryOnWorkerConsumer:
         step_order: int,
         total_steps: int,
         correlation_id: str,
+        garment_category: str | None = None,
+        requires_full_body_framing: bool = False,
+        vision_hints: dict[str, Any] | None = None,
     ) -> tuple[bytes, str, str, str, str, float, int]:
         """
         Invoke Stage 2 `provider.synthesize(TryOnGenerationRequest)` when supported,
@@ -882,6 +961,10 @@ class TryOnWorkerConsumer:
                 color_name=color_name,
                 lighting_preset=lighting_preset,
                 pose_landmarks=pose_landmarks,
+                garment_category=garment_category,
+                requires_full_body_framing=requires_full_body_framing,
+                vision_hints=vision_hints,
+                preserve_inner_top=bool(cloth_type == "outerwear" and step_order >= 2),
                 step_order=step_order,
                 total_steps=total_steps,
                 correlation_id=correlation_id,
@@ -919,7 +1002,7 @@ class TryOnWorkerConsumer:
             garment_label=garment_name,
             step_order=step_order,
             total_steps=total_steps,
-            pose_landmarks=pose_landmarks if isinstance(pose_landmarks, dict) else None,
+            pose_landmarks=pose_landmarks,
         )
         provider_used = str(
             getattr(step_res, "provider_used", None) or step_res.provider_type
@@ -966,6 +1049,8 @@ class TryOnWorkerConsumer:
         state_payload: dict[str, Any] = {
             "jobId": task.session_id,
             "sessionId": task.session_id,
+            "userId": task.user_id,
+            "guestSessionId": task.guest_session_id,
             "status": status_val,
             "mode": task.mode,
             "progressPct": progress_pct,
@@ -1230,6 +1315,24 @@ class TryOnWorkerConsumer:
                     if resolved_label and not garment_name:
                         garment_name = resolved_label
 
+                step_garment_category = (
+                    str(
+                        garment.get("garmentCategory")
+                        or garment.get("garment_category")
+                        or task.garment_category
+                        or ""
+                    ).strip()
+                    or None
+                )
+                raw_g_full_body = garment.get("requiresFullBodyFraming")
+                if raw_g_full_body is None:
+                    raw_g_full_body = garment.get("requires_full_body_framing")
+                step_full_body = (
+                    bool(raw_g_full_body)
+                    if raw_g_full_body is not None
+                    else bool(task.requires_full_body_framing)
+                )
+
                 (
                     step_bytes,
                     step_ct,
@@ -1251,6 +1354,9 @@ class TryOnWorkerConsumer:
                     step_order=idx,
                     total_steps=total_steps,
                     correlation_id=task.correlation_id,
+                    garment_category=step_garment_category,
+                    requires_full_body_framing=step_full_body,
+                    vision_hints=task.vision_hints,
                 )
 
                 current_image_bytes = step_bytes
@@ -1314,22 +1420,22 @@ class TryOnWorkerConsumer:
                 provider_badge=actual_provider_badge,
             )
 
+            # Shield 3: Strip 100% of EXIF/metadata & re-encode clean WebP before storing in private MinIO
+            current_image_bytes = await asyncio.to_thread(
+                MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+                current_image_bytes,
+            )
             current_image_bytes, final_content_type = await asyncio.to_thread(
                 _normalize_output_768x1024,
                 current_image_bytes,
-                final_content_type,
+                "image/webp",
             )
 
-            ext = (
-                "png"
-                if final_content_type == "image/png"
-                else ("jpg" if final_content_type == "image/jpeg" else "webp")
-            )
-            result_object_key = f"results/{task.session_id}.{ext}"
+            result_object_key = f"results/{task.session_id}.webp"
             await self.minio.put_object_bytes(
                 key=result_object_key,
                 data=current_image_bytes,
-                content_type=final_content_type,
+                content_type="image/webp",
             )
 
             now = utcnow()
@@ -1365,6 +1471,8 @@ class TryOnWorkerConsumer:
             completed_payload: dict[str, Any] = {
                 "jobId": task.session_id,
                 "sessionId": task.session_id,
+                "userId": task.user_id,
+                "guestSessionId": task.guest_session_id,
                 "status": "COMPLETED",
                 "mode": task.mode,
                 "providerUsed": actual_provider_used,
@@ -1380,6 +1488,7 @@ class TryOnWorkerConsumer:
                 "totalSteps": total_steps,
                 "resultUrl": result_url,
                 "resultImageUrl": result_url,
+                "sanitizedMinioPresignedUrl": result_url,
                 "cacheHit": False,
                 "cacheKey": task.cache_key,
                 "errorCode": None,
@@ -1458,17 +1567,24 @@ class TryOnWorkerConsumer:
                 "POSE_TOO_CLOSE",
                 "NO_PERSON_DETECTED",
             )
+            is_upstream_domain_err = isinstance(
+                exc, (LocalVtonWorkerOfflineError, VtonUpstreamBusyError)
+            )
             if (not is_pose_err) and defer_failure_finalization:
                 raise
 
             error_code = (
                 str(getattr(exc, "code", "") or "POSE_TOO_CLOSE")
                 if is_pose_err
-                else ("SIMULATED_FAILURE" if task.simulate_failure else "VTON_SYNTHESIS_FAILED")
+                else (
+                    str(getattr(exc, "code", "") or "LOCAL_VTON_WORKER_OFFLINE")
+                    if is_upstream_domain_err
+                    else ("SIMULATED_FAILURE" if task.simulate_failure else "VTON_SYNTHESIS_FAILED")
+                )
             )
             error_msg = (
                 str(getattr(exc, "message", "") or exc)
-                if is_pose_err
+                if (is_pose_err or is_upstream_domain_err)
                 else (
                     "Không thể xử lý ảnh thử đồ lúc này — Đã hoàn trả lại +1 lượt thử đồ AI."
                 )
@@ -1510,6 +1626,8 @@ class TryOnWorkerConsumer:
             failed_payload: dict[str, Any] = {
                 "jobId": task.session_id,
                 "sessionId": task.session_id,
+                "userId": task.user_id,
+                "guestSessionId": task.guest_session_id,
                 "status": "FAILED",
                 "mode": task.mode,
                 "providerUsed": str(self.provider.provider_type),
@@ -1696,16 +1814,26 @@ class TryOnWorkerConsumer:
                 garment_bytes, garment_url, garment_label = await self._resolve_garment_image(
                     prod_id, var_id
                 )
-                step_result = await self.provider.render_step(
-                    person_image_bytes=current_image_bytes,
-                    garment_image_bytes=garment_bytes,
-                    garment_image_url=garment_url,
-                    garment_category=category,
-                    garment_label=garment_label,
-                    step_order=step_order,
-                    total_steps=total_steps,
-                    pose_landmarks=task.pose_landmarks,
-                )
+                render_kwargs: dict[str, Any] = {
+                    "person_image_bytes": current_image_bytes,
+                    "garment_image_bytes": garment_bytes,
+                    "garment_image_url": garment_url,
+                    "garment_category": category,
+                    "garment_label": garment_label,
+                    "step_order": step_order,
+                    "total_steps": total_steps,
+                    "pose_landmarks": task.pose_landmarks,
+                }
+                render_sig = inspect.signature(self.provider.render_step)
+                if "semantic_garment_category" in render_sig.parameters:
+                    render_kwargs["semantic_garment_category"] = task.garment_category
+                if "requires_full_body_framing" in render_sig.parameters:
+                    render_kwargs["requires_full_body_framing"] = bool(
+                        task.requires_full_body_framing
+                    )
+                if "vision_hints" in render_sig.parameters and task.vision_hints is not None:
+                    render_kwargs["vision_hints"] = task.vision_hints
+                step_result = await self.provider.render_step(**render_kwargs)
                 current_image_bytes = step_result.image_bytes
                 final_content_type = step_result.content_type
                 actual_provider_type = step_result.provider_type
@@ -1722,13 +1850,16 @@ class TryOnWorkerConsumer:
                     api_latency_ms=step_result.latency_ms,
                 )
 
-            # 4. Save final composited image into `atelier-private-tryon/results/{sessionId}.webp`
-            ext = "png" if final_content_type == "image/png" else "webp"
-            result_object_key = f"results/{task.session_id}.{ext}"
+            # 4. Shield 3: Strip EXIF/metadata -> clean WebP & save into `atelier-private-tryon/results/{sessionId}.webp`
+            current_image_bytes = await asyncio.to_thread(
+                MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+                current_image_bytes,
+            )
+            result_object_key = f"results/{task.session_id}.webp"
             await self.minio.put_object_bytes(
                 key=result_object_key,
                 data=current_image_bytes,
-                content_type=final_content_type,
+                content_type="image/webp",
             )
 
             now = utcnow()
@@ -1821,6 +1952,7 @@ class TryOnWorkerConsumer:
                     "totalSteps": total_steps,
                     "stepMessage": "Hoàn tất ướm thử AI — Ảnh tự động xóa sau 15 phút",
                     "resultUrl": result_url,
+                    "sanitizedMinioPresignedUrl": result_url,
                     "errorCode": None,
                     "errorMessage": None,
                     "expiresAt": expires_at.isoformat(),

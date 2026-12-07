@@ -19,7 +19,17 @@ import {
   triggerParticleBurst,
 } from '@atelier/motion-kit';
 import { showAtelierToast } from '@/components/AtelierToastProvider';
-import { apiFetch } from '@/lib/api-client';
+import { PaginationBar } from '@/components/PaginationBar';
+import { usePagination } from '@/hooks/usePagination';
+import { apiFetch, getStoredSession } from '@/lib/api-client';
+import {
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import {
+  attachTryVibeGarmentDragData,
+  pipMirrorStore,
+} from '@/features/virtual-tryon/vton/pipMirrorStore';
 import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
 import {
   emitCartUpdated,
@@ -162,14 +172,23 @@ function getGuestHeader(): Record<string, string> {
   }
 }
 
-function resolvePackagingThumbnailUrl(pkg: PackagingOptionDto): string {
+function resolvePackagingThumbnailUrl(pkg: PackagingOptionDto): string | null {
   const extended = pkg as PackagingWithOptionalImage;
-  return (
-    extended.imageUrl ||
-    pkg.frontAssetUrl ||
-    pkg.backAssetUrl ||
-    `/packaging/${pkg.code}.webp`
-  );
+  const candidate =
+    extended.imageUrl || pkg.frontAssetUrl || pkg.backAssetUrl || null;
+  if (!candidate) {
+    return null;
+  }
+  const trimmed = candidate.trim();
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/bff/') ||
+    trimmed.startsWith('/api/')
+  ) {
+    return trimmed;
+  }
+  return null;
 }
 
 function isCutoutImageUrl(url: string | null | undefined): boolean {
@@ -179,11 +198,10 @@ function isCutoutImageUrl(url: string | null | undefined): boolean {
 
 function PackagingThumbnail({ pkg }: { pkg: PackagingOptionDto }) {
   const primarySrc = resolvePackagingThumbnailUrl(pkg);
-  const fallbackSrc = `/packaging/${pkg.code}.webp`;
-  const [src, setSrc] = useState(primarySrc);
+  const [imgError, setImgError] = useState(false);
 
   useEffect(() => {
-    setSrc(primarySrc);
+    setImgError(false);
   }, [primarySrc]);
 
   return (
@@ -191,19 +209,21 @@ function PackagingThumbnail({ pkg }: { pkg: PackagingOptionDto }) {
       className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#B08A4A]/25"
       style={{ backgroundColor: pkg.swatchHex || '#EFE6D5' }}
     >
-      <img
-        src={src}
-        alt={pkg.name}
-        width={44}
-        height={44}
-        decoding="async"
-        onError={() => {
-          if (src !== fallbackSrc) {
-            setSrc(fallbackSrc);
-          }
-        }}
-        className="h-full w-full object-cover"
-      />
+      {primarySrc && !imgError ? (
+        <img
+          src={primarySrc}
+          alt={pkg.name}
+          width={44}
+          height={44}
+          decoding="async"
+          onError={() => setImgError(true)}
+          className="h-full w-full object-cover"
+        />
+      ) : (
+        <span className="font-editorial text-[11px] font-medium tracking-wider text-[#8A672C]">
+          T&amp;V
+        </span>
+      )}
     </span>
   );
 }
@@ -415,6 +435,12 @@ export function OutfitStudio({
       return rankA - rankB;
     });
   }, [activeSlotTab, harmonyMode, harmonyResult.items, products, productsBySlot]);
+
+  const wardrobeListRef = useRef<HTMLUListElement | null>(null);
+  const wardrobePagination = usePagination(visibleProducts, {
+    initialPageSize: 12,
+    resetDeps: [activeSlotTab, harmonyMode],
+  });
 
   const orderedSelections = useMemo(() => getOrderedOutfitSelections(slots), [slots]);
 
@@ -928,6 +954,16 @@ export function OutfitStudio({
 
   const handleSaveAndShare = useCallback(async () => {
     if (orderedSelections.length === 0 || isSavingShare) return;
+    if (!getStoredSession()?.accessToken) {
+      requireStorefrontAuthForService({
+        type: 'OPEN_OUTFIT_BUILDER',
+        seedProductId: orderedSelections[0]?.productId,
+        productTitle: orderedSelections[0]?.productName,
+        returnPath: '/phoi-do',
+        createdAt: Date.now(),
+      });
+      return;
+    }
     setIsSavingShare(true);
     setStatusFeedback(null);
 
@@ -952,7 +988,7 @@ export function OutfitStudio({
       headers: getGuestHeader(),
       skipAuthRefresh: true,
       body: JSON.stringify({
-        title: title || 'Set đồ TryVibe Atelier',
+        title: title || 'Set đồ TryVibe',
         slots: orderedSelections.map((item) => ({
           slot: item.slot,
           productId: item.productId,
@@ -992,7 +1028,7 @@ export function OutfitStudio({
         const updated = [
           {
             shareCode,
-            title: title || 'Set đồ TryVibe Atelier',
+            title: title || 'Set đồ TryVibe',
             slots: orderedSelections,
             packagingOptionId: activePackaging?.id ?? null,
             giftNote: giftNote.trim() || null,
@@ -1038,6 +1074,31 @@ export function OutfitStudio({
 
   const handleAddBundleToCart = useCallback(async () => {
     if (orderedSelections.length === 0 || isAddingBundle) return;
+
+    if (!getStoredSession()?.accessToken) {
+      requireStorefrontAuthForService({
+        type: 'ADD_OUTFIT_BUNDLE',
+        items: orderedSelections.map((sel) => ({
+          skuId: sel.skuId,
+          productId: sel.productId,
+          variantId: sel.variantId,
+          slot: sel.slot,
+          qty: sel.qty,
+          fromAiTryon: false,
+        })),
+        packagingOptionId: activePackaging?.id ?? null,
+        giftNote: giftNote.trim() || undefined,
+        productTitle: orderedSelections
+          .map((s) => s.productName)
+          .slice(0, 2)
+          .join(' + '),
+        thumbnailUrl: orderedSelections[0]?.imageUrl || undefined,
+        openCartDrawer: true,
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
 
     // Verify stock availability before starting wrap ritual
     const outOfStockItem = orderedSelections.find((sel) => {
@@ -1118,7 +1179,7 @@ export function OutfitStudio({
       const successMsg =
         effectiveDiscountPct > 0
           ? `Đã thêm bộ ${orderedSelections.length} món vào giỏ kèm ưu đãi Combo -${effectiveDiscountPct}%.`
-          : 'Đã thêm bộ trang phục vào giỏ hàng Atelier.';
+          : 'Đã thêm bộ trang phục vào giỏ hàng TryVibe.';
       setStatusFeedback(successMsg);
       showAtelierToast(successMsg, 'success');
       onOpenBag?.();
@@ -1179,14 +1240,14 @@ export function OutfitStudio({
         <div className={styles.studioGrid}>
           {/* LEFT COLUMN: Luxury Copy, 6 Category Pills, Stylist Harmony Banner, 2-Col 3:4 Cards, Size Profile */}
           <div className="build__left flex flex-col">
-            <p className="eyebrow">XƯỞNG PHỐI ĐỒ CÁ NHÂN · MIX &amp; MATCH</p>
+            <p className="eyebrow">PHÒNG PHỐI ĐỒ MIX &amp; MATCH · TRYVIBE</p>
             <h2
               className="h2 !mt-2.5 !text-[clamp(30px,3.1vw,48px)] !leading-[1.03] text-[#1C1410]"
               style={{ textWrap: 'balance' }}
             >
               Bạn chọn dáng,
               <br />
-              <em>xưởng phối thành bộ.</em>
+              <em>chọn nhanh thành bộ.</em>
             </h2>
 
             {/* 6 Filter Pills */}
@@ -1296,6 +1357,7 @@ export function OutfitStudio({
 
             {/* 2-Column 3:4 Portrait Wardrobe Grid */}
             <ul
+              ref={wardrobeListRef}
               data-lenis-prevent=""
               className={`${styles.wardrobeScroll} mt-3.5 grid max-h-[540px] grid-cols-2 gap-3.5 overflow-y-auto pr-1.5 pb-1`}
             >
@@ -1304,7 +1366,7 @@ export function OutfitStudio({
                   Chưa có thiết kế trong nhóm này — chọn nhóm khác hoặc nhấn TẤT CẢ.
                 </li>
               ) : (
-                visibleProducts.map((product) => {
+                wardrobePagination.pageItems.map((product) => {
                   const slot = inferProductOutfitSlot(product);
                   const selectedInSlot = slots[slot]?.productId === product.id;
                   const activeVarIdx = cardVariantIdxMap[product.id] ?? 0;
@@ -1323,11 +1385,27 @@ export function OutfitStudio({
                   const isHarmonyPick =
                     harmonyMode && !selectedInSlot && harmonyTopIds.has(product.id);
 
+                  const studioDragPayload = {
+                    productId: product.id,
+                    variantId: activeVariant?.id,
+                    slug: product.slug,
+                    name: product.name,
+                    imageUrl: thumbSrc,
+                    colorName: activeVariant?.colorName,
+                    colorHex: activeVariant?.colorHex,
+                    priceVnd: product.minPriceVnd,
+                    garmentCategory: product.tryonGarmentCategory,
+                  };
+
                   return (
                     <li
                       key={product.id}
                       draggable
                       onDragStart={(e) => {
+                        attachTryVibeGarmentDragData(
+                          e.dataTransfer,
+                          studioDragPayload,
+                        );
                         e.dataTransfer.setData('text/plain', product.id);
                         e.dataTransfer.setData(
                           'application/x-atelier-product-id',
@@ -1381,6 +1459,21 @@ export function OutfitStudio({
                           <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-[#1C1410]/85 px-1.5 py-0.5 text-[9px] font-medium text-[#EBCF8F]">
                             ✦ Hợp tông
                           </span>
+                        ) : null}
+
+                        {slot !== OutfitSlot.ACCESSORY && product.isTryonEnabled ? (
+                          <button
+                            type="button"
+                            data-testid={`studio-pip-tryon-${product.slug}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pipMirrorStore.openOrSwapInPip(studioDragPayload);
+                            }}
+                            title="Mở Gương Nổi PiP thử ngay mẫu này"
+                            className="absolute right-2 bottom-2 z-10 cursor-pointer rounded-full border border-[#EBCF8F]/60 bg-[#1C1410]/85 px-2 py-0.5 text-[9.5px] font-medium text-[#EBCF8F] backdrop-blur-xs transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                          >
+                            + Thử Ngay
+                          </button>
                         ) : null}
 
                         {/* Interactive mini color swatch dots at bottom-left */}
@@ -1462,6 +1555,25 @@ export function OutfitStudio({
                 })
               )}
             </ul>
+
+            <PaginationBar
+              page={wardrobePagination.page}
+              totalPages={wardrobePagination.totalPages}
+              totalItems={wardrobePagination.totalItems}
+              pageSize={wardrobePagination.pageSize}
+              pageSizeOptions={[12, 24]}
+              itemLabel="thiết kế"
+              compact
+              ariaLabel="Phân trang tủ đồ Outfit Studio"
+              onPageChange={(nextPage) => {
+                wardrobePagination.setPage(nextPage);
+                wardrobeListRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onPageSizeChange={(nextSize) => {
+                wardrobePagination.setPageSize(nextSize);
+                wardrobeListRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
 
             {/* Bottom-Left ⚯ HỒ SƠ SỐ ĐO Trigger Button */}
             <button
@@ -1575,7 +1687,7 @@ export function OutfitStudio({
                   Chọn thiết kế bên trái hoặc nhấn bộ phối gợi ý trên sân khấu.
                 </p>
                 <p className="mt-1 text-[11.5px] text-[#7A6A5B]">
-                  Phối từ 2 món giảm ngay -5%, từ 3 món nhận ưu đãi -10% Combo Atelier.
+                  Phối từ 2 món giảm ngay -5%, từ 3 món nhận ưu đãi -10% Combo TryVibe.
                 </p>
               </div>
             ) : (

@@ -12,6 +12,7 @@ from app.providers.base import (
     ClothType,
     GarmentCategory,
     LightingPreset,
+    LocalVtonWorkerOfflineError,
     PoseTooCloseError,
     ProviderCapabilities,
     TryOnGenerationRequest,
@@ -22,6 +23,7 @@ from app.providers.base import (
     VTONRequest,
     VTONResult,
     VTONStepCategory,
+    VtonUpstreamBusyError,
     build_english_garment_prompt,
     cloth_type_to_step_category,
     get_provider_display_badge,
@@ -40,7 +42,7 @@ from app.providers.hf_gradio_provider import (
     HuggingFaceGradioVTONProvider,
     HuggingFaceZeroGpuVtonProvider,
 )
-from app.providers.local_gpu_provider import LocalGpuVtonProvider
+from app.providers.local_gpu_provider import LocalGpuVtonProvider, LocalOrRemoteGpuProvider
 from app.providers.mock_provider import (
     MockVTONProvider,
     get_vton_provider,
@@ -83,6 +85,8 @@ __all__ = [
     "HuggingFaceZeroGpuVtonProvider",
     "LightingPreset",
     "LocalGpuVtonProvider",
+    "LocalOrRemoteGpuProvider",
+    "LocalVtonWorkerOfflineError",
     "MockVTONProvider",
     "PHOTOMETRIC_INPAINT_BADGE",
     "POSE_WARP_BADGE",
@@ -101,6 +105,7 @@ __all__ = [
     "VTONRequest",
     "VTONResult",
     "VTONStepCategory",
+    "VtonUpstreamBusyError",
     "build_english_garment_prompt",
     "cloth_type_to_step_category",
     "composite_garment_studio_white",

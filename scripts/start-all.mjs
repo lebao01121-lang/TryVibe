@@ -3,14 +3,14 @@
  * Full 14-Process Stack Launcher (`pnpm start:all`)
  * fashion-atelier-ai-platform (v3.0)
  *
- * 1. Cleans stale Node/Python processes occupying ports 3000..3002 & 4000..4010.
+ * 1. Cleans stale Node/Python processes occupying ports 3000..3001 & 4000..4010.
  * 2. Ensures infrastructure is online (starts `scripts/local-infra-dev.mjs` if Docker offline).
  * 3. Launches ALL 14 built apps/services with color-coded log prefixes:
  *      - 8 DDD Microservices (:4001..:4008)
  *      - Python FastAPI AI Virtual Try-On (:4009)
  *      - Admin/Customer 8-Layer MCP Copilot (:4010)
  *      - Fashion BFF + Socket.io (:4000)
- *      - 3 Next.js 15 Portals (storefront:3000, admin-portal:3001, partner-portal:3002)
+ *      - 2 Next.js 15 Portals (storefront:3000, admin-portal:3001)
  * 4. Polls `/ready` across all 11 backend services + HTTP 200 on all 3 portals, prints Ready Banner,
  *    and traps SIGINT/SIGTERM for zero-stray-port teardown.
  */
@@ -150,9 +150,9 @@ async function main() {
     ...projectStorageEnv,
     NODE_ENV: 'development',
   };
-  const managedPorts = [3000, 3001, 3002, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010];
+  const managedPorts = [3000, 3001, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010];
 
-  console.log('[START-ALL] Cleaning any stale processes on ports 3000..3002 and 4000..4010 ...');
+  console.log('[START-ALL] Cleaning any stale processes on ports 3000..3001 and 4000..4010 ...');
   cleanStalePorts(managedPorts);
 
   const infraHandle = await startLocalInfraIfNeeded(envVars);
@@ -194,13 +194,6 @@ async function main() {
       readyUrl: 'http://127.0.0.1:3001/',
       env: { PORT: '3001', NEXT_PUBLIC_BFF_URL: 'http://localhost:4000' },
     },
-    {
-      name: 'partner:3002',
-      cmd: nextBin,
-      args: IS_WIN ? ['/d', '/c', 'pnpm', '--filter', '@atelier/partner-portal', 'start'] : ['--filter', '@atelier/partner-portal', 'start'],
-      readyUrl: 'http://127.0.0.1:3002/',
-      env: { PORT: '3002', NEXT_PUBLIC_BFF_URL: 'http://localhost:4000' },
-    },
   ];
 
   const children = [];
@@ -209,7 +202,7 @@ async function main() {
   async function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`\n[START-ALL] Received ${signal} — stopping all 14 processes and local infra...`);
+    console.log(`\n[START-ALL] Received ${signal} — stopping all 13 processes and local infra...`);
     for (const c of children) killTree(c);
     await infraHandle.stop();
     console.log('[START-ALL] Clean shutdown complete.');
@@ -257,11 +250,10 @@ async function main() {
   }
 
   console.log('\n========================================================================');
-  console.log(` ALL 14 SERVICES & PORTALS ONLINE! (INFRA_MODE=${infraHandle.infraMode})`);
+  console.log(` ALL 13 SERVICES & 2 PORTALS ONLINE! (INFRA_MODE=${infraHandle.infraMode})`);
   console.log('------------------------------------------------------------------------');
   console.log('  Storefront Editorial : http://localhost:3000');
-  console.log('  Admin Backoffice     : http://localhost:3001  (lebao01121@gmail.com / Atelier@2026!)');
-  console.log('  Partner B2B Portal   : http://localhost:3002  (supplier-a@atelier.local / Atelier@2026!)');
+  console.log('  Admin Backoffice     : http://localhost:3001  (lebao01121@gmail.com)');
   console.log('  Fashion BFF + WS     : http://localhost:4000');
   console.log('  Mailpit 2FA Inbox    : http://localhost:8025');
   console.log('  RabbitMQ DLQ Mgmt    : http://localhost:15672 (atelier_mq / Atelier_Mq2026!)');

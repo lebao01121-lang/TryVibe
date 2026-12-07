@@ -4,6 +4,9 @@ import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability
 import type { NextFunction, Request, Response } from 'express';
 import { BffRedisService } from '../common/redis.service';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import { extractTrustedClientIp, isLoadTestBypassAllowed } from './client-ip';
+
+const SEASON_AI_RESTYLE_PATH_RE = /^\/bff\/v1\/(?:storefront\/)?seasons\/[^/]+\/ai-restyle$/;
 
 interface RateLimitRule {
   bucket: string;
@@ -24,6 +27,39 @@ const RATE_LIMIT_RULES: readonly RateLimitRule[] = [
         pathname === '/bff/v1/storefront/auth/login'),
   },
   {
+    bucket: 'auth_register',
+    limit: 10,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' &&
+      (pathname === '/api/v1/auth/register' ||
+        pathname === '/bff/v1/auth/register' ||
+        pathname === '/bff/v1/storefront/auth/register'),
+  },
+  {
+    bucket: 'auth_reset_password',
+    limit: 10,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' &&
+      (pathname === '/api/v1/auth/reset-password' ||
+        pathname === '/bff/v1/auth/reset-password' ||
+        pathname === '/bff/v1/storefront/auth/reset-password' ||
+        pathname === '/api/v1/auth/forgot-password' ||
+        pathname === '/bff/v1/auth/forgot-password' ||
+        pathname === '/bff/v1/storefront/auth/forgot-password'),
+  },
+  {
+    bucket: 'auth_oauth_exchange',
+    limit: 20,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' &&
+      (pathname === '/api/v1/auth/oauth/exchange' ||
+        pathname === '/bff/v1/auth/oauth/exchange' ||
+        pathname === '/bff/v1/storefront/auth/oauth/exchange'),
+  },
+  {
     bucket: 'auth_2fa',
     limit: 20,
     windowSeconds: 60,
@@ -32,6 +68,13 @@ const RATE_LIMIT_RULES: readonly RateLimitRule[] = [
       (pathname.startsWith('/api/v1/auth/2fa/') ||
         pathname.startsWith('/bff/v1/auth/2fa/') ||
         pathname.startsWith('/bff/v1/storefront/auth/2fa/')),
+  },
+  {
+    bucket: 'ai_season_restyle',
+    limit: 15,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' && SEASON_AI_RESTYLE_PATH_RE.test(pathname),
   },
   {
     bucket: 'tryon_sessions',
@@ -54,6 +97,40 @@ const RATE_LIMIT_RULES: readonly RateLimitRule[] = [
     matches: (method, pathname) =>
       method === 'POST' && pathname === '/bff/v1/storefront/orders',
   },
+  {
+    bucket: 'public_order_lookup',
+    limit: 30,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      (method === 'GET' || method === 'POST') &&
+      (pathname === '/bff/v1/storefront/orders/lookup' ||
+        pathname.startsWith('/bff/v1/storefront/orders/lookup/')),
+  },
+  {
+    bucket: 'public_receipt_verify',
+    limit: 60,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'GET' && pathname.startsWith('/bff/v1/storefront/receipts/verify/'),
+  },
+  {
+    bucket: 'public_growth_alerts_newsletter',
+    limit: 30,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' &&
+      (pathname === '/bff/v1/storefront/newsletter' ||
+        pathname === '/bff/v1/storefront/alerts/back-in-stock'),
+  },
+  {
+    bucket: 'public_growth_telemetry',
+    limit: 120,
+    windowSeconds: 60,
+    matches: (method, pathname) =>
+      method === 'POST' &&
+      (pathname === '/bff/v1/storefront/attribution/track' ||
+        pathname === '/bff/v1/storefront/events/pixel'),
+  },
 ];
 
 @Injectable()
@@ -75,9 +152,9 @@ export class TieredRateLimitMiddleware implements NestMiddleware {
       return;
     }
 
-    // Allow explicit dev/load-test bypass ONLY outside production
+    // Allow explicit load-test bypass ONLY in NODE_ENV=test or explicit ALLOW_LOAD_TEST_BYPASS=true in non-prod
     const bypassHeader = req.headers['x-load-test-bypass'];
-    if (this.config.nodeEnv !== 'production' && bypassHeader === '1') {
+    if (isLoadTestBypassAllowed(this.config) && bypassHeader === '1') {
       res.setHeader('X-RateLimit-Limit', String(rule.limit));
       res.setHeader('X-RateLimit-Remaining', String(rule.limit));
       next();
@@ -167,11 +244,7 @@ export class TieredRateLimitMiddleware implements NestMiddleware {
     return { count: active.length, retryAfterSeconds };
   }
 
-  private extractClientIp(req: Request): string {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
-      return forwarded.split(',')[0]?.trim() || req.ip || '127.0.0.1';
-    }
-    return req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  extractClientIp(req: Request): string {
+    return extractTrustedClientIp(req, this.config.trustProxyCidrs);
   }
 }

@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
   createIsolatedPgClient,
+  ensureOutboxAndProcessedEventsSchema,
   type AtelierDbClient,
   type AtelierDbExecutor,
   type AtelierDbMode,
@@ -86,6 +87,7 @@ export class NotifyDbService implements OnModuleInit, OnModuleDestroy {
 
     const schemaSql = this.resolveSchemaSql();
     await client.exec(schemaSql);
+    await ensureOutboxAndProcessedEventsSchema(client);
 
     this.client = client;
     this.logger.info(

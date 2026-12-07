@@ -11,6 +11,12 @@ export interface SavedTryOnLook {
   resultDataUrl: string;
   createdAt: number;
   garmentSummary: string;
+  expiresAt?: number;
+  source?: 'live_video' | 'static_tryon';
+  productId?: string;
+  variantId?: string;
+  skuId?: string;
+  slug?: string;
 }
 
 export interface CompactCompareBarProps {
@@ -23,6 +29,8 @@ export interface CompactCompareBarProps {
   onRetakePhoto: () => void;
   onDownloadResult: () => void;
   canDownload: boolean;
+  /** Optional direct conversion CTA inside side-by-side comparison modal */
+  onAddLookToCart?: (look: SavedTryOnLook) => void;
 }
 
 const MAX_COMPARE_SLOTS = 3;
@@ -41,6 +49,7 @@ export function CompactCompareBar({
   onRetakePhoto,
   onDownloadResult,
   canDownload,
+  onAddLookToCart,
 }: CompactCompareBarProps) {
   const [compareOpen, setCompareOpen] = useState(false);
   const [leftCompareId, setLeftCompareId] = useState<string | null>(null);
@@ -201,6 +210,11 @@ export function CompactCompareBar({
                     alt={look.title}
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                   />
+                  {look.source === 'live_video' ? (
+                    <span className="pointer-events-none absolute top-0.5 left-0.5 rounded bg-[#1C1410]/88 px-1 py-[1px] font-mono text-[7px] font-semibold tracking-wider uppercase text-[#EBCF8F]">
+                      LIVE
+                    </span>
+                  ) : null}
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#140E0B]/95 to-transparent px-1 pt-2 pb-0.5 text-left font-mono text-[8px] text-[#EBCF8F]">
                     0{idx + 1}
                   </span>
@@ -242,7 +256,7 @@ export function CompactCompareBar({
             <div className="flex items-center justify-between gap-3 border-b border-[#B08A4A]/25 bg-[#18110D] px-5 py-3.5">
               <div>
                 <p className="text-[10px] font-medium tracking-[0.22em] uppercase text-[#EBCF8F]">
-                  Đối Chiếu Trực Tiếp · Atelier Compare
+                  Đối Chiếu Trực Tiếp · TryVibe AI
                 </p>
                 <h3 className="mt-0.5 font-editorial text-xl text-[#FBF7EF]">
                   So sánh 2 bộ trang phục đã lưu
@@ -334,20 +348,46 @@ export function CompactCompareBar({
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <span className="font-mono text-xs font-semibold text-[#EBCF8F]">
                         {FORMAT_VND(look.priceVnd)}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectLook(look);
-                          setCompareOpen(false);
-                        }}
-                        className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-3 py-1 text-[10px] font-semibold tracking-[0.08em] uppercase text-[#1C1410] transition-all hover:brightness-105"
-                      >
-                        Chọn bộ này
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectLook(look);
+                            setCompareOpen(false);
+                          }}
+                          className="cursor-pointer rounded-full border border-[#EBCF8F]/50 bg-[#261B15] px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#33241B]"
+                        >
+                          Xem Size
+                        </button>
+                        {onAddLookToCart ? (
+                          <button
+                            type="button"
+                            data-testid={`compare-add-to-cart-${testId}`}
+                            onClick={() => {
+                              onAddLookToCart(look);
+                              setCompareOpen(false);
+                            }}
+                            className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-3 py-1 text-[10px] font-semibold tracking-[0.06em] uppercase text-[#1C1410] transition-all hover:brightness-105"
+                          >
+                            Thêm vào giỏ
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectLook(look);
+                              setCompareOpen(false);
+                            }}
+                            className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-3 py-1 text-[10px] font-semibold tracking-[0.08em] uppercase text-[#1C1410] transition-all hover:brightness-105"
+                          >
+                            Chọn bộ này
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>

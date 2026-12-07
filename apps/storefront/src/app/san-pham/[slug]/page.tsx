@@ -1,8 +1,10 @@
 import type { Metadata } from 'next';
+import { notFound } from 'next/navigation';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import { ProductDetailClient } from '@/components/ProductDetailClient';
-import { fetchPdpCompositeBySlug, getSiteBaseUrl } from '@/lib/bootstrap';
+import { fetchActiveFlashSales, fetchPdpCompositeBySlug, getSiteBaseUrl } from '@/lib/bootstrap';
 import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
+import { buildBreadcrumbListJsonLd, serializeSafeJsonLd } from '@/lib/seo-jsonld';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,44 +17,59 @@ export async function generateMetadata({
   params,
 }: ProductDetailPageProps): Promise<Metadata> {
   const { slug } = await params;
-  const { product } = await fetchPdpCompositeBySlug(slug);
+  const composite = await fetchPdpCompositeBySlug(slug);
+  if (!composite) {
+    return {
+      title: 'Không tìm thấy sản phẩm | TryVibe Fashion Store',
+      description:
+        'Thiết kế bạn đang tìm kiếm không tồn tại hoặc đã ngừng phát hành tại TryVibe Fashion Store.',
+      robots: { index: false, follow: false },
+    };
+  }
+  const { product } = composite;
   const siteUrl = getSiteBaseUrl();
   const canonicalUrl = `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}`;
   const ogImageUrl = `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}/opengraph-image`;
 
-  const description = [
-    product.subtitle || product.description || product.fabricComposition,
-    `Giá từ ${FORMAT_VND(product.minPriceVnd)}.`,
-    'Đổi size 7–14 ngày và hỗ trợ ướm thử dáng thực tế bằng AI tại TryVibe Fashion Atelier.',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const description =
+    product.seoDescription ||
+    [
+      product.subtitle || product.description || product.fabricComposition,
+      `Giá từ ${FORMAT_VND(product.minPriceVnd)}.`,
+      'Sẵn size XS–XL, đổi size miễn phí 14 ngày và hỗ trợ ướm thử dáng thực tế bằng AI tại TryVibe.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+  const pageTitle =
+    product.seoTitle ||
+    `${product.name} · ${product.categoryName} | TryVibe Fashion Store`;
 
   return {
-    title: `${product.name} · ${product.categoryName} | TryVibe Fashion Atelier`,
+    title: pageTitle,
     description,
     alternates: {
       canonical: canonicalUrl,
     },
     openGraph: {
-      title: `${product.name} | TryVibe Fashion Atelier`,
+      title: `${product.name} | TryVibe Fashion Store`,
       description,
       url: canonicalUrl,
       type: 'website',
       locale: 'vi_VN',
-      siteName: 'TryVibe Fashion Atelier',
+      siteName: 'TryVibe Fashion Store',
       images: [
         {
           url: ogImageUrl,
           width: 1200,
           height: 630,
-          alt: `${product.name} — TryVibe Fashion Atelier`,
+          alt: `${product.name} — TryVibe Fashion Store`,
         },
       ],
     },
     twitter: {
       card: 'summary_large_image',
-      title: `${product.name} | TryVibe Fashion Atelier`,
+      title: `${product.name} | TryVibe Fashion Store`,
       description,
       images: [ogImageUrl],
     },
@@ -65,8 +82,14 @@ export default async function ProductDetailPage({
 }: ProductDetailPageProps) {
   const { slug } = await params;
   const query = await searchParams;
-  const { product, fitStats, reviews, reviewsDegraded } =
-    await fetchPdpCompositeBySlug(slug);
+  const [composite, activeFlashSales] = await Promise.all([
+    fetchPdpCompositeBySlug(slug),
+    fetchActiveFlashSales().catch(() => []),
+  ]);
+  if (!composite) {
+    notFound();
+  }
+  const { product, fitStats, reviews, reviewsDegraded } = composite;
   const { lookbookUrl, flatUrl } = getPrimaryVariantImage(product, 0);
   const siteUrl = getSiteBaseUrl();
   const canonicalUrl = `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}`;
@@ -103,7 +126,7 @@ export default async function ProductDetailPage({
           : 'https://schema.org/InStock',
       seller: {
         '@type': 'Organization',
-        name: 'TryVibe Fashion Atelier',
+        name: 'TryVibe Fashion Store',
       },
     },
   };
@@ -147,7 +170,20 @@ export default async function ProductDetailPage({
     }));
   }
 
-  const safeJsonLd = JSON.stringify(productJsonLd).replace(/</g, '\\u003c');
+  const breadcrumbJsonLd = buildBreadcrumbListJsonLd(siteUrl, [
+    { name: 'Trang chủ', path: '/' },
+    { name: 'Bộ sưu tập', path: '/bo-suu-tap' },
+    {
+      name: product.categoryName,
+      path: `/bo-suu-tap/${encodeURIComponent(product.categorySlug)}`,
+    },
+    {
+      name: product.name,
+      path: `/san-pham/${encodeURIComponent(product.slug)}`,
+    },
+  ]);
+
+  const safeJsonLd = serializeSafeJsonLd([productJsonLd, breadcrumbJsonLd]);
 
   return (
     <InnerPageFrame>
@@ -159,6 +195,7 @@ export default async function ProductDetailPage({
         product={product}
         initialFitStats={fitStats}
         initialReviews={reviews}
+        initialFlashSales={activeFlashSales}
         reviewsDegraded={reviewsDegraded}
         initialOpenTryOn={query.tryon === '1'}
       />

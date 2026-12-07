@@ -14,12 +14,22 @@ import {
   StretchLevel,
   TryOnGarmentCategory,
   TryOnMode,
+  TryOnProviderTier,
   TryOnSource,
+  requiresFullBodyFraming,
   type CartDto,
   type CartItemDto,
+  type CatalogSuggestionItem,
+  type ParsedGarmentLayer,
   type ProductSpuDto,
+  type StorefrontBrandLineDetailDto,
+  type TryOnCapabilitiesDTO,
+  type TryOnLineContext,
+  type TryOnMultiLayerScanResponse,
   type TryOnPoseLandmarks,
   type TryOnUploadUrlResponse,
+  type TryOnVisionInspectResponse,
+  type TryOnVisionSynthesisHints,
 } from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
@@ -42,50 +52,82 @@ import {
   type ExtendedSizeRecommendResponse,
   type SharedBodyProfileV1,
 } from '@/components/AnatomicalFitVisualizer';
+import { PaginationBar } from '@/components/PaginationBar';
+import { usePagination } from '@/hooks/usePagination';
 import { showAtelierToast } from '@/components/AtelierToastProvider';
 import {
   saveStudioSizeProfile,
   type StudioSizeProfile,
 } from '@/features/outfit-studio/SizeGuideModal';
-import { apiFetch, getStoredSession } from '@/lib/api-client';
+import { apiFetch, clearStoredSession, getStoredSession } from '@/lib/api-client';
 import {
-  FALLBACK_PRODUCTS,
-  FORMAT_VND,
-  getPrimaryVariantImage,
-} from '@/lib/catalog-data';
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
 import { getOrCreateGuestSessionId } from '@/lib/guest-session';
 import {
   emitCartUpdated,
   loadActiveStudioOutfitSnapshot,
-  loadCachedCartSnapshot,
-  saveCachedCartSnapshot,
   type ActiveStudioOutfitSnapshot,
   type TryOnGarmentRef,
 } from '@/lib/storefront-actions';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
+import { CameraGarmentScannerOverlay } from './CameraGarmentScannerOverlay';
 import { CompactCompareBar, type SavedTryOnLook } from './CompactCompareBar';
-import { OpticalTryOnScan } from './OpticalTryOnScan';
+import { LiveVideoMirrorSlot } from './LiveVideoMirrorSlot';
+import {
+  cleanAndNormalizeCustomGarmentImage,
+  extractDroppedOrPastedImageSource,
+  isCustomGarmentProductId,
+} from './lib/outfitCollage';
+import { MirrorGarmentDropZone } from './MirrorGarmentDropZone';
+import { OpticalBlurVeil } from './OpticalBlurVeil';
 import { PhotoUploadGate } from './PhotoUploadGate';
 import { SmartMirrorCamera } from './SmartMirrorCamera';
 import styles from './tryon-modal.module.css';
 import {
-  QUICK_TRYON_MODELS,
+  LIGHTING_PRESET_CSS_FILTER,
+  attachTryVibeGarmentDragData,
   computeTryOnCacheKey,
-  loadQuickModelAsSessionFrame,
+  inspectTryOnVision,
+  mapMultiLayerScanToGarmentPayloads,
+  parseTryVibeGarmentDragData,
+  pipMirrorStore,
+  prepareVisionDataUrlFromCustomInput,
+  prepareVisionDataUrlFromImageSource,
+  requestOfflineMotionReel,
+  scanMultiLayerGarmentSet,
   sessionPersonStore,
   synthesizeTryOn,
+  type GarmentSleeveStyle,
   type LightingPresetId,
-  type QuickTryOnModelPreset,
+  type MotionReelClothType,
+  type MotionReelPreset,
+  type MotionReelResponse,
+  type NormalizedGarmentBounds,
   type SessionPersonFrame,
+  type TryOnDragGarmentPayload,
   type TryOnGarmentSlot,
   type TryOnSynthesisGarmentInput,
   type TryOnSynthesisResult,
 } from './vton';
 import {
-  ATELIER_PHOM_BADGE,
+  BFF_OFFLINE_BADGE,
+  BFF_OFFLINE_GUIDANCE,
+  GENERATIVE_VTON_BADGE,
   INSTANT_CACHE_BADGE,
+  LOCAL_WORKER_OFFLINE_BADGE,
+  LOCAL_WORKER_OFFLINE_GUIDANCE,
+  TryOnSynthesisError,
+  fetchTryOnCapabilities,
+  getCachedTryOnCapabilities,
+  getTryOnBffReachability,
   isAbortError,
+  isNetworkUnreachableError,
+  markTryOnBffReachability,
   resolveProviderBadge,
+  type TryOnBffReachability,
 } from './vton/tryOnSynthesisClient';
 import type {
   NormalizedPoseLandmark,
@@ -98,18 +140,20 @@ export type { TryOnGarmentRef };
 export interface VirtualTryOnModalProps {
   open: boolean;
   onClose?: () => void;
+  onMinimizeToPip?: () => void;
   initialMode?: TryOnMode;
   initialUpper?: TryOnGarmentRef | ProductSpuDto | null;
   initialLower?: TryOnGarmentRef | ProductSpuDto | null;
   initialOnePiece?: TryOnGarmentRef | ProductSpuDto | null;
   initialOuterwear?: TryOnGarmentRef | ProductSpuDto | null;
+  lineContext?: TryOnLineContext | null;
   products: ProductSpuDto[];
   onAddedToBag?: (cart?: CartDto) => void;
   embedded?: boolean;
 }
 
-type TryOnEngineMode = 'ar_mirror' | 'server_vton';
-type InputTabId = 'camera' | 'upload' | 'presets';
+type TryOnEngineMode = 'ar_mirror' | 'server_vton' | 'live_webrtc';
+type InputTabId = 'camera' | 'upload';
 type WardrobeSourceTab = 'cart' | 'studio' | 'catalog';
 
 interface TryOnQuotaSnapshot {
@@ -121,6 +165,34 @@ interface TryOnQuotaSnapshot {
   backend?: string;
 }
 
+interface ServerPosePoint {
+  x: number;
+  y: number;
+  visibility?: number;
+}
+
+interface IndexedPoseLandmark {
+  index: number;
+  x: number;
+  y: number;
+  z: number;
+  visibility: number;
+}
+
+interface ExtendedServerPoseLandmarks extends TryOnPoseLandmarks {
+  mouthLeft?: ServerPosePoint;
+  mouthRight?: ServerPosePoint;
+  leftElbow?: ServerPosePoint;
+  rightElbow?: ServerPosePoint;
+  leftWrist?: ServerPosePoint;
+  rightWrist?: ServerPosePoint;
+  leftKnee?: ServerPosePoint;
+  rightKnee?: ServerPosePoint;
+  leftAnkle?: ServerPosePoint;
+  rightAnkle?: ServerPosePoint;
+  landmarks?: IndexedPoseLandmark[];
+}
+
 interface ServerVtonPortraitDraft {
   label: string;
   previewDataUrl: string;
@@ -129,7 +201,8 @@ interface ServerVtonPortraitDraft {
   sha256Hash: string;
   fileHeaderBase64: string;
   source: TryOnSource;
-  poseLandmarks?: TryOnPoseLandmarks | null;
+  poseLandmarks?: ExtendedServerPoseLandmarks | null;
+  rawPoseLandmarks?: NormalizedPoseLandmark[] | null;
   uploadedTempImageId?: string;
   uploadedObjectKey?: string;
   uploadedPurgeAtMs?: number;
@@ -155,9 +228,18 @@ interface ServerVtonErrorBanner {
   remainingQuota: number | null;
 }
 
+interface SynthesisErrorState {
+  code: string;
+  message: string;
+  statusCode?: number;
+  isNetworkUnreachable: boolean;
+  isLocalWorkerOffline: boolean;
+  quotaRefunded: boolean;
+}
+
 const MAX_SERVER_VTON_BYTES = 10 * 1024 * 1024;
 const SERVER_VTON_POLL_INTERVAL_MS = 1200;
-const SERVER_VTON_TIMEOUT_MS = 55_000;
+const SERVER_VTON_TIMEOUT_MS = 100_000;
 const SERVER_VTON_DEFAULT_TTL_SEC = 900;
 
 function detectImageMimeFromBytes(
@@ -242,12 +324,27 @@ async function computeSha256HexFromBytes(bytes: Uint8Array): Promise<string> {
   return (chunk + chunk + chunk + chunk).slice(0, 64);
 }
 
+function serializeFullPoseLandmarks(
+  landmarks?: NormalizedPoseLandmark[] | null,
+): IndexedPoseLandmark[] | undefined {
+  if (!landmarks || landmarks.length === 0) return undefined;
+  const clamp01 = (v: number) =>
+    Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.5;
+  return landmarks.map((pt, index) => ({
+    index,
+    x: clamp01(pt.x),
+    y: clamp01(pt.y),
+    z: Number.isFinite(pt.z) ? pt.z : 0,
+    visibility: clamp01(pt.visibility ?? 0),
+  }));
+}
+
 function toServerPoseLandmarks(
   landmarks?: NormalizedPoseLandmark[],
-): TryOnPoseLandmarks | null {
+): ExtendedServerPoseLandmarks | null {
   if (!landmarks || landmarks.length < 25) return null;
   const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-  const mapPoint = (idx: number) => {
+  const mapPoint = (idx: number): ServerPosePoint | undefined => {
     const pt = landmarks[idx];
     if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
       return undefined;
@@ -259,17 +356,53 @@ function toServerPoseLandmarks(
     };
   };
   const nose = mapPoint(0);
+  const mouthLeft = mapPoint(9);
+  const mouthRight = mapPoint(10);
   const leftShoulder = mapPoint(11);
   const rightShoulder = mapPoint(12);
+  const leftElbow = mapPoint(13);
+  const rightElbow = mapPoint(14);
+  const leftWrist = mapPoint(15);
+  const rightWrist = mapPoint(16);
   const leftHip = mapPoint(23);
   const rightHip = mapPoint(24);
+  const leftKnee = mapPoint(25);
+  const rightKnee = mapPoint(26);
+  const leftAnkle = mapPoint(27);
+  const rightAnkle = mapPoint(28);
   if (!nose && !leftShoulder && !rightShoulder) return null;
+
+  let chinY: number | undefined;
+  if (nose && mouthLeft && mouthRight) {
+    const mouthY = (mouthLeft.y + mouthRight.y) * 0.5;
+    const rawChin = mouthY + Math.max(0.015, (mouthY - nose.y) * 1.1);
+    const shMidY =
+      leftShoulder && rightShoulder
+        ? (leftShoulder.y + rightShoulder.y) * 0.5
+        : 1;
+    chinY = clamp01(Math.min(rawChin, shMidY - 0.01));
+  }
+
+  const indexedLandmarks = serializeFullPoseLandmarks(landmarks);
+
   return {
     ...(nose ? { nose } : {}),
+    ...(mouthLeft ? { mouthLeft } : {}),
+    ...(mouthRight ? { mouthRight } : {}),
     ...(leftShoulder ? { leftShoulder } : {}),
     ...(rightShoulder ? { rightShoulder } : {}),
+    ...(leftElbow ? { leftElbow } : {}),
+    ...(rightElbow ? { rightElbow } : {}),
+    ...(leftWrist ? { leftWrist } : {}),
+    ...(rightWrist ? { rightWrist } : {}),
     ...(leftHip ? { leftHip } : {}),
     ...(rightHip ? { rightHip } : {}),
+    ...(leftKnee ? { leftKnee } : {}),
+    ...(rightKnee ? { rightKnee } : {}),
+    ...(leftAnkle ? { leftAnkle } : {}),
+    ...(rightAnkle ? { rightAnkle } : {}),
+    ...(typeof chinY === 'number' ? { chinY } : {}),
+    ...(indexedLandmarks ? { landmarks: indexedLandmarks } : {}),
   };
 }
 
@@ -408,12 +541,6 @@ const INPUT_TABS: ReadonlyArray<{
     shortLabel: 'Tải Ảnh',
     testId: 'tryon-tab-upload',
   },
-  {
-    id: 'presets',
-    label: 'Dáng Mẫu Thử Nhanh',
-    shortLabel: 'Dáng Mẫu',
-    testId: 'tryon-tab-presets',
-  },
 ];
 
 const CATEGORY_FILTER_OPTIONS: ReadonlyArray<{
@@ -426,6 +553,57 @@ const CATEGORY_FILTER_OPTIONS: ReadonlyArray<{
   { id: 'onePiece', label: 'Đầm' },
   { id: 'outerwear', label: 'Áo khoác' },
 ];
+
+const MOTION_REEL_PRESETS: ReadonlyArray<{
+  id: MotionReelPreset;
+  label: string;
+  testId: string;
+}> = [
+  {
+    id: 'editorial_sway',
+    label: 'Lụa bay nhẹ',
+    testId: 'tryon-motion-preset-editorial-sway',
+  },
+  {
+    id: 'runway_zoom',
+    label: 'Runway 2.5D',
+    testId: 'tryon-motion-preset-runway-zoom',
+  },
+  {
+    id: 'gentle_breeze',
+    label: 'Gió nhẹ',
+    testId: 'tryon-motion-preset-gentle-breeze',
+  },
+];
+
+function resolveMotionReelClothType(
+  focusedSpec: ActiveGarmentSpec | null | undefined,
+  activeSpecs: ReadonlyArray<ActiveGarmentSpec>,
+): MotionReelClothType {
+  const target = focusedSpec ?? activeSpecs[0];
+  if (!target) return 'upper';
+  const text =
+    `${target.product.categorySlug ?? ''} ${target.product.categoryName ?? ''} ${target.slug} ${target.name}`.toLowerCase();
+  if (text.includes('ao-dai') || text.includes('áo dài')) {
+    return 'ao_dai';
+  }
+  if (
+    target.slot === 'onePiece' ||
+    target.product.tryonGarmentCategory === TryOnGarmentCategory.OVERALL
+  ) {
+    return 'overall';
+  }
+  if (target.slot === 'outerwear') {
+    return 'outerwear';
+  }
+  if (
+    target.slot === 'lower' ||
+    target.product.tryonGarmentCategory === TryOnGarmentCategory.LOWER
+  ) {
+    return 'lower';
+  }
+  return 'upper';
+}
 
 function getGuestHeader(): Record<string, string> {
   if (typeof window === 'undefined') return {};
@@ -539,6 +717,32 @@ function resolveVariantIdxFromRef(
   return 0;
 }
 
+function serializeGarmentRef(
+  ref: TryOnGarmentRef | ProductSpuDto | null | undefined,
+): string {
+  if (!ref) return '';
+  if ('id' in ref && 'variants' in ref) {
+    return `spu:${ref.id}:${ref.slug}`;
+  }
+  return `ref:${ref.productId ?? ''}:${ref.slug ?? ''}:${ref.variantId ?? ''}:${ref.skuId ?? ''}`;
+}
+
+function isSameActiveSlots(a: ActiveSlots, b: ActiveSlots): boolean {
+  for (const slot of SLOT_ORDER) {
+    const selA = a[slot];
+    const selB = b[slot];
+    if (!selA && !selB) continue;
+    if (!selA || !selB) return false;
+    if (
+      selA.productId !== selB.productId ||
+      selA.variantIdx !== selB.variantIdx
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function synthesizeProductFromCartItem(item: CartItemDto): ProductSpuDto {
   const slot = item.slot;
   const tryonCat =
@@ -625,6 +829,108 @@ function synthesizeProductFromCartItem(item: CartItemDto): ProductSpuDto {
   };
 }
 
+function synthesizeCustomGarmentProduct(
+  payload: TryOnDragGarmentPayload,
+): ProductSpuDto {
+  const slot: TryOnGarmentSlot = payload.slot ?? 'upper';
+  const tryonCat =
+    payload.garmentCategory ??
+    (slot === 'onePiece'
+      ? TryOnGarmentCategory.OVERALL
+      : slot === 'lower'
+        ? TryOnGarmentCategory.LOWER
+        : TryOnGarmentCategory.UPPER);
+  const img = payload.imageUrl || null;
+  const now = new Date().toISOString();
+  const variantId = payload.variantId ?? `${payload.productId}-v1`;
+  const slug =
+    payload.slug ??
+    payload.productId.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+
+  return {
+    id: payload.productId,
+    categoryId: 'cat-custom-tryon',
+    categorySlug:
+      slot === 'outerwear'
+        ? 'ao-khoac'
+        : slot === 'lower'
+          ? 'quan-chan-vay'
+          : slot === 'onePiece'
+            ? 'dam-du-tiec'
+            : 'ao-so-mi',
+    categoryName: 'Ảnh trang phục tùy chọn',
+    slug,
+    name: payload.name,
+    subtitle: 'Ảnh trang phục bên ngoài · Đã chuẩn hóa Studio',
+    brandName: 'TryVibe Custom Mirror',
+    description: payload.name,
+    fabricComposition: 'Ảnh tham chiếu trực tiếp',
+    fitType: FitType.REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: '200gsm',
+    gender: Gender.WOMEN,
+    isTryonEnabled: true,
+    tryonGarmentCategory: tryonCat,
+    tryonFlatAssetUrl: img,
+    fitCalibrationNote: null,
+    minPriceVnd: payload.priceVnd ?? 0,
+    stockStatusSummary: StockStatusSummary.IN_STOCK,
+    status: ProductStatus.PUBLISHED,
+    sizeChartId: null,
+    sizeChart: null,
+    occasionSlugs: [],
+    seasonSlugs: [],
+    variants: [
+      {
+        id: variantId,
+        productId: payload.productId,
+        colorName: payload.colorName ?? 'Ảnh tùy chọn',
+        colorHex: payload.colorHex ?? '#EBCF8F',
+        lookbookMainUrl: payload.garmentStudioDataUrl ?? img,
+        rackFrontAssetId: null,
+        rackBackAssetId: null,
+        rackFrontUrl: payload.garmentRgbaDataUrl ?? img,
+        rackBackUrl: null,
+        studioLayerAssetId: null,
+        studioLayerUrl: payload.garmentStudioDataUrl ?? img,
+        tryonFlatPreviewUrl: payload.garmentRgbaDataUrl ?? img,
+        layerSpecJsonb: null,
+        skus: CANONICAL_SIZES.map((code) => ({
+          id: `${variantId}-${code}`,
+          variantId,
+          skuCode: `${slug}-${code}`,
+          sizeCode: code as SizeCode,
+          basePriceVnd: payload.priceVnd ?? 0,
+          salePriceVnd: payload.priceVnd ?? 0,
+          weightGrams: 300,
+          inStock: true,
+          isReturnable: true,
+        })),
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function hasDistinctExternalStaticVtonEngine(
+  capabilities: TryOnCapabilitiesDTO | null,
+): boolean {
+  if (!capabilities) return false;
+  const providers = capabilities.activeProviders ?? [];
+  const hasExternalCloudStatic = providers.some((providerName) => {
+    const normalized = providerName.trim().toLowerCase();
+    return (
+      normalized === 'fashn_vton' ||
+      normalized === 'fal_catvton' ||
+      normalized === 'hf_zerogpu' ||
+      normalized === 'fashn' ||
+      normalized === 'hf_gradio'
+    );
+  });
+  return hasExternalCloudStatic && Boolean(capabilities.localWorkerOnline);
+}
+
 function buildActiveGarmentSpec(
   slot: TryOnGarmentSlot,
   product: ProductSpuDto,
@@ -665,79 +971,8 @@ function buildActiveGarmentSpec(
   };
 }
 
-function buildLocalFallbackCart(
-  previous: CartDto | null,
-  itemsToAdd: ActiveGarmentSpec[],
-  selectedSizeCode: string,
-): CartDto {
-  const existingItems = previous?.items ? [...previous.items] : [];
-  const bundleGroupId =
-    itemsToAdd.length >= 2 ? `tryon-bundle-${Date.now()}` : null;
-
-  for (const spec of itemsToAdd) {
-    const existingIdx = existingItems.findIndex(
-      (i) => i.skuId === spec.skuId && i.variantId === spec.variantId,
-    );
-    if (existingIdx >= 0) {
-      const curr = existingItems[existingIdx]!;
-      const nextQty = curr.qty + 1;
-      existingItems[existingIdx] = {
-        ...curr,
-        qty: nextQty,
-        lineTotalVnd: nextQty * curr.unitPriceVnd,
-      };
-    } else {
-      existingItems.push({
-        id: `local-${spec.skuId}-${Date.now()}`,
-        skuId: spec.skuId,
-        productId: spec.productId,
-        variantId: spec.variantId,
-        slug: spec.slug,
-        productName: spec.name,
-        colorName: spec.colorName,
-        colorHex: spec.colorHex,
-        sizeCode: selectedSizeCode,
-        imageUrl: spec.garmentImageUrl,
-        qty: 1,
-        unitPriceVnd: spec.priceVnd,
-        lineTotalVnd: spec.priceVnd,
-        slot: mapSlotToOutfitSlot(spec.slot),
-        bundleGroupId,
-        fromAiTryon: true,
-        inStock: true,
-        availableQty: 5,
-        lowStockWarning: false,
-      });
-    }
-  }
-
-  const totalQty = existingItems.reduce((sum, i) => sum + i.qty, 0);
-  const subtotalVnd = existingItems.reduce((sum, i) => sum + i.lineTotalVnd, 0);
-  const packagingPriceVnd = previous?.packagingPriceVnd ?? 0;
-  const comboDiscountPct = previous?.comboDiscountPct ?? 0;
-  const comboDiscountVnd = previous?.comboDiscountVnd ?? 0;
-  const freeShipThresholdVnd = previous?.freeShipThresholdVnd ?? 2_000_000;
-
-  return {
-    cartKey: previous?.cartKey ?? `local-cart-${Date.now()}`,
-    items: existingItems,
-    packagingOptionId: previous?.packagingOptionId ?? null,
-    packagingName: previous?.packagingName ?? null,
-    packagingPriceVnd,
-    giftNote: previous?.giftNote ?? null,
-    subtotalVnd,
-    comboDiscountPct,
-    comboDiscountVnd,
-    totalVnd: Math.max(0, subtotalVnd - comboDiscountVnd) + packagingPriceVnd,
-    totalQty,
-    freeShipThresholdVnd,
-    remainingForFreeShipVnd: Math.max(0, freeShipThresholdVnd - subtotalVnd),
-    updatedAt: new Date().toISOString(),
-  };
-}
-
 function formatProviderBadge(result: TryOnSynthesisResult | null): string {
-  if (!result) return ATELIER_PHOM_BADGE;
+  if (!result) return GENERATIVE_VTON_BADGE;
   return resolveProviderBadge(
     result.provider,
     result.providerBadge,
@@ -745,14 +980,231 @@ function formatProviderBadge(result: TryOnSynthesisResult | null): string {
   );
 }
 
+interface CapabilitiesBadgeInfo {
+  isHealthy: boolean;
+  label: string;
+  workerStatusDetail: string;
+}
+
+function resolveCapabilitiesBadgeInfo(
+  capabilities: TryOnCapabilitiesDTO | null,
+  bffReachability: TryOnBffReachability,
+): CapabilitiesBadgeInfo {
+  if (bffReachability === 'offline') {
+    return {
+      isHealthy: false,
+      label: BFF_OFFLINE_BADGE,
+      workerStatusDetail: BFF_OFFLINE_GUIDANCE,
+    };
+  }
+
+  if (capabilities?.streamVtonAvailable === true) {
+    return {
+      isHealthy: true,
+      label: 'Gương Video Trực Tiếp · Sẵn sàng',
+      workerStatusDetail: 'Gương Video Trực Tiếp & Thử Ảnh Chuẩn HD đã sẵn sàng.',
+    };
+  }
+
+  if (capabilities?.localWorkerOnline === true) {
+    if (capabilities.weightsReady === false) {
+      return {
+        isHealthy: false,
+        label: 'Phòng thử AI đang khởi tạo',
+        workerStatusDetail: 'Hệ thống thử đồ AI đang khởi tạo, vui lòng thử lại sau giây lát.',
+      };
+    }
+    return {
+      isHealthy: true,
+      label: 'Thử Ảnh Chuẩn HD · Sẵn sàng',
+      workerStatusDetail: 'Phòng Thử Đồ AI chuẩn HD đã sẵn sàng · Bảo mật riêng tư tự xóa sau 15 phút.',
+    };
+  }
+
+  if (capabilities?.localWorkerOnline === false) {
+    return {
+      isHealthy: false,
+      label: LOCAL_WORKER_OFFLINE_BADGE,
+      workerStatusDetail: LOCAL_WORKER_OFFLINE_GUIDANCE,
+    };
+  }
+
+  if (
+    capabilities?.hdImageVtonAvailable === true &&
+    capabilities.activeTier !== TryOnProviderTier.UNCONFIGURED
+  ) {
+    return {
+      isHealthy: true,
+      label: 'Thử Ảnh Chuẩn HD · Sẵn sàng',
+      workerStatusDetail: 'Phòng Thử Đồ AI chuẩn HD đã sẵn sàng.',
+    };
+  }
+
+  return {
+    isHealthy: false,
+    label: LOCAL_WORKER_OFFLINE_BADGE,
+    workerStatusDetail: LOCAL_WORKER_OFFLINE_GUIDANCE,
+  };
+}
+
+function classifySynthesisError(err: unknown): SynthesisErrorState {
+  if (err instanceof TryOnSynthesisError) {
+    const isNetworkUnreachable =
+      err.isNetworkUnreachable ||
+      isNetworkUnreachableError(err.statusCode, err.code, err.message);
+    const code = (err.code || 'TRYON_SYNTHESIS_FAILED').toUpperCase();
+    const isLocalWorkerOffline =
+      !isNetworkUnreachable &&
+      (code === 'LOCAL_VTON_WORKER_OFFLINE' ||
+        err.statusCode === 503 ||
+        code.includes('LOCAL_VTON') ||
+        code.includes('WORKER_OFFLINE'));
+    const quotaRefunded =
+      !isNetworkUnreachable &&
+      !isLocalWorkerOffline &&
+      (code === 'POSE_TOO_CLOSE' ||
+        code === 'NO_PERSON_DETECTED' ||
+        code === 'TRYON_JOB_FAILED' ||
+        code === 'TRYON_JOB_TIMEOUT' ||
+        (err.statusCode !== 400 &&
+          err.statusCode !== 429 &&
+          code !== 'QUOTA_EXCEEDED' &&
+          code !== 'VALIDATION_ERROR' &&
+          code !== 'PRIVACY_CONSENT_REQUIRED' &&
+          code !== 'INVALID_IMAGE_MAGIC_BYTES' &&
+          code !== 'UNCONFIGURED'));
+    return {
+      code: isNetworkUnreachable ? 'BFF_UNREACHABLE' : err.code,
+      message: isNetworkUnreachable
+        ? BFF_OFFLINE_GUIDANCE
+        : err.message.trim() ||
+          'Không thể hoàn tất ướm thử AI. Chân dung gốc của bạn được giữ nguyên (0 lượt bị trừ).',
+      statusCode: err.statusCode,
+      isNetworkUnreachable,
+      isLocalWorkerOffline,
+      quotaRefunded,
+    };
+  }
+
+  const rawMsg = err instanceof Error ? err.message.trim() : '';
+  const isNetworkUnreachable =
+    err instanceof TypeError ||
+    isNetworkUnreachableError(undefined, undefined, rawMsg);
+  if (isNetworkUnreachable) {
+    return {
+      code: 'BFF_UNREACHABLE',
+      message: BFF_OFFLINE_GUIDANCE,
+      statusCode: 0,
+      isNetworkUnreachable: true,
+      isLocalWorkerOffline: false,
+      quotaRefunded: false,
+    };
+  }
+
+  return {
+    code: 'TRYON_SYNTHESIS_FAILED',
+    message:
+      rawMsg ||
+      'Không thể hoàn tất ướm thử AI. Lượt thử đã được hoàn trả (+1).',
+    isNetworkUnreachable: false,
+    isLocalWorkerOffline: false,
+    quotaRefunded: true,
+  };
+}
+
+function resolveGarmentCategoryForSpec(
+  spec: ActiveGarmentSpec,
+): TryOnGarmentCategory {
+  if (
+    spec.slot === 'onePiece' ||
+    spec.product.tryonGarmentCategory === TryOnGarmentCategory.OVERALL
+  ) {
+    return TryOnGarmentCategory.OVERALL;
+  }
+  if (
+    spec.slot === 'lower' ||
+    spec.product.tryonGarmentCategory === TryOnGarmentCategory.LOWER
+  ) {
+    return TryOnGarmentCategory.LOWER;
+  }
+  return TryOnGarmentCategory.UPPER;
+}
+
+function buildSynthesisVisionHints(
+  portraitVision: TryOnVisionInspectResponse | null | undefined,
+  garmentVision: TryOnVisionInspectResponse | null | undefined,
+  garments: ReadonlyArray<TryOnSynthesisGarmentInput>,
+): TryOnVisionSynthesisHints | undefined {
+  const check = portraitVision?.portraitCheck;
+  const activeUpperLike =
+    garments.find((g) => g.slot === 'upper') ??
+    garments.find((g) => g.slot === 'onePiece') ??
+    garments.find((g) => g.slot === 'outerwear') ??
+    garments[0];
+  const hasCustomGarment = garments.some((g) =>
+    isCustomGarmentProductId(g.productId),
+  );
+  const sleeveStyleHint: GarmentSleeveStyle | undefined =
+    activeUpperLike?.sleeveStyle ??
+    (hasCustomGarment
+      ? garmentVision?.garmentAnalysis?.sleeveStyle
+      : undefined);
+
+  const hasBareSkinHint = check?.bareSkinTorsoDetected === true;
+  const hasSevereBacklitHint = check?.severeBacklitDetected === true;
+
+  if (!hasBareSkinHint && !hasSevereBacklitHint && !sleeveStyleHint) {
+    return undefined;
+  }
+
+  return {
+    ...(typeof check?.bareSkinTorsoDetected === 'boolean'
+      ? { bareSkinTorsoDetected: check.bareSkinTorsoDetected }
+      : {}),
+    ...(typeof check?.severeBacklitDetected === 'boolean'
+      ? { severeBacklitDetected: check.severeBacklitDetected }
+      : {}),
+    ...(sleeveStyleHint ? { sleeveStyleHint } : {}),
+  };
+}
+
+function waitWithSignalTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const finish = (val: T | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+    const onAbort = () => finish(null);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (res) => finish(res),
+      () => finish(null),
+    );
+  });
+}
+
 export function VirtualTryOnModal({
   open,
   onClose,
+  onMinimizeToPip,
   initialMode,
   initialUpper,
   initialLower,
   initialOnePiece,
   initialOuterwear,
+  lineContext = null,
   products,
   onAddedToBag,
   embedded = false,
@@ -824,16 +1276,154 @@ export function VirtualTryOnModal({
     };
   }, [isActive]);
 
-  // Catalog with FALLBACK_PRODUCTS safety net
+  // Product Line Full-Line Try-On context state & auto-enrichment
+  const [lineFilterDismissed, setLineFilterDismissed] = useState(false);
+  const [lineFetchedProducts, setLineFetchedProducts] = useState<ProductSpuDto[]>([]);
+
+  const lineContextKey = lineContext
+    ? `${lineContext.productLineId}:${lineContext.productLineSlug ?? ''}:${lineContext.brandSlug ?? ''}:${(lineContext.lineProductIds ?? []).join(',')}`
+    : '';
+
+  useEffect(() => {
+    if (!isActive || !lineContext) {
+      setLineFilterDismissed(false);
+      if (!lineContext) {
+        setLineFetchedProducts([]);
+      }
+      return;
+    }
+    setLineFilterDismissed(false);
+    setWardrobeSource('catalog');
+    setSlotFilter('ALL');
+  }, [isActive, lineContext, lineContextKey]);
+
+  useEffect(() => {
+    if (
+      !isActive ||
+      !lineContext ||
+      !lineContext.brandSlug ||
+      !lineContext.productLineSlug
+    ) {
+      return undefined;
+    }
+
+    const existingIds = new Set(products.map((p) => p.id));
+    const expectedIds = (lineContext.lineProductIds ?? []).filter(
+      (id) => id.trim().length > 0,
+    );
+    const allAlreadyLoaded =
+      expectedIds.length > 0 && expectedIds.every((id) => existingIds.has(id));
+    if (allAlreadyLoaded) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    void apiFetch<StorefrontBrandLineDetailDto>(
+      `/bff/v1/storefront/brands/${encodeURIComponent(lineContext.brandSlug)}/lines/${encodeURIComponent(lineContext.productLineSlug)}`,
+      {
+        skipAuthRefresh: true,
+        timeoutMs: 4000,
+      },
+    ).then((res) => {
+      if (cancelled || !res.ok || !res.data) return;
+      const incoming = [
+        ...(Array.isArray(res.data.tryonProducts) ? res.data.tryonProducts : []),
+        ...(Array.isArray(res.data.products) ? res.data.products : []),
+      ];
+      if (incoming.length === 0) return;
+      const deduped: ProductSpuDto[] = [];
+      const seen = new Set<string>();
+      for (const item of incoming) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        deduped.push(item);
+      }
+      setLineFetchedProducts(deduped);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, lineContext, lineContextKey, products]);
+
+  // Live catalog products + Product Line enrichment
   const allProducts = useMemo(() => {
-    const base = products.length > 0 ? products : FALLBACK_PRODUCTS;
-    const wearable = base.filter(
+    const merged: ProductSpuDto[] = [];
+    const seen = new Set<string>();
+    for (const p of lineFetchedProducts) {
+      if (p?.id && !seen.has(p.id)) {
+        seen.add(p.id);
+        merged.push(p);
+      }
+    }
+    for (const p of products) {
+      if (p?.id && !seen.has(p.id)) {
+        seen.add(p.id);
+        merged.push(p);
+      }
+    }
+    const wearable = merged.filter(
       (p) =>
         !isAccessoryProduct(p) &&
         p.tryonGarmentCategory !== TryOnGarmentCategory.NONE,
     );
-    return wearable.length > 0 ? wearable : base;
-  }, [products]);
+    return wearable.length > 0 ? wearable : merged;
+  }, [lineFetchedProducts, products]);
+
+  const lineProductIdOrder = useMemo(() => {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of lineContext?.lineProductIds ?? []) {
+      const clean = rawId.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+    }
+    for (const prod of lineFetchedProducts) {
+      if (prod.id && !seen.has(prod.id)) {
+        seen.add(prod.id);
+        ids.push(prod.id);
+      }
+    }
+    return ids;
+  }, [lineContext?.lineProductIds, lineFetchedProducts]);
+
+  const lineIdRankMap = useMemo(
+    () => new Map(lineProductIdOrder.map((id, idx) => [id, idx])),
+    [lineProductIdOrder],
+  );
+
+  const lineScopedProducts = useMemo(() => {
+    if (!lineContext) return [] as ProductSpuDto[];
+    const matched = allProducts.filter(
+      (p) =>
+        lineIdRankMap.has(p.id) ||
+        (Boolean(lineContext.productLineId) &&
+          p.productLineId === lineContext.productLineId) ||
+        (Boolean(lineContext.productLineSlug) &&
+          p.productLineSlug === lineContext.productLineSlug),
+    );
+    return matched.sort((a, b) => {
+      const ra = lineIdRankMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const rb = lineIdRankMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return Number(b.isTryonEnabled) - Number(a.isTryonEnabled);
+    });
+  }, [allProducts, lineContext, lineIdRankMap]);
+
+  const isLineFilterActive = Boolean(
+    lineContext && !lineFilterDismissed && lineScopedProducts.length > 0,
+  );
+
+  const orderedCatalogProducts = useMemo(() => {
+    if (lineScopedProducts.length === 0) return allProducts;
+    const scopedIds = new Set(lineScopedProducts.map((p) => p.id));
+    return [
+      ...lineScopedProducts,
+      ...allProducts.filter((p) => !scopedIds.has(p.id)),
+    ];
+  }, [allProducts, lineScopedProducts]);
 
   const productById = useMemo(() => {
     const map = new Map<string, ProductSpuDto>();
@@ -843,13 +1433,41 @@ export function VirtualTryOnModal({
     return map;
   }, [allProducts]);
 
-  // Engine Mode Switch: AR Mirror (Stage 1/2/3 intact) vs Server VTON (:4009)
-  const [engineMode, setEngineMode] = useState<TryOnEngineMode>('ar_mirror');
+  // Engine Mode Switch: Default to Generative Static HD (`ar_mirror` · 0đ RTX 3050 Ti)
+  // unless expanding from an active Cloud WebRTC Live Video PiP session.
+  const [engineMode, setEngineMode] = useState<TryOnEngineMode>(() => {
+    const pipSnap = pipMirrorStore.getSnapshot();
+    if (pipSnap.mode === 'live_webrtc') {
+      return 'live_webrtc';
+    }
+    return 'ar_mirror';
+  });
+  const [modalScannerOpen, setModalScannerOpen] = useState(false);
+  const [customGarmentMetaMap, setCustomGarmentMetaMap] = useState<
+    Record<
+      string,
+      {
+        garmentRgbaDataUrl?: string;
+        garmentStudioDataUrl?: string;
+        sleeveStyle?: GarmentSleeveStyle;
+        garmentBounds?: NormalizedGarmentBounds;
+      }
+    >
+  >({});
+  const userPickedEngineRef = useRef(false);
 
-  // Server VTON (:4009) State: Privacy Consent, Quota, Presigned Upload, Socket.io + Polling, Telemetry
+  // Live Zero-Trust Generative VTON Capabilities (`GET /bff/v1/storefront/tryon/capabilities`)
+  const [capabilities, setCapabilities] =
+    useState<TryOnCapabilitiesDTO | null>(() => getCachedTryOnCapabilities());
+  const [bffReachability, setBffReachability] =
+    useState<TryOnBffReachability>(() => getTryOnBffReachability());
+
+  // Server VTON (:4009) State: Explicit 15-min Privacy Consent, Quota, Presigned Upload, Socket.io + Polling
   const [serverQuota, setServerQuota] = useState<TryOnQuotaSnapshot | null>(null);
   const [serverQuotaLoading, setServerQuotaLoading] = useState(false);
-  const [serverPrivacyConsent, setServerPrivacyConsent] = useState(false);
+  const [privacyConsent, setPrivacyConsent] = useState(false);
+  const serverPrivacyConsent = privacyConsent;
+  const setServerPrivacyConsent = setPrivacyConsent;
   const [serverPortrait, setServerPortrait] =
     useState<ServerVtonPortraitDraft | null>(null);
   const [serverFileError, setServerFileError] = useState<string | null>(null);
@@ -871,11 +1489,7 @@ export function VirtualTryOnModal({
 
   // Input Mode & Locked Session Person Frame ("Chụp 1 Lần — Mặc Thử Cả Tủ Đồ")
   const [inputTab, setInputTab] = useState<InputTabId>('camera');
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(
-    QUICK_TRYON_MODELS[1]?.id ?? QUICK_TRYON_MODELS[0]!.id,
-  );
   const [personFrame, setPersonFrame] = useState<SessionPersonFrame | null>(null);
-  const [loadingPresetId, setLoadingPresetId] = useState<string | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(900);
   const [lightingPreset, setLightingPreset] =
     useState<LightingPresetId>('atelier');
@@ -885,11 +1499,71 @@ export function VirtualTryOnModal({
   const [scanStepIndex, setScanStepIndex] = useState(0);
   const [synthesisProgress, setSynthesisProgress] =
     useState<TryOnSynthesisProgress | null>(null);
-  const [synthesisError, setSynthesisError] = useState<string | null>(null);
+  const [synthesisError, setSynthesisError] =
+    useState<SynthesisErrorState | null>(null);
   const [synthesisResult, setSynthesisResult] =
     useState<TryOnSynthesisResult | null>(null);
+  const [synthesisRetryNonce, setSynthesisRetryNonce] = useState(0);
+  const [stageDragOver, setStageDragOver] = useState(false);
   const synthesisReqIdRef = useRef(0);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
+
+  // Qwen3.5-VL Multimodal Vision State (Portrait Preflight, Custom Garment Tag, Multi-Layer Set, AI Stylist Critique)
+  const [portraitVisionLoading, setPortraitVisionLoading] = useState(false);
+  const [portraitVisionResult, setPortraitVisionResult] =
+    useState<TryOnVisionInspectResponse | null>(null);
+  const [portraitVisionDismissed, setPortraitVisionDismissed] = useState(false);
+  const portraitVisionAbortRef = useRef<AbortController | null>(null);
+  const portraitVisionResultRef = useRef<TryOnVisionInspectResponse | null>(null);
+  portraitVisionResultRef.current = portraitVisionResult;
+  const portraitVisionPromiseRef = useRef<{
+    key: string;
+    promise: Promise<TryOnVisionInspectResponse | null>;
+  } | null>(null);
+
+  const [garmentVisionLoading, setGarmentVisionLoading] = useState(false);
+  const [garmentVisionResult, setGarmentVisionResult] =
+    useState<TryOnVisionInspectResponse | null>(null);
+  const [garmentVisionDismissed, setGarmentVisionDismissed] = useState(false);
+  const garmentVisionAbortRef = useRef<AbortController | null>(null);
+  const garmentVisionResultRef = useRef<TryOnVisionInspectResponse | null>(null);
+  garmentVisionResultRef.current = garmentVisionResult;
+  const garmentVisionPromiseRef = useRef<Promise<TryOnVisionInspectResponse | null> | null>(
+    null,
+  );
+  const [multiLayerVisionNotice, setMultiLayerVisionNotice] = useState<{
+    layerCount: number;
+    labels: string[];
+    aiProvider?: 'ollama_vision' | 'heuristic_fallback';
+  } | null>(null);
+
+  const [stylistVisionLoading, setStylistVisionLoading] = useState(false);
+  const [stylistVisionResult, setStylistVisionResult] =
+    useState<TryOnVisionInspectResponse | null>(null);
+  const [stylistVisionOpen, setStylistVisionOpen] = useState(false);
+  const stylistVisionAbortRef = useRef<AbortController | null>(null);
+
+  // Stage 2A 100% Offline 0-VND 2.5D Lookbook Motion Reel State (Zero-PII RAM-only)
+  const [motionPreset, setMotionPreset] =
+    useState<MotionReelPreset>('editorial_sway');
+  const [motionReel, setMotionReel] = useState<MotionReelResponse | null>(null);
+  const [motionReelLoading, setMotionReelLoading] = useState(false);
+  const [motionReelError, setMotionReelError] = useState<string | null>(null);
+  const [motionViewMode, setMotionViewMode] = useState<'still' | 'motion'>(
+    'still',
+  );
+  const motionReelAbortRef = useRef<AbortController | null>(null);
+
+  const clearMotionReelState = useCallback(() => {
+    if (motionReelAbortRef.current) {
+      motionReelAbortRef.current.abort();
+      motionReelAbortRef.current = null;
+    }
+    setMotionReelLoading(false);
+    setMotionReelError(null);
+    setMotionReel(null);
+    setMotionViewMode('still');
+  }, []);
 
   // Wardrobe & Garment Selection State
   const [tryOnMode, setTryOnMode] = useState<TryOnMode>(
@@ -903,6 +1577,12 @@ export function VirtualTryOnModal({
   const [wardrobeSource, setWardrobeSource] =
     useState<WardrobeSourceTab>('catalog');
   const [slotFilter, setSlotFilter] = useState<'ALL' | TryOnGarmentSlot>('ALL');
+  const [customGarmentProducts, setCustomGarmentProducts] = useState<
+    ProductSpuDto[]
+  >([]);
+  const customGarmentProductsRef = useRef(customGarmentProducts);
+  customGarmentProductsRef.current = customGarmentProducts;
+  const stageCustomGarmentInputRef = useRef<HTMLInputElement | null>(null);
 
   // Hydrated Cart & Active Studio Outfit Snapshots
   const [cartSnapshot, setCartSnapshot] = useState<CartDto | null>(null);
@@ -928,10 +1608,24 @@ export function VirtualTryOnModal({
   const [editFitPref, setEditFitPref] =
     useState<BodyProfileFitPreference>('TRUE_TO_SIZE');
 
-  // Compact Left-Bottom Saved Looks Comparison Bar (Max 3)
-  const [savedLooks, setSavedLooks] = useState<SavedTryOnLook[]>([]);
+  // Compact Left-Bottom Saved Looks Comparison Bar (Max 3 — synced RAM-only with pipMirrorStore, 15-min TTL)
+  const [savedLooks, setSavedLooks] = useState<SavedTryOnLook[]>(() =>
+    pipMirrorStore.getSnapshot().savedLooks,
+  );
   const [viewingSavedLook, setViewingSavedLook] =
     useState<SavedTryOnLook | null>(null);
+
+  useEffect(() => {
+    setSavedLooks(pipMirrorStore.getSnapshot().savedLooks);
+    return pipMirrorStore.subscribe((nextSnap) => {
+      setSavedLooks(nextSnap.savedLooks);
+      setViewingSavedLook((curr) =>
+        curr && !nextSnap.savedLooks.some((item) => item.id === curr.id)
+          ? null
+          : curr,
+      );
+    });
+  }, []);
 
   // Checkout Conversion CTA state
   const [addingToCart, setAddingToCart] = useState(false);
@@ -957,7 +1651,12 @@ export function VirtualTryOnModal({
     }
   }, []);
 
-  const fetchServerVtonQuota = useCallback(async () => {
+  const fetchServerVtonQuota = useCallback(async (force = false) => {
+    if (!force && getTryOnBffReachability() === 'offline') {
+      setBffReachability('offline');
+      setServerQuotaLoading(false);
+      return;
+    }
     setServerQuotaLoading(true);
     const res = await apiFetch<TryOnQuotaSnapshot>(
       '/bff/v1/storefront/tryon/quota',
@@ -968,27 +1667,90 @@ export function VirtualTryOnModal({
       },
     );
     if (res.ok && res.data && typeof res.data.remainingQuota === 'number') {
+      markTryOnBffReachability('online');
+      setBffReachability('online');
       setServerQuota(res.data);
+    } else if (
+      isNetworkUnreachableError(
+        res.status,
+        res.error?.code,
+        res.error?.message,
+      )
+    ) {
+      markTryOnBffReachability('offline');
+      setBffReachability('offline');
     }
     setServerQuotaLoading(false);
   }, []);
 
-  // Hydrate live daily free quota from GET /bff/v1/storefront/tryon/quota on modal open / mode switch
+  // Hydrate Zero-Trust Generative VTON capabilities & daily free quota once on modal open
+  // (Avoids re-fetching on engineMode switch or firing redundant `/quota` calls when BFF is down)
   useEffect(() => {
     if (!isActive) return;
-    void fetchServerVtonQuota();
-  }, [isActive, engineMode, fetchServerVtonQuota]);
+    let cancelled = false;
+    void fetchTryOnCapabilities(getGuestHeader()).then((caps) => {
+      if (cancelled) return;
+      const reachability = getTryOnBffReachability();
+      setCapabilities(caps);
+      setBffReachability(reachability);
+      // Flip default UX to Live Video Mirror First whenever stream VTON is available
+      if (
+        !userPickedEngineRef.current &&
+        caps.streamVtonAvailable === true
+      ) {
+        setEngineMode('live_webrtc');
+      }
+      if (reachability !== 'offline') {
+        void fetchServerVtonQuota(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, fetchServerVtonQuota]);
 
-  // Clear session frame & abort any in-flight synthesis when studio closes
+  // Clear session frame, revoke session consent & abort any in-flight synthesis when studio closes
+  // (Preserve sessionPersonStore when user minimized cleanly into FloatingTryOnPiP!)
   useEffect(() => {
     if (!isActive) {
+      userPickedEngineRef.current = false;
+      const pipActive = pipMirrorStore.getSnapshot().isMinimized;
       if (activeAbortControllerRef.current) {
         activeAbortControllerRef.current.abort();
         activeAbortControllerRef.current = null;
       }
+      if (portraitVisionAbortRef.current) {
+        portraitVisionAbortRef.current.abort();
+        portraitVisionAbortRef.current = null;
+      }
+      if (garmentVisionAbortRef.current) {
+        garmentVisionAbortRef.current.abort();
+        garmentVisionAbortRef.current = null;
+      }
+      if (stylistVisionAbortRef.current) {
+        stylistVisionAbortRef.current.abort();
+        stylistVisionAbortRef.current = null;
+      }
+      clearMotionReelState();
       cleanupServerVtonTransport();
-      sessionPersonStore.clearFrame(true);
-      setPersonFrame(null);
+      if (!pipActive) {
+        sessionPersonStore.clearFrame(true);
+        setPrivacyConsent(false);
+        setPersonFrame(null);
+        setCustomGarmentProducts([]);
+      }
+      setPortraitVisionLoading(false);
+      setPortraitVisionResult(null);
+      setPortraitVisionDismissed(false);
+      portraitVisionPromiseRef.current = null;
+      setGarmentVisionLoading(false);
+      setGarmentVisionResult(null);
+      setGarmentVisionDismissed(false);
+      garmentVisionPromiseRef.current = null;
+      setMultiLayerVisionNotice(null);
+      setStylistVisionLoading(false);
+      setStylistVisionResult(null);
+      setStylistVisionOpen(false);
       setSynthesizing(false);
       setSynthesisProgress(null);
       setSynthesisError(null);
@@ -1003,11 +1765,38 @@ export function VirtualTryOnModal({
       setViewingSavedLook(null);
       setShowMeasureEditor(false);
       setShowFitVisualizer(false);
+    } else {
+      const liveFrame = sessionPersonStore.getFrame();
+      const pipSnap = pipMirrorStore.getSnapshot();
+      if (
+        pipSnap.activeGarment &&
+        isCustomGarmentProductId(pipSnap.activeGarment.productId) &&
+        pipSnap.activeGarment.imageUrl
+      ) {
+        const customProd = synthesizeCustomGarmentProduct(pipSnap.activeGarment);
+        setCustomGarmentProducts((prev) =>
+          prev.some((p) => p.id === customProd.id)
+            ? prev
+            : [customProd, ...prev],
+        );
+      }
+      if (liveFrame && liveFrame.source !== 'preset') {
+        setPersonFrame((prev) => prev ?? liveFrame);
+        setRemainingSeconds(sessionPersonStore.getRemainingSeconds());
+        if (pipSnap.privacyConsent) {
+          setPrivacyConsent(true);
+        }
+        if (liveFrame.source === 'upload') {
+          setInputTab('upload');
+        } else {
+          setInputTab('camera');
+        }
+      }
     }
     return () => {
       cleanupServerVtonTransport();
     };
-  }, [cleanupServerVtonTransport, isActive]);
+  }, [cleanupServerVtonTransport, clearMotionReelState, isActive]);
 
   // Live 15:00 -> 00:00 hard-purge countdown for Server VTON result
   useEffect(() => {
@@ -1032,7 +1821,7 @@ export function VirtualTryOnModal({
         );
         setServerPurgedNotice(true);
         showAtelierToast(
-          'Ảnh Server VTON đã được tự động xóa cứng sau 15 phút bảo mật.',
+          'Ảnh thử đồ AI đã được tự động xóa hoàn toàn sau 15 phút bảo mật.',
           'gold',
         );
       }
@@ -1111,21 +1900,14 @@ export function VirtualTryOnModal({
 
     setStudioSnapshot(loadActiveStudioOutfitSnapshot());
 
-    const cachedCart = loadCachedCartSnapshot();
-    if (cachedCart) {
-      setCartSnapshot(cachedCart);
-    }
-
     let cancelled = false;
     void apiFetch<CartDto>('/bff/v1/cart', {
       headers: getGuestHeader(),
-      skipAuthRefresh: true,
       timeoutMs: 3500,
     }).then((res) => {
       if (cancelled) return;
       if (res.ok && res.data) {
         setCartSnapshot(res.data);
-        saveCachedCartSnapshot(res.data);
       }
     });
 
@@ -1135,35 +1917,109 @@ export function VirtualTryOnModal({
     };
   }, [isActive]);
 
+  // Stabilize initial garment refs so unmemoized parent object literals never reset slots or re-fire synthesis
+  const initialRefsRef = useRef({
+    initialUpper,
+    initialLower,
+    initialOnePiece,
+    initialOuterwear,
+  });
+  initialRefsRef.current = {
+    initialUpper,
+    initialLower,
+    initialOnePiece,
+    initialOuterwear,
+  };
+  const initialUpperKey = serializeGarmentRef(initialUpper);
+  const initialLowerKey = serializeGarmentRef(initialLower);
+  const initialOnePieceKey = serializeGarmentRef(initialOnePiece);
+  const initialOuterwearKey = serializeGarmentRef(initialOuterwear);
+
   // Synchronize initial garment selections on open / props update
   useEffect(() => {
     if (!isActive || allProducts.length === 0) return;
 
-    const initUp = resolveProductFromRef(initialUpper, allProducts);
-    const initLow = resolveProductFromRef(initialLower, allProducts);
-    const initOne = resolveProductFromRef(initialOnePiece, allProducts);
-    const initOut = resolveProductFromRef(initialOuterwear, allProducts);
+    const {
+      initialUpper: curUpper,
+      initialLower: curLower,
+      initialOnePiece: curOnePiece,
+      initialOuterwear: curOuterwear,
+    } = initialRefsRef.current;
+
+    const currentCustom = customGarmentProductsRef.current;
+    const lookupPool =
+      currentCustom.length > 0
+        ? [...currentCustom, ...allProducts]
+        : allProducts;
+
+    const resolveOrSynthesizeCustom = (
+      ref: TryOnGarmentRef | ProductSpuDto | null | undefined,
+      fallbackSlot: TryOnGarmentSlot,
+    ): ProductSpuDto | null => {
+      const resolved = resolveProductFromRef(ref, lookupPool);
+      if (resolved) return resolved;
+      if (
+        ref &&
+        !('variants' in ref) &&
+        ref.productId &&
+        isCustomGarmentProductId(ref.productId) &&
+        ref.imageUrl
+      ) {
+        const custom = synthesizeCustomGarmentProduct({
+          productId: ref.productId,
+          variantId: ref.variantId,
+          slug: ref.slug,
+          name: ref.productName ?? 'Ảnh trang phục tùy chọn',
+          imageUrl: ref.imageUrl,
+          slot: fallbackSlot,
+        });
+        setCustomGarmentProducts((prev) =>
+          prev.some((p) => p.id === custom.id) ? prev : [custom, ...prev],
+        );
+        return custom;
+      }
+      return null;
+    };
+
+    const initUp = initialUpperKey
+      ? resolveOrSynthesizeCustom(curUpper, 'upper')
+      : null;
+    const initLow = initialLowerKey
+      ? resolveOrSynthesizeCustom(curLower, 'lower')
+      : null;
+    const initOne = initialOnePieceKey
+      ? resolveOrSynthesizeCustom(curOnePiece, 'onePiece')
+      : null;
+    const initOut = initialOuterwearKey
+      ? resolveOrSynthesizeCustom(curOuterwear, 'outerwear')
+      : null;
 
     const nextSlots: ActiveSlots = {};
     if (initOne) {
       nextSlots.onePiece = {
         productId: initOne.id,
-        variantIdx: resolveVariantIdxFromRef(initialOnePiece, initOne),
+        variantIdx: resolveVariantIdxFromRef(curOnePiece, initOne),
       };
     } else {
       if (initUp) {
         const inferred = inferGarmentSlot(initUp);
         const targetSlot: TryOnGarmentSlot =
-          inferred === 'outerwear' && !initOut ? 'outerwear' : 'upper';
+          inferred === 'onePiece'
+            ? 'onePiece'
+            : inferred === 'lower' && !initLow
+              ? 'lower'
+              : inferred === 'outerwear' && !initOut
+                ? 'outerwear'
+                : 'upper';
         nextSlots[targetSlot] = {
           productId: initUp.id,
-          variantIdx: resolveVariantIdxFromRef(initialUpper, initUp),
+          variantIdx: resolveVariantIdxFromRef(curUpper, initUp),
         };
       }
       if (initLow) {
         nextSlots.lower = {
           productId: initLow.id,
-          variantIdx: resolveVariantIdxFromRef(initialLower, initLow),
+          variantIdx: resolveVariantIdxFromRef(curLower, initLow),
         };
       }
     }
@@ -1171,14 +2027,20 @@ export function VirtualTryOnModal({
     if (initOut) {
       nextSlots.outerwear = {
         productId: initOut.id,
-        variantIdx: resolveVariantIdxFromRef(initialOuterwear, initOut),
+        variantIdx: resolveVariantIdxFromRef(curOuterwear, initOut),
       };
     }
 
     const slotKeys = Object.keys(nextSlots) as TryOnGarmentSlot[];
     if (slotKeys.length === 0) {
+      const preferredLineDefault =
+        lineScopedProducts.find((p) => p.isTryonEnabled) ??
+        lineScopedProducts[0] ??
+        null;
       const defaultProduct =
-        allProducts.find((p) => p.variants.length > 1) ?? allProducts[0]!;
+        preferredLineDefault ??
+        allProducts.find((p) => p.variants.length > 1) ??
+        allProducts[0]!;
       const defaultSlot = inferGarmentSlot(defaultProduct);
       nextSlots[defaultSlot] = { productId: defaultProduct.id, variantIdx: 0 };
       setFocusedSlot(defaultSlot);
@@ -1194,16 +2056,20 @@ export function VirtualTryOnModal({
       }
     }
 
-    setActiveSlots(nextSlots);
+    setActiveSlots((prev) =>
+      isSameActiveSlots(prev, nextSlots) ? prev : nextSlots,
+    );
     setCartNotice(null);
   }, [
     allProducts,
-    initialLower,
+    initialLowerKey,
     initialMode,
-    initialOnePiece,
-    initialOuterwear,
-    initialUpper,
+    initialOnePieceKey,
+    initialOuterwearKey,
+    initialUpperKey,
     isActive,
+    lineContextKey,
+    lineScopedProducts,
   ]);
 
   // Escape key closes measurement/fit popover first, then studio
@@ -1256,10 +2122,10 @@ export function VirtualTryOnModal({
       }
     };
 
-    addRef(initialOnePiece);
-    addRef(initialUpper);
-    addRef(initialLower);
-    addRef(initialOuterwear);
+    if (initialOnePieceKey) addRef(initialRefsRef.current.initialOnePiece);
+    if (initialUpperKey) addRef(initialRefsRef.current.initialUpper);
+    if (initialLowerKey) addRef(initialRefsRef.current.initialLower);
+    if (initialOuterwearKey) addRef(initialRefsRef.current.initialOuterwear);
 
     if (studioSnapshot?.slots) {
       for (const entry of Object.values(studioSnapshot.slots)) {
@@ -1281,16 +2147,19 @@ export function VirtualTryOnModal({
     return list;
   }, [
     allProducts,
-    initialLower,
-    initialOnePiece,
-    initialOuterwear,
-    initialUpper,
+    initialLowerKey,
+    initialOnePieceKey,
+    initialOuterwearKey,
+    initialUpperKey,
     productById,
     studioSnapshot,
   ]);
 
   const extendedProductById = useMemo(() => {
     const map = new Map<string, ProductSpuDto>(productById);
+    for (const p of customGarmentProducts) {
+      map.set(p.id, p);
+    }
     for (const p of cartProducts) {
       if (!map.has(p.id)) map.set(p.id, p);
     }
@@ -1298,20 +2167,43 @@ export function VirtualTryOnModal({
       if (!map.has(p.id)) map.set(p.id, p);
     }
     return map;
-  }, [cartProducts, productById, studioProducts]);
+  }, [cartProducts, customGarmentProducts, productById, studioProducts]);
 
   const displayedWardrobeProducts = useMemo(() => {
+    const catalogPool = isLineFilterActive
+      ? lineScopedProducts
+      : orderedCatalogProducts;
     const base =
       wardrobeSource === 'cart'
         ? cartProducts
         : wardrobeSource === 'studio'
           ? studioProducts
-          : allProducts;
+          : [...customGarmentProducts, ...catalogPool];
     if (wardrobeSource !== 'catalog' || slotFilter === 'ALL') {
       return base;
     }
     return base.filter((p) => inferGarmentSlot(p) === slotFilter);
-  }, [allProducts, cartProducts, slotFilter, studioProducts, wardrobeSource]);
+  }, [
+    cartProducts,
+    customGarmentProducts,
+    isLineFilterActive,
+    lineScopedProducts,
+    orderedCatalogProducts,
+    slotFilter,
+    studioProducts,
+    wardrobeSource,
+  ]);
+
+  const wardrobeScrollRef = useRef<HTMLDivElement | null>(null);
+  const wardrobePagination = usePagination(displayedWardrobeProducts, {
+    initialPageSize: 12,
+    resetDeps: [
+      wardrobeSource,
+      slotFilter,
+      isLineFilterActive,
+      lineContext?.productLineId ?? '',
+    ],
+  });
 
   const activeGarmentSpecs = useMemo<ActiveGarmentSpec[]>(() => {
     const specs: ActiveGarmentSpec[] = [];
@@ -1327,18 +2219,82 @@ export function VirtualTryOnModal({
     return specs;
   }, [activeSlots, extendedProductById, selectedSizeCode]);
 
-  const synthesisGarments = useMemo<TryOnSynthesisGarmentInput[]>(
-    () =>
-      activeGarmentSpecs.map((spec) => ({
+  const synthesisGarments = useMemo<TryOnSynthesisGarmentInput[]>(() => {
+    const list: TryOnSynthesisGarmentInput[] = [];
+    for (const slot of SLOT_ORDER) {
+      const sel = activeSlots[slot];
+      if (!sel) continue;
+      const product = extendedProductById.get(sel.productId);
+      if (!product) continue;
+      const spec = buildActiveGarmentSpec(slot, product, sel.variantIdx, 'M');
+      const variant = product.variants[spec.variantIdx] ?? product.variants[0];
+      const customMeta = customGarmentMetaMap[spec.productId];
+      const resolvedRgba =
+        customMeta?.garmentRgbaDataUrl ||
+        variant?.tryonFlatPreviewUrl ||
+        product.tryonFlatAssetUrl ||
+        undefined;
+      const resolvedStudio =
+        customMeta?.garmentStudioDataUrl ||
+        variant?.studioLayerUrl ||
+        spec.garmentImageUrl;
+
+      list.push({
         productId: spec.productId,
         variantId: spec.variantId,
         slot: spec.slot,
+        garmentCategory: resolveGarmentCategoryForSpec(spec),
         name: spec.name,
         garmentImageUrl: spec.garmentImageUrl,
+        ...(resolvedRgba ? { garmentRgbaDataUrl: resolvedRgba } : {}),
+        ...(resolvedStudio ? { garmentStudioDataUrl: resolvedStudio } : {}),
+        ...(customMeta?.sleeveStyle
+          ? { sleeveStyle: customMeta.sleeveStyle }
+          : {}),
+        ...(customMeta?.garmentBounds
+          ? { garmentBounds: customMeta.garmentBounds }
+          : {}),
         colorHex: spec.colorHex,
         colorName: spec.colorName,
-      })),
-    [activeGarmentSpecs],
+      });
+    }
+    return list;
+  }, [activeSlots, customGarmentMetaMap, extendedProductById]);
+
+  const synthesisGarmentsKey = useMemo(
+    () =>
+      synthesisGarments
+        .map(
+          (g) =>
+            `${g.slot}:${g.productId}:${g.variantId}:${g.garmentImageUrl}:${g.garmentCategory ?? ''}`,
+        )
+        .join('|'),
+    [synthesisGarments],
+  );
+  const synthesisGarmentsRef = useRef(synthesisGarments);
+  synthesisGarmentsRef.current = synthesisGarments;
+
+  const activeGarmentCategory = useMemo<TryOnGarmentCategory>(() => {
+    if (
+      synthesisGarments.some(
+        (g) => g.garmentCategory === TryOnGarmentCategory.OVERALL,
+      )
+    ) {
+      return TryOnGarmentCategory.OVERALL;
+    }
+    if (
+      synthesisGarments.some(
+        (g) => g.garmentCategory === TryOnGarmentCategory.LOWER,
+      )
+    ) {
+      return TryOnGarmentCategory.LOWER;
+    }
+    return TryOnGarmentCategory.UPPER;
+  }, [synthesisGarments]);
+
+  const needsFullBodyFraming = useMemo(
+    () => requiresFullBodyFraming(activeGarmentCategory),
+    [activeGarmentCategory],
   );
 
   const activeProductIds = useMemo(
@@ -1380,7 +2336,12 @@ export function VirtualTryOnModal({
 
   // Fetch live crowd-calibrated size recommendation ONLY when user has saved `atelier_body_profile_v1`
   useEffect(() => {
-    if (!isActive || !bodyProfile || !focusedSpec?.product) {
+    if (
+      !isActive ||
+      !bodyProfile ||
+      !focusedSpec?.product ||
+      isCustomGarmentProductId(focusedSpec.product.id)
+    ) {
       return undefined;
     }
     let cancelled = false;
@@ -1440,11 +2401,10 @@ export function VirtualTryOnModal({
   const isShowingResultStage = Boolean(
     personFrame &&
       ((inputTab === 'camera' && personFrame.source === 'camera') ||
-        (inputTab === 'upload' && personFrame.source === 'upload') ||
-        (inputTab === 'presets' && personFrame.source === 'preset')),
+        (inputTab === 'upload' && personFrame.source === 'upload')),
   );
 
-  // Lock a newly captured / uploaded / preset SessionPersonFrame
+  // Lock a newly captured / uploaded SessionPersonFrame
   const commitSessionPersonFrame = useCallback((frame: SessionPersonFrame) => {
     const stored = sessionPersonStore.setFrame(frame);
     setPersonFrame(stored);
@@ -1452,41 +2412,11 @@ export function VirtualTryOnModal({
     setViewingSavedLook(null);
   }, []);
 
-  // Load one of the 4 curated Vietnamese studio model presets as locked 768x1024 frame
-  const handleSelectQuickModel = useCallback(
-    async (preset: QuickTryOnModelPreset) => {
-      setSelectedPresetId(preset.id);
-      setLoadingPresetId(preset.id);
-      setViewingSavedLook(null);
-      try {
-        const frame = await loadQuickModelAsSessionFrame(preset);
-        commitSessionPersonFrame(frame);
-      } finally {
-        setLoadingPresetId((curr) => (curr === preset.id ? null : curr));
-      }
-    },
-    [commitSessionPersonFrame],
-  );
-
-  // Switch between the 3 Input Mode Tabs cleanly
-  const handleSwitchInputTab = useCallback(
-    (nextTab: InputTabId) => {
-      setInputTab(nextTab);
-      setViewingSavedLook(null);
-      if (nextTab === 'presets') {
-        const currentPreset =
-          QUICK_TRYON_MODELS.find((m) => m.id === selectedPresetId) ??
-          QUICK_TRYON_MODELS[0]!;
-        if (
-          personFrame?.source !== 'preset' ||
-          personFrame.presetId !== currentPreset.id
-        ) {
-          void handleSelectQuickModel(currentPreset);
-        }
-      }
-    },
-    [handleSelectQuickModel, personFrame, selectedPresetId],
-  );
+  // Switch between Camera Mirror and Photo Upload cleanly
+  const handleSwitchInputTab = useCallback((nextTab: InputTabId) => {
+    setInputTab(nextTab);
+    setViewingSavedLook(null);
+  }, []);
 
   const isOutfitMode =
     tryOnMode === TryOnMode.MIX_MATCH_OUTFIT && synthesisGarments.length >= 2;
@@ -1509,14 +2439,110 @@ export function VirtualTryOnModal({
     );
   }, []);
 
-  // Trigger Stage 2 Realtime VTON synthesis whenever locked personFrame, garments, mode, or lighting changes in AR Mirror mode
+  // Vision Feature 1: Auto Portrait Preflight (non-preset user portraits with explicit privacyConsent)
+  // Declared BEFORE Stage 2 synthesis effect so `portraitVisionPromiseRef` is ready in the same commit!
+  const activePortraitVisionTarget = useMemo(() => {
+    if (!isActive || !privacyConsent) return null;
+    if (engineMode === 'server_vton') {
+      if (!serverPortrait?.previewDataUrl) return null;
+      return {
+        key: `server:${serverPortrait.sha256Hash}:${needsFullBodyFraming ? 'full' : 'upper'}`,
+        imageSource: serverPortrait.previewDataUrl,
+      };
+    }
+    if (!personFrame?.dataUrl || personFrame.source === 'preset') return null;
+    return {
+      key: `frame:${personFrame.frameHash}:${needsFullBodyFraming ? 'full' : 'upper'}`,
+      imageSource: personFrame.dataUrl,
+    };
+  }, [
+    engineMode,
+    isActive,
+    needsFullBodyFraming,
+    personFrame,
+    privacyConsent,
+    serverPortrait,
+  ]);
+  const activePortraitVisionKeyRef = useRef<string | null>(null);
+  activePortraitVisionKeyRef.current = activePortraitVisionTarget?.key ?? null;
+
   useEffect(() => {
+    if (portraitVisionAbortRef.current) {
+      portraitVisionAbortRef.current.abort();
+      portraitVisionAbortRef.current = null;
+    }
+
+    if (!activePortraitVisionTarget) {
+      portraitVisionPromiseRef.current = null;
+      setPortraitVisionLoading(false);
+      setPortraitVisionResult(null);
+      setPortraitVisionDismissed(false);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    portraitVisionAbortRef.current = controller;
+    setPortraitVisionDismissed(false);
+    setPortraitVisionLoading(true);
+    setPortraitVisionResult(null);
+
+    const runPromise = (async (): Promise<TryOnVisionInspectResponse | null> => {
+      try {
+        const prepared = await prepareVisionDataUrlFromImageSource(
+          activePortraitVisionTarget.imageSource,
+          640,
+        );
+        if (controller.signal.aborted || !prepared) {
+          if (!controller.signal.aborted) {
+            setPortraitVisionLoading(false);
+          }
+          return null;
+        }
+        const res = await inspectTryOnVision(
+          {
+            task: 'PORTRAIT_PREFLIGHT',
+            imageDataUrl: prepared,
+            privacyConsent: true,
+            requiresFullBody: needsFullBodyFraming,
+            targetCategory: activeGarmentCategory,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return null;
+        const resolved = res?.portraitCheck ? res : null;
+        portraitVisionResultRef.current = resolved;
+        setPortraitVisionResult(resolved);
+        return resolved;
+      } finally {
+        if (!controller.signal.aborted) {
+          setPortraitVisionLoading(false);
+        }
+      }
+    })();
+
+    portraitVisionPromiseRef.current = {
+      key: activePortraitVisionTarget.key,
+      promise: runPromise,
+    };
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeGarmentCategory, activePortraitVisionTarget, needsFullBodyFraming]);
+
+  // Trigger Zero-Trust Generative VTON synthesis ONLY after explicit 15-min privacyConsent === true
+  // NOTE: Lighting preset changes and size changes (XS/S/M/L/XL) NEVER re-trigger redundant GPU synthesis.
+  // Failed requests stop cleanly on error until the user changes garment/frame or clicks "Thử lại ngay".
+  useEffect(() => {
+    const currentGarments = synthesisGarmentsRef.current;
     if (
       !isActive ||
       engineMode !== 'ar_mirror' ||
       !isShowingResultStage ||
       !personFrame ||
-      synthesisGarments.length === 0
+      !privacyConsent ||
+      currentGarments.length === 0 ||
+      !synthesisGarmentsKey
     ) {
       return undefined;
     }
@@ -1527,19 +2553,19 @@ export function VirtualTryOnModal({
     activeAbortControllerRef.current = controller;
     let cancelled = false;
     const expectedStepTotal =
-      synthesisMode === 'OUTFIT' ? Math.max(1, synthesisGarments.length) : 1;
+      synthesisMode === 'OUTFIT' ? Math.max(1, currentGarments.length) : 1;
 
     void (async () => {
       const cacheKey = await computeTryOnCacheKey(
         personFrame.frameHash,
-        synthesisGarments,
-        lightingPreset,
+        currentGarments,
+        'atelier',
       );
       if (cancelled || synthesisReqIdRef.current !== reqId) return;
 
       const cachedHit = sessionPersonStore.getCachedResult(cacheKey);
       if (cachedHit) {
-        // Instant < 150ms SHA-256 cache hit — NO optical scan overlay flash!
+        // Instant < 150ms SHA-256 cache hit — NO optical blur veil flash!
         if (activeAbortControllerRef.current === controller) {
           activeAbortControllerRef.current = null;
         }
@@ -1555,24 +2581,73 @@ export function VirtualTryOnModal({
         return;
       }
 
-      // Cache miss -> display cancelable golden OpticalTryOnScan with realtime progress
+      // Cache miss -> display 4-beat Anywear OpticalBlurVeil with live Socket.io progress
       setSynthesisError(null);
       setScanStepIndex(0);
       setSynthesisProgress({
         status: 'QUEUED',
-        progressPct: 5,
-        stageLabel: 'Đang xếp hàng xử lý phòng thử đồ AI...',
+        progressPct: 12,
+        stageLabel: 'Đang chuẩn bị ảnh thử đồ AI chuẩn HD...',
         stepCurrent: 1,
         stepTotal: expectedStepTotal,
       });
       setSynthesizing(true);
 
+      // Coordinate VRAM handoff & harvest PORTRAIT_PREFLIGHT / GARMENT_ANALYZE visionHints cleanly before CatVTON
+      let freshPortraitVision: TryOnVisionInspectResponse | null =
+        portraitVisionResultRef.current;
+      const expectedPortraitKey = activePortraitVisionKeyRef.current;
+      if (
+        expectedPortraitKey &&
+        portraitVisionPromiseRef.current?.key === expectedPortraitKey
+      ) {
+        const awaitedPortrait = await waitWithSignalTimeout(
+          portraitVisionPromiseRef.current.promise,
+          3200,
+          controller.signal,
+        );
+        if (awaitedPortrait) {
+          freshPortraitVision = awaitedPortrait;
+        }
+      }
+      if (cancelled || synthesisReqIdRef.current !== reqId) return;
+
+      let freshGarmentVision: TryOnVisionInspectResponse | null =
+        garmentVisionResultRef.current;
+      if (
+        garmentVisionPromiseRef.current &&
+        currentGarments.some((g) => isCustomGarmentProductId(g.productId))
+      ) {
+        const awaitedGarment = await waitWithSignalTimeout(
+          garmentVisionPromiseRef.current,
+          2500,
+          controller.signal,
+        );
+        if (awaitedGarment) {
+          freshGarmentVision = awaitedGarment;
+        }
+      }
+      if (cancelled || synthesisReqIdRef.current !== reqId) return;
+
+      const latestGarments = synthesisGarmentsRef.current.length > 0
+        ? synthesisGarmentsRef.current
+        : currentGarments;
+      const resolvedVisionHints = buildSynthesisVisionHints(
+        freshPortraitVision ?? portraitVisionResultRef.current,
+        freshGarmentVision ?? garmentVisionResultRef.current,
+        latestGarments,
+      );
+
       try {
         const result = await synthesizeTryOn({
           personFrame,
-          garments: synthesisGarments,
-          lightingPreset,
+          garments: latestGarments,
+          lightingPreset: 'atelier',
+          privacyConsent: true,
+          garmentCategory: activeGarmentCategory,
+          requiresFullBodyFraming: needsFullBodyFraming,
           mode: synthesisMode,
+          ...(resolvedVisionHints ? { visionHints: resolvedVisionHints } : {}),
           signal: controller.signal,
           onStageChange: (stageIdx) => {
             if (!cancelled && synthesisReqIdRef.current === reqId) {
@@ -1590,10 +2665,20 @@ export function VirtualTryOnModal({
           if (activeAbortControllerRef.current === controller) {
             activeAbortControllerRef.current = null;
           }
+          setBffReachability('online');
           setSynthesisResult(result);
           setSynthesisProgress(null);
           setSynthesisError(null);
           setSynthesizing(false);
+          void fetchServerVtonQuota(true);
+          void fetchTryOnCapabilities(getGuestHeader(), { force: true }).then(
+            (caps) => {
+              if (!cancelled) {
+                setCapabilities(caps);
+                setBffReachability(getTryOnBffReachability());
+              }
+            },
+          );
         }
       } catch (err) {
         if (activeAbortControllerRef.current === controller) {
@@ -1603,12 +2688,30 @@ export function VirtualTryOnModal({
           setSynthesizing(false);
           setSynthesisProgress(null);
           if (!isAbortError(err)) {
-            const msg =
-              err instanceof Error && err.message.trim().length > 0
-                ? err.message
-                : 'Không thể hoàn tất ướm thử AI. Vui lòng thử lại sau giây lát.';
-            setSynthesisError(msg);
-            showAtelierToast(msg, 'warning');
+            // Strict P0-3: clear stale AI result so we NEVER display an old image or fake slider on error!
+            setSynthesisResult(null);
+            const classified = classifySynthesisError(err);
+            setSynthesisError(classified);
+            showAtelierToast(classified.message, 'warning');
+            if (classified.isNetworkUnreachable) {
+              markTryOnBffReachability('offline');
+              setBffReachability('offline');
+              // Do NOT fire doomed `/quota` or `/capabilities` requests when BFF is unreachable!
+            } else {
+              markTryOnBffReachability('online');
+              setBffReachability('online');
+              void fetchServerVtonQuota(true);
+              if (classified.isLocalWorkerOffline) {
+                void fetchTryOnCapabilities(getGuestHeader(), {
+                  force: true,
+                }).then((caps) => {
+                  if (!cancelled) {
+                    setCapabilities(caps);
+                    setBffReachability(getTryOnBffReachability());
+                  }
+                });
+              }
+            }
           }
         }
       }
@@ -1622,13 +2725,17 @@ export function VirtualTryOnModal({
       controller.abort();
     };
   }, [
+    activeGarmentCategory,
     engineMode,
+    fetchServerVtonQuota,
     isActive,
     isShowingResultStage,
-    lightingPreset,
+    needsFullBodyFraming,
     personFrame,
-    synthesisGarments,
+    privacyConsent,
+    synthesisGarmentsKey,
     synthesisMode,
+    synthesisRetryNonce,
   ]);
 
   // ============================================================================
@@ -1713,6 +2820,7 @@ export function VirtualTryOnModal({
           ? TryOnSource.CAMERA_MEDIAPIPE
           : TryOnSource.STATIC_UPLOAD,
       poseLandmarks: toServerPoseLandmarks(personFrame.poseLandmarks),
+      rawPoseLandmarks: personFrame.poseLandmarks,
     });
     setServerResult(null);
     setViewingSavedLook(null);
@@ -1737,7 +2845,7 @@ export function VirtualTryOnModal({
         void fetchServerVtonQuota();
       });
     }
-    showAtelierToast('Đã hủy phiên Server VTON.', 'gold');
+    showAtelierToast('Đã hủy phiên thử đồ AI.', 'gold');
   }, [cleanupServerVtonTransport, fetchServerVtonQuota, serverProgress?.jobId]);
 
   const monitorServerVtonSession = useCallback(
@@ -1827,8 +2935,8 @@ export function VirtualTryOnModal({
           const rawMsg =
             readStringField(data, 'errorMessage', 'message', 'stepMessage') ??
             (isPoseClose
-              ? 'Ảnh chụp quá gần khuôn mặt — Đã tự động hoàn trả lại +1 lượt thử đồ AI.'
-              : 'Không thể hoàn tất phiên Server VTON lúc này — Đã tự động hoàn trả +1 lượt thử đồ AI.');
+              ? 'Ảnh chụp quá gần khung hình — Đã tự động hoàn trả lại +1 lượt thử đồ AI.'
+              : 'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát — Đã hoàn trả +1 lượt thử.');
 
           setServerErrorBanner({
             code: errorCode.toUpperCase(),
@@ -1842,6 +2950,7 @@ export function VirtualTryOnModal({
 
         const resultUrl = readStringField(
           data,
+          'sanitizedMinioPresignedUrl',
           'resultUrl',
           'resultImageUrl',
         );
@@ -1856,8 +2965,8 @@ export function VirtualTryOnModal({
           const providerDisplayBadge =
             readStringField(data, 'providerDisplayBadge', 'providerBadge') ??
             (cacheHit
-              ? '⚡ CACHE_HIT · 0đ · Không trừ quota'
-              : `✦ Server VTON · ${providerUsed}`);
+              ? '⚡ Kết quả tức thì · Không trừ lượt'
+              : '✦ Thử Ảnh Chuẩn HD');
           const expiresAtIso = readStringField(data, 'purgeAt', 'expiresAt');
           const purgeAtMs = parseExpiryToMs(expiresAtIso);
           const durationMs = readNumberField(data, 'totalDurationMs', 'durationMs');
@@ -1901,7 +3010,7 @@ export function VirtualTryOnModal({
         );
         const stepMsg =
           readStringField(data, 'stepMessage', 'stageLabel', 'message') ??
-          'Đang xử lý ghép vải trên máy chủ AI VTON (:4009)...';
+          'Đang xử lý ảnh thử đồ chuẩn HD...';
 
         setServerProgress({
           jobId: sessionId,
@@ -1991,7 +3100,7 @@ export function VirtualTryOnModal({
         setServerErrorBanner({
           code: 'SERVER_VTON_TIMEOUT',
           message:
-            'Máy chủ AI VTON (:4009) phản hồi quá thời gian chờ. Nếu phiên lỗi, lượt thử AI sẽ được hoàn trả tự động.',
+            'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát. Lượt thử sẽ được hoàn lại tự động nếu phiên bị gián đoạn.',
           quotaRefunded: false,
           remainingQuota: serverQuota?.remainingQuota ?? null,
         });
@@ -2039,23 +3148,31 @@ export function VirtualTryOnModal({
     setViewingSavedLook(null);
     setServerRunning(true);
 
-    const upperSpec = activeGarmentSpecs.find(
-      (s) => s.slot === 'upper' || s.slot === 'outerwear',
-    );
+    const upperSpec = activeGarmentSpecs.find((s) => s.slot === 'upper');
     const lowerSpec = activeGarmentSpecs.find((s) => s.slot === 'lower');
     const onePieceSpec = activeGarmentSpecs.find((s) => s.slot === 'onePiece');
+    const outerwearSpec = activeGarmentSpecs.find(
+      (s) => s.slot === 'outerwear',
+    );
+    const activePieceCount = [
+      upperSpec,
+      lowerSpec,
+      onePieceSpec,
+      outerwearSpec,
+    ].filter(Boolean).length;
     const sessionMode: TryOnMode =
-      tryOnMode === TryOnMode.MIX_MATCH_OUTFIT &&
-      !onePieceSpec &&
-      Boolean(upperSpec && lowerSpec)
+      tryOnMode === TryOnMode.MIX_MATCH_OUTFIT && activePieceCount >= 2
         ? TryOnMode.MIX_MATCH_OUTFIT
         : TryOnMode.SINGLE;
-    const expectedSteps = sessionMode === TryOnMode.MIX_MATCH_OUTFIT ? 2 : 1;
+    const expectedSteps =
+      sessionMode === TryOnMode.MIX_MATCH_OUTFIT
+        ? Math.max(2, activePieceCount)
+        : 1;
 
     setServerProgress({
       status: 'QUEUED',
       progressPct: 8,
-      stageLabel: 'Đang xin cấp liên kết Presigned tải lên phân vùng riêng tư...',
+      stageLabel: 'Đang khởi tạo không gian riêng tư bảo mật 15 phút...',
       stepCurrent: 1,
       stepTotal: expectedSteps,
     });
@@ -2065,10 +3182,22 @@ export function VirtualTryOnModal({
       setServerProgress({
         status: 'QUEUED',
         progressPct: 18,
-        stageLabel: `${fallbackReason} Đang gửi trực tiếp qua BFF Server VTON...`,
+        stageLabel: `${fallbackReason} Đang xử lý ảnh thử đồ AI chuẩn HD...`,
         stepCurrent: 1,
         stepTotal: expectedSteps,
       });
+
+      const fallbackPoseLandmarks =
+        serializeFullPoseLandmarks(serverPortrait.rawPoseLandmarks) ??
+        serverPortrait.poseLandmarks?.landmarks ??
+        serverPortrait.poseLandmarks ??
+        undefined;
+
+      const fallbackVisionHints = buildSynthesisVisionHints(
+        portraitVisionResultRef.current,
+        garmentVisionResultRef.current,
+        synthesisGarments,
+      );
 
       const synthRes = await apiFetch<Record<string, unknown>>(
         '/bff/v1/tryon/synthesize',
@@ -2085,10 +3214,17 @@ export function VirtualTryOnModal({
               sessionMode === TryOnMode.MIX_MATCH_OUTFIT ? 'OUTFIT' : 'SINGLE',
             lightingPreset,
             privacyConsent: true,
+            garmentCategory: activeGarmentCategory,
+            requiresFullBodyFraming: needsFullBodyFraming,
+            ...(fallbackPoseLandmarks
+              ? { poseLandmarks: fallbackPoseLandmarks }
+              : {}),
+            ...(fallbackVisionHints ? { visionHints: fallbackVisionHints } : {}),
             garments: synthesisGarments.map((g) => ({
               productId: g.productId,
               variantId: g.variantId,
               slot: g.slot,
+              ...(g.garmentCategory ? { garmentCategory: g.garmentCategory } : {}),
               name: g.name,
               garmentImageUrl: g.garmentImageUrl,
               cleanGarmentUrl768x1024: g.garmentImageUrl,
@@ -2102,17 +3238,31 @@ export function VirtualTryOnModal({
       if (controller.signal.aborted) return;
 
       if (!synthRes.ok || !synthRes.data) {
+        const networkUnreachable = isNetworkUnreachableError(
+          synthRes.status,
+          synthRes.error?.code,
+          synthRes.error?.message,
+        );
         setServerRunning(false);
         setServerProgress(null);
+        if (networkUnreachable) {
+          markTryOnBffReachability('offline');
+          setBffReachability('offline');
+        }
         setServerErrorBanner({
-          code: synthRes.error?.code ?? 'SERVER_VTON_ERROR',
-          message:
-            synthRes.error?.message ||
-            'Không thể kết nối máy chủ AI VTON (:4009). Vui lòng thử lại sau giây lát.',
+          code: networkUnreachable
+            ? 'BFF_UNREACHABLE'
+            : synthRes.error?.code ?? 'SERVER_VTON_ERROR',
+          message: networkUnreachable
+            ? BFF_OFFLINE_GUIDANCE
+            : synthRes.error?.message ||
+              'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát.',
           quotaRefunded: false,
           remainingQuota: serverQuota?.remainingQuota ?? null,
         });
-        void fetchServerVtonQuota();
+        if (!networkUnreachable) {
+          void fetchServerVtonQuota(true);
+        }
         return;
       }
 
@@ -2133,6 +3283,7 @@ export function VirtualTryOnModal({
 
       const immediateResultUrl = readStringField(
         data,
+        'sanitizedMinioPresignedUrl',
         'resultUrl',
         'resultImageUrl',
       );
@@ -2156,8 +3307,8 @@ export function VirtualTryOnModal({
           providerDisplayBadge:
             readStringField(data, 'providerDisplayBadge', 'providerBadge') ??
             (cacheHit
-              ? '⚡ CACHE_HIT · 0đ · Không trừ quota'
-              : `✦ Server VTON · ${providerUsed}`),
+              ? '⚡ Kết quả tức thì · Không trừ lượt'
+              : '✦ Thử Ảnh Chuẩn HD'),
           cacheHit,
           expiresAtIso,
           purgeAtMs,
@@ -2189,9 +3340,9 @@ export function VirtualTryOnModal({
       setServerRunning(false);
       setServerProgress(null);
       setServerErrorBanner({
-        code: 'LOCAL_PREVIEW_ONLY',
+        code: 'GENERATIVE_PROVIDER_UNAVAILABLE',
         message:
-          'Dịch vụ AI VTON máy chủ (:4009) đang tạm ngoại tuyến. Quý khách có thể chuyển sang "Gương Căn Dáng & AR Trực Tiếp" để ướm thử ngay.',
+          'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát (0 lượt bị trừ).',
         quotaRefunded: false,
         remainingQuota: serverQuota?.remainingQuota ?? null,
       });
@@ -2232,6 +3383,24 @@ export function VirtualTryOnModal({
         if (controller.signal.aborted) return;
 
         if (!uploadUrlRes.ok || !uploadUrlRes.data) {
+          const networkUnreachable = isNetworkUnreachableError(
+            uploadUrlRes.status,
+            uploadUrlRes.error?.code,
+            uploadUrlRes.error?.message,
+          );
+          if (networkUnreachable) {
+            markTryOnBffReachability('offline');
+            setBffReachability('offline');
+            setServerRunning(false);
+            setServerProgress(null);
+            setServerErrorBanner({
+              code: 'BFF_UNREACHABLE',
+              message: BFF_OFFLINE_GUIDANCE,
+              quotaRefunded: false,
+              remainingQuota: serverQuota?.remainingQuota ?? null,
+            });
+            return;
+          }
           if (uploadUrlRes.status === 429 || uploadUrlRes.status === 400) {
             setServerRunning(false);
             setServerProgress(null);
@@ -2243,7 +3412,7 @@ export function VirtualTryOnModal({
               quotaRefunded: false,
               remainingQuota: serverQuota?.remainingQuota ?? null,
             });
-            void fetchServerVtonQuota();
+            void fetchServerVtonQuota(true);
             return;
           }
           await runSynthesizeFallback('Chuyển kênh dự phòng.');
@@ -2270,7 +3439,7 @@ export function VirtualTryOnModal({
           status: 'QUEUED',
           progressPct: 16,
           stageLabel:
-            'Đang tải ảnh chân dung lên kho riêng tư atelier-private-tryon...',
+            'Đang tải ảnh lên không gian riêng tư bảo mật 15 phút...',
           stepCurrent: 1,
           stepTotal: expectedSteps,
         });
@@ -2297,7 +3466,7 @@ export function VirtualTryOnModal({
         if (!directPutSucceeded) {
           // Graceful fallback when browser CORS blocks direct MinIO PUT
           await runSynthesizeFallback(
-            'Trình duyệt hạn chế tải trực tiếp MinIO CORS.',
+            'Đang chuyển sang đường truyền xử lý trực tiếp.',
           );
           return;
         }
@@ -2321,34 +3490,61 @@ export function VirtualTryOnModal({
       setServerProgress({
         status: 'QUEUED',
         progressPct: 24,
-        stageLabel: 'Đang kiểm tra bộ nhớ đệm SHA-256 & xếp hàng Server VTON...',
+        stageLabel: 'Đang chuẩn bị ảnh thử đồ AI chuẩn HD...',
         stepCurrent: 1,
         stepTotal: expectedSteps,
       });
+
+      const sessionVisionHints = buildSynthesisVisionHints(
+        portraitVisionResultRef.current,
+        garmentVisionResultRef.current,
+        synthesisGarments,
+      );
 
       const sessionPayload: Record<string, unknown> = {
         tempImageId,
         objectKey,
         sha256Hash: serverPortrait.sha256Hash,
         mode: sessionMode,
+        garmentCategory: activeGarmentCategory,
+        requiresFullBodyFraming: needsFullBodyFraming,
         privacyConsent: true,
         ...(serverPortrait.poseLandmarks
           ? { poseLandmarks: serverPortrait.poseLandmarks }
           : {}),
+        ...(sessionVisionHints ? { visionHints: sessionVisionHints } : {}),
+        garments: synthesisGarments.map((g) => ({
+          productId: g.productId,
+          variantId: g.variantId,
+          slot: g.slot,
+          ...(g.garmentCategory ? { garmentCategory: g.garmentCategory } : {}),
+          name: g.name,
+          garmentImageUrl: g.garmentImageUrl,
+          cleanGarmentUrl768x1024: g.garmentImageUrl,
+          colorHex: g.colorHex,
+          colorName: g.colorName,
+        })),
       };
 
       if (onePieceSpec) {
         sessionPayload.onePieceProductId = onePieceSpec.productId;
         sessionPayload.onePieceVariantId = onePieceSpec.variantId;
-      } else {
-        if (upperSpec) {
-          sessionPayload.upperProductId = upperSpec.productId;
-          sessionPayload.upperVariantId = upperSpec.variantId;
-        }
-        if (lowerSpec) {
-          sessionPayload.lowerProductId = lowerSpec.productId;
-          sessionPayload.lowerVariantId = lowerSpec.variantId;
-        }
+      }
+      if (upperSpec) {
+        sessionPayload.upperProductId = upperSpec.productId;
+        sessionPayload.upperVariantId = upperSpec.variantId;
+      } else if (!onePieceSpec && !lowerSpec && outerwearSpec) {
+        // Backwards compatibility when solo outerwear is submitted to legacy session handler
+        sessionPayload.upperProductId = outerwearSpec.productId;
+        sessionPayload.upperVariantId = outerwearSpec.variantId;
+      }
+      if (lowerSpec) {
+        sessionPayload.lowerProductId = lowerSpec.productId;
+        sessionPayload.lowerVariantId = lowerSpec.variantId;
+      }
+      if (outerwearSpec) {
+        sessionPayload.outerwearProductId = outerwearSpec.productId;
+        sessionPayload.outerwearVariantId = outerwearSpec.variantId;
       }
 
       const sessionRes = await apiFetch<Record<string, unknown>>(
@@ -2389,7 +3585,7 @@ export function VirtualTryOnModal({
           code: errCode,
           message:
             sessionRes.error?.message ||
-            'Không thể khởi tạo phiên Server VTON. Vui lòng thử lại.',
+            'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát.',
           quotaRefunded: errCode === 'POSE_TOO_CLOSE',
           remainingQuota: serverQuota?.remainingQuota ?? null,
         });
@@ -2420,6 +3616,7 @@ export function VirtualTryOnModal({
           'CACHE_HIT';
       const immediateResultUrl = readStringField(
         sData,
+        'sanitizedMinioPresignedUrl',
         'resultUrl',
         'resultImageUrl',
       );
@@ -2438,8 +3635,8 @@ export function VirtualTryOnModal({
           providerDisplayBadge:
             readStringField(sData, 'providerDisplayBadge', 'providerBadge') ??
             (cacheHit
-              ? '⚡ CACHE_HIT · 0đ · Không trừ quota'
-              : `✦ Server VTON · ${providerUsed}`),
+              ? '⚡ Kết quả tức thì · Không trừ lượt'
+              : '✦ Thử Ảnh Chuẩn HD'),
           cacheHit,
           expiresAtIso,
           purgeAtMs,
@@ -2473,11 +3670,13 @@ export function VirtualTryOnModal({
       await runSynthesizeFallback('Kết nối tải trực tiếp tạm gián đoạn.');
     }
   }, [
+    activeGarmentCategory,
     activeGarmentSpecs,
     cleanupServerVtonTransport,
     fetchServerVtonQuota,
     lightingPreset,
     monitorServerVtonSession,
+    needsFullBodyFraming,
     serverPortrait,
     serverPrivacyConsent,
     serverQuota?.remainingQuota,
@@ -2557,6 +3756,11 @@ export function VirtualTryOnModal({
       const slot = inferGarmentSlot(product);
       setCartNotice(null);
       setViewingSavedLook(null);
+      if (!isCustomGarmentProductId(product.id)) {
+        setGarmentVisionResult(null);
+        garmentVisionResultRef.current = null;
+        setMultiLayerVisionNotice(null);
+      }
 
       if (tryOnMode === TryOnMode.SINGLE) {
         setActiveSlots({
@@ -2735,22 +3939,725 @@ export function VirtualTryOnModal({
     focusedSpec?.product,
   ]);
 
-  // Compact Compare Bar Actions
-  const displayAfterImageUrl =
+  // Compact Compare Bar Actions — STRICT P0-3 INVARIANT:
+  // NEVER fall back to `personFrame.dataUrl` or `serverPortrait.previewDataUrl`!
+  const resolvedAfterUrl =
     viewingSavedLook?.resultDataUrl ??
     (engineMode === 'server_vton'
-      ? serverResult?.resultUrl ?? serverPortrait?.previewDataUrl ?? null
-      : synthesisResult?.resultDataUrl ?? personFrame?.dataUrl ?? null);
+      ? serverResult?.resultUrl ?? null
+      : synthesisResult?.resultDataUrl ?? null);
+
+  const referenceBeforeUrl =
+    engineMode === 'server_vton'
+      ? serverPortrait?.previewDataUrl ?? null
+      : personFrame?.dataUrl ?? null;
+
+  const hasValidAiResult = Boolean(
+    resolvedAfterUrl &&
+      referenceBeforeUrl &&
+      resolvedAfterUrl !== referenceBeforeUrl &&
+      (engineMode === 'server_vton' ? !serverErrorBanner : !synthesisError),
+  );
 
   const canSaveCurrent = Boolean(
-    (engineMode === 'server_vton'
-      ? Boolean(serverResult?.resultUrl && !serverRunning)
-      : Boolean(
-          isShowingResultStage &&
-            synthesisResult?.resultDataUrl &&
-            !synthesizing,
-        )) && savedLooks.length < MAX_SAVED_LOOKS,
+    hasValidAiResult &&
+      (engineMode === 'server_vton'
+        ? Boolean(serverResult?.resultUrl && !serverRunning)
+        : Boolean(
+            isShowingResultStage &&
+              synthesisResult?.resultDataUrl &&
+              !synthesizing,
+          )) &&
+      savedLooks.length < MAX_SAVED_LOOKS,
   );
+
+  const handleRetrySynthesis = useCallback(() => {
+    if (synthesizing) return;
+    setSynthesisError(null);
+    setViewingSavedLook(null);
+    setSynthesisRetryNonce((prev) => prev + 1);
+  }, [synthesizing]);
+
+  // Vision Feature 2: Smart Custom Garment Analyze (updates sleeveStyle for cleaner CatVTON mask)
+  const runCustomGarmentVisionInspect = useCallback(
+    async (params: {
+      productId: string;
+      imageSource: string;
+      currentSleeveStyle?: GarmentSleeveStyle;
+      targetCategory?: TryOnGarmentCategory;
+      precomputedVision?: TryOnVisionInspectResponse | null;
+    }) => {
+      if (garmentVisionAbortRef.current) {
+        garmentVisionAbortRef.current.abort();
+      }
+
+      if (params.precomputedVision?.garmentAnalysis) {
+        garmentVisionResultRef.current = params.precomputedVision;
+        setGarmentVisionDismissed(false);
+        setGarmentVisionLoading(false);
+        setGarmentVisionResult(params.precomputedVision);
+        const detectedSleeve = params.precomputedVision.garmentAnalysis.sleeveStyle;
+        if (
+          detectedSleeve &&
+          detectedSleeve !== (params.currentSleeveStyle ?? 'short_sleeve')
+        ) {
+          setCustomGarmentMetaMap((prev) => ({
+            ...prev,
+            [params.productId]: {
+              ...(prev[params.productId] ?? {}),
+              sleeveStyle: detectedSleeve,
+            },
+          }));
+        }
+        return;
+      }
+
+      const controller = new AbortController();
+      garmentVisionAbortRef.current = controller;
+      setGarmentVisionDismissed(false);
+      setGarmentVisionLoading(true);
+      setGarmentVisionResult(null);
+      garmentVisionResultRef.current = null;
+
+      let runPromise: Promise<TryOnVisionInspectResponse | null> | null = null;
+      runPromise = (async (): Promise<TryOnVisionInspectResponse | null> => {
+        try {
+          const prepared = await prepareVisionDataUrlFromImageSource(
+            params.imageSource,
+            640,
+          );
+          if (controller.signal.aborted || !prepared) {
+            return null;
+          }
+          const res = await inspectTryOnVision(
+            {
+              task: 'GARMENT_ANALYZE',
+              imageDataUrl: prepared,
+              ...(params.targetCategory
+                ? { targetCategory: params.targetCategory }
+                : {}),
+            },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return null;
+          if (res?.garmentAnalysis) {
+            garmentVisionResultRef.current = res;
+            setGarmentVisionResult(res);
+            const detectedSleeve = res.garmentAnalysis.sleeveStyle;
+            if (
+              detectedSleeve &&
+              detectedSleeve !== (params.currentSleeveStyle ?? 'short_sleeve')
+            ) {
+              setCustomGarmentMetaMap((prev) => ({
+                ...prev,
+                [params.productId]: {
+                  ...(prev[params.productId] ?? {}),
+                  sleeveStyle: detectedSleeve,
+                },
+              }));
+            }
+            return res;
+          }
+          return null;
+        } finally {
+          if (garmentVisionPromiseRef.current === runPromise) {
+            garmentVisionPromiseRef.current = null;
+          }
+          if (!controller.signal.aborted) {
+            setGarmentVisionLoading(false);
+          }
+        }
+      })();
+
+      garmentVisionPromiseRef.current = runPromise;
+      await runPromise;
+    },
+    [],
+  );
+
+  // Vision Feature 3: AI Stylist Critique on Synthesized Try-On Result
+  useEffect(() => {
+    if (stylistVisionAbortRef.current) {
+      stylistVisionAbortRef.current.abort();
+      stylistVisionAbortRef.current = null;
+    }
+    setStylistVisionLoading(false);
+    setStylistVisionResult(null);
+    setStylistVisionOpen(false);
+  }, [resolvedAfterUrl]);
+
+  const activeMotionGarmentKey = useMemo(
+    () =>
+      activeGarmentSpecs
+        .map((spec) => `${spec.slot}:${spec.productId}:${spec.variantId}`)
+        .join('|'),
+    [activeGarmentSpecs],
+  );
+
+  // Zero-PII RAM-only: purge 2.5D Motion Reel whenever garment, portrait, result, mode, or modal changes
+  useEffect(() => {
+    clearMotionReelState();
+  }, [
+    activeMotionGarmentKey,
+    clearMotionReelState,
+    engineMode,
+    isActive,
+    personFrame?.frameHash,
+    resolvedAfterUrl,
+    serverPortrait?.sha256Hash,
+  ]);
+
+  const handleGenerateMotionReel = useCallback(
+    async (presetOverride?: MotionReelPreset) => {
+      if (!hasValidAiResult || !resolvedAfterUrl) return;
+      const targetPreset = presetOverride ?? motionPreset;
+      if (motionReelAbortRef.current) {
+        motionReelAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      motionReelAbortRef.current = controller;
+      setMotionReelLoading(true);
+      setMotionReelError(null);
+
+      try {
+        const clothType = resolveMotionReelClothType(
+          focusedSpec,
+          activeGarmentSpecs,
+        );
+        const result = await requestOfflineMotionReel({
+          imageDataUrl: resolvedAfterUrl,
+          clothType,
+          preset: targetPreset,
+          durationSeconds: 3.0,
+          fps: 18,
+          outputFormat: 'webp',
+          headers: getGuestHeader(),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setMotionReel(result);
+        setMotionViewMode('motion');
+        showAtelierToast(
+          'Đã tạo Ảnh Động 2.5D Lookbook offline (0₫ · chỉ giữ tạm trên RAM).',
+          'gold',
+        );
+      } catch (err) {
+        if (isAbortError(err) || controller.signal.aborted) return;
+        const message =
+          err instanceof TryOnSynthesisError || err instanceof Error
+            ? err.message
+            : 'Dịch vụ tạo Ảnh Động 2.5D offline hiện tạm bận. Ảnh thử đồ tĩnh HD của bạn vẫn được giữ nguyên.';
+        setMotionReelError(message);
+      } finally {
+        if (motionReelAbortRef.current === controller) {
+          motionReelAbortRef.current = null;
+        }
+        if (!controller.signal.aborted) {
+          setMotionReelLoading(false);
+        }
+      }
+    },
+    [
+      activeGarmentSpecs,
+      focusedSpec,
+      hasValidAiResult,
+      motionPreset,
+      resolvedAfterUrl,
+    ],
+  );
+
+  const handleDownloadMotionReel = useCallback(() => {
+    if (!motionReel?.motionDataUrl || typeof document === 'undefined') {
+      return;
+    }
+    const bytes = dataUrlToUint8Array(motionReel.motionDataUrl);
+    if (!bytes || bytes.byteLength === 0) {
+      const fallbackAnchor = document.createElement('a');
+      fallbackAnchor.href = motionReel.motionDataUrl;
+      fallbackAnchor.download = `tryvibe-lookbook-2.5d-${motionReel.preset}.webp`;
+      document.body.appendChild(fallbackAnchor);
+      fallbackAnchor.click();
+      document.body.removeChild(fallbackAnchor);
+      return;
+    }
+    const blobBuffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(blobBuffer).set(bytes);
+    const blob = new Blob([blobBuffer], {
+      type: motionReel.contentType || 'image/webp',
+    });
+    const blobUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = `tryvibe-lookbook-2.5d-${motionReel.preset}.webp`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(blobUrl);
+    }, 1500);
+  }, [motionReel]);
+
+  const handleRequestStylistVisionReview = useCallback(async () => {
+    if (stylistVisionLoading || !resolvedAfterUrl) return;
+    if (stylistVisionResult?.stylistCritique) {
+      setStylistVisionOpen((prev) => !prev);
+      return;
+    }
+
+    if (stylistVisionAbortRef.current) {
+      stylistVisionAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    stylistVisionAbortRef.current = controller;
+    setStylistVisionLoading(true);
+
+    try {
+      const prepared = await prepareVisionDataUrlFromImageSource(
+        resolvedAfterUrl,
+        640,
+      );
+      if (controller.signal.aborted) return;
+      if (!prepared) {
+        showAtelierToast(
+          'Không thể đọc khung ảnh kết quả để nhận xét lúc này.',
+          'warning',
+        );
+        return;
+      }
+
+      const primarySpec = focusedSpec ?? activeGarmentSpecs[0] ?? null;
+      const summaryParts = [
+        primarySpec?.name || activeGarmentSummaryText || 'Thiết kế TryVibe',
+        primarySpec?.colorName ? `màu ${primarySpec.colorName}` : '',
+        activeGarmentCategory,
+      ].filter(Boolean);
+      const garmentSummary = summaryParts.join(' · ').slice(0, 240);
+
+      const res = await inspectTryOnVision(
+        {
+          task: 'RESULT_STYLIST',
+          imageDataUrl: prepared,
+          privacyConsent: true,
+          garmentSummary,
+          targetCategory: activeGarmentCategory,
+        },
+        { signal: controller.signal },
+      );
+
+      if (controller.signal.aborted) return;
+      if (res?.stylistCritique) {
+        setStylistVisionResult(res);
+        setStylistVisionOpen(true);
+      } else {
+        showAtelierToast(
+          'AI Stylist tạm thời bận — bạn vẫn có thể lưu ảnh hoặc đặt mua ngay.',
+          'warning',
+        );
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setStylistVisionLoading(false);
+      }
+    }
+  }, [
+    activeGarmentCategory,
+    activeGarmentSpecs,
+    activeGarmentSummaryText,
+    focusedSpec,
+    resolvedAfterUrl,
+    stylistVisionLoading,
+    stylistVisionResult,
+  ]);
+
+  const handleGarmentPayloadDrop = useCallback(
+    (
+      payload: TryOnDragGarmentPayload,
+      precomputedVision?: TryOnVisionInspectResponse | null,
+    ) => {
+      const matched =
+        extendedProductById.get(payload.productId) ??
+        (payload.slug
+          ? allProducts.find((p) => p.slug === payload.slug)
+          : undefined);
+      if (matched) {
+        handleWearProduct(matched);
+        if (isCustomGarmentProductId(matched.id) && payload.imageUrl) {
+          setMultiLayerVisionNotice(null);
+          void runCustomGarmentVisionInspect({
+            productId: matched.id,
+            imageSource: payload.garmentStudioDataUrl ?? payload.imageUrl,
+            currentSleeveStyle: payload.sleeveStyle,
+            targetCategory: payload.garmentCategory,
+            precomputedVision,
+          });
+        }
+        showAtelierToast(`Đã chọn "${matched.name}" để ướm thử!`, 'gold');
+        return;
+      }
+
+      if (payload.imageUrl) {
+        setMultiLayerVisionNotice(null);
+        const customProd = synthesizeCustomGarmentProduct(payload);
+        if (
+          payload.garmentRgbaDataUrl ||
+          payload.garmentStudioDataUrl ||
+          payload.sleeveStyle ||
+          payload.garmentBounds
+        ) {
+          setCustomGarmentMetaMap((prev) => ({
+            ...prev,
+            [customProd.id]: {
+              garmentRgbaDataUrl: payload.garmentRgbaDataUrl,
+              garmentStudioDataUrl: payload.garmentStudioDataUrl,
+              sleeveStyle: payload.sleeveStyle,
+              garmentBounds: payload.garmentBounds,
+            },
+          }));
+        }
+        setCustomGarmentProducts((prev) => [
+          customProd,
+          ...prev.filter((p) => p.id !== customProd.id),
+        ]);
+        handleWearProduct(customProd);
+        void runCustomGarmentVisionInspect({
+          productId: customProd.id,
+          imageSource: payload.garmentStudioDataUrl ?? payload.imageUrl,
+          currentSleeveStyle: payload.sleeveStyle,
+          targetCategory: payload.garmentCategory,
+          precomputedVision,
+        });
+        showAtelierToast(
+          `Đã đặt "${customProd.name}" vào gương thử đồ AI!`,
+          'gold',
+        );
+        return;
+      }
+
+      showAtelierToast(
+        `Đã nhận "${payload.name}" — chọn mẫu tương ứng trong Tủ đồ Atelier.`,
+        'gold',
+      );
+    },
+    [
+      allProducts,
+      extendedProductById,
+      handleWearProduct,
+      runCustomGarmentVisionInspect,
+    ],
+  );
+
+  const handleMultiLayerGarmentPayloadsDrop = useCallback(
+    (
+      payloads: TryOnDragGarmentPayload[],
+      scanRes?: TryOnMultiLayerScanResponse | null,
+    ) => {
+      if (payloads.length <= 1) {
+        if (payloads[0]) {
+          handleGarmentPayloadDrop(payloads[0]);
+        }
+        return;
+      }
+
+      const createdProducts: ProductSpuDto[] = [];
+      const nextSlots: ActiveSlots = {};
+      const metaPatch: Record<
+        string,
+        {
+          garmentRgbaDataUrl?: string;
+          garmentStudioDataUrl?: string;
+          sleeveStyle?: GarmentSleeveStyle;
+          garmentBounds?: NormalizedGarmentBounds;
+        }
+      > = {};
+
+      for (const payload of payloads) {
+        const slot: TryOnGarmentSlot = payload.slot ?? 'upper';
+        const customProd = synthesizeCustomGarmentProduct({
+          ...payload,
+          slot,
+        });
+        createdProducts.push(customProd);
+        nextSlots[slot] = { productId: customProd.id, variantIdx: 0 };
+        metaPatch[customProd.id] = {
+          garmentRgbaDataUrl: payload.garmentRgbaDataUrl,
+          garmentStudioDataUrl: payload.garmentStudioDataUrl ?? payload.imageUrl,
+          sleeveStyle: payload.sleeveStyle,
+          garmentBounds: payload.garmentBounds,
+        };
+      }
+
+      const slotKeys = Object.keys(nextSlots) as TryOnGarmentSlot[];
+      if (slotKeys.length <= 1) {
+        if (payloads[0]) {
+          handleGarmentPayloadDrop(payloads[0]);
+        }
+        return;
+      }
+
+      setCustomGarmentMetaMap((prev) => ({
+        ...prev,
+        ...metaPatch,
+      }));
+      setCustomGarmentProducts((prev) => {
+        const newIds = new Set(createdProducts.map((p) => p.id));
+        return [...createdProducts, ...prev.filter((p) => !newIds.has(p.id))];
+      });
+      setTryOnMode(TryOnMode.MIX_MATCH_OUTFIT);
+      setActiveSlots(nextSlots);
+      setFocusedSlot(slotKeys[0]!);
+      setViewingSavedLook(null);
+      setCartNotice(null);
+      setGarmentVisionDismissed(false);
+      setGarmentVisionLoading(false);
+      setGarmentVisionResult(null);
+      garmentVisionResultRef.current = null;
+      setMultiLayerVisionNotice({
+        layerCount: slotKeys.length,
+        labels: payloads.map(
+          (p) => `${SLOT_LABELS[p.slot ?? 'upper']}: ${p.name}`,
+        ),
+        aiProvider: scanRes?.aiProvider,
+      });
+
+      showAtelierToast(
+        `Qwen3.5 Vision đã tự động bóc tách ${slotKeys.length} lớp trang phục từ ảnh mẫu`,
+        'gold',
+      );
+    },
+    [handleGarmentPayloadDrop],
+  );
+
+  const applyModalCustomGarmentInput = useCallback(
+    async (input: {
+      file?: File;
+      imageUrl?: string;
+      suggestedName?: string;
+    }) => {
+      try {
+        setGarmentVisionDismissed(false);
+        setGarmentVisionLoading(true);
+
+        const preparedDataUrl = await prepareVisionDataUrlFromCustomInput(
+          input,
+          768,
+        );
+
+        let fallbackVisionRes: TryOnVisionInspectResponse | null = null;
+        if (preparedDataUrl) {
+          const summaryHint = input.suggestedName?.trim().slice(0, 240);
+          let scanRes = await scanMultiLayerGarmentSet({
+            imageDataUrl: preparedDataUrl,
+            ...(summaryHint ? { garmentSummary: summaryHint } : {}),
+          });
+
+          if (!scanRes) {
+            fallbackVisionRes = await inspectTryOnVision({
+              task: 'GARMENT_ANALYZE',
+              imageDataUrl: preparedDataUrl,
+              ...(summaryHint ? { garmentSummary: summaryHint } : {}),
+            });
+            const detectedLayers =
+              fallbackVisionRes?.garmentAnalysis?.detectedLayers ?? [];
+            if (detectedLayers.length > 1) {
+              scanRes = await scanMultiLayerGarmentSet({
+                imageDataUrl: preparedDataUrl,
+                targetSlots: detectedLayers.map((l) => l.slot).slice(0, 3),
+                ...(summaryHint ? { garmentSummary: summaryHint } : {}),
+              });
+            }
+          }
+
+          if (scanRes?.ok && scanRes.layers.length > 1) {
+            const multiPayloads = mapMultiLayerScanToGarmentPayloads(
+              scanRes,
+              input.suggestedName,
+            );
+            if (multiPayloads.length > 1) {
+              setGarmentVisionLoading(false);
+              handleMultiLayerGarmentPayloadsDrop(multiPayloads, scanRes);
+              return;
+            }
+          }
+        }
+
+        const customPayload = await cleanAndNormalizeCustomGarmentImage(
+          {
+            file: input.file,
+            imageUrl: input.imageUrl,
+            suggestedName: input.suggestedName,
+            preferredSlot: focusedSlot,
+          },
+          getGuestHeader(),
+        );
+        handleGarmentPayloadDrop(customPayload, fallbackVisionRes);
+      } catch (err) {
+        setGarmentVisionLoading(false);
+        showAtelierToast(
+          err instanceof Error
+            ? err.message
+            : 'Không thể đọc ảnh trang phục vừa chọn.',
+          'warning',
+        );
+      }
+    },
+    [focusedSlot, handleGarmentPayloadDrop, handleMultiLayerGarmentPayloadsDrop],
+  );
+
+  // Global Ctrl+V clipboard paste inside VirtualTryOnModal (Static HD / Server VTON) -> Multi-layer Vision scan + fallback
+  useEffect(() => {
+    if (
+      !isActive ||
+      typeof window === 'undefined' ||
+      engineMode === 'live_webrtc' ||
+      modalScannerOpen ||
+      (engineMode === 'ar_mirror' && inputTab === 'upload' && !personFrame)
+    ) {
+      return undefined;
+    }
+    const onModalPaste = (event: ClipboardEvent) => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      const extracted = extractDroppedOrPastedImageSource(event.clipboardData);
+      if (!extracted) return;
+      event.preventDefault();
+      void applyModalCustomGarmentInput(extracted);
+    };
+    window.addEventListener('paste', onModalPaste);
+    return () => window.removeEventListener('paste', onModalPaste);
+  }, [
+    applyModalCustomGarmentInput,
+    engineMode,
+    inputTab,
+    isActive,
+    modalScannerOpen,
+    personFrame,
+  ]);
+
+  const handleSelectParsedSuggestion = useCallback(
+    (suggestion: CatalogSuggestionItem, _layer: ParsedGarmentLayer) => {
+      const matched =
+        extendedProductById.get(suggestion.spuId) ??
+        allProducts.find((p) => p.slug === suggestion.slug);
+      if (matched) {
+        handleWearProduct(matched);
+        showAtelierToast(
+          `Đã chọn gợi ý "${matched.name}" từ tách lớp AI!`,
+          'gold',
+        );
+        return;
+      }
+      showAtelierToast(
+        `Gợi ý "${suggestion.title}" đang đồng bộ từ kho TryVibe.`,
+        'gold',
+      );
+    },
+    [allProducts, extendedProductById, handleWearProduct],
+  );
+
+  const handleLiveSnapshotCaptured = useCallback(
+    (snapshot: {
+      dataUrl: string;
+      title: string;
+      garmentSummary: string;
+      productId?: string;
+      variantId?: string;
+      colorName?: string;
+      source?: 'live_video';
+    }) => {
+      const primary = focusedSpec ?? activeGarmentSpecs[0] ?? null;
+      const { looks } = pipMirrorStore.pushSavedLook({
+        id: `live-snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: snapshot.title,
+        subtitle: `Live WebRTC · Size ${selectedSizeCode}`,
+        priceVnd: totalOutfitPriceVnd || primary?.priceVnd || 0,
+        resultDataUrl: snapshot.dataUrl,
+        createdAt: Date.now(),
+        garmentSummary: snapshot.garmentSummary,
+        source: 'live_video',
+        productId: snapshot.productId ?? primary?.productId,
+        variantId: snapshot.variantId ?? primary?.variantId,
+        skuId: primary?.skuId,
+        slug: primary?.slug,
+      });
+      showAtelierToast(
+        `Đã lưu Look Live Video vào khay đối chiếu (${looks.length}/${MAX_SAVED_LOOKS}) — Đối chiếu & thêm vào giỏ ngay!`,
+        'gold',
+      );
+    },
+    [activeGarmentSpecs, focusedSpec, selectedSizeCode, totalOutfitPriceVnd],
+  );
+
+  const handleMinimizeToPip = useCallback(() => {
+    const primary = focusedSpec ?? activeGarmentSpecs[0] ?? null;
+    const primaryMeta = primary ? customGarmentMetaMap[primary.productId] : undefined;
+    const primaryVariant = primary
+      ? primary.product.variants[primary.variantIdx] ?? primary.product.variants[0]
+      : undefined;
+    pipMirrorStore.minimizeFromModal({
+      activeGarment: primary
+        ? {
+            productId: primary.productId,
+            variantId: primary.variantId,
+            skuId: primary.skuId,
+            slug: primary.slug,
+            name: primary.name,
+            imageUrl: primary.garmentImageUrl,
+            garmentRgbaDataUrl:
+              primaryMeta?.garmentRgbaDataUrl ||
+              primaryVariant?.tryonFlatPreviewUrl ||
+              primary.product.tryonFlatAssetUrl ||
+              undefined,
+            garmentStudioDataUrl:
+              primaryMeta?.garmentStudioDataUrl ||
+              primaryVariant?.studioLayerUrl ||
+              primary.garmentImageUrl,
+            sleeveStyle: primaryMeta?.sleeveStyle,
+            garmentBounds: primaryMeta?.garmentBounds,
+            colorName: primary.colorName,
+            colorHex: primary.colorHex,
+            priceVnd: primary.priceVnd,
+            slot: primary.slot,
+            garmentCategory: resolveGarmentCategoryForSpec(primary),
+          }
+        : null,
+      personFrame,
+      privacyConsent,
+      resultDataUrl: hasValidAiResult ? resolvedAfterUrl : null,
+      providerBadge: hasValidAiResult ? formatProviderBadge(synthesisResult) : null,
+      lightingPreset,
+      capabilities,
+      mode:
+        engineMode === 'live_webrtc'
+          ? 'live_webrtc'
+          : 'offline_hd',
+    });
+    if (onMinimizeToPip) {
+      onMinimizeToPip();
+    } else if (onClose) {
+      onClose();
+    }
+  }, [
+    activeGarmentSpecs,
+    capabilities,
+    customGarmentMetaMap,
+    engineMode,
+    focusedSpec,
+    hasValidAiResult,
+    lightingPreset,
+    onClose,
+    onMinimizeToPip,
+    personFrame,
+    privacyConsent,
+    resolvedAfterUrl,
+    synthesisResult,
+  ]);
 
   const handleSaveCurrentLook = useCallback(() => {
     const activeResultUrl =
@@ -2774,7 +4681,7 @@ export function VirtualTryOnModal({
       ? `${focusedSpec.colorName} · Size ${selectedSizeCode}`
       : `Size ${selectedSizeCode}`;
 
-    const newLook: SavedTryOnLook = {
+    const { looks } = pipMirrorStore.pushSavedLook({
       id: `look-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       title,
       subtitle,
@@ -2782,11 +4689,14 @@ export function VirtualTryOnModal({
       resultDataUrl: activeResultUrl,
       createdAt: Date.now(),
       garmentSummary: activeGarmentSummaryText || title,
-    };
-
-    setSavedLooks((prev) => [...prev, newLook].slice(0, MAX_SAVED_LOOKS));
+      source: 'static_tryon',
+      productId: focusedSpec?.productId,
+      variantId: focusedSpec?.variantId,
+      skuId: focusedSpec?.skuId,
+      slug: focusedSpec?.slug,
+    });
     showAtelierToast(
-      `Đã lưu "${title}" vào khay đối chiếu (${savedLooks.length + 1}/${MAX_SAVED_LOOKS}).`,
+      `Đã lưu "${title}" vào khay đối chiếu (${looks.length}/${MAX_SAVED_LOOKS}).`,
       'gold',
     );
   }, [
@@ -2802,11 +4712,37 @@ export function VirtualTryOnModal({
   ]);
 
   const handleRemoveSavedLook = useCallback((id: string) => {
-    setSavedLooks((prev) => prev.filter((item) => item.id !== id));
+    pipMirrorStore.removeSavedLook(id);
     setViewingSavedLook((prev) => (prev?.id === id ? null : prev));
   }, []);
 
+  const handleRetakeFullBody = useCallback(() => {
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+      activeAbortControllerRef.current = null;
+    }
+    clearMotionReelState();
+    synthesisReqIdRef.current += 1;
+    setSynthesizing(false);
+    setSynthesisProgress(null);
+    setSynthesisError(null);
+    setViewingSavedLook(null);
+    setSynthesisResult(null);
+    sessionPersonStore.clearFrame(false);
+    setPersonFrame(null);
+    userPickedEngineRef.current = true;
+    setEngineMode('ar_mirror');
+    setInputTab('camera');
+  }, [clearMotionReelState]);
+
+  const isHalfBodyMismatchForFullGarment = Boolean(
+    personFrame &&
+      needsFullBodyFraming &&
+      personFrame.isFullBodyCaptured === false,
+  );
+
   const handleRetakePhoto = useCallback(() => {
+    clearMotionReelState();
     if (engineMode === 'server_vton') {
       cleanupServerVtonTransport();
       setServerRunning(false);
@@ -2829,166 +4765,193 @@ export function VirtualTryOnModal({
     setSynthesisError(null);
     setViewingSavedLook(null);
     setSynthesisResult(null);
-    if (inputTab === 'presets') {
-      sessionPersonStore.clearFrame(false);
-      setPersonFrame(null);
-      setInputTab('upload');
-      return;
-    }
     sessionPersonStore.clearFrame(false);
     setPersonFrame(null);
-  }, [cleanupServerVtonTransport, engineMode, inputTab]);
+  }, [cleanupServerVtonTransport, clearMotionReelState, engineMode]);
 
   const handleDownloadResult = useCallback(() => {
-    if (!displayAfterImageUrl || typeof document === 'undefined') return;
+    const downloadUrl =
+      viewingSavedLook?.resultDataUrl ??
+      (hasValidAiResult ? resolvedAfterUrl : null);
+    if (!downloadUrl || typeof document === 'undefined') {
+      return;
+    }
     const anchor = document.createElement('a');
-    anchor.href = displayAfterImageUrl;
+    anchor.href = downloadUrl;
     anchor.download = `tryvibe-atelier-tryon-${selectedSizeCode.toLowerCase()}.webp`;
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-  }, [displayAfterImageUrl, selectedSizeCode]);
+  }, [hasValidAiResult, resolvedAfterUrl, selectedSizeCode, viewingSavedLook?.resultDataUrl]);
 
   // High-Conversion Sticky Buy CTA -> adds exact SKU (color + size) to cart, fires `fromAiTryOn: true` / `THEM_GIO_SAU_THU` AI Funnel telemetry & opens QuickBagDrawer
-  const handleAddToBag = useCallback(async () => {
-    if (activeGarmentSpecs.length === 0 || addingToCart) return;
-    setAddingToCart(true);
-    setCartNotice(null);
-
-    const activeTryOnSessionId =
-      engineMode === 'server_vton'
-        ? serverResult?.sessionId ?? undefined
-        : synthesisResult?.jobId ?? undefined;
-
-    try {
-      let cartResult: CartDto | null = null;
-      let ok = false;
-
-      if (activeGarmentSpecs.length >= 2) {
-        const res = await apiFetch<CartDto>('/bff/v1/cart/outfit-bundle', {
-          method: 'POST',
-          headers: getGuestHeader(),
-          skipAuthRefresh: true,
-          timeoutMs: 6000,
-          body: JSON.stringify({
-            ...(activeTryOnSessionId ? { sessionId: activeTryOnSessionId } : {}),
-            items: activeGarmentSpecs.map((item) => ({
-              skuId: item.skuId,
-              productId: item.productId,
-              variantId: item.variantId,
-              sizeCode: selectedSizeCode,
-              quantity: 1,
-              slot: mapSlotToOutfitSlot(item.slot),
-              fromAiTryOn: true,
-              tuPhongThuDoAi: true,
-              ...(activeTryOnSessionId
-                ? { sessionId: activeTryOnSessionId }
-                : {}),
-            })),
-          }),
-        });
-        ok = res.ok;
-        cartResult = res.data;
-      } else {
-        const target = activeGarmentSpecs[0]!;
-        const res = await apiFetch<CartDto>('/bff/v1/cart/items', {
-          method: 'POST',
-          headers: getGuestHeader(),
-          skipAuthRefresh: true,
-          timeoutMs: 6000,
-          body: JSON.stringify({
-            skuId: target.skuId,
-            productId: target.productId,
-            variantId: target.variantId,
-            sizeCode: selectedSizeCode,
-            quantity: 1,
-            slot: mapSlotToOutfitSlot(target.slot),
-            fromAiTryOn: true,
-            tuPhongThuDoAi: true,
-            ...(activeTryOnSessionId
-              ? { sessionId: activeTryOnSessionId }
-              : {}),
-          }),
-        });
-        ok = res.ok;
-        cartResult = res.data;
+  const handleAddToBag = useCallback(
+    async (overrideSpecs?: ActiveGarmentSpec[]) => {
+      const rawSpecs =
+        overrideSpecs && overrideSpecs.length > 0
+          ? overrideSpecs
+          : activeGarmentSpecs;
+      const specsToAdd = rawSpecs.filter(
+        (item) => !isCustomGarmentProductId(item.productId),
+      );
+      if (specsToAdd.length === 0) {
+        if (rawSpecs.length > 0) {
+          showAtelierToast(
+            'Bạn đang thử ảnh trang phục bên ngoài — hãy chọn thiết kế TryVibe tương đồng trong Tủ đồ để đặt mua.',
+            'gold',
+          );
+        }
+        return;
       }
+      if (addingToCart) return;
+      setAddingToCart(true);
+      setCartNotice(null);
 
-      // When cart BFF is unreachable, still emit THEM_GIO_SAU_THU conversion signal directly
-      if (!ok) {
-        void Promise.allSettled(
-          activeGarmentSpecs.map((item) =>
-            apiFetch<unknown>('/bff/v1/storefront/tryon/signals', {
-              method: 'POST',
-              headers: getGuestHeader(),
-              skipAuthRefresh: true,
-              timeoutMs: 3500,
-              body: JSON.stringify({
-                productId: item.productId,
+      const activeTryOnSessionId =
+        engineMode === 'server_vton'
+          ? serverResult?.sessionId ?? undefined
+          : synthesisResult?.jobId ?? undefined;
+
+      try {
+        const res =
+          specsToAdd.length >= 2
+            ? await apiFetch<CartDto>('/bff/v1/cart/outfit-bundle', {
+                method: 'POST',
+                headers: getGuestHeader(),
+                timeoutMs: 6000,
+                body: JSON.stringify({
+                  ...(activeTryOnSessionId
+                    ? { sessionId: activeTryOnSessionId }
+                    : {}),
+                  items: specsToAdd.map((item) => ({
+                    skuId: item.skuId,
+                    productId: item.productId,
+                    variantId: item.variantId,
+                    sizeCode: selectedSizeCode,
+                    quantity: 1,
+                    slot: mapSlotToOutfitSlot(item.slot),
+                    fromAiTryOn: true,
+                    tuPhongThuDoAi: true,
+                    ...(activeTryOnSessionId
+                      ? { sessionId: activeTryOnSessionId }
+                      : {}),
+                  })),
+                }),
+              })
+            : await apiFetch<CartDto>('/bff/v1/cart/items', {
+                method: 'POST',
+                headers: getGuestHeader(),
+                timeoutMs: 6000,
+                body: JSON.stringify({
+                  skuId: specsToAdd[0]!.skuId,
+                  productId: specsToAdd[0]!.productId,
+                  variantId: specsToAdd[0]!.variantId,
+                  sizeCode: selectedSizeCode,
+                  quantity: 1,
+                  slot: mapSlotToOutfitSlot(specsToAdd[0]!.slot),
+                  fromAiTryOn: true,
+                  tuPhongThuDoAi: true,
+                  ...(activeTryOnSessionId
+                    ? { sessionId: activeTryOnSessionId }
+                    : {}),
+                }),
+              });
+
+        if (res.status === 401) {
+          clearStoredSession();
+          const returnPath = getCurrentReturnPath();
+          if (specsToAdd.length >= 2) {
+            requireStorefrontAuthForService({
+              type: 'ADD_OUTFIT_BUNDLE',
+              items: specsToAdd.map((item) => ({
                 skuId: item.skuId,
-                sizeCode: selectedSizeCode,
-                ...(activeTryOnSessionId
-                  ? { sessionId: activeTryOnSessionId }
-                  : {}),
-                signalType: 'THEM_GIO_SAU_THU',
-                eventType: 'THEM_GIO_SAU_THU',
-              }),
-            }),
-          ),
+                productId: item.productId,
+                variantId: item.variantId,
+                slot: mapSlotToOutfitSlot(item.slot),
+                qty: 1,
+                fromAiTryon: true,
+              })),
+              productTitle: `Bộ phối ${specsToAdd.length} thiết kế Try-On`,
+              thumbnailUrl: specsToAdd[0]?.garmentImageUrl || undefined,
+              openCartDrawer: true,
+              returnPath,
+              createdAt: Date.now(),
+            });
+          } else {
+            const target = specsToAdd[0]!;
+            requireStorefrontAuthForService({
+              type: 'ADD_TO_CART',
+              productId: target.productId,
+              variantId: target.variantId,
+              skuId: target.skuId,
+              sizeCode: selectedSizeCode,
+              colorName: target.colorName,
+              slot: mapSlotToOutfitSlot(target.slot),
+              fromAiTryon: true,
+              quantity: 1,
+              unitPriceVnd: target.priceVnd,
+              productTitle: target.name,
+              thumbnailUrl: target.garmentImageUrl || undefined,
+              openCartDrawer: true,
+              returnPath,
+              createdAt: Date.now(),
+            });
+          }
+          setCartNotice(
+            'Vui lòng đăng nhập thành viên TryVibe để lưu thiết kế vào giỏ hàng.',
+          );
+          return;
+        }
+
+        if (!res.ok || !res.data) {
+          const errorMessage =
+            res.error?.message ||
+            (res.status === 409
+              ? 'Sản phẩm hoặc kích cỡ này hiện đã hết hàng hoặc vượt quá tồn kho khả dụng.'
+              : res.status === 400
+                ? 'Thông tin sản phẩm hoặc kích cỡ không hợp lệ. Vui lòng kiểm tra lại.'
+                : 'Không thể thêm thiết kế vào giỏ hàng lúc này. Vui lòng thử lại sau.');
+          setCartNotice(errorMessage);
+          showAtelierToast(errorMessage, 'error');
+          return;
+        }
+
+        const serverCart = res.data;
+        setCartSnapshot(serverCart);
+        emitCartUpdated(serverCart);
+
+        const successText =
+          specsToAdd.length >= 2
+            ? `Đã thêm bộ phối ${specsToAdd.length} món (Size ${selectedSizeCode}) vào giỏ hàng.`
+            : `Đã thêm ${specsToAdd[0]!.name} · ${specsToAdd[0]!.colorName} (Size ${selectedSizeCode}) vào giỏ hàng.`;
+
+        setCartNotice(successText);
+        showAtelierToast(
+          'Đã thêm thiết kế từ Phòng Thử Đồ AI vào giỏ hàng!',
+          'success',
         );
+        onAddedToBag?.(serverCart);
+      } catch (err) {
+        const errorMessage =
+          err instanceof Error && err.message
+            ? `Không thể kết nối máy chủ để thêm vào giỏ hàng: ${err.message}`
+            : 'Không thể kết nối máy chủ để thêm vào giỏ hàng. Vui lòng thử lại sau.';
+        setCartNotice(errorMessage);
+        showAtelierToast(errorMessage, 'error');
+      } finally {
+        setAddingToCart(false);
       }
-
-      const finalCart =
-        ok && cartResult
-          ? cartResult
-          : buildLocalFallbackCart(
-              cartSnapshot,
-              activeGarmentSpecs,
-              selectedSizeCode,
-            );
-
-      setCartSnapshot(finalCart);
-      saveCachedCartSnapshot(finalCart);
-      emitCartUpdated(finalCart);
-
-      const successText =
-        activeGarmentSpecs.length >= 2
-          ? `Đã thêm bộ phối ${activeGarmentSpecs.length} món (Size ${selectedSizeCode}) vào giỏ hàng.`
-          : `Đã thêm ${activeGarmentSpecs[0]!.name} · ${activeGarmentSpecs[0]!.colorName} (Size ${selectedSizeCode}) vào giỏ hàng.`;
-
-      setCartNotice(successText);
-      showAtelierToast(
-        ok
-          ? 'Đã thêm thiết kế từ Phòng Thử Đồ AI vào giỏ hàng!'
-          : 'Đã lưu thiết kế vào túi đồ tạm — sẵn sàng đồng bộ.',
-        ok ? 'success' : 'gold',
-      );
-      onAddedToBag?.(finalCart);
-    } catch {
-      const localCart = buildLocalFallbackCart(
-        cartSnapshot,
-        activeGarmentSpecs,
-        selectedSizeCode,
-      );
-      setCartSnapshot(localCart);
-      saveCachedCartSnapshot(localCart);
-      emitCartUpdated(localCart);
-      setCartNotice('Đã lưu thiết kế vào túi đồ tạm của phiên hiện tại.');
-      showAtelierToast('Đã lưu thiết kế vào túi đồ tạm.', 'gold');
-      onAddedToBag?.(localCart);
-    } finally {
-      setAddingToCart(false);
-    }
-  }, [
-    activeGarmentSpecs,
-    addingToCart,
-    cartSnapshot,
-    engineMode,
-    onAddedToBag,
-    selectedSizeCode,
-    serverResult?.sessionId,
-    synthesisResult?.jobId,
-  ]);
+    },
+    [
+      activeGarmentSpecs,
+      addingToCart,
+      engineMode,
+      onAddedToBag,
+      selectedSizeCode,
+      serverResult?.sessionId,
+      synthesisResult?.jobId,
+    ],
+  );
 
   if (!isActive) {
     return null;
@@ -3000,6 +4963,188 @@ export function VirtualTryOnModal({
       : lightingPreset === 'evening'
         ? styles.stageBackdropEvening
         : styles.stageBackdropAtelier;
+
+  const activeLightingFilter =
+    LIGHTING_PRESET_CSS_FILTER[lightingPreset] ??
+    LIGHTING_PRESET_CSS_FILTER.atelier;
+
+  const isViewingMotionReel = Boolean(motionReel && motionViewMode === 'motion');
+
+  const motionReelStageFrame = motionReel ? (
+    <div
+      data-testid="tryon-motion-reel-stage"
+      className="relative flex aspect-[3/4] h-full max-h-full max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#EBCF8F]/60 bg-[#1C1410] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]"
+    >
+      <img
+        src={motionReel.motionDataUrl}
+        alt="Ảnh động 2.5D Lookbook TryVibe"
+        data-testid="tryon-motion-reel-img"
+        draggable={false}
+        style={{ filter: activeLightingFilter }}
+        className="block h-full w-full object-cover transition-[filter] duration-200 ease-out"
+      />
+      <span
+        data-testid="tryon-motion-reel-badge"
+        className="pointer-events-none absolute top-3 left-3 z-20 inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/85 px-2.5 py-0.5 font-mono text-[9.5px] font-semibold tracking-[0.04em] whitespace-nowrap text-[#EBCF8F] shadow-md backdrop-blur-md"
+      >
+        <span aria-hidden="true">✦</span>
+        <span>2.5D OFFLINE · 0₫ · RAM ONLY</span>
+      </span>
+
+      <div className="absolute right-3 bottom-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
+        <span className="rounded-full border border-[#B08A4A]/45 bg-[#1C1410]/82 px-2.5 py-1 font-mono text-[9.5px] whitespace-nowrap tabular-nums text-[#FBF7EF]/92 backdrop-blur-md">
+          {motionReel.fps} FPS · {motionReel.durationSeconds.toFixed(1)}s · WebP
+        </span>
+        <button
+          type="button"
+          data-testid="tryon-motion-download-btn"
+          onClick={handleDownloadMotionReel}
+          className="cursor-pointer rounded-full border border-[#EBCF8F]/75 bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3 py-1 text-[10.5px] font-semibold whitespace-nowrap text-[#1C1410] shadow-lg transition-all hover:brightness-105"
+        >
+          ⬇ Tải Ảnh Động (.webp)
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  const motionReelControlBar = (
+    <div
+      data-testid="tryon-motion-reel-controls"
+      className="flex w-full max-w-[520px] shrink-0 flex-col gap-1.5 rounded-xl border border-[#B08A4A]/35 bg-[#18110D]/94 px-3 py-2 text-[#FBF7EF]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {motionReel ? (
+          <div
+            role="group"
+            aria-label="Chuyển đổi giữa Ảnh Tĩnh HD và Ảnh Động 2.5D"
+            className="inline-flex items-center gap-0.5 rounded-full border border-[#B08A4A]/45 bg-[#120C09] p-0.5"
+          >
+            <button
+              type="button"
+              data-testid="tryon-motion-view-still-btn"
+              aria-pressed={motionViewMode === 'still'}
+              onClick={() => setMotionViewMode('still')}
+              className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-all ${
+                motionViewMode === 'still'
+                  ? 'bg-gradient-to-r from-[#EBCF8F] to-[#B08A4A] text-[#1C1410] shadow-sm'
+                  : 'text-[#FBF7EF]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]'
+              }`}
+            >
+              Ảnh Tĩnh HD
+            </button>
+            <button
+              type="button"
+              data-testid="tryon-motion-view-motion-btn"
+              aria-pressed={motionViewMode === 'motion'}
+              onClick={() => setMotionViewMode('motion')}
+              className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-all ${
+                motionViewMode === 'motion'
+                  ? 'bg-gradient-to-r from-[#EBCF8F] to-[#B08A4A] text-[#1C1410] shadow-sm'
+                  : 'text-[#FBF7EF]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]'
+              }`}
+            >
+              Ảnh Động 2.5D
+            </button>
+          </div>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium tracking-[0.04em] text-[#EBCF8F]">
+            <span>✨ Tạo Ảnh Động 2.5D (0đ)</span>
+          </span>
+        )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {motionReel && motionViewMode === 'still' ? (
+            <button
+              type="button"
+              data-testid="tryon-motion-download-bar-btn"
+              onClick={handleDownloadMotionReel}
+              className="cursor-pointer rounded-full border border-[#B08A4A]/55 bg-[#241A14] px-2.5 py-1 text-[10px] font-medium whitespace-nowrap text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#2F221A]"
+            >
+              Tải Ảnh Động (.webp)
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            data-testid="tryon-motion-generate-btn"
+            disabled={motionReelLoading || synthesizing || serverRunning}
+            onClick={() => void handleGenerateMotionReel()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3 py-1 text-[10.5px] font-semibold whitespace-nowrap text-[#1C1410] shadow-sm transition-all hover:brightness-105 disabled:cursor-wait disabled:opacity-65"
+          >
+            {motionReelLoading ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[#1C1410]/30 border-t-[#1C1410]"
+                />
+                <span>Đang tạo ảnh động 2.5D offline...</span>
+              </>
+            ) : (
+              <span>
+                {motionReel && motionReel.preset !== motionPreset
+                  ? '✨ Tạo Ảnh Động (mẫu mới)'
+                  : '✨ Tạo Ảnh Động'}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/18 pt-1.5">
+        <div
+          role="group"
+          aria-label="Chọn hiệu ứng chuyển động 2.5D Lookbook"
+          className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[#B08A4A]/32 bg-[#120C09] p-0.5"
+        >
+          {MOTION_REEL_PRESETS.map((option) => {
+            const isSelected = motionPreset === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                data-testid={option.testId}
+                aria-pressed={isSelected}
+                disabled={motionReelLoading}
+                onClick={() => {
+                  setMotionPreset(option.id);
+                  setMotionReelError(null);
+                }}
+                className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium tracking-[0.03em] whitespace-nowrap transition-all disabled:opacity-60 ${
+                  isSelected
+                    ? 'bg-gradient-to-r from-[#B08A4A] to-[#8A672C] text-[#FBF7EF] shadow-xs'
+                    : 'text-[#FBF7EF]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]'
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="font-mono text-[9px] tracking-[0.04em] whitespace-nowrap text-[#EBD9B4]/70">
+          {motionReel ? '2.5D OFFLINE · 0₫ · RAM ONLY' : 'Animated WebP · 0₫ · RAM Only'}
+        </span>
+      </div>
+
+      {motionReelError ? (
+        <div
+          role="alert"
+          data-testid="tryon-motion-reel-error"
+          className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/45 bg-amber-950/55 px-2.5 py-1.5 text-[10px] leading-snug text-amber-100"
+        >
+          <span>{motionReelError}</span>
+          <button
+            type="button"
+            aria-label="Đóng thông báo lỗi Ảnh Động 2.5D"
+            onClick={() => setMotionReelError(null)}
+            className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] text-amber-200/80 hover:bg-amber-900/60 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 
   const focusedProduct = focusedSpec?.product ?? null;
   const focusedVariantIdx = focusedSpec?.variantIdx ?? 0;
@@ -3020,6 +5165,39 @@ export function VirtualTryOnModal({
   })();
 
   const formattedPrice = FORMAT_VND(totalOutfitPriceVnd);
+  const retentionSeconds =
+    capabilities?.retentionSeconds ?? SERVER_VTON_DEFAULT_TTL_SEC;
+  const retentionMinutes = Math.max(1, Math.round(retentionSeconds / 60));
+  const activeTier = capabilities?.activeTier ?? TryOnProviderTier.UNCONFIGURED;
+  const capabilitiesBadge = resolveCapabilitiesBadgeInfo(
+    capabilities,
+    bffReachability,
+  );
+  const errorStatusBadge = (() => {
+    if (synthesisError?.isNetworkUnreachable || bffReachability === 'offline') {
+      return {
+        isHealthy: false,
+        label: BFF_OFFLINE_BADGE,
+        guidanceDetail:
+          'Hệ thống thử đồ AI đang bận, vui lòng thử lại sau giây lát.',
+      };
+    }
+    if (synthesisError?.isLocalWorkerOffline) {
+      return {
+        isHealthy: false,
+        label: LOCAL_WORKER_OFFLINE_BADGE,
+        guidanceDetail: LOCAL_WORKER_OFFLINE_GUIDANCE,
+      };
+    }
+    return {
+      isHealthy: capabilitiesBadge.isHealthy,
+      label: capabilitiesBadge.label,
+      guidanceDetail: capabilitiesBadge.workerStatusDetail,
+    };
+  })();
+  const showSeparateServerVtonTab =
+    hasDistinctExternalStaticVtonEngine(capabilities);
+  const shieldCount = capabilities?.securityShieldsActive?.length ?? 5;
   const ctaLabel = addingToCart
     ? 'ĐANG THÊM VÀO GIỎ HÀNG...'
     : tryOnMode === TryOnMode.MIX_MATCH_OUTFIT && activeGarmentSpecs.length >= 2
@@ -3047,7 +5225,7 @@ export function VirtualTryOnModal({
             data-testid="tryon-header-eyebrow"
             className="truncate text-[10px] font-medium tracking-[0.22em] uppercase text-[#EBCF8F]"
           >
-            PHÒNG THỬ ĐỒ AI · VIRTUAL TRY-ON ATELIER
+            PHÒNG THỬ ĐỒ AI · TRYVIBE
           </p>
           <h2
             data-testid="tryon-header-title"
@@ -3057,14 +5235,60 @@ export function VirtualTryOnModal({
           </h2>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            data-testid="tryon-generative-gateway-badge"
+            data-active-tier={activeTier}
+            data-local-worker-online={String(Boolean(capabilities?.localWorkerOnline))}
+            data-shields-count={String(shieldCount)}
+            data-retention-seconds={String(retentionSeconds)}
+            title={`${capabilitiesBadge.workerStatusDetail} · Bảo mật riêng tư tự xóa sau ${retentionMinutes} phút`}
+            className={`hidden items-center gap-1.5 rounded-full border px-3 py-1 text-[10px] font-medium tracking-[0.04em] md:inline-flex ${
+              capabilitiesBadge.isHealthy
+                ? 'border-[#EBCF8F]/50 bg-[#261B15] text-[#F4EBDA]'
+                : 'border-amber-400/55 bg-amber-950/55 text-amber-100'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${
+                capabilitiesBadge.isHealthy ? 'bg-emerald-400' : 'bg-amber-400'
+              }`}
+            />
+            <span
+              data-testid="tryon-capabilities-tier"
+              className="font-mono text-[10px] font-semibold text-[#EBCF8F]"
+            >
+              {capabilitiesBadge.label}
+            </span>
+            <span className="hidden text-[#B08A4A] xl:inline" aria-hidden="true">
+              ·
+            </span>
+            <span className="hidden font-mono text-[9.5px] text-emerald-300/90 xl:inline">
+              Bảo mật riêng tư
+            </span>
+          </span>
+
           <span
             data-testid="tryon-privacy-badge"
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#B08A4A]/45 bg-[#221813] px-3 py-1 text-[10px] font-medium tracking-[0.12em] uppercase text-[#EBCF8F]"
+            className="hidden items-center gap-1.5 rounded-full border border-[#B08A4A]/45 bg-[#221813] px-3 py-1 text-[10px] font-medium tracking-[0.12em] uppercase text-[#EBCF8F] lg:inline-flex"
           >
             <span aria-hidden="true">🔒</span>
-            <span>TỰ ĐỘNG XÓA ẢNH SAU 15 PHÚT</span>
+            <span>TỰ ĐỘNG XÓA SAU {retentionMinutes} PHÚT</span>
           </span>
+
+          {!embedded ? (
+            <button
+              type="button"
+              data-testid="tryon-minimize-pip-btn"
+              onClick={handleMinimizeToPip}
+              title="Thu gọn thành Gương Nổi PiP để vừa duyệt hàng vừa kéo-thả thử đồ"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#EBCF8F]/50 bg-[#261B15] px-3 py-1.5 text-[11px] font-medium text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#35261D]"
+            >
+              <span aria-hidden="true">↘</span>
+              <span className="hidden sm:inline">Gương PiP</span>
+            </button>
+          ) : null}
 
           {onClose ? (
             <button
@@ -3075,7 +5299,7 @@ export function VirtualTryOnModal({
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#EBCF8F]/50 bg-[#241A14] px-3.5 py-1.5 text-[11px] font-medium text-[#FBF7EF] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]"
             >
               <span aria-hidden="true">✕</span>
-              <span className="hidden sm:inline">Đóng phòng thử</span>
+              <span className="hidden sm:inline">Đóng</span>
             </button>
           ) : null}
         </div>
@@ -3083,50 +5307,79 @@ export function VirtualTryOnModal({
 
       {/* 2. Main 2-Column 100svh Atelier Studio Layout */}
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(0,1.08fr)_minmax(400px,0.92fr)]">
-        {/* LEFT COLUMN — Engine Mode Switch + Input Tabs / Server VTON + 3:4 Stage + Compare Bar */}
+        {/* LEFT COLUMN — Engine Mode Switch + Input Tabs / Server VTON / Live 0:40 + 3:4 Stage + Compare Bar */}
         <section
           aria-label="Sân khấu Phòng Thử Đồ AI"
           className="flex min-h-0 flex-col gap-2 overflow-hidden border-b border-[#B08A4A]/20 px-3 py-2.5 sm:px-5 sm:py-3 lg:border-r lg:border-b-0"
         >
-          {/* Stage Engine Mode Switch: Gương Căn Dáng & AR Trực Tiếp vs Thử Ảnh AI Chuyên Sâu (Server VTON) + Live Quota Badge */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          {/* Stage Engine Mode Switch + Live Quota Badge */}
+          <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-2">
             <div
               role="group"
               aria-label="Chọn chế độ phòng thử đồ"
-              className="inline-flex w-full items-center gap-1 rounded-full border border-[#B08A4A]/40 bg-[#140E0B] p-1 sm:w-auto"
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-full border border-[#B08A4A]/40 bg-[#140E0B] p-1"
             >
               <button
                 type="button"
-                data-testid="tryon-engine-ar-mirror"
-                aria-pressed={engineMode === 'ar_mirror'}
+                data-testid="tryon-engine-live-webrtc"
+                aria-pressed={engineMode === 'live_webrtc'}
                 onClick={() => {
+                  userPickedEngineRef.current = true;
+                  setEngineMode('live_webrtc');
+                  setViewingSavedLook(null);
+                }}
+                className={`inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-transparent px-3 py-1 text-[10.5px] font-medium tracking-[0.03em] whitespace-nowrap transition-all sm:flex-initial ${
+                  engineMode === 'live_webrtc'
+                    ? styles.goldPillActive
+                    : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"
+                />
+                <span>⚡ Gương Video Trực Tiếp</span>
+              </button>
+              <button
+                type="button"
+                data-testid="tryon-engine-ar-mirror"
+                aria-pressed={
+                  engineMode === 'ar_mirror' ||
+                  (!showSeparateServerVtonTab && engineMode === 'server_vton')
+                }
+                onClick={() => {
+                  userPickedEngineRef.current = true;
                   setEngineMode('ar_mirror');
                   setViewingSavedLook(null);
                 }}
                 className={`flex-1 cursor-pointer rounded-full border border-transparent px-3 py-1 text-[10.5px] font-medium tracking-[0.03em] whitespace-nowrap transition-all sm:flex-initial ${
-                  engineMode === 'ar_mirror'
+                  engineMode === 'ar_mirror' ||
+                  (!showSeparateServerVtonTab && engineMode === 'server_vton')
                     ? styles.goldPillActive
                     : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
                 }`}
               >
-                Gương Căn Dáng &amp; AR Trực Tiếp
+                ✦ Thử Ảnh Chuẩn HD
               </button>
-              <button
-                type="button"
-                data-testid="tryon-engine-server-vton"
-                aria-pressed={engineMode === 'server_vton'}
-                onClick={() => {
-                  setEngineMode('server_vton');
-                  setViewingSavedLook(null);
-                }}
-                className={`flex-1 cursor-pointer rounded-full border border-transparent px-3 py-1 text-[10.5px] font-medium tracking-[0.03em] whitespace-nowrap transition-all sm:flex-initial ${
-                  engineMode === 'server_vton'
-                    ? styles.goldPillActive
-                    : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
-                }`}
-              >
-                ✦ Thử Ảnh AI Chuyên Sâu (Server VTON)
-              </button>
+              {showSeparateServerVtonTab ? (
+                <button
+                  type="button"
+                  data-testid="tryon-engine-server-vton"
+                  aria-pressed={engineMode === 'server_vton'}
+                  onClick={() => {
+                    userPickedEngineRef.current = true;
+                    setEngineMode('server_vton');
+                    setViewingSavedLook(null);
+                  }}
+                  className={`flex-1 cursor-pointer rounded-full border border-transparent px-3 py-1 text-[10.5px] font-medium tracking-[0.03em] whitespace-nowrap transition-all sm:flex-initial ${
+                    engineMode === 'server_vton'
+                      ? styles.goldPillActive
+                      : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
+                  }`}
+                >
+                  ✦ Thử Ảnh Chuyên Sâu
+                </button>
+              ) : null}
             </div>
 
             <div
@@ -3189,102 +5442,368 @@ export function VirtualTryOnModal({
             </div>
           </div>
 
-          {/* 3 Practical Input Mode Tabs (shown in AR Mirror mode) */}
+          {/* Camera Physical Garment Scan-to-Wear Overlay */}
+          <CameraGarmentScannerOverlay
+            open={modalScannerOpen}
+            onClose={() => setModalScannerOpen(false)}
+            hintSlot={focusedSlot}
+            headers={getGuestHeader()}
+            onGarmentScanned={handleGarmentPayloadDrop}
+          />
+
+          {/* Hidden file input for Static HD Mirror custom garment upload */}
+          <input
+            ref={stageCustomGarmentInputRef}
+            type="file"
+            data-testid="static-stage-custom-garment-input"
+            accept="image/jpeg,image/png,image/webp"
+            className="sr-only"
+            onChange={(event) => {
+              const picked = event.target.files?.[0];
+              event.target.value = '';
+              if (picked) {
+                void applyModalCustomGarmentInput({ file: picked });
+              }
+            }}
+          />
+
+          {/* 3 Practical Input Mode Tabs + Custom Garment Pill (shown in Static HD Mirror mode) */}
           {engineMode === 'ar_mirror' ? (
-            <div className="flex shrink-0 items-center justify-between gap-2">
-              <div
-                role="tablist"
-                aria-label="Chọn nguồn ảnh thử đồ"
-                className="inline-flex w-full items-center gap-1 rounded-full border border-[#B08A4A]/32 bg-[#140E0B] p-1 sm:w-auto"
-              >
-                {INPUT_TABS.map((tab) => {
-                  const active = inputTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      data-testid={tab.testId}
-                      onClick={() => handleSwitchInputTab(tab.id)}
-                      className={`flex-1 cursor-pointer rounded-full border border-transparent px-3 py-1.5 text-[11px] font-medium tracking-[0.04em] whitespace-nowrap transition-all sm:flex-initial ${
-                        active
-                          ? styles.goldPillActive
-                          : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
-                      }`}
-                    >
-                      <span className="hidden sm:inline">{tab.label}</span>
-                      <span className="sm:hidden">{tab.shortLabel}</span>
-                    </button>
-                  );
-                })}
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex max-w-full flex-wrap items-center gap-1.5">
+                <div
+                  role="tablist"
+                  aria-label="Chọn nguồn ảnh thử đồ"
+                  className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-full border border-[#B08A4A]/32 bg-[#140E0B] p-1"
+                >
+                  {INPUT_TABS.map((tab) => {
+                    const active = inputTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={tab.testId}
+                        onClick={() => handleSwitchInputTab(tab.id)}
+                        className={`flex-1 cursor-pointer rounded-full border border-transparent px-3 py-1.5 text-[11px] font-medium tracking-[0.04em] whitespace-nowrap transition-all sm:flex-initial ${
+                          active
+                            ? styles.goldPillActive
+                            : 'text-[#FBF7EF]/78 hover:text-[#EBCF8F]'
+                        }`}
+                      >
+                        <span className="hidden sm:inline">{tab.label}</span>
+                        <span className="sm:hidden">{tab.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="static-stage-scan-garment-cam-btn"
+                  onClick={() => setModalScannerOpen(true)}
+                  title="Giơ phẳng chiếc áo / quần thật trước Camera để AI tự động tách nền & mặc thử ngay"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#EBCF8F]/75 bg-[#2B2019] px-3 py-1.5 text-[10.5px] font-semibold whitespace-nowrap text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                >
+                  <span>📷 Quét áo thật qua Cam</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="static-stage-custom-garment-btn"
+                  onClick={() => stageCustomGarmentInputRef.current?.click()}
+                  title="Kéo thả ảnh trang phục bất kỳ vào gương, dán Ctrl+V hoặc bấm để tải ảnh sản phẩm muốn thử"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-dashed border-[#EBCF8F]/70 bg-[#241A14] px-3 py-1.5 text-[10.5px] font-medium whitespace-nowrap text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                >
+                  <span>+ Thử ảnh trang phục bất kỳ</span>
+                </button>
               </div>
 
               {personFrame ? (
-                <span
-                  data-testid="tryon-session-frame-badge"
-                  className="hidden shrink-0 items-center gap-1.5 rounded-full border border-[#B08A4A]/30 bg-[#221813] px-2.5 py-1 text-[10px] text-[#EBD9B4]/88 xl:inline-flex"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  <span className="max-w-[180px] truncate">
-                    Khung đã khóa · {personFrame.label}
+                isHalfBodyMismatchForFullGarment ? (
+                  <div className="flex min-w-0 max-w-full flex-col items-end gap-1">
+                    <div
+                      data-testid="tryon-session-frame-badge"
+                      data-framing-status="half-body-warning"
+                      className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 rounded-full border border-amber-400/65 bg-amber-950/75 px-3 py-1 text-[10.5px] text-amber-100 shadow-sm"
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        <span
+                          aria-hidden="true"
+                          className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+                        />
+                        <span className="leading-snug">
+                          Khung bán thân · Nên chụp lại toàn thân cho đầm dài
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="tryon-retake-fullbody-btn"
+                        onClick={handleRetakeFullBody}
+                        className="shrink-0 cursor-pointer rounded-full border border-[#EBCF8F]/75 bg-[#2B2019] px-2.5 py-0.5 text-[10px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                      >
+                        Chụp lại toàn thân
+                      </button>
+                    </div>
+                    {personFrame.hazeWarning ? (
+                      <span
+                        data-testid="tryon-frame-haze-notice"
+                        className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-amber-400/40 bg-[#261A10]/88 px-2.5 py-0.5 text-[9.5px] text-amber-200/95"
+                      >
+                        <span aria-hidden="true">⚠</span>
+                        <span className="leading-snug">{personFrame.hazeWarning}</span>
+                      </span>
+                    ) : null}
+                  </div>
+                ) : personFrame.hazeWarning ? (
+                  <div
+                    data-testid="tryon-session-frame-badge"
+                    data-framing-status="quality-warning"
+                    className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 rounded-full border border-amber-400/55 bg-amber-950/65 px-3 py-1 text-[10.5px] text-amber-100"
+                  >
+                    <span
+                      data-testid="tryon-frame-haze-notice"
+                      className="inline-flex min-w-0 items-center gap-1.5"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+                      />
+                      <span className="leading-snug">
+                        {personFrame.hazeWarning}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="tryon-retake-quality-btn"
+                      onClick={handleRetakePhoto}
+                      className="shrink-0 cursor-pointer rounded-full border border-[#EBCF8F]/70 bg-[#2B2019] px-2.5 py-0.5 text-[10px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                    >
+                      Chụp lại
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    data-testid="tryon-session-frame-badge"
+                    data-framing-status="locked"
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-[#B08A4A]/35 bg-[#221813] px-3 py-1 text-[10.5px] text-[#EBD9B4]/92"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="break-words">
+                      Khung đã khóa · {personFrame.label}
+                    </span>
                   </span>
-                </span>
+                )
               ) : null}
             </div>
           ) : null}
 
-          {/* 4 Curated Vietnamese Studio Quick-TryOn Model Cards (when AR Mirror + Dáng Mẫu Thử Nhanh is active) */}
-          {engineMode === 'ar_mirror' && inputTab === 'presets' ? (
-            <div
-              data-testid="tryon-preset-models-strip"
-              className={`shrink-0 ${styles.presetStripGrid}`}
-            >
-              {QUICK_TRYON_MODELS.map((preset) => {
-                const isSelected =
-                  selectedPresetId === preset.id &&
-                  personFrame?.source === 'preset';
-                const isLoading = loadingPresetId === preset.id;
-                return (
+          {/* Qwen3.5-VL Compact Vision Chips: Portrait Preflight, Multi-Layer Set & Custom Garment Tag (never blocks Try-On) */}
+          {(!portraitVisionDismissed &&
+            (portraitVisionLoading || portraitVisionResult?.portraitCheck)) ||
+          (!garmentVisionDismissed &&
+            (garmentVisionLoading ||
+              garmentVisionResult?.garmentAnalysis ||
+              Boolean(multiLayerVisionNotice))) ? (
+            <div className="shrink-0 space-y-1.5">
+              {!portraitVisionDismissed &&
+              (portraitVisionLoading || portraitVisionResult?.portraitCheck) ? (
+                (() => {
+                  const check = portraitVisionResult?.portraitCheck ?? null;
+                  if (!check) {
+                    return (
+                      <div
+                        data-testid="tryon-portrait-vision-badge"
+                        role="status"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#B08A4A]/40 bg-[#1B130F]/92 px-3 py-1.5 text-[10.5px] text-[#EBCF8F]"
+                      >
+                        <span className="truncate">
+                          ✦ Mắt AI Qwen3.5-VL đang kiểm tra ánh sáng &amp; khung
+                          hình...
+                        </span>
+                      </div>
+                    );
+                  }
+                  const hasPortraitWarning =
+                    check.qualityStatus !== 'OPTIMAL' ||
+                    check.qualityScore < 75 ||
+                    !check.lightingOk ||
+                    Boolean(check.severeBacklitDetected) ||
+                    Boolean(check.bareSkinTorsoDetected) ||
+                    check.occlusionDetected ||
+                    check.heavyOuterwearDetected ||
+                    (needsFullBodyFraming && !check.isFullBodyVisible);
+
+                  if (!hasPortraitWarning) {
+                    return (
+                      <div
+                        data-testid="tryon-portrait-vision-badge"
+                        role="status"
+                        className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-emerald-400/45 bg-[#1B130F]/94 px-3 py-1.5 text-[10.5px] text-[#FBF7EF]"
+                      >
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-[#EBCF8F]">
+                            ✦ {check.headlineVi}
+                          </span>
+                          <span className="rounded-full border border-emerald-400/45 bg-emerald-950/65 px-2 py-0.5 font-mono text-[9.5px] font-semibold tabular-nums text-emerald-200">
+                            {Math.round(check.qualityScore)}/100
+                          </span>
+                          {portraitVisionResult?.vramReleased ? (
+                            <span className="rounded-full border border-[#B08A4A]/45 bg-[#2A1F18] px-2 py-0.5 text-[9.5px] text-[#EBD9B4]">
+                              Đã xả VRAM cho CatVTON
+                            </span>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="Đóng thông báo tiền kiểm ảnh"
+                          onClick={() => setPortraitVisionDismissed(true)}
+                          className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  const warningTags: string[] = [];
+                  if (check.severeBacklitDetected) {
+                    warningTags.push('Ngược sáng mạnh · Tự bù sáng CLAHE');
+                  } else if (!check.lightingOk) {
+                    warningTags.push('Ánh sáng yếu / ngược sáng');
+                  }
+                  if (check.bareSkinTorsoDetected) {
+                    warningTags.push('Đã bật mặt nạ phủ kín thân trên');
+                  }
+                  if (check.heavyOuterwearDetected) {
+                    warningTags.push('Áo khoác dày che dáng');
+                  }
+                  if (check.occlusionDetected) {
+                    warningTags.push('Có vật che khung người');
+                  }
+                  if (needsFullBodyFraming && !check.isFullBodyVisible) {
+                    warningTags.push('Thiếu khung toàn thân');
+                  }
+
+                  return (
+                    <div
+                      data-testid="tryon-portrait-vision-badge"
+                      role="status"
+                      className="rounded-xl border border-amber-400/50 bg-[#1B130F]/95 px-3 py-2 text-left text-[10.5px] text-amber-100 shadow-lg"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#EBCF8F]">
+                            ✦ {check.headlineVi}
+                          </span>
+                          <span className="rounded-full border border-amber-400/45 bg-amber-950/70 px-2 py-0.5 font-mono text-[9.5px] font-semibold tabular-nums text-amber-200">
+                            {Math.round(check.qualityScore)}/100
+                          </span>
+                          {portraitVisionResult?.vramReleased ? (
+                            <span className="rounded-full border border-[#B08A4A]/45 bg-[#2A1F18] px-2 py-0.5 text-[9.5px] text-[#EBD9B4]">
+                              Đã xả VRAM cho CatVTON
+                            </span>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="Đóng cảnh báo tiền kiểm ảnh"
+                          onClick={() => setPortraitVisionDismissed(true)}
+                          className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] text-amber-200/80 hover:bg-amber-900/40 hover:text-amber-100"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      {warningTags.length > 0 ? (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {warningTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-full border border-amber-400/40 bg-amber-950/60 px-2 py-0.5 text-[9.5px] text-amber-200"
+                            >
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      {check.tipsVi.length > 0 ? (
+                        <ul className="mt-1 space-y-0.5 text-[10px] leading-snug text-[#F4EBDA]/85">
+                          {check.tipsVi.slice(0, 3).map((tip) => (
+                            <li key={tip}>• {tip}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  );
+                })()
+              ) : null}
+
+              {!garmentVisionDismissed && multiLayerVisionNotice ? (
+                <div
+                  data-testid="tryon-multilayer-vision-badge"
+                  role="status"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#EBCF8F]/55 bg-[#1B130F]/95 px-3 py-1.5 text-[10.5px] text-[#FBF7EF] shadow-sm"
+                >
+                  <span className="min-w-0 truncate">
+                    <span className="font-semibold text-[#EBCF8F]">
+                      ✦ Qwen3.5 Vision đã tự động bóc tách{' '}
+                      {multiLayerVisionNotice.layerCount} lớp trang phục từ ảnh
+                      mẫu:
+                    </span>{' '}
+                    {multiLayerVisionNotice.labels.join(' · ')}
+                  </span>
                   <button
-                    key={preset.id}
                     type="button"
-                    data-testid={`tryon-preset-model-${preset.id}`}
-                    data-preset-id={preset.id}
-                    aria-pressed={isSelected}
-                    onClick={() => void handleSelectQuickModel(preset)}
-                    className={`group flex cursor-pointer items-center gap-2 rounded-xl border p-1.5 text-left transition-all ${
-                      isSelected
-                        ? 'border-[#EBCF8F] bg-[#2D2119] ring-1 ring-[#EBCF8F]/70'
-                        : 'border-[#B08A4A]/28 bg-[#1D1511] hover:border-[#EBCF8F]/70'
-                    }`}
+                    aria-label="Đóng thông báo bóc tách đa lớp"
+                    onClick={() => setMultiLayerVisionNotice(null)}
+                    className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
                   >
-                    <div className="relative h-12 w-9 shrink-0 overflow-hidden rounded-lg bg-[#140E0B]">
-                      <img
-                        src={preset.imageUrl}
-                        alt={`${preset.name} (${preset.subtitle})`}
-                        className="h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-105"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[11px] font-medium text-[#FBF7EF]">
-                        {preset.name}
-                      </p>
-                      <p className="truncate text-[9.5px] text-[#EBCF8F]/85">
-                        {preset.heightCm >= 100
-                          ? `${Math.floor(preset.heightCm / 100)}m${String(preset.heightCm % 100).padStart(2, '0')}`
-                          : `${preset.heightCm}cm`}{' '}
-                        · {preset.weightKg}kg
-                      </p>
-                      <p className="truncate text-[9px] text-[#FBF7EF]/60">
-                        {isLoading
-                          ? 'Đang tải...'
-                          : `Cỡ ${preset.recommendedSize}`}
-                      </p>
-                    </div>
+                    ✕
                   </button>
-                );
-              })}
+                </div>
+              ) : null}
+
+              {!garmentVisionDismissed &&
+              (garmentVisionLoading ||
+                garmentVisionResult?.garmentAnalysis) ? (
+                <div
+                  data-testid="tryon-garment-vision-tag"
+                  role="status"
+                  title={
+                    garmentVisionResult?.garmentAnalysis
+                      ? `${garmentVisionResult.garmentAnalysis.silhouetteVi} · ${garmentVisionResult.garmentAnalysis.stylingNoteVi}`
+                      : undefined
+                  }
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#EBCF8F]/45 bg-[#1B130F]/94 px-3 py-1.5 text-[10.5px] text-[#FBF7EF]"
+                >
+                  <span className="min-w-0 truncate">
+                    {garmentVisionResult?.garmentAnalysis ? (
+                      <>
+                        <span className="font-semibold text-[#EBCF8F]">
+                          ✦ Qwen3.5-VL:
+                        </span>{' '}
+                        {garmentVisionResult.garmentAnalysis.necklineVi} ·{' '}
+                        {garmentVisionResult.garmentAnalysis.fabricHintVi} ·{' '}
+                        {garmentVisionResult.garmentAnalysis.colorNameVi}
+                      </>
+                    ) : (
+                      <span className="text-[#EBCF8F]">
+                        ✦ Qwen3.5-VL đang nhận diện kiểu cổ, chất liệu &amp; tay
+                        áo...
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Đóng thẻ nhận diện trang phục"
+                    onClick={() => setGarmentVisionDismissed(true)}
+                    className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -3334,9 +5853,141 @@ export function VirtualTryOnModal({
                 ? String(synthesisResult.cleanCollarApplied)
                 : undefined
             }
-            className={`${styles.stageFrameShell} ${stageBackdropClass} p-2`}
+            data-valid-ai-result={String(hasValidAiResult)}
+            onDragEnter={(event) => {
+              event.preventDefault();
+              setStageDragOver(true);
+            }}
+            onDragOver={(event) => {
+              event.preventDefault();
+              setStageDragOver(true);
+            }}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setStageDragOver(false);
+              }
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              setStageDragOver(false);
+              const payload = parseTryVibeGarmentDragData(event.dataTransfer);
+              if (payload) {
+                handleGarmentPayloadDrop(payload);
+                return;
+              }
+              const extracted = extractDroppedOrPastedImageSource(
+                event.dataTransfer,
+              );
+              if (extracted) {
+                void applyModalCustomGarmentInput(extracted);
+              }
+            }}
+            className={`${styles.stageFrameShell} ${stageBackdropClass} p-2 ${
+              stageDragOver ? 'ring-2 ring-[#EBCF8F]/75' : ''
+            }`}
           >
-            {engineMode === 'server_vton' ? (
+            {stageDragOver ? (
+              <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-2xl bg-[#1C1410]/65 backdrop-blur-xs">
+                <span className="rounded-full border border-[#EBCF8F] bg-[#1C1410]/92 px-4 py-2 text-xs font-semibold text-[#EBCF8F] shadow-2xl">
+                  ✦ Kéo thả ảnh trang phục bất kỳ vào gương để ướm thử ngay
+                </span>
+              </div>
+            ) : null}
+
+            {engineMode === 'live_webrtc' && viewingSavedLook ? (
+              <div
+                data-testid="live-saved-look-preview"
+                className="relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col justify-between overflow-hidden rounded-2xl border border-[#EBCF8F]/60 bg-[#16100C] text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]"
+              >
+                <img
+                  src={viewingSavedLook.resultDataUrl}
+                  alt={viewingSavedLook.title}
+                  className="absolute inset-0 h-full w-full object-cover"
+                />
+                <div className="relative z-10 flex items-center justify-between gap-2 bg-gradient-to-b from-[#1C1410]/88 to-transparent p-3">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/55 bg-[#1C1410]/85 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#EBCF8F] backdrop-blur-md">
+                    <span>✦</span>
+                    <span>
+                      {viewingSavedLook.source === 'live_video'
+                        ? 'LIVE VIDEO LOOK · RAM 15 PHÚT'
+                        : 'LOOK ĐÃ LƯU · RAM 15 PHÚT'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="live-saved-look-back-btn"
+                    onClick={() => setViewingSavedLook(null)}
+                    className="cursor-pointer rounded-full border border-[#EBCF8F]/60 bg-[#2B2019]/90 px-3 py-1 text-[10.5px] font-medium text-[#FBF7EF] backdrop-blur-md transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                  >
+                    ← Quay lại Gương Video Live
+                  </button>
+                </div>
+
+                <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-t from-[#140E0B]/95 via-[#140E0B]/75 to-transparent p-3.5 pt-8">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-editorial text-lg text-[#FBF7EF]">
+                      {viewingSavedLook.title}
+                    </p>
+                    <p className="truncate text-[11px] text-[#EBD9B4]/82">
+                      {viewingSavedLook.garmentSummary} · Size {selectedSizeCode}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="live-saved-look-add-cart-btn"
+                    disabled={addingToCart || activeGarmentSpecs.length === 0}
+                    onClick={() => void handleAddToBag()}
+                    className="shrink-0 cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3.5 py-1.5 text-[10.5px] font-semibold tracking-[0.06em] uppercase text-[#1C1410] shadow-md transition-all hover:brightness-105 disabled:opacity-50"
+                  >
+                    {addingToCart ? 'Đang thêm...' : 'Thêm cả bộ vào giỏ'}
+                  </button>
+                </div>
+              </div>
+            ) : engineMode === 'live_webrtc' ? (
+              <LiveVideoMirrorSlot
+                capabilities={capabilities}
+                privacyConsent={privacyConsent}
+                onPrivacyConsentChange={setPrivacyConsent}
+                activeGarments={synthesisGarments}
+                quickSwapGarments={allProducts.slice(0, 6).map((p) => {
+                  const spec = buildActiveGarmentSpec(
+                    inferGarmentSlot(p),
+                    p,
+                    0,
+                    selectedSizeCode,
+                  );
+                  const v0 = p.variants[0];
+                  return {
+                    productId: spec.productId,
+                    variantId: spec.variantId,
+                    slot: spec.slot,
+                    garmentCategory: resolveGarmentCategoryForSpec(spec),
+                    name: spec.name,
+                    garmentImageUrl: spec.garmentImageUrl,
+                    garmentRgbaDataUrl:
+                      v0?.tryonFlatPreviewUrl || p.tryonFlatAssetUrl || undefined,
+                    garmentStudioDataUrl:
+                      v0?.studioLayerUrl || spec.garmentImageUrl,
+                    colorHex: spec.colorHex,
+                    colorName: spec.colorName,
+                  };
+                })}
+                headers={getGuestHeader()}
+                onSwitchToOfflineHd={() => {
+                  userPickedEngineRef.current = true;
+                  setEngineMode('ar_mirror');
+                }}
+                onHotSwapGarment={(garment) => {
+                  const matched = extendedProductById.get(garment.productId);
+                  if (matched) handleWearProduct(matched);
+                }}
+                onGarmentPayloadDrop={(payload) =>
+                  handleGarmentPayloadDrop(payload)
+                }
+                onMultiLayerGarmentDrop={handleMultiLayerGarmentPayloadsDrop}
+                onSnapshotCaptured={handleLiveSnapshotCaptured}
+              />
+            ) : engineMode === 'server_vton' ? (
               <div
                 data-testid="server-vton-panel"
                 className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden"
@@ -3357,7 +6008,7 @@ export function VirtualTryOnModal({
                   }}
                 />
 
-                {serverResult && serverPortrait ? (
+                {serverResult && serverPortrait && hasValidAiResult && resolvedAfterUrl ? (
                   <div className="relative flex h-full w-full flex-col items-center justify-center gap-2">
                     {/* Explicit Server VTON :4009 Telemetry Strip (CACHE_HIT 0đ + Hard-Purge 15:00->00:00 + Re-run action) */}
                     <div className="flex w-full max-w-[420px] shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[#B08A4A]/35 bg-[#16100C]/92 px-3 py-1.5 text-[10px]">
@@ -3370,12 +6021,12 @@ export function VirtualTryOnModal({
                             className="inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/75 bg-[#2B2019] px-2.5 py-0.5 font-semibold text-[#EBCF8F]"
                           >
                             <span>⚡</span>
-                            <span>CACHE_HIT · 0đ · Không trừ quota</span>
+                            <span>Kết quả tức thì · Không trừ lượt</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-full border border-[#B08A4A]/45 bg-[#221813] px-2 py-0.5 text-[#F4EBDA]">
                             <span>✦</span>
-                            <span>{serverResult.providerUsed}</span>
+                            <span>Thử Ảnh Chuẩn HD</span>
                           </span>
                         )}
 
@@ -3403,6 +6054,7 @@ export function VirtualTryOnModal({
                         <button
                           type="button"
                           onClick={() => {
+                            clearMotionReelState();
                             setServerResult(null);
                             setServerErrorBanner(null);
                           }}
@@ -3413,71 +6065,133 @@ export function VirtualTryOnModal({
                       </div>
                     </div>
 
-                    {serverErrorBanner ? (
-                      <div
-                        role="alert"
-                        data-testid={
-                          serverErrorBanner.code === 'POSE_TOO_CLOSE'
-                            ? 'tryon-pose-too-close-banner'
-                            : 'tryon-quota-refund-banner'
-                        }
-                        className="flex w-full max-w-[420px] shrink-0 items-start justify-between gap-2 rounded-xl border border-amber-400/55 bg-amber-950/75 px-3 py-2 text-left text-[10.5px] text-amber-100"
+                    <div className="relative min-h-0 w-full flex-1 flex items-center justify-center">
+                      {isViewingMotionReel ? (
+                        motionReelStageFrame
+                      ) : (
+                        <BeforeAfterSlider
+                          beforeImageUrl={serverPortrait.previewDataUrl}
+                          afterImageUrl={resolvedAfterUrl}
+                          lightingPreset={lightingPreset}
+                          onLightingPresetChange={(nextPreset) => {
+                            setViewingSavedLook(null);
+                            setLightingPreset(nextPreset);
+                          }}
+                          remainingSeconds={serverPurgeSeconds}
+                          providerBadge={
+                            serverResult.cacheHit
+                              ? '⚡ Kết quả tức thì · Không trừ lượt'
+                              : serverResult.providerDisplayBadge
+                          }
+                          garmentSummary={
+                            viewingSavedLook
+                              ? `Đang xem lại: ${viewingSavedLook.title}`
+                              : activeGarmentSummaryText
+                          }
+                          onSaveLook={handleSaveCurrentLook}
+                          onDownloadResult={handleDownloadResult}
+                          canSave={canSaveCurrent}
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        data-testid="tryon-ai-stylist-vision-btn"
+                        disabled={stylistVisionLoading}
+                        onClick={() => void handleRequestStylistVisionReview()}
+                        className="absolute top-2.5 right-2.5 z-20 cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#1B130F]/90 px-3 py-1 text-[10.5px] font-medium whitespace-nowrap text-[#EBCF8F] shadow-lg backdrop-blur-md transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410] disabled:cursor-wait disabled:opacity-70"
                       >
-                        <div className="min-w-0 flex-1">
-                          <p className="font-semibold text-[#EBCF8F]">
-                            {serverErrorBanner.code === 'POSE_TOO_CLOSE'
-                              ? 'Ảnh quá gần khung hình (POSE_TOO_CLOSE)'
-                              : 'Thông báo phiên Server VTON'}
-                            {serverErrorBanner.quotaRefunded
-                              ? ' · Đã hoàn +1 lượt AI'
-                              : ''}
+                        {stylistVisionLoading
+                          ? 'Đang phân tích phối đồ...'
+                          : '✦ AI Stylist nhận xét bộ vừa thử'}
+                      </button>
+
+                      {stylistVisionOpen &&
+                      stylistVisionResult?.stylistCritique ? (
+                        <div
+                          data-testid="tryon-ai-stylist-vision-card"
+                          role="dialog"
+                          aria-label="AI Stylist nhận xét bộ vừa thử"
+                          className="absolute top-11 right-2.5 left-2.5 z-30 max-h-[calc(100%-3.5rem)] overflow-y-auto rounded-2xl border border-[#EBCF8F]/45 bg-[#1B130F]/95 p-3.5 text-left text-[#FBF7EF] shadow-[0_24px_64px_rgba(0,0,0,0.88)] backdrop-blur-md sm:left-auto sm:w-[320px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-semibold tracking-[0.14em] uppercase text-[#EBCF8F]">
+                                ✦ AI Stylist Nhận Xét
+                              </span>
+                              <span className="rounded-full border border-[#EBCF8F]/55 bg-[#2A1F18] px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#EBCF8F]">
+                                {Math.round(
+                                  stylistVisionResult.stylistCritique
+                                    .harmonyScore,
+                                )}
+                                /100
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Đóng nhận xét AI Stylist"
+                              onClick={() => setStylistVisionOpen(false)}
+                              className="cursor-pointer rounded-full px-1.5 py-0.5 text-xs text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
+                            >
+                              ✕
+                            </button>
+                          </div>
+
+                          <p className="mt-2 font-editorial text-sm font-medium leading-snug text-[#FBF7EF]">
+                            {stylistVisionResult.stylistCritique.headlineVi}
                           </p>
-                          <p className="mt-0.5 leading-snug">
-                            {serverErrorBanner.message}
+
+                          <div className="mt-2 space-y-1.5 text-[11px] leading-relaxed text-[#F4EBDA]/88">
+                            <p>
+                              <strong className="text-[#EBCF8F]">
+                                Phom dáng:
+                              </strong>{' '}
+                              {stylistVisionResult.stylistCritique.fitCommentVi}
+                            </p>
+                            <p>
+                              <strong className="text-[#EBCF8F]">
+                                Màu &amp; chất liệu:
+                              </strong>{' '}
+                              {
+                                stylistVisionResult.stylistCritique
+                                  .colorMaterialNoteVi
+                              }
+                            </p>
+                          </div>
+
+                          {stylistVisionResult.stylistCritique
+                            .pairingSuggestionsVi.length > 0 ? (
+                            <div className="mt-2.5 rounded-xl border border-[#B08A4A]/30 bg-[#140E0B]/80 p-2.5">
+                              <p className="text-[10px] font-semibold tracking-[0.1em] uppercase text-[#EBCF8F]">
+                                Gợi ý phối cùng
+                              </p>
+                              <ul className="mt-1 space-y-1 text-[10.5px] leading-snug text-[#F4EBDA]/88">
+                                {stylistVisionResult.stylistCritique.pairingSuggestionsVi.map(
+                                  (item) => (
+                                    <li key={item}>• {item}</li>
+                                  ),
+                                )}
+                              </ul>
+                            </div>
+                          ) : null}
+
+                          <p className="mt-2.5 border-t border-[#B08A4A]/25 pt-1.5 text-[9.5px] text-[#EBD9B4]/70">
+                            Nguồn:{' '}
+                            {stylistVisionResult.aiProvider === 'ollama_vision'
+                              ? `Qwen3.5-VL Local (${stylistVisionResult.model})`
+                              : 'Chế độ dự phòng CV'}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setServerErrorBanner(null)}
-                          aria-label="Đóng thông báo"
-                          className="shrink-0 cursor-pointer text-[#EBCF8F] hover:text-white"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ) : null}
+                      ) : null}
 
-                    <div className="relative min-h-0 w-full flex-1 flex items-center justify-center">
-                      <BeforeAfterSlider
-                        beforeImageUrl={serverPortrait.previewDataUrl}
-                        afterImageUrl={
-                          viewingSavedLook?.resultDataUrl ??
-                          serverResult.resultUrl
-                        }
-                        lightingPreset={lightingPreset}
-                        onLightingPresetChange={(nextPreset) => {
-                          setViewingSavedLook(null);
-                          setLightingPreset(nextPreset);
-                        }}
-                        remainingSeconds={serverPurgeSeconds}
-                        providerBadge={
-                          serverResult.cacheHit
-                            ? '⚡ CACHE_HIT · 0đ (Không trừ lượt)'
-                            : serverResult.providerDisplayBadge
-                        }
-                        garmentSummary={
-                          viewingSavedLook
-                            ? `Đang xem lại: ${viewingSavedLook.title}`
-                            : activeGarmentSummaryText
-                        }
-                      />
-
-                      <OpticalTryOnScan
+                      <OpticalBlurVeil
                         visible={serverRunning}
+                        resultKey={resolvedAfterUrl}
                         progress={serverProgress}
                         onCancel={handleCancelServerVton}
                       />
                     </div>
+                    {motionReelControlBar}
                   </div>
                 ) : (
                   <div className="relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col justify-between overflow-y-auto rounded-2xl border border-[#B08A4A]/42 bg-[#1C1410]/94 p-4 text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]">
@@ -3486,17 +6200,30 @@ export function VirtualTryOnModal({
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/45 bg-[#2B2019] px-3 py-0.5 text-[9.5px] font-medium tracking-[0.14em] uppercase text-[#EBCF8F]">
                         <span aria-hidden="true">🔒</span>
                         <span>
-                          Server VTON · Kho riêng tư atelier-private-tryon (15:00)
+                          {capabilitiesBadge.label} ({retentionMinutes}:00)
                         </span>
                       </span>
                       <h3 className="font-editorial text-xl font-medium text-[#FBF7EF]">
-                        Thử Ảnh AI Chuyên Sâu (Server VTON)
+                        Thử Ảnh Chuẩn HD
                       </h3>
                       <p className="text-[11px] leading-relaxed text-[#EBD9B4]/78">
-                        Tải ảnh qua Presigned URL an toàn, xác thực Magic Bytes,
-                        bộ nhớ đệm SHA-256 (0đ khi thử lại) và tự động xóa cứng
-                        sau 15 phút.
+                        Ảnh của bạn được xử lý trong không gian riêng tư, tự
+                        động xóa thông tin vị trí và hủy hoàn toàn sau{' '}
+                        {retentionMinutes} phút. Thử lại cùng mẫu không trừ
+                        thêm lượt.
                       </p>
+                      {needsFullBodyFraming ? (
+                        <p
+                          data-testid="tryon-fullbody-framing-reminder"
+                          className="rounded-xl border border-amber-400/45 bg-amber-950/50 px-3 py-1.5 text-left text-[10.5px] leading-snug text-amber-100"
+                        >
+                          <strong className="text-[#EBCF8F]">
+                            Nhắc khung toàn thân:
+                          </strong>{' '}
+                          Thiết kế đang chọn thuộc Đầm liền / Quần — nên dùng ảnh
+                          chụp toàn thân từ vai đến gấu để AI tạo sinh chuẩn phom.
+                        </p>
+                      ) : null}
                     </div>
 
                     {/* Automatic +1 Quota Refund Banner on POSE_TOO_CLOSE / Failure */}
@@ -3513,8 +6240,8 @@ export function VirtualTryOnModal({
                         <div className="flex items-start justify-between gap-2">
                           <p className="font-semibold text-[#EBCF8F]">
                             {serverErrorBanner.code === 'POSE_TOO_CLOSE'
-                              ? 'Ảnh quá gần khung hình (POSE_TOO_CLOSE)'
-                              : 'Thông báo phiên Server VTON'}
+                              ? 'Ảnh hơi gần khung hình'
+                              : 'Thông báo thử đồ AI'}
                           </p>
                           {serverErrorBanner.quotaRefunded ? (
                             <span
@@ -3555,7 +6282,7 @@ export function VirtualTryOnModal({
                           <div className="aspect-[3/4] w-16 shrink-0 overflow-hidden rounded-lg border border-[#B08A4A]/40 bg-[#140E0B]">
                             <img
                               src={serverPortrait.previewDataUrl}
-                              alt="Ảnh chân dung đã sẵn sàng cho Server VTON"
+                              alt="Ảnh chân dung sẵn sàng thử đồ AI"
                               className="h-full w-full object-cover"
                             />
                           </div>
@@ -3566,7 +6293,7 @@ export function VirtualTryOnModal({
                             <p className="mt-0.5 font-mono text-[10px] text-[#EBCF8F]/85">
                               {serverPortrait.contentType.replace('image/', '').toUpperCase()}{' '}
                               · {(serverPortrait.bytes.byteLength / 1024).toFixed(0)} KB ·
-                              SHA-256 đã xác thực
+                              Ảnh hợp lệ
                             </p>
                             <button
                               type="button"
@@ -3635,11 +6362,9 @@ export function VirtualTryOnModal({
                           className="mt-0.5 h-4 w-4 shrink-0 accent-[#EBCF8F]"
                         />
                         <span>
-                          Tôi đồng ý tải ảnh lên kho riêng tư{' '}
-                          <strong className="font-mono text-[#EBCF8F]">
-                            atelier-private-tryon
-                          </strong>{' '}
-                          để thử đồ AI và xác nhận ảnh sẽ tự động xóa cứng sau{' '}
+                          Tôi đồng ý tải ảnh lên không gian riêng tư của{' '}
+                          <strong className="text-[#EBCF8F]">TryVibe</strong>{' '}
+                          để thử đồ AI và xác nhận ảnh sẽ tự động xóa hoàn toàn sau{' '}
                           <strong className="text-[#EBCF8F]">15 phút</strong>.
                         </span>
                       </label>
@@ -3657,79 +6382,333 @@ export function VirtualTryOnModal({
                         className={`w-full cursor-pointer rounded-full px-4 py-2.5 text-[11px] tracking-[0.12em] uppercase disabled:cursor-not-allowed disabled:opacity-45 ${styles.ctaGoldButton}`}
                       >
                         {serverRunning
-                          ? 'ĐANG XỬ LÝ SERVER VTON...'
-                          : `✦ CHẠY THỬ ẢNH AI CHUYÊN SÂU (${activeGarmentSpecs.length} MÓN)`}
+                          ? 'ĐANG XỬ LÝ ẢNH THỬ ĐỒ CHUẨN HD...'
+                          : `✦ THỬ ẢNH CHUẨN HD (${activeGarmentSpecs.length} MÓN)`}
                       </button>
                     </div>
 
-                    <OpticalTryOnScan
+                    <OpticalBlurVeil
                       visible={serverRunning}
+                      resultKey={serverResult?.resultUrl ?? null}
                       progress={serverProgress}
                       onCancel={handleCancelServerVton}
                     />
                   </div>
                 )}
               </div>
-            ) : isShowingResultStage && personFrame && displayAfterImageUrl ? (
+            ) : isShowingResultStage && personFrame ? (
               <div className="relative flex h-full w-full items-center justify-center">
-                <BeforeAfterSlider
-                  beforeImageUrl={personFrame.dataUrl}
-                  afterImageUrl={displayAfterImageUrl}
-                  lightingPreset={lightingPreset}
-                  onLightingPresetChange={(nextPreset) => {
-                    setViewingSavedLook(null);
-                    setLightingPreset(nextPreset);
-                  }}
-                  remainingSeconds={remainingSeconds}
-                  providerBadge={formatProviderBadge(synthesisResult)}
-                  garmentSummary={
-                    viewingSavedLook
-                      ? `Đang xem lại: ${viewingSavedLook.title}`
-                      : activeGarmentSummaryText
-                  }
-                />
-
-                {synthesisError && !synthesizing ? (
+                {!privacyConsent ? (
                   <div
-                    role="alert"
-                    data-testid="tryon-synthesis-error"
-                    className="absolute inset-x-4 top-14 z-30 mx-auto flex max-w-[360px] items-start justify-between gap-2 rounded-xl border border-[#EBCF8F]/45 bg-[#1C1410]/94 px-3.5 py-2.5 text-[11px] text-[#F4EBDA] shadow-2xl backdrop-blur-md"
+                    data-testid="tryon-preset-privacy-gate"
+                    className="relative flex aspect-[3/4] h-full max-h-full max-w-full items-end justify-center overflow-hidden rounded-2xl border border-[#B08A4A]/45 bg-[#1C1410] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]"
                   >
-                    <span className="leading-snug">{synthesisError}</span>
-                    <button
-                      type="button"
-                      onClick={() => setSynthesisError(null)}
-                      aria-label="Đóng thông báo lỗi"
-                      className="shrink-0 cursor-pointer text-[#EBCF8F] hover:text-white"
-                    >
-                      ✕
-                    </button>
+                    <img
+                      src={personFrame.dataUrl}
+                      alt={personFrame.label}
+                      className="absolute inset-0 h-full w-full object-cover opacity-55"
+                    />
+                    <div className="relative z-10 m-3 w-full rounded-2xl border border-[#EBCF8F]/45 bg-[#1C1410]/94 p-4 text-left text-[#FBF7EF] shadow-2xl backdrop-blur-xl">
+                      <p className="text-[10px] font-medium tracking-[0.16em] uppercase text-[#EBCF8F]">
+                        🔒 XÁC NHẬN QUYỀN RIÊNG TƯ {retentionMinutes} PHÚT
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed text-[#F4EBDA]/85">
+                        Vui lòng tích xác nhận đồng ý trước khi bắt đầu{' '}
+                        <strong className="text-[#EBCF8F]">
+                          Thử Ảnh Chuẩn HD TryVibe
+                        </strong>
+                        .
+                      </p>
+                      {needsFullBodyFraming ? (
+                        <p
+                          data-testid="tryon-fullbody-framing-reminder"
+                          className="mt-2 rounded-lg border border-amber-400/45 bg-amber-950/55 px-2.5 py-1.5 text-[10.5px] text-amber-100"
+                        >
+                          Mẫu Đầm / Quần đã tự động bật chế độ căn khung toàn thân.
+                        </p>
+                      ) : null}
+                      <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#B08A4A]/40 bg-[#140E0B]/88 p-2.5 text-[11px] leading-snug text-[#FBF7EF]">
+                        <input
+                          type="checkbox"
+                          data-testid="tryon-preset-privacy-checkbox"
+                          checked={privacyConsent}
+                          onChange={(event) =>
+                            setPrivacyConsent(event.target.checked)
+                          }
+                          className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[#EBCF8F]"
+                        />
+                        <span>
+                          Tôi đồng ý xử lý khung ảnh cục bộ (không gửi ra bên thứ
+                          3) và xác nhận ảnh tự động xóa cứng sau{' '}
+                          <strong className="text-[#EBCF8F]">
+                            {retentionMinutes} phút
+                          </strong>
+                          .
+                        </span>
+                      </label>
+                    </div>
                   </div>
-                ) : null}
+                ) : hasValidAiResult && resolvedAfterUrl ? (
+                  <div className="relative flex h-full w-full flex-col items-center justify-center gap-2">
+                    <div className="relative flex min-h-0 w-full flex-1 items-center justify-center">
+                      {isViewingMotionReel ? (
+                        motionReelStageFrame
+                      ) : (
+                        <BeforeAfterSlider
+                          beforeImageUrl={personFrame.dataUrl}
+                          afterImageUrl={resolvedAfterUrl}
+                          lightingPreset={lightingPreset}
+                          onLightingPresetChange={(nextPreset) => {
+                            setViewingSavedLook(null);
+                            setLightingPreset(nextPreset);
+                          }}
+                          remainingSeconds={remainingSeconds}
+                          providerBadge={formatProviderBadge(synthesisResult)}
+                          garmentSummary={
+                            viewingSavedLook
+                              ? `Đang xem lại: ${viewingSavedLook.title}`
+                              : activeGarmentSummaryText
+                          }
+                          onSaveLook={handleSaveCurrentLook}
+                          onDownloadResult={handleDownloadResult}
+                          canSave={canSaveCurrent}
+                        />
+                      )}
 
-                <OpticalTryOnScan
-                  visible={synthesizing}
-                  stepIndex={scanStepIndex}
-                  progress={synthesisProgress}
-                  onCancel={handleCancelSynthesis}
-                />
+                      <button
+                        type="button"
+                        data-testid="tryon-ai-stylist-vision-btn"
+                        disabled={stylistVisionLoading}
+                        onClick={() => void handleRequestStylistVisionReview()}
+                        className="absolute top-2.5 right-2.5 z-20 cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#1B130F]/90 px-3 py-1 text-[10.5px] font-medium whitespace-nowrap text-[#EBCF8F] shadow-lg backdrop-blur-md transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410] disabled:cursor-wait disabled:opacity-70"
+                      >
+                        {stylistVisionLoading
+                          ? 'Đang phân tích phối đồ...'
+                          : '✦ AI Stylist nhận xét bộ vừa thử'}
+                      </button>
+
+                      {stylistVisionOpen &&
+                      stylistVisionResult?.stylistCritique ? (
+                        <div
+                          data-testid="tryon-ai-stylist-vision-card"
+                          role="dialog"
+                          aria-label="AI Stylist nhận xét bộ vừa thử"
+                          className="absolute top-11 right-2.5 left-2.5 z-30 max-h-[calc(100%-3.5rem)] overflow-y-auto rounded-2xl border border-[#EBCF8F]/45 bg-[#1B130F]/95 p-3.5 text-left text-[#FBF7EF] shadow-[0_24px_64px_rgba(0,0,0,0.88)] backdrop-blur-md sm:left-auto sm:w-[320px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-semibold tracking-[0.14em] uppercase text-[#EBCF8F]">
+                                ✦ AI Stylist Nhận Xét
+                              </span>
+                              <span className="rounded-full border border-[#EBCF8F]/55 bg-[#2A1F18] px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#EBCF8F]">
+                                {Math.round(
+                                  stylistVisionResult.stylistCritique
+                                    .harmonyScore,
+                                )}
+                                /100
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Đóng nhận xét AI Stylist"
+                              onClick={() => setStylistVisionOpen(false)}
+                              className="cursor-pointer rounded-full px-1.5 py-0.5 text-xs text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
+                            >
+                              ✕
+                            </button>
+                          </div>
+
+                          <p className="mt-2 font-editorial text-sm font-medium leading-snug text-[#FBF7EF]">
+                            {stylistVisionResult.stylistCritique.headlineVi}
+                          </p>
+
+                          <div className="mt-2 space-y-1.5 text-[11px] leading-relaxed text-[#F4EBDA]/88">
+                            <p>
+                              <strong className="text-[#EBCF8F]">
+                                Phom dáng:
+                              </strong>{' '}
+                              {stylistVisionResult.stylistCritique.fitCommentVi}
+                            </p>
+                            <p>
+                              <strong className="text-[#EBCF8F]">
+                                Màu &amp; chất liệu:
+                              </strong>{' '}
+                              {
+                                stylistVisionResult.stylistCritique
+                                  .colorMaterialNoteVi
+                              }
+                            </p>
+                          </div>
+
+                          {stylistVisionResult.stylistCritique
+                            .pairingSuggestionsVi.length > 0 ? (
+                            <div className="mt-2.5 rounded-xl border border-[#B08A4A]/30 bg-[#140E0B]/80 p-2.5">
+                              <p className="text-[10px] font-semibold tracking-[0.1em] uppercase text-[#EBCF8F]">
+                                Gợi ý phối cùng
+                              </p>
+                              <ul className="mt-1 space-y-1 text-[10.5px] leading-snug text-[#F4EBDA]/88">
+                                {stylistVisionResult.stylistCritique.pairingSuggestionsVi.map(
+                                  (item) => (
+                                    <li key={item}>• {item}</li>
+                                  ),
+                                )}
+                              </ul>
+                            </div>
+                          ) : null}
+
+                          <p className="mt-2.5 border-t border-[#B08A4A]/25 pt-1.5 text-[9.5px] text-[#EBD9B4]/70">
+                            Nguồn:{' '}
+                            {stylistVisionResult.aiProvider === 'ollama_vision'
+                              ? `Qwen3.5-VL Local (${stylistVisionResult.model})`
+                              : 'Chế độ dự phòng CV'}
+                          </p>
+                        </div>
+                      ) : null}
+
+                      <OpticalBlurVeil
+                        visible={synthesizing}
+                        resultKey={resolvedAfterUrl}
+                        stepIndex={scanStepIndex}
+                        progress={synthesisProgress}
+                        onCancel={handleCancelSynthesis}
+                      />
+                    </div>
+                    {motionReelControlBar}
+                  </div>
+                ) : (
+                  /* STRICT P0-3: Portrait frame WITHOUT fake BeforeAfterSlider, WITHOUT lighting pills, WITHOUT fake badge! */
+                  <div
+                    data-testid="tryon-portrait-pending-or-error-stage"
+                    className="relative aspect-[3/4] h-full max-h-full max-w-full overflow-hidden rounded-2xl border border-[#B08A4A]/45 bg-[#1C1410] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]"
+                  >
+                    <img
+                      src={personFrame.dataUrl}
+                      alt="Ảnh chân dung gốc của bạn"
+                      data-testid="tryon-original-portrait-only"
+                      className={`absolute inset-0 h-full w-full object-cover transition-all duration-300 ${
+                        synthesisError && !synthesizing
+                          ? 'scale-[1.01] opacity-40 brightness-75'
+                          : 'opacity-88'
+                      }`}
+                    />
+
+                    {/* Subtle top-left privacy TTL pill only */}
+                    <span
+                      data-testid="tryon-privacy-countdown"
+                      className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/35 bg-[#1C1410]/76 px-2.5 py-0.5 font-mono text-[10px] text-[#EBCF8F] backdrop-blur-md"
+                    >
+                      <span aria-hidden="true">🔒</span>
+                      <span>{formatMmSsCountdown(remainingSeconds)}</span>
+                    </span>
+
+                    {/* Clean, Dignified Luxury Atelier Error Recovery Overlay Card (100% Centered, Never Clipped) */}
+                    {synthesisError && !synthesizing ? (
+                      <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#100B08]/78 p-3 backdrop-blur-[2px]">
+                        <div
+                          data-testid="tryon-error-recovery-card"
+                          data-error-code={synthesisError.code}
+                          role="alert"
+                          className="flex max-h-full w-full max-w-[340px] flex-col items-center overflow-y-auto rounded-2xl border border-[#EBCF8F]/45 bg-[#1C1410]/96 p-4 text-center text-[#FBF7EF] shadow-[0_24px_64px_rgba(0,0,0,0.85)] backdrop-blur-xl sm:p-5"
+                        >
+                          <div className="flex flex-wrap items-center justify-center gap-1.5">
+                            <span
+                              data-testid="tryon-worker-status-pill"
+                              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[9.5px] font-medium ${
+                                errorStatusBadge.isHealthy
+                                  ? 'border-emerald-400/45 bg-emerald-950/60 text-emerald-200'
+                                  : 'border-amber-400/55 bg-amber-950/65 text-amber-200'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  errorStatusBadge.isHealthy
+                                    ? 'bg-emerald-400'
+                                    : 'bg-amber-400'
+                                }`}
+                              />
+                              <span>{errorStatusBadge.label}</span>
+                            </span>
+
+                            <span
+                              data-testid="tryon-quota-refund-notice"
+                              className="inline-flex items-center rounded-full border border-emerald-400/45 bg-emerald-950/60 px-2.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-200"
+                            >
+                              {synthesisError.quotaRefunded
+                                ? '+1 lượt đã hoàn'
+                                : '0 lượt bị trừ'}
+                            </span>
+                          </div>
+
+                          <h3 className="mt-3 font-editorial text-xl font-normal text-[#FBF7EF]">
+                            Chưa thể hoàn tất tạo sinh AI
+                          </h3>
+
+                          <p
+                            data-testid="tryon-synthesis-error"
+                            className="mt-1.5 text-xs leading-relaxed text-[#F4EBDA]/88"
+                          >
+                            {synthesisError.message}
+                          </p>
+
+                          <p
+                            data-testid="tryon-error-guidance"
+                            className="mt-2.5 w-full rounded-lg border border-[#B08A4A]/28 bg-[#140E0B]/85 px-3 py-2 text-[10.5px] leading-snug text-[#EBD9B4]/82"
+                          >
+                            {errorStatusBadge.guidanceDetail}
+                          </p>
+
+                          <div className="mt-4 flex w-full flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid="tryon-retry-btn"
+                              disabled={synthesizing}
+                              onClick={handleRetrySynthesis}
+                              className="min-w-[136px] flex-1 cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-4 py-2 text-[11px] font-semibold tracking-[0.08em] whitespace-nowrap uppercase text-[#1C1410] shadow-md transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              Thử lại ngay
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="tryon-error-retake-btn"
+                              onClick={handleRetakePhoto}
+                              className="shrink-0 cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#261B15] px-4 py-2 text-[11px] font-medium whitespace-nowrap text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#33241B]"
+                            >
+                              Chụp lại
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* 4-beat Anywear OpticalBlurVeil while synthesizing */}
+                    <OpticalBlurVeil
+                      visible={synthesizing}
+                      resultKey={resolvedAfterUrl}
+                      stepIndex={scanStepIndex}
+                      progress={synthesisProgress}
+                      onCancel={handleCancelSynthesis}
+                    />
+                  </div>
+                )}
               </div>
             ) : inputTab === 'camera' ? (
               <SmartMirrorCamera
                 selectedGarments={selectedGarmentsPip}
+                privacyConsent={privacyConsent}
+                onPrivacyConsentChange={setPrivacyConsent}
+                fullBodyRequired={needsFullBodyFraming}
+                capabilities={capabilities}
                 onFrameCaptured={commitSessionPersonFrame}
                 onFallbackToUpload={() => handleSwitchInputTab('upload')}
-                onFallbackToPresets={() => handleSwitchInputTab('presets')}
-              />
-            ) : inputTab === 'upload' ? (
-              <PhotoUploadGate
-                onFrameCaptured={commitSessionPersonFrame}
-                onSwitchToPresets={() => handleSwitchInputTab('presets')}
               />
             ) : (
-              <div className="relative flex h-full w-full items-center justify-center">
-                <OpticalTryOnScan visible stepIndex={0} />
-              </div>
+              <PhotoUploadGate
+                privacyConsent={privacyConsent}
+                onPrivacyConsentChange={setPrivacyConsent}
+                fullBodyRequired={needsFullBodyFraming}
+                retentionSeconds={retentionSeconds}
+                onFrameCaptured={commitSessionPersonFrame}
+              />
             )}
           </div>
 
@@ -3740,16 +6719,53 @@ export function VirtualTryOnModal({
               activeLookId={viewingSavedLook?.id ?? null}
               canSaveCurrent={canSaveCurrent}
               onSaveCurrent={handleSaveCurrentLook}
-              onSelectLook={(look) => setViewingSavedLook(look)}
+              onSelectLook={(look) => {
+                setSynthesisError(null);
+                setViewingSavedLook(look);
+                if (look.productId) {
+                  const matched =
+                    extendedProductById.get(look.productId) ??
+                    (look.slug
+                      ? allProducts.find((p) => p.slug === look.slug)
+                      : undefined);
+                  if (matched) {
+                    handleWearProduct(matched);
+                  }
+                }
+              }}
               onRemoveLook={handleRemoveSavedLook}
               onRetakePhoto={handleRetakePhoto}
               onDownloadResult={handleDownloadResult}
-              canDownload={Boolean(
-                displayAfterImageUrl &&
-                  (engineMode === 'server_vton'
-                    ? Boolean(serverResult?.resultUrl)
-                    : isShowingResultStage),
-              )}
+              canDownload={hasValidAiResult || Boolean(viewingSavedLook?.resultDataUrl)}
+              onAddLookToCart={(look) => {
+                setViewingSavedLook(look);
+                let overrideSpecs: ActiveGarmentSpec[] | undefined;
+                if (look.productId) {
+                  const matched =
+                    extendedProductById.get(look.productId) ??
+                    (look.slug
+                      ? allProducts.find((p) => p.slug === look.slug)
+                      : undefined);
+                  if (matched) {
+                    handleWearProduct(matched);
+                    const matchedVarIdx = look.variantId
+                      ? Math.max(
+                          0,
+                          matched.variants.findIndex((v) => v.id === look.variantId),
+                        )
+                      : 0;
+                    overrideSpecs = [
+                      buildActiveGarmentSpec(
+                        inferGarmentSlot(matched),
+                        matched,
+                        matchedVarIdx,
+                        selectedSizeCode,
+                      ),
+                    ];
+                  }
+                }
+                void handleAddToBag(overrideSpecs);
+              }}
             />
           </div>
         </section>
@@ -3847,6 +6863,52 @@ export function VirtualTryOnModal({
               </div>
             ) : null}
 
+            {/* Product Line Context Gold Banner (when trying a full brand product line) */}
+            {lineContext && lineScopedProducts.length > 0 ? (
+              isLineFilterActive ? (
+                <div
+                  data-testid="tryon-line-context-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#EBCF8F]/45 bg-gradient-to-r from-[#2A1F16] via-[#241A13] to-[#1C1410] px-3 py-2 text-[11px] text-[#EBCF8F]"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[#EBCF8F]"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate font-medium">
+                      Đang thử trọn dòng: {lineContext.productLineName} (
+                      {lineScopedProducts.length} thiết kế)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="tryon-line-show-all-btn"
+                    onClick={() => setLineFilterDismissed(true)}
+                    className="shrink-0 cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/85 px-2.5 py-0.5 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                  >
+                    Xem tất cả thiết kế
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#B08A4A]/25 bg-[#17110E] px-3 py-1.5 text-[10px] text-[#EBCF8F]/80">
+                  <span className="truncate">
+                    Đang xem toàn bộ Tủ Đồ Atelier
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="tryon-line-refilter-btn"
+                    onClick={() => {
+                      setLineFilterDismissed(false);
+                      setWardrobeSource('catalog');
+                    }}
+                    className="shrink-0 cursor-pointer text-[#EBCF8F] underline underline-offset-2 hover:text-white"
+                  >
+                    Lọc lại dòng {lineContext.productLineName}
+                  </button>
+                </div>
+              )
+            ) : null}
+
             {/* Row 2: Wardrobe Source Tabs (Trong Giỏ Hàng · Bộ Đang Phối · Tủ Đồ Atelier) */}
             <div
               role="tablist"
@@ -3928,10 +6990,22 @@ export function VirtualTryOnModal({
                 </button>
               </div>
             ) : null}
+            {/* Stage 2 Anywear Garment Drop & Ctrl+V Multilayer Parser Zone */}
+            <MirrorGarmentDropZone
+              compact
+              enableGlobalPaste={false}
+              headers={getGuestHeader()}
+              onGarmentPayloadDrop={(payload) =>
+                handleGarmentPayloadDrop(payload)
+              }
+              onSelectCatalogSuggestion={handleSelectParsedSuggestion}
+              onOpenCameraScanner={() => setModalScannerOpen(true)}
+            />
           </div>
 
           {/* ONLY This Middle 3:4 Garment Grid Scrolls (`flex-1 min-h-0 overflow-y-auto`) */}
           <div
+            ref={wardrobeScrollRef}
             data-testid="tryon-wardrobe-grid-scroll"
             data-lenis-prevent=""
             className={`min-h-0 flex-1 overflow-y-auto px-4 py-2.5 ${styles.atelierScroll}`}
@@ -3952,8 +7026,9 @@ export function VirtualTryOnModal({
                 </button>
               </div>
             ) : (
-              <div className={styles.wardrobeGrid}>
-                {displayedWardrobeProducts.map((product) => {
+              <>
+                <div className={styles.wardrobeGrid}>
+                  {wardrobePagination.pageItems.map((product) => {
                   const isWorn = activeProductIds.has(product.id);
                   const thumbUrl =
                     product.variants[0]?.rackFrontUrl ||
@@ -3961,11 +7036,27 @@ export function VirtualTryOnModal({
                     getPrimaryVariantImage(product, 0).flatUrl;
                   const fitBadge =
                     FIT_BADGE_LABELS[product.fitType] ?? 'REGULAR';
+                  const slot = inferGarmentSlot(product);
 
                   return (
                     <button
                       key={product.id}
                       type="button"
+                      draggable
+                      onDragStart={(event) => {
+                        attachTryVibeGarmentDragData(event.dataTransfer, {
+                          productId: product.id,
+                          variantId: product.variants[0]?.id,
+                          slug: product.slug,
+                          name: product.name,
+                          imageUrl: thumbUrl,
+                          colorName: product.variants[0]?.colorName,
+                          colorHex: product.variants[0]?.colorHex,
+                          priceVnd: product.minPriceVnd,
+                          slot,
+                          garmentCategory: product.tryonGarmentCategory,
+                        });
+                      }}
                       data-testid={`wardrobe-card-${product.slug}`}
                       aria-pressed={isWorn}
                       onClick={() => handleWearProduct(product)}
@@ -3999,10 +7090,30 @@ export function VirtualTryOnModal({
                           {FORMAT_VND(product.minPriceVnd)}
                         </p>
                       </div>
-                    </button>
-                  );
-                })}
-              </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <PaginationBar
+                  page={wardrobePagination.page}
+                  totalPages={wardrobePagination.totalPages}
+                  totalItems={wardrobePagination.totalItems}
+                  pageSize={wardrobePagination.pageSize}
+                  pageSizeOptions={[12, 24]}
+                  itemLabel="thiết kế"
+                  tone="dark"
+                  compact
+                  ariaLabel="Phân trang tủ đồ Phòng Thử Đồ AI"
+                  onPageChange={(nextPage) => {
+                    wardrobePagination.setPage(nextPage);
+                    wardrobeScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  onPageSizeChange={(nextSize) => {
+                    wardrobePagination.setPageSize(nextSize);
+                    wardrobeScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                />
+              </>
             )}
           </div>
 

@@ -165,18 +165,17 @@ addCheck(
   hasTraceparent ? 'traceparent header propagation detected in apps/storefront/src' : 'Missing traceparent in storefront API client',
 );
 
-// 10. Error Boundary (error.tsx) across ALL 3 Next.js portals
+// 10. Error Boundary (error.tsx) across ALL 2 Next.js portals (Architecture v9.0)
 const portalErrorFiles = [
   'apps/storefront/src/app/error.tsx',
   'apps/admin-portal/src/app/error.tsx',
-  'apps/partner-portal/src/app/error.tsx',
 ];
 const missingErrorFiles = portalErrorFiles.filter((rel) => !fs.existsSync(path.join(ROOT_DIR, rel)));
 addCheck(
-  'Error Boundary (error.tsx) Across All 3 Portals',
+  'Error Boundary (error.tsx) Across All 2 Portals',
   missingErrorFiles.length === 0,
   missingErrorFiles.length === 0
-    ? `Verified error.tsx in storefront, admin-portal & partner-portal`
+    ? `Verified error.tsx in storefront & admin-portal (2-Portal Architecture v9.0)`
     : `Missing error.tsx: ${missingErrorFiles.join(', ')}`,
 );
 

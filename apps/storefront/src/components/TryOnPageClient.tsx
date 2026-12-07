@@ -8,8 +8,8 @@ import {
   TryOnMode,
   type CartDto,
   type ProductSpuDto,
+  type TryOnLineContext,
 } from '@atelier/contracts';
-import { FALLBACK_PRODUCTS } from '@/lib/catalog-data';
 import {
   emitCartUpdated,
   openQuickBagDrawer,
@@ -82,6 +82,7 @@ export interface TryOnPageClientProps {
   products: ProductSpuDto[];
   initialSlug?: string | null;
   initialVariantId?: string | null;
+  initialLineContext?: TryOnLineContext | null;
 }
 
 function isOuterwearProduct(product: ProductSpuDto | null): boolean {
@@ -106,12 +107,22 @@ export function TryOnPageClient({
   products,
   initialSlug = null,
   initialVariantId = null,
+  initialLineContext = null,
 }: TryOnPageClientProps) {
   const router = useRouter();
-  const effectiveProducts = products.length > 0 ? products : FALLBACK_PRODUCTS;
+  const effectiveProducts = products;
+
+  const lineIdSet = new Set(initialLineContext?.lineProductIds ?? []);
+  const firstLineProduct =
+    initialLineContext && lineIdSet.size > 0
+      ? effectiveProducts.find(
+          (p) => lineIdSet.has(p.id) && p.isTryonEnabled,
+        ) ?? effectiveProducts.find((p) => lineIdSet.has(p.id))
+      : null;
 
   const matchedProduct =
     (initialSlug ? effectiveProducts.find((p) => p.slug === initialSlug) : null) ??
+    firstLineProduct ??
     effectiveProducts.find((p) => p.isTryonEnabled) ??
     effectiveProducts[0] ??
     null;
@@ -167,6 +178,7 @@ export function TryOnPageClient({
       initialLower={isLower ? initialRef : null}
       initialOnePiece={isOnePiece ? initialRef : null}
       initialOuterwear={isOuterwear ? initialRef : null}
+      lineContext={initialLineContext}
       onAddedToBag={handleAddedToBag}
     />
   );

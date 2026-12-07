@@ -111,11 +111,14 @@ export class MinioStorageService implements OnModuleInit {
   }
 
   async ensureBuckets(): Promise<boolean> {
-    const requiredBuckets = [
-      this.config.infra.buckets.public,
-      this.config.infra.buckets.garments,
-      this.config.infra.buckets.privateTryOn,
-    ];
+    const requiredBuckets = Array.from(
+      new Set([
+        this.config.infra.buckets.public,
+        this.config.infra.buckets.assets,
+        this.config.infra.buckets.garments,
+        this.config.infra.buckets.privateTryOn,
+      ]),
+    );
 
     try {
       for (const bucket of requiredBuckets) {

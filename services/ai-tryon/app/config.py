@@ -12,22 +12,34 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 ROOT_ENV_PATH = REPO_ROOT / ".env"
 
 DEFAULT_TRYON_TMP_DIR = REPO_ROOT / ".project-data" / "tmp"
+DEFAULT_GRADIO_TEMP_DIR = REPO_ROOT / ".project-data" / "gradio-tmp"
 DEFAULT_TRYON_MODELS_DIR = REPO_ROOT / ".project-data" / "ai-models"
+DEFAULT_SEGFORMER_ONNX_PATH = (
+    DEFAULT_TRYON_MODELS_DIR / "segformer-clothes" / "segformer_b2_clothes.onnx"
+)
 DEFAULT_UV_CACHE_DIR = REPO_ROOT / ".project-data" / "uv-cache"
+DEFAULT_PIP_CACHE_DIR = REPO_ROOT / ".project-data" / "pip-cache"
+
+DEFAULT_DEV_INTERNAL_SERVICE_SECRET = "Atelier_Internal_Svc_2026!"
+DEFAULT_DEV_LOCAL_VTON_WORKER_SECRET = "tryvibe-local-vton-secret-dev"
+DEFAULT_DEV_REMOTE_STREAM_VTON_SECRET = "tryvibe-vton-worker-secret-dev"
 
 
 def bootstrap_d_drive_environment(
     tmp_dir: str | Path | None = None,
     models_dir: str | Path | None = None,
+    gradio_temp_dir: str | Path | None = None,
 ) -> tuple[Path, Path]:
     """
     Strictly isolate 100% of temporary files, Gradio downloads, HuggingFace cache,
-    U2NET/rembg ONNX weights, PyTorch cache, and Matplotlib config onto D: drive
-    (`D:\\doancosothue\\TryVibe\\.project-data\\...`).
+    uv/pip caches, and Matplotlib config inside `<repo>/.project-data/...` on D: drive.
     NEVER allow spills into `C:\\Users\\...\\AppData\\Local\\Temp`.
     """
     resolved_tmp = Path(
         tmp_dir or os.environ.get("TRYON_TMP_DIR") or DEFAULT_TRYON_TMP_DIR
+    ).resolve()
+    resolved_gradio_tmp = Path(
+        gradio_temp_dir or os.environ.get("GRADIO_TEMP_DIR") or DEFAULT_GRADIO_TEMP_DIR
     ).resolve()
     resolved_models = Path(
         models_dir or os.environ.get("TRYON_MODELS_DIR") or DEFAULT_TRYON_MODELS_DIR
@@ -35,35 +47,37 @@ def bootstrap_d_drive_environment(
 
     hf_dir = resolved_models / "huggingface"
     u2net_dir = resolved_models / "u2net"
-    torch_dir = resolved_models / "torch"
     cache_dir = resolved_models / "cache"
     mpl_dir = resolved_tmp / "mpl"
 
     for directory in (
         resolved_tmp,
+        resolved_gradio_tmp,
         resolved_models,
         hf_dir,
         u2net_dir,
-        torch_dir,
         cache_dir,
         mpl_dir,
+        DEFAULT_UV_CACHE_DIR,
+        DEFAULT_PIP_CACHE_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
     tmp_str = str(resolved_tmp)
+    gradio_tmp_str = str(resolved_gradio_tmp)
     # Force all process-level temp & AI model env vars onto D: drive
     os.environ["TMP"] = tmp_str
     os.environ["TEMP"] = tmp_str
     os.environ["TMPDIR"] = tmp_str
-    os.environ["GRADIO_TEMP_DIR"] = tmp_str
+    os.environ["GRADIO_TEMP_DIR"] = gradio_tmp_str
     os.environ["HF_HOME"] = str(hf_dir)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_dir / "hub")
     os.environ["U2NET_HOME"] = str(u2net_dir)
     os.environ["REMBG_HOME"] = str(u2net_dir)
-    os.environ["TORCH_HOME"] = str(torch_dir)
     os.environ["MPLCONFIGDIR"] = str(mpl_dir)
     os.environ["XDG_CACHE_HOME"] = str(cache_dir)
     os.environ.setdefault("UV_CACHE_DIR", str(DEFAULT_UV_CACHE_DIR))
+    os.environ.setdefault("PIP_CACHE_DIR", str(DEFAULT_PIP_CACHE_DIR))
 
     # Override Python tempfile module cache so NamedTemporaryFile / TemporaryDirectory use D:
     tempfile.tempdir = tmp_str
@@ -123,6 +137,10 @@ class Settings(BaseSettings):
         default="http://127.0.0.1:4002",
         validation_alias="CATALOG_SERVICE_URL",
     )
+    inventory_service_url: str = Field(
+        default="http://127.0.0.1:4004",
+        validation_alias="INVENTORY_SERVICE_URL",
+    )
     internal_service_secret: str = Field(
         default="Atelier_Internal_Svc_2026!",
         validation_alias="INTERNAL_SERVICE_SECRET",
@@ -177,9 +195,58 @@ class Settings(BaseSettings):
         default=str(DEFAULT_TRYON_TMP_DIR),
         validation_alias="TRYON_TMP_DIR",
     )
+    gradio_temp_dir: str = Field(
+        default=str(DEFAULT_GRADIO_TEMP_DIR),
+        validation_alias="GRADIO_TEMP_DIR",
+    )
     tryon_models_dir: str = Field(
         default=str(DEFAULT_TRYON_MODELS_DIR),
         validation_alias="TRYON_MODELS_DIR",
+    )
+
+    # Zero-Trust Generative VTON Engine Strategy (`self_hosted | auto | cloud_only`)
+    tryon_engine_strategy: str = Field(
+        default="auto",
+        validation_alias="TRYON_ENGINE_STRATEGY",
+    )
+    tryon_allow_zerogpu_fallback: bool = Field(
+        default=True,
+        validation_alias="TRYON_ALLOW_ZEROGPU_FALLBACK",
+    )
+    decart_api_key: str = Field(default="", validation_alias="DECART_API_KEY")
+    decart_vton_model: str = Field(
+        default="lucy-vton-latest",
+        validation_alias="DECART_VTON_MODEL",
+    )
+    tryon_live_video_provider: str = Field(
+        default="auto",
+        validation_alias="TRYON_LIVE_VIDEO_PROVIDER",
+    )
+    remote_stream_vton_url: str = Field(
+        default="",
+        validation_alias="REMOTE_STREAM_VTON_URL",
+    )
+    remote_stream_vton_secret: str = Field(
+        default="tryvibe-vton-worker-secret-dev",
+        validation_alias="REMOTE_STREAM_VTON_SECRET",
+    )
+    tryon_stream_max_seconds: int = Field(
+        default=40,
+        validation_alias="TRYON_STREAM_MAX_SECONDS",
+        ge=5,
+        le=300,
+    )
+    tryon_stream_daily_limit: int = Field(
+        default=12,
+        validation_alias="TRYON_STREAM_DAILY_LIMIT",
+        ge=1,
+        le=200,
+    )
+    tryon_retention_seconds: int = Field(
+        default=900,
+        validation_alias="TRYON_RETENTION_SECONDS",
+        ge=60,
+        le=86400,
     )
 
     # 4-Tier VTON Provider Configuration (auto -> Fal/Fashn -> LAN GPU -> HF ZeroGPU -> PhotometricInpaint)
@@ -197,6 +264,10 @@ class Settings(BaseSettings):
         default="fal-ai/cat-vton",
         validation_alias="FAL_VTON_MODEL",
     )
+    fal_realtime_vton_model: str = Field(
+        default="decart/lucy2-vton/realtime",
+        validation_alias="FAL_REALTIME_VTON_MODEL",
+    )
     fal_catvton_url: str = Field(
         default="https://queue.fal.run/fal-ai/cat-vton",
         validation_alias="FAL_CATVTON_URL",
@@ -212,6 +283,10 @@ class Settings(BaseSettings):
     fashn_api_url: str = Field(
         default="https://api.fashn.ai/v1/run",
         validation_alias="FASHN_API_URL",
+    )
+    fashn_model: str = Field(
+        default="tryon-v1.6",
+        validation_alias="FASHN_MODEL",
     )
 
     hf_token: str = Field(default="", validation_alias="HF_TOKEN")
@@ -230,12 +305,54 @@ class Settings(BaseSettings):
         default="",
         validation_alias="LOCAL_VTON_ENDPOINT",
     )
+    local_vton_worker_secret: str = Field(
+        default="tryvibe-local-vton-secret-dev",
+        validation_alias="LOCAL_VTON_WORKER_SECRET",
+    )
+    local_vton_lora_path: str = Field(
+        default=str(
+            DEFAULT_TRYON_MODELS_DIR / "tryvibe-vton-lora" / "tryvibe_catvton_lora.safetensors"
+        ),
+        validation_alias="LOCAL_VTON_LORA_PATH",
+    )
+    local_vton_segformer_onnx: str = Field(
+        default=str(DEFAULT_SEGFORMER_ONNX_PATH),
+        validation_alias="LOCAL_VTON_SEGFORMER_ONNX",
+    )
+    local_vton_timeout_seconds: float = Field(
+        default=90.0,
+        validation_alias="LOCAL_VTON_TIMEOUT_SECONDS",
+        ge=5.0,
+        le=300.0,
+    )
+    local_vton_circuit_breaker_seconds: float = Field(
+        default=20.0,
+        validation_alias="LOCAL_VTON_CIRCUIT_BREAKER_SECONDS",
+        ge=5.0,
+        le=600.0,
+    )
+
+    # Local Ollama Multimodal Vision Inspector (Zero-PII loopback-only, keep_alive: 0 VRAM handoff)
+    ollama_base_url: str = Field(
+        default="http://127.0.0.1:11434",
+        validation_alias="OLLAMA_BASE_URL",
+    )
+    ollama_vision_model: str = Field(
+        default="qwen3.5:4b",
+        validation_alias=AliasChoices("OLLAMA_VISION_MODEL", "OLLAMA_MAIN_MODEL"),
+    )
+    ollama_vision_timeout_seconds: float = Field(
+        default=18.0,
+        validation_alias="OLLAMA_VISION_TIMEOUT_SECONDS",
+        ge=1.0,
+        le=120.0,
+    )
 
     tryon_total_timeout_seconds: float = Field(
-        default=45.0,
+        default=105.0,
         validation_alias="TRYON_TOTAL_TIMEOUT_SECONDS",
         ge=10.0,
-        le=180.0,
+        le=300.0,
     )
     tryon_circuit_breaker_seconds: int = Field(
         default=180,
@@ -303,9 +420,28 @@ class Settings(BaseSettings):
     )
 
     def model_post_init(self, __context: object) -> None:
+        if (self.app_env or "").strip().lower() == "production":
+            weak_secrets: list[str] = []
+            internal_sec = (self.internal_service_secret or "").strip()
+            if not internal_sec or internal_sec == DEFAULT_DEV_INTERNAL_SERVICE_SECRET:
+                weak_secrets.append("INTERNAL_SERVICE_SECRET")
+            local_sec = (self.local_vton_worker_secret or "").strip()
+            if not local_sec or local_sec == DEFAULT_DEV_LOCAL_VTON_WORKER_SECRET:
+                weak_secrets.append("LOCAL_VTON_WORKER_SECRET")
+            remote_sec = (self.remote_stream_vton_secret or "").strip()
+            if (self.remote_stream_vton_url or "").strip() and (
+                not remote_sec or remote_sec == DEFAULT_DEV_REMOTE_STREAM_VTON_SECRET
+            ):
+                weak_secrets.append("REMOTE_STREAM_VTON_SECRET")
+            if weak_secrets:
+                raise ValueError(
+                    "Fail-closed production startup abort: default or empty dev secret(s) "
+                    f"detected for {', '.join(weak_secrets)}. Configure strong production secrets."
+                )
         bootstrap_d_drive_environment(
             tmp_dir=self.tryon_tmp_dir,
             models_dir=self.tryon_models_dir,
+            gradio_temp_dir=self.gradio_temp_dir,
         )
 
     @property
@@ -362,6 +498,33 @@ class Settings(BaseSettings):
         return f"{scheme}://{raw}:{self.minio_port}"
 
     @property
+    def resolved_segformer_onnx_path(self) -> Path:
+        raw = (self.local_vton_segformer_onnx or "").strip()
+        if raw:
+            candidate = Path(raw).resolve()
+            if candidate.name == "segformer_b2_clothes.onnx":
+                if candidate.is_file():
+                    return candidate
+                b0_fallback = (candidate.parent / "segformer_b0_clothes.onnx").resolve()
+                if b0_fallback.is_file():
+                    return b0_fallback
+                return candidate
+            if candidate.name == "segformer_b0_clothes.onnx":
+                b2_preferred = (candidate.parent / "segformer_b2_clothes.onnx").resolve()
+                if b2_preferred.is_file():
+                    return b2_preferred
+                return candidate
+            return candidate
+        seg_dir = Path(self.tryon_models_dir).resolve() / "segformer-clothes"
+        b2_path = (seg_dir / "segformer_b2_clothes.onnx").resolve()
+        if b2_path.is_file():
+            return b2_path
+        b0_path = (seg_dir / "segformer_b0_clothes.onnx").resolve()
+        if b0_path.is_file():
+            return b0_path
+        return b2_path
+
+    @property
     def bff_internal_base_url(self) -> str:
         raw = (self.bff_url or "http://127.0.0.1:4000").strip().rstrip("/")
         return raw.replace("http://localhost:", "http://127.0.0.1:")
@@ -373,5 +536,6 @@ def get_settings() -> Settings:
     bootstrap_d_drive_environment(
         tmp_dir=settings.tryon_tmp_dir,
         models_dir=settings.tryon_models_dir,
+        gradio_temp_dir=settings.gradio_temp_dir,
     )
     return settings

@@ -88,6 +88,85 @@ export interface DirectZnsNotifyInput {
   simulateZnsFailure?: boolean;
 }
 
+export interface OrderRefundNotifyInput {
+  eventId?: string;
+  orderCode: string;
+  orderId?: string;
+  rmaId?: string;
+  customerEmail: string;
+  customerPhone?: string;
+  customerName?: string;
+  refundAmountVnd: number;
+  reason?: string;
+  sourceEvent?: 'order.cancelled_paid' | 'rma.refund_approved';
+  simulateZnsFailure?: boolean;
+}
+
+export interface ReceiptIssuedNotifyInput {
+  eventId?: string;
+  receiptId?: string;
+  receiptNumber: string;
+  receiptType?: string;
+  orderCode: string;
+  customerEmail: string;
+  customerPhone?: string;
+  customerName?: string;
+  amountVnd: number;
+  paymentMethod?: string;
+  paidAt?: string;
+  publicVerifyToken?: string;
+  verifyUrl?: string;
+  pdfUrl?: string;
+  simulateZnsFailure?: boolean;
+}
+
+export interface EInvoiceIssuedNotifyInput {
+  eventId?: string;
+  einvoiceId?: string;
+  orderCode: string;
+  formCode?: string;
+  symbol: string;
+  invoiceNumber: string;
+  cqtCode: string;
+  lookupCode: string;
+  buyerCompanyName?: string;
+  buyerFullName?: string;
+  buyerTaxCode?: string;
+  buyerEmail: string;
+  customerPhone?: string;
+  subtotalBeforeVatVnd?: number;
+  vatAmountVnd?: number;
+  grandTotalVnd: number;
+  issuedAt?: string;
+  xmlUrl?: string;
+  pdfUrl?: string;
+  simulateZnsFailure?: boolean;
+}
+
+export interface EInvoiceAdjustedNotifyInput {
+  eventId?: string;
+  einvoiceId?: string;
+  orderCode: string;
+  invoiceKind?: string;
+  symbol: string;
+  invoiceNumber: string;
+  cqtCode?: string;
+  lookupCode?: string;
+  parentSymbol: string;
+  parentInvoiceNumber: string;
+  parentIssuedDate: string;
+  adjustmentReason: string;
+  adjustmentAmountVnd: number;
+  buyerCompanyName?: string;
+  buyerFullName?: string;
+  buyerTaxCode?: string;
+  buyerEmail: string;
+  customerPhone?: string;
+  xmlUrl?: string;
+  pdfUrl?: string;
+  simulateZnsFailure?: boolean;
+}
+
 export interface SendSmtpAndLogParams {
   eventId: string;
   recipient: string;
@@ -135,6 +214,39 @@ function formatVnd(amount: number | undefined): string {
   return `${safe.toLocaleString('vi-VN')} ₫`;
 }
 
+function formatViTimestamp(raw: string | undefined): string {
+  if (!raw || !raw.trim()) {
+    return new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+  }
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) {
+    return raw.trim();
+  }
+  return dt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+}
+
+function describeReceiptTypeVi(receiptType: string | undefined): string {
+  switch ((receiptType ?? '').trim().toUpperCase()) {
+    case 'COD_COLLECTED':
+      return 'Biên lai thu hộ COD';
+    case 'REFUND_VOUCHER':
+      return 'Phiếu xác nhận hoàn tiền';
+    default:
+      return 'Biên lai thanh toán';
+  }
+}
+
+function describeEInvoiceKindVi(kind: string | undefined): string {
+  switch ((kind ?? '').trim().toUpperCase()) {
+    case 'ADJUSTMENT_INCREASE':
+      return 'Hóa đơn điều chỉnh tăng';
+    case 'REPLACEMENT':
+      return 'Hóa đơn thay thế';
+    default:
+      return 'Hóa đơn điều chỉnh giảm';
+  }
+}
+
 function renderAtelierEmailShell(params: {
   eyebrow: string;
   title: string;
@@ -156,7 +268,7 @@ function renderAtelierEmailShell(params: {
     '</div>',
     '<div style="padding:18px 28px;background:#F4EBDA;border-top:1px solid #E3D5BD;font-size:12px;color:#665547;line-height:1.5;">',
     `<p style="margin:0;">${escapeHtml(params.footerNote)}</p>`,
-    '<p style="margin:6px 0 0;color:#8D6E3B;">TryVibe · Fashion Atelier · Phố Phan Đình Phùng, Ba Đình, Hà Nội</p>',
+    '<p style="margin:6px 0 0;color:#8D6E3B;">TryVibe · Fashion Store · 28 Tràng Tiền, Hoàn Kiếm (HN) &amp; 14 Xuân Thủy, Thảo Điền (TP.HCM)</p>',
     '</div>',
     '</div>',
     '</body></html>',
@@ -641,7 +753,7 @@ export class NotificationService {
       items.length > 0
         ? `<table style="width:100%;border-collapse:collapse;margin-bottom:16px;">${itemsRowsHtml}</table>`
         : '',
-      '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Xưởng may TryVibe đang kiểm chuẩn đường kim mũi chỉ và sẽ gửi ảnh chụp hộp trang phục trước khi niêm phong bàn giao đơn vị vận chuyển.</p>',
+      '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Đội ngũ TryVibe đang kiểm chuẩn chất lượng sản phẩm và sẽ gửi ảnh chụp hộp trang phục trước khi niêm phong bàn giao đơn vị vận chuyển.</p>',
     ].join('');
 
     const html = renderAtelierEmailShell({
@@ -711,13 +823,13 @@ export class NotificationService {
       `<img src="${escapeHtml(input.packPhotoUrl)}" alt="Ảnh chụp hộp trang phục đơn ${escapeHtml(input.orderCode)}" style="max-width:100%;border-radius:10px;border:1px solid #D9C8A9;" />`,
       `<p style="margin:10px 0 0;font-size:12px;color:#6F5D4E;">Liên kết ảnh gốc: <a href="${escapeHtml(input.packPhotoUrl)}" style="color:#8D6E3B;">${escapeHtml(input.packPhotoUrl)}</a></p>`,
       '</div>',
-      '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Trang phục của bạn đã hoàn tất bước là hơi, kiểm chuẩn thông số và đóng hộp lụa chuẩn Atelier trước khi bàn giao giao nhận.</p>',
+      '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Trang phục của bạn đã hoàn tất bước là hơi, kiểm chuẩn thông số và đóng hộp lụa chuẩn TryVibe trước khi bàn giao giao nhận.</p>',
     ].join('');
 
     const html = renderAtelierEmailShell({
-      eyebrow: 'TryVibe Fashion Atelier · Pack Photo Proof',
+      eyebrow: 'TryVibe Fashion Store · Pack Photo Proof',
       title: `Hộp trang phục đơn ${input.orderCode} đã sẵn sàng`,
-      lead: `Xin chào ${greetingName}, xưởng may TryVibe gửi bạn ảnh chụp thực tế hộp trang phục trước khi niêm phong giao đi.`,
+      lead: `Xin chào ${greetingName}, TryVibe gửi bạn ảnh chụp thực tế hộp trang phục trước khi niêm phong giao đi.`,
       bodyHtml,
       footerNote:
         'Bạn có thể theo dõi hành trình đơn hàng trực tiếp tại trang Chi tiết Đơn hàng trên Storefront.',
@@ -725,10 +837,10 @@ export class NotificationService {
 
     const text = [
       `Xin chào ${greetingName},`,
-      `Đơn hàng ${input.orderCode} đã được đóng gói hoàn thiện tại xưởng TryVibe.`,
+      `Đơn hàng ${input.orderCode} đã được đóng gói hoàn thiện tại kho TryVibe.`,
       ...(input.trackingCode ? [`Mã vận đơn: ${input.trackingCode}`] : []),
       `Ảnh chụp hộp trang phục trước khi giao: ${input.packPhotoUrl}`,
-      'Trân trọng, TryVibe Fashion Atelier.',
+      'Trân trọng, TryVibe Fashion Store.',
     ].join('\n');
 
     return this.sendSmtpAndLog({
@@ -842,6 +954,448 @@ export class NotificationService {
         total_amount: formatVnd(input.totalAmountVnd),
       },
       simulateZnsFailure: input.simulateZnsFailure,
+      correlationId,
+      traceparent,
+    });
+  }
+
+  public async sendOrderRefunded(
+    input: OrderRefundNotifyInput,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<NotificationDispatchResult> {
+    const source = input.sourceEvent ?? 'rma.refund_approved';
+    const eventId =
+      input.eventId?.trim() ||
+      (input.rmaId
+        ? `rma-refund:${input.rmaId}`
+        : `order-refund:${input.orderCode}:${input.refundAmountVnd}`);
+    const isPaidCancel = source === 'order.cancelled_paid';
+    const greetingName = input.customerName?.trim() || 'Quý khách';
+    const amountLabel = formatVnd(input.refundAmountVnd);
+    const subject = isPaidCancel
+      ? `TryVibe Atelier · Đã khởi tạo hoàn tiền hủy đơn ${input.orderCode} (${amountLabel})`
+      : `TryVibe Atelier · Xác nhận hoàn tiền RMA đơn ${input.orderCode} (${amountLabel})`;
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:18px;">',
+      `<p style="margin:0;font-size:13px;color:#5A493B;">Mã đơn hàng: <strong style="color:#1C1410;">${escapeHtml(input.orderCode)}</strong></p>`,
+      input.rmaId
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã yêu cầu RMA: <strong style="color:#1C1410;">${escapeHtml(input.rmaId)}</strong></p>`
+        : '',
+      `<p style="margin:6px 0 0;font-size:15px;color:#1C1410;">Số tiền hoàn trả: <strong style="color:#8D6E3B;">${escapeHtml(amountLabel)}</strong></p>`,
+      input.reason
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Lý do: ${escapeHtml(input.reason)}</p>`
+        : '',
+      '</div>',
+      '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Yêu cầu hoàn tiền tự động đã được ghi nhận trên hệ thống thanh toán TryVibe. Tiền sẽ về lại tài khoản/phương thức thanh toán gốc trong 1–3 ngày làm việc.</p>',
+    ].join('');
+
+    const html = renderAtelierEmailShell({
+      eyebrow: isPaidCancel
+        ? 'TryVibe Fashion Atelier · Order Cancellation Refund'
+        : 'TryVibe Fashion Atelier · RMA Refund Approved',
+      title: isPaidCancel
+        ? `Hoàn tiền hủy đơn ${input.orderCode}`
+        : `Phê duyệt hoàn tiền đơn ${input.orderCode}`,
+      lead: `Xin chào ${greetingName}, TryVibe Atelier xác nhận khoản hoàn tiền ${amountLabel} cho đơn hàng ${input.orderCode}.`,
+      bodyHtml,
+      footerNote:
+        'Nếu bạn cần hỗ trợ đối soát giao dịch hoàn tiền, vui lòng liên hệ bộ phận Chăm sóc Khách hàng TryVibe.',
+    });
+
+    const text = [
+      `Xin chào ${greetingName},`,
+      `TryVibe Atelier đã tạo lệnh hoàn tiền ${amountLabel} cho đơn hàng ${input.orderCode}.`,
+      ...(input.rmaId ? [`Mã RMA: ${input.rmaId}`] : []),
+      ...(input.reason ? [`Lý do: ${input.reason}`] : []),
+      'Trân trọng, TryVibe Fashion Atelier.',
+    ].join('\n');
+
+    return this.sendSmtpAndLog({
+      eventId,
+      recipient: input.customerEmail,
+      subject,
+      html,
+      text,
+      templateCode: isPaidCancel ? 'ORDER_CANCELLED_REFUND_VI' : 'RMA_REFUND_APPROVED_VI',
+      payload: {
+        orderId: input.orderId ?? null,
+        orderCode: input.orderCode,
+        rmaId: input.rmaId ?? null,
+        refundAmountVnd: input.refundAmountVnd,
+        reason: input.reason ?? null,
+        sourceEvent: source,
+      },
+      znsPhone: input.customerPhone?.trim() || undefined,
+      znsTemplateData: {
+        order_code: input.orderCode,
+        customer_name: greetingName,
+        refund_amount: amountLabel,
+      },
+      simulateZnsFailure: input.simulateZnsFailure,
+      correlationId,
+      traceparent,
+    });
+  }
+
+  public async sendReceiptIssued(
+    input: ReceiptIssuedNotifyInput,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<NotificationDispatchResult> {
+    const eventId = input.eventId?.trim() || `receipt.issued:${input.receiptNumber}`;
+    const greetingName = input.customerName?.trim() || 'Quý khách';
+    const receiptTypeLabel = describeReceiptTypeVi(input.receiptType);
+    const amountLabel = formatVnd(input.amountVnd);
+    const paidAtLabel = formatViTimestamp(input.paidAt);
+    const storefrontBase = this.config.infra.storefrontUrl ?? 'http://localhost:3000';
+    const bffBase = this.config.infra.bffUrl ?? 'http://localhost:4000';
+    const verifyUrl =
+      input.verifyUrl?.trim() ||
+      (input.publicVerifyToken
+        ? `${storefrontBase}/bien-lai/${encodeURIComponent(input.publicVerifyToken)}`
+        : `${storefrontBase}/bien-lai`);
+    const pdfUrl =
+      input.pdfUrl?.trim() ||
+      (input.publicVerifyToken
+        ? `${bffBase}/bff/v1/storefront/receipts/verify/${encodeURIComponent(input.publicVerifyToken)}/pdf`
+        : `${bffBase}/bff/v1/customers/me/orders/${encodeURIComponent(input.orderCode)}/receipt-pdf`);
+
+    const subject = `TryVibe Atelier · ${receiptTypeLabel} ${input.receiptNumber} — Đơn ${input.orderCode}`;
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:18px 20px;margin-bottom:20px;">',
+      `<p style="margin:0;font-size:13px;color:#5A493B;">Số biên lai: <strong style="color:#1C1410;font-size:15px;">${escapeHtml(input.receiptNumber)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Loại chứng từ: <strong style="color:#1C1410;">${escapeHtml(receiptTypeLabel)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã đơn hàng: <strong style="color:#1C1410;">${escapeHtml(input.orderCode)}</strong></p>`,
+      input.paymentMethod
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Phương thức thanh toán: <strong style="color:#1C1410;">${escapeHtml(input.paymentMethod)}</strong></p>`
+        : '',
+      `<p style="margin:8px 0 0;font-size:16px;color:#1C1410;">Số tiền: <strong style="color:#8D6E3B;">${escapeHtml(amountLabel)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Thời điểm ghi nhận: <strong style="color:#1C1410;">${escapeHtml(paidAtLabel)}</strong></p>`,
+      '</div>',
+      '<div style="margin:0 0 18px;">',
+      `<a href="${escapeHtml(verifyUrl)}" style="display:inline-block;background:#1C1410;color:#FBF7EF;text-decoration:none;padding:11px 20px;border-radius:6px;font-size:13px;font-weight:600;margin-right:10px;border:1px solid #B08A4A;">Xác thực Biên lai (QR HMAC)</a>`,
+      `<a href="${escapeHtml(pdfUrl)}" style="display:inline-block;background:#F4EBDA;color:#1C1410;text-decoration:none;padding:11px 18px;border-radius:6px;font-size:13px;font-weight:600;border:1px solid #B08A4A;">Tải Biên lai PDF</a>`,
+      '</div>',
+      `<p style="margin:0;font-size:12px;color:#6F5D4E;line-height:1.6;">Liên kết xác thực chữ ký số QR: <a href="${escapeHtml(verifyUrl)}" style="color:#8D6E3B;">${escapeHtml(verifyUrl)}</a><br/>Tải bản PDF: <a href="${escapeHtml(pdfUrl)}" style="color:#8D6E3B;">${escapeHtml(pdfUrl)}</a></p>`,
+    ].join('');
+
+    const html = renderAtelierEmailShell({
+      eyebrow: 'TryVibe Fashion Atelier · Official Receipt',
+      title: `${receiptTypeLabel} ${input.receiptNumber}`,
+      lead: `Xin chào ${greetingName}, TryVibe Atelier trân trọng gửi đến bạn biên lai điện tử có mã QR xác thực chữ ký số HMAC-SHA256 cho đơn hàng ${input.orderCode}.`,
+      bodyHtml,
+      footerNote:
+        'Biên lai mua hàng là chứng từ xác nhận thanh toán tức thì. Nếu bạn cần xuất Hóa đơn GTGT điện tử (NĐ 123/TT 78), vui lòng yêu cầu trong trang Chi tiết Đơn hàng.',
+    });
+
+    const text = [
+      `Xin chào ${greetingName},`,
+      `TryVibe Atelier phát hành ${receiptTypeLabel} số ${input.receiptNumber} cho đơn hàng ${input.orderCode}.`,
+      `Số tiền: ${amountLabel}`,
+      `Thời điểm thanh toán: ${paidAtLabel}`,
+      `Xác thực QR trực tuyến: ${verifyUrl}`,
+      `Tải biên lai PDF: ${pdfUrl}`,
+      'Trân trọng, TryVibe Fashion Atelier.',
+    ].join('\n');
+
+    return this.sendSmtpAndLog({
+      eventId,
+      recipient: input.customerEmail,
+      subject,
+      html,
+      text,
+      templateCode: 'RECEIPT_ISSUED_VI',
+      payload: {
+        receiptId: input.receiptId ?? null,
+        receiptNumber: input.receiptNumber,
+        receiptType: input.receiptType ?? 'PAYMENT',
+        orderCode: input.orderCode,
+        amountVnd: input.amountVnd,
+        paidAt: input.paidAt ?? null,
+        verifyUrl,
+        pdfUrl,
+      },
+      znsPhone: input.customerPhone?.trim() || undefined,
+      znsTemplateData: {
+        receipt_number: input.receiptNumber,
+        order_code: input.orderCode,
+        customer_name: greetingName,
+        amount: amountLabel,
+        verify_url: verifyUrl,
+      },
+      simulateZnsFailure: input.simulateZnsFailure,
+      correlationId,
+      traceparent,
+    });
+  }
+
+  public async sendEInvoiceIssued(
+    input: EInvoiceIssuedNotifyInput,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<NotificationDispatchResult> {
+    const eventId =
+      input.eventId?.trim() ||
+      `einvoice.issued:${input.symbol}-${input.invoiceNumber}`;
+    const buyerDisplay =
+      input.buyerCompanyName?.trim() || input.buyerFullName?.trim() || 'Quý khách';
+    const formPrefix = input.formCode?.trim() ? `${input.formCode.trim()}` : '';
+    const fullSymbol = formPrefix && !input.symbol.startsWith(formPrefix)
+      ? `${formPrefix}${input.symbol}`
+      : input.symbol;
+    const totalLabel = formatVnd(input.grandTotalVnd);
+    const issuedAtLabel = formatViTimestamp(input.issuedAt);
+    const bffBase = this.config.infra.bffUrl ?? 'http://localhost:4000';
+    const querySuffix = input.einvoiceId
+      ? `?einvoiceId=${encodeURIComponent(input.einvoiceId)}`
+      : '';
+    const pdfUrl =
+      input.pdfUrl?.trim() ||
+      `${bffBase}/bff/v1/customers/me/orders/${encodeURIComponent(input.orderCode)}/einvoice/pdf${querySuffix}`;
+    const xmlUrl =
+      input.xmlUrl?.trim() ||
+      `${bffBase}/bff/v1/customers/me/orders/${encodeURIComponent(input.orderCode)}/einvoice/xml${querySuffix}`;
+
+    const subject = `TryVibe Atelier · Hóa đơn điện tử GTGT ${fullSymbol}-${input.invoiceNumber} (Đơn ${input.orderCode})`;
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:18px 20px;margin-bottom:20px;">',
+      `<p style="margin:0;font-size:13px;color:#5A493B;">Ký hiệu hóa đơn: <strong style="color:#1C1410;">${escapeHtml(fullSymbol)}</strong> · Số hóa đơn: <strong style="color:#1C1410;font-size:15px;">${escapeHtml(input.invoiceNumber)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã của Cơ quan Thuế (CQT): <strong style="color:#8D6E3B;font-family:monospace;">${escapeHtml(input.cqtCode)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã tra cứu hóa đơn: <strong style="color:#1C1410;font-family:monospace;">${escapeHtml(input.lookupCode)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Đơn vị / Người mua hàng: <strong style="color:#1C1410;">${escapeHtml(buyerDisplay)}</strong></p>`,
+      input.buyerTaxCode
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã số thuế (MST): <strong style="color:#1C1410;">${escapeHtml(input.buyerTaxCode)}</strong></p>`
+        : '',
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã đơn hàng: <strong style="color:#1C1410;">${escapeHtml(input.orderCode)}</strong> · Ngày lập: <strong>${escapeHtml(issuedAtLabel)}</strong></p>`,
+      typeof input.subtotalBeforeVatVnd === 'number'
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Tiền hàng trước thuế: <strong>${escapeHtml(formatVnd(input.subtotalBeforeVatVnd))}</strong>${typeof input.vatAmountVnd === 'number' ? ` · Thuế GTGT: <strong>${escapeHtml(formatVnd(input.vatAmountVnd))}</strong>` : ''}</p>`
+        : '',
+      `<p style="margin:8px 0 0;font-size:16px;color:#1C1410;">Tổng tiền thanh toán: <strong style="color:#8D6E3B;">${escapeHtml(totalLabel)}</strong></p>`,
+      '</div>',
+      '<div style="margin:0 0 18px;">',
+      `<a href="${escapeHtml(pdfUrl)}" style="display:inline-block;background:#1C1410;color:#FBF7EF;text-decoration:none;padding:11px 20px;border-radius:6px;font-size:13px;font-weight:600;margin-right:10px;border:1px solid #B08A4A;">Tải Bản thể hiện PDF</a>`,
+      `<a href="${escapeHtml(xmlUrl)}" style="display:inline-block;background:#F4EBDA;color:#1C1410;text-decoration:none;padding:11px 18px;border-radius:6px;font-size:13px;font-weight:600;border:1px solid #B08A4A;">Tải Tệp gốc XML (TT 78)</a>`,
+      '</div>',
+      `<p style="margin:0;font-size:12px;color:#6F5D4E;line-height:1.6;">Bản thể hiện PDF: <a href="${escapeHtml(pdfUrl)}" style="color:#8D6E3B;">${escapeHtml(pdfUrl)}</a><br/>Tệp dữ liệu gốc XML chuẩn Thông tư 78/2021/TT-BTC: <a href="${escapeHtml(xmlUrl)}" style="color:#8D6E3B;">${escapeHtml(xmlUrl)}</a></p>`,
+    ].join('');
+
+    const html = renderAtelierEmailShell({
+      eyebrow: 'TryVibe Fashion Atelier · Hóa đơn Điện tử GTGT (NĐ 123 / TT 78)',
+      title: `Phát hành Hóa đơn điện tử ${fullSymbol}-${input.invoiceNumber}`,
+      lead: `Kính gửi ${buyerDisplay}, TryVibe Atelier đã phát hành và ký số Hóa đơn giá trị gia tăng điện tử có mã Cơ quan Thuế cho đơn hàng ${input.orderCode}.`,
+      bodyHtml,
+      footerNote:
+        'Lưu ý: Tệp XML có chứa chữ ký số mới là chứng từ pháp lý gốc để kê khai thuế theo Nghị định 123/2020/NĐ-CP và Thông tư 78/2021/TT-BTC.',
+    });
+
+    const text = [
+      `Kính gửi ${buyerDisplay},`,
+      `TryVibe Atelier đã phát hành Hóa đơn GTGT điện tử cho đơn hàng ${input.orderCode}.`,
+      `Ký hiệu: ${fullSymbol} | Số hóa đơn: ${input.invoiceNumber}`,
+      `Mã của Cơ quan Thuế (CQT): ${input.cqtCode}`,
+      `Mã tra cứu: ${input.lookupCode}`,
+      ...(input.buyerTaxCode ? [`Mã số thuế người mua: ${input.buyerTaxCode}`] : []),
+      `Tổng tiền thanh toán: ${totalLabel}`,
+      `Tải PDF: ${pdfUrl}`,
+      `Tải XML gốc (TT 78): ${xmlUrl}`,
+      'Trân trọng, TryVibe Fashion Atelier.',
+    ].join('\n');
+
+    return this.sendSmtpAndLog({
+      eventId,
+      recipient: input.buyerEmail,
+      subject,
+      html,
+      text,
+      templateCode: 'EINVOICE_ISSUED_VI',
+      payload: {
+        einvoiceId: input.einvoiceId ?? null,
+        orderCode: input.orderCode,
+        symbol: fullSymbol,
+        invoiceNumber: input.invoiceNumber,
+        cqtCode: input.cqtCode,
+        lookupCode: input.lookupCode,
+        buyerCompanyName: input.buyerCompanyName ?? null,
+        buyerTaxCode: input.buyerTaxCode ?? null,
+        grandTotalVnd: input.grandTotalVnd,
+        pdfUrl,
+        xmlUrl,
+      },
+      znsPhone: input.customerPhone?.trim() || undefined,
+      znsTemplateData: {
+        order_code: input.orderCode,
+        invoice_symbol: fullSymbol,
+        invoice_number: input.invoiceNumber,
+        cqt_code: input.cqtCode,
+        lookup_code: input.lookupCode,
+        total_amount: totalLabel,
+      },
+      simulateZnsFailure: input.simulateZnsFailure,
+      correlationId,
+      traceparent,
+    });
+  }
+
+  public async sendEInvoiceAdjusted(
+    input: EInvoiceAdjustedNotifyInput,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<NotificationDispatchResult> {
+    const eventId =
+      input.eventId?.trim() ||
+      `einvoice.adjusted:${input.symbol}-${input.invoiceNumber}`;
+    const buyerDisplay =
+      input.buyerCompanyName?.trim() || input.buyerFullName?.trim() || 'Quý khách';
+    const kindLabel = describeEInvoiceKindVi(input.invoiceKind);
+    const amountLabel = formatVnd(input.adjustmentAmountVnd);
+    const bffBase = this.config.infra.bffUrl ?? 'http://localhost:4000';
+    const querySuffix = input.einvoiceId
+      ? `?einvoiceId=${encodeURIComponent(input.einvoiceId)}`
+      : '';
+    const pdfUrl =
+      input.pdfUrl?.trim() ||
+      `${bffBase}/bff/v1/customers/me/orders/${encodeURIComponent(input.orderCode)}/einvoice/pdf${querySuffix}`;
+    const xmlUrl =
+      input.xmlUrl?.trim() ||
+      `${bffBase}/bff/v1/customers/me/orders/${encodeURIComponent(input.orderCode)}/einvoice/xml${querySuffix}`;
+
+    const subject = `TryVibe Atelier · ${kindLabel} ${input.symbol}-${input.invoiceNumber} (Đơn ${input.orderCode})`;
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:18px 20px;margin-bottom:20px;">',
+      `<p style="margin:0;font-size:13px;color:#5A493B;">Loại hóa đơn: <strong style="color:#8B2E2E;">${escapeHtml(kindLabel)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Ký hiệu & Số hóa đơn mới: <strong style="color:#1C1410;font-size:15px;">${escapeHtml(input.symbol)}-${escapeHtml(input.invoiceNumber)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Tham chiếu hóa đơn gốc: <strong style="color:#1C1410;">Ký hiệu ${escapeHtml(input.parentSymbol)} · Số ${escapeHtml(input.parentInvoiceNumber)} · Ngày ${escapeHtml(input.parentIssuedDate)}</strong></p>`,
+      input.cqtCode
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã CQT: <strong style="color:#8D6E3B;font-family:monospace;">${escapeHtml(input.cqtCode)}</strong></p>`
+        : '',
+      input.lookupCode
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Mã tra cứu: <strong style="color:#1C1410;font-family:monospace;">${escapeHtml(input.lookupCode)}</strong></p>`
+        : '',
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Lý do điều chỉnh: <strong style="color:#1C1410;">${escapeHtml(input.adjustmentReason)}</strong></p>`,
+      `<p style="margin:8px 0 0;font-size:16px;color:#1C1410;">Giá trị điều chỉnh: <strong style="color:#8D6E3B;">${escapeHtml(amountLabel)}</strong></p>`,
+      '</div>',
+      '<div style="margin:0 0 18px;">',
+      `<a href="${escapeHtml(pdfUrl)}" style="display:inline-block;background:#1C1410;color:#FBF7EF;text-decoration:none;padding:11px 20px;border-radius:6px;font-size:13px;font-weight:600;margin-right:10px;border:1px solid #B08A4A;">Tải Bản thể hiện PDF</a>`,
+      `<a href="${escapeHtml(xmlUrl)}" style="display:inline-block;background:#F4EBDA;color:#1C1410;text-decoration:none;padding:11px 18px;border-radius:6px;font-size:13px;font-weight:600;border:1px solid #B08A4A;">Tải Tệp gốc XML (TT 78)</a>`,
+      '</div>',
+      `<p style="margin:0;font-size:12px;color:#6F5D4E;line-height:1.6;">Bản thể hiện PDF: <a href="${escapeHtml(pdfUrl)}" style="color:#8D6E3B;">${escapeHtml(pdfUrl)}</a><br/>Tệp gốc XML (có thẻ &lt;TTHDLQuan&gt; tham chiếu hóa đơn gốc): <a href="${escapeHtml(xmlUrl)}" style="color:#8D6E3B;">${escapeHtml(xmlUrl)}</a></p>`,
+    ].join('');
+
+    const html = renderAtelierEmailShell({
+      eyebrow: 'TryVibe Fashion Atelier · Thông báo Điều chỉnh / Thay thế HĐĐT',
+      title: `${kindLabel} ${input.symbol}-${input.invoiceNumber}`,
+      lead: `Kính gửi ${buyerDisplay}, TryVibe Atelier đã lập và phát hành ${kindLabel.toLowerCase()} liên quan đến hóa đơn gốc ${input.parentSymbol}-${input.parentInvoiceNumber} cho đơn hàng ${input.orderCode}.`,
+      bodyHtml,
+      footerNote:
+        'Hóa đơn điều chỉnh/thay thế được lưu trữ bất biến theo Điều 19 Nghị định 123/2020/NĐ-CP và Thông tư 78/2021/TT-BTC.',
+    });
+
+    const text = [
+      `Kính gửi ${buyerDisplay},`,
+      `TryVibe Atelier phát hành ${kindLabel} số ${input.symbol}-${input.invoiceNumber} cho đơn hàng ${input.orderCode}.`,
+      `Tham chiếu hóa đơn gốc: Ký hiệu ${input.parentSymbol}, Số ${input.parentInvoiceNumber}, Ngày ${input.parentIssuedDate}.`,
+      `Lý do điều chỉnh: ${input.adjustmentReason}`,
+      `Giá trị điều chỉnh: ${amountLabel}`,
+      `Tải PDF: ${pdfUrl}`,
+      `Tải XML gốc (TT 78): ${xmlUrl}`,
+      'Trân trọng, TryVibe Fashion Atelier.',
+    ].join('\n');
+
+    return this.sendSmtpAndLog({
+      eventId,
+      recipient: input.buyerEmail,
+      subject,
+      html,
+      text,
+      templateCode: 'EINVOICE_ADJUSTED_VI',
+      payload: {
+        einvoiceId: input.einvoiceId ?? null,
+        orderCode: input.orderCode,
+        invoiceKind: input.invoiceKind ?? 'ADJUSTMENT_DECREASE',
+        symbol: input.symbol,
+        invoiceNumber: input.invoiceNumber,
+        cqtCode: input.cqtCode ?? null,
+        lookupCode: input.lookupCode ?? null,
+        parentSymbol: input.parentSymbol,
+        parentInvoiceNumber: input.parentInvoiceNumber,
+        parentIssuedDate: input.parentIssuedDate,
+        adjustmentReason: input.adjustmentReason,
+        adjustmentAmountVnd: input.adjustmentAmountVnd,
+        pdfUrl,
+        xmlUrl,
+      },
+      znsPhone: input.customerPhone?.trim() || undefined,
+      znsTemplateData: {
+        order_code: input.orderCode,
+        invoice_symbol: input.symbol,
+        invoice_number: input.invoiceNumber,
+        parent_invoice: `${input.parentSymbol}-${input.parentInvoiceNumber}`,
+        adjustment_amount: amountLabel,
+      },
+      simulateZnsFailure: input.simulateZnsFailure,
+      correlationId,
+      traceparent,
+    });
+  }
+
+  /**
+   * Stage 8 Remarketing & Broadcast HTML/text email dispatcher.
+   * Renders inside the canonical Quiet Luxury TryVibe Atelier email shell,
+   * supports optional product thumbnail & CTA button, and logs idempotently
+   * into `notification_logs` (`UNIQUE(event_id, channel)`).
+   */
+  public async sendMarketingEmail(
+    input: {
+      eventId: string;
+      recipientEmail: string;
+      recipientName?: string | null;
+      eyebrow: string;
+      title: string;
+      lead: string;
+      bodyHtml: string;
+      text: string;
+      subject: string;
+      templateCode: string;
+      ctaUrl?: string | null;
+      ctaLabel?: string | null;
+      productImageUrl?: string | null;
+      footerNote?: string;
+      payload?: Record<string, unknown>;
+    },
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<NotificationDispatchResult> {
+    const imageBlock = input.productImageUrl
+      ? `<div style="text-align:center;margin:0 0 18px;"><img src="${escapeHtml(input.productImageUrl)}" alt="${escapeHtml(input.title)}" style="max-width:100%;max-height:320px;border-radius:10px;border:1px solid #D9C8A9;object-fit:cover;" /></div>`
+      : '';
+    const ctaBlock =
+      input.ctaUrl && input.ctaLabel
+        ? `<div style="margin:18px 0 4px;"><a href="${escapeHtml(input.ctaUrl)}" style="display:inline-block;background:#1C1410;color:#FBF7EF;text-decoration:none;padding:12px 22px;border-radius:6px;font-size:13px;font-weight:600;border:1px solid #B08A4A;">${escapeHtml(input.ctaLabel)}</a></div>`
+        : '';
+
+    const html = renderAtelierEmailShell({
+      eyebrow: input.eyebrow,
+      title: input.title,
+      lead: input.lead,
+      bodyHtml: `${imageBlock}${input.bodyHtml}${ctaBlock}`,
+      footerNote:
+        input.footerNote ??
+        'Bạn nhận được bản tin này theo tùy chọn nhận thông tin ưu đãi tại TryVibe Fashion Store. Bạn có thể điều chỉnh tần suất hoặc tắt nhận tin bất kỳ lúc nào tại trang Tài khoản.',
+    });
+
+    return this.sendSmtpAndLog({
+      eventId: input.eventId,
+      recipient: input.recipientEmail,
+      subject: input.subject,
+      html,
+      text: input.text,
+      templateCode: input.templateCode,
+      payload: input.payload ?? {},
       correlationId,
       traceparent,
     });

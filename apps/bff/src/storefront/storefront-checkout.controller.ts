@@ -17,6 +17,7 @@ import {
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
+  Role,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
@@ -27,11 +28,12 @@ import {
 } from '../common/http-proxy.service';
 import {
   buildCanonicalQueryString,
+  sanitizeMarginGuardResponse,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { CurrentUser, type AuthenticatedRequest } from '../security/auth-types';
-import { JwtAuthGuard } from '../security/guards';
+import { CustomerAuthGuard } from '../security/guards';
 import { JwtVerifierService } from '../security/jwt-verifier.service';
 import {
   extractRawQueryString,
@@ -192,6 +194,9 @@ function sanitizeActivePromotionsEnvelope(payload: unknown): unknown {
       if (String(rec.status ?? '').toUpperCase() !== 'ACTIVE') {
         return false;
       }
+      if (rec.isPrivate === true || rec.is_private === true) {
+        return false;
+      }
       if (typeof rec.startsAt === 'string') {
         const startMs = Date.parse(rec.startsAt);
         if (Number.isFinite(startMs) && startMs > nowMs) {
@@ -228,6 +233,84 @@ function sanitizeActivePromotionsEnvelope(payload: unknown): unknown {
   };
 }
 
+function normalizeStage8LineItems(rawItems: unknown): unknown {
+  if (!Array.isArray(rawItems)) {
+    return rawItems;
+  }
+  return rawItems.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return entry;
+    }
+    const item = { ...(entry as Record<string, unknown>) };
+    const resolvedSizeCode =
+      (typeof item.sizeCode === 'string' && item.sizeCode.trim()) ||
+      (typeof item.size_code === 'string' && item.size_code.trim()) ||
+      (typeof item.size === 'string' && item.size.trim()) ||
+      undefined;
+    if (resolvedSizeCode) {
+      item.sizeCode = resolvedSizeCode;
+    }
+    return item;
+  });
+}
+
+function normalizeStage8CheckoutBody(
+  body: unknown,
+  verifiedUserId: string | undefined,
+  verifiedLoyaltyTier: string | undefined,
+  options: { bindLoyaltyTier?: boolean } = {},
+): Record<string, unknown> {
+  const out: Record<string, unknown> =
+    body && typeof body === 'object' && !Array.isArray(body)
+      ? { ...(body as Record<string, unknown>) }
+      : {};
+
+  // Zero-trust userId binding: overwrite any client-supplied userId with verified JWT sub
+  if (verifiedUserId) {
+    out.userId = verifiedUserId;
+  } else {
+    delete out.userId;
+  }
+
+  if (options.bindLoyaltyTier) {
+    if (verifiedUserId && verifiedLoyaltyTier) {
+      out.loyaltyTier = verifiedLoyaltyTier;
+    } else if (!verifiedUserId) {
+      delete out.loyaltyTier;
+    }
+  }
+
+  if (Array.isArray(out.items)) {
+    out.items = normalizeStage8LineItems(out.items);
+  }
+
+  // Normalize optional snake_case Stage 8 checkout/attribution aliases -> canonical camelCase
+  const aliasPairs: ReadonlyArray<[string, string]> = [
+    ['shipping_promo_code', 'shippingPromoCode'],
+    ['loyalty_points_used', 'loyaltyPointsUsed'],
+    ['utm_source', 'utmSource'],
+    ['utm_medium', 'utmMedium'],
+    ['utm_campaign', 'utmCampaign'],
+    ['utm_content', 'utmContent'],
+    ['affiliate_code', 'affiliateCode'],
+    ['referral_code', 'referralCode'],
+    ['landing_path', 'landingPath'],
+    ['payment_method', 'paymentMethod'],
+  ];
+  for (const [snakeKey, camelKey] of aliasPairs) {
+    if (out[camelKey] === undefined && out[snakeKey] !== undefined) {
+      out[camelKey] = out[snakeKey];
+    }
+  }
+
+  // Accept 'SEPAY' cleanly as an alias for canonical 'VIETQR' (backed by SePay MB Bank)
+  if (typeof out.paymentMethod === 'string' && out.paymentMethod.trim().toUpperCase() === 'SEPAY') {
+    out.paymentMethod = 'VIETQR';
+  }
+
+  return out;
+}
+
 @Controller('bff/v1/storefront')
 export class StorefrontCheckoutController {
   constructor(
@@ -241,27 +324,35 @@ export class StorefrontCheckoutController {
   // ============================================================================
 
   @Post('orders')
+  @UseGuards(CustomerAuthGuard)
   async createOrder(
     @Body() body: unknown,
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
     const extraHeaders = await this.resolveCallerHeaders(req);
+    const forwardedBody = normalizeStage8CheckoutBody(
+      body,
+      extraHeaders['x-user-id'],
+      extraHeaders['x-loyalty-tier'],
+    );
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.orderRmaServiceUrl}/v1/orders`,
       req,
-      body,
+      body: forwardedBody,
       extraHeaders,
       timeoutMs: 20_000,
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
+      sanitizeMarginGuardResponse(stripStorefrontSensitiveFields(payload), [
+        Role.CUSTOMER,
+      ]),
     );
   }
 
   @Get('orders/me')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(CustomerAuthGuard)
   async listMyOrders(
     @Query() query: Record<string, unknown>,
     @Req() req: AuthenticatedRequest,
@@ -280,7 +371,26 @@ export class StorefrontCheckoutController {
     );
   }
 
+  @Get('orders/lookup')
+  async lookupPublicOrder(
+    @Query() query: Record<string, unknown>,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/public/lookup${qs ? `?${qs}` : ''}`,
+      req,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      stripStorefrontSensitiveFields(payload),
+    );
+  }
+
   @Get('orders/:orderCode')
+  @UseGuards(CustomerAuthGuard)
   async getOrderByCode(
     @Param('orderCode') orderCode: string,
     @Req() req: AuthenticatedRequest,
@@ -299,6 +409,7 @@ export class StorefrontCheckoutController {
   }
 
   @Post('orders/:orderCode/cancel')
+  @UseGuards(CustomerAuthGuard)
   @HttpCode(HttpStatus.OK)
   async cancelOrder(
     @Param('orderCode') orderCode: string,
@@ -321,6 +432,7 @@ export class StorefrontCheckoutController {
   }
 
   @Post('rma/evidence-upload')
+  @UseGuards(CustomerAuthGuard)
   @HttpCode(HttpStatus.OK)
   async uploadRmaEvidence(
     @Req() req: AuthenticatedRequest,
@@ -555,7 +667,7 @@ export class StorefrontCheckoutController {
   }
 
   @Post('orders/:orderCode/rma')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(CustomerAuthGuard)
   async createOrderRma(
     @Param('orderCode') orderCode: string,
     @Body() body: unknown,
@@ -576,6 +688,7 @@ export class StorefrontCheckoutController {
   }
 
   @Get('orders/:orderCode/rma')
+  @UseGuards(CustomerAuthGuard)
   async listOrderRmas(
     @Param('orderCode') orderCode: string,
     @Req() req: AuthenticatedRequest,
@@ -622,25 +735,40 @@ export class StorefrontCheckoutController {
     @Res() res: Response,
   ): Promise<void> {
     const extraHeaders = await this.resolveCallerHeaders(req);
+    const rawBodyObj = normalizeStage8CheckoutBody(
+      body,
+      extraHeaders['x-user-id'],
+      extraHeaders['x-loyalty-tier'],
+      { bindLoyaltyTier: true },
+    );
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.paymentPromoServiceUrl}/v1/promotions/evaluate`,
       req,
-      body,
+      body: rawBodyObj,
       extraHeaders,
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
+      sanitizeMarginGuardResponse(stripStorefrontSensitiveFields(payload), [
+        Role.CUSTOMER,
+      ]),
     );
   }
 
   @Post('payments/dev-simulate-webhook')
+  @UseGuards(CustomerAuthGuard)
   async simulatePaymentWebhook(
     @Body() body: unknown,
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    const extraHeaders = await this.resolveCallerHeaders(req);
+    const baseHeaders = req.user
+      ? this.buildVerifiedHeaders(req, req.user)
+      : await this.resolveCallerHeaders(req);
+    const extraHeaders = {
+      ...baseHeaders,
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.paymentPromoServiceUrl}/v1/payments/dev-simulate-webhook`,
@@ -655,12 +783,19 @@ export class StorefrontCheckoutController {
   }
 
   @Get('payments/sepay/status/:orderCode')
+  @UseGuards(CustomerAuthGuard)
   async getSePayOrderStatus(
     @Param('orderCode') orderCode: string,
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    const extraHeaders = await this.resolveCallerHeaders(req);
+    const baseHeaders = req.user
+      ? this.buildVerifiedHeaders(req, req.user)
+      : await this.resolveCallerHeaders(req);
+    const extraHeaders = {
+      ...baseHeaders,
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.paymentPromoServiceUrl}/v1/payments/sepay/status/${encodeURIComponent(orderCode)}`,
@@ -675,13 +810,20 @@ export class StorefrontCheckoutController {
   }
 
   @Post('payments/sepay/simulate')
+  @UseGuards(CustomerAuthGuard)
   @HttpCode(HttpStatus.OK)
   async simulateSePayPayment(
     @Body() body: unknown,
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    const extraHeaders = await this.resolveCallerHeaders(req);
+    const baseHeaders = req.user
+      ? this.buildVerifiedHeaders(req, req.user)
+      : await this.resolveCallerHeaders(req);
+    const extraHeaders = {
+      ...baseHeaders,
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.paymentPromoServiceUrl}/v1/payments/sepay/simulate`,
@@ -738,7 +880,9 @@ export class StorefrontCheckoutController {
       timeoutMs: 20_000,
     });
     res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      stripStorefrontSensitiveFields(payload),
+    );
   }
 
   @Post('payments/webhooks/:provider')
@@ -766,7 +910,9 @@ export class StorefrontCheckoutController {
       timeoutMs: 20_000,
     });
     res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      stripStorefrontSensitiveFields(payload),
+    );
   }
 
   // ============================================================================
@@ -800,7 +946,9 @@ export class StorefrontCheckoutController {
   ): Promise<Record<string, string | undefined>> {
     // Strip any client-spoofed privileged headers before injecting verified JWT claims
     delete req.headers['x-user-id'];
+    delete req.headers['x-user-roles'];
     delete req.headers['x-actor-roles'];
+    delete req.headers['x-portal-scope'];
     delete req.headers['x-supplier-id'];
     delete req.headers['x-internal-secret'];
 
@@ -809,9 +957,15 @@ export class StorefrontCheckoutController {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const clientIp = this.proxy.extractClientIp(req);
 
+    // Zero-Trust Storefront Surface-Clamping:
+    // On Storefront (:3000), ALWAYS clamp authenticated caller roles to Role.CUSTOMER
+    // (even for SUPER_ADMIN / ORDER_STAFF JWTs) so order/RMA lookups strictly enforce
+    // ownership by user.sub. Cross-customer admin lookup must use Admin Portal (/api/v1/admin/orders).
     return {
       'x-user-id': user?.sub,
-      'x-actor-roles': user ? user.roles.join(',') : undefined,
+      'x-user-roles': user ? Role.CUSTOMER : undefined,
+      'x-actor-roles': user ? Role.CUSTOMER : undefined,
+      'x-portal-scope': 'STOREFRONT',
       'x-user-email': user?.email,
       'x-loyalty-tier': user?.loyaltyTier,
       'x-guest-session-id': guestSessionId,
@@ -825,7 +979,9 @@ export class StorefrontCheckoutController {
     user: JwtAccessPayload,
   ): Record<string, string | undefined> {
     delete req.headers['x-user-id'];
+    delete req.headers['x-user-roles'];
     delete req.headers['x-actor-roles'];
+    delete req.headers['x-portal-scope'];
     delete req.headers['x-supplier-id'];
     delete req.headers['x-internal-secret'];
 
@@ -833,9 +989,12 @@ export class StorefrontCheckoutController {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const clientIp = this.proxy.extractClientIp(req);
 
+    // Zero-Trust Storefront Surface-Clamping: strictly clamp to Role.CUSTOMER on Storefront
     return {
       'x-user-id': user.sub,
-      'x-actor-roles': user.roles.join(','),
+      'x-user-roles': Role.CUSTOMER,
+      'x-actor-roles': Role.CUSTOMER,
+      'x-portal-scope': 'STOREFRONT',
       'x-user-email': user.email,
       'x-loyalty-tier': user.loyaltyTier,
       'x-guest-session-id': guestSessionId,

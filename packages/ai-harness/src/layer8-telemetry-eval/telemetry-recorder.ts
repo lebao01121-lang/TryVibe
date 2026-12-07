@@ -268,7 +268,7 @@ export class AiTelemetryRecorder {
       timestamp: input.timestamp ?? new Date().toISOString(),
       actor_type: 'AI_COPILOT',
       aiProvider,
-      modelUsed: input.modelUsed ?? (usedFallback ? 'rule-based-fallback' : 'qwen2.5:3b'),
+      modelUsed: input.modelUsed ?? (usedFallback ? 'rule-based-fallback' : 'qwen3.5:4b'),
       userId: input.userId,
       roles: [...input.roles],
       toolName: input.toolName,

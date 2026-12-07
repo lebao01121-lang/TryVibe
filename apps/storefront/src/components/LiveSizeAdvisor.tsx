@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ProductSpuDto } from '@atelier/contracts';
 import {
   AnatomicalFitVisualizer,
@@ -64,6 +64,9 @@ export function LiveSizeAdvisor({
     activeProducts.find((p) => p.slug === selectedSlug) ??
     activeProducts[0] ??
     null;
+  const targetProductId = targetProduct?.id ?? null;
+  const targetProductRef = useRef<ProductSpuDto | null>(targetProduct);
+  targetProductRef.current = targetProduct;
 
   const requestRecommendation = useCallback(
     async (
@@ -138,7 +141,7 @@ export function LiveSizeAdvisor({
         setResult(null);
         setErrorMessage(
           res.error?.message ||
-            'Chưa thể kết nối máy chủ BFF để tính cỡ trang phục từ bảng số đo thực tế.',
+            'Chưa thể kết nối hệ thống tư vấn size để tính cỡ trang phục từ bảng số đo thực tế.',
         );
       }
 
@@ -159,8 +162,9 @@ export function LiveSizeAdvisor({
         setWaistCm(existing.waistCm ? String(existing.waistCm) : '');
         setHipCm(existing.hipCm ? String(existing.hipCm) : '');
         setFitPreference(existing.fitPreference);
-        if (targetProduct) {
-          void requestRecommendation(targetProduct, existing, false);
+        const currentTarget = targetProductRef.current;
+        if (currentTarget) {
+          void requestRecommendation(currentTarget, existing, false);
         }
       }
     };
@@ -184,7 +188,7 @@ export function LiveSizeAdvisor({
     return () => {
       window.removeEventListener(BODY_PROFILE_UPDATED_EVENT, onProfileUpdated);
     };
-  }, [requestRecommendation, targetProduct?.id]);
+  }, [requestRecommendation, targetProductId]);
 
   // Keep preview size synced with parent selection if controlled
   useEffect(() => {
@@ -259,7 +263,7 @@ export function LiveSizeAdvisor({
           {/* Left / Input Column */}
           <div>
             <p className="atelier-eyebrow text-[#8A672C]">
-              Cố vấn Size AI · Bảng Rập &amp; Dữ Liệu Khách Mặc Thật
+              Cố vấn Size AI · Bảng Thông Số &amp; Dữ Liệu Khách Mặc Thật
             </p>
             <h2
               className={`font-editorial mt-1.5 font-light text-[#1C1410] ${
@@ -269,8 +273,8 @@ export function LiveSizeAdvisor({
               Trạm tư vấn kích cỡ theo 4 vùng cơ thể
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-[#7A6A5B] sm:text-sm">
-              Không đoán trước cỡ mặc định. Nhập chiều cao &amp; cân nặng để máy
-              chủ đối chiếu bảng thông số xưởng may, độ co giãn vải và phản hồi
+              Không đoán trước cỡ mặc định. Nhập chiều cao &amp; cân nặng để hệ
+              thống đối chiếu bảng thông số sản phẩm, độ co giãn vải và phản hồi
               độ vừa từ khách hàng đã mua thật.
             </p>
 
@@ -539,7 +543,7 @@ export function LiveSizeAdvisor({
                 <div className="flex items-end justify-between border-b border-[#B08A4A]/25 pb-3.5">
                   <div>
                     <p className="atelier-eyebrow text-[#EBCF8F]">
-                      Đề xuất thực tế từ bảng rập &amp; đánh giá độ vừa
+                      Đề xuất thực tế từ bảng thông số &amp; đánh giá độ vừa
                     </p>
                     <h3
                       data-testid="live-size-recommended-result"

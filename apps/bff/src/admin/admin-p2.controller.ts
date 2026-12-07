@@ -15,7 +15,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { canRolesReadCostFields, redactRestrictedFields } from '@atelier/ai-harness';
+import { canRolesReadCostFields } from '@atelier/ai-harness';
 import {
   canReadCostPrice,
   createApiErrorResponse,
@@ -24,6 +24,9 @@ import {
   Permission,
   Role,
   type JwtAccessPayload,
+  type PnlWaterfallDailyPointDto,
+  type PnlWaterfallResponse,
+  type PnlWaterfallTopSkuDto,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
@@ -33,7 +36,11 @@ import {
 } from '../common/cache-invalidation.service';
 import { HttpProxyService } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
-import { buildCanonicalQueryString } from '../common/sanitize';
+import {
+  buildCanonicalQueryString,
+  redactBffLayer5Fields,
+  sanitizeMarginGuardResponse,
+} from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import {
@@ -135,17 +142,7 @@ function formatDayLabel(ymd: string): string {
   return ymd;
 }
 
-interface CatalogSkuCostMeta {
-  skuId: string | null;
-  skuCode: string;
-  productId: string | null;
-  productName: string;
-  sizeCode: string | null;
-  costPriceVnd: number;
-  retailPriceVnd: number;
-}
-
-@Controller('api/v1/admin')
+@Controller(['api/v1/admin', 'bff/v1/admin'])
 @UseGuards(JwtAuthGuard, AdminPortalGuard)
 export class AdminP2Controller {
   constructor(
@@ -252,7 +249,11 @@ export class AdminP2Controller {
   // ============================================================================
 
   @Get('promotions')
-  @RequireAnyPermission(Permission.CATALOG_PRODUCT_READ, Permission.ORDER_READ)
+  @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CATALOG_PRODUCT_READ,
+    Permission.ORDER_READ,
+  )
   async listAdminPromotions(
     @Query() query: Record<string, unknown>,
     @Req() req: Request,
@@ -267,12 +268,15 @@ export class AdminP2Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      sanitizeMarginGuardResponse(payload, user.roles),
     );
   }
 
   @Post('promotions')
-  @RequirePermissions(Permission.CATALOG_PRODUCT_WRITE)
+  @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CATALOG_PRODUCT_WRITE,
+  )
   async createPromotion(
     @Body() body: unknown,
     @Req() req: Request,
@@ -316,12 +320,18 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        revalidation,
+      ),
     );
   }
 
   @Patch('promotions/:id')
-  @RequirePermissions(Permission.CATALOG_PRODUCT_WRITE)
+  @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CATALOG_PRODUCT_WRITE,
+  )
   async updatePromotion(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -372,12 +382,18 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        revalidation,
+      ),
     );
   }
 
   @Delete('promotions/:id')
-  @RequirePermissions(Permission.CATALOG_PRODUCT_WRITE)
+  @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CATALOG_PRODUCT_WRITE,
+  )
   async archivePromotion(
     @Param('id') id: string,
     @Req() req: Request,
@@ -426,13 +442,20 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        revalidation,
+      ),
     );
   }
 
   @Post('promotions/:id/approve-draft')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(Permission.CATALOG_AI_APPROVE, Permission.CATALOG_PRODUCT_WRITE)
+  @RequireAnyPermission(
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CATALOG_AI_APPROVE,
+    Permission.CATALOG_PRODUCT_WRITE,
+  )
   async approvePromotionDraft(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -494,7 +517,10 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        revalidation,
+      ),
     );
   }
 
@@ -518,7 +544,7 @@ export class AdminP2Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -538,7 +564,7 @@ export class AdminP2Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -557,7 +583,7 @@ export class AdminP2Controller {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -582,7 +608,7 @@ export class AdminP2Controller {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1391,8 +1417,8 @@ export class AdminP2Controller {
           action: 'ADMIN_PRODUCT_VARIANT_ADDED',
           resourceType: 'product',
           resourceId: id,
-          beforeJsonb: redactRestrictedFields(beforeObj, user.roles),
-          afterJsonb: redactRestrictedFields(afterObj, user.roles),
+          beforeJsonb: redactBffLayer5Fields(beforeObj, user.roles),
+          afterJsonb: redactBffLayer5Fields(afterObj, user.roles),
           correlationId,
           ipAddress: this.proxy.extractClientIp(req),
         }),
@@ -1401,7 +1427,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -1475,8 +1501,8 @@ export class AdminP2Controller {
           action: 'ADMIN_PRODUCT_ARCHIVED',
           resourceType: 'product',
           resourceId: id,
-          beforeJsonb: redactRestrictedFields(beforeObj, user.roles),
-          afterJsonb: redactRestrictedFields(afterObj, user.roles),
+          beforeJsonb: redactBffLayer5Fields(beforeObj, user.roles),
+          afterJsonb: redactBffLayer5Fields(afterObj, user.roles),
           correlationId,
           ipAddress: this.proxy.extractClientIp(req),
         }),
@@ -1485,53 +1511,8 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
-  }
-
-  @Delete('media/:assetId')
-  @RequireAnyPermission(Permission.CATALOG_MEDIA_PROCESS, Permission.CATALOG_PRODUCT_WRITE)
-  async deleteMediaAsset(
-    @Param('assetId') assetId: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const beforeRes = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.mediaPipelineUrl}/v1/media/${encodeURIComponent(assetId)}`,
-      req,
-      correlationId,
-      timeoutMs: 3000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    const beforeJsonb = beforeRes.ok ? extractDataObject(beforeRes.body) : null;
-
-    const upstream = await this.proxy.request({
-      method: 'DELETE',
-      url: `${this.config.upstreams.mediaPipelineUrl}/v1/media/${encodeURIComponent(assetId)}`,
-      req,
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      const afterJsonb = extractDataObject(upstream.body);
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_MEDIA_DELETED',
-        resourceType: 'media_asset',
-        resourceId: assetId,
-        beforeJsonb,
-        afterJsonb,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream);
   }
 
   @Post('media/:assetId/attach')
@@ -1722,8 +1703,8 @@ export class AdminP2Controller {
           action: 'ADMIN_MEDIA_ATTACHED',
           resourceType: 'media_asset',
           resourceId: assetId,
-          beforeJsonb: redactRestrictedFields(beforeProduct, user.roles),
-          afterJsonb: redactRestrictedFields(
+          beforeJsonb: redactBffLayer5Fields(beforeProduct, user.roles),
+          afterJsonb: redactBffLayer5Fields(
             {
               assetId,
               productId,
@@ -1742,7 +1723,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -1809,7 +1790,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -1889,7 +1870,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -2019,7 +2000,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2068,7 +2049,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2119,7 +2100,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2179,7 +2160,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2238,7 +2219,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2333,7 +2314,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2414,7 +2395,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2491,7 +2472,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2709,7 +2690,7 @@ export class AdminP2Controller {
 
     if (!customersRes.ok) {
       this.proxy.sendProxyResponse(res, customersRes, (payload) =>
-        redactRestrictedFields(payload, user.roles),
+        redactBffLayer5Fields(payload, user.roles),
       );
       return;
     }
@@ -2888,7 +2869,7 @@ export class AdminP2Controller {
       { correlationId, service: this.config.serviceName },
     );
 
-    res.status(200).json(redactRestrictedFields(responseBody, user.roles));
+    res.status(200).json(redactBffLayer5Fields(responseBody, user.roles));
   }
 
   @Get('reviews')
@@ -2922,7 +2903,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -2978,7 +2959,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -3025,7 +3006,7 @@ export class AdminP2Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -3048,12 +3029,704 @@ export class AdminP2Controller {
       req,
       extraHeaders: this.buildActorHeaders(user),
     });
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
+    );
   }
 
   // ============================================================================
-  // 10. BI Analytics Aggregator with STRICT Layer 5 Cost/COGS/Margin Redaction
+  // 10. Authoritative SQL 4-Layer P&L Waterfall & Unified BI Aggregator
+  //     (ZERO limit=200/1000 truncation + STRICT Layer 5 Cost/COGS/Margin Redaction)
   // ============================================================================
+
+  private async fetchMergedSqlPnlWaterfall(
+    query: Record<string, unknown>,
+    user: JwtAccessPayload,
+    correlationId: string,
+  ): Promise<{
+    canReadCosts: boolean;
+    dateFrom: string | undefined;
+    dateTo: string | undefined;
+    range: '7d' | '30d' | '90d';
+    rangeDays: number;
+    pnl: PnlWaterfallResponse;
+    highRmaSkusFromSql: Array<Record<string, unknown>>;
+    sources: {
+      orderPnlOk: boolean;
+      paymentPnlOk: boolean;
+      usedPaymentWaterfallFallback: boolean;
+    };
+  }> {
+    const now = new Date();
+    const rawRange =
+      typeof query.range === 'string' ? query.range.trim().toLowerCase() : '';
+    const range: '7d' | '30d' | '90d' =
+      rawRange === '7d' ? '7d' : rawRange === '90d' ? '90d' : '30d';
+    const rangeDays = range === '7d' ? 7 : range === '90d' ? 90 : 30;
+
+    let dateFrom =
+      typeof query.dateFrom === 'string' && query.dateFrom.trim().length > 0
+        ? query.dateFrom.trim()
+        : undefined;
+    let dateTo =
+      typeof query.dateTo === 'string' && query.dateTo.trim().length > 0
+        ? query.dateTo.trim()
+        : undefined;
+
+    if (!dateFrom && (rawRange === '7d' || rawRange === '30d' || rawRange === '90d')) {
+      dateFrom = new Date(now.getTime() - rangeDays * 86_400_000).toISOString();
+      dateTo = dateTo ?? now.toISOString();
+    }
+
+    const resolvedOrderChannel =
+      typeof query.orderChannel === 'string' && query.orderChannel.trim()
+        ? query.orderChannel.trim().toUpperCase()
+        : typeof query.channel === 'string' && query.channel.trim()
+          ? query.channel.trim().toUpperCase()
+          : undefined;
+
+    const filterQuery: Record<string, unknown> = {
+      ...(dateFrom ? { dateFrom } : {}),
+      ...(dateTo ? { dateTo } : {}),
+      ...(rawRange === '7d' || rawRange === '30d' || rawRange === '90d'
+        ? { range }
+        : {}),
+      ...(typeof query.skuId === 'string' && query.skuId.trim()
+        ? { skuId: query.skuId.trim() }
+        : {}),
+      ...(typeof query.categoryId === 'string' && query.categoryId.trim()
+        ? { categoryId: query.categoryId.trim() }
+        : {}),
+      ...(typeof query.seasonalCollectionId === 'string' &&
+      query.seasonalCollectionId.trim()
+        ? { seasonalCollectionId: query.seasonalCollectionId.trim() }
+        : {}),
+      ...(typeof query.supplierId === 'string' && query.supplierId.trim()
+        ? { supplierId: query.supplierId.trim() }
+        : {}),
+      ...(resolvedOrderChannel
+        ? { channel: resolvedOrderChannel, orderChannel: resolvedOrderChannel }
+        : {}),
+    };
+    const qs = buildCanonicalQueryString(filterQuery);
+
+    const canReadCosts =
+      canReadCostPrice(user.roles) && canRolesReadCostFields(user.roles);
+
+    const internalHeaders = {
+      ...this.buildActorHeaders(user),
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
+
+    const hasPnlMetrics = (obj: Record<string, unknown> | null): boolean =>
+      Boolean(
+        obj &&
+          (obj.gmvVnd !== undefined ||
+            obj.gmv_vnd !== undefined ||
+            obj.netRevenueVnd !== undefined ||
+            obj.net_revenue_vnd !== undefined ||
+            obj.totalValidOrders !== undefined ||
+            obj.validOrderCount !== undefined),
+      );
+
+    const hasPaymentBiMetrics = (obj: Record<string, unknown> | null): boolean =>
+      Boolean(
+        obj &&
+          (obj.gatewayFeeVnd !== undefined ||
+            obj.gateway_fee_vnd !== undefined ||
+            obj.netSettledVnd !== undefined ||
+            obj.net_settled_vnd !== undefined ||
+            obj.einvoiceNetTotalVnd !== undefined ||
+            obj.einvoice_net_total_vnd !== undefined ||
+            obj.affiliateCommissionVnd !== undefined ||
+            obj.affiliate_commission_vnd !== undefined),
+      );
+
+    // Stage 9B Canonical SQL BI Engine (ZERO limit=200/1000 truncation)
+    const [orderBiRes, paymentBiRes] = await Promise.all([
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.orderRmaServiceUrl}/v1/internal/bi/pnl-waterfall${qs ? `?${qs}` : ''}`,
+        correlationId,
+        timeoutMs: 10_000,
+        extraHeaders: internalHeaders,
+      }),
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.paymentPromoServiceUrl}/v1/internal/bi/payment-einvoice-summary${qs ? `?${qs}` : ''}`,
+        correlationId,
+        timeoutMs: 10_000,
+        extraHeaders: internalHeaders,
+      }),
+    ]);
+
+    let orderData = orderBiRes.ok ? extractDataObject(orderBiRes.body) : null;
+    let paymentData = paymentBiRes.ok ? extractDataObject(paymentBiRes.body) : null;
+    let orderPnlOk = hasPnlMetrics(orderData);
+    let paymentPnlOk = hasPaymentBiMetrics(paymentData);
+    let usedPaymentWaterfallFallback = false;
+
+    if (!orderPnlOk) {
+      orderData = null;
+    }
+    if (!paymentPnlOk) {
+      paymentData = null;
+    }
+
+    // Graceful fallback to Stage 5-8 SQL pnl-source endpoints if canonical BI endpoint is unavailable
+    if (!orderData || !paymentData) {
+      const [legacyOrderRes, legacyPayRes] = await Promise.all([
+        !orderData
+          ? this.proxy.request({
+              method: 'GET',
+              url: `${this.config.orderRmaServiceUrl}/v1/orders/reports/pnl-source${qs ? `?${qs}` : ''}`,
+              correlationId,
+              timeoutMs: 8000,
+              extraHeaders: internalHeaders,
+            })
+          : Promise.resolve(null),
+        !paymentData
+          ? this.proxy.request({
+              method: 'GET',
+              url: `${this.config.paymentPromoServiceUrl}/v1/payments/reports/pnl-source${qs ? `?${qs}` : ''}`,
+              correlationId,
+              timeoutMs: 8000,
+              extraHeaders: internalHeaders,
+            })
+          : Promise.resolve(null),
+      ]);
+
+      if (legacyOrderRes?.ok) {
+        const candidate = extractDataObject(legacyOrderRes.body);
+        if (hasPnlMetrics(candidate)) {
+          orderData = candidate;
+          orderPnlOk = true;
+        }
+      }
+      if (legacyPayRes?.ok) {
+        const candidate = extractDataObject(legacyPayRes.body);
+        if (hasPaymentBiMetrics(candidate)) {
+          paymentData = candidate;
+          paymentPnlOk = true;
+        }
+      }
+    }
+
+    if (!orderData && !paymentData) {
+      const waterfallRes = await this.proxy.request({
+        method: 'GET',
+        url: `${this.config.paymentPromoServiceUrl}/v1/payments/reports/pnl-waterfall${qs ? `?${qs}` : ''}`,
+        correlationId,
+        timeoutMs: 8000,
+        extraHeaders: internalHeaders,
+      });
+      if (waterfallRes.ok) {
+        const merged = extractDataObject(waterfallRes.body);
+        orderData = merged;
+        paymentData = merged;
+        usedPaymentWaterfallFallback = true;
+      }
+    }
+
+    const gmvVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(orderData?.gmvVnd, toFiniteNumber(paymentData?.gmvVnd, 0)),
+      ),
+    );
+    const stage9bCombinedDiscountVnd =
+      toFiniteNumber(orderData?.voucherDiscountVnd, 0) +
+      toFiniteNumber(orderData?.comboDiscountVnd, 0) +
+      toFiniteNumber(orderData?.loyaltyDiscountVnd, 0);
+    const voucherComboDiscountVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.voucherComboDiscountVnd,
+          stage9bCombinedDiscountVnd > 0
+            ? stage9bCombinedDiscountVnd
+            : toFiniteNumber(paymentData?.voucherComboDiscountVnd, 0),
+        ),
+      ),
+    );
+    const rmaRefundVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.rmaRefundVnd,
+          toFiniteNumber(
+            paymentData?.rmaRefundVnd ?? paymentData?.refundTotalVnd,
+            0,
+          ),
+        ),
+      ),
+    );
+    const netRevenueVnd =
+      orderData?.netRevenueVnd !== undefined
+        ? Math.round(toFiniteNumber(orderData.netRevenueVnd, 0))
+        : Math.max(0, gmvVnd - voucherComboDiscountVnd - rmaRefundVnd);
+
+    const realizedCogsVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.realizedCogsVnd ?? orderData?.cogsTotalVnd,
+          toFiniteNumber(paymentData?.realizedCogsVnd, 0),
+        ),
+      ),
+    );
+    const rmaRestockCogsReversalVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.rmaRestockCogsReversalVnd,
+          toFiniteNumber(paymentData?.rmaRestockCogsReversalVnd, 0),
+        ),
+      ),
+    );
+    const grossProfitVnd = netRevenueVnd - realizedCogsVnd;
+    const grossMarginPct =
+      netRevenueVnd > 0
+        ? Number(((grossProfitVnd / netRevenueVnd) * 100).toFixed(2))
+        : 0;
+
+    const shippingSubsidyVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.shippingSubsidyVnd,
+          toFiniteNumber(paymentData?.shippingSubsidyVnd, 0),
+        ),
+      ),
+    );
+    const gatewayFeeVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          paymentData?.gatewayFeeVnd,
+          toFiniteNumber(orderData?.gatewayFeeVnd, 0),
+        ),
+      ),
+    );
+    const netSettledVnd =
+      paymentData?.netSettledVnd !== undefined
+        ? Math.round(toFiniteNumber(paymentData.netSettledVnd, 0))
+        : Math.max(0, netRevenueVnd - gatewayFeeVnd);
+    const packagingCostVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.packagingCostTotalVnd ?? orderData?.packagingCostVnd,
+          toFiniteNumber(paymentData?.packagingCostVnd, 0),
+        ),
+      ),
+    );
+    const rmaShrinkageLossVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.rmaShrinkageLossVnd,
+          toFiniteNumber(paymentData?.rmaShrinkageLossVnd, 0),
+        ),
+      ),
+    );
+    const affiliateCommissionVnd = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          paymentData?.affiliateCommissionVnd ??
+            paymentData?.affiliateMarketingCostVnd,
+          toFiniteNumber(
+            orderData?.affiliateMarketingCostVnd ??
+              orderData?.affiliateCommissionVnd,
+            0,
+          ),
+        ),
+      ),
+    );
+    const contributionMarginVnd =
+      grossProfitVnd -
+      shippingSubsidyVnd -
+      gatewayFeeVnd -
+      packagingCostVnd -
+      rmaShrinkageLossVnd -
+      affiliateCommissionVnd;
+    const contributionMarginPct =
+      netRevenueVnd > 0
+        ? Number(((contributionMarginVnd / netRevenueVnd) * 100).toFixed(2))
+        : 0;
+
+    const validOrderCount = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.totalValidOrders ?? orderData?.validOrderCount,
+          toFiniteNumber(paymentData?.validOrderCount, 0),
+        ),
+      ),
+    );
+    const totalOrderCount = Math.max(
+      validOrderCount,
+      Math.round(
+        toFiniteNumber(
+          orderData?.totalOrderCount,
+          validOrderCount +
+            toFiniteNumber(orderData?.excludedNonRevenueOrders, 0),
+        ),
+      ),
+    );
+    const completedOrderCount = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.completedOrderCount,
+          toFiniteNumber(paymentData?.completedOrderCount, 0),
+        ),
+      ),
+    );
+    const cancelledOrderCount = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.cancelledOrderCount ?? orderData?.excludedNonRevenueOrders,
+          toFiniteNumber(paymentData?.cancelledOrderCount, 0),
+        ),
+      ),
+    );
+    const rmaCount = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          orderData?.rmaCount,
+          toFiniteNumber(paymentData?.rmaCount, 0),
+        ),
+      ),
+    );
+
+    // Index payment daily gateway fees & affiliate commissions by YYYY-MM-DD
+    const paymentDailyByDate = new Map<
+      string,
+      { gatewayFeeVnd: number; affiliateCommissionVnd: number }
+    >();
+    const rawPaymentDaily = Array.isArray(paymentData?.dailySeries)
+      ? paymentData.dailySeries
+      : Array.isArray(paymentData?.dailyBreakdown)
+        ? paymentData.dailyBreakdown
+        : [];
+    for (const rawPt of rawPaymentDaily) {
+      const pt = asRecord(rawPt);
+      if (!pt) continue;
+      const ymd = toYmd(pt.date ?? pt.reportDate ?? pt.report_date);
+      if (!ymd) continue;
+      paymentDailyByDate.set(ymd, {
+        gatewayFeeVnd: Math.max(0, Math.round(toFiniteNumber(pt.gatewayFeeVnd, 0))),
+        affiliateCommissionVnd: Math.max(
+          0,
+          Math.round(
+            toFiniteNumber(
+              pt.affiliateCommissionVnd ?? pt.affiliateMarketingCostVnd,
+              0,
+            ),
+          ),
+        ),
+      });
+    }
+
+    const rawOrderDaily = Array.isArray(orderData?.dailySeries)
+      ? orderData.dailySeries
+      : [];
+    const dailyByDate = new Map<string, PnlWaterfallDailyPointDto>();
+
+    for (const rawPt of rawOrderDaily) {
+      const pt = asRecord(rawPt);
+      if (!pt) continue;
+      const ymd = toYmd(pt.date ?? pt.reportDate ?? pt.report_date);
+      if (!ymd) continue;
+      const dGmv = Math.max(0, Math.round(toFiniteNumber(pt.gmvVnd, 0)));
+      const dCombinedDisc =
+        toFiniteNumber(pt.voucherDiscountVnd, 0) +
+        toFiniteNumber(pt.comboDiscountVnd, 0) +
+        toFiniteNumber(pt.loyaltyDiscountVnd, 0);
+      const dDiscount = Math.max(
+        0,
+        Math.round(
+          toFiniteNumber(
+            pt.voucherComboDiscountVnd,
+            dCombinedDisc > 0 ? dCombinedDisc : 0,
+          ),
+        ),
+      );
+      const dRmaRefund = Math.max(0, Math.round(toFiniteNumber(pt.rmaRefundVnd, 0)));
+      const dNetRev =
+        pt.netRevenueVnd !== undefined
+          ? Math.round(toFiniteNumber(pt.netRevenueVnd, 0))
+          : Math.max(0, dGmv - dDiscount - dRmaRefund);
+      const dOrders = Math.max(
+        0,
+        Math.round(toFiniteNumber(pt.validOrderCount ?? pt.orderCount, 0)),
+      );
+
+      const point: PnlWaterfallDailyPointDto = {
+        date: ymd,
+        validOrderCount: dOrders,
+        gmvVnd: dGmv,
+        voucherComboDiscountVnd: dDiscount,
+        rmaRefundVnd: dRmaRefund,
+        netRevenueVnd: dNetRev,
+      };
+
+      if (canReadCosts) {
+        const dCogs = Math.max(
+          0,
+          Math.round(toFiniteNumber(pt.realizedCogsVnd ?? pt.cogsTotalVnd, 0)),
+        );
+        const dReversal = Math.max(
+          0,
+          Math.round(toFiniteNumber(pt.rmaRestockCogsReversalVnd, 0)),
+        );
+        const dGrossProfit = dNetRev - dCogs;
+        const dGrossMarginPct =
+          dNetRev > 0
+            ? Number(((dGrossProfit / dNetRev) * 100).toFixed(2))
+            : 0;
+        const dShipSub = Math.max(
+          0,
+          Math.round(toFiniteNumber(pt.shippingSubsidyVnd, 0)),
+        );
+        const paymentDay = paymentDailyByDate.get(ymd);
+        const dGwFee =
+          paymentDay?.gatewayFeeVnd ??
+          Math.max(0, Math.round(toFiniteNumber(pt.gatewayFeeVnd, 0)));
+        const dAffComm =
+          paymentDay?.affiliateCommissionVnd ??
+          Math.max(
+            0,
+            Math.round(
+              toFiniteNumber(
+                pt.affiliateCommissionVnd ?? pt.affiliateMarketingCostVnd,
+                0,
+              ),
+            ),
+          );
+        const dPkg = Math.max(
+          0,
+          Math.round(
+            toFiniteNumber(pt.packagingCostTotalVnd ?? pt.packagingCostVnd, 0),
+          ),
+        );
+        const dShrink = Math.max(
+          0,
+          Math.round(toFiniteNumber(pt.rmaShrinkageLossVnd, 0)),
+        );
+        const dCm = dGrossProfit - dShipSub - dGwFee - dPkg - dShrink - dAffComm;
+        const dCmPct =
+          dNetRev > 0 ? Number(((dCm / dNetRev) * 100).toFixed(2)) : 0;
+
+        point.realizedCogsVnd = dCogs;
+        point.rmaRestockCogsReversalVnd = dReversal;
+        point.grossProfitVnd = dGrossProfit;
+        point.grossMarginPct = dGrossMarginPct;
+        point.shippingSubsidyVnd = dShipSub;
+        point.gatewayFeeVnd = dGwFee;
+        point.packagingCostVnd = dPkg;
+        point.rmaShrinkageLossVnd = dShrink;
+        point.affiliateCommissionVnd = dAffComm;
+        point.contributionMarginVnd = dCm;
+        point.contributionMarginPct = dCmPct;
+      }
+
+      dailyByDate.set(ymd, point);
+    }
+
+    // Include any payment-only dates if order series did not have them
+    for (const [ymd, payDay] of paymentDailyByDate.entries()) {
+      if (dailyByDate.has(ymd)) continue;
+      const point: PnlWaterfallDailyPointDto = {
+        date: ymd,
+        validOrderCount: 0,
+        gmvVnd: 0,
+        voucherComboDiscountVnd: 0,
+        rmaRefundVnd: 0,
+        netRevenueVnd: 0,
+      };
+      if (canReadCosts) {
+        point.realizedCogsVnd = 0;
+        point.rmaRestockCogsReversalVnd = 0;
+        point.grossProfitVnd = 0;
+        point.grossMarginPct = 0;
+        point.shippingSubsidyVnd = 0;
+        point.gatewayFeeVnd = payDay.gatewayFeeVnd;
+        point.packagingCostVnd = 0;
+        point.rmaShrinkageLossVnd = 0;
+        point.affiliateCommissionVnd = payDay.affiliateCommissionVnd;
+        point.contributionMarginVnd =
+          -(payDay.gatewayFeeVnd + payDay.affiliateCommissionVnd);
+        point.contributionMarginPct = 0;
+      }
+      dailyByDate.set(ymd, point);
+    }
+
+    const dailySeries = Array.from(dailyByDate.values()).sort((a, b) =>
+      a.date.localeCompare(b.date),
+    );
+
+    const rawTopSkus = Array.isArray(orderData?.topSkus)
+      ? orderData.topSkus
+      : Array.isArray(paymentData?.topSkus)
+        ? paymentData.topSkus
+        : [];
+    const topSkus: PnlWaterfallTopSkuDto[] = [];
+
+    for (const rawSku of rawTopSkus) {
+      const s = asRecord(rawSku);
+      if (!s) continue;
+      const skuId =
+        typeof s.skuId === 'string' && s.skuId.trim()
+          ? s.skuId.trim()
+          : typeof s.skuCode === 'string' && s.skuCode.trim()
+            ? s.skuCode.trim()
+            : 'UNKNOWN-SKU';
+      const skuCode =
+        typeof s.skuCode === 'string' && s.skuCode.trim()
+          ? s.skuCode.trim()
+          : skuId;
+      const productId =
+        typeof s.productId === 'string' && s.productId.trim()
+          ? s.productId.trim()
+          : skuId;
+      const productName =
+        typeof s.productName === 'string' && s.productName.trim()
+          ? s.productName.trim()
+          : skuCode;
+      const unitsSold = Math.max(0, Math.round(toFiniteNumber(s.unitsSold, 0)));
+      const sGmv = Math.max(0, Math.round(toFiniteNumber(s.gmvVnd, 0)));
+      const sDiscount = Math.max(
+        0,
+        Math.round(toFiniteNumber(s.voucherComboDiscountVnd, 0)),
+      );
+      const sRmaRefund = Math.max(0, Math.round(toFiniteNumber(s.rmaRefundVnd, 0)));
+      const sNetRev = Math.round(
+        toFiniteNumber(s.netRevenueVnd, Math.max(0, sGmv - sDiscount - sRmaRefund)),
+      );
+
+      const entry: PnlWaterfallTopSkuDto = {
+        skuId,
+        skuCode,
+        productId,
+        productName,
+        categoryId: typeof s.categoryId === 'string' ? s.categoryId : null,
+        unitsSold,
+        gmvVnd: sGmv,
+        voucherComboDiscountVnd: sDiscount,
+        rmaRefundVnd: sRmaRefund,
+        netRevenueVnd: sNetRev,
+      };
+
+      if (canReadCosts) {
+        const sCogs = Math.max(0, Math.round(toFiniteNumber(s.realizedCogsVnd, 0)));
+        const sReversal = Math.max(
+          0,
+          Math.round(toFiniteNumber(s.rmaRestockCogsReversalVnd, 0)),
+        );
+        const sGrossProfit =
+          s.grossProfitVnd !== undefined
+            ? Math.round(toFiniteNumber(s.grossProfitVnd, sNetRev - sCogs))
+            : sNetRev - sCogs;
+        const sGrossMarginPct =
+          sNetRev > 0
+            ? Number(((sGrossProfit / sNetRev) * 100).toFixed(2))
+            : 0;
+        entry.realizedCogsVnd = sCogs;
+        entry.rmaRestockCogsReversalVnd = sReversal;
+        entry.grossProfitVnd = sGrossProfit;
+        entry.grossMarginPct = sGrossMarginPct;
+        if (s.contributionMarginVnd !== undefined) {
+          entry.contributionMarginVnd = Math.round(
+            toFiniteNumber(s.contributionMarginVnd, sGrossProfit),
+          );
+          entry.contributionMarginPct =
+            sNetRev > 0
+              ? Number(((entry.contributionMarginVnd / sNetRev) * 100).toFixed(2))
+              : 0;
+        }
+      }
+
+      topSkus.push(entry);
+    }
+
+    const pnl: PnlWaterfallResponse = {
+      ...(dateFrom ? { dateFrom } : {}),
+      ...(dateTo ? { dateTo } : {}),
+      gmvVnd,
+      voucherComboDiscountVnd,
+      rmaRefundVnd,
+      netRevenueVnd,
+      validOrderCount,
+      totalOrderCount,
+      completedOrderCount,
+      cancelledOrderCount,
+      rmaCount,
+      topSkus,
+      dailySeries,
+      generatedAt: now.toISOString(),
+    };
+
+    if (canReadCosts) {
+      pnl.realizedCogsVnd = realizedCogsVnd;
+      pnl.rmaRestockCogsReversalVnd = rmaRestockCogsReversalVnd;
+      pnl.grossProfitVnd = grossProfitVnd;
+      pnl.grossMarginPct = grossMarginPct;
+      pnl.shippingSubsidyVnd = shippingSubsidyVnd;
+      pnl.gatewayFeeVnd = gatewayFeeVnd;
+      pnl.packagingCostVnd = packagingCostVnd;
+      pnl.rmaShrinkageLossVnd = rmaShrinkageLossVnd;
+      pnl.affiliateCommissionVnd = affiliateCommissionVnd;
+      pnl.contributionMarginVnd = contributionMarginVnd;
+      pnl.contributionMarginPct = contributionMarginPct;
+      pnl.netSettledVnd = netSettledVnd;
+    }
+
+    const highRmaSkusFromSql = Array.isArray(orderData?.highRmaSkus)
+      ? orderData.highRmaSkus.filter((x): x is Record<string, unknown> => Boolean(asRecord(x)))
+      : [];
+
+    return {
+      canReadCosts,
+      dateFrom,
+      dateTo,
+      range,
+      rangeDays,
+      pnl,
+      highRmaSkusFromSql,
+      sources: {
+        orderPnlOk,
+        paymentPnlOk,
+        usedPaymentWaterfallFallback,
+      },
+    };
+  }
+
+  @Get('reports/pnl-waterfall')
+  @RequireAnyPermission(
+    Permission.ORDER_READ,
+    Permission.CATALOG_PRODUCT_READ,
+    Permission.INVENTORY_STOCK_READ,
+    Permission.ADMIN_AUDIT_READ,
+  )
+  async getPnlWaterfallReport(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const merged = await this.fetchMergedSqlPnlWaterfall(query, user, correlationId);
+    const envelope = createApiResponse(merged.pnl, {
+      correlationId,
+      service: this.config.serviceName,
+    });
+    res.status(200).json(redactBffLayer5Fields(envelope, user.roles));
+  }
 
   @Get('analytics/bi')
   @RequireAnyPermission(
@@ -3063,555 +3736,188 @@ export class AdminP2Controller {
     Permission.ADMIN_AUDIT_READ,
   )
   async getBiAnalytics(
-    @Query('range') rangeRaw: string | undefined,
+    @Query() query: Record<string, unknown>,
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const normalizedRange = (rangeRaw ?? '30d').trim().toLowerCase();
-    const range: '7d' | '30d' | '90d' =
-      normalizedRange === '7d' ? '7d' : normalizedRange === '90d' ? '90d' : '30d';
-    const rangeDays = range === '7d' ? 7 : range === '90d' ? 90 : 30;
+    const rangeParam =
+      typeof query.range === 'string' && query.range.trim().length > 0
+        ? query.range.trim().toLowerCase()
+        : '30d';
 
+    const merged = await this.fetchMergedSqlPnlWaterfall(
+      { ...query, range: rangeParam },
+      user,
+      correlationId,
+    );
+
+    const { canReadCosts, pnl, range, rangeDays } = merged;
     const now = new Date();
-    const cutoffMs = now.getTime() - rangeDays * 24 * 60 * 60 * 1000;
-    const cutoffIso = new Date(cutoffMs).toISOString();
+    const fromIso =
+      merged.dateFrom ?? new Date(now.getTime() - rangeDays * 86_400_000).toISOString();
+    const toIso = merged.dateTo ?? now.toISOString();
 
-    // STRICT Layer 5 permission check: ONLY SUPER_ADMIN & WAREHOUSE_MANAGER (cost-price permission)
-    const canReadCosts =
-      canReadCostPrice(user.roles) && canRolesReadCostFields(user.roles);
-
-    const internalHeaders = {
-      ...this.buildActorHeaders(user),
-      'x-internal-secret': this.config.internalServiceSecret,
-    };
-
-    const [ordersRes, rmaRes, txRes, stockRes, catalogRes] = await Promise.all([
-      this.proxy.request({
+    // High-RMA SKUs: prefer SQL output from order-rma pnl-source, fallback to lightweight RMA query
+    let highRmaSkus: Array<Record<string, unknown>> = merged.highRmaSkusFromSql;
+    let rmaOk = merged.sources.orderPnlOk;
+    if (highRmaSkus.length === 0) {
+      const internalHeaders = {
+        ...this.buildActorHeaders(user),
+        'x-internal-secret': this.config.internalServiceSecret,
+      };
+      const rmaRes = await this.proxy.request({
         method: 'GET',
-        url: `${this.config.orderRmaServiceUrl}/v1/admin/orders?limit=1000`,
+        url: `${this.config.orderRmaServiceUrl}/v1/admin/rma`,
         correlationId,
         timeoutMs: 4500,
         extraHeaders: internalHeaders,
-      }),
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.orderRmaServiceUrl}/v1/admin/rma?limit=1000`,
-        correlationId,
-        timeoutMs: 4500,
-        extraHeaders: internalHeaders,
-      }),
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.paymentPromoServiceUrl}/v1/payments/transactions?limit=1000`,
-        correlationId,
-        timeoutMs: 4500,
-        extraHeaders: internalHeaders,
-      }),
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.inventoryServiceUrl}/v1/inventory/admin/stock-levels?limit=1000`,
-        correlationId,
-        timeoutMs: 4500,
-        extraHeaders: internalHeaders,
-      }),
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products?pageSize=200`,
-        correlationId,
-        timeoutMs: 4500,
-        extraHeaders: internalHeaders,
-      }),
-    ]);
+      });
+      rmaOk = rmaRes.ok;
+      const rmasAll = rmaRes.ok ? extractDataList(rmaRes.body) : [];
+      const cutoffMs = Date.parse(fromIso);
+      const soldBySku = new Map<string, number>();
+      for (const s of pnl.topSkus) {
+        soldBySku.set(s.skuCode.toUpperCase(), s.unitsSold);
+      }
 
-    const ordersAll = ordersRes.ok ? extractDataList(ordersRes.body) : [];
-    const rmasAll = rmaRes.ok ? extractDataList(rmaRes.body) : [];
-    const transactionsAll = txRes.ok ? extractDataList(txRes.body) : [];
-    const stockLevelsAll = stockRes.ok ? extractDataList(stockRes.body) : [];
-    const productsAll = catalogRes.ok ? extractDataList(catalogRes.body) : [];
+      interface RmaSkuAgg {
+        skuId: string | null;
+        skuCode: string;
+        productId: string | null;
+        productName: string;
+        rmaCount: number;
+        reasons: Record<string, number>;
+      }
+      const rmaSkuMap = new Map<string, RmaSkuAgg>();
+      for (const rma of rmasAll) {
+        const createdMs =
+          typeof rma.createdAt === 'string' ? Date.parse(rma.createdAt) : Number.NaN;
+        if (Number.isFinite(cutoffMs) && Number.isFinite(createdMs) && createdMs < cutoffMs) {
+          continue;
+        }
+        const skuId =
+          typeof rma.originalSkuId === 'string'
+            ? rma.originalSkuId
+            : typeof rma.skuId === 'string'
+              ? rma.skuId
+              : null;
+        const skuCode =
+          (typeof rma.originalSkuCode === 'string' && rma.originalSkuCode.trim()) ||
+          (typeof rma.skuCode === 'string' && rma.skuCode.trim()) ||
+          skuId ||
+          'UNKNOWN-SKU';
+        const productId = typeof rma.productId === 'string' ? rma.productId : null;
+        const productName =
+          (typeof rma.productName === 'string' && rma.productName.trim()) || skuCode;
+        const reason =
+          (typeof rma.reasonCode === 'string' && rma.reasonCode.trim()) || 'OTHER';
 
-    // 1. Index Catalog SKU unit costs & names (kept strictly in BFF memory!)
-    const skuMetaById = new Map<string, CatalogSkuCostMeta>();
-    const skuMetaByCode = new Map<string, CatalogSkuCostMeta>();
-    const productAvgCostById = new Map<string, { name: string; avgCostVnd: number }>();
-
-    for (const product of productsAll) {
-      const productId = typeof product.id === 'string' ? product.id : null;
-      const productName =
-        typeof product.name === 'string' && product.name.trim()
-          ? product.name.trim()
-          : 'Sản phẩm TryVibe';
-      const variants = Array.isArray(product.variants) ? product.variants : [];
-      let costSum = 0;
-      let costCount = 0;
-
-      for (const rawVariant of variants) {
-        const variant = asRecord(rawVariant);
-        if (!variant) continue;
-        const skus = Array.isArray(variant.skus) ? variant.skus : [];
-        for (const rawSku of skus) {
-          const sku = asRecord(rawSku);
-          if (!sku) continue;
-          const skuId = typeof sku.id === 'string' ? sku.id : null;
-          const skuCode =
-            typeof sku.skuCode === 'string'
-              ? sku.skuCode.trim()
-              : typeof sku.sku === 'string'
-                ? sku.sku.trim()
-                : skuId ?? 'UNKNOWN-SKU';
-          const sizeCode =
-            typeof sku.sizeCode === 'string'
-              ? sku.sizeCode
-              : typeof sku.size === 'string'
-                ? sku.size
-                : null;
-          const retailPriceVnd = toFiniteNumber(
-            sku.salePriceVnd ?? sku.basePriceVnd ?? sku.priceVnd,
-            0,
-          );
-          const costPriceVnd = toFiniteNumber(
-            sku.costPriceVnd ?? sku.cost_price_vnd ?? sku.costPrice ?? sku.unitCostVnd,
-            0,
-          );
-
-          const meta: CatalogSkuCostMeta = {
+        const key = skuCode.toUpperCase();
+        const existing = rmaSkuMap.get(key);
+        if (existing) {
+          existing.rmaCount += 1;
+          existing.reasons[reason] = (existing.reasons[reason] ?? 0) + 1;
+        } else {
+          rmaSkuMap.set(key, {
             skuId,
             skuCode,
             productId,
             productName,
-            sizeCode,
-            costPriceVnd,
-            retailPriceVnd,
-          };
-          if (skuId) skuMetaById.set(skuId, meta);
-          if (skuCode) skuMetaByCode.set(skuCode.toUpperCase(), meta);
-          if (costPriceVnd > 0) {
-            costSum += costPriceVnd;
-            costCount += 1;
-          }
-        }
-      }
-
-      if (productId) {
-        productAvgCostById.set(productId, {
-          name: productName,
-          avgCostVnd: costCount > 0 ? Math.round(costSum / costCount) : 0,
-        });
-      }
-    }
-
-    // 2. Index current available stock by skuId & skuCode
-    const stockByKey = new Map<string, number>();
-    for (const row of stockLevelsAll) {
-      const avail = toFiniteNumber(row.availableQty ?? row.available_qty, 0);
-      if (typeof row.skuId === 'string' && row.skuId.trim()) {
-        const k = row.skuId.trim();
-        stockByKey.set(k, (stockByKey.get(k) ?? 0) + avail);
-      }
-      const code =
-        typeof row.skuCode === 'string'
-          ? row.skuCode.trim().toUpperCase()
-          : typeof row.sku === 'string'
-            ? row.sku.trim().toUpperCase()
-            : '';
-      if (code) {
-        stockByKey.set(code, (stockByKey.get(code) ?? 0) + avail);
-      }
-    }
-
-    // 3. Prepare daily time-series buckets across the requested range
-    interface DailyBucket {
-      date: string;
-      label: string;
-      orderCount: number;
-      rmaCount: number;
-      grossRevenueVnd: number;
-      refundedVnd: number;
-      cogsAccumulatorVnd: number;
-    }
-
-    const bucketMap = new Map<string, DailyBucket>();
-    const orderedDates: string[] = [];
-    for (let i = rangeDays - 1; i >= 0; i -= 1) {
-      const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
-      const ymd = d.toISOString().slice(0, 10);
-      orderedDates.push(ymd);
-      bucketMap.set(ymd, {
-        date: ymd,
-        label: formatDayLabel(ymd),
-        orderCount: 0,
-        rmaCount: 0,
-        grossRevenueVnd: 0,
-        refundedVnd: 0,
-        cogsAccumulatorVnd: 0,
-      });
-    }
-
-    // 4. Filter orders within range & aggregate revenue, COGS, top SKUs
-    const excludedStatuses = new Set(['CANCELLED', 'PAYMENT_FAILED', 'EXPIRED']);
-    let orderCount = 0;
-    let completedOrderCount = 0;
-    let cancelledOrderCount = 0;
-    let grossRevenueVnd = 0;
-    let totalUnitsSold = 0;
-    let totalCogsAccumulatorVnd = 0;
-
-    interface SkuSalesAgg {
-      skuId: string | null;
-      skuCode: string;
-      productId: string | null;
-      productName: string;
-      sizeCode: string | null;
-      unitsSold: number;
-      revenueVnd: number;
-      cogsAccumulatorVnd: number;
-    }
-    const skuSalesMap = new Map<string, SkuSalesAgg>();
-
-    const inRangeOrderCodes = new Set<string>();
-    const orderDateByCode = new Map<string, string>();
-
-    for (const order of ordersAll) {
-      const createdAtMs =
-        typeof order.createdAt === 'string' ? Date.parse(order.createdAt) : Number.NaN;
-      if (Number.isFinite(createdAtMs) && createdAtMs < cutoffMs) {
-        continue;
-      }
-
-      const ymd = toYmd(order.createdAt) ?? orderedDates[orderedDates.length - 1];
-      const bucket = bucketMap.get(ymd);
-      const status = String(order.status ?? '').toUpperCase();
-      const orderCode =
-        typeof order.orderCode === 'string'
-          ? order.orderCode
-          : typeof order.code === 'string'
-            ? order.code
-            : '';
-      if (orderCode) {
-        inRangeOrderCodes.add(orderCode);
-        orderDateByCode.set(orderCode, ymd);
-      }
-
-      orderCount += 1;
-      if (excludedStatuses.has(status)) {
-        cancelledOrderCount += 1;
-        continue;
-      }
-
-      if (status === 'DELIVERED' || status === 'COMPLETED') {
-        completedOrderCount += 1;
-      }
-
-      const orderTotal = toFiniteNumber(
-        order.totalVnd ?? order.finalTotalVnd ?? order.grandTotalVnd ?? order.subtotalVnd,
-        0,
-      );
-      grossRevenueVnd += orderTotal;
-      if (bucket) {
-        bucket.orderCount += 1;
-        bucket.grossRevenueVnd += orderTotal;
-      }
-
-      const items = Array.isArray(order.items) ? order.items : [];
-      for (const rawItem of items) {
-        const item = asRecord(rawItem);
-        if (!item) continue;
-        const qty = Math.max(1, Math.round(toFiniteNumber(item.qty ?? item.quantity, 1)));
-        const unitPrice = toFiniteNumber(item.unitPriceVnd ?? item.priceVnd, 0);
-        const lineRevenue = toFiniteNumber(
-          item.lineTotalVnd ?? item.totalVnd,
-          unitPrice * qty,
-        );
-
-        const rawSkuId = typeof item.skuId === 'string' ? item.skuId.trim() : null;
-        const rawSkuCode =
-          typeof item.skuCode === 'string' && item.skuCode.trim()
-            ? item.skuCode.trim()
-            : typeof item.sku === 'string' && item.sku.trim()
-              ? item.sku.trim()
-              : null;
-        const rawProductId = typeof item.productId === 'string' ? item.productId.trim() : null;
-
-        const catalogMeta =
-          (rawSkuId ? skuMetaById.get(rawSkuId) : undefined) ??
-          (rawSkuCode ? skuMetaByCode.get(rawSkuCode.toUpperCase()) : undefined);
-
-        const resolvedSkuCode = rawSkuCode ?? catalogMeta?.skuCode ?? rawSkuId ?? 'UNKNOWN-SKU';
-        const resolvedProductId = rawProductId ?? catalogMeta?.productId ?? null;
-        const resolvedProductName =
-          (typeof item.productName === 'string' && item.productName.trim()) ||
-          (typeof item.name === 'string' && item.name.trim()) ||
-          catalogMeta?.productName ||
-          (resolvedProductId ? productAvgCostById.get(resolvedProductId)?.name : undefined) ||
-          resolvedSkuCode;
-        const resolvedSizeCode =
-          (typeof item.sizeCode === 'string' && item.sizeCode.trim()) ||
-          (typeof item.size === 'string' && item.size.trim()) ||
-          catalogMeta?.sizeCode ||
-          null;
-
-        const unitCost =
-          catalogMeta && catalogMeta.costPriceVnd > 0
-            ? catalogMeta.costPriceVnd
-            : resolvedProductId && (productAvgCostById.get(resolvedProductId)?.avgCostVnd ?? 0) > 0
-              ? productAvgCostById.get(resolvedProductId)!.avgCostVnd
-              : 0;
-        const lineCogs = unitCost * qty;
-
-        totalUnitsSold += qty;
-        totalCogsAccumulatorVnd += lineCogs;
-        if (bucket) {
-          bucket.cogsAccumulatorVnd += lineCogs;
-        }
-
-        const key = resolvedSkuCode.toUpperCase();
-        const existingSku = skuSalesMap.get(key);
-        if (existingSku) {
-          existingSku.unitsSold += qty;
-          existingSku.revenueVnd += lineRevenue;
-          existingSku.cogsAccumulatorVnd += lineCogs;
-        } else {
-          skuSalesMap.set(key, {
-            skuId: rawSkuId ?? catalogMeta?.skuId ?? null,
-            skuCode: resolvedSkuCode,
-            productId: resolvedProductId,
-            productName: resolvedProductName,
-            sizeCode: resolvedSizeCode,
-            unitsSold: qty,
-            revenueVnd: lineRevenue,
-            cogsAccumulatorVnd: lineCogs,
+            rmaCount: 1,
+            reasons: { [reason]: 1 },
           });
         }
       }
+
+      highRmaSkus = Array.from(rmaSkuMap.values())
+        .map((entry) => {
+          const sold = soldBySku.get(entry.skuCode.toUpperCase()) ?? 0;
+          const denom = Math.max(sold, entry.rmaCount);
+          const ratePct =
+            denom > 0 ? Number(((entry.rmaCount / denom) * 100).toFixed(2)) : 0;
+          const dominantReasonCode =
+            Object.entries(entry.reasons).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'OTHER';
+          return {
+            skuId: entry.skuId ?? entry.skuCode,
+            skuCode: entry.skuCode,
+            productId: entry.productId ?? entry.skuCode,
+            productName: entry.productName,
+            rmaCount: entry.rmaCount,
+            unitsSold: sold,
+            rmaRatePct: ratePct,
+            dominantReasonCode,
+            topReason: dominantReasonCode,
+            reasons: entry.reasons,
+          };
+        })
+        .sort((a, b) => b.rmaCount - a.rmaCount || b.rmaRatePct - a.rmaRatePct)
+        .slice(0, 10);
     }
 
-    // 5. Aggregate refunded amounts from payment transactions within range
-    let refundedVnd = 0;
-    const seenRefundedOrders = new Set<string>();
-
-    for (const tx of transactionsAll) {
-      const txCreatedMs =
-        typeof tx.createdAt === 'string' ? Date.parse(tx.createdAt) : Number.NaN;
-      const orderCode = typeof tx.orderCode === 'string' ? tx.orderCode : '';
-      const inRange =
-        (Number.isFinite(txCreatedMs) && txCreatedMs >= cutoffMs) ||
-        (orderCode && inRangeOrderCodes.has(orderCode));
-      if (!inRange) continue;
-
-      const txType = String(tx.txType ?? tx.type ?? '').toUpperCase();
-      const txStatus = String(tx.status ?? '').toUpperCase();
-      const ymd =
-        toYmd(tx.createdAt) ??
-        (orderCode ? orderDateByCode.get(orderCode) : undefined) ??
-        orderedDates[orderedDates.length - 1];
-      const bucket = bucketMap.get(ymd);
-
-      const nestedRefunded = toFiniteNumber(tx.refundedAmountVnd, 0);
-      if (txType !== 'REFUND' && nestedRefunded > 0) {
-        refundedVnd += nestedRefunded;
-        if (bucket) bucket.refundedVnd += nestedRefunded;
-        if (orderCode) seenRefundedOrders.add(orderCode);
-      } else if (
-        txType === 'REFUND' &&
-        (txStatus === 'SUCCEEDED' || txStatus === 'COMPLETED' || txStatus === 'REFUNDED') &&
-        (!orderCode || !seenRefundedOrders.has(orderCode))
-      ) {
-        const amt = toFiniteNumber(tx.amountVnd, 0);
-        refundedVnd += amt;
-        if (bucket) bucket.refundedVnd += amt;
-      }
-    }
-
-    // 6. Aggregate RMAs within range & compute High-RMA SKUs
-    let rmaCount = 0;
-    interface RmaSkuAgg {
-      skuId: string | null;
-      skuCode: string;
-      productId: string | null;
-      productName: string;
-      sizeCode: string | null;
-      rmaCount: number;
-      reasons: Record<string, number>;
-    }
-    const rmaSkuMap = new Map<string, RmaSkuAgg>();
-
-    for (const rma of rmasAll) {
-      const createdAtMs =
-        typeof rma.createdAt === 'string' ? Date.parse(rma.createdAt) : Number.NaN;
-      if (Number.isFinite(createdAtMs) && createdAtMs < cutoffMs) {
-        continue;
-      }
-      rmaCount += 1;
-      const rmaYmd = toYmd(rma.createdAt) ?? orderedDates[orderedDates.length - 1];
-      const rmaBucket = bucketMap.get(rmaYmd);
-      if (rmaBucket) {
-        rmaBucket.rmaCount += 1;
-      }
-
-      const rawSkuId =
-        typeof rma.originalSkuId === 'string'
-          ? rma.originalSkuId
-          : typeof rma.skuId === 'string'
-            ? rma.skuId
-            : null;
-      const rawSkuCode =
-        typeof rma.originalSkuCode === 'string'
-          ? rma.originalSkuCode
-          : typeof rma.skuCode === 'string'
-            ? rma.skuCode
-            : null;
-      const rawProductId = typeof rma.productId === 'string' ? rma.productId : null;
-
-      const catalogMeta =
-        (rawSkuId ? skuMetaById.get(rawSkuId) : undefined) ??
-        (rawSkuCode ? skuMetaByCode.get(rawSkuCode.toUpperCase()) : undefined);
-
-      const resolvedSkuCode = rawSkuCode ?? catalogMeta?.skuCode ?? rawSkuId ?? 'UNKNOWN-SKU';
-      const resolvedProductId = rawProductId ?? catalogMeta?.productId ?? null;
-      const resolvedProductName =
-        (typeof rma.productName === 'string' && rma.productName.trim()) ||
-        catalogMeta?.productName ||
-        (resolvedProductId ? productAvgCostById.get(resolvedProductId)?.name : undefined) ||
-        resolvedSkuCode;
-      const reason =
-        typeof rma.reasonCode === 'string' && rma.reasonCode.trim()
-          ? rma.reasonCode.trim()
-          : 'OTHER';
-
-      const key = resolvedSkuCode.toUpperCase();
-      const existing = rmaSkuMap.get(key);
-      if (existing) {
-        existing.rmaCount += 1;
-        existing.reasons[reason] = (existing.reasons[reason] ?? 0) + 1;
-      } else {
-        rmaSkuMap.set(key, {
-          skuId: rawSkuId ?? catalogMeta?.skuId ?? null,
-          skuCode: resolvedSkuCode,
-          productId: resolvedProductId,
-          productName: resolvedProductName,
-          sizeCode: catalogMeta?.sizeCode ?? null,
-          rmaCount: 1,
-          reasons: { [reason]: 1 },
-        });
-      }
-    }
-
-    // 7. Compute final KPIs & assemble strictly permission-gated response
-    const validOrderCount = Math.max(0, orderCount - cancelledOrderCount);
-    const netRevenueVnd = Math.max(0, grossRevenueVnd - refundedVnd);
+    const rmaCount = pnl.rmaCount ?? 0;
+    const validOrderCount = pnl.validOrderCount;
     const averageOrderValueVnd =
-      validOrderCount > 0 ? Math.round(netRevenueVnd / validOrderCount) : 0;
+      validOrderCount > 0 ? Math.round(pnl.netRevenueVnd / validOrderCount) : 0;
     const rmaRatePct =
       validOrderCount > 0
         ? Number(((rmaCount / validOrderCount) * 100).toFixed(2))
         : 0;
+    const totalUnitsSold = pnl.topSkus.reduce((s, item) => s + item.unitsSold, 0);
 
-    const series = orderedDates.map((ymd) => {
-      const b = bucketMap.get(ymd)!;
-      const dayNetRevenue = Math.max(0, Math.round(b.grossRevenueVnd - b.refundedVnd));
-      const dayRefunded = Math.max(0, Math.round(b.refundedVnd));
-      const dayCogs = Math.max(0, Math.round(b.cogsAccumulatorVnd));
-      const dayMarginVnd = dayNetRevenue - dayCogs;
-      const dayMarginPct =
-        dayNetRevenue > 0
-          ? Number(((dayMarginVnd / dayNetRevenue) * 100).toFixed(2))
-          : 0;
-      const basePoint: Record<string, unknown> = {
-        date: b.date,
-        label: b.label,
-        orders: b.orderCount,
-        orderCount: b.orderCount,
-        rmaCount: b.rmaCount,
-        netRevenueVnd: dayNetRevenue,
-        refundedVnd: dayRefunded,
+    const series = pnl.dailySeries.map((pt) => {
+      const point: Record<string, unknown> = {
+        date: pt.date,
+        label: formatDayLabel(pt.date),
+        orders: pt.validOrderCount,
+        orderCount: pt.validOrderCount,
+        rmaCount: 0,
+        gmvVnd: pt.gmvVnd,
+        netRevenueVnd: Math.max(0, pt.netRevenueVnd),
+        refundedVnd: pt.rmaRefundVnd,
       };
       if (canReadCosts) {
-        basePoint.cogsVnd = dayCogs;
-        basePoint.grossMarginVnd = dayMarginVnd;
-        basePoint.grossMarginPct = dayMarginPct;
+        point.cogsVnd = pt.realizedCogsVnd ?? 0;
+        point.grossMarginVnd = pt.grossProfitVnd ?? 0;
+        point.grossMarginPct = pt.grossMarginPct ?? 0;
+        point.contributionMarginVnd = pt.contributionMarginVnd ?? 0;
+        point.contributionMarginPct = pt.contributionMarginPct ?? 0;
       }
-      return basePoint;
+      return point;
     });
 
-    const topSkus = Array.from(skuSalesMap.values())
-      .sort((a, b) => b.revenueVnd - a.revenueVnd || b.unitsSold - a.unitsSold)
-      .slice(0, 10)
-      .map((sku) => {
-        const stockAvailable =
-          (sku.skuId ? stockByKey.get(sku.skuId) : undefined) ??
-          stockByKey.get(sku.skuCode.toUpperCase()) ??
-          0;
-        const skuRevenue = Math.max(0, Math.round(sku.revenueVnd));
-        const skuCogs = Math.max(0, Math.round(sku.cogsAccumulatorVnd));
-        const marginVnd = skuRevenue - skuCogs;
-        const marginPct =
-          skuRevenue > 0
-            ? Number(((marginVnd / skuRevenue) * 100).toFixed(2))
-            : 0;
-        const entry: Record<string, unknown> = {
-          skuId: sku.skuId ?? sku.skuCode,
-          skuCode: sku.skuCode,
-          productId: sku.productId ?? sku.skuCode,
-          productName: sku.productName,
-          sizeCode: sku.sizeCode,
-          unitsSold: sku.unitsSold,
-          quantitySold: sku.unitsSold,
-          netRevenueVnd: skuRevenue,
-          revenueVnd: skuRevenue,
-          stockAvailable,
-        };
-        if (canReadCosts) {
-          entry.cogsVnd = skuCogs;
-          entry.grossMarginVnd = marginVnd;
-          entry.grossMarginPct = marginPct;
-        }
-        return entry;
-      });
-
-    const highRmaSkus = Array.from(rmaSkuMap.values())
-      .map((entry) => {
-        const sold = skuSalesMap.get(entry.skuCode.toUpperCase())?.unitsSold ?? 0;
-        const denom = Math.max(sold, entry.rmaCount);
-        const ratePct =
-          denom > 0 ? Number(((entry.rmaCount / denom) * 100).toFixed(2)) : 0;
-        const dominantReasonCode =
-          Object.entries(entry.reasons).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'OTHER';
-        return {
-          skuId: entry.skuId ?? entry.skuCode,
-          skuCode: entry.skuCode,
-          productId: entry.productId ?? entry.skuCode,
-          productName: entry.productName,
-          sizeCode: entry.sizeCode,
-          rmaCount: entry.rmaCount,
-          unitsSold: sold,
-          rmaRatePct: ratePct,
-          dominantReasonCode,
-          topReason: dominantReasonCode,
-          reasons: entry.reasons,
-        };
-      })
-      .sort((a, b) => b.rmaCount - a.rmaCount || b.rmaRatePct - a.rmaRatePct)
-      .slice(0, 10);
-
-    const roundedNetRevenueVnd = Math.max(0, Math.round(netRevenueVnd));
-    const roundedGrossRevenueVnd = Math.max(0, Math.round(grossRevenueVnd));
-    const roundedRefundedVnd = Math.max(0, Math.round(refundedVnd));
-    const roundedTotalCogsVnd = Math.max(0, Math.round(totalCogsAccumulatorVnd));
-    const roundedGrossMarginVnd = roundedNetRevenueVnd - roundedTotalCogsVnd;
-    const roundedGrossMarginPct =
-      roundedNetRevenueVnd > 0
-        ? Number(((roundedGrossMarginVnd / roundedNetRevenueVnd) * 100).toFixed(2))
-        : 0;
+    const topSkus = pnl.topSkus.map((sku) => {
+      const entry: Record<string, unknown> = {
+        skuId: sku.skuId,
+        skuCode: sku.skuCode,
+        productId: sku.productId,
+        productName: sku.productName,
+        unitsSold: sku.unitsSold,
+        quantitySold: sku.unitsSold,
+        gmvVnd: sku.gmvVnd ?? sku.netRevenueVnd,
+        netRevenueVnd: Math.max(0, sku.netRevenueVnd),
+        revenueVnd: Math.max(0, sku.netRevenueVnd),
+      };
+      if (canReadCosts) {
+        entry.cogsVnd = sku.realizedCogsVnd ?? 0;
+        entry.grossMarginVnd = sku.grossProfitVnd ?? 0;
+        entry.grossMarginPct = sku.grossMarginPct ?? 0;
+      }
+      return entry;
+    });
 
     const summary: Record<string, unknown> = {
-      grossRevenueVnd: roundedGrossRevenueVnd,
-      netRevenueVnd: roundedNetRevenueVnd,
-      refundedVnd: roundedRefundedVnd,
-      orderCount,
+      gmvVnd: pnl.gmvVnd,
+      grossRevenueVnd: pnl.gmvVnd,
+      voucherComboDiscountVnd: pnl.voucherComboDiscountVnd,
+      netRevenueVnd: Math.max(0, pnl.netRevenueVnd),
+      refundedVnd: pnl.rmaRefundVnd,
+      orderCount: validOrderCount,
       validOrderCount,
-      completedOrderCount,
-      cancelledOrderCount,
+      totalOrderCount: pnl.totalOrderCount ?? validOrderCount,
+      completedOrderCount: pnl.completedOrderCount ?? 0,
+      cancelledOrderCount: pnl.cancelledOrderCount ?? 0,
       rmaCount,
       rmaRatePct,
       averageOrderValueVnd,
@@ -3621,9 +3927,9 @@ export class AdminP2Controller {
     const biPayload: Record<string, unknown> = {
       range,
       rangeDays,
-      from: cutoffIso,
-      to: now.toISOString(),
-      generatedAt: now.toISOString(),
+      from: fromIso,
+      to: toIso,
+      generatedAt: pnl.generatedAt ?? now.toISOString(),
       costDataRedacted: !canReadCosts,
       ...(!canReadCosts
         ? {
@@ -3631,13 +3937,16 @@ export class AdminP2Controller {
               'Dữ liệu Giá vốn & Biên lợi nhuận được bảo vệ bởi Layer 5 Redaction.',
           }
         : {}),
-      grossRevenueVnd: roundedGrossRevenueVnd,
-      netRevenueVnd: roundedNetRevenueVnd,
-      refundedVnd: roundedRefundedVnd,
-      orderCount,
+      gmvVnd: pnl.gmvVnd,
+      grossRevenueVnd: pnl.gmvVnd,
+      voucherComboDiscountVnd: pnl.voucherComboDiscountVnd,
+      netRevenueVnd: Math.max(0, pnl.netRevenueVnd),
+      refundedVnd: pnl.rmaRefundVnd,
+      orderCount: validOrderCount,
       validOrderCount,
-      completedOrderCount,
-      cancelledOrderCount,
+      totalOrderCount: pnl.totalOrderCount ?? validOrderCount,
+      completedOrderCount: pnl.completedOrderCount ?? 0,
+      cancelledOrderCount: pnl.cancelledOrderCount ?? 0,
       rmaCount,
       rmaRatePct,
       averageOrderValueVnd,
@@ -3646,24 +3955,31 @@ export class AdminP2Controller {
       series,
       topSkus,
       highRmaSkus,
+      pnlWaterfall: pnl,
       dataSources: {
-        ordersOk: ordersRes.ok,
-        rmaOk: rmaRes.ok,
-        paymentsOk: txRes.ok,
-        inventoryOk: stockRes.ok,
-        catalogOk: catalogRes.ok,
+        ordersOk: merged.sources.orderPnlOk,
+        rmaOk,
+        paymentsOk: merged.sources.paymentPnlOk,
+        sqlUnified: true,
       },
     };
 
     if (canReadCosts) {
-      summary.cogsVnd = roundedTotalCogsVnd;
-      summary.totalCogsVnd = roundedTotalCogsVnd;
-      summary.grossMarginVnd = roundedGrossMarginVnd;
-      summary.grossMarginPct = roundedGrossMarginPct;
-      biPayload.cogsVnd = roundedTotalCogsVnd;
-      biPayload.totalCogsVnd = roundedTotalCogsVnd;
-      biPayload.grossMarginVnd = roundedGrossMarginVnd;
-      biPayload.grossMarginPct = roundedGrossMarginPct;
+      summary.cogsVnd = pnl.realizedCogsVnd ?? 0;
+      summary.totalCogsVnd = pnl.realizedCogsVnd ?? 0;
+      summary.grossMarginVnd = pnl.grossProfitVnd ?? 0;
+      summary.grossMarginPct = pnl.grossMarginPct ?? 0;
+      summary.affiliateCommissionVnd = pnl.affiliateCommissionVnd ?? 0;
+      summary.contributionMarginVnd = pnl.contributionMarginVnd ?? 0;
+      summary.contributionMarginPct = pnl.contributionMarginPct ?? 0;
+
+      biPayload.cogsVnd = pnl.realizedCogsVnd ?? 0;
+      biPayload.totalCogsVnd = pnl.realizedCogsVnd ?? 0;
+      biPayload.grossMarginVnd = pnl.grossProfitVnd ?? 0;
+      biPayload.grossMarginPct = pnl.grossMarginPct ?? 0;
+      biPayload.affiliateCommissionVnd = pnl.affiliateCommissionVnd ?? 0;
+      biPayload.contributionMarginVnd = pnl.contributionMarginVnd ?? 0;
+      biPayload.contributionMarginPct = pnl.contributionMarginPct ?? 0;
     }
 
     const envelope = createApiResponse(biPayload, {
@@ -3671,7 +3987,7 @@ export class AdminP2Controller {
       service: this.config.serviceName,
     });
 
-    // Double defense-in-depth: apply Layer 5 recursive redaction over final response
-    res.status(200).json(redactRestrictedFields(envelope, user.roles));
+    // Double defense-in-depth: apply Stage 5 Layer 5 recursive redaction over final response
+    res.status(200).json(redactBffLayer5Fields(envelope, user.roles));
   }
 }

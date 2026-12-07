@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
   createIsolatedPgClient,
+  ensureOutboxAndProcessedEventsSchema,
   type AtelierDbClient,
   type AtelierDbExecutor,
   type AtelierDbMode,
@@ -10,7 +11,6 @@ import {
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import { ORDER_CONFIG_TOKEN, type OrderRmaConfig } from '../config/env';
-import { seedOrderDatabase } from './seed';
 
 @Injectable()
 export class OrderDbService implements OnModuleInit, OnModuleDestroy {
@@ -28,8 +28,9 @@ export class OrderDbService implements OnModuleInit, OnModuleDestroy {
 
     const schemaSql = this.loadSchemaSql();
     await this.client.exec(schemaSql);
+    await this.ensureStage7OrderVatColumns(this.client);
+    await ensureOutboxAndProcessedEventsSchema(this.client);
 
-    const seedSummary = await seedOrderDatabase(this.client);
     this.ready = true;
 
     this.logger.info(
@@ -37,9 +38,8 @@ export class OrderDbService implements OnModuleInit, OnModuleDestroy {
         mode: this.client.mode,
         dbName: this.client.dbName,
         ...(this.client.dataDir ? { dataDir: this.client.dataDir } : {}),
-        ...seedSummary,
       },
-      'Isolated order_db migrated and seeded cleanly',
+      'Isolated order_db migrated cleanly (zero auto-seed)',
     );
   }
 
@@ -91,6 +91,14 @@ export class OrderDbService implements OnModuleInit, OnModuleDestroy {
     } catch {
       return false;
     }
+  }
+
+  private async ensureStage7OrderVatColumns(client: AtelierDbClient): Promise<void> {
+    await client.exec(`
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_invoice_requested BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_vat_info_jsonb JSONB NULL;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_request_deadline_at TIMESTAMPTZ NULL;
+    `);
   }
 
   private loadSchemaSql(): string {

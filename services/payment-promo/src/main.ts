@@ -39,7 +39,7 @@ async function bootstrap(): Promise<void> {
       origin: string | undefined,
       callback: (err: Error | null, allow?: boolean) => void,
     ) => {
-      if (isAllowedCorsOrigin(origin, config.corsAllowedOrigins)) {
+      if (isAllowedCorsOrigin(origin, config.corsAllowedOrigins, config.nodeEnv)) {
         callback(null, true);
       } else {
         callback(null, false);

@@ -31,6 +31,7 @@ import {
 } from '@atelier/observability';
 import type { Request } from 'express';
 import { BffRedisService } from '../common/redis.service';
+import { isStage5RestrictedCostKey } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { AuditLoggerService } from '../security/audit-logger.service';
@@ -40,6 +41,128 @@ import {
   RequirePermissions,
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
+
+const DLQ_EXACT_SECRET_KEYS: ReadonlySet<string> = new Set([
+  'secret',
+  'password',
+  'passwd',
+  'token',
+  'apikey',
+  'api_key',
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'privatekey',
+  'private_key',
+  'totp',
+  'workersecret',
+  'worker_secret',
+  'internalsecret',
+  'internal_secret',
+  'internalservicesecret',
+  'internal_service_secret',
+  'remotestreamvtonsecret',
+  'remote_stream_vton_secret',
+  'webhooksecret',
+  'webhook_secret',
+  'falkey',
+  'fal_key',
+  'decartapikey',
+  'decart_api_key',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'x-internal-secret',
+  'x-internal-service-secret',
+  'x-tryon-worker-secret',
+  'x-api-key',
+  'x-sepay-apikey',
+  'bearer',
+  'jwt',
+  'encryptionkey',
+  'encryption_key',
+  'revalidatesecret',
+  'revalidate_secret',
+  'hmacsecret',
+  'hmac_secret',
+]);
+
+const DLQ_SECRET_SUBSTRING_TOKENS: readonly string[] = [
+  'secret',
+  'password',
+  'passwd',
+  'apikey',
+  'api_key',
+  'privatekey',
+  'private_key',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'encryptionkey',
+  'encryption_key',
+  'totp',
+];
+
+function isDlqRedactedKey(key: string): boolean {
+  if (!key) {
+    return false;
+  }
+  if (isStage5RestrictedCostKey(key)) {
+    return true;
+  }
+  const lower = key.trim().toLowerCase();
+  if (DLQ_EXACT_SECRET_KEYS.has(lower)) {
+    return true;
+  }
+  return DLQ_SECRET_SUBSTRING_TOKENS.some((token) => lower.includes(token));
+}
+
+function scrubInlineSecretString(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic|Apikey)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]')
+    .replace(/(password|secret|token|api[_-]?key)=([^&\s;,'"]+)/gi, '$1=[REDACTED]');
+}
+
+/**
+ * Recursively redacts credentials/secrets and Layer-5 cost/margin/COGS fields
+ * from RabbitMQ DLQ inspection payloads before returning them to Admin Ops UI.
+ */
+export function redactDlqPayload(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  depth = 0,
+): unknown {
+  if (depth > 12 || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return scrubInlineSecretString(value);
+  }
+  if (typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    return undefined;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactDlqPayload(item, seen, depth + 1));
+    }
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (isDlqRedactedKey(key)) {
+        continue;
+      }
+      cleaned[key] = redactDlqPayload(entry, seen, depth + 1);
+    }
+    return cleaned;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 type NodeHealthStatus = 'UP' | 'DEGRADED' | 'DOWN';
 
@@ -1177,8 +1300,9 @@ export class AdminOpsController {
     const correlationId =
       asStr(headers['x-correlation-id']) || asStr(props.correlation_id) || null;
     const retryCount = asNum(headers['x-retry-count'] ?? deathObj?.count, 0);
-    const failureReason =
+    const rawFailureReason =
       asStr(headers['x-failure-reason']) || asStr(deathObj?.reason) || null;
+    const failureReason = rawFailureReason ? scrubInlineSecretString(rawFailureReason) : null;
 
     return {
       routingKey: asStr(msg.routing_key, queueName),
@@ -1189,7 +1313,7 @@ export class AdminOpsController {
       failureReason,
       redelivered: Boolean(msg.redelivered),
       timestamp: props.timestamp ?? null,
-      payload: tryParseJsonPayload(msg.payload),
+      payload: redactDlqPayload(tryParseJsonPayload(msg.payload)),
     };
   }
 

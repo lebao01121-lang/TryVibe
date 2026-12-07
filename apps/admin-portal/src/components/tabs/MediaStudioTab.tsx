@@ -7,10 +7,15 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type PointerEvent,
 } from 'react';
 import {
+  HERO_VIDEO_ALLOWED_MIME_TYPES,
+  HERO_VIDEO_MAX_SIZE_BYTES,
   MediaAssetType,
+  canForceDeleteActiveAsset,
+  type DeleteMediaAssetResultDto,
   type MediaAssetDto,
   type ProductSpuDto,
   type Role,
@@ -20,6 +25,8 @@ import {
   LiveStreamProgressBar,
 } from '@atelier/motion-kit';
 import { adminFetch, type AdminStoredSession } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 
 export interface MediaStudioNotifyPayload {
@@ -58,17 +65,141 @@ interface PixelBoundingBoxView {
   computedFromPixels: boolean;
 }
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? '');
-      const base64 = result.includes(',') ? (result.split(',')[1] ?? '') : result;
-      resolve(base64);
-    };
-    reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh.'));
-    reader.readAsDataURL(file);
-  });
+interface ActiveCampaignLockDetail {
+  assetId: string;
+  assetKey: string;
+  campaignId: string | null;
+  campaignName: string;
+  endsAt: string | null;
+  slotIds: string[];
+  policies: string[];
+  message: string;
+}
+
+type MediaLibraryFilter = 'RACK_ONLY' | 'HERO_MEDIA' | 'EDITORIAL_UNC' | 'ALL';
+
+const MEDIA_ASSET_TYPE_LABELS: Readonly<Record<string, string>> = {
+  [MediaAssetType.RACK_CUTOUT_2_3]: 'RACK_CUTOUT_2_3 (720×1080 WebP Alpha · 3D Rack)',
+  [MediaAssetType.TRYON_FLAT_3_4]: 'TRYON_FLAT_3_4 (768×1024 Flat-Lay · AI Try-On)',
+  [MediaAssetType.STUDIO_LAYER_2_3]: 'STUDIO_LAYER_2_3 (Lớp Mix & Match 2:3 Alpha)',
+  [MediaAssetType.LOOKBOOK_PHOTO]: 'LOOKBOOK_PHOTO (960w / 1600w Lookbook)',
+  [MediaAssetType.HERO_VIDEO]: 'HERO_VIDEO (Video Trailer MP4/WebM ≤ 25MB · Hero Stage)',
+  [MediaAssetType.HERO_POSTER]: 'HERO_POSTER (Ảnh Poster Sân khấu Hero)',
+  [MediaAssetType.EDITORIAL_PHOTO]: 'EDITORIAL_PHOTO (Ảnh Tạp chí / Lookbook Editorial)',
+  [MediaAssetType.PROMO_POSTER]: 'PROMO_POSTER (Poster Khuyến mãi + QR)',
+  [MediaAssetType.PAYMENT_ADVICE]: 'PAYMENT_ADVICE (Ảnh Ủy nhiệm chi UNC KOL)',
+};
+
+function isVideoAsset(asset: Pick<MediaAssetDto, 'assetType' | 'mimeType'> | null): boolean {
+  if (!asset) return false;
+  return (
+    asset.assetType === MediaAssetType.HERO_VIDEO ||
+    (typeof asset.mimeType === 'string' && asset.mimeType.toLowerCase().startsWith('video/'))
+  );
+}
+
+function formatBytesVi(sizeBytes: number): string {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return '0 B';
+  if (sizeBytes >= 1024 * 1024) {
+    return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (sizeBytes >= 1024) {
+    return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  }
+  return `${sizeBytes} B`;
+}
+
+function formatVnDateTime(iso: string | null | undefined): string {
+  if (!iso) return 'Không giới hạn';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    dateStyle: 'short',
+    timeStyle: 'short',
+  }).format(parsed);
+}
+
+function parseActiveCampaignLockError(
+  asset: MediaAssetDto,
+  status: number,
+  error: { code?: string; message?: string; details?: unknown } | null,
+): ActiveCampaignLockDetail | null {
+  const details =
+    error?.details && typeof error.details === 'object' && !Array.isArray(error.details)
+      ? (error.details as Record<string, unknown>)
+      : null;
+  const code =
+    error?.code ||
+    (typeof details?.code === 'string' ? details.code : undefined);
+  if (status !== 409 && code !== 'ASSET_IN_ACTIVE_CAMPAIGN') {
+    return null;
+  }
+
+  const rawSlots = Array.isArray(details?.usages)
+    ? details.usages
+    : Array.isArray(details?.slots)
+      ? details.slots
+      : [];
+  const policies = Array.from(
+    new Set(
+      rawSlots
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const rec = item as Record<string, unknown>;
+          return typeof rec.onVideoMissingPolicy === 'string'
+            ? rec.onVideoMissingPolicy
+            : typeof rec.on_video_missing_policy === 'string'
+              ? rec.on_video_missing_policy
+              : null;
+        })
+        .filter((v): v is string => Boolean(v)),
+    ),
+  );
+  const slotIds = Array.isArray(details?.slotIds)
+    ? details.slotIds.filter((s): s is string => typeof s === 'string')
+    : rawSlots
+        .map((item) =>
+          item && typeof item === 'object' && typeof (item as Record<string, unknown>).slotId === 'string'
+            ? String((item as Record<string, unknown>).slotId)
+            : null,
+        )
+        .filter((v): v is string => Boolean(v));
+
+  const firstSlot =
+    rawSlots[0] && typeof rawSlots[0] === 'object'
+      ? (rawSlots[0] as Record<string, unknown>)
+      : null;
+
+  const campaignName =
+    (typeof details?.campaignName === 'string' && details.campaignName.trim()) ||
+    (typeof firstSlot?.campaignName === 'string' && firstSlot.campaignName.trim()) ||
+    'Chiến dịch đang phát sóng';
+  const campaignId =
+    typeof details?.campaignId === 'string'
+      ? details.campaignId
+      : typeof firstSlot?.campaignId === 'string'
+        ? firstSlot.campaignId
+        : null;
+  const endsAt =
+    typeof details?.endsAt === 'string'
+      ? details.endsAt
+      : typeof firstSlot?.endsAt === 'string'
+        ? firstSlot.endsAt
+        : null;
+
+  return {
+    assetId: asset.id,
+    assetKey: asset.originalKey,
+    campaignId,
+    campaignName,
+    endsAt,
+    slotIds,
+    policies,
+    message:
+      error?.message ||
+      `Tài nguyên đang được sử dụng trong chiến dịch "${campaignName}".`,
+  };
 }
 
 function getAssetPreviewUrl(asset: MediaAssetDto): string | null {
@@ -147,10 +278,14 @@ function extractList<T>(data: unknown, keys: string[]): T[] {
 }
 
 export function MediaStudioTab({
+  roles = [],
+  mfaVerified = false,
   darkMode = false,
   onNotify,
   onRefreshOverview,
 }: MediaStudioTabProps) {
+  const canForceDelete = useMemo(() => canForceDeleteActiveAsset(roles), [roles]);
+
   const notify = useCallback(
     (payload: MediaStudioNotifyPayload) => {
       if (onNotify) onNotify(payload);
@@ -161,12 +296,12 @@ export function MediaStudioTab({
 
   const [assets, setAssets] = useState<MediaAssetDto[]>([]);
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
-  const [libraryFilter, setLibraryFilter] = useState<'RACK_ONLY' | 'ALL'>(
-    'RACK_ONLY',
-  );
+  const [libraryFilter, setLibraryFilter] = useState<MediaLibraryFilter>('ALL');
+  const [librarySearch, setLibrarySearch] = useState('');
   const [assetType, setAssetType] = useState<MediaAssetType>(
-    MediaAssetType.RACK_CUTOUT_2_3,
+    MediaAssetType.HERO_VIDEO,
   );
+  const [isDragActive, setIsDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadFeedback, setUploadFeedback] = useState<{
     kind: 'success' | 'error';
@@ -174,6 +309,12 @@ export function MediaStudioTab({
     message: string;
     isrConfirmed?: boolean;
   } | null>(null);
+
+  // 409 Reference Lock & SUPER_ADMIN Force Delete state
+  const [activeCampaignLock, setActiveCampaignLock] =
+    useState<ActiveCampaignLockDetail | null>(null);
+  const [forceDeleteAcknowledged, setForceDeleteAcknowledged] = useState(false);
+  const [forceDeleting, setForceDeleting] = useState(false);
 
   // Interactive Visual Anchor Calibrator state
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
@@ -221,15 +362,63 @@ export function MediaStudioTab({
     [assets],
   );
 
+  const heroMediaCount = useMemo(
+    () =>
+      assets.filter(
+        (a) =>
+          a.assetType === MediaAssetType.HERO_VIDEO ||
+          a.assetType === MediaAssetType.HERO_POSTER,
+      ).length,
+    [assets],
+  );
+
+  const editorialUncCount = useMemo(
+    () =>
+      assets.filter(
+        (a) =>
+          a.assetType === MediaAssetType.EDITORIAL_PHOTO ||
+          a.assetType === MediaAssetType.PROMO_POSTER ||
+          a.assetType === MediaAssetType.PAYMENT_ADVICE,
+      ).length,
+    [assets],
+  );
+
   const visibleAssets = useMemo(() => {
-    if (libraryFilter === 'RACK_ONLY') {
-      const rackList = assets.filter(
-        (a) => a.assetType === MediaAssetType.RACK_CUTOUT_2_3,
-      );
-      return rackList.length > 0 ? rackList : assets;
-    }
-    return assets;
-  }, [assets, libraryFilter]);
+    const q = librarySearch.trim().toLowerCase();
+    return assets.filter((a) => {
+      if (libraryFilter === 'RACK_ONLY' && a.assetType !== MediaAssetType.RACK_CUTOUT_2_3) {
+        return false;
+      }
+      if (
+        libraryFilter === 'HERO_MEDIA' &&
+        a.assetType !== MediaAssetType.HERO_VIDEO &&
+        a.assetType !== MediaAssetType.HERO_POSTER
+      ) {
+        return false;
+      }
+      if (
+        libraryFilter === 'EDITORIAL_UNC' &&
+        a.assetType !== MediaAssetType.EDITORIAL_PHOTO &&
+        a.assetType !== MediaAssetType.PROMO_POSTER &&
+        a.assetType !== MediaAssetType.PAYMENT_ADVICE
+      ) {
+        return false;
+      }
+      if (q) {
+        return (
+          a.originalKey.toLowerCase().includes(q) ||
+          a.assetType.toLowerCase().includes(q) ||
+          a.mimeType.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [assets, libraryFilter, librarySearch]);
+
+  const assetsPag = usePagination(visibleAssets, {
+    defaultPageSize: 10,
+    resetDeps: [libraryFilter, librarySearch],
+  });
 
   const selectAssetForCalibration = useCallback((asset: MediaAssetDto) => {
     setSelectedAssetId(asset.id);
@@ -238,6 +427,8 @@ export function MediaStudioTab({
     setLayerZHint(asset.spatialMetadata?.layerZHint ?? 10);
     setAttachSlot(defaultSlotForAssetType(asset.assetType));
     setConfirmDeleteId(null);
+    setActiveCampaignLock(null);
+    setForceDeleteAcknowledged(false);
   }, []);
 
   const loadAssets = useCallback(async () => {
@@ -316,51 +507,128 @@ export function MediaStudioTab({
     return () => window.cancelAnimationFrame(rafId);
   }, [swayPreviewEnabled]);
 
+  const uploadFileToMinio = useCallback(
+    async (file: File) => {
+      const lowerName = file.name.toLowerCase();
+      const inferredMime =
+        file.type ||
+        (lowerName.endsWith('.mp4')
+          ? 'video/mp4'
+          : lowerName.endsWith('.webm')
+            ? 'video/webm'
+            : lowerName.endsWith('.webp')
+              ? 'image/webp'
+              : lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')
+                ? 'image/jpeg'
+                : 'image/png');
+
+      const isVideoUpload =
+        assetType === MediaAssetType.HERO_VIDEO ||
+        inferredMime.startsWith('video/');
+
+      if (isVideoUpload) {
+        if (
+          !(HERO_VIDEO_ALLOWED_MIME_TYPES as readonly string[]).includes(
+            inferredMime,
+          )
+        ) {
+          setUploadFeedback({
+            kind: 'error',
+            code: 'INVALID_VIDEO_MIME',
+            message: `Video Hero chỉ hỗ trợ định dạng MP4 hoặc WebM (tệp hiện tại: ${inferredMime || 'không xác định'}).`,
+          });
+          return;
+        }
+        if (file.size > HERO_VIDEO_MAX_SIZE_BYTES) {
+          setUploadFeedback({
+            kind: 'error',
+            code: 'FILE_TOO_LARGE',
+            message: `Dung lượng video (${formatBytesVi(file.size)}) vượt quá giới hạn tối đa 25 MB.`,
+          });
+          return;
+        }
+      } else if (file.size > HERO_VIDEO_MAX_SIZE_BYTES) {
+        setUploadFeedback({
+          kind: 'error',
+          code: 'FILE_TOO_LARGE',
+          message: `Dung lượng tệp (${formatBytesVi(file.size)}) vượt quá giới hạn tối đa 25 MB.`,
+        });
+        return;
+      }
+
+      setUploading(true);
+      setUploadFeedback(null);
+
+      try {
+        const effectiveType =
+          isVideoUpload && assetType !== MediaAssetType.HERO_VIDEO
+            ? MediaAssetType.HERO_VIDEO
+            : assetType;
+
+        const formData = new FormData();
+        formData.append('file', file, file.name);
+        formData.append('assetType', effectiveType);
+        formData.append('fileName', file.name);
+        formData.append('mimeType', inferredMime);
+
+        const res = await adminFetch<MediaAssetDto>('/api/v1/admin/media/upload', {
+          method: 'POST',
+          body: formData,
+          timeoutMs: 60_000,
+        });
+
+        if (res.ok && res.data) {
+          const isUploadedVideo = isVideoAsset(res.data);
+          const msg = isUploadedVideo
+            ? `Đã tải Video Hero (${res.data.mimeType}, ${formatBytesVi(res.data.sizeBytes)}) lên MinIO thành công · Sẵn sàng gắn vào Dynamic Hero Stage.`
+            : `Đã chuẩn hóa thành công (${res.data.assetType}) · ${res.data.width ?? '?'}×${res.data.height ?? '?'} · ${formatBytesVi(res.data.sizeBytes)} · Alpha: ${res.data.hasAlpha ? 'Có' : 'Không'} · Màu chủ đạo: ${res.data.dominantHex ?? '—'}`;
+          setUploadFeedback({
+            kind: 'success',
+            message: msg,
+          });
+          notify({
+            kind: 'success',
+            title: isUploadedVideo ? 'TẢI VIDEO HERO THÀNH CÔNG' : 'TẢI MEDIA THÀNH CÔNG',
+            message: msg,
+          });
+          selectAssetForCalibration(res.data);
+          await loadAssets();
+          onRefreshOverview?.();
+        } else {
+          setUploadFeedback({
+            kind: 'error',
+            code: res.error?.code,
+            message:
+              res.error?.message ||
+              'Tệp không đạt quy chuẩn kiểm định (Magic Bytes / Video MP4-WebM ≤ 25MB / Ảnh 2:3 Alpha / 3:4 Flat-Lay).',
+          });
+        }
+      } catch (err) {
+        setUploadFeedback({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Lỗi tải tệp lên MinIO.',
+        });
+      } finally {
+        setUploading(false);
+      }
+    },
+    [assetType, loadAssets, notify, onRefreshOverview, selectAssetForCalibration],
+  );
+
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    await uploadFileToMinio(file);
+    event.target.value = '';
+  };
 
-    setUploading(true);
-    setUploadFeedback(null);
-
-    try {
-      const fileBase64 = await fileToBase64(file);
-      const res = await adminFetch<MediaAssetDto>('/api/v1/admin/media/upload', {
-        method: 'POST',
-        body: JSON.stringify({
-          assetType,
-          fileName: file.name,
-          mimeType: file.type || 'image/png',
-          fileBase64,
-        }),
-      });
-
-      if (res.ok && res.data) {
-        setUploadFeedback({
-          kind: 'success',
-          message: `Đã chuẩn hóa thành công (${res.data.assetType}) · ${res.data.width ?? '?'}×${res.data.height ?? '?'} · Alpha: ${res.data.hasAlpha ? 'Có' : 'Không'} · Màu chủ đạo: ${res.data.dominantHex ?? '—'}`,
-        });
-        selectAssetForCalibration(res.data);
-        await loadAssets();
-        onRefreshOverview?.();
-      } else {
-        setUploadFeedback({
-          kind: 'error',
-          code: res.error?.code,
-          message:
-            res.error?.message ||
-            'Ảnh không đạt quy chuẩn kiểm định (Magic Bytes / Tỷ lệ 2:3 Alpha / 3:4 Flat-Lay).',
-        });
-      }
-    } catch (err) {
-      setUploadFeedback({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Lỗi tải tệp lên.',
-      });
-    } finally {
-      setUploading(false);
-      event.target.value = '';
-    }
+  const handleDropFile = async (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragActive(false);
+    if (uploading) return;
+    const file = event.dataTransfer.files?.[0];
+    if (!file) return;
+    await uploadFileToMinio(file);
   };
 
   const updateCrosshairFromPointer = (
@@ -420,25 +688,70 @@ export function MediaStudioTab({
     setSavingAnchor(false);
   };
 
-  const handleDeleteAsset = async (asset: MediaAssetDto) => {
-    setDeletingId(asset.id);
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/media/${encodeURIComponent(asset.id)}`,
+  const handleDeleteAsset = async (asset: MediaAssetDto, force = false) => {
+    if (force) {
+      setForceDeleting(true);
+    } else {
+      setDeletingId(asset.id);
+    }
+    const querySuffix = force ? '?force=true' : '';
+    const res = await adminFetch<DeleteMediaAssetResultDto>(
+      `/api/v1/admin/media/${encodeURIComponent(asset.id)}${querySuffix}`,
       { method: 'DELETE' },
     );
     setDeletingId(null);
+    setForceDeleting(false);
     setConfirmDeleteId(null);
 
     if (res.ok) {
-      const msg = `Đã xóa asset ${asset.originalKey} khỏi thư viện Media Pipeline.`;
-      setUploadFeedback({ kind: 'success', message: msg });
-      notify({ kind: 'success', title: 'XÓA ASSET MEDIA', message: msg });
+      const affectedCount = res.data?.affectedSlotIds?.length ?? 0;
+      const pausedCount = res.data?.pausedSlotIds?.length ?? 0;
+      const fallbackCount = res.data?.fallbackPosterSlotIds?.length ?? 0;
+      const extraPolicyMsg =
+        force && affectedCount > 0
+          ? ` · Đã áp dụng chính sách trên ${affectedCount} Hero Slot (tạm dừng: ${pausedCount}, lùi Poster: ${fallbackCount}) & xóa cache Storefront tức thì.`
+          : '';
+      const msg = `Đã ${force ? 'xóa cưỡng bức (Force Delete)' : 'xóa'} asset ${asset.originalKey} khỏi Media Pipeline${extraPolicyMsg}`;
+      setActiveCampaignLock(null);
+      setForceDeleteAcknowledged(false);
+      setUploadFeedback({
+        kind: 'success',
+        isrConfirmed: Boolean(res.data?.invalidateHomeStageCache || force),
+        message: msg,
+      });
+      notify({
+        kind: 'success',
+        title: force ? 'FORCE DELETE THÀNH CÔNG' : 'XÓA ASSET MEDIA',
+        message: msg,
+      });
       if (selectedAssetId === asset.id) {
         setSelectedAssetId(null);
       }
       await loadAssets();
       onRefreshOverview?.();
     } else {
+      const lockDetail = parseActiveCampaignLockError(
+        asset,
+        res.status,
+        res.error,
+      );
+      if (lockDetail && !force) {
+        setActiveCampaignLock(lockDetail);
+        setForceDeleteAcknowledged(false);
+        const lockMsg = `Tài nguyên đang gắn chiến dịch "${lockDetail.campaignName}" (kết thúc: ${formatVnDateTime(lockDetail.endsAt)}). Không thể xóa thường.`;
+        setUploadFeedback({
+          kind: 'error',
+          code: 'ASSET_IN_ACTIVE_CAMPAIGN',
+          message: lockMsg,
+        });
+        notify({
+          kind: 'error',
+          title: 'KHÓA THAM CHIẾU CHIẾN DỊCH (409)',
+          message: lockMsg,
+        });
+        return;
+      }
+
       const msg = res.error?.message || 'Không thể xóa asset Media này.';
       setUploadFeedback({
         kind: 'error',
@@ -506,10 +819,10 @@ export function MediaStudioTab({
       {/* Dual Upload Pipeline Panel */}
       <section className={`rounded-3xl border p-6 ${cardCls}`}>
         <p className={`ledger-eyebrow ${goldTextCls}`}>
-          Dual Media Studio · Kiểm định Magic Bytes + Pixel BoundingBox + Sharp Pipeline
+          Media Studio v9.0 · Video Trailer MP4/WebM (≤ 25MB), Poster Hero, Editorial, UNC &amp; 3D Rack
         </p>
         <h2 className="font-editorial mt-1 flex flex-wrap items-center gap-2.5 text-3xl">
-          <span>Tải lên &amp; Chuẩn hóa ảnh 2:3 Alpha / 3:4 Flat-Lay</span>
+          <span>Tải lên trực tiếp MinIO · Video Hero, Poster, Editorial &amp; Cutout 3D</span>
           <span className="rounded-full border border-[#B08A4A]/35 px-2.5 py-0.5 font-mono text-xs text-[#8A672C] dark:text-[#EBCF8F]">
             <AnimatedTelemetryNumber value={assets.length} /> assets ·{' '}
             <AnimatedTelemetryNumber value={products.length} /> SPU
@@ -523,57 +836,261 @@ export function MediaStudioTab({
             isDark={darkMode}
             label={
               uploading
-                ? 'Đang quét Magic Bytes & Pixel BoundingBox...'
-                : 'Pipeline Sharp WebP Alpha & MinIO sẵn sàng'
+                ? 'Đang tải trực tiếp lên MinIO & kiểm định Magic Bytes...'
+                : 'Pipeline Video MP4/WebM ≤ 25MB, Sharp WebP & MinIO sẵn sàng'
             }
           />
         </div>
         <p className={`mt-1 text-xs ${mutedCls}`}>
-          Hệ thống kiểm tra Magic Bytes thực của tệp (từ chối{' '}
-          <code>400 INVALID_MAGIC_BYTES</code> nếu giả mạo đuôi), tự động quét
-          pixel thực tính <code>boundingBoxJsonb</code>, kiểm tra tỷ lệ 2:3 + nền
-          trong suốt Alpha hoặc căn giữa <code>768×1024</code> cho{' '}
-          <code>TRYON_FLAT_3_4</code>.
+          Hỗ trợ kéo-thả trực tiếp Video ngắn (<code>video/mp4</code>, <code>video/webm</code>, tối đa{' '}
+          <strong>25 MB</strong>), Poster Hero (<code>HERO_POSTER</code>), ảnh Tạp chí Editorial (
+          <code>EDITORIAL_PHOTO</code>), ảnh Ủy nhiệm chi (<code>PAYMENT_ADVICE</code>) và ảnh 2:3 Alpha / 3:4 Flat-Lay.
+          Mọi tệp được kiểm định <code>Magic Bytes</code> và bảo vệ khóa tham chiếu <code>409 ASSET_IN_ACTIVE_CAMPAIGN</code>.
         </p>
 
-        <div className="mt-5 flex flex-wrap items-center gap-3">
-          <select
-            value={assetType}
-            onChange={(e) => setAssetType(e.target.value as MediaAssetType)}
-            aria-label="Chọn chuẩn ảnh đầu ra"
-            className={`rounded-full border px-4 py-2 text-xs font-medium ${inputCls}`}
-          >
-            <option value={MediaAssetType.RACK_CUTOUT_2_3}>
-              RACK_CUTOUT_2_3 (720×1080 WebP Alpha · 3D Rack)
-            </option>
-            <option value={MediaAssetType.TRYON_FLAT_3_4}>
-              TRYON_FLAT_3_4 (768×1024 Flat-Lay · AI Try-On)
-            </option>
-            <option value={MediaAssetType.STUDIO_LAYER_2_3}>
-              STUDIO_LAYER_2_3 (Lớp Mix &amp; Match 2:3 Alpha)
-            </option>
-            <option value={MediaAssetType.LOOKBOOK_PHOTO}>
-              LOOKBOOK_PHOTO (960w / 1600w Editorial)
-            </option>
-          </select>
+        <div className="mt-5 grid gap-4 lg:grid-cols-[minmax(0,360px)_1fr]">
+          <div className="space-y-3">
+            <label className="block text-xs">
+              <span className={`font-medium uppercase tracking-[0.14em] ${goldTextCls}`}>
+                Phân loại tài nguyên Media
+              </span>
+              <select
+                value={assetType}
+                onChange={(e) => setAssetType(e.target.value as MediaAssetType)}
+                aria-label="Chọn loại tài nguyên Media"
+                className={`mt-1.5 w-full rounded-2xl border px-3.5 py-2.5 text-xs font-medium outline-none ${inputCls}`}
+              >
+                <option value={MediaAssetType.HERO_VIDEO}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.HERO_VIDEO]}
+                </option>
+                <option value={MediaAssetType.HERO_POSTER}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.HERO_POSTER]}
+                </option>
+                <option value={MediaAssetType.EDITORIAL_PHOTO}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.EDITORIAL_PHOTO]}
+                </option>
+                <option value={MediaAssetType.PAYMENT_ADVICE}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.PAYMENT_ADVICE]}
+                </option>
+                <option value={MediaAssetType.PROMO_POSTER}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.PROMO_POSTER]}
+                </option>
+                <option value={MediaAssetType.RACK_CUTOUT_2_3}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.RACK_CUTOUT_2_3]}
+                </option>
+                <option value={MediaAssetType.TRYON_FLAT_3_4}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.TRYON_FLAT_3_4]}
+                </option>
+                <option value={MediaAssetType.STUDIO_LAYER_2_3}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.STUDIO_LAYER_2_3]}
+                </option>
+                <option value={MediaAssetType.LOOKBOOK_PHOTO}>
+                  {MEDIA_ASSET_TYPE_LABELS[MediaAssetType.LOOKBOOK_PHOTO]}
+                </option>
+              </select>
+            </label>
 
-          <label
-            className={`cursor-pointer rounded-full px-5 py-2 text-xs uppercase tracking-[0.16em] hover:opacity-90 ${
-              darkMode
-                ? 'bg-[#EBCF8F] text-[#1C1410] font-semibold'
-                : 'bg-[#1C1410] text-[#EBCF8F]'
+            <div className="flex flex-wrap gap-1.5 text-[10.5px]">
+              {[
+                { type: MediaAssetType.HERO_VIDEO, label: 'Video Hero ≤25MB' },
+                { type: MediaAssetType.HERO_POSTER, label: 'Poster Hero' },
+                { type: MediaAssetType.EDITORIAL_PHOTO, label: 'Ảnh Editorial' },
+                { type: MediaAssetType.PAYMENT_ADVICE, label: 'Ủy nhiệm chi UNC' },
+                { type: MediaAssetType.RACK_CUTOUT_2_3, label: 'Cutout 3D' },
+              ].map((preset) => (
+                <button
+                  key={preset.type}
+                  type="button"
+                  onClick={() => setAssetType(preset.type)}
+                  className={`rounded-full border px-2.5 py-1 transition-colors ${
+                    assetType === preset.type
+                      ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                      : 'border-[#B08A4A]/35 hover:border-[#B08A4A]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Drag-and-Drop Direct Upload Dropzone */}
+          <div
+            data-testid="media-dropzone"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragActive(true);
+            }}
+            onDragLeave={() => setIsDragActive(false)}
+            onDrop={(e) => void handleDropFile(e)}
+            className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-5 text-center transition-colors ${
+              isDragActive
+                ? 'border-[#B08A4A] bg-[#B08A4A]/15'
+                : darkMode
+                  ? 'border-[#B08A4A]/35 bg-[#140E0A]/70'
+                  : 'border-[#B08A4A]/40 bg-[#FBF7EF]/75'
             }`}
           >
-            {uploading ? 'Đang kiểm định & xử lý...' : 'Chọn tệp ảnh để tải lên'}
-            <input
-              type="file"
-              accept="image/*,.jpg,.png,.webp"
-              disabled={uploading}
-              onChange={(e) => void handleFileChange(e)}
-              className="hidden"
-            />
-          </label>
+            <p className="text-xs font-semibold">
+              {assetType === MediaAssetType.HERO_VIDEO
+                ? 'Kéo-thả Video Trailer MP4 / WebM (≤ 25 MB) vào đây'
+                : `Kéo-thả tệp ảnh (${assetType}) trực tiếp lên MinIO`}
+            </p>
+            <p className={`mt-1 text-[11px] ${mutedCls}`}>
+              {assetType === MediaAssetType.HERO_VIDEO
+                ? 'Định dạng hỗ trợ: video/mp4, video/webm · Tối đa 25 MB · Tự động kiểm tra Magic Bytes'
+                : 'Định dạng hỗ trợ: JPG, PNG, WebP (hoặc kéo-thả Video MP4/WebM để tự nhận HERO_VIDEO)'}
+            </p>
+            <label
+              className={`mt-3 inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2 text-xs uppercase tracking-[0.16em] hover:opacity-90 ${
+                darkMode
+                  ? 'bg-[#EBCF8F] text-[#1C1410] font-semibold'
+                  : 'bg-[#1C1410] text-[#EBCF8F]'
+              }`}
+            >
+              {uploading
+                ? 'Đang tải lên MinIO...'
+                : assetType === MediaAssetType.HERO_VIDEO
+                  ? 'Chọn tệp Video MP4 / WebM'
+                  : 'Chọn tệp Media để tải lên'}
+              <input
+                type="file"
+                accept={
+                  assetType === MediaAssetType.HERO_VIDEO
+                    ? 'video/mp4,video/webm,.mp4,.webm'
+                    : 'image/*,video/mp4,video/webm,.jpg,.jpeg,.png,.webp,.mp4,.webm'
+                }
+                disabled={uploading}
+                onChange={(e) => void handleFileChange(e)}
+                className="hidden"
+              />
+            </label>
+          </div>
         </div>
+
+        {/* 409 ASSET_IN_ACTIVE_CAMPAIGN Reference Lock & SUPER_ADMIN Force Delete Panel */}
+        {activeCampaignLock ? (
+          <div
+            role="alert"
+            data-testid="media-active-campaign-lock-alert"
+            className={`mt-5 rounded-2xl border-2 p-5 text-xs ${
+              darkMode
+                ? 'border-rose-500/60 bg-rose-950/50 text-rose-100'
+                : 'border-[#8B2E2E]/50 bg-[#FFF5F4] text-[#5B1C1C]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-[#8B2E2E] px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+                  HTTP 409 · ASSET_IN_ACTIVE_CAMPAIGN
+                </span>
+                <strong className="text-sm">
+                  Tài nguyên đang được sử dụng trong chiến dịch đang phát sóng
+                </strong>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveCampaignLock(null);
+                  setForceDeleteAcknowledged(false);
+                }}
+                className="rounded-full border border-current/30 px-2.5 py-0.5 text-[11px] hover:opacity-80"
+              >
+                Đóng cảnh báo
+              </button>
+            </div>
+
+            <div className="mt-3 grid gap-2 rounded-xl border border-current/20 bg-black/5 p-3 sm:grid-cols-3 dark:bg-black/25">
+              <div>
+                <span className="block text-[10px] uppercase opacity-75">
+                  Chiến dịch đang sử dụng
+                </span>
+                <strong className="text-xs">{activeCampaignLock.campaignName}</strong>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase opacity-75">
+                  Thời điểm kết thúc (endsAt · Giờ VN)
+                </span>
+                <strong className="whitespace-nowrap tabular-nums text-xs">
+                  {formatVnDateTime(activeCampaignLock.endsAt)}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase opacity-75">
+                  Hero Slot / Chính sách khi mất video
+                </span>
+                <strong className="font-mono text-[11px]">
+                  {activeCampaignLock.slotIds.length > 0
+                    ? `${activeCampaignLock.slotIds.length} slot`
+                    : 'Đang gắn Hero Stage'}
+                  {activeCampaignLock.policies.length > 0
+                    ? ` · ${activeCampaignLock.policies.join(', ')}`
+                    : ''}
+                </strong>
+              </div>
+            </div>
+
+            <p className="mt-2.5 leading-relaxed">
+              {activeCampaignLock.message} Khi thực hiện xóa cưỡng bức, hệ thống sẽ kích hoạt
+              chính sách <code>on_video_missing_policy</code>:{' '}
+              <code>AUTO_UNPUBLISH_HERO</code> (tự động gỡ Hero chiến dịch về Sân khấu Mặc định)
+              hoặc <code>FALLBACK_TO_POSTER</code> (tự động chuyển sang ảnh Poster tĩnh), đồng thời
+              xóa tức thì bộ nhớ đệm <code>storefront:home-stage*</code> và ghi vết{' '}
+              <code>FORCE_DELETE_ACTIVE_ASSET</code> vào Audit Logs.
+            </p>
+
+            {canForceDelete ? (
+              <div className="mt-4 space-y-2.5 border-t border-current/20 pt-3">
+                <label className="flex items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={forceDeleteAcknowledged}
+                    onChange={(e) => setForceDeleteAcknowledged(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-[#8B2E2E]"
+                  />
+                  <span>
+                    Tôi (<strong>SUPER_ADMIN</strong>) đã hiểu rõ tác động của{' '}
+                    <code>on_video_missing_policy</code> tới Trang chủ Storefront và xác nhận
+                    cưỡng bức xóa asset <code>{activeCampaignLock.assetKey}</code>.
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    data-testid="media-force-delete-btn"
+                    disabled={
+                      !forceDeleteAcknowledged ||
+                      !mfaVerified ||
+                      forceDeleting ||
+                      !selectedAsset
+                    }
+                    onClick={() => {
+                      if (selectedAsset) {
+                        void handleDeleteAsset(selectedAsset, true);
+                      }
+                    }}
+                    className="shrink-0 rounded-full bg-[#8B2E2E] px-4 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {forceDeleting
+                      ? 'Đang cưỡng bức xóa (?force=true)...'
+                      : 'Xóa cưỡng bức (Force Delete + 2FA)'}
+                  </button>
+                  {!mfaVerified ? (
+                    <span className="text-[11px] font-semibold">
+                      Yêu cầu phiên SUPER_ADMIN đã xác thực 2FA (mfaVerified: true).
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <p className="mt-3 rounded-xl border border-current/20 bg-black/5 px-3 py-2 text-[11px] font-medium dark:bg-black/25">
+                Quyền hiện tại không đủ để Xóa cưỡng bức. Chỉ <strong>SUPER_ADMIN + 2FA</strong> mới
+                được phép gửi <code>?force=true</code> khi tài nguyên đang thuộc chiến dịch đang hoạt động.
+              </p>
+            )}
+          </div>
+        ) : null}
 
         {uploadFeedback ? (
           <div
@@ -705,15 +1222,25 @@ export function MediaStudioTab({
                 }}
               />
               {previewUrl ? (
-                <img
-                  src={previewUrl}
-                  alt="Garment cutout calibration canvas"
-                  draggable={false}
-                  className="pointer-events-none h-full w-full object-contain"
-                />
+                isVideoAsset(selectedAsset) ? (
+                  <video
+                    src={previewUrl}
+                    controls
+                    muted
+                    playsInline
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <img
+                    src={previewUrl}
+                    alt="Garment cutout calibration canvas"
+                    draggable={false}
+                    className="pointer-events-none h-full w-full object-contain"
+                  />
+                )
               ) : (
                 <div className="flex h-full items-center justify-center p-6 text-center text-xs text-[#EBCF8F]/70">
-                  Chọn hoặc tải lên 1 ảnh 2:3 để căn chỉnh tọa độ móc treo
+                  Chọn hoặc tải lên 1 ảnh 2:3 hoặc Video Hero để xem trước
                 </div>
               )}
 
@@ -822,20 +1349,35 @@ export function MediaStudioTab({
               </svg>
 
               {previewUrl ? (
-                <div
-                  className="pointer-events-none absolute left-1/2 top-[17.5%] z-10 aspect-[2/3] w-[76%]"
-                  style={{
-                    transformOrigin: `${anchorX * 100}% ${anchorY * 100}%`,
-                    transform: `translate(${-anchorX * 100}%, ${-anchorY * 100}%) rotate(${swayAngleDeg.toFixed(2)}deg)`,
-                  }}
-                >
-                  <img
-                    src={previewUrl}
-                    alt="Xem trước móc treo sào đồng thau"
-                    draggable={false}
-                    className="h-full w-full object-contain drop-shadow-[0_14px_24px_rgba(0,0,0,0.65)]"
-                  />
-                </div>
+                isVideoAsset(selectedAsset) ? (
+                  <div className="flex h-full flex-col items-center justify-center p-5 text-center text-xs text-[#EBCF8F]">
+                    <span className="rounded-full border border-[#EBCF8F]/40 bg-[#B08A4A]/20 px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.14em]">
+                      HERO VIDEO ASSET
+                    </span>
+                    <p className="mt-3 font-mono text-[11px] opacity-90">
+                      {selectedAsset?.mimeType} · {formatBytesVi(selectedAsset?.sizeBytes ?? 0)}
+                    </p>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#EBCF8F]/75">
+                      Video Hero được gắn trong <strong>Chiến dịch &amp; Flash Sale → Dynamic Hero Stage</strong>.
+                      Khi xóa video đang phát sóng sẽ kích hoạt khóa 409 bảo vệ chiến dịch.
+                    </p>
+                  </div>
+                ) : (
+                  <div
+                    className="pointer-events-none absolute left-1/2 top-[17.5%] z-10 aspect-[2/3] w-[76%]"
+                    style={{
+                      transformOrigin: `${anchorX * 100}% ${anchorY * 100}%`,
+                      transform: `translate(${-anchorX * 100}%, ${-anchorY * 100}%) rotate(${swayAngleDeg.toFixed(2)}deg)`,
+                    }}
+                  >
+                    <img
+                      src={previewUrl}
+                      alt="Xem trước móc treo sào đồng thau"
+                      draggable={false}
+                      className="h-full w-full object-contain drop-shadow-[0_14px_24px_rgba(0,0,0,0.65)]"
+                    />
+                  </div>
+                )
               ) : (
                 <div className="flex h-full items-center justify-center p-6 text-center text-xs text-[#EBCF8F]/65">
                   Chọn ảnh 2:3 để xem mô phỏng treo thực tế trên thanh đồng thau
@@ -1129,24 +1671,13 @@ export function MediaStudioTab({
               </div>
             </div>
 
-            {/* Asset Library Picker with RACK_CUTOUT_2_3 Filter */}
+            {/* Asset Library Picker with Multi-Category Filters & Search */}
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className={`ledger-eyebrow ${goldTextCls}`}>
                   Thư viện Media ({visibleAssets.length} / {assets.length})
                 </p>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setLibraryFilter('RACK_ONLY')}
-                    className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
-                      libraryFilter === 'RACK_ONLY'
-                        ? 'bg-[#1C1410] text-[#EBCF8F]'
-                        : 'border border-[#B08A4A]/35'
-                    }`}
-                  >
-                    RACK_CUTOUT_2_3 ({rackAssetsCount})
-                  </button>
+                <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
                     onClick={() => setLibraryFilter('ALL')}
@@ -1158,55 +1689,113 @@ export function MediaStudioTab({
                   >
                     Tất cả ({assets.length})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilter('HERO_MEDIA')}
+                    className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                      libraryFilter === 'HERO_MEDIA'
+                        ? 'bg-[#1C1410] text-[#EBCF8F]'
+                        : 'border border-[#B08A4A]/35'
+                    }`}
+                  >
+                    Hero Video &amp; Poster ({heroMediaCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilter('EDITORIAL_UNC')}
+                    className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                      libraryFilter === 'EDITORIAL_UNC'
+                        ? 'bg-[#1C1410] text-[#EBCF8F]'
+                        : 'border border-[#B08A4A]/35'
+                    }`}
+                  >
+                    Editorial &amp; UNC ({editorialUncCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilter('RACK_ONLY')}
+                    className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                      libraryFilter === 'RACK_ONLY'
+                        ? 'bg-[#1C1410] text-[#EBCF8F]'
+                        : 'border border-[#B08A4A]/35'
+                    }`}
+                  >
+                    RACK_CUTOUT_2_3 ({rackAssetsCount})
+                  </button>
                 </div>
               </div>
 
-              <div className="mt-3 grid max-h-60 gap-2 overflow-y-auto sm:grid-cols-2">
-                {visibleAssets.map((asset) => {
-                  const active = selectedAsset?.id === asset.id;
-                  const thumbUrl = getAssetPreviewUrl(asset);
-                  return (
-                    <button
-                      key={asset.id}
-                      type="button"
-                      onClick={() => selectAssetForCalibration(asset)}
-                      className={`flex items-center gap-2.5 rounded-2xl border p-2.5 text-left text-xs transition-colors ${
-                        active
-                          ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                          : `${subCardCls} hover:border-[#8A672C]`
-                      }`}
-                    >
-                      {thumbUrl ? (
-                        <img
-                          src={thumbUrl}
-                          alt={asset.originalKey}
-                          className="h-12 w-8 shrink-0 rounded-lg bg-[#1C1410]/85 object-contain p-0.5"
-                        />
-                      ) : (
-                        <div className="h-12 w-8 shrink-0 rounded-lg bg-[#1C1410]/15" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
-                          <span className="truncate">{asset.assetType}</span>
-                          <span>
-                            (
-                            {(
-                              asset.spatialMetadata?.hangerAnchorX ?? 0.5
-                            ).toFixed(2)}
-                            ,{' '}
-                            {(
-                              asset.spatialMetadata?.hangerAnchorY ?? 0.06
-                            ).toFixed(2)}
-                            )
-                          </span>
+              <div className="mt-2.5">
+                <input
+                  type="search"
+                  value={librarySearch}
+                  onChange={(e) => setLibrarySearch(e.target.value)}
+                  placeholder="Tìm theo tên file, loại asset (HERO_VIDEO, PAYMENT_ADVICE...) hoặc MIME..."
+                  className={`w-full rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+                />
+              </div>
+
+              <div className="mt-3 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+                <div className="grid gap-2 p-2.5 sm:grid-cols-2">
+                  {assetsPag.paginatedItems.map((asset) => {
+                    const active = selectedAsset?.id === asset.id;
+                    const thumbUrl = getAssetPreviewUrl(asset);
+                    const videoItem = isVideoAsset(asset);
+                    return (
+                      <button
+                        key={asset.id}
+                        type="button"
+                        onClick={() => selectAssetForCalibration(asset)}
+                        className={`flex items-center gap-2.5 rounded-2xl border p-2.5 text-left text-xs transition-colors ${
+                          active
+                            ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                            : `${subCardCls} hover:border-[#8A672C]`
+                        }`}
+                      >
+                        {thumbUrl ? (
+                          videoItem ? (
+                            <div className="flex h-12 w-10 shrink-0 flex-col items-center justify-center rounded-lg bg-[#1C1410] font-mono text-[9px] font-bold text-[#EBCF8F]">
+                              <span>MP4</span>
+                              <span className="opacity-70">▶</span>
+                            </div>
+                          ) : (
+                            <img
+                              src={thumbUrl}
+                              alt={asset.originalKey}
+                              className="h-12 w-8 shrink-0 rounded-lg bg-[#1C1410]/85 object-contain p-0.5"
+                            />
+                          )
+                        ) : (
+                          <div className="h-12 w-8 shrink-0 rounded-lg bg-[#1C1410]/15" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
+                            <span className="truncate">{asset.assetType}</span>
+                            <span className="shrink-0 whitespace-nowrap tabular-nums">
+                              {formatBytesVi(asset.sizeBytes)}
+                            </span>
+                          </div>
+                          <p
+                            className="mt-0.5 truncate font-mono text-[11px] opacity-80"
+                            title={asset.originalKey}
+                          >
+                            {asset.originalKey}
+                          </p>
                         </div>
-                        <p className="mt-0.5 truncate font-mono text-[11px] opacity-80">
-                          {asset.originalKey}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
+                      </button>
+                    );
+                  })}
+                </div>
+                <PaginationBar
+                  page={assetsPag.page}
+                  pageSize={assetsPag.pageSize}
+                  totalItems={assetsPag.totalItems}
+                  onPageChange={assetsPag.setPage}
+                  onPageSizeChange={assetsPag.setPageSize}
+                  pageSizeOptions={assetsPag.pageSizeOptions}
+                  itemLabel="tài nguyên Media"
+                  compact
+                />
               </div>
             </div>
           </div>

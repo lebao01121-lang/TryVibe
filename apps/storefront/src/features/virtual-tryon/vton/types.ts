@@ -1,15 +1,92 @@
+import type {
+  CatalogSuggestionItem,
+  GarmentLayerCategory,
+  LiveVideoProvider,
+  ParseMultilayerRequest,
+  ParseMultilayerResponse,
+  ParsedGarmentLayer,
+  TryOnCapabilitiesDTO,
+  TryOnGarmentCategory,
+  TryOnProviderTier,
+  TryOnStreamAnswer,
+  TryOnStreamHotSwap,
+  TryOnStreamIceCandidate,
+  TryOnStreamOffer,
+  TryOnStreamTokenRequest,
+  TryOnStreamTokenResponse,
+  TryOnVisionSynthesisHints,
+} from '@atelier/contracts';
+
+export type {
+  CatalogSuggestionItem,
+  GarmentLayerCategory,
+  LiveVideoProvider,
+  ParseMultilayerRequest,
+  ParseMultilayerResponse,
+  ParsedGarmentLayer,
+  TryOnCapabilitiesDTO,
+  TryOnStreamAnswer,
+  TryOnStreamHotSwap,
+  TryOnStreamIceCandidate,
+  TryOnStreamOffer,
+  TryOnStreamTokenRequest,
+  TryOnStreamTokenResponse,
+  TryOnVisionSynthesisHints,
+};
+
 export type LightingPresetId = 'morning' | 'atelier' | 'evening';
 
 export type TryOnGarmentSlot = 'upper' | 'lower' | 'onePiece' | 'outerwear';
 
+export type GarmentSleeveStyle = 'short_sleeve' | 'long_sleeve' | 'sleeveless';
+
+export type LiveMirrorEngineSubMode = 'cloud_webrtc';
+
+export interface NormalizedGarmentBounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface ScanPhysicalGarmentRequest {
+  imageBase64: string;
+  hintSlot?: TryOnGarmentSlot;
+}
+
+export interface ScanPhysicalGarmentResponse {
+  garmentRgbaDataUrl: string;
+  garmentStudioDataUrl: string;
+  detectedSlot: TryOnGarmentSlot;
+  sleeveStyle: GarmentSleeveStyle;
+  sharpnessScore: number;
+  coverageRatio: number;
+  garmentBounds: NormalizedGarmentBounds;
+}
+
+export interface ExtractFittedLayerRequest {
+  imageBase64: string;
+  slot: TryOnGarmentSlot;
+}
+
+export interface ExtractFittedLayerResponse {
+  fittedRgbaDataUrl: string;
+  detectedSlot: TryOnGarmentSlot;
+  sleeveStyle: GarmentSleeveStyle;
+  coverageRatio: number;
+  garmentBounds: NormalizedGarmentBounds;
+}
+
 export type TryOnProviderId =
-  | 'local_preview'
+  | 'local_gpu'
+  | 'local_catvton'
   | 'fal'
   | 'fashn'
   | 'catvton'
   | 'hf_gradio'
-  | 'local_gpu'
-  | 'photometric_inpaint'
+  | 'decart_webrtc'
+  | 'remote_stream_vton'
+  | 'cache_hit'
   | (string & {});
 
 export type TryOnSynthesisMode = 'SINGLE' | 'OUTFIT';
@@ -41,6 +118,12 @@ export interface SessionPersonFrame {
   label: string;
   poseLandmarks: NormalizedPoseLandmark[];
   ambientRgb: [number, number, number];
+  /** True only when head, hips, knees (25, 26), and ankles (27, 28) are cleanly captured inside the frame */
+  isFullBodyCaptured: boolean;
+  /** Optional 0–100 scan quality score derived from sharpness, luminance & contrast */
+  qualityScore?: number;
+  /** Optional Vietnamese quality warning when frame was captured under haze / backlight / blur */
+  hazeWarning?: string | null;
   capturedAt: number;
   expiresAt: number;
 }
@@ -64,8 +147,17 @@ export interface TryOnSynthesisGarmentInput {
   productId: string;
   variantId: string;
   slot: TryOnGarmentSlot;
+  garmentCategory?: TryOnGarmentCategory;
   name: string;
   garmentImageUrl: string;
+  /** Optional transparent RGBA cutout DataURL for instant 30–60 FPS local mesh deformation */
+  garmentRgbaDataUrl?: string;
+  /** Optional 768x1024 #FFFFFF studio sheet DataURL for CatVTON diffusion conditioning */
+  garmentStudioDataUrl?: string;
+  /** Optional detected sleeve cut for articulated arm mesh */
+  sleeveStyle?: GarmentSleeveStyle;
+  /** Optional tight normalized [0..1] alpha bounds */
+  garmentBounds?: NormalizedGarmentBounds;
   colorHex: string;
   colorName: string;
 }
@@ -84,6 +176,7 @@ export interface TryOnSynthesisResult {
   cacheHit: boolean;
   provider: TryOnProviderId;
   providerBadge: string;
+  activeTier?: TryOnProviderTier;
   resultDataUrl: string;
   latencyMs: number;
   cleanCollarApplied: boolean;
@@ -91,23 +184,6 @@ export interface TryOnSynthesisResult {
   expiresInSeconds?: number;
   quotaRemaining?: number;
   stepTotal?: number;
-}
-
-export interface GarmentAnchors {
-  leftShoulderX: number;
-  rightShoulderX: number;
-  collarTopY: number;
-  collarBottomY: number;
-  shoulderCapY?: number;
-  waistY: number;
-  hemY: number;
-}
-
-export interface PreparedGarmentAsset {
-  canvas: HTMLCanvasElement;
-  anchors: GarmentAnchors;
-  cleanCollarApplied: boolean;
-  cleanDataUrl: string;
 }
 
 export interface LightingPresetMeta {
@@ -154,7 +230,11 @@ export interface SynthesizeTryOnParams {
   personFrame: SessionPersonFrame;
   garments: TryOnSynthesisGarmentInput[];
   lightingPreset: LightingPresetId;
+  privacyConsent: boolean;
+  garmentCategory?: TryOnGarmentCategory;
+  requiresFullBodyFraming?: boolean;
   mode?: TryOnSynthesisMode;
+  visionHints?: TryOnVisionSynthesisHints;
   onStageChange?: (stageIndex: number) => void;
   onProgress?: (update: TryOnSynthesisProgress) => void;
   signal?: AbortSignal;
@@ -165,22 +245,23 @@ export interface BffTryOnSynthesizeResponse {
   jobId?: string | null;
   sessionId?: string | null;
   status: string;
+  activeTier?: TryOnProviderTier | null;
   provider?: TryOnProviderId | null;
   providerUsed?: TryOnProviderId | null;
   providerBadge?: string | null;
   providerDisplayBadge?: string | null;
-  stage2Ready?: boolean;
-  supportedProviders?: TryOnProviderId[];
   cacheHit?: boolean;
   cacheKey?: string;
   progressPct?: number;
   stageLabel?: string | null;
   stepCurrent?: number;
   stepTotal?: number;
+  retentionSeconds?: number;
   privacyTtlSeconds?: number;
   expiresAt?: string | null;
   expiresInSeconds?: number;
   quotaRemaining?: number;
+  sanitizedMinioPresignedUrl?: string | null;
   resultUrl?: string | null;
   resultImageUrl?: string | null;
   errorCode?: string | null;
@@ -189,6 +270,33 @@ export interface BffTryOnSynthesizeResponse {
 
 export type BffTryOnJobStatusResponse = BffTryOnSynthesizeResponse;
 
+export const LIGHTING_PRESET_CSS_FILTER: Record<LightingPresetId, string> = {
+  morning: 'brightness(1.06) contrast(1.02) saturate(1.06) sepia(0.05)',
+  atelier: 'brightness(1) contrast(1.02) saturate(1.01)',
+  evening: 'brightness(0.92) contrast(1.08) saturate(1.08) sepia(0.14)',
+};
+
+export type TryOnCapabilitiesState = TryOnCapabilitiesDTO;
+
+export interface TryOnDragGarmentPayload {
+  productId: string;
+  variantId?: string;
+  skuId?: string;
+  slug?: string;
+  name: string;
+  imageUrl: string;
+  garmentRgbaDataUrl?: string;
+  garmentStudioDataUrl?: string;
+  sleeveStyle?: GarmentSleeveStyle;
+  garmentBounds?: NormalizedGarmentBounds;
+  colorName?: string;
+  colorHex?: string;
+  priceVnd?: number;
+  slot?: TryOnGarmentSlot;
+  garmentCategory?: TryOnGarmentCategory;
+}
+
 export const TRYON_FRAME_WIDTH = 768 as const;
 export const TRYON_FRAME_HEIGHT = 1024 as const;
 export const TRYON_SESSION_TTL_MS = 15 * 60 * 1000;
+export const TRYON_STREAM_MAX_SECONDS_LOCAL = 40 as const;

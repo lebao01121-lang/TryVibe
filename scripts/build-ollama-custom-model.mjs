@@ -20,7 +20,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 const DEFAULT_MODEL = 'atelier-copilot:v1';
-const DEFAULT_BASE_ROLLBACK_MODEL = 'qwen2.5:3b';
+const DEFAULT_BASE_ROLLBACK_MODEL = 'qwen3.5:4b';
 const DEFAULT_MODELFILE = path.join(
   REPO_ROOT,
   'ml',
@@ -242,6 +242,7 @@ async function runVietnameseSmokeTest(modelName, baseUrl) {
       body: JSON.stringify({
         model: modelName,
         stream: false,
+        think: false,
         keep_alive: '5m',
         options: {
           temperature: 0.1,

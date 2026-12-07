@@ -1,6 +1,7 @@
 'use client';
 
 import { useGSAP } from '@gsap/react';
+import Link from 'next/link';
 import {
   useCallback,
   useEffect,
@@ -10,9 +11,11 @@ import {
   type CSSProperties,
 } from 'react';
 import { useMotionState, usePrefersReducedMotion } from '@atelier/motion-kit';
+import { FORMAT_VND } from '@/lib/catalog-data';
 import { ensureGsapRegistered, gsap } from '@/lib/gsap-setup';
 import { useAdaptivePerformance } from '@/lib/performance/AdaptivePerformanceProvider';
 import {
+  isHydratedSeasonSceneUsable,
   renderPhotometricSceneToCanvas,
   type HydratedSeasonScene,
   type MaterialOpticalProfile,
@@ -59,116 +62,21 @@ export interface SeasonWearableSlotView {
   variants: SeasonWearableVariantView[];
 }
 
-export const SEASONS_VITRINE_BASE = '/images/seasons-vitrine';
-const LEGACY_LOOKBOOK_SEGMENT = ['seasons', 'lookbook'].join('-');
-const LEGACY_LOOKBOOK_PREFIX = `/${LEGACY_LOOKBOOK_SEGMENT}/`;
-export const FALLBACK_DEFAULT_LOOKBOOK_URL = `${SEASONS_VITRINE_BASE}/lookbooks/xuan-tam-xuan-base.webp`;
-
-const LEGACY_VI_COLOR_KEY_MAP: Record<string, string> = {
-  'kem-nga': 'ivory',
-  'den-tuyen': 'jet-black',
-  'do-ruou-vang': 'wine-red',
-  'xanh-reu': 'sage-green',
-  'nau-cacao': 'espresso',
-};
-
-export function getSeasonLookbookFallbackUrl(seasonSlug: string): string {
-  const safeSlug = (seasonSlug || 'xuan-tam-xuan').trim().toLowerCase();
-  return `${SEASONS_VITRINE_BASE}/lookbooks/${safeSlug}-base.webp`;
-}
-
-export function getSeasonMaskFallbackUrl(
-  seasonSlug: string,
-  slotKey: string,
-): string {
-  const safeSlug = (seasonSlug || 'xuan-tam-xuan').trim().toLowerCase();
-  const safeSlot = (slotKey || 'top').trim().toLowerCase();
-  return `${SEASONS_VITRINE_BASE}/masks/${safeSlug}-mask-${safeSlot}.png`;
-}
-
-export function getVariantDefaultFallbackUrl(productSlug: string): string {
-  const safeSlug = (
-    productSlug || 'ao-so-mi-lua-to-tam-tam-xuan'
-  )
-    .trim()
-    .toLowerCase();
-  return `${SEASONS_VITRINE_BASE}/variants/${safeSlug}-default.webp`;
-}
-
-const VERIFIED_MACRO_COLORS_BY_SHEEN: Record<string, ReadonlySet<string>> = {
-  silk: new Set(['ivory', 'jet-black', 'wine-red', 'sage-green', 'champagne']),
-  linen: new Set(['ivory', 'sage-green', 'espresso', 'sand', 'jet-black']),
-  tweed: new Set(['ivory', 'espresso', 'jet-black', 'charcoal', 'wine-red']),
-  leather: new Set(['champagne', 'jet-black', 'wine-red', 'espresso']),
-};
-
-export function getMacroFallbackUrl(sheen?: string, colorKey?: string): string {
-  const normalizedSheen =
-    sheen === 'linen' || sheen === 'tweed' || sheen === 'leather' || sheen === 'silk'
-      ? sheen
-      : 'silk';
-  const rawColor = (colorKey || '').trim().toLowerCase();
-  const mappedColor = LEGACY_VI_COLOR_KEY_MAP[rawColor] ?? rawColor;
-  const defaultColorBySheen: Record<string, string> = {
-    silk: 'ivory',
-    linen: 'sand',
-    tweed: 'ivory',
-    leather: 'espresso',
-  };
-  const validColors = VERIFIED_MACRO_COLORS_BY_SHEEN[normalizedSheen];
-  const finalColor =
-    mappedColor && validColors?.has(mappedColor)
-      ? mappedColor
-      : defaultColorBySheen[normalizedSheen] || 'ivory';
-  return `${SEASONS_VITRINE_BASE}/macros/${normalizedSheen}-${finalColor}.webp`;
-}
-
-export function getOccasionMacroFallbackUrl(sheen?: string): string {
-  if (sheen === 'linen') return '/occasion-macro/organic-linen.webp';
-  if (sheen === 'tweed') return '/occasion-macro/artisan-tweed.webp';
-  if (sheen === 'leather') return '/occasion-macro/silk-satin-champagne.webp';
-  return '/occasion-macro/silk-pearl-cuff.webp';
-}
-
-export function resolveSeasonsVitrineUrl(
+export function sanitizeSeasonMediaUrl(
   rawUrl: string | null | undefined,
-  fallbackUrl: string,
+  fallbackUrl = '',
 ): string {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!trimmed) return fallbackUrl;
-
-  if (!trimmed.startsWith(LEGACY_LOOKBOOK_PREFIX)) {
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/bff/') ||
+    trimmed.startsWith('/api/') ||
+    trimmed.startsWith('data:image/')
+  ) {
     return trimmed;
   }
-
-  const rel = trimmed.slice(LEGACY_LOOKBOOK_PREFIX.length);
-
-  if (rel.startsWith('macros/')) {
-    let filename = rel.slice('macros/'.length);
-    for (const [viKey, enKey] of Object.entries(LEGACY_VI_COLOR_KEY_MAP)) {
-      filename = filename.replace(`-${viKey}.webp`, `-${enKey}.webp`);
-    }
-    return `${SEASONS_VITRINE_BASE}/macros/${filename}`;
-  }
-
-  if (rel.startsWith('variants/')) {
-    let filename = rel.slice('variants/'.length);
-    for (const [viKey, enKey] of Object.entries(LEGACY_VI_COLOR_KEY_MAP)) {
-      filename = filename.replace(`-${viKey}.webp`, `-${enKey}.webp`);
-    }
-    return `${SEASONS_VITRINE_BASE}/variants/${filename}`;
-  }
-
-  const baseMatch = /^([^/]+)\/base\.webp$/i.exec(rel);
-  if (baseMatch?.[1]) {
-    return `${SEASONS_VITRINE_BASE}/lookbooks/${baseMatch[1]}-base.webp`;
-  }
-
-  const maskMatch = /^([^/]+)\/mask-([^/]+)\.png$/i.exec(rel);
-  if (maskMatch?.[1] && maskMatch[2]) {
-    return `${SEASONS_VITRINE_BASE}/masks/${maskMatch[1]}-mask-${maskMatch[2]}.png`;
-  }
-
   return fallbackUrl;
 }
 
@@ -218,6 +126,15 @@ export interface InteractiveAiLookbookStageProps {
     slot: SeasonWearableSlotView,
     variant: SeasonWearableVariantView,
   ) => void;
+  onAddSlotToCart?: (
+    slot: SeasonWearableSlotView,
+    variant: SeasonWearableVariantView,
+  ) => void;
+  onTryOnSlot?: (
+    slot: SeasonWearableSlotView,
+    variant: SeasonWearableVariantView,
+  ) => void;
+  addingSlotKey?: WearableSlotKey | null;
   onOpenSetTryOn: () => void;
 }
 
@@ -436,6 +353,9 @@ export function InteractiveAiLookbookStage({
   onHoverSlot,
   onTogglePopover,
   onSelectSlotVariant,
+  onAddSlotToCart,
+  onTryOnSlot,
+  addingSlotKey = null,
   onOpenSetTryOn,
 }: InteractiveAiLookbookStageProps) {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
@@ -461,47 +381,26 @@ export function InteractiveAiLookbookStage({
     };
   }, []);
 
-  const localBaseFallbackUrl = getSeasonLookbookFallbackUrl(season.slug);
-  const resolvedBaseUrl = resolveSeasonsVitrineUrl(
-    season.baseEditorialImageUrl,
-    localBaseFallbackUrl,
-  );
+  const resolvedBaseUrl = sanitizeSeasonMediaUrl(season.baseEditorialImageUrl);
 
-  const baseImgCandidates = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          [resolvedBaseUrl, localBaseFallbackUrl, FALLBACK_DEFAULT_LOOKBOOK_URL].filter(
-            (u) => u.length > 0,
-          ),
-        ),
-      ),
-    [localBaseFallbackUrl, resolvedBaseUrl],
-  );
-
-  const [baseImgAttemptIdx, setBaseImgAttemptIdx] = useState<number>(0);
+  const [baseImgFailed, setBaseImgFailed] = useState<boolean>(false);
 
   useEffect(() => {
-    setBaseImgAttemptIdx(0);
+    setBaseImgFailed(false);
   }, [resolvedBaseUrl, season.slug]);
 
-  const activeFallbackImgSrc =
-    baseImgCandidates[
-      Math.min(baseImgAttemptIdx, Math.max(0, baseImgCandidates.length - 1))
-    ] ?? FALLBACK_DEFAULT_LOOKBOOK_URL;
+  const activeFallbackImgSrc = !baseImgFailed ? resolvedBaseUrl : '';
 
-  const advanceFallbackImg = useCallback(() => {
-    setBaseImgAttemptIdx((prev) =>
-      prev + 1 < baseImgCandidates.length ? prev + 1 : prev,
-    );
-  }, [baseImgCandidates.length]);
+  const markBaseImgFailed = useCallback(() => {
+    setBaseImgFailed(true);
+  }, []);
 
   useEffect(() => {
     const img = fallbackImgRef.current;
     if (img && img.complete && img.naturalWidth === 0) {
-      advanceFallbackImg();
+      markBaseImgFailed();
     }
-  }, [activeFallbackImgSrc, advanceFallbackImg]);
+  }, [activeFallbackImgSrc, markBaseImgFailed]);
 
   const [hydratedScene, setHydratedScene] = useState<HydratedSeasonScene | null>(
     () => cache.getCached(season.slug),
@@ -514,44 +413,51 @@ export function InteractiveAiLookbookStage({
   // Hydrate base photograph & all slot masks for active season into PhotometricLookbookCache
   useEffect(() => {
     let cancelled = false;
+    if (!resolvedBaseUrl) {
+      setHydratedScene(null);
+      return;
+    }
     const cached = cache.getCached(season.slug);
     if (
-      cached &&
-      (cached.baseUrl === resolvedBaseUrl || cached.baseUrl === localBaseFallbackUrl)
+      isHydratedSeasonSceneUsable(cached) &&
+      cached.baseUrl === resolvedBaseUrl
     ) {
       setHydratedScene(cached);
       return;
     }
 
-    const maskInputs = season.wearableSlots.map((slot) => ({
-      slotKey: slot.slotKey,
-      garmentRegionMask: resolveSeasonsVitrineUrl(
-        slot.garmentRegionMask,
-        getSeasonMaskFallbackUrl(season.slug, slot.slotKey),
-      ),
-      materialOpticalProfile: slot.materialOpticalProfile,
-    }));
+    // Clear stale or disposed scene reference immediately (e.g. StrictMode remount / chapter prune)
+    setHydratedScene((prev) =>
+      isHydratedSeasonSceneUsable(prev) && prev.seasonSlug === season.slug
+        ? prev
+        : null,
+    );
 
-    const hydrateWithLocalFallback = async () => {
-      let scene = await cache.hydrateSeason(season.slug, resolvedBaseUrl, maskInputs);
-      if (!scene && resolvedBaseUrl !== localBaseFallbackUrl) {
-        scene = await cache.hydrateSeason(
-          season.slug,
-          localBaseFallbackUrl,
-          maskInputs,
-        );
-      }
-      if (!cancelled && scene) {
+    const maskInputs = season.wearableSlots
+      .map((slot) => ({
+        slotKey: slot.slotKey,
+        garmentRegionMask: sanitizeSeasonMediaUrl(slot.garmentRegionMask),
+        materialOpticalProfile: slot.materialOpticalProfile,
+      }))
+      .filter((entry) => entry.garmentRegionMask.length > 0);
+
+    const hydrateLiveScene = async () => {
+      const scene = await cache.hydrateSeason(
+        season.slug,
+        resolvedBaseUrl,
+        maskInputs,
+      );
+      if (!cancelled && isHydratedSeasonSceneUsable(scene)) {
         setHydratedScene(scene);
       }
     };
 
-    void hydrateWithLocalFallback();
+    void hydrateLiveScene();
 
     return () => {
       cancelled = true;
     };
-  }, [cache, localBaseFallbackUrl, resolvedBaseUrl, season.slug, season.wearableSlots]);
+  }, [cache, resolvedBaseUrl, season.slug, season.wearableSlots]);
 
   // Compute mathematically separated, non-overlapping hotspot pin positions across the 4:5 stage
   const resolvedPinLayouts = useMemo(
@@ -596,7 +502,7 @@ export function InteractiveAiLookbookStage({
     const canvas = canvasRef.current;
     if (
       !canvas ||
-      !hydratedScene ||
+      !isHydratedSeasonSceneUsable(hydratedScene) ||
       hydratedScene.seasonSlug !== season.slug ||
       (typeof document !== 'undefined' && document.hidden)
     ) {
@@ -633,16 +539,13 @@ export function InteractiveAiLookbookStage({
   // Safely preload distinct server-cached AI restyle image before crossfading (guarantees 0 brokenImgs)
   useEffect(() => {
     const resolvedServerUrl = serverSceneUrl
-      ? resolveSeasonsVitrineUrl(serverSceneUrl, '')
+      ? sanitizeSeasonMediaUrl(serverSceneUrl, '')
       : '';
     if (!resolvedServerUrl || !hasAnyCustomColor) {
       setVerifiedServerOverlayUrl(null);
       return;
     }
-    if (
-      resolvedServerUrl === resolvedBaseUrl ||
-      resolvedServerUrl === localBaseFallbackUrl
-    ) {
+    if (resolvedServerUrl === resolvedBaseUrl) {
       setVerifiedServerOverlayUrl(null);
       return;
     }
@@ -671,7 +574,7 @@ export function InteractiveAiLookbookStage({
     return () => {
       cancelled = true;
     };
-  }, [hasAnyCustomColor, localBaseFallbackUrl, resolvedBaseUrl, serverSceneUrl]);
+  }, [hasAnyCustomColor, resolvedBaseUrl, serverSceneUrl]);
 
   // Trigger 0.48s AiOpticalScanBeam on masked garment color selection (auto-skipped for empty accessory masks)
   useEffect(() => {
@@ -878,17 +781,18 @@ export function InteractiveAiLookbookStage({
     // Pixel-aware clamp guarantees zero clipping outside left/right/top/bottom stage bounds
     // and keeps clear vertical headroom above the bottom-right Try-On AI CTA pill.
     const desiredLeft = placeLeft
-      ? `calc(${xPercent.toFixed(2)}% - 244px)`
+      ? `calc(${xPercent.toFixed(2)}% - 274px)`
       : `calc(${xPercent.toFixed(2)}% + 18px)`;
 
     return {
-      left: `max(10px, min(${desiredLeft}, calc(100% - 236px)))`,
-      top: `max(12px, min(calc(${yPercent.toFixed(2)}% - 64px), calc(100% - 224px)))`,
+      left: `max(10px, min(${desiredLeft}, calc(100% - 270px)))`,
+      top: `max(12px, min(calc(${yPercent.toFixed(2)}% - 72px), calc(100% - 268px)))`,
     };
   }, [activePopoverSlot, resolvedPinLayouts]);
 
   const sceneReady =
-    hydratedScene !== null && hydratedScene.seasonSlug === season.slug;
+    isHydratedSeasonSceneUsable(hydratedScene) &&
+    hydratedScene.seasonSlug === season.slug;
 
   return (
     <div
@@ -901,17 +805,28 @@ export function InteractiveAiLookbookStage({
       data-restyle-server-url={verifiedServerOverlayUrl ?? ''}
     >
       <div ref={curtainLayerRef} className={styles.aiStageCurtain}>
-        {/* Instant editorial base fallback visible only until canvas finishes pixel hydration */}
+        {/* Instant editorial base image visible until canvas finishes pixel hydration */}
         {!sceneReady ? (
-          <img
-            ref={fallbackImgRef}
-            src={activeFallbackImgSrc}
-            alt={`${season.name} — ${season.materialHeadline}`}
-            className={styles.aiFallbackImg}
-            loading="eager"
-            decoding="async"
-            onError={advanceFallbackImg}
-          />
+          activeFallbackImgSrc ? (
+            <img
+              ref={fallbackImgRef}
+              src={activeFallbackImgSrc}
+              alt={`${season.name} — ${season.materialHeadline}`}
+              className={styles.aiFallbackImg}
+              loading="eager"
+              decoding="async"
+              onError={markBaseImgFailed}
+            />
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#F4EBDA] via-[#EFE5D2] to-[#E6D7BC] px-6 text-center">
+              <span className="font-editorial text-5xl font-light tracking-[0.22em] text-[#8A672C]/75">
+                T&amp;V
+              </span>
+              <span className="mt-2 text-[10px] uppercase tracking-[0.26em] text-[#7A6A5B]">
+                {season.name}
+              </span>
+            </div>
+          )
         ) : null}
 
         {/* Primary HiDPI Photometric Multi-Layer Recoloring Canvas */}
@@ -1011,81 +926,153 @@ export function InteractiveAiLookbookStage({
           );
         })}
 
-        {/* Floating AiContextSwatchPopover anchored beside active garment hotspot */}
-        {activePopoverSlot ? (
-          <div
-            data-testid="season-swatch-popover"
-            data-slot-key={activePopoverSlot.slotKey}
-            role="dialog"
-            aria-label={`Chọn màu AI cho ${activePopoverSlot.productName}`}
-            className={styles.swatchPopover}
-            style={popoverAnchorStyle}
-          >
-            <div className={styles.swatchPopoverHead}>
-              <div className={styles.swatchPopoverTitles}>
-                <p className={styles.swatchPopoverName}>
-                  {activePopoverSlot.productName}
-                </p>
-                <p className={styles.swatchPopoverSub}>
-                  {!activePopoverHasMask
-                    ? 'Phối phụ kiện đồng bộ · Chọn sắc độ'
-                    : scanActiveKey > 0 || isRestylingServer
-                      ? 'Đang đổi ngữ cảnh AI'
-                      : 'Đang đổi ngữ cảnh AI · Chọn sắc độ vải'}
-                </p>
-              </div>
-              <button
-                type="button"
-                className={styles.swatchPopoverClose}
-                aria-label="Đóng bảng màu"
-                onClick={() => onTogglePopover(null)}
-              >
-                ×
-              </button>
-            </div>
-
-            <div className={styles.swatchPopoverGrid}>
-              {activePopoverSlot.variants.map((variant) => {
-                const activeColorKey =
-                  selectedColorBySlot[activePopoverSlot.slotKey] ??
-                  activePopoverSlot.variants[0]?.colorKey;
-                const isSelected = variant.colorKey === activeColorKey;
-                return (
-                  <button
-                    key={variant.colorKey}
-                    type="button"
-                    data-testid={`season-popover-swatch-${activePopoverSlot.slotKey.toLowerCase()}-${variant.colorKey}`}
-                    data-color-hex={variant.colorHex}
-                    data-color-key={variant.colorKey}
-                    aria-pressed={isSelected}
-                    aria-label={`${variant.colorName} (${variant.colorHex})`}
-                    title={variant.colorName}
-                    className={`${styles.popoverSwatchBtn} ${
-                      isSelected ? styles.popoverSwatchBtnActive : ''
-                    }`}
-                    onClick={() => onSelectSlotVariant(activePopoverSlot, variant)}
-                  >
-                    <span
-                      className={styles.popoverSwatchCircle}
-                      style={{ backgroundColor: variant.colorHex }}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            <p className={styles.swatchPopoverColorLabel}>
-              {(
+        {/* Floating Shoppable Hotspot & AI Context Swatch Popover */}
+        {activePopoverSlot
+          ? (() => {
+              const activeColorKey =
+                selectedColorBySlot[activePopoverSlot.slotKey] ??
+                activePopoverSlot.defaultColorKey ??
+                activePopoverSlot.variants[0]?.colorKey;
+              const activePopoverVariant =
                 activePopoverSlot.variants.find(
-                  (v) =>
-                    v.colorKey ===
-                    (selectedColorBySlot[activePopoverSlot.slotKey] ??
-                      activePopoverSlot.variants[0]?.colorKey),
-                ) ?? activePopoverSlot.variants[0]
-              )?.colorName ?? ''}
-            </p>
-          </div>
-        ) : null}
+                  (v) => v.colorKey === activeColorKey,
+                ) ?? activePopoverSlot.variants[0];
+              const thumbUrl =
+                activePopoverVariant?.studioCutoutUrl ||
+                activePopoverSlot.fallbackImageUrl ||
+                '';
+              const isAddingThis = addingSlotKey === activePopoverSlot.slotKey;
+
+              return (
+                <div
+                  data-testid="season-swatch-popover"
+                  data-slot-key={activePopoverSlot.slotKey}
+                  role="dialog"
+                  aria-label={`Thông tin & chọn màu ${activePopoverSlot.productName}`}
+                  className={styles.swatchPopover}
+                  style={popoverAnchorStyle}
+                >
+                  <div className={styles.swatchPopoverHead}>
+                    <div className={styles.popoverProductRow}>
+                      <Link
+                        href={`/san-pham/${encodeURIComponent(activePopoverSlot.productSlug)}`}
+                        className={styles.popoverThumbLink}
+                      >
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt={activePopoverSlot.productName}
+                            className={styles.popoverThumbImg}
+                          />
+                        ) : (
+                          <span className="flex h-full w-full items-center justify-center bg-[#F4EBDA] font-editorial text-xs text-[#8A672C]">
+                            T&amp;V
+                          </span>
+                        )}
+                      </Link>
+                      <div className={styles.swatchPopoverTitles}>
+                        <Link
+                          href={`/san-pham/${encodeURIComponent(activePopoverSlot.productSlug)}`}
+                          className={styles.swatchPopoverName}
+                        >
+                          {activePopoverSlot.productName}
+                        </Link>
+                        <p className={styles.popoverPrice}>
+                          {FORMAT_VND(activePopoverSlot.basePriceVnd)}
+                        </p>
+                        <p className={styles.swatchPopoverSub}>
+                          {!activePopoverHasMask
+                            ? 'Phối đồng bộ Atelier'
+                            : scanActiveKey > 0 || isRestylingServer
+                              ? 'Đang đổi ngữ cảnh AI'
+                              : 'Chọn sắc độ vải'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={styles.swatchPopoverClose}
+                      aria-label="Đóng thẻ sản phẩm"
+                      onClick={() => onTogglePopover(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  {activePopoverSlot.variants.length > 0 ? (
+                    <>
+                      <div className={styles.swatchPopoverGrid}>
+                        {activePopoverSlot.variants.map((variant) => {
+                          const isSelected =
+                            variant.colorKey === activePopoverVariant?.colorKey;
+                          return (
+                            <button
+                              key={variant.colorKey}
+                              type="button"
+                              data-testid={`season-popover-swatch-${activePopoverSlot.slotKey.toLowerCase()}-${variant.colorKey}`}
+                              data-color-hex={variant.colorHex}
+                              data-color-key={variant.colorKey}
+                              aria-pressed={isSelected}
+                              aria-label={`${variant.colorName} (${variant.colorHex})`}
+                              title={variant.colorName}
+                              className={`${styles.popoverSwatchBtn} ${
+                                isSelected ? styles.popoverSwatchBtnActive : ''
+                              }`}
+                              onClick={() =>
+                                onSelectSlotVariant(activePopoverSlot, variant)
+                              }
+                            >
+                              <span
+                                className={styles.popoverSwatchCircle}
+                                style={{ backgroundColor: variant.colorHex }}
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <p className={styles.swatchPopoverColorLabel}>
+                        {activePopoverVariant?.colorName ?? ''}
+                      </p>
+                    </>
+                  ) : null}
+
+                  {activePopoverVariant ? (
+                    <div className={styles.popoverCtaRow}>
+                      {onAddSlotToCart ? (
+                        <button
+                          type="button"
+                          disabled={isAddingThis}
+                          data-testid="hotspot-popover-add-to-cart"
+                          className={styles.popoverAddCartBtn}
+                          onClick={() =>
+                            onAddSlotToCart(
+                              activePopoverSlot,
+                              activePopoverVariant,
+                            )
+                          }
+                        >
+                          {isAddingThis ? 'Đang thêm...' : 'Thêm vào giỏ'}
+                        </button>
+                      ) : null}
+                      {onTryOnSlot ? (
+                        <button
+                          type="button"
+                          data-testid="hotspot-popover-tryon"
+                          className={styles.popoverTryOnBtn}
+                          onClick={() =>
+                            onTryOnSlot(activePopoverSlot, activePopoverVariant)
+                          }
+                        >
+                          ✦ Thử đồ AI
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })()
+          : null}
 
         {/* Bottom-right Espresso CTA Pill: ✦ Ướm thử set này AI */}
         <button

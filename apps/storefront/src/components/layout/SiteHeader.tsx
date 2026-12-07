@@ -19,10 +19,16 @@ import {
   subscribeSession,
 } from '@/lib/api-client';
 import {
+  getCurrentReturnPath,
+  purgeLegacyGuestCartStorage,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import {
   onCartUpdated,
   onRefreshCartCount,
   openQuickBagDrawer,
 } from '@/lib/storefront-actions';
+import { AnnouncementBar } from './AnnouncementBar';
 import {
   DiagonalSlashSvg,
   type NavJourneyVisualState,
@@ -53,7 +59,7 @@ const NAV_JOURNEY_ITEMS: readonly NavJourneyItem[] = [
   { id: 'occasion', href: '/#occasion', label: 'Theo dịp', stepText: '02/06' },
   { id: 'build', href: '/#build', label: 'Phối đồ', stepText: '03/06' },
   { id: 'seasons', href: '/#seasons', label: 'Lịch BST', stepText: '04/06' },
-  { id: 'atelier', href: '/#atelier', label: 'Xưởng may', stepText: '05/06' },
+  { id: 'atelier', href: '/#atelier', label: 'Ưu đãi', stepText: '05/06' },
   { id: 'contact', href: '/#contact', label: 'Cửa hàng', stepText: '06/06' },
 ] as const;
 
@@ -101,7 +107,7 @@ function easeJourneyIntraProgress(t: number): number {
 
 export function SiteHeader({
   brandName = 'TryVibe',
-  brandSub = 'Fashion Atelier',
+  brandSub = 'Fashion Store',
 }: SiteHeaderProps) {
   const pathname = usePathname();
   const lenis = useLenis();
@@ -122,23 +128,41 @@ export function SiteHeader({
   const journeySyncRef = useRef<(() => void) | null>(null);
 
   const loadCartCount = useCallback(async () => {
+    const session = getStoredSession();
+    if (!session?.accessToken) {
+      purgeLegacyGuestCartStorage();
+      setCartQty(0);
+      return;
+    }
     const res = await apiFetch<CartDto>('/bff/v1/storefront/cart', {
       skipAuthRefresh: true,
       timeoutMs: 4000,
     });
     if (res.ok && res.data && typeof res.data.totalQty === 'number') {
       setCartQty(res.data.totalQty);
+    } else if (res.status === 401) {
+      setCartQty(0);
     }
   }, []);
 
   useEffect(() => {
     const syncUser = () => {
-      setUser(getStoredSession()?.user ?? null);
+      const session = getStoredSession();
+      setUser(session?.user ?? null);
+      if (!session?.accessToken) {
+        purgeLegacyGuestCartStorage();
+        setCartQty(0);
+        return;
+      }
       void loadCartCount();
     };
     syncUser();
     const unsubSession = subscribeSession(syncUser);
     const unsubCart = onCartUpdated((cart) => {
+      if (!getStoredSession()?.accessToken) {
+        setCartQty(0);
+        return;
+      }
       if (cart && typeof cart.totalQty === 'number') {
         setCartQty(cart.totalQty);
       } else {
@@ -593,6 +617,7 @@ export function SiteHeader({
 
   return (
     <>
+      <AnnouncementBar />
       <header
         className={`nav ${isLight ? 'is-light' : ''} ${isScrolledDark ? styles.navScrolledDark : ''}`}
       >
@@ -677,6 +702,22 @@ export function SiteHeader({
           </button>
 
           <Link
+            href="/cam-hung"
+            data-testid="header-editorial-link"
+            className="hidden text-[11px] uppercase tracking-[0.16em] opacity-85 hover:opacity-100 xl:inline-block"
+          >
+            Cảm hứng
+          </Link>
+
+          <Link
+            href="/khuyen-mai"
+            data-testid="header-promo-link"
+            className="hidden text-[11px] uppercase tracking-[0.16em] text-[#B08A4A] opacity-90 hover:opacity-100 lg:inline-block"
+          >
+            Khuyến mãi
+          </Link>
+
+          <Link
             href={user ? '/tai-khoan' : '/dang-nhap'}
             className="hidden text-[11px] uppercase tracking-[0.16em] opacity-85 hover:opacity-100 sm:inline-block"
           >
@@ -685,13 +726,23 @@ export function SiteHeader({
 
           <button
             type="button"
-            onClick={() => openQuickBagDrawer(null)}
+            data-testid="header-cart-btn"
+            onClick={() => {
+              requireStorefrontAuthForService(
+                {
+                  type: 'OPEN_CART_DRAWER',
+                  returnPath: getCurrentReturnPath(),
+                  createdAt: Date.now(),
+                },
+                () => openQuickBagDrawer(null),
+              );
+            }}
             aria-label={
-              cartQty > 0
-                ? `Mở túi đồ (${cartQty} sản phẩm)`
-                : 'Mở túi đồ'
+              user && cartQty > 0
+                ? `Mở giỏ hàng (${cartQty} sản phẩm)`
+                : 'Mở giỏ hàng'
             }
-            title="Túi đồ Atelier"
+            title="Giỏ hàng TryVibe"
             className="relative inline-flex h-9 w-9 items-center justify-center rounded-full border border-current/35 text-xs transition-colors hover:border-current"
           >
             <svg
@@ -706,20 +757,34 @@ export function SiteHeader({
               <path d="M6 8h12l-1 12H7L6 8Z" />
               <path d="M9 8V6a3 3 0 0 1 6 0v2" />
             </svg>
-            {cartQty > 0 ? (
-              <span
-                data-testid="header-cart-badge"
-                className="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#B08A4A] px-1 font-mono text-[10px] font-semibold leading-none text-[#1C1410] shadow-sm"
-              >
-                {cartQty > 99 ? '99+' : cartQty}
-              </span>
-            ) : null}
+            <span
+              data-testid="header-cart-badge"
+              data-cart-qty={user ? cartQty : 0}
+              className={
+                user && cartQty > 0
+                  ? 'absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#B08A4A] px-1 font-mono text-[10px] font-semibold leading-none text-[#1C1410] shadow-sm'
+                  : 'sr-only'
+              }
+            >
+              {user && cartQty > 0 ? (cartQty > 99 ? '99+' : cartQty) : '0'}
+            </span>
           </button>
 
           <MagneticButton
             href="/thu-do-ai"
             className="nav__cta"
             cursorLabel="Thử AI"
+            onClick={(event) => {
+              if (!getStoredSession()?.accessToken) {
+                event.preventDefault();
+                requireStorefrontAuthForService({
+                  type: 'OPEN_TRYON',
+                  mode: 'PAGE',
+                  returnPath: '/thu-do-ai',
+                  createdAt: Date.now(),
+                });
+              }
+            }}
           >
             Thử đồ AI
           </MagneticButton>

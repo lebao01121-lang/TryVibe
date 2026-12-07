@@ -11,6 +11,7 @@ import {
 } from '@atelier/observability';
 import type { Request, Response } from 'express';
 import { BFF_CONFIG_TOKEN, BFF_SERVICE_NAME, type BffConfig } from '../config/env';
+import { extractTrustedClientIp } from '../security/client-ip';
 
 export interface ProxyRequestOptions {
   method: string;
@@ -24,6 +25,8 @@ export interface ProxyRequestOptions {
   correlationId?: string;
   redirect?: 'follow' | 'manual' | 'error';
   disableRetry?: boolean;
+  /** When true, preserves raw binary responses (e.g., application/pdf, image/svg+xml) without UTF-8 text corruption. */
+  binary?: boolean;
 }
 
 export interface ProxyResponseResult<T = unknown> {
@@ -31,12 +34,15 @@ export interface ProxyResponseResult<T = unknown> {
   ok: boolean;
   body: T;
   rawText: string;
+  rawBuffer?: Buffer;
   contentType: string;
+  contentDisposition?: string | null;
   setCookies: string[];
   location?: string | null;
 }
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+export const MAX_MEDIA_VIDEO_UPLOAD_BYTES = 26 * 1024 * 1024; // 25 MB video + multipart framing overhead
 
 export async function collectRawRequestBody(
   req: Request,
@@ -106,7 +112,11 @@ export class HttpProxyService {
 
     // Strict IDOR scrubbing: never allow client-supplied privileged headers to pass through
     headers.delete('x-user-id');
+    headers.delete('x-user-roles');
+    headers.delete('x-user-role');
     headers.delete('x-actor-roles');
+    headers.delete('x-portal-scope');
+    headers.delete('x-mfa-verified');
     headers.delete('x-supplier-id');
     headers.delete('x-internal-secret');
     headers.delete('x-user-email');
@@ -119,6 +129,10 @@ export class HttpProxyService {
           headers.set(key, value);
         }
       }
+    }
+
+    if (!headers.has('x-internal-secret') && this.shouldAttachInternalSecret(options.url)) {
+      headers.set('x-internal-secret', this.config.internalServiceSecret);
     }
 
     const method = options.method.toUpperCase();
@@ -161,8 +175,29 @@ export class HttpProxyService {
         });
 
         const contentType = response.headers.get('content-type') ?? 'application/json';
+        const contentDisposition = response.headers.get('content-disposition');
         const setCookies = this.extractSetCookies(response.headers);
         const location = response.headers.get('location');
+
+        if (options.binary && !contentType.toLowerCase().includes('application/json')) {
+          const rawBuffer = Buffer.from(await response.arrayBuffer());
+          const isTextual =
+            contentType.toLowerCase().includes('svg') ||
+            contentType.toLowerCase().startsWith('text/');
+          const rawText = isTextual ? rawBuffer.toString('utf8') : '';
+          return {
+            status: response.status,
+            ok: response.ok,
+            body: (isTextual ? rawText : rawBuffer) as unknown as T,
+            rawText,
+            rawBuffer,
+            contentType,
+            contentDisposition,
+            setCookies,
+            location,
+          };
+        }
+
         const rawText = await response.text();
 
         let parsedBody: unknown = null;
@@ -180,6 +215,7 @@ export class HttpProxyService {
           body: parsedBody as T,
           rawText,
           contentType,
+          contentDisposition,
           setCookies,
           location,
         };
@@ -217,8 +253,8 @@ export class HttpProxyService {
         const errPayload = createApiErrorResponse(
           ErrorCode.DEPENDENCY_UNAVAILABLE,
           isTimeout
-            ? `Downstream service timed out (${method} ${options.url}).`
-            : `Downstream service unavailable (${method} ${options.url}).`,
+            ? 'Downstream service timed out. Please retry shortly.'
+            : 'Downstream service is temporarily unavailable. Please retry shortly.',
           undefined,
           { correlationId, service: this.config.serviceName },
         );
@@ -239,7 +275,7 @@ export class HttpProxyService {
     // Unreachable defensively; satisfies TypeScript return type
     const fallbackErr = createApiErrorResponse(
       ErrorCode.DEPENDENCY_UNAVAILABLE,
-      `Downstream service unavailable (${method} ${options.url}).`,
+      'Downstream service is temporarily unavailable. Please retry shortly.',
       undefined,
       { correlationId, service: this.config.serviceName },
     );
@@ -282,6 +318,10 @@ export class HttpProxyService {
       res.setHeader('Set-Cookie', upstream.setCookies);
     }
 
+    if (upstream.contentDisposition) {
+      res.setHeader('Content-Disposition', upstream.contentDisposition);
+    }
+
     if (upstream.location && upstream.status >= 300 && upstream.status < 400) {
       res.setHeader('Location', upstream.location);
       res.setHeader('Cache-Control', 'no-store');
@@ -289,10 +329,20 @@ export class HttpProxyService {
       return;
     }
 
+    if (Buffer.isBuffer(upstream.body)) {
+      res.status(upstream.status).type(upstream.contentType).send(upstream.body);
+      return;
+    }
+
     const finalBody = transformBody ? transformBody(upstream.body) : upstream.body;
 
     if (finalBody === null || finalBody === undefined) {
       res.status(upstream.status).send();
+      return;
+    }
+
+    if (Buffer.isBuffer(finalBody)) {
+      res.status(upstream.status).type(upstream.contentType).send(finalBody);
       return;
     }
 
@@ -305,11 +355,77 @@ export class HttpProxyService {
   }
 
   extractClientIp(req: Request): string {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
-      return forwarded.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    return extractTrustedClientIp(req, this.config.trustProxyCidrs);
+  }
+
+  private shouldAttachInternalSecret(rawUrl: string): boolean {
+    if (!this.config.internalServiceSecret) {
+      return false;
     }
-    return req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    let targetOrigin: string;
+    let pathname: string;
+    try {
+      const parsed = new URL(rawUrl);
+      targetOrigin = parsed.origin;
+      pathname = parsed.pathname;
+    } catch {
+      return false;
+    }
+
+    const matchesBase = (baseUrl: string | undefined): boolean => {
+      if (!baseUrl) {
+        return false;
+      }
+      try {
+        return new URL(baseUrl).origin === targetOrigin;
+      } catch {
+        return false;
+      }
+    };
+
+    const isPaymentPromo =
+      matchesBase(this.config.paymentPromoServiceUrl) ||
+      matchesBase(this.config.upstreams?.paymentPromoUrl);
+    if (isPaymentPromo) {
+      return (
+        pathname.startsWith('/internal/') ||
+        pathname.startsWith('/v1/internal/') ||
+        pathname.startsWith('/v1/payments/') ||
+        pathname.startsWith('/v1/einvoices/') ||
+        pathname.startsWith('/v1/receipts/') ||
+        pathname.startsWith('/v1/promotions/') ||
+        pathname.startsWith('/v1/campaigns/') ||
+        pathname.startsWith('/v1/marketing/') ||
+        pathname.startsWith('/v1/social/') ||
+        pathname.startsWith('/v1/kol/') ||
+        pathname.startsWith('/v1/flash-sales/') ||
+        pathname.startsWith('/v1/promo-banners/') ||
+        pathname.startsWith('/v1/attribution/') ||
+        pathname.startsWith('/v1/loyalty/')
+      );
+    }
+
+    const isMediaPipeline = matchesBase(this.config.upstreams?.mediaPipelineUrl);
+    if (isMediaPipeline) {
+      return (
+        pathname.startsWith('/internal/') ||
+        pathname.startsWith('/v1/internal/') ||
+        pathname.startsWith('/v1/media')
+      );
+    }
+
+    const isAiTryon =
+      matchesBase(this.config.aiTryonServiceUrl) ||
+      matchesBase(this.config.upstreams?.aiTryOnUrl);
+    if (isAiTryon) {
+      return (
+        pathname.startsWith('/internal/') ||
+        pathname.startsWith('/v1/internal/') ||
+        pathname.startsWith('/v1/tryon')
+      );
+    }
+
+    return false;
   }
 
   private copyHeaderIfPresent(

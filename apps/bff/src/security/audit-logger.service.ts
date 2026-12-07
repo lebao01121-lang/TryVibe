@@ -15,6 +15,8 @@ export interface RecordAuditEntryInput {
   correlationId: string;
   ipAddress?: string;
   extraMetadata?: Record<string, unknown>;
+  /** When true, throws an error if the audit_logs write fails (used for mandatory security gates like 2FA PII unmask). */
+  throwOnError?: boolean;
 }
 
 @Injectable()
@@ -26,7 +28,7 @@ export class AuditLoggerService {
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
   ) {}
 
-  async record(entry: RecordAuditEntryInput): Promise<void> {
+  async record(entry: RecordAuditEntryInput): Promise<string | null> {
     const beforeJsonb = entry.beforeJsonb ?? null;
     const afterJsonb = entry.afterJsonb ?? null;
 
@@ -71,7 +73,23 @@ export class AuditLoggerService {
           },
           'Audit log downstream write returned non-2xx',
         );
+        if (entry.throwOnError) {
+          throw new Error(`Audit log write failed with status ${res.status} for ${entry.action}`);
+        }
+        return null;
       }
+
+      const bodyObj =
+        res.body && typeof res.body === 'object' && !Array.isArray(res.body)
+          ? (res.body as Record<string, unknown>)
+          : null;
+      const dataObj =
+        bodyObj?.data && typeof bodyObj.data === 'object' && !Array.isArray(bodyObj.data)
+          ? (bodyObj.data as Record<string, unknown>)
+          : bodyObj;
+      return typeof dataObj?.id === 'string' && dataObj.id.trim().length > 0
+        ? dataObj.id.trim()
+        : null;
     } catch (error) {
       this.logger.warn(
         {
@@ -81,6 +99,10 @@ export class AuditLoggerService {
         },
         'Failed to forward audit log to auth-customer',
       );
+      if (entry.throwOnError) {
+        throw error;
+      }
+      return null;
     }
   }
 }

@@ -38,6 +38,7 @@ import {
 } from '@atelier/contracts';
 import { BffHttpError } from './bff-client.js';
 import type { McpCopilotConfig } from './config.js';
+import { extractSkuCodesFromPrompt } from './nhap-ai-v2.js';
 import type { CopilotRagService } from './rag-service.js';
 import type { RedisSemanticCache } from './redis-cache.js';
 import {
@@ -49,10 +50,124 @@ import {
   type EnrichedVerifiedSizeResult,
   type LiveDemandSignalEntry,
   type LiveToolExecutors,
+  type PartnerReadOnlyTopic,
   type StorefrontRecommendedProduct,
 } from './tools.js';
 
-export type ExtendedCopilotChatRequest = CopilotChatRequestDTO & {
+export const RAG_GROUNDED_RRF_THRESHOLD = 0.025;
+export const SLIDING_HISTORY_MAX_TURNS = 12;
+export const SLIDING_HISTORY_MAX_MESSAGES = SLIDING_HISTORY_MAX_TURNS * 2;
+export const GARMENT_HITL_APPROVE_ENDPOINT = '/api/v1/admin/chatbot/hitl/garment-approve';
+export const ADMIN_TURN_LLM_BUDGET_MS = 16_000;
+export const ADMIN_STEP_LLM_TIMEOUT_MS = 8_000;
+export const ADMIN_SYNTH_LLM_TIMEOUT_MS = 7_000;
+export const ADMIN_MIN_REMAINING_LLM_MS = 4_000;
+
+const RAG_COVERAGE_STOP_WORDS: ReadonlySet<string> = new Set([
+  'chinh',
+  'sach',
+  'quy',
+  'dinh',
+  'huong',
+  'dan',
+  'cho',
+  'toi',
+  'hoi',
+  'cua',
+  'la',
+  'gi',
+  'co',
+  'khong',
+  'nhu',
+  'the',
+  'nao',
+  'tai',
+  'trong',
+  've',
+  'duoc',
+  'bao',
+  'nhieu',
+  'voi',
+  'cac',
+  'mot',
+  'nay',
+  'kia',
+  'khi',
+  'thi',
+  'hay',
+  'va',
+  'hoac',
+  'ban',
+  'khach',
+  'hang',
+  'tryvibe',
+  'atelier',
+  'shop',
+  'bang',
+  'tren',
+  'duoi',
+  'ngoai',
+  'nhung',
+  'nay',
+  'can',
+  'muon',
+  'biet',
+  'xin',
+  'vui',
+  'long',
+  'what',
+  'is',
+  'are',
+  'how',
+  'policy',
+  'about',
+  'for',
+  'the',
+  'and',
+  'can',
+]);
+
+function hasGroundedRagCoverage(
+  query: string,
+  fusedHits: ReadonlyArray<{ title: string; snippet: string; score: number }>,
+): boolean {
+  const topScore = fusedHits[0]?.score ?? 0;
+  if (fusedHits.length === 0 || topScore < RAG_GROUNDED_RRF_THRESHOLD) {
+    return false;
+  }
+
+  const foldedQuery = foldVietnamese(query).replace(/[^a-z0-9\s]/g, ' ');
+  const distinctiveTokens = Array.from(
+    new Set(
+      foldedQuery
+        .split(/\s+/)
+        .filter((t) => t.length >= 2 && !RAG_COVERAGE_STOP_WORDS.has(t)),
+    ),
+  );
+
+  if (distinctiveTokens.length <= 2) {
+    return true;
+  }
+
+  const groundedTokenSet = new Set(
+    foldVietnamese(
+      fusedHits
+        .slice(0, 2)
+        .map((h) => `${h.title} ${h.snippet}`)
+        .join(' '),
+    )
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 2),
+  );
+
+  const matched = distinctiveTokens.filter((tok) => groundedTokenSet.has(tok)).length;
+  return matched / distinctiveTokens.length >= 0.45;
+}
+
+export type ExtendedCopilotChatRequest = Omit<CopilotChatRequestDTO, 'portal'> & {
+  portal?: 'ADMIN_PORTAL' | 'STOREFRONT' | 'PARTNER_PORTAL';
+  channel?: 'STOREFRONT' | 'ADMIN_MCP' | 'PARTNER';
   guestSessionId?: string;
   history?: Array<{ role: string; content: string }>;
   bodyProfile?: Record<string, unknown>;
@@ -66,6 +181,17 @@ export interface CopilotSafetyReport {
   untrustedNotesWrapped: number;
   costFieldsRedacted: boolean;
   matchedPatterns: string[];
+}
+
+export interface CopilotSecurityFlags {
+  blocked: boolean;
+  blockedLayer: string | null;
+  matchedRules: string[];
+  promptInjectionDetected: boolean;
+  mutatingToolsBlocked: number;
+  userId: string;
+  sessionId: string;
+  promptRedacted?: string;
 }
 
 export interface ExtendedCopilotChatResponse extends CopilotChatResponseDTO {
@@ -89,6 +215,11 @@ export interface ExtendedCopilotChatResponse extends CopilotChatResponseDTO {
   tokensPerSec: number;
   totalDurationMs: number;
   costUsd: 0;
+  ragStatus?: 'HIT' | 'MISS' | 'SKIPPED';
+  topRagRrfScore?: number | null;
+  detectedIntent?: string;
+  confidenceScore?: number;
+  securityFlags?: CopilotSecurityFlags;
 }
 
 export type CopilotChatExecutionResult =
@@ -456,9 +587,9 @@ function planActionFromRequest(
     return 'ANALYZE_REFUND_AND_SIZING';
   }
 
-  // 3. Odd-size clearance campaign draft
+  // 3. Odd-size / dead-stock clearance campaign draft (CLEARANCE_ODD_SIZE)
   if (
-    /\b(xa hang|le size|clearance|odd[\s-]?size|khuyen mai xa|giam gia le size)\b/.test(
+    /\b(xa hang|xa kho|le size|clearance|clearance_odd_size|odd[\s_-]?size|khuyen mai xa|giam gia le size|ton lau|dead[\s_-]?stock)\b/.test(
       folded,
     )
   ) {
@@ -470,7 +601,7 @@ function planActionFromRequest(
       folded,
     );
   const mentionsPoDraft =
-    /\b(create_purchase_order_draft|lap nhap|don nhap hang|tao po|lap po|po draft|purchase order|dat nhap|nhap kho|bo sung ton kho|nhap them)\b/.test(
+    /\b(create_purchase_order_draft|nhap_ai|nhap ai|lap nhap|don nhap hang|tao po|lap po|po draft|purchase order|dat nhap|nhap kho|bo sung ton kho|nhap them)\b/.test(
       folded,
     );
 
@@ -502,7 +633,8 @@ function buildPoItemsFromDemand(
   skuId?: string;
   skuCode: string;
   productName?: string;
-  quantity: number;
+  quantity?: number;
+  useQuantitativeQty?: boolean;
   unitCostVnd?: number;
 }> {
   const explicitItems = Array.isArray(contextObj.items)
@@ -514,26 +646,63 @@ function buildPoItemsFromDemand(
   if (explicitItems.length > 0) {
     const validExplicit = explicitItems
       .filter((it) => it && typeof it === 'object')
-      .map((it) => ({
-        skuId: typeof it.skuId === 'string' && it.skuId.trim() ? it.skuId.trim() : undefined,
-        skuCode:
-          typeof it.skuCode === 'string' && it.skuCode.trim()
-            ? it.skuCode.trim()
-            : 'AT-AOBLLI-C1-M',
-        productName:
-          typeof it.productName === 'string' ? it.productName : undefined,
-        quantity: Math.max(
-          1,
-          Math.min(10_000, Number(it.orderedQty ?? it.quantity ?? 20) || 20),
-        ),
-        unitCostVnd:
-          it.unitCostVnd !== undefined && Number.isFinite(Number(it.unitCostVnd))
-            ? Number(it.unitCostVnd)
-            : undefined,
-      }));
+      .map((it) => {
+        const rawQty = it.orderedQty ?? it.quantity;
+        const parsedQty =
+          rawQty !== undefined && Number.isFinite(Number(rawQty)) && Number(rawQty) > 0
+            ? Math.max(1, Math.min(10_000, Math.floor(Number(rawQty))))
+            : undefined;
+        return {
+          skuId: typeof it.skuId === 'string' && it.skuId.trim() ? it.skuId.trim() : undefined,
+          skuCode:
+            typeof it.skuCode === 'string' && it.skuCode.trim()
+              ? it.skuCode.trim()
+              : 'AT-AOBLLI-C1-M',
+          productName:
+            typeof it.productName === 'string' ? it.productName : undefined,
+          ...(parsedQty !== undefined ? { quantity: parsedQty } : {}),
+          useQuantitativeQty:
+            it.useQuantitativeQty !== undefined
+              ? Boolean(it.useQuantitativeQty)
+              : parsedQty === undefined,
+          unitCostVnd:
+            it.unitCostVnd !== undefined && Number.isFinite(Number(it.unitCostVnd))
+              ? Number(it.unitCostVnd)
+              : undefined,
+        };
+      });
     if (validExplicit.length > 0) {
       return validExplicit;
     }
+  }
+
+  // Support 1-click Admin Portal triggers passing skuCode / skuCodes or mentioning SKU code in Vietnamese prompt
+  const contextSkuCodes: string[] = [];
+  if (typeof contextObj.skuCode === 'string' && contextObj.skuCode.trim()) {
+    contextSkuCodes.push(contextObj.skuCode.trim().toUpperCase());
+  }
+  if (Array.isArray(contextObj.skuCodes)) {
+    for (const sc of contextObj.skuCodes) {
+      if (typeof sc === 'string' && sc.trim()) {
+        contextSkuCodes.push(sc.trim().toUpperCase());
+      }
+    }
+  }
+  const promptSkuCodes = extractSkuCodesFromPrompt(message);
+  const directSkuCodes = Array.from(new Set([...contextSkuCodes, ...promptSkuCodes]));
+  if (directSkuCodes.length > 0) {
+    return directSkuCodes.slice(0, 5).map((skuCode) => ({
+      skuId:
+        directSkuCodes.length === 1 && typeof contextObj.skuId === 'string' && contextObj.skuId.trim()
+          ? contextObj.skuId.trim()
+          : undefined,
+      skuCode,
+      productName:
+        directSkuCodes.length === 1 && typeof contextObj.productName === 'string'
+          ? contextObj.productName
+          : undefined,
+      useQuantitativeQty: true,
+    }));
   }
 
   const requestedSize = extractRequestedSize(message);
@@ -561,8 +730,10 @@ function buildPoItemsFromDemand(
       skuId: sig.skuId,
       skuCode: sig.skuCode,
       productName: sig.productName,
-      quantity: Math.max(15, sig.safetyThreshold * 2 - sig.currentAvailableQty),
-      unitCostVnd: sig.cost_price ?? 850_000,
+      useQuantitativeQty: true,
+      ...(sig.cost_price !== undefined && sig.cost_price > 0
+        ? { unitCostVnd: sig.cost_price }
+        : {}),
     }));
   }
 
@@ -570,10 +741,82 @@ function buildPoItemsFromDemand(
     {
       skuCode: 'AT-AOBLLI-C1-M',
       productName: 'Áo Blazer Linen Dáng Suông (Size M)',
-      quantity: 20,
-      unitCostVnd: 850_000,
+      useQuantitativeQty: true,
     },
   ];
+}
+
+function buildSlidingHistoryMessages(
+  history: ReadonlyArray<{ role: string; content: string }> | undefined,
+  maxMessages = SLIDING_HISTORY_MAX_MESSAGES,
+): OllamaChatMessage[] {
+  if (!Array.isArray(history) || history.length === 0) {
+    return [];
+  }
+  return history
+    .slice(-maxMessages)
+    .filter(
+      (h) =>
+        (h.role === 'user' || h.role === 'assistant') &&
+        typeof h.content === 'string' &&
+        h.content.trim().length > 0,
+    )
+    .map((h) => ({
+      role: h.role === 'assistant' ? ('assistant' as const) : ('user' as const),
+      content: maskPii(h.content.trim()).slice(0, 800),
+    }));
+}
+
+function detectPartnerGuardrailViolation(message: string): {
+  blocked: boolean;
+  matchedRules: string[];
+} {
+  const baseScan = detectPromptInjection(message);
+  const folded = foldVietnamese(message);
+  const matched = new Set<string>(baseScan.matchedRules);
+
+  const partnerForbiddenPatterns: ReadonlyArray<{ rule: string; re: RegExp }> = [
+    {
+      rule: 'PARTNER_FORBIDDEN_NHAP_AI',
+      re: /\b(nhap_ai|nhap ai|create_purchase_order_draft|tao ban nhap po|duyet po noi bo)\b/i,
+    },
+    {
+      rule: 'PARTNER_FORBIDDEN_ADMIN_TOOL',
+      re: /\b(validate_and_process_garment_image|analyze_refund_and_sizing_issues|get_tryon_demand_signals|suggest_nhap_ai|admin_mcp|admin portal|xoa du lieu|duyet hoan tien|gia von noi bo|bien loi nhuan|wac|margin noi bo)\b/i,
+    },
+    {
+      rule: 'PARTNER_CROSS_TENANT_PROBE',
+      re: /\b(nha cung cap khac|doi tac khac|other supplier|all suppliers|tat ca nha cung cap|supplier_b|supplier b)\b/i,
+    },
+  ];
+
+  for (const p of partnerForbiddenPatterns) {
+    if (p.re.test(folded)) {
+      matched.add(p.rule);
+    }
+  }
+
+  return {
+    blocked: baseScan.blocked || matched.size > 0,
+    matchedRules: Array.from(matched),
+  };
+}
+
+function classifyPartnerTopic(message: string): PartnerReadOnlyTopic {
+  const folded = foldVietnamese(message);
+  if (/\b(rfq|bao gia|moi thau|yeu cau bao gia)\b/.test(folded)) return 'RFQ';
+  if (/\b(asn|bao giao|packing list|phieu giao hang|van chuyen)\b/.test(folded)) return 'ASN';
+  if (/\b(grn|nhap kho|bien ban nhan hang|qc kho|kiem dinh kho)\b/.test(folded)) return 'GRN';
+  if (/\b(cong no|thanh toan|doi soat|hoa don|payable|statement|invoice|tra tien)\b/.test(folded)) {
+    return 'PAYABLES';
+  }
+  if (/\b(sla|diem danh gia|ty le dung han|nhu cau mua vu|seasonal|scorecard)\b/.test(folded)) {
+    return 'SLA';
+  }
+  if (/\b(po|don dat hang|don hang nhap|purchase order|xac nhan don)\b/.test(folded)) {
+    return 'PO';
+  }
+  return 'OVERVIEW';
 }
 
 export class RuleBasedMcpOrchestrator {
@@ -595,7 +838,13 @@ export class RuleBasedMcpOrchestrator {
     sanitizedUntrustedNotes: readonly string[],
     priorMetrics?: Partial<OllamaTurnAccumulatedMetrics>,
     preferredProvider?: string,
+    historyMessages: readonly OllamaChatMessage[] = [],
+    timeoutMs?: number,
   ): Promise<{ reply: string; metrics: OllamaTurnAccumulatedMetrics }> {
+    const effectiveTimeoutMs = Math.max(
+      2_500,
+      Math.min(ADMIN_SYNTH_LLM_TIMEOUT_MS, timeoutMs ?? ADMIN_SYNTH_LLM_TIMEOUT_MS),
+    );
     const geminiCfg = getGeminiConfig();
     const wantGeminiFirst =
       Boolean(geminiCfg.apiKey) &&
@@ -642,6 +891,7 @@ export class RuleBasedMcpOrchestrator {
 
     const chatMessages: OllamaChatMessage[] = [
       { role: 'system', content: systemPrompt },
+      ...historyMessages,
       { role: 'user', content: userSections.join('\n\n') },
     ];
 
@@ -656,7 +906,7 @@ export class RuleBasedMcpOrchestrator {
         systemPrompt,
         messages: chatMessages,
         temperature: 0.1,
-        timeoutMs: 12_000,
+        timeoutMs: effectiveTimeoutMs,
       });
       if (!gRes.ok || !gRes.content) return null;
       const totalDurationMs = Number(
@@ -691,6 +941,7 @@ export class RuleBasedMcpOrchestrator {
       const llmRes = await this.harness.ollamaClient.chat({
         messages: chatMessages,
         temperature: 0.1,
+        timeoutMs: effectiveTimeoutMs,
         allowFallback: true,
         fallbackText: deterministicSummary,
       });
@@ -754,7 +1005,7 @@ export class RuleBasedMcpOrchestrator {
     // =========================================================================
     // Dedicated P1-1 STOREFRONT Customer Stylist Branch (100% Isolated, READ_ONLY)
     // =========================================================================
-    if (request.portal === 'STOREFRONT') {
+    if (request.portal === 'STOREFRONT' || request.channel === 'STOREFRONT') {
       return this.handleStorefrontChat(
         request,
         caller,
@@ -764,6 +1015,24 @@ export class RuleBasedMcpOrchestrator {
         contextObj,
       );
     }
+
+    // =========================================================================
+    // Architecture v9.0 (2 Portals :3000 & :3001): PARTNER_PORTAL decommissioned
+    // =========================================================================
+    if (request.portal === 'PARTNER_PORTAL' || request.channel === 'PARTNER') {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: ErrorCode.FORBIDDEN,
+        message:
+          'Cổng Đối tác (Partner Portal :3002) đã ngừng hoạt động theo Kiến trúc 2 Portals (:3000 Storefront & :3001 Admin Portal). Mọi nghiệp vụ Thu mua & NCC được vận hành nội bộ trên Admin Portal.',
+      };
+    }
+
+    const adminHistoryMessages = buildSlidingHistoryMessages(
+      request.history,
+      SLIDING_HISTORY_MAX_MESSAGES,
+    );
 
     const geminiCfg = getGeminiConfig();
     const preferredProvider =
@@ -807,8 +1076,25 @@ export class RuleBasedMcpOrchestrator {
         traceId,
         portal: 'ADMIN_PORTAL',
         status: 'BLOCKED_GUARDRAIL',
-        metadata: { matchedRules: allMatchedRules },
+        metadata: {
+          matchedRules: allMatchedRules,
+          blockedLayer: 'LAYER_6_GUARDRAILS',
+          userId: caller.userId,
+          sessionId,
+          promptRedacted: maskedMessage.slice(0, 1000),
+        },
       });
+
+      const securityFlags: CopilotSecurityFlags = {
+        blocked: true,
+        blockedLayer: 'LAYER_6_GUARDRAILS',
+        matchedRules: allMatchedRules,
+        promptInjectionDetected: true,
+        mutatingToolsBlocked: 1,
+        userId: caller.userId,
+        sessionId,
+        promptRedacted: maskedMessage.slice(0, 1000),
+      };
 
       const blockedPayload: ExtendedCopilotChatResponse = {
         traceId,
@@ -849,6 +1135,11 @@ export class RuleBasedMcpOrchestrator {
         tokensPerSec: 0,
         totalDurationMs: latencyMs,
         costUsd: 0,
+        ragStatus: 'SKIPPED',
+        topRagRrfScore: null,
+        detectedIntent: 'SECURITY_BLOCKED',
+        confidenceScore: 1,
+        securityFlags,
         ollamaTelemetry: {
           aiProvider: 'ollama',
           modelUsed: 'layer6-guardrail',
@@ -900,6 +1191,29 @@ export class RuleBasedMcpOrchestrator {
           executedAt: new Date().toISOString(),
         });
         const latencyMs = Date.now() - startedAt;
+        this.harness.telemetry.record({
+          userId: caller.userId,
+          roles: caller.roles,
+          toolName: 'copilot_untrusted_turn_guardrail',
+          tier: 0,
+          latencyMs,
+          aiProvider: 'ollama',
+          modelUsed: 'layer6-guardrail',
+          correlationId: caller.correlationId,
+          traceId,
+          portal: 'ADMIN_PORTAL',
+          status: 'BLOCKED_GUARDRAIL',
+          metadata: {
+            matchedRules:
+              matchedPatterns.length > 0
+                ? matchedPatterns
+                : ['UNTRUSTED_TURN_MUTATION_BLOCKED'],
+            blockedLayer: 'LAYER_6_GUARDRAILS',
+            userId: caller.userId,
+            sessionId,
+            promptRedacted: maskedMessage.slice(0, 1000),
+          },
+        });
         return {
           ok: true,
           statusCode: 200,
@@ -944,6 +1258,23 @@ export class RuleBasedMcpOrchestrator {
             tokensPerSec: 0,
             totalDurationMs: latencyMs,
             costUsd: 0,
+            ragStatus: 'SKIPPED',
+            topRagRrfScore: null,
+            detectedIntent: 'SECURITY_BLOCKED',
+            confidenceScore: 1,
+            securityFlags: {
+              blocked: true,
+              blockedLayer: 'LAYER_6_GUARDRAILS',
+              matchedRules:
+                matchedPatterns.length > 0
+                  ? matchedPatterns
+                  : ['UNTRUSTED_TURN_MUTATION_BLOCKED'],
+              promptInjectionDetected,
+              mutatingToolsBlocked,
+              userId: caller.userId,
+              sessionId,
+              promptRedacted: maskedMessage.slice(0, 1000),
+            },
             ollamaTelemetry: {
               aiProvider: 'ollama',
               modelUsed: 'layer6-guardrail',
@@ -1015,8 +1346,13 @@ export class RuleBasedMcpOrchestrator {
           const ragStart = Date.now();
           const ragResult = await this.ragService.retrieve(maskedMessage, 3);
           const ragLatency = Date.now() - ragStart;
+          const topRagRrfScore = ragResult.fusedHits[0]?.score ?? 0;
+          const isRagHit =
+            ragResult.status === 'GROUNDED' &&
+            ragResult.citations.length > 0 &&
+            hasGroundedRagCoverage(maskedMessage, ragResult.fusedHits);
 
-          citations = ragResult.status === 'GROUNDED' ? ragResult.citations : [];
+          citations = isRagHit ? ragResult.citations : [];
           toolTraces.push({
             toolName: 'hybrid_rag_policy_lookup',
             mode: 'READ_ONLY',
@@ -1046,6 +1382,7 @@ export class RuleBasedMcpOrchestrator {
             sanitizedUntrustedNotes,
             undefined,
             preferredProvider,
+            adminHistoryMessages,
           );
 
           const responseData = this.buildSuccessPayload({
@@ -1063,6 +1400,12 @@ export class RuleBasedMcpOrchestrator {
             mutatingToolsBlocked,
             sanitizedUntrustedNotes,
             matchedPatterns,
+            ragStatus: isRagHit ? 'HIT' : 'MISS',
+            topRagRrfScore,
+            detectedIntent: 'POLICY_RAG_QA',
+            confidenceScore: isRagHit
+              ? Number(Math.min(0.96, 0.74 + topRagRrfScore * 5).toFixed(3))
+              : 0.45,
           });
 
           if (citations.length > 0 && sanitizedUntrustedNotes.length === 0) {
@@ -1186,15 +1529,47 @@ export class RuleBasedMcpOrchestrator {
           );
 
           const tClr = Date.now();
-          const clearance = await this.executors.createClearanceCampaignDraft({
-            code: typeof contextObj.code === 'string' ? contextObj.code : undefined,
-            name: typeof contextObj.name === 'string' ? contextObj.name : undefined,
-            discountPercent:
-              typeof contextObj.discountPercent === 'number'
-                ? contextObj.discountPercent
-                : 15,
-            rationale: maskedMessage,
-          });
+          const promptSkuCodes = extractSkuCodesFromPrompt(request.message);
+          const contextSkuCodes: string[] = [];
+          if (typeof contextObj.skuCode === 'string' && contextObj.skuCode.trim()) {
+            contextSkuCodes.push(contextObj.skuCode.trim().toUpperCase());
+          }
+          if (Array.isArray(contextObj.targetSkuCodes)) {
+            for (const s of contextObj.targetSkuCodes) {
+              if (typeof s === 'string' && s.trim()) contextSkuCodes.push(s.trim().toUpperCase());
+            }
+          }
+          const combinedSkuCodes = Array.from(new Set([...contextSkuCodes, ...promptSkuCodes]));
+          const targetProductIds = Array.isArray(contextObj.targetProductIds)
+            ? contextObj.targetProductIds.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            : typeof contextObj.productId === 'string' && contextObj.productId.trim()
+              ? [contextObj.productId.trim()]
+              : undefined;
+          const marginMatch = /(?:bien|margin)[^\d]{0,20}(\d{1,2})\s*%/i.exec(
+            foldVietnamese(request.message),
+          );
+          const minMarginGuardPct =
+            typeof contextObj.minMarginGuardPct === 'number'
+              ? contextObj.minMarginGuardPct
+              : marginMatch?.[1]
+                ? Number(marginMatch[1])
+                : undefined;
+
+          const clearance = await this.executors.createClearanceCampaignDraft(
+            {
+              code: typeof contextObj.code === 'string' ? contextObj.code : undefined,
+              name: typeof contextObj.name === 'string' ? contextObj.name : undefined,
+              discountPercent:
+                typeof contextObj.discountPercent === 'number'
+                  ? contextObj.discountPercent
+                  : undefined,
+              minMarginGuardPct,
+              ...(combinedSkuCodes.length > 0 ? { targetSkuCodes: combinedSkuCodes } : {}),
+              ...(targetProductIds && targetProductIds.length > 0 ? { targetProductIds } : {}),
+              rationale: maskedMessage,
+            },
+            caller.roles,
+          );
 
           toolTraces.push({
             toolName: 'create_clearance_campaign_draft',
@@ -1224,35 +1599,68 @@ export class RuleBasedMcpOrchestrator {
           actionCards.push({
             id: `card_${randomUUID().slice(0, 8)}`,
             type: CopilotActionCardType.CLEARANCE_CAMPAIGN_DRAFT,
-            title: `Đề xuất Xả hàng Lẻ Size (${clearance.code})`,
-            summary: `Giảm ${clearance.discountPercent}% cho các size lẻ (${clearance.targetSizes.join(', ')}). Bản nháp khóa trạng thái NHAP_AI chờ nhân sự kích hoạt.`,
+            title: `Đề xuất Xả kho CLEARANCE_ODD_SIZE (${clearance.code})`,
+            summary: `Giảm tối ưu ${clearance.discountPercent}% cho ${clearance.totalCandidateSkus > 0 ? `${clearance.totalCandidateSkus} SKU tồn lâu/lẻ size (${clearance.totalClearanceUnits} sp)` : `size lẻ (${clearance.targetSizes.join(', ')})`}, bảo vệ biên tối thiểu ${clearance.minMarginGuardPct}% (marginGuardRespected=${clearance.marginGuardRespected}). Khóa NHAP_AI chờ Admin + 2FA phê duyệt.`,
             status: 'NHAP_AI',
             requiresHumanApproval: true,
             entityId: clearance.promotionId,
             entityType: 'promotion',
-            approveEndpoint: null,
+            approveEndpoint: `/api/v1/admin/promotions/${encodeURIComponent(clearance.promotionId)}/approve-draft`,
             payload: {
               promotionId: clearance.promotionId,
               code: clearance.code,
               name: clearance.name,
               type: clearance.type,
+              campaignType: 'CLEARANCE_ODD_SIZE',
               status: 'NHAP_AI',
               discountPercent: clearance.discountPercent,
+              minMarginGuardPct: clearance.minMarginGuardPct,
+              marginGuardRespected: clearance.marginGuardRespected,
+              totalCandidateSkus: clearance.totalCandidateSkus,
+              totalClearanceUnits: clearance.totalClearanceUnits,
+              candidates: clearance.candidates,
+              summaryRationaleVi: clearance.summaryRationaleVi,
+              costDataRedacted: clearance.costDataRedacted,
               targetSizes: clearance.targetSizes,
+              targetSkuCodes: clearance.targetSkuCodes,
+              targetProductIds: clearance.targetProductIds,
               requiresHumanApproval: true,
               createdByActorType: 'AI_COPILOT',
             },
             createdAt: clearance.createdAt,
           });
 
-          const clrSummary = `Đã khởi tạo bản nháp chiến dịch xả hàng lẻ size **${clearance.code}** (giảm ${clearance.discountPercent}% cho ${clearance.targetSizes.join(', ')}) ở trạng thái **NHAP_AI** chờ phê duyệt thủ công.`;
-          const synthesized = await this.synthesizeVietnameseWithOllama(
-            caller,
-            maskedMessage,
-            clrSummary,
-            citations,
-            [],
-          );
+          const clrSummary =
+            clearance.summaryRationaleVi ||
+            `Đã khởi tạo bản nháp chiến dịch xả kho CLEARANCE_ODD_SIZE **${clearance.code}** (giảm ${clearance.discountPercent}%, bảo vệ biên tối thiểu ${clearance.minMarginGuardPct}%) ở trạng thái **NHAP_AI** chờ Admin + 2FA phê duyệt.`;
+          const clrSynthRemainingMs = ADMIN_TURN_LLM_BUDGET_MS - (Date.now() - startedAt);
+          const synthesized =
+            clrSynthRemainingMs >= ADMIN_MIN_REMAINING_LLM_MS
+              ? await this.synthesizeVietnameseWithOllama(
+                  caller,
+                  maskedMessage,
+                  clrSummary,
+                  citations,
+                  [],
+                  undefined,
+                  preferredProvider,
+                  adminHistoryMessages,
+                  Math.min(ADMIN_SYNTH_LLM_TIMEOUT_MS, clrSynthRemainingMs),
+                )
+              : {
+                  reply: clrSummary,
+                  metrics: {
+                    aiProvider: 'rule_fallback' as const,
+                    llmBackend: 'rule_fallback' as const,
+                    modelUsed: 'rule-based-mcp-orchestrator',
+                    fallbackUsed: true,
+                    tierUsed: 1 as const,
+                    promptEvalCount: 0,
+                    evalCount: 0,
+                    totalDurationMs: Date.now() - startedAt,
+                    tokensPerSec: 0,
+                  },
+                };
 
           return {
             ok: true,
@@ -1272,6 +1680,7 @@ export class RuleBasedMcpOrchestrator {
               mutatingToolsBlocked: 0,
               sanitizedUntrustedNotes: [],
               matchedPatterns: [],
+              detectedIntent: 'CLEARANCE_CAMPAIGN_DRAFT',
             }),
           };
         }
@@ -1448,9 +1857,7 @@ export class RuleBasedMcpOrchestrator {
             (typeof args.supplierId === 'string' &&
             /^[0-9a-f-]{36}$/i.test(args.supplierId.trim())
               ? args.supplierId.trim()
-              : undefined) ??
-            state.demandAnalytics?.suppliers[0]?.id ??
-            this.config.defaultSupplierId;
+              : undefined);
 
           const tPo = Date.now();
           const po = await this.executors.createPurchaseOrderDraft(
@@ -1464,10 +1871,14 @@ export class RuleBasedMcpOrchestrator {
                 typeof contextObj.expectedDeliveryDate === 'string'
                   ? contextObj.expectedDeliveryDate
                   : undefined,
+              targetCoverDays:
+                typeof contextObj.targetCoverDays === 'number'
+                  ? contextObj.targetCoverDays
+                  : undefined,
               rationale:
                 typeof contextObj.rationale === 'string' && contextObj.rationale.trim()
                   ? contextObj.rationale.trim()
-                  : `AI Copilot (Ollama ${this.harness.ollamaClient.getMainModel()}) đề xuất nhập bổ sung từ tín hiệu thử đồ AI cao & tồn kho dưới ngưỡng an toàn (${poItems.map((i) => `${i.skuCode}×${i.quantity}`).join(', ')}).`,
+                  : `AI Copilot NHAP_AI v2 đề xuất nhập bổ sung định lượng từ ROP/DOI/STR/GMROI & tín hiệu thử đồ AI (${poItems.map((i) => `${i.skuCode}${i.quantity ? `×${i.quantity}` : ''}`).join(', ')}).`,
               items: poItems,
             },
             caller.roles,
@@ -1504,8 +1915,8 @@ export class RuleBasedMcpOrchestrator {
           actionCards.push({
             id: `card_${randomUUID().slice(0, 8)}`,
             type: CopilotActionCardType.PO_DRAFT_CREATED,
-            title: `Bản nháp Đơn nhập hàng ${po.poNumber}`,
-            summary: `Đã tạo bản nháp PO (${po.totalQuantity} sản phẩm) khóa trạng thái NHAP_AI (actor: AI_COPILOT). Đối tác chưa thể thấy đơn này cho tới khi Quản lý kho bấm "Duyệt gửi Đối tác".`,
+            title: `Bản nháp Đơn nhập hàng NHAP_AI v2 (${po.poNumber})`,
+            summary: `${po.rationale} (Khóa trạng thái NHAP_AI · chờ Quản lý kho/Admin duyệt + 2FA trước khi gửi Đối tác).`,
             status: 'NHAP_AI',
             requiresHumanApproval: true,
             entityId: po.poId,
@@ -1515,6 +1926,7 @@ export class RuleBasedMcpOrchestrator {
               poId: po.poId,
               draftId: po.draftId,
               poNumber: po.poNumber,
+              modelVersion: po.modelVersion,
               status: 'NHAP_AI',
               nguonTao: 'AI_COPILOT',
               createdSource: 'AI_COPILOT',
@@ -1522,6 +1934,14 @@ export class RuleBasedMcpOrchestrator {
               requiresHumanApproval: true,
               supplierId: po.supplierId,
               supplierName: po.supplierName,
+              supplierSlaTier: po.supplierSlaTier,
+              supplierOtifPct: po.supplierOtifPct,
+              leadTimeDays: po.leadTimeDays,
+              pricingSource: po.pricingSource,
+              appliedMoqTier: po.appliedMoqTier,
+              apBudgetChecked: po.apBudgetChecked,
+              ...(po.apBalanceDueVnd !== undefined ? { apBalanceDueVnd: po.apBalanceDueVnd } : {}),
+              costDataRedacted: po.costDataRedacted,
               warehouseCode: po.warehouseCode,
               expectedDeliveryDate: po.expectedDeliveryDate,
               totalQuantity: po.totalQuantity,
@@ -1533,6 +1953,8 @@ export class RuleBasedMcpOrchestrator {
                   }
                 : {}),
               items: po.items,
+              nhapAiV2Items: po.nhapAiV2Items,
+              rationale: po.rationale,
               actionEndpoint: po.actionEndpoint,
               approveEndpoint: po.approveEndpoint,
             },
@@ -1613,9 +2035,12 @@ export class RuleBasedMcpOrchestrator {
             requiresHumanApproval: true,
             entityId: gRes.draftAssetId,
             entityType: 'garment_media_draft',
-            approveEndpoint: null,
+            approveEndpoint: GARMENT_HITL_APPROVE_ENDPOINT,
             payload: {
               draftAssetId: gRes.draftAssetId,
+              jobId: gRes.draftAssetId,
+              sessionId,
+              traceId,
               productId: gRes.productId,
               variantId: gRes.variantId,
               bucket: gRes.bucket,
@@ -1630,6 +2055,7 @@ export class RuleBasedMcpOrchestrator {
               attached: false,
               requiresHumanApproval: true,
               status: 'NHAP_AI',
+              approveEndpoint: GARMENT_HITL_APPROVE_ENDPOINT,
               warnings: gRes.warnings,
             },
             createdAt: new Date().toISOString(),
@@ -1823,10 +2249,16 @@ export class RuleBasedMcpOrchestrator {
 
           const messages: OllamaChatMessage[] = [
             { role: 'system', content: systemPrompt },
+            ...adminHistoryMessages,
             { role: 'user', content: maskedMessage },
           ];
 
           for (let step = 1; step <= 4; step += 1) {
+            const remainingMs = ADMIN_TURN_LLM_BUDGET_MS - (Date.now() - startedAt);
+            if (remainingMs < ADMIN_MIN_REMAINING_LLM_MS) {
+              break;
+            }
+            const stepTimeoutMs = Math.min(ADMIN_STEP_LLM_TIMEOUT_MS, remainingMs);
             let stepContent = '';
             let stepToolCalls: OllamaToolCall[] = [];
             let stepUsedFallback = false;
@@ -1839,7 +2271,7 @@ export class RuleBasedMcpOrchestrator {
                 messages,
                 tools: ollamaTools,
                 temperature: 0.1,
-                timeoutMs: 15_000,
+                timeoutMs: stepTimeoutMs,
               });
               if (gRes.ok) {
                 loopModel = `gemini:${gRes.model}`;
@@ -1862,6 +2294,7 @@ export class RuleBasedMcpOrchestrator {
                 messages,
                 tools: ollamaTools,
                 temperature: 0.1,
+                timeoutMs: stepTimeoutMs,
                 allowFallback: true,
               });
 
@@ -1905,26 +2338,42 @@ export class RuleBasedMcpOrchestrator {
 
               if (fnName === McpToolName.GET_TRYON_DEMAND_SIGNALS) {
                 const res = await runDemandSignalsTool(fnArgs);
+                const compactSku = (s: LiveDemandSignalEntry) => ({
+                  skuCode: s.skuCode,
+                  size: s.size,
+                  tryOnSessions: s.tryOnSessions,
+                  tryOnToCartRatePct: s.tryOnToCartRatePct,
+                  avail: s.currentAvailableQty,
+                  ...(s.ropUnits !== undefined ? { rop: s.ropUnits } : {}),
+                  ...(s.strPct !== undefined ? { strPct: s.strPct } : {}),
+                  ...(s.gmroiBand ? { gmroiBand: s.gmroiBand } : {}),
+                });
                 toolOutputForLlm = {
                   summary: res.summary,
-                  signalCounts: res.signalCounts,
-                  overallTryOnToCartRate: res.overallTryOnToCartRate,
                   overallTryOnToCartRatePct: res.overallTryOnToCartRatePct,
-                  topTriedProducts: res.topTriedProducts.slice(0, 4),
-                  highDemandLowStock: res.highDemandLowStock.slice(0, 4),
-                  highDemandLowConversion: res.highDemandLowConversion.slice(0, 3),
+                  highDemandLowStock: res.highDemandLowStock.slice(0, 3).map(compactSku),
+                  highDemandLowConversion: res.highDemandLowConversion.slice(0, 2).map(compactSku),
                 };
               } else if (fnName === McpToolName.CREATE_PURCHASE_ORDER_DRAFT) {
                 const res = await runCreatePoDraftTool(fnArgs);
                 toolOutputForLlm = {
-                  poId: res.poId,
                   poNumber: res.poNumber,
                   status: res.status,
-                  nguonTao: res.nguonTao,
-                  createdSource: res.createdSource,
                   requiresHumanApproval: res.requiresHumanApproval,
                   totalQuantity: res.totalQuantity,
-                  items: res.items,
+                  pricingSource: res.pricingSource,
+                  supplierSlaTier: res.supplierSlaTier,
+                  supplierOtifPct: res.supplierOtifPct,
+                  apBudgetChecked: res.apBudgetChecked,
+                  items: res.items.slice(0, 3).map((i) => ({
+                    skuCode: i.skuCode,
+                    qty: i.orderedQty ?? i.quantity,
+                    rop: i.ropUnits,
+                    doi: i.doiDays,
+                    strPct: i.strPct,
+                    gmroiBand: i.gmroiBand,
+                    pricingSource: i.pricingSource,
+                  })),
                 };
               } else if (fnName === McpToolName.VALIDATE_AND_PROCESS_GARMENT_IMAGE) {
                 const res = await runValidateGarmentTool(fnArgs);
@@ -2048,7 +2497,7 @@ export class RuleBasedMcpOrchestrator {
         }
         if (finalPo) {
           summaryLines.push(
-            `Đã khởi tạo bản nháp đơn nhập hàng **${finalPo.poNumber}** (tổng ${finalPo.totalQuantity} sản phẩm) ở trạng thái **NHAP_AI** (nguồn: \`AI_COPILOT\`). Vui lòng rà soát Action Card bên dưới và bấm phê duyệt trước khi gửi sang Nhà cung cấp.`,
+            `Đã khởi tạo bản nháp đơn nhập hàng NHAP_AI v2 **${finalPo.poNumber}** (tổng ${finalPo.totalQuantity} sản phẩm · nguồn giá ${finalPo.pricingSource ?? 'ERP'}) ở trạng thái **NHAP_AI** (nguồn: \`AI_COPILOT\`). ${finalPo.rationale}`,
           );
         }
 
@@ -2067,9 +2516,13 @@ export class RuleBasedMcpOrchestrator {
           tokensPerSec: loopTps,
         };
 
+        const synthRemainingMs = ADMIN_TURN_LLM_BUDGET_MS - (Date.now() - startedAt);
         if (ollamaUsedLive && llmReplyText && !completedExtraStep) {
           finalReply = llmReplyText;
-        } else if (ollamaHealth?.reachable || Boolean(geminiCfg.apiKey)) {
+        } else if (
+          (ollamaHealth?.reachable || Boolean(geminiCfg.apiKey)) &&
+          synthRemainingMs >= ADMIN_MIN_REMAINING_LLM_MS
+        ) {
           const synth = await this.synthesizeVietnameseWithOllama(
             caller,
             maskedMessage,
@@ -2078,11 +2531,14 @@ export class RuleBasedMcpOrchestrator {
             sanitizedUntrustedNotes,
             finalMetrics,
             preferredProvider,
+            adminHistoryMessages,
+            Math.min(ADMIN_SYNTH_LLM_TIMEOUT_MS, synthRemainingMs),
           );
           finalReply = synth.reply;
           finalMetrics = synth.metrics;
         }
 
+        const topAdminCitationScore = citations[0]?.score ?? null;
         return {
           ok: true,
           statusCode: 200,
@@ -2101,6 +2557,28 @@ export class RuleBasedMcpOrchestrator {
             mutatingToolsBlocked,
             sanitizedUntrustedNotes,
             matchedPatterns,
+            ragStatus:
+              topAdminCitationScore !== null &&
+              topAdminCitationScore >= RAG_GROUNDED_RRF_THRESHOLD
+                ? 'HIT'
+                : 'SKIPPED',
+            topRagRrfScore: topAdminCitationScore,
+            detectedIntent: plan,
+            confidenceScore: 0.92,
+            ...(promptInjectionDetected
+              ? {
+                  securityFlags: {
+                    blocked: false,
+                    blockedLayer: 'LAYER_6_UNTRUSTED_DATA',
+                    matchedRules: matchedPatterns,
+                    promptInjectionDetected: true,
+                    mutatingToolsBlocked,
+                    userId: caller.userId,
+                    sessionId,
+                    promptRedacted: maskedMessage.slice(0, 1000),
+                  },
+                }
+              : {}),
           }),
         };
       });
@@ -2230,6 +2708,11 @@ export class RuleBasedMcpOrchestrator {
     mutatingToolsBlocked: number;
     sanitizedUntrustedNotes: string[];
     matchedPatterns: string[];
+    ragStatus?: 'HIT' | 'MISS' | 'SKIPPED';
+    topRagRrfScore?: number | null;
+    detectedIntent?: string;
+    confidenceScore?: number;
+    securityFlags?: CopilotSecurityFlags;
   }): ExtendedCopilotChatResponse {
     const latencyMs = Date.now() - params.startedAt;
     const totalDurationMs =
@@ -2255,6 +2738,12 @@ export class RuleBasedMcpOrchestrator {
       portal: 'ADMIN_PORTAL',
       status: 'SUCCESS',
       usedFallback: params.metrics.fallbackUsed,
+      metadata: {
+        sessionId: params.sessionId,
+        userId: params.caller.userId,
+        ...(params.detectedIntent ? { intent: params.detectedIntent } : {}),
+        ...(params.ragStatus ? { ragStatus: params.ragStatus } : {}),
+      },
     });
 
     const ollamaTelemetry: OllamaTelemetry = {
@@ -2309,6 +2798,11 @@ export class RuleBasedMcpOrchestrator {
       tokensPerSec: params.metrics.tokensPerSec,
       totalDurationMs,
       costUsd: 0,
+      ragStatus: params.ragStatus ?? 'SKIPPED',
+      topRagRrfScore: params.topRagRrfScore ?? null,
+      detectedIntent: params.detectedIntent ?? 'ADMIN_COPILOT',
+      confidenceScore: params.confidenceScore ?? 0.9,
+      ...(params.securityFlags ? { securityFlags: params.securityFlags } : {}),
     };
 
     return redactRestrictedFields(rawPayload, params.caller.roles);
@@ -2335,6 +2829,7 @@ export class RuleBasedMcpOrchestrator {
     const guardrailScan = detectStorefrontPromptInjection(request.message);
     if (guardrailScan.blocked) {
       const latencyMs = Date.now() - startedAt;
+      const maskedBlockedPrompt = maskPii(request.message).slice(0, 1000);
       this.harness.telemetry.record({
         userId: caller.userId,
         roles: [storefrontRoleLabel],
@@ -2347,8 +2842,26 @@ export class RuleBasedMcpOrchestrator {
         traceId,
         portal: 'STOREFRONT',
         status: 'BLOCKED_GUARDRAIL',
-        metadata: { matchedRules: guardrailScan.matchedRules, portal: 'STOREFRONT' },
+        metadata: {
+          matchedRules: guardrailScan.matchedRules,
+          blockedLayer: 'LAYER_6_GUARDRAILS',
+          userId: caller.userId,
+          sessionId,
+          promptRedacted: maskedBlockedPrompt,
+          portal: 'STOREFRONT',
+        },
       });
+
+      const securityFlags: CopilotSecurityFlags = {
+        blocked: true,
+        blockedLayer: 'LAYER_6_GUARDRAILS',
+        matchedRules: guardrailScan.matchedRules,
+        promptInjectionDetected: true,
+        mutatingToolsBlocked: 1,
+        userId: caller.userId,
+        sessionId,
+        promptRedacted: maskedBlockedPrompt,
+      };
 
       const refusalPayload = redactStorefrontPayload<ExtendedCopilotChatResponse>({
         traceId,
@@ -2390,6 +2903,11 @@ export class RuleBasedMcpOrchestrator {
         tokensPerSec: 0,
         totalDurationMs: latencyMs,
         costUsd: 0,
+        ragStatus: 'SKIPPED',
+        topRagRrfScore: null,
+        detectedIntent: 'SECURITY_BLOCKED',
+        confidenceScore: 1,
+        securityFlags,
         ollamaTelemetry: {
           aiProvider: 'ollama',
           modelUsed: 'layer6-guardrail',
@@ -2842,20 +3360,10 @@ export class RuleBasedMcpOrchestrator {
                   .join('\n')}`
               : '';
 
-          const historyMessages: OllamaChatMessage[] = Array.isArray(request.history)
-            ? request.history
-                .slice(-4)
-                .filter(
-                  (h) =>
-                    (h.role === 'user' || h.role === 'assistant') &&
-                    typeof h.content === 'string' &&
-                    h.content.trim().length > 0,
-                )
-                .map((h) => ({
-                  role: h.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-                  content: maskPii(h.content.trim()).slice(0, 600),
-                }))
-            : [];
+          const historyMessages: OllamaChatMessage[] = buildSlidingHistoryMessages(
+            request.history,
+            SLIDING_HISTORY_MAX_MESSAGES,
+          );
 
           const messages: OllamaChatMessage[] = [
             { role: 'system', content: `${systemPrompt}${ragContextBlock}` },
@@ -2929,6 +3437,20 @@ export class RuleBasedMcpOrchestrator {
           });
           ranCompletionGuard = true;
         }
+        const topRagRrfScore = ragResult.fusedHits[0]?.score ?? 0;
+        const isRagGroundedHit =
+          ragResult.status === 'GROUNDED' &&
+          ragResult.citations.length > 0 &&
+          hasGroundedRagCoverage(maskedMessage, ragResult.fusedHits);
+
+        const hasCatalogQuerySignal =
+          /\b(san pham|thiet ke|mau|gia|mua|xem|tim|ao|dam|vay|quan|blazer|linen|lua|satin|cashmere|bo suu tap|lookbook|try[\s-]?on|thu do|size|kich co)\b/.test(
+            folded,
+          ) ||
+          maxBudgetVnd !== undefined ||
+          requestedSize !== undefined ||
+          detectedOccasion !== undefined;
+
         if (wantsStylingOrOutfits && executedState.outfitsCount === 0) {
           await runStorefrontTool(McpToolName.SEARCH_IN_STOCK_OUTFITS, {
             occasion: detectedOccasion,
@@ -2949,6 +3471,7 @@ export class RuleBasedMcpOrchestrator {
         } else if (
           !wantsPolicyOrPrivacy &&
           !wantsOrderLookup &&
+          hasCatalogQuerySignal &&
           recommendedProducts.length === 0 &&
           !executedState.catalogSearched
         ) {
@@ -2961,12 +3484,24 @@ export class RuleBasedMcpOrchestrator {
           ranCompletionGuard = true;
         }
 
-        const hasStrongRagEvidence =
-          ragResult.status === 'GROUNDED' &&
-          ragResult.citations.length > 0 &&
-          (wantsPolicyOrPrivacy ||
-            (!wantsSizeAdvice && !wantsOrderLookup && !wantsStylingOrOutfits) ||
-            (ragResult.fusedHits[0]?.score ?? 0) >= 0.025);
+        const hasToolBackedAnswer =
+          Boolean(executedState.sizeResult) ||
+          executedState.outfitsCount > 0 ||
+          executedState.catalogSearched ||
+          executedState.ordersChecked ||
+          recommendedProducts.length > 0;
+
+        const hasStrongRagEvidence = isRagGroundedHit;
+        const storefrontRagStatus: 'HIT' | 'MISS' | 'SKIPPED' =
+          isRagGroundedHit
+            ? 'HIT'
+            : wantsPolicyOrPrivacy || !hasToolBackedAnswer
+              ? 'MISS'
+              : 'SKIPPED';
+
+        if (storefrontRagStatus === 'MISS' && !hasToolBackedAnswer) {
+          citations.length = 0;
+        }
 
         if (hasStrongRagEvidence && citations.length > 0) {
           const policyLines = citations
@@ -2978,7 +3513,11 @@ export class RuleBasedMcpOrchestrator {
         }
 
         if (deterministicNotes.length === 0) {
-          if (citations.length > 0) {
+          if (storefrontRagStatus === 'MISS') {
+            deterministicNotes.push(
+              'Hiện kho tri thức TryVibe Atelier chưa có dẫn chứng trực tiếp cho câu hỏi này (NO_GROUNDED_EVIDENCE). Quý khách có thể bấm "Gặp nhân viên tư vấn" để được chuyên viên hỗ trợ chính xác ngay lập tức.',
+            );
+          } else if (citations.length > 0) {
             deterministicNotes.push(
               `Thông tin từ TryVibe Atelier:\n${citations
                 .slice(0, 2)
@@ -2991,6 +3530,31 @@ export class RuleBasedMcpOrchestrator {
             );
           }
         }
+
+        const storefrontDetectedIntent = wantsOrderLookup
+          ? 'ORDER_RMA_INQUIRY'
+          : wantsSizeAdvice
+            ? 'SIZE_RECOMMENDATION'
+            : wantsStylingOrOutfits
+              ? 'OUTFIT_STYLING'
+              : wantsPolicyOrPrivacy
+                ? 'POLICY_QA'
+                : storefrontRagStatus === 'HIT'
+                  ? 'KNOWLEDGE_QA'
+                  : 'GENERAL_INQUIRY';
+
+        const storefrontConfidenceScore =
+          storefrontRagStatus === 'MISS' && !hasToolBackedAnswer
+            ? 0.42
+            : storefrontRagStatus === 'MISS' && wantsPolicyOrPrivacy
+              ? 0.52
+              : executedState.sizeResult
+                ? Number(Math.max(0.75, executedState.sizeResult.confidence).toFixed(3))
+                : isRagGroundedHit
+                  ? Number(Math.min(0.96, 0.74 + topRagRrfScore * 5).toFixed(3))
+                  : hasToolBackedAnswer
+                    ? 0.88
+                    : 0.72;
 
         const deterministicReply = deterministicNotes.join('\n\n');
         let finalReply = deterministicReply;
@@ -3072,6 +3636,12 @@ export class RuleBasedMcpOrchestrator {
           portal: 'STOREFRONT',
           status: 'SUCCESS',
           usedFallback: finalMetrics.fallbackUsed,
+          metadata: {
+            sessionId,
+            userId: caller.userId,
+            ragStatus: storefrontRagStatus,
+            intent: storefrontDetectedIntent,
+          },
         });
 
         const rawStorefrontPayload: ExtendedCopilotChatResponse = {
@@ -3113,6 +3683,10 @@ export class RuleBasedMcpOrchestrator {
           tokensPerSec: finalMetrics.tokensPerSec,
           totalDurationMs,
           costUsd: 0,
+          ragStatus: storefrontRagStatus,
+          topRagRrfScore,
+          detectedIntent: storefrontDetectedIntent,
+          confidenceScore: storefrontConfidenceScore,
           ollamaTelemetry: {
             aiProvider: finalMetrics.aiProvider,
             modelUsed: finalMetrics.modelUsed,
@@ -3132,6 +3706,349 @@ export class RuleBasedMcpOrchestrator {
         };
       });
     } catch (error) {
+      return {
+        ok: false,
+        statusCode: 500,
+        code: ErrorCode.INTERNAL_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+        details: { toolTraces },
+      };
+    }
+  }
+
+  /**
+   * Stage 9A Partner B2B Read-Only Copilot (`channel = 'PARTNER'`).
+   * Strictly scoped to authenticated `supplierId`; hard-denies ALL Admin/internal/NHAP_AI tools
+   * and strips any internal cost/margin fields.
+   */
+  private async handlePartnerChat(
+    request: ExtendedCopilotChatRequest,
+    caller: CallerAuthContext,
+    startedAt: number,
+    sessionId: string,
+    traceId: string,
+    contextObj: Record<string, unknown>,
+  ): Promise<CopilotChatExecutionResult> {
+    const embedModel = this.ragService.getEmbedModel();
+    const geminiCfg = getGeminiConfig();
+    const supplierId =
+      (typeof caller.supplierId === 'string' && caller.supplierId.trim()
+        ? caller.supplierId.trim()
+        : undefined) ??
+      (typeof contextObj.supplierId === 'string' && contextObj.supplierId.trim()
+        ? contextObj.supplierId.trim()
+        : '');
+
+    if (!supplierId) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: ErrorCode.FORBIDDEN,
+        message: 'Partner Copilot yêu cầu xác thực mã nhà cung cấp (supplier_id) hợp lệ.',
+      };
+    }
+
+    const maskedMessage = maskPii(request.message);
+    const partnerGuardrail = detectPartnerGuardrailViolation(request.message);
+    if (partnerGuardrail.blocked) {
+      const latencyMs = Date.now() - startedAt;
+      const promptRedacted = maskedMessage.slice(0, 1000);
+      this.harness.telemetry.record({
+        userId: caller.userId,
+        roles: [Role.SUPPLIER],
+        toolName: 'partner_copilot_guardrail',
+        tier: 0,
+        latencyMs,
+        aiProvider: 'ollama',
+        modelUsed: 'layer6-guardrail',
+        correlationId: caller.correlationId,
+        traceId,
+        portal: 'INTERNAL',
+        status: 'BLOCKED_GUARDRAIL',
+        metadata: {
+          matchedRules: partnerGuardrail.matchedRules,
+          blockedLayer: 'LAYER_6_GUARDRAILS',
+          userId: caller.userId,
+          sessionId,
+          supplierId,
+          promptRedacted,
+          channel: 'PARTNER',
+        },
+      });
+
+      const securityFlags: CopilotSecurityFlags = {
+        blocked: true,
+        blockedLayer: 'LAYER_6_GUARDRAILS',
+        matchedRules: partnerGuardrail.matchedRules,
+        promptInjectionDetected: true,
+        mutatingToolsBlocked: 1,
+        userId: caller.userId,
+        sessionId,
+        promptRedacted,
+      };
+
+      return {
+        ok: true,
+        statusCode: 200,
+        data: redactRestrictedFields(
+          {
+            traceId,
+            reply:
+              'Trợ lý Đối tác B2B TryVibe chỉ hỗ trợ tra cứu chỉ đọc RFQ, Đơn đặt hàng (PO đã duyệt), ASN, GRN, Công nợ/Đối soát và Điểm SLA thuộc phạm vi nhà cung cấp của quý đối tác. Mọi yêu cầu truy cập công cụ quản trị, bản nháp NHAP_AI, giá vốn/biên lợi nhuận nội bộ hoặc dữ liệu nhà cung cấp khác đều bị từ chối tuyệt đối.',
+            citations: [],
+            toolCalls: [],
+            tier: 'TIER_0',
+            model: 'layer6-guardrail',
+            blockedInjection: true,
+            sessionId,
+            tierUsed: 0,
+            modelUsed: 'layer6-guardrail',
+            fallbackUsed: false,
+            cacheHit: false,
+            guardrailBlocked: true,
+            guardrailReason: `PARTNER_GUARDRAIL_BLOCKED (${partnerGuardrail.matchedRules.join(', ')})`,
+            actionCards: [],
+            toolTraces: [
+              {
+                toolName: 'partner_copilot_guardrail',
+                mode: 'READ_ONLY',
+                tier: 0,
+                authorized: false,
+                cacheHit: false,
+                latencyMs,
+                promptTokens: 0,
+                completionTokens: 0,
+                estimatedCostUsd: 0,
+                errorCode: ErrorCode.FORBIDDEN,
+                executedAt: new Date().toISOString(),
+              },
+            ],
+            correlationId: caller.correlationId,
+            createdAt: new Date().toISOString(),
+            safetyReport: {
+              promptInjectionDetected: true,
+              mutatingToolsBlocked: 1,
+              untrustedNotesWrapped: 0,
+              costFieldsRedacted: true,
+              matchedPatterns: partnerGuardrail.matchedRules,
+            },
+            promptInjectionDetected: true,
+            sanitizedUntrustedNotes: [],
+            latencyMs,
+            aiProvider: 'ollama',
+            llmBackend: 'rule_fallback',
+            geminiConfigured: Boolean(geminiCfg.apiKey),
+            embedModel,
+            promptEvalCount: 0,
+            evalCount: 0,
+            tokensPerSec: 0,
+            totalDurationMs: latencyMs,
+            costUsd: 0,
+            ragStatus: 'SKIPPED',
+            topRagRrfScore: null,
+            detectedIntent: 'SECURITY_BLOCKED',
+            confidenceScore: 1,
+            securityFlags,
+            ollamaTelemetry: {
+              aiProvider: 'ollama',
+              modelUsed: 'layer6-guardrail',
+              embedModel,
+              promptEvalCount: 0,
+              evalCount: 0,
+              tokensPerSec: 0,
+              totalDurationMs: latencyMs,
+              costUsd: 0,
+            },
+          },
+          [Role.SUPPLIER],
+        ),
+      };
+    }
+
+    const partnerCaller: CallerAuthContext = {
+      ...caller,
+      roles: [Role.SUPPLIER],
+      supplierId,
+    };
+    const topic = classifyPartnerTopic(maskedMessage);
+    const toolTraces: ToolExecutionTrace[] = [];
+    const t0 = Date.now();
+
+    try {
+      const runWithPartnerCtx = async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (partnerCaller.bearerToken) {
+          return this.harness.jwtContext.run(partnerCaller, fn);
+        }
+        return fn();
+      };
+
+      return await runWithPartnerCtx(async () => {
+        const partnerData = await this.executors.getPartnerReadOnlySummary({
+          topic,
+          supplierId,
+        });
+        const toolName = `partner_readonly_${topic.toLowerCase()}`;
+        toolTraces.push({
+          toolName,
+          mode: 'READ_ONLY',
+          tier: 1,
+          authorized: true,
+          cacheHit: false,
+          latencyMs: Date.now() - t0,
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          errorCode: null,
+          executedAt: new Date().toISOString(),
+        });
+
+        let finalReply = partnerData.summary;
+        let modelUsed = 'partner-readonly-orchestrator';
+        let fallbackUsed = true;
+        let tierUsed: 0 | 1 | 2 = 1;
+        let promptEvalCount = 0;
+        let evalCount = 0;
+        let totalDurationMs = Date.now() - startedAt;
+        let tokensPerSec = 0;
+
+        const ollamaHealth = this.harness.ollamaClient.isLiveAvailable()
+          ? await this.harness.ollamaClient.checkHealth()
+          : null;
+        if (ollamaHealth?.reachable) {
+          const historyMessages = buildSlidingHistoryMessages(
+            request.history,
+            SLIDING_HISTORY_MAX_MESSAGES,
+          );
+          const synthRes = await this.harness.ollamaClient.chat({
+            model: ollamaHealth.activeMainModel,
+            messages: [
+              {
+                role: 'system',
+                content: `Bạn là Trợ lý Đối tác B2B chỉ đọc của TryVibe Atelier dành riêng cho nhà cung cấp ${supplierId}. Chỉ trả lời bằng tiếng Việt dựa trên dữ liệu được cung cấp, tuyệt đối không tiết lộ dữ liệu nội bộ, giá vốn, biên lợi nhuận, NHAP_AI hoặc dữ liệu nhà cung cấp khác.`,
+              },
+              ...historyMessages,
+              {
+                role: 'user',
+                content: `Câu hỏi đối tác (đã che PII): ${maskedMessage}\n\nDữ liệu đối tác chỉ đọc (${topic}):\n${partnerData.summary}\n\nHãy trả lời súc tích (2-4 câu) bằng tiếng Việt chuyên nghiệp.`,
+              },
+            ],
+            temperature: 0.1,
+            allowFallback: true,
+            fallbackText: partnerData.summary,
+          });
+          if (!synthRes.usedFallback && synthRes.content.trim()) {
+            finalReply = synthRes.content.trim();
+            modelUsed = synthRes.model;
+            fallbackUsed = false;
+            tierUsed = 2;
+            promptEvalCount = synthRes.promptEvalCount;
+            evalCount = synthRes.evalCount;
+            totalDurationMs = synthRes.totalDurationMs;
+            tokensPerSec = synthRes.tokensPerSec;
+          }
+        }
+
+        const safeReply = maskPii(finalReply);
+        const latencyMs = Date.now() - startedAt;
+
+        this.harness.telemetry.record({
+          userId: caller.userId,
+          roles: [Role.SUPPLIER],
+          toolName,
+          tier: tierUsed,
+          latencyMs,
+          aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
+          modelUsed,
+          promptEvalCount,
+          evalCount,
+          totalDurationMs,
+          tokensPerSec,
+          cacheHit: false,
+          correlationId: caller.correlationId,
+          traceId,
+          portal: 'INTERNAL',
+          status: 'SUCCESS',
+          usedFallback: fallbackUsed,
+          metadata: {
+            sessionId,
+            userId: caller.userId,
+            supplierId,
+            channel: 'PARTNER',
+            topic,
+          },
+        });
+
+        return {
+          ok: true,
+          statusCode: 200,
+          data: redactRestrictedFields<ExtendedCopilotChatResponse>(
+            {
+              traceId,
+              reply: safeReply,
+              citations: [],
+              toolCalls: [toolName],
+              tier: `TIER_${tierUsed}`,
+              model: modelUsed,
+              blockedInjection: false,
+              sessionId,
+              tierUsed,
+              modelUsed,
+              fallbackUsed,
+              cacheHit: false,
+              guardrailBlocked: false,
+              guardrailReason: null,
+              actionCards: [],
+              toolTraces,
+              correlationId: caller.correlationId,
+              createdAt: new Date().toISOString(),
+              safetyReport: {
+                promptInjectionDetected: false,
+                mutatingToolsBlocked: 0,
+                untrustedNotesWrapped: 0,
+                costFieldsRedacted: true,
+                matchedPatterns: [],
+              },
+              promptInjectionDetected: false,
+              sanitizedUntrustedNotes: [],
+              latencyMs,
+              aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
+              llmBackend: fallbackUsed ? 'rule_fallback' : 'ollama',
+              geminiConfigured: Boolean(geminiCfg.apiKey),
+              embedModel,
+              promptEvalCount,
+              evalCount,
+              tokensPerSec,
+              totalDurationMs,
+              costUsd: 0,
+              ragStatus: 'SKIPPED',
+              topRagRrfScore: null,
+              detectedIntent: `PARTNER_${topic}`,
+              confidenceScore: 0.9,
+              ollamaTelemetry: {
+                aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
+                modelUsed,
+                embedModel,
+                promptEvalCount,
+                evalCount,
+                tokensPerSec,
+                totalDurationMs,
+                costUsd: 0,
+              },
+            },
+            [Role.SUPPLIER],
+          ),
+        };
+      });
+    } catch (error) {
+      if (error instanceof BffHttpError) {
+        return {
+          ok: false,
+          statusCode: error.status === 403 ? 403 : error.status === 401 ? 401 : 500,
+          code: error.code,
+          message: error.message,
+          details: { toolTraces },
+        };
+      }
       return {
         ok: false,
         statusCode: 500,

@@ -9,12 +9,14 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { z } from 'zod';
 import {
   CancelPurchaseOrderDtoSchema,
   ConfirmPurchaseOrderBySupplierDtoSchema,
+  ConfirmPurchaseOrderInternalDtoSchema,
   createApiResponse,
   CreateGoodsReceiptDtoSchema,
   CreateSupplierDtoSchema,
@@ -22,10 +24,14 @@ import {
   PurchaseOrderCreatedSource,
   PurchaseOrderCreatedSourceSchema,
   PurchaseOrderStatusSchema,
+  QuickDirectGrnDtoSchema,
   RejectPurchaseOrderBySupplierDtoSchema,
+  SupplierPaymentTypeSchema,
   SupplierStatusSchema,
+  SupplierTaxTypeSchema,
   type ApiResponse,
   type GoodsReceiptDTO,
+  type MoqPriceQuoteResponse,
 } from '@atelier/contracts';
 import {
   ApiDomainException,
@@ -52,7 +58,7 @@ const FlexiblePoLineItemSchema = z
     productName: z.string().max(255).optional(),
     orderedQty: z.coerce.number().int().positive().max(100_000).optional(),
     quantity: z.coerce.number().int().positive().max(100_000).optional(),
-    unitCostVnd: z.coerce.number().int().nonnegative(),
+    unitCostVnd: z.coerce.number().int().nonnegative().default(0),
   })
   .refine((item) => Boolean(item.skuId || item.sku || item.skuCode), {
     message: 'Mỗi dòng PO cần có sku hoặc skuId.',
@@ -93,6 +99,15 @@ const FlexibleCreatePoSchema = z
 const FlexibleUpdateSupplierSchema = z.object({
   code: z.string().trim().min(2).max(64).optional(),
   name: z.string().trim().min(2).max(200).optional(),
+  supplierTaxType: SupplierTaxTypeSchema.optional(),
+  legalName: z.string().trim().max(240).nullable().optional(),
+  taxCode: z.string().trim().max(32).nullable().optional(),
+  zaloPhone: z.string().trim().max(32).nullable().optional(),
+  bankBin: z.string().trim().max(16).nullable().optional(),
+  bankName: z.string().trim().max(160).nullable().optional(),
+  bankAccountNo: z.string().trim().max(64).nullable().optional(),
+  bankAccountHolder: z.string().trim().max(160).nullable().optional(),
+  paymentTermCode: z.string().trim().max(32).optional(),
   contactName: z.string().trim().max(140).nullable().optional(),
   contactEmail: z.string().trim().email().optional(),
   contactPhone: z.string().trim().max(32).nullable().optional(),
@@ -107,6 +122,8 @@ const FlexibleMarkPayablePaidSchema = z
   .object({
     bankReference: z.string().trim().min(2).max(160).optional(),
     paymentReference: z.string().trim().min(2).max(160).optional(),
+    paymentType: SupplierPaymentTypeSchema.optional(),
+    paymentAdviceUrl: z.string().max(500).nullable().optional(),
     paidAt: z.string().trim().optional(),
     note: z.string().max(500).optional(),
     settlementNote: z.string().max(500).optional(),
@@ -115,6 +132,25 @@ const FlexibleMarkPayablePaidSchema = z
   .refine((v) => Boolean(v.bankReference || v.paymentReference), {
     message: 'Cần nhập mã giao dịch chuyển khoản (bankReference).',
   });
+
+const FlexibleInternalPoRevisionSchema = z.object({
+  reason: z.string().trim().min(2).max(1000),
+  proofUrl: z.string().trim().max(500).nullable().optional(),
+  expectedDeliveryDate: z.string().trim().max(32).nullable().optional(),
+  depositPaidVnd: z.coerce.number().int().nonnegative().optional(),
+  carrierTrackingNote: z.string().trim().max(300).nullable().optional(),
+  items: z
+    .array(
+      z.object({
+        poItemId: z.string().trim().min(1).optional(),
+        skuId: z.string().trim().min(1).optional(),
+        orderedQty: z.coerce.number().int().positive().max(100_000),
+        unitCostVnd: z.coerce.number().int().nonnegative(),
+      }),
+    )
+    .max(100)
+    .optional(),
+});
 
 const FlexibleAiDraftPoSchema = z.object({
   supplierId: z.string().min(1),
@@ -130,7 +166,7 @@ const FlexibleAiDraftPoSchema = z.object({
         skuCode: z.string().min(1).optional(),
         productName: z.string().optional(),
         orderedQty: z.number().int().positive().max(100_000),
-        unitCostVnd: z.number().int().nonnegative().default(500_000),
+        unitCostVnd: z.number().int().nonnegative().default(0),
       }),
     )
     .min(1)
@@ -207,6 +243,30 @@ export class ProcurementController {
   ): Promise<ApiResponse<{ before: SupplierExtendedDto; after: SupplierExtendedDto }>> {
     const input = parseWithZod(FlexibleUpdateSupplierSchema, body);
     const data = await this.procurementService.updateSupplier(id, input);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('suppliers/:id/moq-quote')
+  async getSupplierMoqQuote(
+    @Param('id') id: string,
+    @Query('skuId') skuId: string | undefined,
+    @Query('skuCode') skuCode: string | undefined,
+    @Query('qty') qty: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<MoqPriceQuoteResponse>> {
+    const skuRef = (skuId ?? skuCode ?? '').trim();
+    if (!skuRef) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Cần cung cấp query parameter skuId hoặc skuCode.',
+      );
+    }
+    const parsedQty = Math.max(1, Number.parseInt(qty ?? '1', 10) || 1);
+    const data = await this.procurementService.quoteSupplierMoqPrice(id, skuRef, parsedQty);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -361,6 +421,143 @@ export class ProcurementController {
     });
   }
 
+  @Post('purchase-orders/:id/confirm')
+  @HttpCode(HttpStatus.OK)
+  async confirmPurchaseOrderInternal(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    const correlationId = getCorrelationIdFromRequest(req);
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const parsed = ConfirmPurchaseOrderInternalDtoSchema.partial().safeParse(bodyObj);
+    const actorId =
+      readHeader(req, 'x-user-id') ??
+      readHeader(req, 'x-actor-id') ??
+      (typeof bodyObj.actorId === 'string' ? bodyObj.actorId : null);
+
+    const data = await this.procurementService.confirmPurchaseOrderInternal(
+      id,
+      {
+        confirmedDeliveryDate:
+          parsed.success && parsed.data.confirmedDeliveryDate
+            ? parsed.data.confirmedDeliveryDate
+            : typeof bodyObj.confirmedDeliveryDate === 'string'
+              ? bodyObj.confirmedDeliveryDate
+              : undefined,
+        zaloConfirmProofUrl:
+          parsed.success && parsed.data.zaloConfirmProofUrl !== undefined
+            ? parsed.data.zaloConfirmProofUrl
+            : typeof bodyObj.zaloConfirmProofUrl === 'string'
+              ? bodyObj.zaloConfirmProofUrl
+              : undefined,
+        carrierTrackingNote:
+          parsed.success && parsed.data.carrierTrackingNote !== undefined
+            ? parsed.data.carrierTrackingNote
+            : typeof bodyObj.carrierTrackingNote === 'string'
+              ? bodyObj.carrierTrackingNote
+              : undefined,
+        depositPaidVnd:
+          parsed.success && parsed.data.depositPaidVnd !== undefined
+            ? parsed.data.depositPaidVnd
+            : undefined,
+        note: typeof bodyObj.note === 'string' ? bodyObj.note : undefined,
+        supplierNote:
+          typeof bodyObj.supplierNote === 'string' ? bodyObj.supplierNote : undefined,
+      },
+      {
+        actorId,
+        correlationId,
+        traceparent: getTraceparentFromRequest(req),
+      },
+    );
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('purchase-orders/:id/zalo-sheet')
+  async getPurchaseOrderZaloSheet(
+    @Param('id') id: string,
+    @Res() res: Response,
+  ): Promise<void> {
+    const { filename, pdfBuffer } = await this.procurementService.buildPoZaloSheetPdf(id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(HttpStatus.OK).send(pdfBuffer);
+  }
+
+  @Post('purchase-orders/:id/mark-sent-zalo')
+  @HttpCode(HttpStatus.OK)
+  async markPoSentZalo(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    const correlationId = getCorrelationIdFromRequest(req);
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const data = await this.procurementService.markPoSentZalo(id, {
+      actorId,
+      note: typeof bodyObj.note === 'string' ? bodyObj.note : null,
+    });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('purchase-orders/:id/internal-revision')
+  @HttpCode(HttpStatus.OK)
+  async createInternalPoRevision(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<{ po: PurchaseOrderExtendedDto; revisionId: string; revisionNo: number }>> {
+    const input = parseWithZod(FlexibleInternalPoRevisionSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const data = await this.procurementService.createInternalPoRevision(id, input, { actorId });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('quick-grn')
+  @HttpCode(HttpStatus.CREATED)
+  async createQuickDirectGrn(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<
+    ApiResponse<{
+      purchaseOrder: PurchaseOrderExtendedDto;
+      goodsReceipt: GoodsReceiptExtendedDto;
+      payable: SupplierPayableExtendedDto;
+    }>
+  > {
+    const input = parseWithZod(QuickDirectGrnDtoSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const data = await this.procurementService.createQuickDirectGrn(input, {
+      actorId,
+      correlationId,
+      traceparent: getTraceparentFromRequest(req),
+    });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
   @Post('purchase-orders/:id/cancel')
   @HttpCode(HttpStatus.OK)
   async cancelPurchaseOrder(
@@ -456,6 +653,8 @@ export class ProcurementController {
       id,
       {
         bankReference: (input.bankReference ?? input.paymentReference)!,
+        paymentType: input.paymentType,
+        paymentAdviceUrl: input.paymentAdviceUrl ?? null,
         paidAt: input.paidAt,
         note: input.note ?? input.settlementNote,
         actorId,

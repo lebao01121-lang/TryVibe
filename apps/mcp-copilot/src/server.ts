@@ -14,6 +14,7 @@ import {
 } from '@atelier/ai-harness';
 import {
   ADMIN_PORTAL_ROLES,
+  ChatChannel,
   CopilotChatRequestDtoSchema,
   ErrorCode,
   HTTP_HEADERS,
@@ -35,6 +36,11 @@ import {
 } from '@atelier/observability';
 import { BffPassThroughClient } from './bff-client.js';
 import {
+  ChatSessionService,
+  type ChatSessionServiceOptions,
+} from './chat-session-service.js';
+import { handleStage9aChatbotRoutes } from './chatbot-routes.js';
+import {
   type McpCopilotConfig,
   parseSafeConnectionTarget,
   probeTcpConnectivity,
@@ -43,7 +49,11 @@ import { CopilotOpsMetricsTracker } from './ops-metrics.js';
 import { RuleBasedMcpOrchestrator } from './orchestrator.js';
 import { CopilotRagService } from './rag-service.js';
 import { RedisSemanticCache } from './redis-cache.js';
-import { createLiveToolExecutors, registerAtelierMcpTools } from './tools.js';
+import {
+  createLiveToolExecutors,
+  registerAtelierMcpTools,
+  type LiveToolExecutors,
+} from './tools.js';
 
 const InvokeRequestSchema = z.object({
   prompt: z.string().max(2000).optional(),
@@ -304,10 +314,17 @@ export interface McpCopilotApp {
   server: Server;
   harness: AiSecurityHarness;
   config: McpCopilotConfig;
+  ragService: CopilotRagService;
+  executors: LiveToolExecutors;
+  orchestrator: RuleBasedMcpOrchestrator;
+  chatSessionService: ChatSessionService;
   close: () => Promise<void>;
 }
 
-export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp {
+export function createMcpCopilotServer(
+  config: McpCopilotConfig,
+  options?: ChatSessionServiceOptions,
+): McpCopilotApp {
   const logger = createLogger(config.serviceName);
 
   const ollamaClient = new OllamaModelClient({
@@ -394,6 +411,15 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
     redisCache,
     config,
   );
+  const chatSessionService = new ChatSessionService(
+    ragService,
+    orchestrator,
+    redisCache,
+    config,
+    logger,
+    options,
+  );
+  chatSessionService.startRetentionScheduler();
 
   // Wire Layer 8 persistent telemetry into rag_vector_db & hydrate startup counters asynchronously
   telemetry.setPersistenceAdapter({
@@ -619,6 +645,43 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
       }
 
       // =======================================================================
+      // Global Zero-Trust Internal Secret Lock for ALL non-probe routes on :4010
+      // Only GET /health and GET /ready remain open without x-internal-secret.
+      // =======================================================================
+      const providedInternalSecret = getSingleHeader(req, 'x-internal-secret');
+      if (!providedInternalSecret) {
+        sendJson(
+          res,
+          401,
+          createApiErrorResponse(
+            ErrorCode.UNAUTHORIZED,
+            `Missing x-internal-secret header for internal MCP Copilot endpoint (${method} ${pathname}).`,
+            undefined,
+            { correlationId, service: config.serviceName },
+          ),
+          correlationId,
+          traceparent,
+        );
+        return;
+      }
+      if (!hasValidInternalSecret(req, config.internalServiceSecret)) {
+        opsMetrics.recordRbacDenial();
+        sendJson(
+          res,
+          403,
+          createApiErrorResponse(
+            ErrorCode.FORBIDDEN,
+            `Invalid x-internal-secret header for internal MCP Copilot endpoint (${method} ${pathname}).`,
+            undefined,
+            { correlationId, service: config.serviceName },
+          ),
+          correlationId,
+          traceparent,
+        );
+        return;
+      }
+
+      // =======================================================================
       // GET /v1/copilot/ops/metrics & GET /ops/metrics (Persistent AI Ops Telemetry + Feedback)
       // =======================================================================
       if (
@@ -650,9 +713,12 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
       }
 
       // =======================================================================
-      // POST /v1/copilot/feedback (P1-5 Persistent Copilot 👍/👎 Feedback -> rag_vector_db)
+      // POST /v1/copilot/feedback & POST /feedback (P1-5 Persistent Copilot 👍/👎 Feedback -> rag_vector_db)
       // =======================================================================
-      if (method === 'POST' && pathname === '/v1/copilot/feedback') {
+      if (
+        method === 'POST' &&
+        (pathname === '/v1/copilot/feedback' || pathname === '/feedback')
+      ) {
         await ensureHydrated();
         let rawBody: unknown;
         try {
@@ -1369,12 +1435,43 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
       }
 
       // =======================================================================
-      // POST /v1/copilot/chat & POST /v1/copilot/customer-chat
-      // (v3.1 Live Multi-Step Ollama + 8-Layer Security Harness)
+      // Stage 9A (P1): Multi-Channel Chatbot Sessions, Handover, Promote-to-RAG
+      // & Partner Read-Only Copilot (/internal/chatbot/*, /internal/copilot/*, /internal/partner-copilot/*)
+      // =======================================================================
+      const handledStage9a = await handleStage9aChatbotRoutes({
+        req,
+        res,
+        method,
+        pathname,
+        requestUrl,
+        correlationId,
+        traceparent,
+        config,
+        harness,
+        ragService,
+        opsMetrics,
+        chatSessionService,
+        ensureHydrated,
+        hasValidInternalSecret,
+        getSingleHeader,
+        readJsonBody,
+        sendJson,
+        extractCallerFromRequest,
+      });
+      if (handledStage9a) {
+        return;
+      }
+
+      // =======================================================================
+      // POST /v1/copilot/chat, /chat, /v1/copilot/customer-chat, /storefront/chat
+      // (v3.1 Live Multi-Step Ollama + 8-Layer Security Harness + Stage 9A Session Persistence)
       // =======================================================================
       if (
         method === 'POST' &&
-        (pathname === '/v1/copilot/chat' || pathname === '/v1/copilot/customer-chat')
+        (pathname === '/v1/copilot/chat' ||
+          pathname === '/chat' ||
+          pathname === '/v1/copilot/customer-chat' ||
+          pathname === '/storefront/chat')
       ) {
         let rawBody: unknown;
         try {
@@ -1397,7 +1494,8 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
 
         const normalizedBody = normalizeIncomingChatBody(rawBody);
         const bodyWithPortal =
-          pathname === '/v1/copilot/customer-chat' &&
+          (pathname === '/v1/copilot/customer-chat' ||
+            pathname === '/storefront/chat') &&
           normalizedBody &&
           typeof normalizedBody === 'object' &&
           !Array.isArray(normalizedBody)
@@ -1564,8 +1662,25 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
           };
         }
 
+        await ensureHydrated();
+        let hydratedHistory = parsed.data.history;
+        if (
+          (!hydratedHistory || hydratedHistory.length === 0) &&
+          parsed.data.sessionId &&
+          ragService.getBackendMode() !== 'in-memory'
+        ) {
+          hydratedHistory = await chatSessionService
+            .loadSlidingWindowHistory(parsed.data.sessionId, 12)
+            .catch(() => undefined);
+        }
+
         const chatResult = await orchestrator.handleChat(
-          parsed.data,
+          {
+            ...parsed.data,
+            ...(hydratedHistory && hydratedHistory.length > 0
+              ? { history: hydratedHistory }
+              : {}),
+          },
           effectiveCaller,
         );
 
@@ -1617,6 +1732,31 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
           modelUsed: chatResult.data.modelUsed,
           tokensPerSec: chatResult.data.tokensPerSec,
         });
+
+        // Persist backward-compatible /v1/copilot/chat & /customer-chat turns to Stage 9A tables
+        if (ragService.getBackendMode() !== 'in-memory') {
+          await chatSessionService.persistLegacyChatTurn({
+            sessionId: chatResult.data.sessionId,
+            channel:
+              parsed.data.portal === 'STOREFRONT'
+                ? ChatChannel.STOREFRONT
+                : ChatChannel.ADMIN_MCP,
+            userId: effectiveCaller.userId,
+            guestSessionId:
+              parsed.data.portal === 'STOREFRONT' && !effectiveCaller.bearerToken
+                ? effectiveCaller.userId
+                : parsed.data.guestSessionId,
+            actorRole:
+              parsed.data.portal === 'STOREFRONT'
+                ? effectiveCaller.bearerToken
+                  ? Role.CUSTOMER
+                  : 'GUEST_CUSTOMER'
+                : effectiveCaller.roles.join(','),
+            supplierId: effectiveCaller.supplierId,
+            userMessageRaw: parsed.data.message,
+            aiResponse: chatResult.data,
+          });
+        }
 
         sendJson(
           res,
@@ -1687,12 +1827,72 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
           return;
         }
 
-        const caller = extractCallerFromRequest(
+        const rawCaller = extractCallerFromRequest(
           req,
-          payload.caller,
+          undefined,
           correlationId,
           traceparent,
         );
+
+        if (rawCaller.bearerToken) {
+          try {
+            assertNoSuperuserToken(rawCaller.bearerToken);
+          } catch (err) {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              403,
+              createApiErrorResponse(
+                ErrorCode.FORBIDDEN,
+                err instanceof SuperuserTokenRejectedError
+                  ? err.message
+                  : 'Superuser/bypass token rejected.',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+        } else {
+          // Never trust arbitrary unauthenticated payload.caller or header role elevation on /mcp/invoke
+          const requestedPrivilegedRole =
+            payload.caller?.roles?.some((r) => r !== Role.CUSTOMER) ?? false;
+          if (requestedPrivilegedRole || payload.scope === 'ADMIN') {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              403,
+              createApiErrorResponse(
+                ErrorCode.FORBIDDEN,
+                'Unauthenticated caller role elevation or ADMIN scope on /mcp/invoke requires a verified caller Bearer JWT.',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+        }
+
+        const jwtPayload = rawCaller.bearerToken
+          ? decodeJwtPayload(rawCaller.bearerToken)
+          : null;
+        const jwtRoles = extractRolesFromJwt(jwtPayload);
+        const caller: CallerAuthContext = rawCaller.bearerToken
+          ? {
+              ...rawCaller,
+              roles: jwtRoles.length > 0 ? jwtRoles : [Role.CUSTOMER],
+            }
+          : {
+              bearerToken: '',
+              userId: payload.caller?.userId ?? rawCaller.userId ?? 'anonymous-caller',
+              roles: [Role.CUSTOMER],
+              correlationId,
+              traceparent,
+            };
 
         const result = await harness.invoke(
           {
@@ -1786,8 +1986,18 @@ export function createMcpCopilotServer(config: McpCopilotConfig): McpCopilotApp 
   });
 
   const close = async (): Promise<void> => {
+    chatSessionService.stopRetentionScheduler();
     await ragService.close();
   };
 
-  return { server, harness, config, close };
+  return {
+    server,
+    harness,
+    config,
+    ragService,
+    executors,
+    orchestrator,
+    chatSessionService,
+    close,
+  };
 }

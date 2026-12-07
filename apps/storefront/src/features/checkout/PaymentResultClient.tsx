@@ -2,18 +2,42 @@
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SePayOrderStatusDTO } from '@atelier/contracts';
 import { apiFetch } from '@/lib/api-client';
 import { FORMAT_VND } from '@/lib/catalog-data';
 import { refreshCartCount } from '@/lib/storefront-actions';
 
 const PENDING_PAYMENT_STORAGE_KEY = 'atelier_pending_payment_v1';
 
+const DEFAULT_SEPAY_BANK_FALLBACK = {
+  bankBin: '970422',
+  bankCode: 'MB',
+  bankName: 'MB Bank',
+  accountNo: '0000000000',
+  accountName: 'TRYVIBE ATELIER',
+} as const;
+
+interface PendingPaymentBankInfo {
+  bankBin?: string;
+  bankCode?: string;
+  bankName?: string;
+  accountNo?: string;
+  accountName?: string;
+}
+
 interface PendingPaymentContext {
   orderId?: string;
   orderCode?: string;
   provider?: string;
   amountVnd?: number;
+  sepayQrImageUrl?: string | null;
+  qrDataUrl?: string | null;
+  vietQrPayload?: string | null;
+  transferContent?: string | null;
+  providerMode?: string | null;
+  expiresAt?: string | null;
+  bankInfo?: PendingPaymentBankInfo | null;
   createdAt?: string;
 }
 
@@ -28,6 +52,18 @@ interface PaymentReturnVerificationResult {
   responseCode: string | null;
   transactionId?: string | null;
   orderStatus?: string | null;
+}
+
+interface RichSePayOrderStatusResponse extends SePayOrderStatusDTO {
+  bankCode?: string | null;
+  bankName?: string | null;
+  bankBin?: string | null;
+  accountNo?: string | null;
+  accountName?: string | null;
+  bankInfo?: PendingPaymentBankInfo | null;
+  transferContent?: string | null;
+  sepayQrImageUrl?: string | null;
+  qrDataUrl?: string | null;
 }
 
 function readPendingPaymentContext(): PendingPaymentContext | null {
@@ -65,11 +101,87 @@ function formatProviderLabel(provider: string | null | undefined): string {
       return 'Ví điện tử MoMo';
     case 'VIETQR':
     case 'SEPAY':
-      return 'VietQR · SePay Tự động';
+      return 'Chuyển khoản QR tự động · SePay MB Bank';
     case 'PAYOS':
       return 'VietQR · PayOS';
     default:
-      return provider || 'Cổng thanh toán Atelier';
+      return provider || 'Cổng thanh toán TryVibe';
+  }
+}
+
+function isSePayProviderName(provider: string | null | undefined): boolean {
+  const upper = (provider || '').toUpperCase();
+  return upper === 'VIETQR' || upper === 'SEPAY';
+}
+
+function formatBankDisplay(bankInfo: PendingPaymentBankInfo | null | undefined): {
+  bankDisplay: string;
+  bankCode: string;
+  bankBin: string;
+  accountNo: string;
+  accountName: string;
+} {
+  const rawName =
+    bankInfo?.bankName?.trim() || DEFAULT_SEPAY_BANK_FALLBACK.bankName;
+  const bankCode = (
+    bankInfo?.bankCode?.trim() || DEFAULT_SEPAY_BANK_FALLBACK.bankCode
+  ).toUpperCase();
+  const bankBin =
+    bankInfo?.bankBin?.trim() || DEFAULT_SEPAY_BANK_FALLBACK.bankBin;
+  const accountNo =
+    bankInfo?.accountNo?.trim() || DEFAULT_SEPAY_BANK_FALLBACK.accountNo;
+  const accountName = (
+    bankInfo?.accountName?.trim() || DEFAULT_SEPAY_BANK_FALLBACK.accountName
+  ).toUpperCase();
+
+  const parenMatch = /^([^(]+?)\s*\(([^)]+)\)\s*$/.exec(rawName);
+  const shortName = parenMatch?.[1]?.trim() || rawName;
+  const bankDisplay = `${shortName} (${bankCode} · ${bankBin})`;
+
+  return { bankDisplay, bankCode, bankBin, accountNo, accountName };
+}
+
+function buildSePayQrUrl(params: {
+  accountNo: string;
+  bankCode: string;
+  amountVnd: number;
+  transferContent: string;
+}): string {
+  const qs = new URLSearchParams({
+    acc: params.accountNo,
+    bank: params.bankCode,
+    amount: String(Math.max(0, Math.round(params.amountVnd))),
+    des: params.transferContent,
+    template: 'compact',
+  });
+  return `https://qr.sepay.vn/img?${qs.toString()}`;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
   }
 }
 
@@ -81,10 +193,43 @@ export function PaymentResultClient() {
   const [loading, setLoading] = useState(true);
   const [result, setResult] = useState<PaymentReturnVerificationResult | null>(null);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const [checkingSePay, setCheckingSePay] = useState(false);
+  const [sepayCheckNotice, setSepayCheckNotice] = useState<string | null>(null);
+  const [liveSePayMeta, setLiveSePayMeta] = useState<RichSePayOrderStatusResponse | null>(
+    null,
+  );
+  const [failedQrUrls, setFailedQrUrls] = useState<string[]>([]);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [copiedToast, setCopiedToast] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const handleCopy = useCallback(async (fieldKey: string, value: string, label: string) => {
+    const ok = await copyTextWithFallback(value);
+    if (!ok) return;
+    setCopiedField(fieldKey);
+    setCopiedToast(`Đã sao chép ${label}`);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedField(null);
+      setCopiedToast(null);
+      copyTimerRef.current = null;
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const verifyReturn = useCallback(async () => {
     setLoading(true);
     setNetworkError(null);
+    setSepayCheckNotice(null);
 
     const saved = readPendingPaymentContext();
     setPendingContext(saved);
@@ -158,7 +303,9 @@ export function PaymentResultClient() {
     return null;
   }, [pendingContext?.amountVnd, result?.amountVnd]);
 
-  const resolvedProvider = result?.provider ?? pendingContext?.provider ?? null;
+  const resolvedProvider =
+    result?.provider ?? searchParams.get('provider') ?? pendingContext?.provider ?? null;
+  const isSePayFlow = isSePayProviderName(resolvedProvider);
 
   const visualState: 'LOADING' | 'SUCCESS' | 'PENDING' | 'FAILED' = useMemo(() => {
     if (loading) return 'LOADING';
@@ -168,19 +315,179 @@ export function PaymentResultClient() {
     return 'FAILED';
   }, [loading, networkError, result]);
 
+  const checkSePayStatusNow = useCallback(
+    async (silent = false) => {
+      if (!resolvedOrderCode) return;
+      if (!silent) {
+        setCheckingSePay(true);
+        setSepayCheckNotice(null);
+      }
+      const res = await apiFetch<RichSePayOrderStatusResponse>(
+        `/bff/v1/payments/sepay/status/${encodeURIComponent(resolvedOrderCode)}`,
+        { timeoutMs: 12_000 },
+      );
+      if (!silent) {
+        setCheckingSePay(false);
+      }
+
+      if (!res.ok || !res.data) {
+        if (!silent) {
+          setSepayCheckNotice(
+            res.error?.message ||
+              'Chưa thể kết nối kiểm tra giao dịch SePay lúc này. Vui lòng thử lại sau vài giây.',
+          );
+        }
+        return;
+      }
+
+      setLiveSePayMeta(res.data);
+
+      if (res.data.paid) {
+        clearPendingPaymentContext();
+        refreshCartCount();
+        setResult({
+          verified: true,
+          paid: true,
+          status: res.data.status || 'SUCCEEDED',
+          orderCode: res.data.orderCode,
+          provider: 'SEPAY',
+          amountVnd: res.data.amountVnd,
+          message:
+            res.data.message ||
+            `SePay MB Bank đã xác nhận thanh toán thành công cho đơn #${res.data.orderCode}!`,
+          responseCode: '00',
+          transactionId: res.data.providerTxId,
+          orderStatus: res.data.orderStatus ?? 'CONFIRMED',
+        });
+        setSepayCheckNotice(null);
+      } else if (!silent) {
+        setSepayCheckNotice(
+          res.data.message ||
+            'Chưa ghi nhận chuyển khoản khớp mã đơn trên SePay. Nếu bạn vừa chuyển, vui lòng đợi 5–15 giây để MB Bank báo về rồi nhấn kiểm tra lại.',
+        );
+      }
+    },
+    [resolvedOrderCode],
+  );
+
+  // Automatic live SePay polling while pending on result page
+  useEffect(() => {
+    if (visualState !== 'PENDING' || !isSePayFlow || !resolvedOrderCode) {
+      return undefined;
+    }
+    void checkSePayStatusNow(true);
+    const timer = window.setInterval(() => {
+      void checkSePayStatusNow(true);
+    }, 3500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [checkSePayStatusNow, isSePayFlow, resolvedOrderCode, visualState]);
+
+  const sepayBank = useMemo(() => {
+    const mergedBank: PendingPaymentBankInfo = {
+      bankBin:
+        liveSePayMeta?.bankInfo?.bankBin ??
+        liveSePayMeta?.bankBin ??
+        pendingContext?.bankInfo?.bankBin ??
+        undefined,
+      bankCode:
+        liveSePayMeta?.bankInfo?.bankCode ??
+        liveSePayMeta?.bankCode ??
+        pendingContext?.bankInfo?.bankCode ??
+        undefined,
+      bankName:
+        liveSePayMeta?.bankInfo?.bankName ??
+        liveSePayMeta?.bankName ??
+        pendingContext?.bankInfo?.bankName ??
+        undefined,
+      accountNo:
+        liveSePayMeta?.bankInfo?.accountNo ??
+        liveSePayMeta?.accountNo ??
+        pendingContext?.bankInfo?.accountNo ??
+        undefined,
+      accountName:
+        liveSePayMeta?.bankInfo?.accountName ??
+        liveSePayMeta?.accountName ??
+        pendingContext?.bankInfo?.accountName ??
+        undefined,
+    };
+    return formatBankDisplay(mergedBank);
+  }, [liveSePayMeta, pendingContext?.bankInfo]);
+
+  const sepayTransferContent = useMemo(() => {
+    if (liveSePayMeta?.transferContent?.trim()) {
+      return liveSePayMeta.transferContent.trim();
+    }
+    if (pendingContext?.transferContent?.trim()) {
+      return pendingContext.transferContent.trim();
+    }
+    if (resolvedOrderCode) {
+      return `TRYVIBE ${resolvedOrderCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase()}`;
+    }
+    return 'TRYVIBE';
+  }, [liveSePayMeta?.transferContent, pendingContext?.transferContent, resolvedOrderCode]);
+
+  useEffect(() => {
+    setFailedQrUrls([]);
+  }, [resolvedOrderCode]);
+
+  const sepayQrCandidates = useMemo(() => {
+    const list: string[] = [];
+    const push = (url: string | null | undefined) => {
+      const clean = url?.trim();
+      if (clean && !list.includes(clean)) {
+        list.push(clean);
+      }
+    };
+    push(liveSePayMeta?.sepayQrImageUrl);
+    if (pendingContext?.sepayQrImageUrl) {
+      push(pendingContext.sepayQrImageUrl);
+    } else if (resolvedAmountVnd !== null && resolvedAmountVnd > 0) {
+      push(
+        buildSePayQrUrl({
+          accountNo: sepayBank.accountNo,
+          bankCode: sepayBank.bankCode,
+          amountVnd: resolvedAmountVnd,
+          transferContent: sepayTransferContent,
+        }),
+      );
+    }
+    push(liveSePayMeta?.qrDataUrl);
+    push(pendingContext?.qrDataUrl);
+    return list;
+  }, [
+    liveSePayMeta?.qrDataUrl,
+    liveSePayMeta?.sepayQrImageUrl,
+    pendingContext?.qrDataUrl,
+    pendingContext?.sepayQrImageUrl,
+    resolvedAmountVnd,
+    sepayBank.accountNo,
+    sepayBank.bankCode,
+    sepayTransferContent,
+  ]);
+
+  const activeQrUrl = useMemo(
+    () => sepayQrCandidates.find((url) => !failedQrUrls.includes(url)) ?? null,
+    [failedQrUrls, sepayQrCandidates],
+  );
+
   return (
     <div className="mx-auto max-w-3xl px-4 py-12 sm:px-6 lg:px-10 lg:py-16">
       <div className="rounded-[28px] border border-[#B08A4A]/35 bg-[#FBF7EF] p-7 shadow-xl sm:p-10">
         {visualState === 'LOADING' ? (
           <div className="py-12 text-center">
             <div className="mx-auto h-12 w-12 animate-spin rounded-full border-2 border-[#B08A4A]/30 border-t-[#8A672C]" />
-            <p className="eyebrow mt-6 text-[#8A672C]">Đang xác thực chữ ký HMAC</p>
+            <p className="eyebrow mt-6 text-[#8A672C]">
+              {isSePayFlow
+                ? 'Đang đối soát giao dịch SePay · MB Bank'
+                : 'Đang xác thực chữ ký HMAC'}
+            </p>
             <h1 className="mt-2 font-editorial text-3xl font-light text-[#1C1410] sm:text-4xl">
               Đang đối soát kết quả thanh toán
             </h1>
             <p className="mt-3 text-sm text-[#6B5B4C]">
-              Hệ thống TryVibe Atelier đang xác minh chữ ký số và đồng bộ trạng thái đơn hàng
-              của bạn…
+              Hệ thống TryVibe đang xác minh giao dịch và đồng bộ trạng thái đơn hàng của bạn…
             </p>
           </div>
         ) : (
@@ -189,9 +496,13 @@ export function PaymentResultClient() {
               <div>
                 <p className="eyebrow text-[#8A672C]">
                   {visualState === 'SUCCESS'
-                    ? 'Xác thực chữ ký số thành công'
+                    ? isSePayFlow
+                      ? 'SePay MB Bank đã xác nhận thanh toán tự động'
+                      : 'Xác thực chữ ký số thành công'
                     : visualState === 'PENDING'
-                      ? 'Đang chờ xác nhận từ ngân hàng'
+                      ? isSePayFlow
+                        ? 'Đang chờ xác nhận chuyển khoản SePay MB Bank'
+                        : 'Đang chờ xác nhận từ ngân hàng'
                       : 'Cảnh báo đối soát thanh toán'}
                 </p>
                 <h1 className="mt-2 font-editorial text-3xl font-light text-[#1C1410] sm:text-4xl">
@@ -207,7 +518,7 @@ export function PaymentResultClient() {
 
               <span
                 data-testid="payment-result-status-badge"
-                className={`inline-flex items-center rounded-full border px-4 py-1.5 text-xs font-medium tracking-[0.14em] uppercase ${
+                className={`inline-flex shrink-0 whitespace-nowrap items-center rounded-full border px-4 py-1.5 text-xs font-medium tracking-[0.14em] uppercase ${
                   visualState === 'SUCCESS'
                     ? 'border-emerald-700/30 bg-emerald-50 text-emerald-900'
                     : visualState === 'PENDING'
@@ -247,7 +558,7 @@ export function PaymentResultClient() {
                 </dt>
                 <dd
                   data-testid="payment-result-order-code"
-                  className="font-mono text-base font-semibold text-[#1C1410]"
+                  className="whitespace-nowrap font-mono text-base font-semibold tabular-nums text-[#1C1410]"
                 >
                   {resolvedOrderCode ? `#${resolvedOrderCode}` : 'Chưa xác định'}
                 </dd>
@@ -257,7 +568,7 @@ export function PaymentResultClient() {
                 <dt className="text-[11px] uppercase tracking-[0.18em] text-[#7A6A5B]">
                   Số tiền giao dịch
                 </dt>
-                <dd className="font-editorial text-2xl font-medium text-[#1C1410]">
+                <dd className="whitespace-nowrap font-editorial text-2xl font-medium tabular-nums text-[#1C1410]">
                   {resolvedAmountVnd !== null ? FORMAT_VND(resolvedAmountVnd) : '—'}
                 </dd>
               </div>
@@ -281,17 +592,196 @@ export function PaymentResultClient() {
               </div>
             </dl>
 
+            {/* Pending SePay MB Bank QR & Transfer Details Card */}
+            {visualState === 'PENDING' && isSePayFlow && resolvedOrderCode ? (
+              <div
+                data-testid="payment-result-sepay-card"
+                className="mt-6 rounded-2xl border border-[#B08A4A]/35 bg-white p-5 shadow-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/20 pb-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[#8A672C]">
+                    Quét mã QR hoặc chuyển khoản SePay · MB Bank
+                  </p>
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-medium text-emerald-900">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-600" />
+                    Đang tự động kiểm tra
+                  </span>
+                </div>
+
+                {copiedToast ? (
+                  <p
+                    role="status"
+                    className="mt-3 rounded-xl bg-[#1C1410] px-3.5 py-2 text-xs text-[#EBCF8F]"
+                  >
+                    ✓ {copiedToast}
+                  </p>
+                ) : null}
+
+                <div className="mt-4 grid items-start gap-5 sm:grid-cols-[190px_1fr]">
+                  <div className="mx-auto w-full max-w-[190px] rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-3 text-center">
+                    {activeQrUrl ? (
+                      <img
+                        src={activeQrUrl}
+                        alt={`Mã QR SePay MB Bank đơn ${resolvedOrderCode}`}
+                        onError={() =>
+                          setFailedQrUrls((prev) =>
+                            prev.includes(activeQrUrl)
+                              ? prev
+                              : [...prev, activeQrUrl],
+                          )
+                        }
+                        className="aspect-square w-full rounded-xl bg-white object-contain"
+                      />
+                    ) : (
+                      <div className="flex aspect-square w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#B08A4A]/45 bg-white p-3 text-center">
+                        <span className="font-editorial text-lg text-[#8A672C]">
+                          SePay MB Bank
+                        </span>
+                        <span className="mt-1 font-mono text-xs font-semibold text-[#1C1410]">
+                          {sepayBank.accountNo}
+                        </span>
+                      </div>
+                    )}
+                    <p className="mt-2 text-[10.5px] text-[#7A6A5B]">
+                      Quét bằng app ngân hàng để điền sẵn số tiền &amp; nội dung.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-2">
+                      <div>
+                        <span className="block text-[10.5px] text-[#7A6A5B]">Ngân hàng</span>
+                        <strong className="text-[#1C1410]">{sepayBank.bankDisplay}</strong>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-2">
+                      <div>
+                        <span className="block text-[10.5px] text-[#7A6A5B]">Số tài khoản</span>
+                        <strong className="font-mono text-sm tabular-nums text-[#1C1410]">
+                          {sepayBank.accountNo}
+                        </strong>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopy(
+                            'accountNo',
+                            sepayBank.accountNo,
+                            `Số tài khoản (${sepayBank.accountNo})`,
+                          )
+                        }
+                        className="shrink-0 whitespace-nowrap rounded-lg border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[#5C431C]"
+                      >
+                        {copiedField === 'accountNo' ? '✓ Đã chép' : 'Sao chép'}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-2">
+                      <div>
+                        <span className="block text-[10.5px] text-[#7A6A5B]">Chủ tài khoản</span>
+                        <strong className="uppercase text-[#1C1410]">
+                          {sepayBank.accountName}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {resolvedAmountVnd !== null ? (
+                      <div className="flex items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-2">
+                        <div>
+                          <span className="block text-[10.5px] text-[#7A6A5B]">Số tiền</span>
+                          <strong className="whitespace-nowrap font-mono text-sm tabular-nums text-[#1C1410]">
+                            {FORMAT_VND(resolvedAmountVnd)}
+                          </strong>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              'amount',
+                              String(Math.round(resolvedAmountVnd)),
+                              `Số tiền (${FORMAT_VND(resolvedAmountVnd)})`,
+                            )
+                          }
+                          className="shrink-0 whitespace-nowrap rounded-lg border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[#5C431C]"
+                        >
+                          {copiedField === 'amount' ? '✓ Đã chép' : 'Sao chép'}
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div className="rounded-xl border border-[#B08A4A]/45 bg-[#F4EBDA]/80 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="block text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
+                            Nội dung chuyển khoản
+                          </span>
+                          <code className="mt-0.5 inline-block rounded bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#1C1410]">
+                            {sepayTransferContent}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              'content',
+                              sepayTransferContent,
+                              `Nội dung (${sepayTransferContent})`,
+                            )
+                          }
+                          className="shrink-0 whitespace-nowrap rounded-lg bg-[#1C1410] px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[#EBCF8F]"
+                        >
+                          {copiedField === 'content' ? '✓ Đã chép' : 'Sao chép'}
+                        </button>
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-[#5C431C]">
+                        Giữ nguyên nội dung chuyển khoản để SePay tự động xác nhận đơn trong 5–15
+                        giây.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {sepayCheckNotice ? (
+                  <p
+                    role="status"
+                    className="mt-3 rounded-xl border border-[#B08A4A]/40 bg-[#F4EBDA]/75 px-3.5 py-2 text-xs text-[#3B2E25]"
+                  >
+                    {sepayCheckNotice}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
             <div className="mt-8 flex flex-wrap items-center gap-3">
+              {visualState === 'PENDING' && isSePayFlow && resolvedOrderCode ? (
+                <button
+                  type="button"
+                  data-testid="payment-result-sepay-check-btn"
+                  disabled={checkingSePay}
+                  onClick={() => void checkSePayStatusNow(false)}
+                  className="btn btn--gold !px-6 !py-3 !text-xs disabled:opacity-50"
+                >
+                  {checkingSePay
+                    ? 'Đang kiểm tra giao dịch SePay...'
+                    : 'Tôi đã chuyển khoản · Kiểm tra ngay'}
+                </button>
+              ) : null}
+
               {resolvedOrderCode ? (
                 <Link
                   href={`/don-hang/${encodeURIComponent(resolvedOrderCode)}`}
-                  className="btn btn--gold !px-6 !py-3 !text-xs"
+                  className={
+                    visualState === 'PENDING' && isSePayFlow
+                      ? 'btn btn--line !px-6 !py-3 !text-xs'
+                      : 'btn btn--gold !px-6 !py-3 !text-xs'
+                  }
                 >
                   Theo dõi đơn hàng #{resolvedOrderCode}
                 </Link>
               ) : null}
 
-              {visualState === 'PENDING' || networkError ? (
+              {(visualState === 'PENDING' && !isSePayFlow) || networkError ? (
                 <button
                   type="button"
                   onClick={() => void verifyReturn()}

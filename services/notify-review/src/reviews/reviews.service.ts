@@ -34,7 +34,7 @@ import {
   type NotifyReviewConfig,
 } from '../config/env';
 import { NotifyDbService } from '../db/notify-db.service';
-import { runNotifyReviewSeed, type NotifySeedSummary } from '../db/seed';
+import type { NotifySeedSummary } from '../db/seed';
 import { ReviewEventPublisherService } from '../messaging/review-event-publisher.service';
 import {
   computeFallbackVietnameseSentiment,
@@ -342,6 +342,70 @@ function parsePhotoUrls(raw: unknown): string[] {
     }
   }
   return [];
+}
+
+export function validateAndSanitizeReviewPhotoUrls(urls: readonly string[] | undefined): string[] {
+  if (!urls || urls.length === 0) {
+    return [];
+  }
+  if (urls.length > 5) {
+    throw new BadRequestException({
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'Tối đa 5 ảnh thực tế cho mỗi đánh giá sản phẩm.',
+      details: { photoCount: urls.length },
+    });
+  }
+
+  const sanitized: string[] = [];
+  for (const rawUrl of urls) {
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmed) {
+      continue;
+    }
+    if (trimmed.length > 2048) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Đường dẫn ảnh đánh giá quá dài.',
+      });
+    }
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('data:text/') ||
+      lower.startsWith('data:application/')
+    ) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Đường dẫn ảnh đánh giá không hợp lệ.',
+      });
+    }
+
+    const isSafeRelative =
+      trimmed.startsWith('/media/') ||
+      trimmed.startsWith('/images/') ||
+      trimmed.startsWith('/uploads/');
+    let isSafeHttp = false;
+    if (!isSafeRelative) {
+      try {
+        const parsed = new URL(trimmed);
+        isSafeHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        isSafeHttp = false;
+      }
+    }
+
+    if (!isSafeRelative && !isSafeHttp) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Ảnh đánh giá "${trimmed.slice(0, 80)}" phải là đường dẫn HTTP(S) hoặc media nội bộ hợp lệ.`,
+      });
+    }
+
+    sanitized.push(trimmed);
+  }
+
+  return Array.from(new Set(sanitized));
 }
 
 function parseJsonObject(raw: unknown): Record<string, unknown> | null {
@@ -694,18 +758,8 @@ export class ReviewsService implements OnModuleInit {
   ) {}
 
   async onModuleInit(): Promise<void> {
-    const client = await this.db.getClient();
-    const summary = await runNotifyReviewSeed(client);
-    this.lastSeedSummary = summary;
-    this.logger.info(
-      {
-        skipped: summary.skipped,
-        totalReviews: summary.totalReviews,
-        totalProductsCovered: summary.totalProductsCovered,
-        notificationLogs: summary.notificationLogs,
-      },
-      'Verified Fit Reviews idempotent seed ready',
-    );
+    await this.db.getClient();
+    this.logger.info('ReviewsService initialized cleanly (zero auto-seed)');
   }
 
   public getLastSeedSummary(): NotifySeedSummary | null {
@@ -1157,6 +1211,77 @@ export class ReviewsService implements OnModuleInit {
     }
   }
 
+  /**
+   * Triggers idempotent Loyalty `EARN_REVIEW` bonus (+50 điểm) in `auth-customer`
+   * whenever a verified customer review with photos is created (APPROVED) or approved in moderation.
+   * Non-blocking and best-effort so review submission never fails if auth-customer is temporarily offline.
+   */
+  private async triggerLoyaltyEarnForPhotoReview(
+    params: {
+      reviewId: string;
+      userId: string;
+      productId: string;
+      photoCount: number;
+    },
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<boolean> {
+    if (params.photoCount <= 0) {
+      return false;
+    }
+    const authBaseUrl = this.config.infra.authCustomerServiceUrl?.trim();
+    if (!authBaseUrl) {
+      return false;
+    }
+
+    const endpoint = `${authBaseUrl}/v1/internal/loyalty/earn-or-burn`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': this.config.internalServiceSecret,
+          [HTTP_HEADERS.CORRELATION_ID]: correlationId,
+          [TRACEPARENT_HEADER]: createChildTraceparent(traceparent),
+        },
+        body: JSON.stringify({
+          userId: params.userId,
+          txType: 'EARN_REVIEW',
+          pointsDelta: 50,
+          points: 50,
+          referenceType: 'REVIEW',
+          referenceId: params.reviewId,
+          idempotencyKey: `earn:review:${params.reviewId}`,
+          note: `Thưởng đánh giá độ vừa kèm ${params.photoCount} ảnh thực tế (SP ${params.productId})`,
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        this.logger.warn(
+          { endpoint, status: response.status, reviewId: params.reviewId, correlationId },
+          'Loyalty EARN_REVIEW callback returned non-2xx (non-fatal)',
+        );
+        return false;
+      }
+      return true;
+    } catch (error: unknown) {
+      this.logger.warn(
+        {
+          endpoint,
+          reviewId: params.reviewId,
+          correlationId,
+          err: error instanceof Error ? error.message : String(error),
+        },
+        'Loyalty EARN_REVIEW callback failed (non-fatal)',
+      );
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async createReview(
     rawBody: unknown,
     actor: ReviewActorContext,
@@ -1260,7 +1385,7 @@ export class ReviewsService implements OnModuleInit {
       payload.rating,
       { correlationId, userId },
     );
-    const photoUrls = payload.photoUrls ?? [];
+    const photoUrls = validateAndSanitizeReviewPhotoUrls(payload.photoUrls);
     const normalizedSize = payload.sizePurchased.trim().toUpperCase();
 
     let insertedRow: ProductReviewRow | undefined;
@@ -1326,6 +1451,19 @@ export class ReviewsService implements OnModuleInit {
     ]);
 
     this.eventPublisher.dispatchFitStatsUpdated(fitStats, correlationId, traceparent);
+
+    if (photoUrls.length > 0 && review.moderationStatus === ReviewModerationStatus.APPROVED) {
+      void this.triggerLoyaltyEarnForPhotoReview(
+        {
+          reviewId: review.id,
+          userId: review.userId,
+          productId: review.productId,
+          photoCount: photoUrls.length,
+        },
+        correlationId,
+        traceparent,
+      );
+    }
 
     return { review, fitStats, sentimentSummary, sentiment };
   }
@@ -1582,6 +1720,24 @@ export class ReviewsService implements OnModuleInit {
     ]);
 
     this.eventPublisher.dispatchFitStatsUpdated(fitStats, correlationId, traceparent);
+
+    if (
+      before.moderationStatus !== ReviewModerationStatus.APPROVED &&
+      after.moderationStatus === ReviewModerationStatus.APPROVED &&
+      !after.isHidden &&
+      after.photoUrls.length > 0
+    ) {
+      void this.triggerLoyaltyEarnForPhotoReview(
+        {
+          reviewId: after.id,
+          userId: after.userId,
+          productId: after.productId,
+          photoCount: after.photoUrls.length,
+        },
+        correlationId,
+        traceparent,
+      );
+    }
 
     return {
       review: after,

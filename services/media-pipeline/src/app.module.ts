@@ -3,6 +3,8 @@ import { APP_FILTER } from '@nestjs/core';
 import { ApiExceptionFilter } from './common/media-api.exception';
 import { loadMediaPipelineConfig, MEDIA_CONFIG_TOKEN } from './config/env';
 import { MediaDbService } from './db/media-db.service';
+import { HeroAssetLockClient } from './media/hero-asset-lock.client';
+import { InternalMediaController } from './media/internal-media.controller';
 import { MediaController } from './media/media.controller';
 import { MediaService } from './media/media.service';
 import { MediaEventPublisherService } from './messaging/media-event-publisher.service';
@@ -10,7 +12,7 @@ import { MediaPipelineController } from './service.controller';
 import { MinioStorageService } from './storage/minio-storage.service';
 
 @Module({
-  controllers: [MediaPipelineController, MediaController],
+  controllers: [MediaPipelineController, MediaController, InternalMediaController],
   providers: [
     {
       provide: MEDIA_CONFIG_TOKEN,
@@ -23,6 +25,7 @@ import { MinioStorageService } from './storage/minio-storage.service';
     MediaDbService,
     MinioStorageService,
     MediaEventPublisherService,
+    HeroAssetLockClient,
     MediaService,
   ],
 })

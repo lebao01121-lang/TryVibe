@@ -27,7 +27,15 @@ import {
   usePrefersReducedMotion,
 } from '@atelier/motion-kit';
 import { showAtelierToast } from '@/components/AtelierToastProvider';
-import { apiFetch } from '@/lib/api-client';
+import { apiFetch, getStoredSession } from '@/lib/api-client';
+import {
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import {
+  attachTryVibeGarmentDragData,
+  pipMirrorStore,
+} from '@/features/virtual-tryon/vton/pipMirrorStore';
 import { FORMAT_VND } from '@/lib/catalog-data';
 import { ensureGsapRegistered, gsap, ScrollTrigger } from '@/lib/gsap-setup';
 import { useAdaptivePerformance } from '@/lib/performance/AdaptivePerformanceProvider';
@@ -340,36 +348,73 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
     !effectiveCameraActive &&
     !reducedMotion;
 
-  // Pinned ScrollTrigger writing directly to focusRef.current (zero 60Hz setState)
+  // Pinned ScrollTrigger writing directly to focusRef.current (zero 60Hz setState).
+  // Gate on `webglReady === true` AND `(min-width: 768px)` + `revertOnUpdate: true`
+  // so mobile viewports never create or leak a `.pin-spacer` wrapper.
   useGSAP(
     () => {
       ensureGsapRegistered();
       scrollTriggerRef.current = null;
 
-      if (useFallback || items.length <= 1 || !sectionRef.current) {
+      const sectionEl = sectionRef.current;
+      if (
+        useFallback ||
+        webglReady !== true ||
+        items.length <= 1 ||
+        !sectionEl
+      ) {
         return;
       }
 
-      const st = ScrollTrigger.create({
-        trigger: sectionRef.current,
-        start: 'top top',
-        end: () =>
-          `+=${Math.round(window.innerHeight * 0.62 * Math.max(1, items.length - 1))}`,
-        pin: true,
-        anticipatePin: 1,
-        invalidateOnRefresh: true,
-        onUpdate: (self) => {
-          const maxIdx = Math.max(0, items.length - 1);
-          focusRef.current = plateau(self.progress * maxIdx);
-        },
+      const mm = gsap.matchMedia();
+      let refreshRafId: number | null = null;
+
+      mm.add('(min-width: 768px)', () => {
+        const st = ScrollTrigger.create({
+          trigger: sectionEl,
+          start: 'top top',
+          end: () =>
+            `+=${Math.round(window.innerHeight * 0.62 * Math.max(1, items.length - 1))}`,
+          pin: true,
+          anticipatePin: 1,
+          invalidateOnRefresh: true,
+          refreshPriority: 3,
+          onUpdate: (self) => {
+            const maxIdx = Math.max(0, items.length - 1);
+            focusRef.current = plateau(self.progress * maxIdx);
+          },
+        });
+        scrollTriggerRef.current = st;
+
+        refreshRafId = window.requestAnimationFrame(() => {
+          refreshRafId = null;
+          ScrollTrigger.refresh();
+        });
+
+        return () => {
+          if (refreshRafId !== null) {
+            window.cancelAnimationFrame(refreshRafId);
+            refreshRafId = null;
+          }
+          st.kill(true);
+          scrollTriggerRef.current = null;
+        };
       });
-      scrollTriggerRef.current = st;
 
       return () => {
+        if (refreshRafId !== null) {
+          window.cancelAnimationFrame(refreshRafId);
+          refreshRafId = null;
+        }
+        mm.revert();
         scrollTriggerRef.current = null;
       };
     },
-    { scope: sectionRef, dependencies: [items.length, useFallback] },
+    {
+      scope: sectionRef,
+      dependencies: [items.length, useFallback, webglReady],
+      revertOnUpdate: true,
+    },
   );
 
   // Subtle entrance micro-animation on frosted card when presented garment changes
@@ -515,6 +560,25 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
         return;
       }
 
+      if (!getStoredSession()?.accessToken) {
+        requireStorefrontAuthForService({
+          type: 'ADD_TO_CART',
+          productId: item.productId,
+          variantId: variant.id,
+          skuId: sku.id,
+          sizeCode: sku.sizeCode,
+          colorName: variant.colorName,
+          quantity: 1,
+          unitPriceVnd: sku.salePriceVnd ?? item.minPriceVnd,
+          productTitle: item.name,
+          thumbnailUrl: variant.lookbookMainUrl || variant.tryonFlatPreviewUrl || undefined,
+          openCartDrawer: true,
+          returnPath: getCurrentReturnPath(),
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
       setAddingProductId(item.productId);
       setBagFeedback(null);
 
@@ -581,14 +645,15 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
       : null;
 
   return (
-    <section
-      ref={sectionRef}
-      className="rack relative min-h-[100svh] bg-[#1C1410] text-[#FBF7EF]"
-      id="rack"
-      data-nav-theme="dark"
-      data-rack-mode={useFallback ? 'flat' : 'webgl'}
-      data-frameloop={shouldRender ? 'always' : 'never'}
-    >
+    <div className="relative w-full" data-pin-host="rack">
+      <section
+        ref={sectionRef}
+        className="rack relative min-h-[100svh] bg-[#1C1410] text-[#FBF7EF]"
+        id="rack"
+        data-nav-theme="dark"
+        data-rack-mode={useFallback ? 'flat' : 'webgl'}
+        data-frameloop={shouldRender ? 'always' : 'never'}
+      >
       <div className="rack__wall" aria-hidden="true" />
 
       {useFallback ? (
@@ -662,6 +727,26 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
           <aside
             ref={cardRef}
             id="rackCard"
+            draggable={activeItem.isTryonEnabled}
+            onDragStart={(event) => {
+              if (!activeItem.isTryonEnabled) return;
+              attachTryVibeGarmentDragData(event.dataTransfer, {
+                productId: activeItem.productId,
+                variantId: activeVariant?.id,
+                skuId: activeSku?.id,
+                slug: activeItem.slug,
+                name: activeItem.name,
+                imageUrl:
+                  activeVariant?.tryonFlatPreviewUrl ||
+                  activeVariant?.frontCutoutUrl ||
+                  activeVariant?.lookbookMainUrl ||
+                  '',
+                colorName: activeVariant?.colorName,
+                colorHex: activeVariant?.colorHex,
+                priceVnd: activePriceVnd,
+                garmentCategory: activeItem.tryonGarmentCategory,
+              });
+            }}
             data-cursor="default"
             className={`rack__card absolute right-[clamp(16px,5vw,72px)] bottom-[clamp(40px,10vh,110px)] z-[3] w-[min(380px,88vw)] transition-opacity duration-500 ${
               isPresenting ? 'opacity-100' : 'opacity-60'
@@ -762,16 +847,44 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                 {isAddingActive ? 'Đang thêm...' : '+ Thêm vào giỏ'}
               </button>
               {activeItem.isTryonEnabled ? (
-                <button
-                  type="button"
-                  data-testid="rack-tryon-btn"
-                  onClick={() => handleOpenTryOn(activeItem)}
-                  className="inline-flex items-center justify-center rounded-full border border-[#EBCF8F]/60 bg-[#2A1E17]/85 px-4 py-2.5 text-[11px] font-medium tracking-[0.14em] uppercase text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
-                  data-cursor="view"
-                  data-cursor-label="Thử AI"
-                >
-                  ✦ Ướm thử AI
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="rack-pip-tryon-btn"
+                    onClick={() =>
+                      pipMirrorStore.openOrSwapInPip({
+                        productId: activeItem.productId,
+                        variantId: activeVariant?.id,
+                        skuId: activeSku?.id,
+                        slug: activeItem.slug,
+                        name: activeItem.name,
+                        imageUrl:
+                          activeVariant?.tryonFlatPreviewUrl ||
+                          activeVariant?.frontCutoutUrl ||
+                          activeVariant?.lookbookMainUrl ||
+                          '',
+                        colorName: activeVariant?.colorName,
+                        colorHex: activeVariant?.colorHex,
+                        priceVnd: activePriceVnd,
+                        garmentCategory: activeItem.tryonGarmentCategory,
+                      })
+                    }
+                    className="inline-flex cursor-pointer items-center justify-center rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/85 px-3 py-2.5 text-[10.5px] font-medium tracking-[0.1em] uppercase text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                    title="Thử nhanh trên Gương Nổi PiP hoặc kéo thẻ thả vào gương"
+                  >
+                    + Thử Ngay
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rack-tryon-btn"
+                    onClick={() => handleOpenTryOn(activeItem)}
+                    className="inline-flex items-center justify-center rounded-full border border-[#EBCF8F]/60 bg-[#2A1E17]/85 px-4 py-2.5 text-[11px] font-medium tracking-[0.14em] uppercase text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
+                    data-cursor="view"
+                    data-cursor-label="Thử AI"
+                  >
+                    ✦ Ướm thử AI
+                  </button>
+                </>
               ) : null}
             </div>
 
@@ -840,6 +953,7 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
           </div>
         </div>
       )}
-    </section>
+      </section>
+    </div>
   );
 }

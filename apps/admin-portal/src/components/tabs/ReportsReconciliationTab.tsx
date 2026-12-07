@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BiExportFormat,
+  BiExportScope,
   InventoryLedgerReason,
   OrderStatus,
   Permission,
@@ -10,6 +12,7 @@ import {
   RmaType,
   canReadCostPrice,
   hasPermission,
+  type BiPnlWaterfallResponseDto,
   type GoodsReceiptDTO,
   type InventoryLedgerEntryDto,
   type OrderDTO,
@@ -18,12 +21,20 @@ import {
   type Role,
   type SupplierDTO,
 } from '@atelier/contracts';
-import { adminFetch } from '@/lib/api-client';
+import {
+  adminFetch,
+  adminFetchBlob,
+  triggerBlobDownload,
+} from '@/lib/api-client';
+import { PaginationBar } from '@/components/PaginationBar';
+import { usePagination } from '@/hooks/usePagination';
 import { emitPortalToast } from '../PortalToastBanner';
+import { fetchCanonicalBiPnlWaterfall } from './bi/bi-utils';
 
 export interface ReportsReconciliationTabProps {
   roles: readonly Role[];
   darkMode?: boolean;
+  onOpenCopilotWithPrompt?: (prompt: string) => void;
 }
 
 type OrderReconcileGroupKey = 'PAID_DELIVERED' | 'AWAITING_PAYMENT' | 'CANCELLED_LATE';
@@ -131,11 +142,15 @@ const LEDGER_REASON_VI: Record<InventoryLedgerReason, string> = {
   [InventoryLedgerReason.INITIAL_SEED]: 'Khởi tạo tồn',
   [InventoryLedgerReason.RESERVE]: 'Giữ chỗ (Reserve)',
   [InventoryLedgerReason.COMMIT]: 'Chốt đơn (Commit)',
+  [InventoryLedgerReason.OUTBOUND_SHIP]: 'Xuất kho giao vận',
   [InventoryLedgerReason.RELEASE_EXPIRED]: 'Tự nhả hết hạn 15p',
   [InventoryLedgerReason.CANCEL_RELEASE]: 'Hủy giữ chỗ',
   [InventoryLedgerReason.GRN_INBOUND]: 'Nhập kho GRN',
   [InventoryLedgerReason.RMA_RESTOCK]: 'Hoàn kho RMA',
+  [InventoryLedgerReason.OUTBOUND_RTV]: 'Xuất trả NCC (RTV)',
+  [InventoryLedgerReason.SHRINKAGE_WRITE_OFF]: 'Hao hụt / Hư hỏng',
   [InventoryLedgerReason.ADJUSTMENT]: 'Điều chỉnh thủ công',
+  [InventoryLedgerReason.TRANSFER_IN_TRANSIT]: 'Chuyển kho đi đường',
   [InventoryLedgerReason.TRANSFER_OUT]: 'Xuất chuyển kho',
   [InventoryLedgerReason.TRANSFER_IN]: 'Nhập chuyển kho',
 };
@@ -156,6 +171,7 @@ const ORDER_STATUS_VI: Record<OrderStatus, string> = {
 export function ReportsReconciliationTab({
   roles,
   darkMode = false,
+  onOpenCopilotWithPrompt,
 }: ReportsReconciliationTabProps) {
   const canReadOrders = hasPermission(roles, Permission.ORDER_READ);
   const canReadPo = hasPermission(roles, Permission.INVENTORY_PO_READ);
@@ -168,6 +184,11 @@ export function ReportsReconciliationTab({
   const [goodsReceipts, setGoodsReceipts] = useState<GoodsReceiptDTO[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierDTO[]>([]);
   const [ledger, setLedger] = useState<InventoryLedgerEntryDto[]>([]);
+  const [pnlWaterfall, setPnlWaterfall] =
+    useState<BiPnlWaterfallResponseDto | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<BiExportFormat | null>(
+    null,
+  );
 
   const [loading, setLoading] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
@@ -189,25 +210,30 @@ export function ReportsReconciliationTab({
         return adminFetch<unknown>('/api/v1/admin/procurement/purchase-orders');
       };
 
-      const [ordersRes, rmaRes, poRes, grnRes, supRes, ledgerRes] = await Promise.all([
-        canReadOrders
-          ? adminFetch<unknown>('/api/v1/admin/orders?limit=250')
-          : Promise.resolve(null),
-        canReadOrders
-          ? adminFetch<unknown>('/api/v1/admin/rma?limit=250')
-          : Promise.resolve(null),
-        fetchPurchaseOrders(),
-        canReadPo
-          ? adminFetch<unknown>('/api/v1/admin/procurement/goods-receipts')
-          : Promise.resolve(null),
-        canReadPo
-          ? adminFetch<unknown>('/api/v1/admin/procurement/suppliers')
-          : Promise.resolve(null),
-        canReadInventory
-          ? adminFetch<unknown>('/api/v1/admin/inventory/ledger?limit=250')
-          : Promise.resolve(null),
-      ]);
+      const [pnlRes, ordersRes, rmaRes, poRes, grnRes, supRes, ledgerRes] =
+        await Promise.all([
+          fetchCanonicalBiPnlWaterfall(roles, {}, 15_000),
+          canReadOrders
+            ? adminFetch<unknown>('/api/v1/admin/orders?limit=250')
+            : Promise.resolve(null),
+          canReadOrders
+            ? adminFetch<unknown>('/api/v1/admin/rma?limit=250')
+            : Promise.resolve(null),
+          fetchPurchaseOrders(),
+          canReadPo
+            ? adminFetch<unknown>('/api/v1/admin/procurement/goods-receipts')
+            : Promise.resolve(null),
+          canReadPo
+            ? adminFetch<unknown>('/api/v1/admin/procurement/suppliers')
+            : Promise.resolve(null),
+          canReadInventory
+            ? adminFetch<unknown>('/api/v1/admin/inventory/ledger?limit=250')
+            : Promise.resolve(null),
+        ]);
 
+      if (pnlRes?.ok && pnlRes.data) {
+        setPnlWaterfall(pnlRes.data);
+      }
       if (ordersRes?.ok) {
         setOrders(extractList<OrderDTO>(ordersRes.data, ['items', 'orders', 'list']));
       }
@@ -258,7 +284,7 @@ export function ReportsReconciliationTab({
         });
       }
     },
-    [canReadInventory, canReadOrders, canReadPo],
+    [roles, canReadInventory, canReadOrders, canReadPo],
   );
 
   useEffect(() => {
@@ -283,16 +309,38 @@ export function ReportsReconciliationTab({
     return map;
   }, [goodsReceipts]);
 
-  // 4 Financial & SLA Summary Cards
+  // 4 Financial & SLA Summary Cards — sourced authoritatively from Canonical SQL BI P&L Waterfall (/api/v1/admin/bi/pnl-waterfall)
   const financialSummary = useMemo(() => {
     const paidOrders = orders.filter(
       (o) => classifyOrderBucket(o.status) === 'PAID_DELIVERED',
     );
-    const gmvVnd = paidOrders.reduce((sum, o) => sum + o.totalAmountVnd, 0);
-    const aovVnd = paidOrders.length > 0 ? Math.round(gmvVnd / paidOrders.length) : 0;
+    const fallbackGmvVnd = paidOrders.reduce((sum, o) => sum + o.totalAmountVnd, 0);
+    const fallbackDiscountVnd = paidOrders.reduce(
+      (sum, o) => sum + o.voucherDiscountVnd + o.comboDiscountVnd,
+      0,
+    );
 
+    const gmvVnd =
+      pnlWaterfall !== null ? pnlWaterfall.gmvVnd : fallbackGmvVnd;
+    const netRevenueVnd =
+      pnlWaterfall !== null
+        ? pnlWaterfall.netRevenueVnd
+        : Math.max(0, fallbackGmvVnd - fallbackDiscountVnd);
+    const paidOrderCount =
+      pnlWaterfall !== null ? pnlWaterfall.totalValidOrders : paidOrders.length;
+    const totalOrderCount =
+      pnlWaterfall !== null
+        ? pnlWaterfall.totalValidOrders + pnlWaterfall.excludedNonRevenueOrders
+        : orders.length;
+    const aovVnd = paidOrderCount > 0 ? Math.round(netRevenueVnd / paidOrderCount) : 0;
+
+    const rmaCount = rmas.length;
     const rmaRatePct =
-      orders.length > 0 ? Number(((rmas.length / orders.length) * 100).toFixed(1)) : 0;
+      paidOrderCount > 0
+        ? Number(((rmaCount / paidOrderCount) * 100).toFixed(1))
+        : orders.length > 0
+          ? Number(((rmas.length / orders.length) * 100).toFixed(1))
+          : 0;
     const sizeExchangeCount = rmas.filter(
       (r) => r.type === RmaType.SIZE_EXCHANGE,
     ).length;
@@ -300,7 +348,9 @@ export function ReportsReconciliationTab({
     let totalPoVnd = 0;
     let hasAnyPoCost = false;
     const activePos = purchaseOrders.filter(
-      (po) => po.status !== PurchaseOrderStatus.DA_HUY,
+      (po) =>
+        po.status !== PurchaseOrderStatus.DA_HUY &&
+        po.status !== PurchaseOrderStatus.CANCELLED,
     );
     for (const po of activePos) {
       const cost = computePoTotalVnd(po);
@@ -310,20 +360,47 @@ export function ReportsReconciliationTab({
       }
     }
 
+    const effectiveShowCost = showCostPrice && !pnlWaterfall?.costDataRedacted;
+    const canonicalDiscounts =
+      pnlWaterfall !== null
+        ? pnlWaterfall.voucherDiscountVnd +
+          pnlWaterfall.comboDiscountVnd +
+          pnlWaterfall.loyaltyDiscountVnd
+        : fallbackDiscountVnd;
+
     return {
       gmvVnd,
+      netRevenueVnd,
+      voucherComboDiscountVnd: canonicalDiscounts,
+      rmaRefundVnd: pnlWaterfall?.rmaRefundVnd ?? 0,
+      realizedCogsVnd: effectiveShowCost ? pnlWaterfall?.realizedCogsVnd : undefined,
+      grossProfitVnd: effectiveShowCost ? pnlWaterfall?.grossProfitVnd : undefined,
+      grossMarginPct: effectiveShowCost ? pnlWaterfall?.grossMarginPct : undefined,
+      contributionMarginVnd: effectiveShowCost
+        ? pnlWaterfall?.contributionMarginVnd
+        : undefined,
+      contributionMarginPct: effectiveShowCost
+        ? pnlWaterfall?.contributionMarginPct
+        : undefined,
       aovVnd,
-      paidOrderCount: paidOrders.length,
-      totalOrderCount: orders.length,
-      rmaCount: rmas.length,
+      paidOrderCount,
+      totalOrderCount,
+      rmaCount,
       rmaRatePct,
       sizeExchangeCount,
       totalPoVnd,
-      hasAnyPoCost: showCostPrice && hasAnyPoCost,
+      hasAnyPoCost: effectiveShowCost && hasAnyPoCost,
       activePoCount: activePos.length,
       grnCount: goodsReceipts.length,
     };
-  }, [goodsReceipts.length, orders, purchaseOrders, rmas, showCostPrice]);
+  }, [
+    goodsReceipts.length,
+    orders,
+    pnlWaterfall,
+    purchaseOrders,
+    rmas,
+    showCostPrice,
+  ]);
 
   // Order & Payment Reconciliation Grouped Rows
   const orderReconciliationBuckets = useMemo(() => {
@@ -405,6 +482,7 @@ export function ReportsReconciliationTab({
       if (poStatusFilter === 'DA_XAC_NHAN') {
         return (
           po.status === PurchaseOrderStatus.CHO_NCC_XAC_NHAN ||
+          po.status === PurchaseOrderStatus.PO_CONFIRMED ||
           po.status === PurchaseOrderStatus.NCC_DA_XAC_NHAN ||
           po.status === PurchaseOrderStatus.HOAN_TAT_MOT_PHAN
         );
@@ -413,8 +491,46 @@ export function ReportsReconciliationTab({
     });
   }, [poStatusFilter, purchaseOrders]);
 
-  // CSV Export Handlers (Real Client-Side UTF-8 BOM)
+  const ordersPag = usePagination(filteredOrders, {
+    defaultPageSize: 10,
+    resetDeps: [orderBucketFilter],
+  });
+  const poPag = usePagination(filteredPurchaseOrders, {
+    defaultPageSize: 15,
+    resetDeps: [poStatusFilter],
+  });
+  const ledgerPag = usePagination(ledger, {
+    defaultPageSize: 10,
+  });
+
+  // CSV Export Handlers (Real Client-Side UTF-8 BOM) & Canonical BI Export (CSV / XLSX / PDF)
   const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+  const handleExportBiAccounting = async (format: BiExportFormat) => {
+    setExportingFormat(format);
+    const res = await adminFetchBlob(
+      `/api/v1/admin/bi/export?scope=${encodeURIComponent(BiExportScope.PNL)}&format=${encodeURIComponent(format)}`,
+      { timeoutMs: 25_000 },
+    );
+    if (res.ok && res.data) {
+      const filename = `tryvibe-bi-pnl-${dateStamp}.${format}`;
+      triggerBlobDownload(res.data, filename);
+      emitPortalToast({
+        kind: 'success',
+        title: `XUẤT P&L KẾ TOÁN (${format.toUpperCase()})`,
+        message: `Đã tải tệp ${filename} từ nguồn SQL BI đồng nhất.`,
+      });
+    } else {
+      emitPortalToast({
+        kind: 'error',
+        title: 'XUẤT BÁO CÁO BI THẤT BẠI',
+        message:
+          res.error?.message ||
+          `Không thể xuất P&L (${format.toUpperCase()}) từ /api/v1/admin/bi/export.`,
+      });
+    }
+    setExportingFormat(null);
+  };
 
   const handleExportOrdersCsv = () => {
     const headers = [
@@ -544,6 +660,9 @@ export function ReportsReconciliationTab({
     ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
     : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
   const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+  const paginationCls = darkMode
+    ? '!border-[#B08A4A]/25 !bg-[#231912] [&_p]:!text-[#B4A391] [&_p_span]:!text-[#FBF7EF]'
+    : '';
 
   const getBucketBadgeCls = (key: OrderReconcileGroupKey): string => {
     if (key === 'PAID_DELIVERED') {
@@ -577,9 +696,10 @@ export function ReportsReconciliationTab({
             ? 'border-amber-500/45 bg-amber-950/50 text-amber-300'
             : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]',
         };
+      case PurchaseOrderStatus.PO_CONFIRMED:
       case PurchaseOrderStatus.NCC_DA_XAC_NHAN:
         return {
-          label: 'DA_XAC_NHAN · NCC chốt lịch',
+          label: 'PO_CONFIRMED · Đã chốt nhập hàng',
           cls: darkMode
             ? 'border-sky-500/40 bg-sky-950/50 text-sky-300'
             : 'border-[#2E5A8B]/40 bg-[#F2F7FC] text-[#1E4066]',
@@ -600,7 +720,7 @@ export function ReportsReconciliationTab({
         };
       default:
         return {
-          label: 'DA_HUY',
+          label: 'CANCELLED',
           cls: darkMode
             ? 'border-[#7A6A5B]/40 bg-[#261E19] text-[#B4A391]'
             : 'border-[#7A6A5B]/35 bg-[#F4EBDA]/65 text-[#5C4B41]',
@@ -714,6 +834,34 @@ export function ReportsReconciliationTab({
             >
               ↓ Xuất CSV Sổ cái Kho ({ledger.length})
             </button>
+
+            <button
+              type="button"
+              data-testid="reports-export-bi-xlsx"
+              disabled={exportingFormat !== null}
+              onClick={() => void handleExportBiAccounting(BiExportFormat.XLSX)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                darkMode
+                  ? 'border-emerald-400/45 bg-emerald-950/45 text-emerald-300 hover:bg-emerald-900/50'
+                  : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32] hover:bg-[#DDF5E7]'
+              }`}
+            >
+              {exportingFormat === BiExportFormat.XLSX ? 'Đang xuất...' : '↓ P&L Excel (.xlsx)'}
+            </button>
+
+            <button
+              type="button"
+              data-testid="reports-export-bi-pdf"
+              disabled={exportingFormat !== null}
+              onClick={() => void handleExportBiAccounting(BiExportFormat.PDF)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                darkMode
+                  ? 'border-[#EBCF8F]/45 bg-[#231912] text-[#EBCF8F] hover:bg-[#2E2216]'
+                  : 'border-[#B08A4A]/50 bg-[#F4EBDA] text-[#7A571F] hover:bg-[#EAE0CE]'
+              }`}
+            >
+              {exportingFormat === BiExportFormat.PDF ? 'Đang xuất...' : '↓ P&L PDF'}
+            </button>
           </div>
         </div>
 
@@ -727,7 +875,8 @@ export function ReportsReconciliationTab({
               {formatVnd(financialSummary.gmvVnd)}
             </p>
             <p className={`mt-1.5 text-[11px] ${secondaryCls}`}>
-              Từ <strong>{financialSummary.paidOrderCount}</strong> /{' '}
+              Thuần: <strong className="font-mono">{formatVnd(financialSummary.netRevenueVnd)}</strong> ·{' '}
+              <strong>{financialSummary.paidOrderCount}</strong> /{' '}
               {financialSummary.totalOrderCount} đơn hợp lệ
             </p>
           </div>
@@ -784,6 +933,105 @@ export function ReportsReconciliationTab({
             </p>
           </div>
         </div>
+
+        {/* Authoritative Single-Source 4-Layer SQL P&L Waterfall Strip */}
+        {pnlWaterfall ? (
+          <div
+            data-testid="reports-pnl-waterfall-strip"
+            className={`mt-4 rounded-2xl border p-4 ${subCardCls}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className={`font-mono text-[10px] font-semibold uppercase tracking-[0.16em] ${goldTextCls}`}>
+                THÁC LÃI – LỖ 4 TẦNG ĐỒNG BỘ SQL (GMV → NET REVENUE → GROSS MARGIN → CONTRIBUTION MARGIN)
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`font-mono text-[10px] ${mutedCls}`}>
+                  Nguồn chuẩn: /api/v1/admin/bi/pnl-waterfall ·{' '}
+                  {pnlWaterfall.ledgerReconciliation.totalVarianceVnd === 0
+                    ? '0₫ lệch sổ cái'
+                    : `Lệch ${formatVnd(pnlWaterfall.ledgerReconciliation.totalVarianceVnd)}`}{' '}
+                  · 0 cắt cụt
+                </span>
+                {onOpenCopilotWithPrompt ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenCopilotWithPrompt(
+                        `Phân tích đối soát P&L SQL kỳ hiện tại (${financialSummary.paidOrderCount} đơn hợp lệ, GMV ${formatVnd(financialSummary.gmvVnd)}, Doanh thu thuần ${formatVnd(financialSummary.netRevenueVnd)}) và kiểm tra các SKU dưới ROP để lập nháp NHAP_AI v2.`,
+                      )
+                    }
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                      darkMode
+                        ? 'bg-[#EBCF8F] text-[#1C1410]'
+                        : 'bg-[#1C1410] text-[#EBCF8F]'
+                    }`}
+                  >
+                    Hỏi Copilot BI
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div>
+                <p className={`text-[10px] uppercase tracking-[0.12em] ${mutedCls}`}>
+                  Tầng 1 · GMV (Đơn hợp lệ)
+                </p>
+                <p className={`mt-0.5 font-mono text-base font-bold tabular-nums ${goldTextCls}`}>
+                  {formatVnd(financialSummary.gmvVnd)}
+                </p>
+              </div>
+              <div>
+                <p className={`text-[10px] uppercase tracking-[0.12em] ${mutedCls}`}>
+                  Tầng 2 · Doanh thu thuần
+                </p>
+                <p className="mt-0.5 font-mono text-base font-bold tabular-nums">
+                  {formatVnd(financialSummary.netRevenueVnd)}
+                </p>
+                <p className={`text-[10px] ${mutedCls}`}>
+                  −KM {formatVnd(financialSummary.voucherComboDiscountVnd)} · −RMA{' '}
+                  {formatVnd(financialSummary.rmaRefundVnd)}
+                </p>
+              </div>
+              <div>
+                <p className={`text-[10px] uppercase tracking-[0.12em] ${mutedCls}`}>
+                  Tầng 3 · Lợi nhuận gộp (Gross Margin)
+                </p>
+                <p
+                  className={`mt-0.5 font-mono text-base font-bold tabular-nums ${
+                    showCostPrice
+                      ? darkMode
+                        ? 'text-emerald-300'
+                        : 'text-[#1E4B32]'
+                      : mutedCls
+                  }`}
+                >
+                  {showCostPrice && typeof financialSummary.grossProfitVnd === 'number'
+                    ? `${formatVnd(financialSummary.grossProfitVnd)} (${(financialSummary.grossMarginPct ?? 0).toFixed(1)}%)`
+                    : 'Ẩn theo Layer 5 RBAC'}
+                </p>
+              </div>
+              <div>
+                <p className={`text-[10px] uppercase tracking-[0.12em] ${mutedCls}`}>
+                  Tầng 4 · Lãi đóng góp (Contribution)
+                </p>
+                <p
+                  className={`mt-0.5 font-mono text-base font-bold tabular-nums ${
+                    showCostPrice
+                      ? darkMode
+                        ? 'text-emerald-300'
+                        : 'text-[#1E4B32]'
+                      : mutedCls
+                  }`}
+                >
+                  {showCostPrice &&
+                  typeof financialSummary.contributionMarginVnd === 'number'
+                    ? `${formatVnd(financialSummary.contributionMarginVnd)} (${(financialSummary.contributionMarginPct ?? 0).toFixed(1)}%)`
+                    : 'Ẩn theo Layer 5 RBAC'}
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </section>
 
       {/* Section 1: Order & Payment Reconciliation Table */}
@@ -828,8 +1076,8 @@ export function ReportsReconciliationTab({
         </div>
 
         {/* Grouped Reconciliation Matrix */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+        <div className="w-full overflow-x-auto">
+          <table className="w-full min-w-[780px] text-left text-xs">
             <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
               <tr>
                 <th className="px-5 py-3">Nhóm trạng thái đối soát</th>
@@ -847,7 +1095,7 @@ export function ReportsReconciliationTab({
                   <td className="px-5 py-3.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getBucketBadgeCls(bucket.key)}`}
+                        className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getBucketBadgeCls(bucket.key)}`}
                       >
                         {bucket.statusTag}
                       </span>
@@ -860,24 +1108,26 @@ export function ReportsReconciliationTab({
                         : ''}
                     </p>
                   </td>
-                  <td className="px-4 py-3.5 text-right font-mono font-semibold tabular-nums">
+                  <td className="whitespace-nowrap px-4 py-3.5 text-right font-mono font-semibold tabular-nums">
                     {bucket.count}
                   </td>
                   <td className={`px-4 py-3.5 font-mono text-[11px] ${secondaryCls}`}>
-                    {bucket.methodSummary}
+                    <p title={bucket.methodSummary} className="max-w-[220px] truncate">
+                      {bucket.methodSummary}
+                    </p>
                   </td>
-                  <td className="px-4 py-3.5 text-right font-mono tabular-nums">
+                  <td className="whitespace-nowrap px-4 py-3.5 text-right font-mono tabular-nums">
                     {formatVnd(bucket.subtotalVnd)}
                   </td>
-                  <td className={`px-4 py-3.5 text-right font-mono tabular-nums ${mutedCls}`}>
+                  <td className={`whitespace-nowrap px-4 py-3.5 text-right font-mono tabular-nums ${mutedCls}`}>
                     -{formatVnd(bucket.discountVnd)}
                   </td>
                   <td
-                    className={`px-4 py-3.5 text-right font-mono font-semibold tabular-nums ${goldTextCls}`}
+                    className={`whitespace-nowrap px-4 py-3.5 text-right font-mono font-semibold tabular-nums ${goldTextCls}`}
                   >
                     {formatVnd(bucket.totalVnd)}
                   </td>
-                  <td className="px-5 py-3.5 text-right">
+                  <td className="whitespace-nowrap px-5 py-3.5 text-right">
                     <div className="flex items-center justify-end gap-2">
                       <div
                         className={`h-2 w-16 overflow-hidden rounded-full ${
@@ -908,40 +1158,54 @@ export function ReportsReconciliationTab({
 
         {/* Detailed Order Slice */}
         {filteredOrders.length > 0 ? (
-          <div className="border-t border-[#B08A4A]/20 px-6 py-4">
-            <p className={`mb-2.5 font-mono text-[10px] uppercase tracking-[0.14em] ${mutedCls}`}>
-              Chi tiết giao dịch đối soát gần nhất ({Math.min(8, filteredOrders.length)} /{' '}
-              {filteredOrders.length} đơn)
-            </p>
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {filteredOrders.slice(0, 8).map((ord) => {
-                const bucketKey = classifyOrderBucket(ord.status);
-                return (
-                  <div
-                    key={ord.id}
-                    className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${subCardCls}`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono font-semibold">{ord.orderCode}</span>
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] ${getBucketBadgeCls(bucketKey)}`}
-                        >
-                          {ORDER_STATUS_VI[ord.status] ?? ord.status}
-                        </span>
+          <div className="border-t border-[#B08A4A]/20">
+            <div className="px-6 py-4">
+              <p className={`mb-2.5 font-mono text-[10px] uppercase tracking-[0.14em] ${mutedCls}`}>
+                Chi tiết giao dịch đối soát ({filteredOrders.length} đơn)
+              </p>
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                {ordersPag.paginatedItems.map((ord) => {
+                  const bucketKey = classifyOrderBucket(ord.status);
+                  const subtitle = `${ord.shippingAddress?.recipientName ?? ''} · ${ord.paymentMethod} · ${formatDateTime(ord.createdAt)}`;
+                  return (
+                    <div
+                      key={ord.id}
+                      className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${subCardCls}`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="whitespace-nowrap font-mono font-semibold tabular-nums">
+                            {ord.orderCode}
+                          </span>
+                          <span
+                            className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] ${getBucketBadgeCls(bucketKey)}`}
+                          >
+                            {ORDER_STATUS_VI[ord.status] ?? ord.status}
+                          </span>
+                        </div>
+                        <p title={subtitle} className={`mt-0.5 truncate text-[11px] ${mutedCls}`}>
+                          {subtitle}
+                        </p>
                       </div>
-                      <p className={`mt-0.5 truncate text-[11px] ${mutedCls}`}>
-                        {ord.shippingAddress?.recipientName} · {ord.paymentMethod} ·{' '}
-                        {formatDateTime(ord.createdAt)}
-                      </p>
+                      <span className={`shrink-0 whitespace-nowrap font-mono font-semibold tabular-nums ${goldTextCls}`}>
+                        {formatVnd(ord.totalAmountVnd)}
+                      </span>
                     </div>
-                    <span className={`shrink-0 font-mono font-semibold tabular-nums ${goldTextCls}`}>
-                      {formatVnd(ord.totalAmountVnd)}
-                    </span>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
+            <PaginationBar
+              page={ordersPag.page}
+              pageSize={ordersPag.pageSize}
+              totalItems={ordersPag.totalItems}
+              onPageChange={ordersPag.setPage}
+              onPageSizeChange={ordersPag.setPageSize}
+              pageSizeOptions={ordersPag.pageSizeOptions}
+              itemLabel="đơn hàng"
+              compact
+              className={paginationCls}
+            />
           </div>
         ) : null}
       </section>
@@ -995,95 +1259,114 @@ export function ReportsReconciliationTab({
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
-                <tr>
-                  <th className="px-5 py-3">Nhà cung cấp</th>
-                  <th className="px-4 py-3">Mã PO &amp; Kho</th>
-                  <th className="px-4 py-3">Trạng thái</th>
-                  <th className="px-4 py-3 text-right">Nghiệm thu GRN</th>
-                  <th className="px-4 py-3 text-right">Tổng giá trị (VND)</th>
-                  <th className="px-5 py-3 text-right">Ngày hẹn giao</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
-                {filteredPurchaseOrders.length === 0 ? (
+          <div>
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[780px] text-left text-xs">
+                <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
-                    <td colSpan={6} className={`px-6 py-8 text-center ${mutedCls}`}>
-                      {loading
-                        ? 'Đang tải danh sách PO B2B...'
-                        : 'Chưa có đơn đặt hàng B2B nào khớp bộ lọc.'}
-                    </td>
+                    <th className="px-5 py-3">Nhà cung cấp</th>
+                    <th className="px-4 py-3">Mã PO &amp; Kho</th>
+                    <th className="px-4 py-3">Trạng thái</th>
+                    <th className="px-4 py-3 text-right">Nghiệm thu GRN</th>
+                    <th className="px-4 py-3 text-right">Tổng giá trị (VND)</th>
+                    <th className="px-5 py-3 text-right">Ngày hẹn giao</th>
                   </tr>
-                ) : (
-                  filteredPurchaseOrders.map((po) => {
-                    const supplier = supplierMap.get(po.supplierId);
-                    const statusMeta = getPoStatusMeta(po.status);
-                    const grnInfo = grnCountByPoId.get(po.id);
-                    const poCost = computePoTotalVnd(po);
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {poPag.paginatedItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className={`px-6 py-8 text-center ${mutedCls}`}>
+                        {loading
+                          ? 'Đang tải danh sách PO B2B...'
+                          : 'Chưa có đơn đặt hàng B2B nào khớp bộ lọc.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    poPag.paginatedItems.map((po) => {
+                      const supplier = supplierMap.get(po.supplierId);
+                      const supplierName =
+                        po.supplierName || supplier?.name || po.supplierId.slice(0, 14);
+                      const statusMeta = getPoStatusMeta(po.status);
+                      const grnInfo = grnCountByPoId.get(po.id);
+                      const poCost = computePoTotalVnd(po);
 
-                    return (
-                      <tr key={po.id} className={`transition-colors ${rowHoverCls}`}>
-                        <td className="px-5 py-3">
-                          <p className="font-semibold">
-                            {po.supplierName || supplier?.name || po.supplierId.slice(0, 14)}
-                          </p>
-                          <p className={`font-mono text-[10px] ${mutedCls}`}>
-                            {po.supplierCode || supplier?.code || 'SUPPLIER'}
-                            {supplier ? ` · Lead ${supplier.leadTimeDays}d` : ''}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono font-semibold">{po.poNumber}</span>
-                            {po.createdSource === PurchaseOrderCreatedSource.AI_COPILOT ? (
-                              <span
-                                className={`rounded-full border px-2 py-0.5 font-mono text-[9px] ${
-                                  darkMode
-                                    ? 'border-[#EBCF8F]/40 bg-[#2E2216] text-[#EBCF8F]'
-                                    : 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#8A672C]'
-                                }`}
-                              >
-                                AI_COPILOT
+                      return (
+                        <tr key={po.id} className={`transition-colors ${rowHoverCls}`}>
+                          <td className="px-5 py-3">
+                            <p
+                              title={po.supplierName || supplier?.name || po.supplierId}
+                              className="max-w-[220px] truncate font-semibold"
+                            >
+                              {supplierName}
+                            </p>
+                            <p className={`whitespace-nowrap font-mono text-[10px] ${mutedCls}`}>
+                              {po.supplierCode || supplier?.code || 'SUPPLIER'}
+                              {supplier ? ` · Lead ${supplier.leadTimeDays}d` : ''}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-semibold tabular-nums">
+                                {po.poNumber}
                               </span>
-                            ) : null}
-                          </div>
-                          <p className={`font-mono text-[10px] ${mutedCls}`}>
-                            Kho: {po.warehouseCode} · {po.items.length} dòng SKU
-                          </p>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`inline-flex rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${statusMeta.cls}`}
+                              {po.createdSource === PurchaseOrderCreatedSource.AI_COPILOT ? (
+                                <span
+                                  className={`whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[9px] ${
+                                    darkMode
+                                      ? 'border-[#EBCF8F]/40 bg-[#2E2216] text-[#EBCF8F]'
+                                      : 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#8A672C]'
+                                  }`}
+                                >
+                                  AI_COPILOT
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className={`font-mono text-[10px] tabular-nums ${mutedCls}`}>
+                              Kho: {po.warehouseCode} · {po.items.length} dòng SKU
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3">
+                            <span
+                              className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${statusMeta.cls}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums">
+                            <span className="font-semibold">
+                              {po.totalReceivedQty}/{po.totalOrderedQty}
+                            </span>
+                            <p className={`text-[10px] ${mutedCls}`}>
+                              {grnInfo ? `${grnInfo.count} GRN` : '0 GRN'}
+                            </p>
+                          </td>
+                          <td
+                            className={`whitespace-nowrap px-4 py-3 text-right font-mono font-semibold tabular-nums ${goldTextCls}`}
                           >
-                            {statusMeta.label}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums">
-                          <span className="font-semibold">
-                            {po.totalReceivedQty}/{po.totalOrderedQty}
-                          </span>
-                          <p className={`text-[10px] ${mutedCls}`}>
-                            {grnInfo ? `${grnInfo.count} GRN` : '0 GRN'}
-                          </p>
-                        </td>
-                        <td
-                          className={`px-4 py-3 text-right font-mono font-semibold tabular-nums ${goldTextCls}`}
-                        >
-                          {showCostPrice && poCost !== null
-                            ? formatVnd(poCost)
-                            : 'Ẩn (RBAC)'}
-                        </td>
-                        <td className="px-5 py-3 text-right font-mono text-[11px]">
-                          {po.confirmedDeliveryDate || po.expectedDeliveryDate}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                            {showCostPrice && poCost !== null
+                              ? formatVnd(poCost)
+                              : 'Ẩn (RBAC)'}
+                          </td>
+                          <td className="whitespace-nowrap px-5 py-3 text-right font-mono text-[11px] tabular-nums">
+                            {po.confirmedDeliveryDate || po.expectedDeliveryDate}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={poPag.page}
+              pageSize={poPag.pageSize}
+              totalItems={poPag.totalItems}
+              onPageChange={poPag.setPage}
+              onPageSizeChange={poPag.setPageSize}
+              pageSizeOptions={poPag.pageSizeOptions}
+              itemLabel="đơn PO"
+              className={paginationCls}
+            />
           </div>
         )}
       </section>
@@ -1096,30 +1379,30 @@ export function ReportsReconciliationTab({
               Immutable Inventory Ledger Preview · Dữ liệu Xuất CSV Kho
             </p>
             <h3 className="font-editorial mt-0.5 text-2xl">
-              Bút toán Biến động Tồn kho gần nhất ({ledger.length} bản ghi)
+              Bút toán Biến động Tồn kho ({ledger.length} bản ghi)
             </h3>
           </div>
-          <span className={`font-mono text-[11px] ${mutedCls}`}>
-            Hiển thị {Math.min(6, ledger.length)} bút toán mới nhất
+          <span className={`font-mono text-[11px] tabular-nums ${mutedCls}`}>
+            Tổng {ledger.length} bút toán sổ cái
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 p-5 md:grid-cols-2 xl:grid-cols-3">
-          {ledger.length === 0 ? (
+          {ledgerPag.paginatedItems.length === 0 ? (
             <p className={`col-span-full rounded-2xl border p-6 text-center text-xs ${subCardCls} ${mutedCls}`}>
               {loading
                 ? 'Đang tải sổ cái biến động tồn kho...'
                 : 'Chưa có bút toán biến động tồn kho.'}
             </p>
           ) : (
-            ledger.slice(0, 6).map((entry) => (
+            ledgerPag.paginatedItems.map((entry) => (
               <article
                 key={entry.id}
                 className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
-                    className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] font-medium ${
+                    className={`whitespace-nowrap rounded-full px-2.5 py-0.5 font-mono text-[10px] font-medium ${
                       darkMode
                         ? 'bg-[#140E0A] text-[#EBCF8F]'
                         : 'bg-[#1C1410] text-[#EBCF8F]'
@@ -1127,14 +1410,16 @@ export function ReportsReconciliationTab({
                   >
                     {LEDGER_REASON_VI[entry.reason] ?? entry.reason}
                   </span>
-                  <span className={`font-mono text-[10px] ${mutedCls}`}>
+                  <span className={`whitespace-nowrap font-mono text-[10px] ${mutedCls}`}>
                     {entry.warehouseCode ?? 'CENTRAL_WH'}
                   </span>
                 </div>
-                <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px]">
-                  <span className="truncate">SKU {entry.skuId.slice(0, 12)}…</span>
+                <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                  <span title={entry.skuId} className="truncate">
+                    SKU {entry.skuId.slice(0, 12)}…
+                  </span>
                   <span
-                    className={`font-semibold ${
+                    className={`shrink-0 whitespace-nowrap font-semibold ${
                       entry.deltaAvailable < 0
                         ? darkMode
                           ? 'text-rose-300'
@@ -1150,7 +1435,10 @@ export function ReportsReconciliationTab({
                     → {entry.balanceAvailable}
                   </span>
                 </div>
-                <p className={`mt-1 truncate font-mono text-[10px] ${mutedCls}`}>
+                <p
+                  title={`${formatDateTime(entry.createdAt)}${entry.referenceId ? ` · ${entry.referenceId}` : ''}`}
+                  className={`mt-1 truncate font-mono text-[10px] tabular-nums ${mutedCls}`}
+                >
                   {formatDateTime(entry.createdAt)}
                   {entry.referenceId ? ` · ${entry.referenceId}` : ''}
                 </p>
@@ -1158,6 +1446,17 @@ export function ReportsReconciliationTab({
             ))
           )}
         </div>
+        <PaginationBar
+          page={ledgerPag.page}
+          pageSize={ledgerPag.pageSize}
+          totalItems={ledgerPag.totalItems}
+          onPageChange={ledgerPag.setPage}
+          onPageSizeChange={ledgerPag.setPageSize}
+          pageSizeOptions={ledgerPag.pageSizeOptions}
+          itemLabel="bút toán"
+          compact
+          className={paginationCls}
+        />
       </section>
     </div>
   );

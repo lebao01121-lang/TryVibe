@@ -28,6 +28,11 @@ from app.providers.photometric_inpaint_provider import (
     normalize_output_768x1024,
     resolve_bytes_or_url,
 )
+from app.security.vton_security_shield import (
+    MagicBytesAndPillowSanitizer,
+    OutboundUrlAndSsrfGuard,
+    VerifiedEndpointAllowlist,
+)
 
 FAL_CATVTON_CLOTH_MAP: dict[ClothType, str] = {
     "upper": "upper",
@@ -153,6 +158,8 @@ class FalCatVtonProvider(BaseVtonProvider):
     async def synthesize(self, request: TryOnGenerationRequest) -> TryOnGenerationResult:
         if not self.fal_key:
             raise RuntimeError("FAL_KEY is not configured; cannot execute FalCatVtonProvider.")
+        # Shield 1: Fail-fast allowlist check BEFORE any image preprocessing or network traffic!
+        VerifiedEndpointAllowlist.validate_provider_endpoint(self.endpoint_url)
 
         started = time.perf_counter()
         budget = min(self.timeout_seconds, float(request.timeout_seconds or self.timeout_seconds))
@@ -169,6 +176,9 @@ class FalCatVtonProvider(BaseVtonProvider):
             cloth_type=cloth_type,
             color_hex=request.color_hex,
             output_format="PNG",
+            garment_name=request.garment_name,
+            garment_prompt=request.english_prompt,
+            garment_category=request.garment_category,
         )
 
         payload = self._build_payload(
@@ -181,6 +191,9 @@ class FalCatVtonProvider(BaseVtonProvider):
             "Authorization": f"Key {self.fal_key}",
             "Content-Type": "application/json",
         }
+
+        # Shield 1: Enforce verified fal.ai API origin BEFORE sending biometric images!
+        VerifiedEndpointAllowlist.validate_provider_endpoint(self.endpoint_url)
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(budget, connect=8.0)) as client:
             resp = await client.post(self.endpoint_url, json=payload, headers=headers)
@@ -203,6 +216,10 @@ class FalCatVtonProvider(BaseVtonProvider):
 
                 if not status_url or not response_url:
                     raise RuntimeError("fal.ai response did not include an output image URL or status_url.")
+
+                # Shield 1: Validate dynamic polling URLs returned by upstream against allowlist
+                VerifiedEndpointAllowlist.validate_provider_endpoint(status_url)
+                VerifiedEndpointAllowlist.validate_provider_endpoint(response_url)
 
                 while time.monotonic() < deadline:
                     st_resp = await client.get(status_url, headers=headers)
@@ -229,10 +246,17 @@ class FalCatVtonProvider(BaseVtonProvider):
                     f"fal.ai ({self.fal_vton_model}) timed out after {budget:.1f}s waiting for image."
                 )
 
-            img_resp = await client.get(image_url)
+            # Shield 2: Strict Anti-SSRF validation before downloading external AI output image
+            OutboundUrlAndSsrfGuard.validate_url(image_url, allow_configured_minio=False)
+            img_resp = await client.get(image_url, follow_redirects=False)
             img_resp.raise_for_status()
+            # Shield 3: Strict Magic Bytes check + EXIF strip + clean WebP re-encode
+            sanitized_webp = await asyncio.to_thread(
+                MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+                img_resp.content,
+            )
             normalized_bytes = await asyncio.to_thread(
-                normalize_output_768x1024, img_resp.content, fmt="WEBP"
+                normalize_output_768x1024, sanitized_webp, fmt="WEBP"
             )
 
         latency_ms = max(1, int((time.perf_counter() - started) * 1000))

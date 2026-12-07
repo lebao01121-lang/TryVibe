@@ -1,16 +1,22 @@
 import type { Metadata } from 'next';
 import { Suspense } from 'react';
+import type { OccasionLookbookDto, SeasonalCollectionDto } from '@atelier/contracts';
 import { CollectionCatalogClient } from '@/components/CollectionCatalogClient';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
+  fetchActiveFlashSales,
+  fetchOccasionLookbooks,
+  fetchSeasonalCollections,
+  fetchStorefrontBrands,
   fetchStorefrontProducts,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
+import type { CatalogFacetBucket } from '@/lib/catalog-data';
 import {
-  CATEGORY_TABS,
-  OCCASION_CATALOG,
-  SEASON_DROPS,
-} from '@/lib/catalog-data';
+  buildBreadcrumbListJsonLd,
+  buildItemListJsonLd,
+  serializeSafeJsonLd,
+} from '@/lib/seo-jsonld';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,7 +39,12 @@ function readSingleParam(
   return undefined;
 }
 
-function classifySlug(slug?: string): {
+function classifyDynamicSlug(
+  slug: string | undefined,
+  categories: CatalogFacetBucket[],
+  occasions: OccasionLookbookDto[],
+  seasons: SeasonalCollectionDto[],
+): {
   categorySlug?: string;
   occasionSlug?: string;
   seasonSlug?: string;
@@ -42,36 +53,36 @@ function classifySlug(slug?: string): {
 } {
   if (!slug) {
     return {
-      heading: 'Bộ sưu tập TryVibe Fashion Atelier',
+      heading: 'Bộ sưu tập TryVibe',
       description:
-        'Khám phá toàn bộ thiết kế lụa tơ tằm Bảo Lộc, linen hữu cơ, đầm dự tiệc và blazer may đo thủ công hỗ trợ thử đồ AI.',
+        'Khám phá toàn bộ thiết kế lụa tơ tằm Bảo Lộc, linen hữu cơ, đầm dự tiệc và blazer sẵn size XS–XL hỗ trợ thử đồ AI.',
     };
   }
 
-  const cat = CATEGORY_TABS.find((c) => c.slug === slug);
+  const cat = categories.find((c) => c.slug === slug);
   if (cat) {
     return {
       categorySlug: cat.slug,
-      heading: cat.name,
-      description: `Bộ sưu tập ${cat.name} may đo thủ công tại TryVibe Fashion Atelier với tồn kho theo size thời gian thực.`,
+      heading: cat.label,
+      description: `Bộ sưu tập ${cat.label} tuyển chọn sẵn size XS–XL tại TryVibe với tồn kho thực tế theo size.`,
     };
   }
 
-  const occ = OCCASION_CATALOG.find((o) => o.slug === slug || o.key === slug);
+  const occ = occasions.find((o) => o.slug === slug || o.key === slug);
   if (occ) {
     return {
       occasionSlug: occ.slug,
-      heading: `Dịp mặc: ${occ.title}`,
-      description: occ.tagline,
+      heading: `Dịp mặc: ${occ.name}`,
+      description: occ.seoDescription || occ.tagline,
     };
   }
 
-  const season = SEASON_DROPS.find((s) => s.slug === slug);
+  const season = seasons.find((s) => s.slug === slug);
   if (season) {
     return {
       seasonSlug: season.slug,
-      heading: `Bộ sưu tập ${season.title}`,
-      description: season.note,
+      heading: `Bộ sưu tập ${season.name}`,
+      description: season.seoDescription || season.note,
     };
   }
 
@@ -79,7 +90,7 @@ function classifySlug(slug?: string): {
     categorySlug: slug,
     heading: `Bộ sưu tập · ${slug}`,
     description:
-      'Danh mục thiết kế may đo thủ công tại TryVibe Fashion Atelier.',
+      'Danh mục thiết kế thời trang tuyển chọn tại TryVibe Fashion Store.',
   };
 }
 
@@ -92,25 +103,44 @@ export async function generateMetadata({
   const firstSlug = slug?.[0];
   const queryCategory =
     readSingleParam(query.category) ?? readSingleParam(query.categorySlug);
-  const info = classifySlug(firstSlug ?? queryCategory);
+
+  const [baseRes, occRes, seasonRes] = await Promise.allSettled([
+    fetchStorefrontProducts({ page: 1, pageSize: 1 }),
+    fetchOccasionLookbooks(),
+    fetchSeasonalCollections(),
+  ]);
+
+  const categories =
+    baseRes.status === 'fulfilled'
+      ? baseRes.value.facetDistribution.categories
+      : [];
+  const occasions = occRes.status === 'fulfilled' ? occRes.value : [];
+  const seasons = seasonRes.status === 'fulfilled' ? seasonRes.value : [];
+
+  const info = classifyDynamicSlug(
+    firstSlug ?? queryCategory,
+    categories,
+    occasions,
+    seasons,
+  );
   const siteUrl = getSiteBaseUrl();
   const canonicalPath = firstSlug
     ? `/bo-suu-tap/${encodeURIComponent(firstSlug)}`
     : '/bo-suu-tap';
 
   return {
-    title: `${info.heading} | TryVibe Fashion Atelier`,
+    title: `${info.heading} | TryVibe Fashion Store`,
     description: info.description,
     alternates: {
       canonical: `${siteUrl}${canonicalPath}`,
     },
     openGraph: {
-      title: `${info.heading} | TryVibe Fashion Atelier`,
+      title: `${info.heading} | TryVibe Fashion Store`,
       description: info.description,
       url: `${siteUrl}${canonicalPath}`,
       type: 'website',
       locale: 'vi_VN',
-      siteName: 'TryVibe Fashion Atelier',
+      siteName: 'TryVibe Fashion Store',
     },
   };
 }
@@ -122,48 +152,169 @@ export default async function CollectionsCatchAllPage({
   const { slug } = await params;
   const query = await searchParams;
   const firstSlug = slug?.[0];
-  const resolved = classifySlug(firstSlug);
+
+  const [baseFacetsRes, occRes, seasonRes, flashSalesRes, brandsRes] =
+    await Promise.allSettled([
+      fetchStorefrontProducts({ page: 1, pageSize: 12 }),
+      fetchOccasionLookbooks(),
+      fetchSeasonalCollections(),
+      fetchActiveFlashSales(),
+      fetchStorefrontBrands(),
+    ]);
+
+  const baseFacets =
+    baseFacetsRes.status === 'fulfilled'
+      ? baseFacetsRes.value.facetDistribution
+      : {
+          categories: [],
+          colorFamilies: [],
+          occasions: [],
+          seasons: [],
+          priceRange: null,
+        };
+  const liveOccasions = occRes.status === 'fulfilled' ? occRes.value : [];
+  const liveSeasons = seasonRes.status === 'fulfilled' ? seasonRes.value : [];
+  const activeFlashSales =
+    flashSalesRes.status === 'fulfilled' ? flashSalesRes.value : [];
+  const storefrontBrands =
+    brandsRes.status === 'fulfilled' ? brandsRes.value : [];
+
+  const resolved = classifyDynamicSlug(
+    firstSlug,
+    baseFacets.categories,
+    liveOccasions,
+    liveSeasons,
+  );
 
   const queryCategory =
     readSingleParam(query.category) ?? readSingleParam(query.categorySlug);
   const effectiveCategorySlug = queryCategory ?? resolved.categorySlug;
+  const brandSlug =
+    readSingleParam(query['thuong-hieu']) ?? readSingleParam(query.brandSlug);
+  const productLineSlug =
+    readSingleParam(query.dong) ?? readSingleParam(query.productLineSlug);
   const occasion = readSingleParam(query.occasion) ?? resolved.occasionSlug;
   const season = readSingleParam(query.season) ?? resolved.seasonSlug;
   const mySize = readSingleParam(query.mySize)?.toUpperCase();
   const size = readSingleParam(query.size)?.toUpperCase();
   const effectiveSize = mySize || size;
+  const colorFamily = readSingleParam(query.colorFamily);
+  const color = readSingleParam(query.color);
+  const pageRaw = Number(readSingleParam(query.page) ?? '1');
+  const page = Number.isFinite(pageRaw) && pageRaw > 0 ? Math.floor(pageRaw) : 1;
+  const pageSizeRaw = Number(readSingleParam(query.pageSize) ?? '12');
+  const pageSize =
+    pageSizeRaw === 24 || pageSizeRaw === 48 ? pageSizeRaw : 12;
 
-  const { source, products: rawProducts } = await fetchStorefrontProducts({
+  const catalogRes = await fetchStorefrontProducts({
     categorySlug: effectiveCategorySlug,
+    brandSlug,
+    productLineSlug,
     q: readSingleParam(query.q),
     size: effectiveSize,
-    color: readSingleParam(query.color),
+    color,
+    colorFamily,
     occasion,
     season,
     minPrice: readSingleParam(query.minPrice),
     maxPrice: readSingleParam(query.maxPrice),
     isTryonEnabled: readSingleParam(query.isTryonEnabled),
     sort: readSingleParam(query.sort),
+    page,
+    pageSize,
   });
 
   // Ensure strict in-stock matching when `?mySize=` is specified in SSR URL
   const products = mySize
-    ? rawProducts.filter((product) =>
+    ? catalogRes.products.filter((product) =>
         product.variants.some((variant) =>
           variant.skus.some(
             (sku) => sku.sizeCode.toUpperCase() === mySize && sku.inStock,
           ),
         ),
       )
-    : rawProducts;
+    : catalogRes.products;
+
+  // Enrich occasion/season labels from live occasion/season lookbooks
+  const occLabelMap = new Map(liveOccasions.map((o) => [o.slug, o.name]));
+  const seasonLabelMap = new Map(liveSeasons.map((s) => [s.slug, s.name]));
+
+  const mergedFacets = {
+    categories:
+      baseFacets.categories.length > 0
+        ? baseFacets.categories
+        : catalogRes.facetDistribution.categories,
+    colorFamilies:
+      catalogRes.facetDistribution.colorFamilies.length > 0
+        ? catalogRes.facetDistribution.colorFamilies
+        : baseFacets.colorFamilies,
+    occasions: (catalogRes.facetDistribution.occasions.length > 0
+      ? catalogRes.facetDistribution.occasions
+      : baseFacets.occasions.length > 0
+        ? baseFacets.occasions
+        : liveOccasions.map((o) => ({
+            slug: o.slug,
+            label: o.name,
+            count: o.productSlugs?.length ?? 0,
+          }))
+    ).map((bucket) => ({
+      ...bucket,
+      label: occLabelMap.get(bucket.slug) || bucket.label,
+    })),
+    seasons: (catalogRes.facetDistribution.seasons.length > 0
+      ? catalogRes.facetDistribution.seasons
+      : baseFacets.seasons.length > 0
+        ? baseFacets.seasons
+        : liveSeasons.map((s) => ({
+            slug: s.slug,
+            label: s.name,
+            count: s.productCount ?? s.productSlugs?.length ?? 0,
+          }))
+    ).map((bucket) => ({
+      ...bucket,
+      label: seasonLabelMap.get(bucket.slug) || bucket.label,
+    })),
+    priceRange:
+      catalogRes.facetDistribution.priceRange ?? baseFacets.priceRange,
+  };
 
   const resolvedHeading =
     (queryCategory
-      ? CATEGORY_TABS.find((c) => c.slug === queryCategory)?.name
+      ? mergedFacets.categories.find((c) => c.slug === queryCategory)?.label
       : undefined) ?? resolved.heading;
+
+  const siteUrl = getSiteBaseUrl();
+  const breadcrumbItems = [
+    { name: 'Trang chủ', path: '/' },
+    { name: 'Bộ sưu tập', path: '/bo-suu-tap' },
+    ...(firstSlug
+      ? [
+          {
+            name: resolvedHeading,
+            path: `/bo-suu-tap/${encodeURIComponent(firstSlug)}`,
+          },
+        ]
+      : []),
+  ];
+  const breadcrumbLd = buildBreadcrumbListJsonLd(siteUrl, breadcrumbItems);
+  const itemListLd = buildItemListJsonLd(
+    siteUrl,
+    resolvedHeading,
+    products.map((p) => ({
+      name: p.name,
+      url: `/san-pham/${encodeURIComponent(p.slug)}`,
+      priceVnd: p.minPriceVnd,
+    })),
+  );
 
   return (
     <InnerPageFrame>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: serializeSafeJsonLd([breadcrumbLd, itemListLd]),
+        }}
+      />
       <Suspense
         fallback={
           <div className="mx-auto max-w-7xl px-6 py-16 text-sm text-[#7A6A5B]">
@@ -175,9 +326,19 @@ export default async function CollectionsCatchAllPage({
           initialCategorySlug={resolved.categorySlug}
           initialOccasionSlug={resolved.occasionSlug}
           initialSeasonSlug={resolved.seasonSlug}
+          initialBrandSlug={brandSlug}
+          initialProductLineSlug={productLineSlug}
+          initialBrands={storefrontBrands}
           headingTitle={resolvedHeading}
           initialProducts={products}
-          initialSource={source}
+          initialTotal={catalogRes.total}
+          initialPage={catalogRes.page}
+          initialPageSize={catalogRes.pageSize}
+          initialTotalPages={catalogRes.totalPages}
+          initialFacets={mergedFacets}
+          initialFlashSales={activeFlashSales}
+          initialSource={catalogRes.source}
+          initialConnectionError={catalogRes.connectionError ?? null}
         />
       </Suspense>
     </InnerPageFrame>

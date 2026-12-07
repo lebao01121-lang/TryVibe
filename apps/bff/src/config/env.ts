@@ -1,18 +1,20 @@
 import { loadRootEnv } from '@atelier/db-client';
+import { parseTrustProxyCidrs } from '../security/client-ip';
 
 export const BFF_SERVICE_NAME = '@atelier/bff';
 export const DEFAULT_BFF_PORT = 4000;
+
+export const DEV_DEFAULT_RABBITMQ_PASSWORD = 'Atelier_Mq2026!';
+export const DEV_DEFAULT_REVALIDATE_SECRET = 'Atelier_Isr_Revalidate_2026!';
+export const DEV_DEFAULT_INTERNAL_SERVICE_SECRET = 'Atelier_Internal_Svc_2026!';
 
 export const DEFAULT_CORS_ORIGINS: string[] = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:3001',
   'http://127.0.0.1:3001',
-  'http://localhost:3002',
-  'http://127.0.0.1:3002',
   'https://localhost',
   'https://admin.localhost',
-  'https://partner.localhost',
 ];
 
 export const DEFAULT_CSRF_ORIGINS: string[] = [
@@ -74,6 +76,8 @@ export interface BffConfig {
   storefrontUrl: string;
   revalidateSecret: string;
   internalServiceSecret: string;
+  trustProxyCidrs?: string[];
+  allowLoadTestBypass?: boolean;
   upstreams: {
     authCustomerUrl: string;
     catalogLookbookUrl: string;
@@ -109,17 +113,84 @@ export function parsePort(raw: string | undefined, fallback: number): number {
   return parsed;
 }
 
-export function parseOrigins(raw: string | undefined, defaults: readonly string[]): string[] {
-  const originSet = new Set<string>(defaults.map((item) => item.trim().replace(/\/+$/, '')));
+export function parseOrigins(
+  raw: string | undefined,
+  defaults: readonly string[],
+  options: { includeDefaults?: boolean } = {},
+): string[] {
+  const includeDefaults = options.includeDefaults ?? true;
+  const originSet = new Set<string>(
+    includeDefaults
+      ? defaults.map((item) => item.trim().replace(/\/+$/, ''))
+      : [],
+  );
   if (raw) {
     for (const item of raw.split(',')) {
       const trimmed = item.trim().replace(/\/+$/, '');
-      if (trimmed.length > 0) {
+      if (trimmed.length > 0 && trimmed !== '*') {
         originSet.add(trimmed);
       }
     }
   }
   return Array.from(originSet);
+}
+
+export function resolveCorsAllowedOrigins(
+  raw: string | undefined = process.env.CORS_ALLOWED_ORIGINS,
+  nodeEnv: string = process.env.NODE_ENV ?? 'development',
+  defaults: readonly string[] = DEFAULT_CORS_ORIGINS,
+): string[] {
+  const isProd = nodeEnv.trim().toLowerCase() === 'production';
+  return parseOrigins(raw, defaults, { includeDefaults: !isProd });
+}
+
+export function assertProductionBffSecrets(params: {
+  nodeEnv: string;
+  internalServiceSecret: string;
+  revalidateSecret: string;
+  rabbitmqPassword: string;
+  rawInternalServiceSecret?: string;
+  rawRevalidateSecret?: string;
+  rawRabbitmqPassword?: string;
+}): void {
+  if (params.nodeEnv.trim().toLowerCase() !== 'production') {
+    return;
+  }
+
+  const invalid: string[] = [];
+  const internalRaw = (params.rawInternalServiceSecret ?? params.internalServiceSecret).trim();
+  const revalidateRaw = (params.rawRevalidateSecret ?? params.revalidateSecret).trim();
+  const rabbitRaw = (params.rawRabbitmqPassword ?? params.rabbitmqPassword).trim();
+
+  if (
+    !internalRaw ||
+    internalRaw === DEV_DEFAULT_INTERNAL_SERVICE_SECRET ||
+    internalRaw.length < 16
+  ) {
+    invalid.push('INTERNAL_SERVICE_SECRET');
+  }
+
+  if (
+    !revalidateRaw ||
+    revalidateRaw === DEV_DEFAULT_REVALIDATE_SECRET ||
+    revalidateRaw.length < 16
+  ) {
+    invalid.push('REVALIDATE_SECRET');
+  }
+
+  if (
+    !rabbitRaw ||
+    rabbitRaw === DEV_DEFAULT_RABBITMQ_PASSWORD ||
+    rabbitRaw.length < 8
+  ) {
+    invalid.push('RABBITMQ_PASSWORD');
+  }
+
+  if (invalid.length > 0) {
+    throw new Error(
+      `Refusing to start @atelier/bff in production with missing, weak, or default dev secrets: ${invalid.join(', ')}. Configure strong unique secrets in environment variables.`,
+    );
+  }
 }
 
 function trimTrailingSlash(url: string): string {
@@ -153,14 +224,18 @@ export function loadBffConfig(): BffConfig {
       `http://${process.env.RABBITMQ_HOST?.trim() || '127.0.0.1'}:${parsePort(process.env.RABBITMQ_MGMT_PORT, 15672)}`,
   );
 
+  const nodeEnv = (process.env.NODE_ENV ?? 'development').trim() || 'development';
+  const isProd = nodeEnv.toLowerCase() === 'production';
+
+  const rawRabbitmqPassword = process.env.RABBITMQ_PASSWORD?.trim() || '';
   const rabbitmqUser = process.env.RABBITMQ_USER?.trim() || 'atelier_mq';
-  const rabbitmqPassword = process.env.RABBITMQ_PASSWORD?.trim() || 'Atelier_Mq2026!';
+  const rabbitmqPassword = rawRabbitmqPassword || DEV_DEFAULT_RABBITMQ_PASSWORD;
 
   const ollamaBaseUrl = trimTrailingSlash(
     process.env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434',
   );
-  const ollamaMainModel = process.env.OLLAMA_MAIN_MODEL?.trim() || 'qwen2.5:3b';
-  const ollamaFastModel = process.env.OLLAMA_FAST_MODEL?.trim() || 'qwen2.5:3b';
+  const ollamaMainModel = process.env.OLLAMA_MAIN_MODEL?.trim() || 'qwen3.5:4b';
+  const ollamaFastModel = process.env.OLLAMA_FAST_MODEL?.trim() || 'qwen3.5:4b';
   const ollamaEmbedModel = process.env.OLLAMA_EMBED_MODEL?.trim() || 'nomic-embed-text';
   const parsedEmbedDim = Number.parseInt(process.env.OLLAMA_EMBED_DIM?.trim() || '768', 10);
   const ollamaEmbedDim =
@@ -211,18 +286,40 @@ export function loadBffConfig(): BffConfig {
       `http://127.0.0.1:${parsePort(process.env.STOREFRONT_PORT, 3000)}`,
   );
 
-  const revalidateSecret =
-    process.env.REVALIDATE_SECRET?.trim() || 'Atelier_Isr_Revalidate_2026!';
+  const rawRevalidateSecret = process.env.REVALIDATE_SECRET?.trim() || '';
+  const revalidateSecret = rawRevalidateSecret || DEV_DEFAULT_REVALIDATE_SECRET;
 
+  const rawInternalServiceSecret = process.env.INTERNAL_SERVICE_SECRET?.trim() || '';
   const internalServiceSecret =
-    process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
+    rawInternalServiceSecret || DEV_DEFAULT_INTERNAL_SERVICE_SECRET;
+
+  assertProductionBffSecrets({
+    nodeEnv,
+    internalServiceSecret,
+    revalidateSecret,
+    rabbitmqPassword,
+    rawInternalServiceSecret,
+    rawRevalidateSecret,
+    rawRabbitmqPassword,
+  });
+
+  const trustProxyCidrs = parseTrustProxyCidrs(process.env.TRUST_PROXY_CIDRS);
+  const allowLoadTestBypass =
+    nodeEnv.toLowerCase() === 'test' ||
+    (!isProd && (process.env.ALLOW_LOAD_TEST_BYPASS ?? '').trim().toLowerCase() === 'true');
 
   return {
     serviceName: BFF_SERVICE_NAME,
     port,
-    nodeEnv: process.env.NODE_ENV ?? 'development',
-    corsAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_CORS_ORIGINS),
-    csrfAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_CSRF_ORIGINS),
+    nodeEnv,
+    corsAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_CORS_ORIGINS, {
+      includeDefaults: !isProd,
+    }),
+    csrfAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_CSRF_ORIGINS, {
+      includeDefaults: !isProd,
+    }),
+    trustProxyCidrs,
+    allowLoadTestBypass,
     vtonProvider,
     redisUrl,
     redisConfigured: Boolean(process.env.REDIS_URL && process.env.REDIS_URL.trim().length > 0),

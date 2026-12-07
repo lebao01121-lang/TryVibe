@@ -1861,6 +1861,7 @@ async function main(): Promise<void> {
     embeddingClient,
     connectTimeoutMs: 2_000,
     dataDirRoot: pgliteEvalDir,
+    autoSeed: true,
   });
 
   try {

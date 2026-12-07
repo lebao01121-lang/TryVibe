@@ -11,6 +11,8 @@ import {
 import {
   Portal,
   Role,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
   isMfaRequiredForRoles,
   type LoginResponse,
 } from '@atelier/contracts';
@@ -35,6 +37,7 @@ import {
   getAdminSession,
   getBffBaseUrl,
   setAdminSession,
+  subscribeAdminSession,
   type AdminStoredSession,
   type ApiFetchResult,
 } from '@/lib/api-client';
@@ -62,17 +65,22 @@ import { TwoFactorGate } from './TwoFactorGate';
 import { AiLookbookStudioTab } from './tabs/AiLookbookStudioTab';
 import { AiOpsHealthTab } from './tabs/AiOpsHealthTab';
 import { AiTryOnAnalyticsTab } from './tabs/AiTryOnAnalyticsTab';
+import { AffiliateReferralTab } from './tabs/AffiliateReferralTab';
 import { AnalyticsBiTab } from './tabs/AnalyticsBiTab';
+import { CampaignsFlashSaleTab } from './tabs/CampaignsFlashSaleTab';
 import { CatalogMatrixTab } from './tabs/CatalogMatrixTab';
 import { CategorySizeChartTab } from './tabs/CategorySizeChartTab';
+import { ChatbotSessionsTab } from './tabs/ChatbotSessionsTab';
 import { CrmModerationTab } from './tabs/CrmModerationTab';
 import {
   DashboardOverviewTab,
   type DashboardLiveBadges,
 } from './tabs/DashboardOverviewTab';
 import { EditorialCmsTab } from './tabs/EditorialCmsTab';
+import { HomepageCampaignTab } from './tabs/HomepageCampaignTab';
 import { IamAuditTab } from './tabs/IamAuditTab';
 import { InventoryLedgerTab } from './tabs/InventoryLedgerTab';
+import { MarketingAutomationTab } from './tabs/MarketingAutomationTab';
 import { MediaStudioTab } from './tabs/MediaStudioTab';
 import { OrdersRmaTab } from './tabs/OrdersRmaTab';
 import { PaymentLedgerTab } from './tabs/PaymentLedgerTab';
@@ -90,17 +98,6 @@ const THEME_STORAGE_KEY = 'atelier_admin_theme';
 const SIDEBAR_STORAGE_KEY = 'atelier_admin_sidebar_collapsed';
 const STOREFRONT_LIVE_URL =
   process.env.NEXT_PUBLIC_STOREFRONT_URL || 'http://127.0.0.1:3000';
-
-const ENABLE_DEV_LOGIN = process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === 'true';
-
-const QUICK_DEV_ACCOUNTS = [
-  { label: 'SUPER_ADMIN', email: 'lebao01121@gmail.com' },
-  { label: 'CATALOG_AI_OPERATOR', email: 'operator@atelier.local' },
-  { label: 'WAREHOUSE_MANAGER', email: 'warehouse@atelier.local' },
-  { label: 'ORDER_STAFF', email: 'staff@atelier.local' },
-  { label: 'CUSTOMER (403)', email: 'customer@atelier.local' },
-  { label: 'SUPPLIER (403)', email: 'supplier-a@atelier.local' },
-] as const;
 
 function getBadgeToneClasses(tone?: AdminNavBadgeTone): string {
   switch (tone) {
@@ -120,21 +117,6 @@ function getUserMonogram(email?: string): string {
   if (!email) return 'TV';
   const local = email.split('@')[0]?.replace(/[^a-zA-Z0-9]/g, '') || 'TV';
   return local.slice(0, 2).toUpperCase();
-}
-
-function getRoleShortLabel(role: Role): string {
-  switch (role) {
-    case Role.SUPER_ADMIN:
-      return 'Quản trị viên';
-    case Role.WAREHOUSE_MANAGER:
-      return 'Quản lý Kho';
-    case Role.ORDER_STAFF:
-      return 'Vận hành Đơn';
-    case Role.CATALOG_AI_OPERATOR:
-      return 'Điều phối AI';
-    default:
-      return role;
-  }
 }
 
 type AdminOAuthProvider = 'google' | 'github';
@@ -251,6 +233,7 @@ export function AdminLedgerWorkspace({
   overviewStatus,
 }: AdminLedgerWorkspaceProps) {
   const [session, setSession] = useState<AdminStoredSession | null>(null);
+  const sessionRef = useRef<AdminStoredSession | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [liveOverview, setLiveOverview] =
     useState<AdminLiveOverviewData | null>(null);
@@ -258,13 +241,9 @@ export function AdminLedgerWorkspace({
     overviewStatus.bffOnline || overviewStatus.source === 'live-bff',
   );
 
-  // Login Form (prefilled ONLY when NEXT_PUBLIC_ENABLE_DEV_LOGIN === 'true')
-  const [email, setEmail] = useState(
-    ENABLE_DEV_LOGIN ? 'lebao01121@gmail.com' : '',
-  );
-  const [password, setPassword] = useState(
-    ENABLE_DEV_LOGIN ? 'Atelier@2026!' : '',
-  );
+  // Login Form (always starts empty — real credentials or OAuth only)
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [oauthProviders, setOauthProviders] =
@@ -305,6 +284,7 @@ export function AdminLedgerWorkspace({
   // Hydrate persisted session & shell preferences on client
   useEffect(() => {
     const existing = getAdminSession();
+    sessionRef.current = existing;
     setSession(existing);
     if (existing?.user.roles?.length) {
       setActiveTab(getDefaultAdminTab(existing.user.roles));
@@ -324,6 +304,40 @@ export function AdminLedgerWorkspace({
     }
 
     setHydrated(true);
+  }, []);
+
+  // Keep React workspace session synchronized with api-client silent refreshes & expirations
+  // so tabs never stay mounted in a "zombie logged-in" state without a valid Bearer token.
+  useEffect(() => {
+    return subscribeAdminSession((nextSession, reason) => {
+      const hadSession = sessionRef.current !== null;
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+
+      if (nextSession) {
+        if (reason === 'updated' || reason === 'refreshed') {
+          setLoginError(null);
+        }
+        return;
+      }
+
+      setLiveOverview(null);
+      setDrawerOpen(false);
+      setAlertsOpen(false);
+      setMobileNavOpen(false);
+
+      if (reason === 'expired' && hadSession) {
+        setLoginError(
+          'Phiên đăng nhập quản trị đã hết hạn hoặc đã thay đổi từ cổng khác. Vui lòng đăng nhập lại.',
+        );
+        emitPortalToast({
+          kind: 'error',
+          title: 'PHIÊN ĐĂNG NHẬP HẾT HẠN',
+          message:
+            'Token xác thực quản trị đã hết hạn. Vui lòng đăng nhập lại để tiếp tục thao tác.',
+        });
+      }
+    });
   }, []);
 
   // Load OAuth provider availability when unauthenticated
@@ -407,7 +421,7 @@ export function AdminLedgerWorkspace({
         emitPortalToast({
           kind: 'success',
           title: 'ĐĂNG NHẬP NHANH QUẢN TRỊ',
-          message: `Đã xác thực OAuth2 cho ${res.data.user.email} (${res.data.user.roles.join(', ')}).`,
+          message: `Đã xác thực OAuth2 cho ${res.data.user.email} (${res.data.user.roles.map(formatRoleLabelVi).join(', ')}).`,
         });
       } else {
         setLoginError(
@@ -446,6 +460,66 @@ export function AdminLedgerWorkspace({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [alertsOpen]);
+
+  // Global scroll lock whenever any modal or slide-over drawer ([role="dialog"][aria-modal="true"]) is open
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    let isLocked = false;
+    let savedBodyOverflow = '';
+    let savedHtmlOverflow = '';
+    let savedBodyPaddingRight = '';
+
+    const syncModalScrollLock = () => {
+      const hasActiveModal =
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+
+      if (hasActiveModal && !isLocked) {
+        const scrollbarWidth = Math.max(
+          0,
+          window.innerWidth - document.documentElement.clientWidth,
+        );
+        savedBodyOverflow = document.body.style.overflow;
+        savedHtmlOverflow = document.documentElement.style.overflow;
+        savedBodyPaddingRight = document.body.style.paddingRight;
+
+        document.documentElement.style.overflow = 'hidden';
+        document.body.style.overflow = 'hidden';
+        if (scrollbarWidth > 0) {
+          document.body.style.paddingRight = `${scrollbarWidth}px`;
+        }
+        document.body.dataset.adminModalOpen = 'true';
+        isLocked = true;
+      } else if (!hasActiveModal && isLocked) {
+        document.documentElement.style.overflow = savedHtmlOverflow;
+        document.body.style.overflow = savedBodyOverflow;
+        document.body.style.paddingRight = savedBodyPaddingRight;
+        delete document.body.dataset.adminModalOpen;
+        isLocked = false;
+      }
+    };
+
+    syncModalScrollLock();
+    const observer = new MutationObserver(syncModalScrollLock);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['role', 'aria-modal'],
+    });
+
+    return () => {
+      observer.disconnect();
+      if (isLocked) {
+        document.documentElement.style.overflow = savedHtmlOverflow;
+        document.body.style.overflow = savedBodyOverflow;
+        document.body.style.paddingRight = savedBodyPaddingRight;
+        delete document.body.dataset.adminModalOpen;
+      }
+    };
+  }, []);
 
   const handleToggleTheme = () => {
     setThemeMode((prev) => {
@@ -546,7 +620,7 @@ export function AdminLedgerWorkspace({
       emitPortalToast({
         kind: 'info',
         title: 'PHIÊN ĐIỀU HÀNH',
-        message: `Đã đăng nhập ${res.data.user.email} (${res.data.user.roles.join(', ')}).`,
+        message: `Đã đăng nhập ${res.data.user.email} (${res.data.user.roles.map(formatRoleLabelVi).join(', ')}).`,
       });
     } else {
       setLoginError(
@@ -592,6 +666,7 @@ export function AdminLedgerWorkspace({
       mfaVerified: true,
       user: { ...payload.user, mfaVerified: true },
     };
+    setLoginError(null);
     setAdminSession(updated);
     setSession(updated);
     setActiveTab(getDefaultAdminTab(payload.user.roles));
@@ -607,7 +682,7 @@ export function AdminLedgerWorkspace({
       method: 'POST',
       skipAuthRefresh: true,
     });
-    clearAdminSession();
+    clearAdminSession('logout');
     setSession(null);
     setLiveOverview(null);
     setDrawerOpen(false);
@@ -776,7 +851,7 @@ export function AdminLedgerWorkspace({
         </div>
       ) : null}
 
-      {/* Grouped Navigation Sections (4 Collapsible Groups, Zero Horizontal Overflow) */}
+      {/* Grouped Navigation Sections (5 Collapsible Groups, Zero Horizontal Overflow) */}
       <nav
         aria-label="Phân hệ điều hành TryVibe Atelier"
         className="adm-sidebar-scroll flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-2.5 py-4"
@@ -1039,8 +1114,14 @@ export function AdminLedgerWorkspace({
 
           {session ? (
             <>
-              <span className="rounded-full border border-[#B08A4A]/40 bg-[#231912] px-3.5 py-1.5 font-mono text-[11px] text-[#FBF7EF]">
-                {session.user.email} · {roles.join(', ')}
+              <span
+                title={roles
+                  .map((r) => `${getRoleDescriptionVi(r)} (${r})`)
+                  .join(' · ')}
+                className="rounded-full border border-[#B08A4A]/40 bg-[#231912] px-3.5 py-1.5 text-[11px] text-[#FBF7EF]"
+              >
+                <span className="font-mono">{session.user.email}</span> ·{' '}
+                {roles.map(formatRoleLabelVi).join(', ')}
               </span>
               <button
                 type="button"
@@ -1131,7 +1212,19 @@ export function AdminLedgerWorkspace({
                     />
                     <span>
                       Cách ly cứng <strong>RBAC</strong> — chặn tuyệt đối tài
-                      khoản <code>CUSTOMER</code> và <code>SUPPLIER</code>.
+                      khoản{' '}
+                      <strong
+                        title={`${getRoleDescriptionVi(Role.CUSTOMER)} (${Role.CUSTOMER})`}
+                      >
+                        {formatRoleLabelVi(Role.CUSTOMER)}
+                      </strong>{' '}
+                      và{' '}
+                      <strong
+                        title={`${getRoleDescriptionVi(Role.SUPPLIER)} (${Role.SUPPLIER})`}
+                      >
+                        {formatRoleLabelVi(Role.SUPPLIER)}
+                      </strong>
+                      .
                     </span>
                   </li>
                 </ul>
@@ -1158,28 +1251,22 @@ export function AdminLedgerWorkspace({
                 <code className="rounded bg-[#F4EBDA] px-1.5 py-0.5 text-[#1C1410]">
                   POST /api/v1/auth/login
                 </code>
-                . Vai trò <code>SUPER_ADMIN</code> &amp;{' '}
-                <code>WAREHOUSE_MANAGER</code> bắt buộc qua cổng 2FA trước khi
-                mở không gian điều hành.
+                . Vai trò{' '}
+                <strong
+                  title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
+                  className="text-[#1C1410]"
+                >
+                  {formatRoleLabelVi(Role.SUPER_ADMIN)}
+                </strong>{' '}
+                &amp;{' '}
+                <strong
+                  title={`${getRoleDescriptionVi(Role.WAREHOUSE_MANAGER)} (${Role.WAREHOUSE_MANAGER})`}
+                  className="text-[#1C1410]"
+                >
+                  {formatRoleLabelVi(Role.WAREHOUSE_MANAGER)}
+                </strong>{' '}
+                bắt buộc qua cổng 2FA trước khi mở không gian điều hành.
               </p>
-
-              {ENABLE_DEV_LOGIN ? (
-                <div className="mt-4 flex flex-wrap gap-1.5">
-                  {QUICK_DEV_ACCOUNTS.map((acc) => (
-                    <button
-                      key={acc.email}
-                      type="button"
-                      onClick={() => {
-                        setEmail(acc.email);
-                        setPassword('Atelier@2026!');
-                      }}
-                      className="rounded-full border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-1 font-mono text-[10px] text-[#5C4B41] transition-colors hover:border-[#1C1410] hover:bg-[#F4EBDA]"
-                    >
-                      {acc.label}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
 
               <form onSubmit={handleLoginSubmit} className="mt-6 space-y-4">
                 <label className="block text-xs">
@@ -1189,7 +1276,7 @@ export function AdminLedgerWorkspace({
                   <input
                     type="email"
                     required
-                    placeholder="admin@atelier.local"
+                    placeholder="Nhập email quản trị viên"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     className="mt-1.5 w-full rounded-2xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-4 py-3 text-sm text-[#1C1410] outline-none transition-colors focus:border-[#8A672C] focus:bg-white"
@@ -1320,15 +1407,14 @@ export function AdminLedgerWorkspace({
                   data-testid="admin-oauth-policy-caption"
                   className="mt-3.5 rounded-2xl border border-[#B08A4A]/22 bg-[#FBF7EF] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#6E5D4F]"
                 >
-                  Đặc quyền Admin (Google &amp; GitHub): cho phép{' '}
-                  <code className="rounded bg-[#F4EBDA] px-1 py-0.5 text-[10.5px] text-[#1C1410]">
-                    lebao01121@gmail.com
-                  </code>{' '}
-                  đăng nhập nhanh giữ nguyên vai trò{' '}
-                  <code className="rounded bg-[#F4EBDA] px-1 py-0.5 text-[10.5px] text-[#8A672C]">
-                    SUPER_ADMIN
-                  </code>
-                  .
+                  Đặc quyền Admin (Google &amp; GitHub): chỉ cho phép tài khoản{' '}
+                  <strong
+                    title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
+                    className="rounded bg-[#F4EBDA] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#8A672C]"
+                  >
+                    {formatRoleLabelVi(Role.SUPER_ADMIN)}
+                  </strong>{' '}
+                  đã được cấp phép đăng nhập nhanh.
                 </p>
               </div>
             </div>
@@ -1474,7 +1560,7 @@ export function AdminLedgerWorkspace({
                       }`}
                     >
                       Hệ thống Quản trị &amp; Sổ cái Vận hành TryVibe Fashion
-                      Atelier · BFF :4000 &amp; Ollama qwen2.5:3b
+                      Atelier · BFF :4000 &amp; Ollama qwen3.5:4b
                     </p>
                   </div>
                 </div>
@@ -1559,7 +1645,7 @@ export function AdminLedgerWorkspace({
                       }`}
                     >
                       <BoxIcon size={12} />
-                      <span>Đơn &amp; RMA</span>
+                      <span>Đơn &amp; Đổi trả</span>
                     </button>
                   ) : null}
 
@@ -1658,7 +1744,7 @@ export function AdminLedgerWorkspace({
                           >
                             <div>
                               <p className="font-medium">
-                                Đơn hàng &amp; RMA chờ duyệt
+                                Đơn hàng &amp; Đổi trả chờ duyệt
                               </p>
                               <p
                                 className={`text-[10.5px] ${
@@ -1780,13 +1866,13 @@ export function AdminLedgerWorkspace({
                     }`}
                   >
                     <span
-                      title={`${session.user.email} (${roles.join(', ')})`}
+                      title={`${session.user.email} (${roles.map(formatRoleLabelVi).join(', ')})`}
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#B08A4A] to-[#8A672C] font-mono text-[10.5px] font-bold text-[#FBF7EF]"
                     >
                       {getUserMonogram(session.user.email)}
                     </span>
 
-                    <div className="hidden max-w-[96px] leading-tight lg:block">
+                    <div className="hidden max-w-[148px] leading-tight lg:block">
                       <p
                         title={session.user.email}
                         className="truncate text-[10.5px] font-semibold"
@@ -1794,11 +1880,12 @@ export function AdminLedgerWorkspace({
                         {session.user.email.split('@')[0]}
                       </p>
                       <p
-                        className={`truncate font-mono text-[9px] ${
-                          isDark ? 'text-[#EBCF8F]/80' : 'text-[#8A672C]'
+                        title={`${getRoleDescriptionVi(primaryRole)} (${primaryRole})`}
+                        className={`truncate text-[10px] font-medium ${
+                          isDark ? 'text-[#EBCF8F]/85' : 'text-[#8A672C]'
                         }`}
                       >
-                        {getRoleShortLabel(primaryRole)}
+                        {formatRoleLabelVi(primaryRole)}
                       </p>
                     </div>
 
@@ -1825,7 +1912,7 @@ export function AdminLedgerWorkspace({
               </header>
 
               {/* Main Content Canvas */}
-              <main className="flex-1 px-4 py-5 sm:px-6 lg:px-7 lg:py-6">
+              <main className="min-w-0 flex-1 px-4 py-5 sm:px-6 lg:px-7 lg:py-6">
                 <div
                   key={effectiveTab}
                   className="telemetry-tab-enter mx-auto max-w-[1440px] pb-20"
@@ -1872,6 +1959,7 @@ export function AdminLedgerWorkspace({
                       key={`reports-${refreshNonce}`}
                       roles={roles}
                       darkMode={isDark}
+                      onOpenCopilotWithPrompt={handleOpenCopilotWithPrompt}
                     />
                   ) : null}
 
@@ -1887,9 +1975,46 @@ export function AdminLedgerWorkspace({
                     />
                   ) : null}
 
+                  {effectiveTab === 'campaigns-flash-sale' ? (
+                    <CampaignsFlashSaleTab
+                      key={`campaigns-flash-sale-${refreshNonce}`}
+                      roles={roles}
+                      session={session}
+                      mfaVerified={session.mfaVerified}
+                      darkMode={isDark}
+                      onNavigateTab={handleNavigateTab}
+                      onNotify={emitPortalToast}
+                      onRefreshOverview={handleTriggerRefreshOverview}
+                    />
+                  ) : null}
+
                   {effectiveTab === 'promotions' ? (
                     <PromotionsTab
                       key={`promotions-${refreshNonce}`}
+                      roles={roles}
+                      session={session}
+                      mfaVerified={session.mfaVerified}
+                      darkMode={isDark}
+                      onNotify={emitPortalToast}
+                      onRefreshOverview={handleTriggerRefreshOverview}
+                    />
+                  ) : null}
+
+                  {effectiveTab === 'marketing-automation' ? (
+                    <MarketingAutomationTab
+                      key={`marketing-automation-${refreshNonce}`}
+                      roles={roles}
+                      session={session}
+                      mfaVerified={session.mfaVerified}
+                      darkMode={isDark}
+                      onNotify={emitPortalToast}
+                      onRefreshOverview={handleTriggerRefreshOverview}
+                    />
+                  ) : null}
+
+                  {effectiveTab === 'affiliates' ? (
+                    <AffiliateReferralTab
+                      key={`affiliates-${refreshNonce}`}
                       roles={roles}
                       session={session}
                       mfaVerified={session.mfaVerified}
@@ -1911,6 +2036,19 @@ export function AdminLedgerWorkspace({
                     />
                   ) : null}
 
+                  {effectiveTab === 'hero-stage' ? (
+                    <HomepageCampaignTab
+                      key={`hero-stage-${refreshNonce}`}
+                      roles={roles}
+                      session={session}
+                      mfaVerified={session.mfaVerified}
+                      darkMode={isDark}
+                      onNavigateTab={handleNavigateTab}
+                      onNotify={emitPortalToast}
+                      onRefreshOverview={handleTriggerRefreshOverview}
+                    />
+                  ) : null}
+
                   {effectiveTab === 'campaign' ? (
                     <EditorialCmsTab
                       key={`campaign-${refreshNonce}`}
@@ -1918,6 +2056,7 @@ export function AdminLedgerWorkspace({
                       session={session}
                       mfaVerified={session.mfaVerified}
                       darkMode={isDark}
+                      onNavigateTab={handleNavigateTab}
                       onNotify={emitPortalToast}
                       onRefreshOverview={handleTriggerRefreshOverview}
                     />
@@ -1934,16 +2073,34 @@ export function AdminLedgerWorkspace({
                     />
                   ) : null}
 
+                  {effectiveTab === 'chatbot-sessions' ? (
+                    <ChatbotSessionsTab
+                      key={`chatbot-sessions-${refreshNonce}`}
+                      roles={roles}
+                      session={session}
+                      mfaVerified={session.mfaVerified}
+                      darkMode={isDark}
+                      onNavigateTab={handleNavigateTab}
+                      onNotify={emitPortalToast}
+                      onRefreshOverview={handleTriggerRefreshOverview}
+                    />
+                  ) : null}
+
                   {/* Light-Surface Operational Ledger Modules */}
                   {effectiveTab !== 'dashboard' &&
                   effectiveTab !== 'customers' &&
                   effectiveTab !== 'tryon-hub' &&
                   effectiveTab !== 'reports' &&
                   effectiveTab !== 'payments' &&
+                  effectiveTab !== 'campaigns-flash-sale' &&
                   effectiveTab !== 'promotions' &&
+                  effectiveTab !== 'marketing-automation' &&
+                  effectiveTab !== 'affiliates' &&
                   effectiveTab !== 'categories' &&
+                  effectiveTab !== 'hero-stage' &&
                   effectiveTab !== 'campaign' &&
-                  effectiveTab !== 'rag-kb' ? (
+                  effectiveTab !== 'rag-kb' &&
+                  effectiveTab !== 'chatbot-sessions' ? (
                     <div className={isDark ? 'text-[#2B2019]' : undefined}>
                       {effectiveTab === 'iam' ? (
                         <IamAuditTab

@@ -1,5 +1,6 @@
 import { Controller, Get, Header, Headers, Inject } from '@nestjs/common';
 import {
+  ACTIVE_LOGIN_ROLES,
   ALL_ROLES,
   createApiResponse,
   MFA_REQUIRED_ROLES,
@@ -135,9 +136,10 @@ export class AuthCustomerController {
         ],
         rbac: {
           roles: [...ALL_ROLES],
-          portals: [Portal.STOREFRONT, Portal.ADMIN_PORTAL, Portal.PARTNER_PORTAL],
+          activeLoginRoles: [...ACTIVE_LOGIN_ROLES],
+          portals: [Portal.STOREFRONT, Portal.ADMIN_PORTAL],
           mfaRequiredRoles: [...MFA_REQUIRED_ROLES],
-          twoFactorRequiredPortals: [Portal.ADMIN_PORTAL, Portal.PARTNER_PORTAL],
+          twoFactorRequiredPortals: [Portal.ADMIN_PORTAL],
         },
         messaging: {
           exchange: RABBITMQ_EXCHANGES.DOMAIN_TOPIC,

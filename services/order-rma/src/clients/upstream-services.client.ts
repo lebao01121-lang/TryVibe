@@ -3,10 +3,14 @@ import {
   ErrorCode,
   InventoryLedgerReason,
   type CartDto,
+  type OutboundShipRequest,
+  type OutboundShipResponse,
   type PaymentIntentResponseDTO,
   type PaymentMethod,
   type RefundResponseDTO,
   type ReserveStockResponse,
+  type RmaRestockRequest,
+  type RmaRestockResponse,
   type ShipmentDTO,
   type ShippingMethod,
 } from '@atelier/contracts';
@@ -17,6 +21,18 @@ import {
 } from '@atelier/observability';
 import { ApiDomainException } from '../common/api-exception';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
+import type { OriginWarehouseAddress } from '../shipping/shipping-provider.interface';
+
+export interface WarehouseDirectoryItem {
+  id: string;
+  code: string;
+  name: string;
+  city: string;
+  address: string | null;
+  provinceCode?: string | null;
+  isActive: boolean;
+  supports2hDelivery?: boolean;
+}
 
 export interface TraceContext {
   correlationId: string;
@@ -60,6 +76,7 @@ export interface CustomerCheckoutProfile {
 
 export interface PromoEvaluateInputItem {
   skuId: string;
+  skuCode?: string;
   productId: string;
   sizeCode: string;
   unitPriceVnd: number;
@@ -72,7 +89,13 @@ export interface EvaluatedPromotionRaw {
   reachable: boolean;
   valid: boolean;
   promotionId: string | null;
+  campaignId?: string | null;
   voucherCode: string | null;
+  linkedAffiliateId?: string | null;
+  affiliateCode?: string | null;
+  linkedAffiliateUserId?: string | null;
+  shippingPromotionId?: string | null;
+  shippingVoucherCode?: string | null;
   promoType: string | null;
   comboDiscountVnd: number | null;
   voucherDiscountVnd: number | null;
@@ -80,6 +103,12 @@ export interface EvaluatedPromotionRaw {
   shippingFeeVnd: number | null;
   shippingDiscountVnd: number | null;
   totalDiscountVnd: number | null;
+  marginGuardPassed?: boolean;
+  marginGuard?: {
+    marginGuardPassed: boolean;
+    code?: string;
+    message?: string;
+  } | null;
   allocatedItems: Array<{
     skuId: string;
     qty: number;
@@ -88,6 +117,40 @@ export interface EvaluatedPromotionRaw {
     netRefundableUnitVnd: number;
   }>;
   reason: string | null;
+}
+
+export interface ResolvedVoucherAffiliate {
+  affiliateId: string;
+  affiliateCode: string;
+  userId: string | null;
+  campaignId: string | null;
+}
+
+export interface ActiveFlashSaleItemSnapshot {
+  flashSaleId: string;
+  skuId: string;
+  productId?: string | null;
+  flashPriceVnd: number;
+  regularPriceVnd: number;
+  flashQuota: number;
+  flashSold: number;
+  perUserLimit: number;
+  endsAt: string;
+}
+
+export interface FlashSaleReservationResult {
+  flashSaleId: string;
+  skuId: string;
+  qty: number;
+  flashPriceVnd: number;
+  regularPriceVnd: number;
+}
+
+export interface LoyaltyRedeemResult {
+  idempotentReplay: boolean;
+  pointsDelta: number;
+  discountVnd: number;
+  availablePointsAfter: number;
 }
 
 const DEFAULT_PACKAGING_OPTIONS: readonly PackagingOptionInfo[] = [
@@ -132,6 +195,7 @@ interface ParsedJsonBody {
 export class UpstreamServicesClient {
   private readonly logger = createLogger(`${SERVICE_NAME}:upstream`);
   private packagingCache: { items: PackagingOptionInfo[]; expiresAt: number } | null = null;
+  private warehouseCache: { items: WarehouseDirectoryItem[]; expiresAt: number } | null = null;
 
   constructor(@Inject(ORDER_CONFIG_TOKEN) private readonly config: OrderRmaConfig) {}
 
@@ -447,10 +511,14 @@ export class UpstreamServicesClient {
     params: {
       items: PromoEvaluateInputItem[];
       voucherCode: string | null;
+      shippingPromoCode?: string | null;
       shippingMethod: ShippingMethod;
       shippingFeeVnd: number;
       subtotalVnd: number;
       userId: string | null;
+      isNewCustomer?: boolean;
+      loyaltyTier?: string | null;
+      loyaltyDiscountVnd?: number;
       comboDistinctSlots: number;
     },
     trace: string | TraceContext,
@@ -466,10 +534,18 @@ export class UpstreamServicesClient {
           }),
           body: JSON.stringify({
             voucherCode: params.voucherCode,
+            ...(params.shippingPromoCode ? { shippingPromoCode: params.shippingPromoCode } : {}),
             shippingMethod: params.shippingMethod,
             shippingFeeVnd: params.shippingFeeVnd,
             subtotalVnd: params.subtotalVnd,
             userId: params.userId,
+            ...(params.isNewCustomer !== undefined
+              ? { isNewCustomer: params.isNewCustomer }
+              : {}),
+            ...(params.loyaltyTier ? { loyaltyTier: params.loyaltyTier } : {}),
+            ...(params.loyaltyDiscountVnd !== undefined
+              ? { loyaltyDiscountVnd: params.loyaltyDiscountVnd }
+              : {}),
             comboDistinctSlots: params.comboDistinctSlots,
             items: params.items,
           }),
@@ -520,11 +596,58 @@ export class UpstreamServicesClient {
         }))
         .filter((entry) => entry.skuId.length > 0);
 
+      const rawMarginGuard =
+        data.marginGuard && typeof data.marginGuard === 'object' && !Array.isArray(data.marginGuard)
+          ? (data.marginGuard as { marginGuardPassed?: unknown; code?: unknown; message?: unknown })
+          : null;
+      const rawLinkedAff =
+        data.linkedAffiliate &&
+        typeof data.linkedAffiliate === 'object' &&
+        !Array.isArray(data.linkedAffiliate)
+          ? (data.linkedAffiliate as Record<string, unknown>)
+          : null;
+      const linkedAffiliateId =
+        typeof data.linkedAffiliateId === 'string' && data.linkedAffiliateId.trim()
+          ? data.linkedAffiliateId.trim()
+          : typeof rawLinkedAff?.id === 'string' && rawLinkedAff.id.trim()
+            ? rawLinkedAff.id.trim()
+            : typeof rawLinkedAff?.affiliateId === 'string' && rawLinkedAff.affiliateId.trim()
+              ? rawLinkedAff.affiliateId.trim()
+              : null;
+      const evaluatedAffiliateCode =
+        typeof data.affiliateCode === 'string' && data.affiliateCode.trim()
+          ? data.affiliateCode.trim().toUpperCase()
+          : typeof rawLinkedAff?.affiliateCode === 'string' && rawLinkedAff.affiliateCode.trim()
+            ? rawLinkedAff.affiliateCode.trim().toUpperCase()
+            : typeof rawLinkedAff?.code === 'string' && rawLinkedAff.code.trim()
+              ? rawLinkedAff.code.trim().toUpperCase()
+              : null;
+      const linkedAffiliateUserId =
+        typeof data.linkedAffiliateUserId === 'string' && data.linkedAffiliateUserId.trim()
+          ? data.linkedAffiliateUserId.trim()
+          : typeof rawLinkedAff?.userId === 'string' && rawLinkedAff.userId.trim()
+            ? rawLinkedAff.userId.trim()
+            : null;
+      const campaignId =
+        typeof data.campaignId === 'string' && data.campaignId.trim()
+          ? data.campaignId.trim()
+          : null;
+
       return {
         reachable: true,
         valid: data.valid !== false,
         promotionId: typeof data.promotionId === 'string' ? data.promotionId : null,
+        campaignId,
         voucherCode: typeof data.voucherCode === 'string' ? data.voucherCode : params.voucherCode,
+        linkedAffiliateId,
+        affiliateCode: evaluatedAffiliateCode,
+        linkedAffiliateUserId,
+        shippingPromotionId:
+          typeof data.shippingPromotionId === 'string' ? data.shippingPromotionId : null,
+        shippingVoucherCode:
+          typeof data.shippingVoucherCode === 'string'
+            ? data.shippingVoucherCode
+            : (params.shippingPromoCode ?? null),
         promoType: typeof data.promoType === 'string' ? data.promoType : null,
         comboDiscountVnd:
           typeof data.comboDiscountVnd === 'number'
@@ -548,6 +671,19 @@ export class UpstreamServicesClient {
           typeof data.totalDiscountVnd === 'number'
             ? Math.max(0, Math.round(data.totalDiscountVnd))
             : null,
+        marginGuardPassed:
+          typeof data.marginGuardPassed === 'boolean'
+            ? data.marginGuardPassed
+            : rawMarginGuard
+              ? rawMarginGuard.marginGuardPassed !== false
+              : true,
+        marginGuard: rawMarginGuard
+          ? {
+              marginGuardPassed: rawMarginGuard.marginGuardPassed !== false,
+              code: typeof rawMarginGuard.code === 'string' ? rawMarginGuard.code : undefined,
+              message: typeof rawMarginGuard.message === 'string' ? rawMarginGuard.message : undefined,
+            }
+          : null,
         allocatedItems,
         reason: typeof data.reason === 'string' ? data.reason : null,
       };
@@ -555,7 +691,7 @@ export class UpstreamServicesClient {
       if (error instanceof ApiDomainException) {
         throw error;
       }
-      if (params.voucherCode) {
+      if (params.voucherCode || params.shippingPromoCode) {
         throw new ApiDomainException(
           HttpStatus.SERVICE_UNAVAILABLE,
           ErrorCode.DEPENDENCY_UNAVAILABLE,
@@ -570,7 +706,13 @@ export class UpstreamServicesClient {
         reachable: false,
         valid: true,
         promotionId: null,
+        campaignId: null,
         voucherCode: null,
+        linkedAffiliateId: null,
+        affiliateCode: null,
+        linkedAffiliateUserId: null,
+        shippingPromotionId: null,
+        shippingVoucherCode: null,
         promoType: null,
         comboDiscountVnd: null,
         voucherDiscountVnd: 0,
@@ -578,6 +720,8 @@ export class UpstreamServicesClient {
         shippingFeeVnd: null,
         shippingDiscountVnd: null,
         totalDiscountVnd: null,
+        marginGuardPassed: true,
+        marginGuard: null,
         allocatedItems: [],
         reason: null,
       };
@@ -587,10 +731,15 @@ export class UpstreamServicesClient {
   async lockPromotion(
     params: {
       promotionId?: string | null;
-      voucherCode: string;
+      voucherCode?: string | null;
+      shippingPromoCode?: string | null;
       orderId: string;
       userId: string | null;
       discountVnd: number;
+      loyaltyTier?: string | null;
+      items?: PromoEvaluateInputItem[];
+      subtotalVnd?: number;
+      isNewCustomer?: boolean;
     },
     trace: string | TraceContext,
   ): Promise<void> {
@@ -604,10 +753,15 @@ export class UpstreamServicesClient {
         }),
         body: JSON.stringify({
           ...(params.promotionId ? { promotionId: params.promotionId } : {}),
-          voucherCode: params.voucherCode,
+          ...(params.voucherCode ? { voucherCode: params.voucherCode } : {}),
+          ...(params.shippingPromoCode ? { shippingPromoCode: params.shippingPromoCode } : {}),
           orderId: params.orderId,
           userId: params.userId,
           discountVnd: params.discountVnd,
+          ...(params.loyaltyTier ? { loyaltyTier: params.loyaltyTier } : {}),
+          ...(params.items && params.items.length > 0 ? { items: params.items } : {}),
+          ...(params.subtotalVnd !== undefined ? { subtotalVnd: params.subtotalVnd } : {}),
+          ...(params.isNewCustomer !== undefined ? { isNewCustomer: params.isNewCustomer } : {}),
         }),
       },
       4000,
@@ -629,6 +783,374 @@ export class UpstreamServicesClient {
         code,
         res.json?.error?.message || 'Không thể giữ lượt sử dụng mã khuyến mãi.',
         res.json?.error?.details,
+      );
+    }
+  }
+
+  async fetchActiveFlashSalesNonFatal(
+    trace: string | TraceContext,
+  ): Promise<ActiveFlashSaleItemSnapshot[]> {
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/flash-sales/active`,
+        {
+          method: 'GET',
+          headers: this.buildTraceHeaders(trace, { Accept: 'application/json' }),
+        },
+        2500,
+      );
+      if (!res.ok) {
+        return [];
+      }
+      const data = this.unwrapData<unknown>(res.json);
+      const events = Array.isArray(data)
+        ? data
+        : data && typeof data === 'object' && Array.isArray((data as { items?: unknown }).items)
+          ? ((data as { items: unknown[] }).items)
+          : [];
+
+      const out: ActiveFlashSaleItemSnapshot[] = [];
+      for (const ev of events) {
+        if (!ev || typeof ev !== 'object') continue;
+        const rec = ev as Record<string, unknown>;
+        const flashSaleId = String(rec.id ?? rec.flashSaleId ?? '');
+        const endsAt = String(rec.endsAt ?? '');
+        if (Array.isArray(rec.items)) {
+          for (const item of rec.items) {
+            if (!item || typeof item !== 'object') continue;
+            const iRec = item as Record<string, unknown>;
+            const skuId = String(iRec.skuId ?? '');
+            if (!skuId || !flashSaleId) continue;
+            out.push({
+              flashSaleId,
+              skuId,
+              productId: typeof iRec.productId === 'string' ? iRec.productId : null,
+              flashPriceVnd: Math.max(0, Math.round(Number(iRec.flashPriceVnd ?? 0))),
+              regularPriceVnd: Math.max(0, Math.round(Number(iRec.regularPriceVnd ?? 0))),
+              flashQuota: Math.max(0, Math.trunc(Number(iRec.flashQuota ?? 0))),
+              flashSold: Math.max(0, Math.trunc(Number(iRec.flashSold ?? 0))),
+              perUserLimit: Math.max(1, Math.trunc(Number(iRec.perUserLimit ?? 1))),
+              endsAt,
+            });
+          }
+        } else if (typeof rec.skuId === 'string' && flashSaleId) {
+          out.push({
+            flashSaleId,
+            skuId: rec.skuId,
+            productId: typeof rec.productId === 'string' ? rec.productId : null,
+            flashPriceVnd: Math.max(0, Math.round(Number(rec.flashPriceVnd ?? 0))),
+            regularPriceVnd: Math.max(0, Math.round(Number(rec.regularPriceVnd ?? 0))),
+            flashQuota: Math.max(0, Math.trunc(Number(rec.flashQuota ?? 0))),
+            flashSold: Math.max(0, Math.trunc(Number(rec.flashSold ?? 0))),
+            perUserLimit: Math.max(1, Math.trunc(Number(rec.perUserLimit ?? 1))),
+            endsAt,
+          });
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  async reserveFlashSaleItems(
+    params: {
+      orderId: string;
+      userId: string;
+      items: Array<{ flashSaleId?: string; skuId: string; qty: number }>;
+    },
+    trace: string | TraceContext,
+  ): Promise<FlashSaleReservationResult[]> {
+    const res = await this.fetchJson(
+      `${this.config.upstreams.paymentPromoServiceUrl}/v1/flash-sales/reserve`,
+      {
+        method: 'POST',
+        headers: this.buildTraceHeaders(trace, {
+          'Content-Type': 'application/json',
+          'x-internal-secret': this.config.internalServiceSecret,
+        }),
+        body: JSON.stringify(params),
+      },
+      4000,
+    );
+
+    if (!res.ok) {
+      const status =
+        res.status === 409
+          ? HttpStatus.CONFLICT
+          : res.status === 400
+            ? HttpStatus.BAD_REQUEST
+            : HttpStatus.BAD_GATEWAY;
+      throw new ApiDomainException(
+        status,
+        this.mapErrorCode(
+          res.json?.error?.code,
+          res.status === 409 ? ErrorCode.CONFLICT : ErrorCode.PROMOTION_INVALID,
+        ),
+        res.json?.error?.message || 'Không thể giữ suất mua Flash Sale (hết suất hoặc vượt giới hạn).',
+        res.json?.error?.details,
+      );
+    }
+
+    const data = this.unwrapData<unknown>(res.json);
+    const list = Array.isArray(data)
+      ? data
+      : data && typeof data === 'object' && Array.isArray((data as { items?: unknown }).items)
+        ? (data as { items: unknown[] }).items
+        : data && typeof data === 'object' && 'skuId' in data
+          ? [data]
+          : [];
+
+    return list
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+      .map((entry) => ({
+        flashSaleId: String(entry.flashSaleId ?? ''),
+        skuId: String(entry.skuId ?? ''),
+        qty: Math.max(1, Math.trunc(Number(entry.qty ?? 1))),
+        flashPriceVnd: Math.max(0, Math.round(Number(entry.flashPriceVnd ?? 0))),
+        regularPriceVnd: Math.max(0, Math.round(Number(entry.regularPriceVnd ?? 0))),
+      }))
+      .filter((e) => e.skuId.length > 0 && e.flashPriceVnd > 0);
+  }
+
+  async releaseFlashSaleItemsNonFatal(
+    params: { orderId: string; flashSaleId?: string; skuId?: string; reason?: string },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/flash-sales/release`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(params),
+        },
+        3000,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), correlationId, ...params },
+        'Non-fatal flash sale release failed',
+      );
+    }
+  }
+
+  async resolveAffiliateByVoucherCodeNonFatal(
+    voucherCode: string,
+    trace: string | TraceContext,
+  ): Promise<ResolvedVoucherAffiliate | null> {
+    const cleanCode = voucherCode.trim().toUpperCase();
+    if (!cleanCode) {
+      return null;
+    }
+    const correlationId = this.getCorrelationId(trace);
+    const headers = this.buildTraceHeaders(trace, {
+      Accept: 'application/json',
+      'x-internal-secret': this.config.internalServiceSecret,
+    });
+    try {
+      const primaryUrl = `${this.config.upstreams.paymentPromoServiceUrl}/v1/affiliates/internal/resolve-by-voucher/${encodeURIComponent(cleanCode)}`;
+      let res = await this.fetchJson(primaryUrl, { method: 'GET', headers }, 3000);
+      if (res.status === 404) {
+        const fallbackUrl = `${this.config.upstreams.paymentPromoServiceUrl}/internal/promotions/resolve-affiliate/${encodeURIComponent(cleanCode)}`;
+        res = await this.fetchJson(fallbackUrl, { method: 'GET', headers }, 3000);
+      }
+      if (!res.ok) {
+        return null;
+      }
+      const data = this.unwrapData<Record<string, unknown>>(res.json);
+      if (!data) {
+        return null;
+      }
+      const affiliateId =
+        typeof data.affiliateId === 'string' && data.affiliateId.trim()
+          ? data.affiliateId.trim()
+          : typeof data.linkedAffiliateId === 'string' && data.linkedAffiliateId.trim()
+            ? data.linkedAffiliateId.trim()
+            : typeof data.id === 'string' && data.id.trim()
+              ? data.id.trim()
+              : null;
+      const affiliateCode =
+        typeof data.affiliateCode === 'string' && data.affiliateCode.trim()
+          ? data.affiliateCode.trim().toUpperCase()
+          : typeof data.code === 'string' && data.code.trim()
+            ? data.code.trim().toUpperCase()
+            : null;
+      if (!affiliateId || !affiliateCode) {
+        return null;
+      }
+      const userId =
+        typeof data.userId === 'string' && data.userId.trim()
+          ? data.userId.trim()
+          : typeof data.linkedAffiliateUserId === 'string' && data.linkedAffiliateUserId.trim()
+            ? data.linkedAffiliateUserId.trim()
+            : null;
+      const campaignId =
+        typeof data.campaignId === 'string' && data.campaignId.trim()
+          ? data.campaignId.trim()
+          : null;
+      return {
+        affiliateId,
+        affiliateCode,
+        userId,
+        campaignId,
+      };
+    } catch (error: unknown) {
+      this.logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          voucherCode: cleanCode,
+          correlationId,
+        },
+        'Non-fatal resolveAffiliateByVoucherCode lookup failed',
+      );
+      return null;
+    }
+  }
+
+  async recordAffiliateOrderNonFatal(
+    params: {
+      orderId: string;
+      orderCode: string;
+      affiliateCode: string;
+      customerId?: string | null;
+      netOrderBasisVnd: number;
+      campaignId?: string | null;
+      attributionSource?: 'REF_LINK' | 'VOUCHER';
+      voucherCode?: string | null;
+      utmSource?: string | null;
+      utmMedium?: string | null;
+      utmCampaign?: string | null;
+      utmContent?: string | null;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/affiliates/internal/record-order`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(params),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, orderCode: params.orderCode, affiliateCode: params.affiliateCode, correlationId },
+          'Non-fatal affiliate record-order returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal affiliate record-order failed',
+      );
+    }
+  }
+
+  async notifyAffiliateOrderDeliveredNonFatal(
+    params: { orderId: string; orderCode: string; deliveredAt: string },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/affiliates/internal/order-delivered`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(params),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, orderCode: params.orderCode, correlationId },
+          'Non-fatal affiliate order-delivered sync returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal affiliate order-delivered sync failed',
+      );
+    }
+  }
+
+  async clawbackAffiliateRmaNonFatal(
+    params: {
+      orderId: string;
+      orderCode: string;
+      rmaId: string;
+      refundAmountVnd: number;
+      isFullRefund: boolean;
+      reason?: string;
+      eventId?: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/affiliates/internal/clawback-rma`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(params),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, orderCode: params.orderCode, rmaId: params.rmaId, correlationId },
+          'Non-fatal affiliate RMA clawback returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal affiliate RMA clawback failed',
+      );
+    }
+  }
+
+  async cancelAffiliateOrderNonFatal(
+    params: { orderId: string; orderCode: string; reason: string },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      await this.fetchJson(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/affiliates/internal/cancel-order`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(params),
+        },
+        3000,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal affiliate cancel-order failed',
       );
     }
   }
@@ -916,11 +1438,17 @@ export class UpstreamServicesClient {
     reason: 'RELEASE_EXPIRED' | 'CANCEL_RELEASE',
     reservationId: string | null | undefined,
     trace: string | TraceContext,
+    options?: {
+      items?: Array<{ skuId: string; qty: number; warehouseCode?: string }>;
+      idempotencyKey?: string;
+    },
   ): Promise<boolean> {
     const correlationId = this.getCorrelationId(trace);
     const body = JSON.stringify({
       referenceId,
       ...(reservationId ? { reservationId } : {}),
+      ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      ...(options?.items && options.items.length > 0 ? { items: options.items } : {}),
       reason:
         reason === 'RELEASE_EXPIRED'
           ? InventoryLedgerReason.RELEASE_EXPIRED
@@ -955,16 +1483,73 @@ export class UpstreamServicesClient {
     }
   }
 
-  async rmaRestock(
-    params: {
-      skuId: string;
-      qty: number;
-      restockable: boolean;
-      warehouseCode?: string;
-      referenceId: string;
-    },
+  async outboundShip(
+    params: OutboundShipRequest,
     trace: string | TraceContext,
-  ): Promise<void> {
+  ): Promise<OutboundShipResponse | null> {
+    const correlationId = this.getCorrelationId(trace);
+    const idempotencyKey =
+      params.idempotencyKey ?? `outbound-ship:${params.orderId}:${params.shipmentId ?? 'default'}`;
+    const headers = this.buildTraceHeaders(trace, {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
+      'x-internal-secret': this.config.internalServiceSecret,
+    });
+    const body = JSON.stringify({
+      ...params,
+      idempotencyKey,
+    });
+
+    try {
+      const primaryUrl = `${this.config.upstreams.inventoryServiceUrl}/v1/internal/inventory/outbound-ship`;
+      let res = await this.fetchJson(primaryUrl, { method: 'POST', headers, body }, 5000);
+      if (res.status === 404) {
+        const fallbackUrl = `${this.config.upstreams.inventoryServiceUrl}/v1/inventory/internal/outbound-ship`;
+        res = await this.fetchJson(fallbackUrl, { method: 'POST', headers, body }, 5000);
+      }
+
+      if (res.status === 400 || res.status === 409) {
+        throw new ApiDomainException(
+          res.status === 409 ? HttpStatus.CONFLICT : HttpStatus.BAD_REQUEST,
+          this.mapErrorCode(res.json?.error?.code, ErrorCode.CONFLICT),
+          res.json?.error?.message || 'Không thể chốt xuất kho (outbound-ship) tại inventory.',
+          res.json?.error?.details,
+        );
+      }
+
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, orderId: params.orderId, correlationId },
+          'Inventory outbound-ship returned non-OK; order.shipped outbox event will reconcile asynchronously',
+        );
+        return null;
+      }
+
+      const data = this.unwrapData<OutboundShipResponse>(res.json);
+      if (!data || !Array.isArray(data.items)) {
+        return null;
+      }
+      return data;
+    } catch (error: unknown) {
+      if (error instanceof ApiDomainException) {
+        throw error;
+      }
+      this.logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          orderId: params.orderId,
+          correlationId,
+        },
+        'Inventory outbound-ship HTTP call unreachable; order.shipped outbox event will reconcile',
+      );
+      return null;
+    }
+  }
+
+  async rmaRestock(
+    params: RmaRestockRequest,
+    trace: string | TraceContext,
+  ): Promise<RmaRestockResponse | null> {
     try {
       const res = await this.fetchJson(
         `${this.config.upstreams.inventoryServiceUrl}/v1/inventory/rma-restock`,
@@ -986,6 +1571,7 @@ export class UpstreamServicesClient {
           res.json?.error?.details,
         );
       }
+      return this.unwrapData<RmaRestockResponse>(res.json);
     } catch (error: unknown) {
       if (error instanceof ApiDomainException) {
         throw error;
@@ -996,6 +1582,158 @@ export class UpstreamServicesClient {
         'Dịch vụ kho vận (inventory) tạm thời không khả dụng khi nhập hoàn RMA.',
       );
     }
+  }
+
+  async fetchWarehouses(trace: string | TraceContext): Promise<WarehouseDirectoryItem[]> {
+    if (this.warehouseCache && Date.now() < this.warehouseCache.expiresAt) {
+      return this.warehouseCache.items;
+    }
+
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.inventoryServiceUrl}/v1/inventory/warehouses`,
+        {
+          method: 'GET',
+          headers: this.buildTraceHeaders(trace, {
+            Accept: 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+        },
+        3000,
+      );
+      if (res.ok) {
+        const list = this.unwrapData<Array<Record<string, unknown>>>(res.json);
+        if (Array.isArray(list) && list.length > 0) {
+          const items: WarehouseDirectoryItem[] = list.map((raw) => ({
+            id: String(raw.id ?? raw.code ?? ''),
+            code: String(raw.code ?? '').trim().toUpperCase(),
+            name: String(raw.name ?? raw.code ?? 'Kho TryVibe Atelier'),
+            city: String(raw.city ?? 'Hà Nội'),
+            address:
+              typeof raw.address === 'string' && raw.address.trim().length > 0
+                ? raw.address.trim()
+                : null,
+            provinceCode:
+              typeof raw.provinceCode === 'string' && raw.provinceCode.trim().length > 0
+                ? raw.provinceCode.trim()
+                : null,
+            isActive: raw.isActive !== false,
+            supports2hDelivery: Boolean(raw.supports2hDelivery),
+          }));
+          this.warehouseCache = { items, expiresAt: Date.now() + 60_000 };
+          return items;
+        }
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          correlationId: this.getCorrelationId(trace),
+        },
+        'Non-fatal warehouse directory lookup from inventory failed; using deterministic warehouse fallback',
+      );
+    }
+
+    return [];
+  }
+
+  async resolveWarehouseOrigin(
+    warehouseCode: string | null | undefined,
+    trace: string | TraceContext,
+  ): Promise<OriginWarehouseAddress> {
+    const code = (warehouseCode ?? '').trim().toUpperCase() || 'HN_ATELIER';
+    const warehouses = await this.fetchWarehouses(trace);
+    const matched = warehouses.find((w) => w.code.toUpperCase() === code);
+
+    if (matched) {
+      const cityLower = matched.city.toLowerCase();
+      const isHcm =
+        matched.provinceCode === '79' ||
+        cityLower.includes('hồ chí minh') ||
+        cityLower.includes('ho chi minh') ||
+        cityLower.includes('hcm') ||
+        code.includes('HCM') ||
+        code.includes('SG');
+      const isDaNang =
+        matched.provinceCode === '48' ||
+        cityLower.includes('đà nẵng') ||
+        cityLower.includes('da nang') ||
+        code.includes('DN');
+
+      return {
+        warehouseCode: matched.code,
+        warehouseName: matched.name,
+        address:
+          matched.address ||
+          (isHcm
+            ? '68 Đồng Khởi, Phường Bến Nghé, Quận 1, TP. Hồ Chí Minh'
+            : isDaNang
+              ? '120 Bạch Đằng, Quận Hải Châu, TP. Đà Nẵng'
+              : this.config.shipping.originAddress),
+        provinceCode: matched.provinceCode ?? (isHcm ? '79' : isDaNang ? '48' : '01'),
+        provinceName: isHcm
+          ? 'Thành phố Hồ Chí Minh'
+          : isDaNang
+            ? 'Thành phố Đà Nẵng'
+            : matched.city || this.config.shipping.originProvinceName,
+        districtCode: isHcm ? '760' : isDaNang ? '492' : this.config.shipping.originDistrictCode,
+        districtName: isHcm
+          ? 'Quận 1'
+          : isDaNang
+            ? 'Quận Hải Châu'
+            : this.config.shipping.originDistrictName,
+        wardCode: isHcm ? '26740' : isDaNang ? '20230' : this.config.shipping.originWardCode,
+        wardName: isHcm
+          ? 'Phường Bến Nghé'
+          : isDaNang
+            ? 'Phường Hải Châu 1'
+            : this.config.shipping.originWardName,
+        phone: isHcm ? '02838882026' : this.config.shipping.originPhone,
+      };
+    }
+
+    // Fallback when inventory service is unreachable in offline/unit mode
+    if (code.includes('HCM') || code.includes('SG')) {
+      return {
+        warehouseCode: code,
+        warehouseName: 'TryVibe Atelier · Showroom TP.HCM',
+        address: '68 Đồng Khởi, Phường Bến Nghé, Quận 1, Thành phố Hồ Chí Minh',
+        provinceCode: '79',
+        provinceName: 'Thành phố Hồ Chí Minh',
+        districtCode: '760',
+        districtName: 'Quận 1',
+        wardCode: '26740',
+        wardName: 'Phường Bến Nghé',
+        phone: '02838882026',
+      };
+    }
+    if (code.includes('DN')) {
+      return {
+        warehouseCode: code,
+        warehouseName: 'TryVibe Atelier · Kho Đà Nẵng',
+        address: '120 Bạch Đằng, Quận Hải Châu, Thành phố Đà Nẵng',
+        provinceCode: '48',
+        provinceName: 'Thành phố Đà Nẵng',
+        districtCode: '492',
+        districtName: 'Quận Hải Châu',
+        wardCode: '20230',
+        wardName: 'Phường Hải Châu 1',
+        phone: '02368882026',
+      };
+    }
+
+    return {
+      warehouseCode: code,
+      warehouseName: this.config.shipping.originName,
+      address: this.config.shipping.originAddress,
+      provinceCode: this.config.shipping.originProvinceCode,
+      provinceName: this.config.shipping.originProvinceName,
+      districtCode: this.config.shipping.originDistrictCode,
+      districtName: this.config.shipping.originDistrictName,
+      wardCode: this.config.shipping.originWardCode,
+      wardName: this.config.shipping.originWardName,
+      phone: this.config.shipping.originPhone,
+    };
   }
 
   // ==========================================================================
@@ -1067,6 +1805,216 @@ export class UpstreamServicesClient {
       this.logger.warn(
         { err: error instanceof Error ? error.message : String(error), correlationId },
         'Non-fatal tryon-quota bonus failed',
+      );
+    }
+  }
+
+  async redeemLoyaltyPoints(
+    params: {
+      userId: string;
+      points: number;
+      orderEligibleVnd: number;
+      orderId: string;
+      orderCode: string;
+      idempotencyKey: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<LoyaltyRedeemResult> {
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.authCustomerServiceUrl}/v1/internal/loyalty/earn-or-burn`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify({
+            userId: params.userId,
+            txType: 'REDEEM_CHECKOUT',
+            points: params.points,
+            orderEligibleVnd: params.orderEligibleVnd,
+            orderId: params.orderId,
+            orderCode: params.orderCode,
+            idempotencyKey: params.idempotencyKey,
+          }),
+        },
+        4000,
+      );
+
+      if (!res.ok) {
+        const status =
+          res.status === 400
+            ? HttpStatus.BAD_REQUEST
+            : res.status === 404
+              ? HttpStatus.NOT_FOUND
+              : res.status === 409
+                ? HttpStatus.CONFLICT
+                : HttpStatus.BAD_GATEWAY;
+        throw new ApiDomainException(
+          status,
+          this.mapErrorCode(res.json?.error?.code, ErrorCode.VALIDATION_ERROR),
+          res.json?.error?.message || 'Không thể trừ điểm thưởng Loyalty cho đơn hàng.',
+          res.json?.error?.details,
+        );
+      }
+
+      const data = this.unwrapData<Record<string, unknown>>(res.json) ?? {};
+      const wallet =
+        data.wallet && typeof data.wallet === 'object'
+          ? (data.wallet as Record<string, unknown>)
+          : {};
+      return {
+        idempotentReplay: Boolean(data.idempotentReplay),
+        pointsDelta: Math.trunc(Number(data.pointsDelta ?? -params.points)),
+        discountVnd: Math.max(0, Math.round(Number(data.discountVnd ?? params.points * 1000))),
+        availablePointsAfter: Math.max(0, Math.trunc(Number(wallet.availablePoints ?? 0))),
+      };
+    } catch (error: unknown) {
+      if (error instanceof ApiDomainException) {
+        throw error;
+      }
+      throw new ApiDomainException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.DEPENDENCY_UNAVAILABLE,
+        'Dịch vụ ví điểm thưởng (auth-customer) tạm thời không khả dụng.',
+      );
+    }
+  }
+
+  async earnLoyaltyOrderNonFatal(
+    params: {
+      userId: string;
+      orderId: string;
+      orderCode: string;
+      netPaidVnd: number;
+      idempotencyKey?: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.authCustomerServiceUrl}/v1/internal/loyalty/earn-or-burn`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify({
+            userId: params.userId,
+            txType: 'EARN_ORDER',
+            orderId: params.orderId,
+            orderCode: params.orderCode,
+            netPaidVnd: params.netPaidVnd,
+            idempotencyKey: params.idempotencyKey ?? `earn:order:${params.orderCode}`,
+          }),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, userId: params.userId, orderCode: params.orderCode, correlationId },
+          'Non-fatal loyalty EARN_ORDER returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal loyalty EARN_ORDER failed',
+      );
+    }
+  }
+
+  async earnLoyaltyReferralNonFatal(
+    params: {
+      referralCode: string;
+      referredUserId: string;
+      orderId: string;
+      orderCode: string;
+      idempotencyKey?: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.authCustomerServiceUrl}/v1/internal/loyalty/earn-or-burn`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify({
+            txType: 'EARN_REFERRAL',
+            referralCode: params.referralCode,
+            referredUserId: params.referredUserId,
+            orderId: params.orderId,
+            orderCode: params.orderCode,
+            idempotencyKey: params.idempotencyKey ?? `earn:referral:${params.referredUserId}`,
+          }),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, referralCode: params.referralCode, orderCode: params.orderCode, correlationId },
+          'Non-fatal loyalty EARN_REFERRAL returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal loyalty EARN_REFERRAL failed',
+      );
+    }
+  }
+
+  async clawbackLoyaltyRmaNonFatal(
+    params: {
+      userId: string;
+      orderId?: string | null;
+      orderCode?: string | null;
+      rmaId?: string | null;
+      refundAmountVnd?: number;
+      orderNetTotalVnd?: number;
+      refundRatio?: number;
+      points?: number;
+      returnRedeemedPoints?: boolean;
+      idempotencyKey: string;
+      note?: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.authCustomerServiceUrl}/v1/internal/loyalty/earn-or-burn`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify({
+            ...params,
+            txType: 'CLAWBACK_RMA',
+          }),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, userId: params.userId, orderCode: params.orderCode, correlationId },
+          'Non-fatal loyalty CLAWBACK_RMA returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), orderCode: params.orderCode, correlationId },
+        'Non-fatal loyalty CLAWBACK_RMA failed',
       );
     }
   }
@@ -1157,6 +2105,46 @@ export class UpstreamServicesClient {
       this.logger.warn(
         { err: error instanceof Error ? error.message : String(error), correlationId },
         'Non-fatal order-packed notification failed',
+      );
+    }
+  }
+
+  async notifyOrderDeliveredNonFatal(
+    payload: {
+      eventId: string;
+      orderId: string;
+      orderCode: string;
+      userId?: string | null;
+      customerEmail?: string | null;
+      customerPhone?: string | null;
+      deliveredAt: string;
+    },
+    trace: string | TraceContext,
+  ): Promise<void> {
+    const correlationId = this.getCorrelationId(trace);
+    try {
+      const res = await this.fetchJson(
+        `${this.config.upstreams.notifyReviewServiceUrl}/internal/notify/order-delivered`,
+        {
+          method: 'POST',
+          headers: this.buildTraceHeaders(trace, {
+            'Content-Type': 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+          }),
+          body: JSON.stringify(payload),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        this.logger.warn(
+          { status: res.status, orderCode: payload.orderCode, correlationId },
+          'Non-fatal order-delivered notification returned non-OK status',
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), correlationId },
+        'Non-fatal order-delivered notification failed',
       );
     }
   }

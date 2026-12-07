@@ -3,9 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
 import type { OrderRmaConfig } from '../config/env';
 import { AhaMoveAdapter } from './ahamove.adapter';
+import { buildAwbLabelPdf } from './awb-pdf.helper';
 import { GhnAdapter } from './ghn.adapter';
 import { GhtkAdapter } from './ghtk.adapter';
+import { encodeIsoQrCode, renderIsoQrSvg } from './iso-qr.helper';
 import { ShippingProviderRegistry } from './shipping-provider.registry';
+import { ViettelPostShippingAdapter } from './viettelpost.adapter';
 import {
   buildDeterministicEventId,
   fetchCarrierJsonWithRetry,
@@ -19,6 +22,7 @@ function createShippingConfig(overrides?: {
   ghnLive?: boolean;
   ghtkLive?: boolean;
   ahamoveLive?: boolean;
+  viettelpostLive?: boolean;
 }): OrderRmaConfig {
   return {
     serviceName: '@atelier/order-rma',
@@ -75,6 +79,12 @@ function createShippingConfig(overrides?: {
         token: overrides?.ahamoveLive ? 'ahamove-live-token' : null,
         apiUrl: 'https://apistg.ahamove.com',
         webhookSecret: 'ahamove-webhook-secret-2026',
+      },
+      viettelpost: {
+        token: overrides?.viettelpostLive ? 'vtp-live-token' : null,
+        apiUrl: 'https://partner.viettelpost.vn/v2',
+        webhookSecret: 'vtp-webhook-secret-2026',
+        groupAddressId: 0,
       },
     },
   };
@@ -356,6 +366,7 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
       ghn: { mode: 'SANDBOX_LOCAL', configured: false },
       ghtk: { mode: 'SANDBOX_LOCAL', configured: false },
       ahamove: { mode: 'SANDBOX_LOCAL', configured: false },
+      viettelpost: { mode: 'SANDBOX_LOCAL', configured: false },
     });
 
     const allQuotes = await registry.quoteAll({ provinceCode: '01', districtCode: '001', weightGrams: 500 });
@@ -363,6 +374,7 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
       ShippingMethod.GHN,
       ShippingMethod.GHTK,
       ShippingMethod.AHAMOVE_2H,
+      ShippingMethod.VIETTEL_POST,
       ShippingMethod.PICKUP,
     ]);
     expect((await registry.quote({ shippingMethod: ShippingMethod.PICKUP, provinceCode: '79' })).feeVnd).toBe(0);
@@ -384,5 +396,194 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
     });
     expect(pickupShip.trackingCode).toMatch(/^PKP-/);
     expect(pickupShip.actualFeeVnd).toBe(0);
+  });
+
+  it('supports ViettelPostShippingAdapter, cancelShipment across all 4 carriers, real ISO/IEC 18004 QR & %PDF-1.4 AWB label', async () => {
+    const config = createShippingConfig();
+    const vtp = new ViettelPostShippingAdapter(config);
+    const registry = new ShippingProviderRegistry(config);
+
+    expect(registry.getAdapterBySlug('vtp')?.slug).toBe('viettelpost');
+    expect(registry.getAdapterByMethod(ShippingMethod.VIETTEL_POST)?.slug).toBe('viettelpost');
+
+    const quote = await vtp.quote({ provinceCode: '79', districtCode: '760', weightGrams: 750 });
+    expect(quote.provider).toBe('viettelpost');
+    expect(quote.shippingMethod).toBe(ShippingMethod.VIETTEL_POST);
+    expect(quote.available).toBe(true);
+    expect(quote.feeVnd).toBeGreaterThanOrEqual(20_000);
+
+    const created = await vtp.createShipment({
+      orderId: 'ord-vtp-1',
+      orderCode: 'TX-2026VTP001',
+      shippingMethod: ShippingMethod.VIETTEL_POST,
+      recipientName: 'Minh Anh',
+      recipientPhone: '0908889999',
+      provinceCode: '79',
+      provinceName: 'Thành phố Hồ Chí Minh',
+      districtCode: '760',
+      districtName: 'Quận 1',
+      wardName: 'Phường Bến Nghé',
+      streetLine: '42 Đồng Khởi',
+      weightGrams: 750,
+      orderValueVnd: 1_950_000,
+      codAmountVnd: 1_950_000,
+      origin: {
+        warehouseCode: 'HCM_SHOWROOM',
+        warehouseName: 'TryVibe Showroom HCM',
+        phone: '0901888688',
+        provinceName: 'Thành phố Hồ Chí Minh',
+        districtName: 'Quận 1',
+        wardName: 'Phường Bến Nghé',
+        address: '42 Đồng Khởi, Quận 1, TP. Hồ Chí Minh',
+        provinceCode: '79',
+        districtCode: '760',
+      },
+      items: [{ skuCode: 'TV-SLK-M', name: 'Áo Lụa TryVibe', qty: 1, priceVnd: 1_950_000 }],
+    });
+    expect(created.provider).toBe('viettelpost');
+    expect(created.trackingCode).toMatch(/^VTP26/);
+    expect(created.rawProviderResponse).toMatchObject({ originWarehouseCode: 'HCM_SHOWROOM' });
+
+    const whPayload = {
+      DATA: {
+        ORDER_NUMBER: created.trackingCode,
+        ORDER_REFERENCE: 'TX-2026VTP001',
+        ORDER_STATUS: 501,
+        NOTE: 'Phát thành công',
+        ORDER_STATUSDATE: '01/12/2026 15:30:00',
+      },
+    };
+    const whRaw = JSON.stringify(whPayload);
+    const sig = hmacHex(whRaw, config.shipping.viettelpost!.webhookSecret);
+    expect(vtp.verifyWebhook({ 'x-vtp-signature': sig }, whRaw)).toBe(true);
+    expect(vtp.verifyWebhook({ 'x-vtp-signature': 'tampered' }, whRaw)).toBe(false);
+    expect(vtp.parseWebhook(whPayload, {})).toMatchObject({
+      trackingCode: created.trackingCode,
+      orderCode: 'TX-2026VTP001',
+      mappedOrderStatus: OrderStatus.DELIVERED,
+      mappedShipmentStatus: ShipmentStatus.DELIVERED,
+    });
+
+    // cancelShipment on all 4 carriers
+    for (const method of [
+      ShippingMethod.GHN,
+      ShippingMethod.GHTK,
+      ShippingMethod.AHAMOVE_2H,
+      ShippingMethod.VIETTEL_POST,
+    ]) {
+      const cancelRes = await registry.cancelShipment(method, {
+        trackingCode: `TRK-${method}-001`,
+        orderCode: 'TX-2026VTP001',
+        reason: 'Khách đổi kho xuất',
+      });
+      expect(cancelRes.cancelled).toBe(true);
+      expect(cancelRes.trackingCode).toBe(`TRK-${method}-001`);
+    }
+
+    // Real ISO/IEC 18004 QR Code checks (finder patterns 7x7, quiet zone 4, dark module, >= 21x21)
+    const qrPayload = `TRYVIBE|AWB|${created.trackingCode}|ORD|TX-2026VTP001|WH|HCM_SHOWROOM|COD|1950000`;
+    const matrix = encodeIsoQrCode(qrPayload);
+    expect(matrix.version).toBeGreaterThanOrEqual(4);
+    expect(matrix.size).toBe(17 + 4 * matrix.version);
+    expect(matrix.size).toBeGreaterThanOrEqual(21);
+    // Top-left 7x7 finder outer ring and 3x3 center
+    expect(matrix.get(0, 0)).toBe(true);
+    expect(matrix.get(6, 6)).toBe(true);
+    expect(matrix.get(1, 1)).toBe(false);
+    expect(matrix.get(3, 3)).toBe(true);
+    // Dark module fixed by ISO/IEC 18004 at (row = 4*version + 9, col = 8)
+    expect(matrix.get(4 * matrix.version + 9, 8)).toBe(true);
+
+    const svgRes = renderIsoQrSvg(qrPayload);
+    expect(svgRes.svg).toContain('data-qr-standard="ISO_IEC_18004"');
+    expect(svgRes.svg).toContain(`data-qr-version="${matrix.version}"`);
+    expect(svgRes.matrix.size).toBe(matrix.size);
+    expect(svgRes.matrix.quietZoneModules).toBe(4);
+
+    // Real %PDF-1.4 AWB label checks
+    const pdfBuf = buildAwbLabelPdf({
+      shipmentId: 'ship-vtp-1',
+      orderCode: 'TX-2026VTP001',
+      carrier: 'VIETTEL_POST',
+      trackingCode: created.trackingCode,
+      warehouseCode: 'HCM_SHOWROOM',
+      warehouseName: 'TryVibe Showroom HCM',
+      warehouseAddress: '42 Đồng Khởi, Quận 1, TP. Hồ Chí Minh',
+      warehousePhone: '0901888688',
+      recipientName: 'Minh Anh',
+      recipientPhone: '0908889999',
+      recipientAddress: '42 Đồng Khởi, P. Bến Nghé, Q.1, TP. HCM',
+      codCollectVnd: 1_950_000,
+      weightGrams: 750,
+      createdAtIso: new Date().toISOString(),
+      qrPayload,
+      items: [{ skuCode: 'TV-SLK-M', productName: 'Áo Lụa TryVibe', sizeCode: 'M', qty: 1 }],
+    });
+    const pdfText = pdfBuf.toString('latin1');
+    expect(pdfText.startsWith('%PDF-1.4\n')).toBe(true);
+    expect(pdfText).toContain('%%EOF');
+    expect(pdfText).toContain(created.trackingCode);
+    expect(pdfText).toContain('TX-2026VTP001');
+    expect(pdfText).toContain('HCM_SHOWROOM');
+    expect(pdfText).toContain('ISO/IEC 18004');
+  });
+
+  it('Audit Regression (ORD-7): computes origin-aware INTRA_CITY quotes for HCM_SHOWROOM -> HCM on GHN/GHTK and passes origin to live GHN fee API', async () => {
+    const hcmOrigin = {
+      warehouseCode: 'HCM_SHOWROOM',
+      warehouseName: 'TryVibe Showroom HCM',
+      phone: '02838882026',
+      provinceCode: '79',
+      provinceName: 'Thành phố Hồ Chí Minh',
+      districtCode: '760',
+      districtName: 'Quận 1',
+      wardCode: '26740',
+      wardName: 'Phường Bến Nghé',
+      address: '68 Đồng Khởi, Quận 1, TP. Hồ Chí Minh',
+    };
+
+    const ghn = new GhnAdapter(createShippingConfig());
+    const ghnIntraHcm = await ghn.quote({
+      provinceCode: '79',
+      districtCode: '760',
+      weightGrams: 500,
+      origin: hcmOrigin,
+    });
+    expect(ghnIntraHcm.breakdown.zone).toBe('INTRA_CITY');
+    expect(ghnIntraHcm.feeVnd).toBe(22_000);
+    expect(ghnIntraHcm.estimatedDeliveryHours).toBe(24);
+
+    const ghtk = new GhtkAdapter(createShippingConfig());
+    const ghtkIntraHcm = await ghtk.quote({
+      provinceCode: '79',
+      districtCode: '760',
+      weightGrams: 500,
+      origin: hcmOrigin,
+    });
+    expect(ghtkIntraHcm.breakdown.zone).toBe('INTRA_CITY');
+    expect(ghtkIntraHcm.feeVnd).toBe(20_000);
+
+    // Live GHN quote uses origin district 1442 (Q1 HCM) instead of default HN 1482
+    const liveGhn = new GhnAdapter(createShippingConfig({ ghnLive: true }));
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: 200, data: { total: 21_500, service_fee: 21_500 } }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: 200, data: { leadtime: Math.floor(Date.now() / 1000) + 43200 } }), { status: 200 }),
+      );
+    const liveRes = await liveGhn.quote({
+      provinceCode: '79',
+      districtCode: '760',
+      weightGrams: 500,
+      origin: hcmOrigin,
+    });
+    expect(liveRes.mode).toBe('LIVE');
+    const firstCallInit = fetchSpy.mock.calls[0]?.[1] as { body?: string } | undefined;
+    expect(JSON.parse(firstCallInit?.body ?? '{}')).toMatchObject({
+      from_district_id: 1442,
+      from_ward_code: '26740',
+    });
   });
 });

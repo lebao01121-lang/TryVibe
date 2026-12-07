@@ -29,6 +29,54 @@ export const RoleSchema = z.enum([
   Role.CUSTOMER,
 ]);
 
+export const ROLE_DISPLAY_LABELS_VI: Readonly<Record<Role, string>> = {
+  [Role.SUPER_ADMIN]: 'Quản trị cao nhất',
+  [Role.CATALOG_AI_OPERATOR]: 'Vận hành Sản phẩm & AI',
+  [Role.WAREHOUSE_MANAGER]: 'Quản lý Kho vận',
+  [Role.ORDER_STAFF]: 'Nhân viên Đơn hàng',
+  [Role.SUPPLIER]: 'Đối tác Cung ứng',
+  [Role.CUSTOMER]: 'Khách hàng',
+} as const;
+
+export const ROLE_DISPLAY_SHORT_LABELS_VI: Readonly<Record<Role, string>> = {
+  [Role.SUPER_ADMIN]: 'Quản trị',
+  [Role.CATALOG_AI_OPERATOR]: 'Sản phẩm & AI',
+  [Role.WAREHOUSE_MANAGER]: 'Kho vận',
+  [Role.ORDER_STAFF]: 'Đơn hàng',
+  [Role.SUPPLIER]: 'Đối tác',
+  [Role.CUSTOMER]: 'Khách hàng',
+} as const;
+
+export const ROLE_DISPLAY_DESCRIPTIONS_VI: Readonly<Record<Role, string>> = {
+  [Role.SUPER_ADMIN]: 'Toàn quyền hệ thống, phân quyền tài khoản & bảo mật',
+  [Role.CATALOG_AI_OPERATOR]: 'Quản lý danh mục sản phẩm, bộ sưu tập & phòng thử đồ AI',
+  [Role.WAREHOUSE_MANAGER]: 'Quản lý tồn kho, nhập/xuất kho & điều chuyển',
+  [Role.ORDER_STAFF]: 'Xử lý đơn hàng, giao vận & yêu cầu đổi trả (RMA)',
+  [Role.SUPPLIER]: 'Cổng đối tác B2B: quản lý nguồn hàng & phiếu giao',
+  [Role.CUSTOMER]: 'Khách mua sắm & sử dụng phòng thử đồ AI',
+} as const;
+
+export function formatRoleLabelVi(role: string): string {
+  if (!role) return '';
+  const normalized = role.trim().toUpperCase() as Role;
+  return ROLE_DISPLAY_LABELS_VI[normalized] ?? role;
+}
+
+export function formatRoleShortLabelVi(role: string): string {
+  if (!role) return '';
+  const normalized = role.trim().toUpperCase() as Role;
+  return ROLE_DISPLAY_SHORT_LABELS_VI[normalized] ?? role;
+}
+
+export function getRoleDescriptionVi(role: string): string {
+  if (!role) return '';
+  const normalized = role.trim().toUpperCase() as Role;
+  return (
+    ROLE_DISPLAY_DESCRIPTIONS_VI[normalized] ??
+    (role.trim() ? `Vai trò hệ thống (${role.trim()})` : '')
+  );
+}
+
 export const Portal = {
   STOREFRONT: 'STOREFRONT',
   ADMIN_PORTAL: 'ADMIN_PORTAL',
@@ -43,6 +91,31 @@ export const PortalSchema = z.enum([
   Portal.PARTNER_PORTAL,
 ]);
 
+export const ACTIVE_LOGIN_ROLES: readonly Role[] = [
+  Role.SUPER_ADMIN,
+  Role.CATALOG_AI_OPERATOR,
+  Role.WAREHOUSE_MANAGER,
+  Role.ORDER_STAFF,
+  Role.CUSTOMER,
+] as const;
+
+/**
+ * Architecture v9.0 (2 Portals :3000 & :3001):
+ * `SUPPLIER` is preserved in `Role` & `ROLE_DISPLAY_LABELS_VI` strictly for historical
+ * `audit_logs` / `IamAuditTab` display, but accounts holding `Role.SUPPLIER` are hard-blocked
+ * from logging in, refreshing sessions, or minting new tokens.
+ */
+export function isLoginAllowedForRoles(roles: readonly Role[] | Role): boolean {
+  const roleList: readonly Role[] = typeof roles === 'string' ? [roles] : roles;
+  if (roleList.length === 0) {
+    return false;
+  }
+  if (roleList.includes(Role.SUPPLIER)) {
+    return false;
+  }
+  return roleList.some((role) => ACTIVE_LOGIN_ROLES.includes(role));
+}
+
 export const ADMIN_PORTAL_ROLES: readonly Role[] = [
   Role.SUPER_ADMIN,
   Role.CATALOG_AI_OPERATOR,
@@ -50,7 +123,7 @@ export const ADMIN_PORTAL_ROLES: readonly Role[] = [
   Role.ORDER_STAFF,
 ] as const;
 
-export const PARTNER_PORTAL_ROLES: readonly Role[] = [Role.SUPPLIER] as const;
+export const PARTNER_PORTAL_ROLES: readonly Role[] = [] as const;
 
 export const STOREFRONT_ROLES: readonly Role[] = [
   Role.CUSTOMER,
@@ -58,7 +131,6 @@ export const STOREFRONT_ROLES: readonly Role[] = [
   Role.CATALOG_AI_OPERATOR,
   Role.WAREHOUSE_MANAGER,
   Role.ORDER_STAFF,
-  Role.SUPPLIER,
 ] as const;
 
 export const ROLE_PORTAL_MATRIX: Readonly<Record<Role, readonly Portal[]>> = {
@@ -66,7 +138,7 @@ export const ROLE_PORTAL_MATRIX: Readonly<Record<Role, readonly Portal[]>> = {
   [Role.CATALOG_AI_OPERATOR]: [Portal.ADMIN_PORTAL, Portal.STOREFRONT],
   [Role.WAREHOUSE_MANAGER]: [Portal.ADMIN_PORTAL, Portal.STOREFRONT],
   [Role.ORDER_STAFF]: [Portal.ADMIN_PORTAL, Portal.STOREFRONT],
-  [Role.SUPPLIER]: [Portal.PARTNER_PORTAL, Portal.STOREFRONT],
+  [Role.SUPPLIER]: [],
   [Role.CUSTOMER]: [Portal.STOREFRONT],
 } as const;
 
@@ -88,13 +160,32 @@ export const Permission = {
   INVENTORY_GRN_APPROVE: 'inventory.grn.approve',
   ORDER_READ: 'order.read',
   ORDER_MANAGE: 'order.manage',
+  ORDER_CREATE_POS: 'order.create.pos',
+  ORDER_EDIT: 'order.edit',
+  ORDER_COD_RECONCILE: 'order.cod.reconcile',
   ORDER_REFUND_APPROVE: 'order.refund.approve',
   ORDER_RMA_MANAGE: 'order.rma.manage',
+  EINVOICE_MANAGE: 'einvoice.manage',
+  EINVOICE_READ: 'einvoice.read',
   FINANCE_COST_PRICE_READ: 'finance.cost_price.read',
   PROCUREMENT_COST_PRICE_READ: 'procurement.cost_price.read',
+  PROCUREMENT_INBOUND_MANAGE: 'procurement.inbound.manage',
+  PROCUREMENT_RFQ_MANAGE: 'procurement.rfq.manage',
+  PROCUREMENT_3WAY_MATCH: 'procurement.3way.match',
+  PROCUREMENT_RTV_MANAGE: 'procurement.rtv.manage',
   SUPPLIER_PORTAL_ACCESS: 'supplier.portal.access',
   SUPPLIER_PO_CONFIRM: 'supplier.po.confirm',
+  SUPPLIER_RFQ_QUOTE: 'supplier.rfq.quote',
+  SUPPLIER_ASN_MANAGE: 'supplier.asn.manage',
+  SUPPLIER_INVOICE_SUBMIT: 'supplier.invoice.submit',
   TRYON_SIGNALS_READ: 'tryon.signals.read',
+  MARKETING_CAMPAIGN_MANAGE: 'marketing.campaign.manage',
+  MARKETING_HITL_APPROVE: 'marketing.hitl.approve',
+  MEDIA_ASSET_FORCE_DELETE: 'media.asset.force_delete',
+  CHATBOT_SESSION_READ: 'chatbot.session.read',
+  CHATBOT_SESSION_HANDOVER: 'chatbot.session.handover',
+  CHATBOT_SESSION_ANNOTATE: 'chatbot.session.annotate',
+  CHATBOT_SESSION_MODERATE: 'chatbot.session.moderate',
   COPILOT_ACCESS: 'copilot.access',
   CUSTOMER_COPILOT_ACCESS: 'customer.copilot.access',
   ADMIN_RBAC_MANAGE: 'admin.rbac.manage',
@@ -118,13 +209,32 @@ export const PermissionSchema = z.enum([
   Permission.INVENTORY_GRN_APPROVE,
   Permission.ORDER_READ,
   Permission.ORDER_MANAGE,
+  Permission.ORDER_CREATE_POS,
+  Permission.ORDER_EDIT,
+  Permission.ORDER_COD_RECONCILE,
   Permission.ORDER_REFUND_APPROVE,
   Permission.ORDER_RMA_MANAGE,
+  Permission.EINVOICE_MANAGE,
+  Permission.EINVOICE_READ,
   Permission.FINANCE_COST_PRICE_READ,
   Permission.PROCUREMENT_COST_PRICE_READ,
+  Permission.PROCUREMENT_INBOUND_MANAGE,
+  Permission.PROCUREMENT_RFQ_MANAGE,
+  Permission.PROCUREMENT_3WAY_MATCH,
+  Permission.PROCUREMENT_RTV_MANAGE,
   Permission.SUPPLIER_PORTAL_ACCESS,
   Permission.SUPPLIER_PO_CONFIRM,
+  Permission.SUPPLIER_RFQ_QUOTE,
+  Permission.SUPPLIER_ASN_MANAGE,
+  Permission.SUPPLIER_INVOICE_SUBMIT,
   Permission.TRYON_SIGNALS_READ,
+  Permission.MARKETING_CAMPAIGN_MANAGE,
+  Permission.MARKETING_HITL_APPROVE,
+  Permission.MEDIA_ASSET_FORCE_DELETE,
+  Permission.CHATBOT_SESSION_READ,
+  Permission.CHATBOT_SESSION_HANDOVER,
+  Permission.CHATBOT_SESSION_ANNOTATE,
+  Permission.CHATBOT_SESSION_MODERATE,
   Permission.COPILOT_ACCESS,
   Permission.CUSTOMER_COPILOT_ACCESS,
   Permission.ADMIN_RBAC_MANAGE,
@@ -145,11 +255,27 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     Permission.INVENTORY_GRN_APPROVE,
     Permission.ORDER_READ,
     Permission.ORDER_MANAGE,
+    Permission.ORDER_CREATE_POS,
+    Permission.ORDER_EDIT,
+    Permission.ORDER_COD_RECONCILE,
     Permission.ORDER_REFUND_APPROVE,
     Permission.ORDER_RMA_MANAGE,
+    Permission.EINVOICE_MANAGE,
+    Permission.EINVOICE_READ,
     Permission.FINANCE_COST_PRICE_READ,
     Permission.PROCUREMENT_COST_PRICE_READ,
+    Permission.PROCUREMENT_INBOUND_MANAGE,
+    Permission.PROCUREMENT_RFQ_MANAGE,
+    Permission.PROCUREMENT_3WAY_MATCH,
+    Permission.PROCUREMENT_RTV_MANAGE,
     Permission.TRYON_SIGNALS_READ,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.MARKETING_HITL_APPROVE,
+    Permission.MEDIA_ASSET_FORCE_DELETE,
+    Permission.CHATBOT_SESSION_READ,
+    Permission.CHATBOT_SESSION_HANDOVER,
+    Permission.CHATBOT_SESSION_ANNOTATE,
+    Permission.CHATBOT_SESSION_MODERATE,
     Permission.COPILOT_ACCESS,
     Permission.CUSTOMER_COPILOT_ACCESS,
     Permission.ADMIN_RBAC_MANAGE,
@@ -162,6 +288,10 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     Permission.CATALOG_MEDIA_PROCESS,
     Permission.INVENTORY_STOCK_READ,
     Permission.TRYON_SIGNALS_READ,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.CHATBOT_SESSION_READ,
+    Permission.CHATBOT_SESSION_HANDOVER,
+    Permission.CHATBOT_SESSION_ANNOTATE,
     Permission.COPILOT_ACCESS,
   ],
   [Role.WAREHOUSE_MANAGER]: [
@@ -173,7 +303,13 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     Permission.INVENTORY_PO_APPROVE,
     Permission.INVENTORY_GRN_APPROVE,
     Permission.PROCUREMENT_COST_PRICE_READ,
+    Permission.PROCUREMENT_INBOUND_MANAGE,
+    Permission.PROCUREMENT_RFQ_MANAGE,
+    Permission.PROCUREMENT_3WAY_MATCH,
+    Permission.PROCUREMENT_RTV_MANAGE,
+    Permission.EINVOICE_READ,
     Permission.TRYON_SIGNALS_READ,
+    Permission.CHATBOT_SESSION_READ,
     Permission.COPILOT_ACCESS,
   ],
   [Role.ORDER_STAFF]: [
@@ -181,12 +317,20 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     Permission.INVENTORY_STOCK_READ,
     Permission.ORDER_READ,
     Permission.ORDER_MANAGE,
+    Permission.ORDER_CREATE_POS,
+    Permission.ORDER_EDIT,
     Permission.ORDER_RMA_MANAGE,
+    Permission.EINVOICE_READ,
+    Permission.CHATBOT_SESSION_READ,
+    Permission.CHATBOT_SESSION_HANDOVER,
     Permission.COPILOT_ACCESS,
   ],
   [Role.SUPPLIER]: [
     Permission.SUPPLIER_PORTAL_ACCESS,
     Permission.SUPPLIER_PO_CONFIRM,
+    Permission.SUPPLIER_RFQ_QUOTE,
+    Permission.SUPPLIER_ASN_MANAGE,
+    Permission.SUPPLIER_INVOICE_SUBMIT,
     Permission.INVENTORY_PO_READ,
   ],
   [Role.CUSTOMER]: [Permission.CATALOG_PRODUCT_READ, Permission.CUSTOMER_COPILOT_ACCESS],
@@ -204,7 +348,170 @@ export function hasAnyPermission(
   return permissions.some((permission) => hasPermission(roles, permission));
 }
 
-export const RESTRICTED_COST_FIELDS = [
+export const STAGE5_RESTRICTED_FIELD_KEYS = [
+  // Core moving WAC, valuation & FIFO lot costs
+  'weighted_avg_cost_vnd',
+  'weightedAvgCostVnd',
+  'total_inventory_value_vnd',
+  'totalInventoryValueVnd',
+  'last_grn_unit_cost_vnd',
+  'lastGrnUnitCostVnd',
+  'landed_unit_cost_vnd',
+  'landedUnitCostVnd',
+  'freight_cost_vnd',
+  'freightCostVnd',
+  'import_duty_vnd',
+  'importDutyVnd',
+  'packaging_cost_vnd',
+  'packagingCostVnd',
+  'other_landed_cost_vnd',
+  'otherLandedCostVnd',
+  'unit_cost_vnd',
+  'unitCostVnd',
+  'total_value_vnd',
+  'totalValueVnd',
+  'wac_after_vnd',
+  'wacAfterVnd',
+  'unit_cost_snapshot_vnd',
+  'unitCostSnapshotVnd',
+  'cogs_total_vnd',
+  'cogsTotalVnd',
+  // P&L 4-layer waterfall margins, COGS, fees & subsidies
+  'gross_profit_vnd',
+  'grossProfitVnd',
+  'gross_margin_pct',
+  'grossMarginPct',
+  'contribution_margin_vnd',
+  'contributionMarginVnd',
+  'contribution_margin_pct',
+  'contributionMarginPct',
+  'gateway_fee_vnd',
+  'gatewayFeeVnd',
+  'net_settled_vnd',
+  'netSettledVnd',
+  'realized_cogs_vnd',
+  'realizedCogsVnd',
+  'rma_restock_cogs_reversal_vnd',
+  'rmaRestockCogsReversalVnd',
+  'restock_cogs_reversal_vnd',
+  'restockCogsReversalVnd',
+  'rma_shrinkage_loss_vnd',
+  'rmaShrinkageLossVnd',
+  'shipping_subsidy_vnd',
+  'shippingSubsidyVnd',
+  // Stock card & lot valuation monetary balances
+  'opening_value_vnd',
+  'openingValueVnd',
+  'closing_value_vnd',
+  'closingValueVnd',
+  'closing_wac_vnd',
+  'closingWacVnd',
+  'running_value_after_vnd',
+  'runningValueAfterVnd',
+  'remaining_value_vnd',
+  'remainingValueVnd',
+  'value_variance_vnd',
+  'valueVarianceVnd',
+  'total_landed_cost_vnd',
+  'totalLandedCostVnd',
+  'allocated_landed_cost_vnd',
+  'allocatedLandedCostVnd',
+  'effective_unit_cost_vnd',
+  'effectiveUnitCostVnd',
+  'inventory_value_vnd',
+  'inventoryValueVnd',
+  'aging_value_vnd',
+  'agingValueVnd',
+  'wac_vnd',
+  'wacVnd',
+  'landed_cost_vnd',
+  'landedCostVnd',
+] as const;
+
+const STAGE6_NEW_RESTRICTED_FIELD_KEYS = [
+  'debit_offset_vnd',
+  'debitOffsetVnd',
+  'deposit_deducted_vnd',
+  'depositDeductedVnd',
+  'deposit_paid_vnd',
+  'depositPaidVnd',
+  'balance_due_vnd',
+  'balanceDueVnd',
+  'base_unit_cost_vnd',
+  'baseUnitCostVnd',
+  'moq_unit_cost_vnd',
+  'moqUnitCostVnd',
+  'total_return_value_vnd',
+  'totalReturnValueVnd',
+  'carrier_fee_variance_vnd',
+  'carrierFeeVarianceVnd',
+  'expected_fee_vnd',
+  'expectedFeeVnd',
+  'actual_fee_vnd',
+  'actualFeeVnd',
+] as const;
+
+export const STAGE6_RESTRICTED_FIELD_KEYS = [
+  ...STAGE6_NEW_RESTRICTED_FIELD_KEYS,
+  'allocated_landed_cost_vnd',
+  'allocatedLandedCostVnd',
+] as const;
+
+export const STAGE9B_RESTRICTED_FIELD_KEYS = [
+  // Stage 9B BI GMROI, Capital Valuation, Aging Value, NHAP_AI v2 & Supplier Profitability monetary/margin keys
+  // Note: `gmroiBand` ('EXCELLENT' | 'HEALTHY' | 'WATCH' | 'LOW') is intentionally UNRESTRICTED
+  // so CATALOG_AI_OPERATOR receives safe qualitative ranking without leaking numeric GMROI/COGS/WAC.
+  'gmroi',
+  'supplier_gmroi',
+  'supplierGmroi',
+  'avg_inventory_value_vnd',
+  'avgInventoryValueVnd',
+  'avg_inventory_cost_value_vnd',
+  'avgInventoryCostValueVnd',
+  'annualized_cogs_vnd',
+  'annualizedCogsVnd',
+  'aging_value',
+  'agingValue',
+  'aging_value_0_30_vnd',
+  'agingValue0To30Vnd',
+  'aging_value_31_60_vnd',
+  'agingValue31To60Vnd',
+  'aging_value_61_90_vnd',
+  'agingValue61To90Vnd',
+  'aging_value_90_plus_vnd',
+  'agingValue90PlusVnd',
+  'applied_unit_cost_vnd',
+  'appliedUnitCostVnd',
+  'packaging_cost_total_vnd',
+  'packagingCostTotalVnd',
+  'total_po_value_vnd',
+  'totalPoValueVnd',
+  'total_grn_value_vnd',
+  'totalGrnValueVnd',
+  'total_rtv_value_vnd',
+  'totalRtvValueVnd',
+  'ap_balance_due_vnd',
+  'apBalanceDueVnd',
+  'affiliate_marketing_cost_vnd',
+  'affiliateMarketingCostVnd',
+] as const;
+
+export const STAGE8_MARKETING_RESTRICTED_FIELD_KEYS = [
+  // Stage 8 Marketing Upgrade: Campaign True Net ROAS & KOL Seeding COGS/WAC keys
+  'cogs_wac_vnd',
+  'cogsWacVnd',
+  'seeding_cogs_vnd',
+  'seedingCogsVnd',
+  'true_net_profit_vnd',
+  'trueNetProfitVnd',
+  'true_net_roas',
+  'trueNetRoas',
+  'net_profit_vnd',
+  'netProfitVnd',
+] as const;
+
+export const LAYER5_RESTRICTED_FIELD_KEYS = [
+  // Legacy & existing cost/margin keys
   'cost_price',
   'costPrice',
   'costPriceVnd',
@@ -218,15 +525,78 @@ export const RESTRICTED_COST_FIELDS = [
   'total_cogs_vnd',
   'grossMarginVnd',
   'gross_margin_vnd',
-  'grossMarginPct',
-  'gross_margin_pct',
-  'unitCostVnd',
-  'unit_cost_vnd',
+  'marginPct',
+  'margin_pct',
+  'avgCostVnd',
+  'avg_cost_vnd',
+  'averageCostVnd',
+  'average_cost_vnd',
+  'estimatedCostVnd',
+  'estimated_cost_vnd',
+  'totalCostVnd',
+  'total_cost_vnd',
+  'lineCostVnd',
+  'line_cost_vnd',
+  'wholesaleCostVnd',
+  'wholesale_cost_vnd',
+  'wholesalePriceVnd',
+  'wholesale_price_vnd',
+  'supplierCost',
+  'supplier_cost',
+  'supplierPayable',
+  'supplier_payable',
+  // Stage 5 Moving WAC, FIFO Lots, Landed Cost, Stock Card & P&L Waterfall keys
+  ...STAGE5_RESTRICTED_FIELD_KEYS,
+  // Stage 6 B2B AP / Debit Note / RTV / Carrier Fee Variance keys
+  ...STAGE6_NEW_RESTRICTED_FIELD_KEYS,
+  // Stage 9B BI GMROI, Aging Value, Applied Unit Cost & Supplier Profitability keys
+  ...STAGE9B_RESTRICTED_FIELD_KEYS,
+  // Stage 8 Marketing Upgrade: Campaign True Net ROAS & KOL Seeding COGS/WAC keys
+  ...STAGE8_MARKETING_RESTRICTED_FIELD_KEYS,
 ] as const;
+
+export type Layer5RestrictedFieldKey = (typeof LAYER5_RESTRICTED_FIELD_KEYS)[number];
+
+export const LAYER5_RESTRICTED_FIELD_KEY_SET: ReadonlySet<string> = new Set(
+  LAYER5_RESTRICTED_FIELD_KEYS,
+);
+
+const LAYER5_RESTRICTED_FIELD_LOWER_SET: ReadonlySet<string> = new Set(
+  LAYER5_RESTRICTED_FIELD_KEYS.map((key) => key.toLowerCase()),
+);
+
+export function isLayer5RestrictedFieldKey(key: string): boolean {
+  if (!key) {
+    return false;
+  }
+  return (
+    LAYER5_RESTRICTED_FIELD_KEY_SET.has(key) ||
+    LAYER5_RESTRICTED_FIELD_LOWER_SET.has(key.toLowerCase())
+  );
+}
+
+/**
+ * Preserved legacy export synchronized with the canonical `LAYER5_RESTRICTED_FIELD_KEYS` list
+ * so both `apps/bff` and `packages/ai-harness` stay 100% aligned.
+ */
+export const RESTRICTED_COST_FIELDS = LAYER5_RESTRICTED_FIELD_KEYS;
 
 export function canReadCostPrice(roles: readonly Role[] | Role): boolean {
   return hasAnyPermission(roles, [
     Permission.FINANCE_COST_PRICE_READ,
     Permission.PROCUREMENT_COST_PRICE_READ,
   ]);
+}
+
+export const SUPER_ADMIN_ONLY_STEPUP_PERMISSIONS = [
+  Permission.MEDIA_ASSET_FORCE_DELETE,
+  Permission.MARKETING_HITL_APPROVE,
+] as const;
+
+export function canForceDeleteActiveAsset(roles: readonly Role[] | Role): boolean {
+  return hasPermission(roles, Permission.MEDIA_ASSET_FORCE_DELETE);
+}
+
+export function canApprovePromotionHitl(roles: readonly Role[] | Role): boolean {
+  return hasPermission(roles, Permission.MARKETING_HITL_APPROVE);
 }

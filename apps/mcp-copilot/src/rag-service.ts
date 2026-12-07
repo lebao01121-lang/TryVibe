@@ -40,10 +40,32 @@ import {
   parseSafeConnectionTarget,
   probeTcpConnectivity,
 } from './config.js';
+import { loadChatbotSchemaSql } from './db/schema-loader.js';
+
+export type RagVectorDbClient = Awaited<ReturnType<PgVectorRagStore['getDbClient']>>;
+
+export interface PersistedSecurityTelemetryRow {
+  id: string;
+  traceId: string;
+  portal: string;
+  role: string;
+  userId: string | null;
+  sessionId: string | null;
+  status: string;
+  toolName: string | null;
+  blockedLayer: string | null;
+  matchedRules: string[];
+  promptRedacted: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
 
 const INTERNAL_ONLY_RAG_DOC_IDS: ReadonlySet<string> = new Set([
   'rag_doc_10_dual_media_sop',
   'rag_doc_11_supplier_nhap_ai_sop',
+  ...ATELIER_RAG_KNOWLEDGE_DOCS.filter(
+    (doc) => doc.domain === 'operations_sop' || doc.category === 'operations_sop',
+  ).map((doc) => doc.id),
 ]);
 
 export interface PersistedTelemetryTotals {
@@ -120,6 +142,67 @@ function sanitizeFeedbackText(raw: string, maxLen: number): string {
     .replace(/Bearer\s+[A-Za-z0-9._-]{10,}/gi, '[REDACTED_TOKEN]')
     .replace(/Atelier_[A-Za-z0-9!]+/g, '[REDACTED_SECRET]')
     .slice(0, maxLen);
+}
+
+function sanitizeTelemetryMetadata(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') {
+      out[k] = sanitizeFeedbackText(v, 1000);
+    } else if (Array.isArray(v)) {
+      out[k] = v
+        .slice(0, 50)
+        .map((item) =>
+          typeof item === 'string' ? sanitizeFeedbackText(item, 240) : item,
+        );
+    } else if (
+      typeof v === 'number' ||
+      typeof v === 'boolean' ||
+      v === null
+    ) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function parseJsonArrayStrings(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x)).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((x) => String(x)).filter(Boolean);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseJsonObjectRecord(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return { ...(raw as Record<string, unknown>) };
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 function toInMemoryCorpus(): KnowledgeCorpusDocument[] {
@@ -285,6 +368,20 @@ export class CopilotRagService {
     return this.pgStore?.indexSpec ?? RAG_HNSW_INDEX_SPEC;
   }
 
+  private async applyAuxiliarySchemas(db: RagVectorDbClient): Promise<void> {
+    await db.exec(TELEMETRY_DDL_SQL);
+    await db
+      .exec(
+        `ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS tool_name TEXT;
+         ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS prompt_eval_count INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS eval_count INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE ai_copilot_feedback ADD COLUMN IF NOT EXISTS actor_role TEXT NOT NULL DEFAULT 'UNKNOWN';`,
+      )
+      .catch(() => undefined);
+    // Stage 9A (P1): Idempotent 5-table chatbot governance DDL + B14 forensics columns on rag_vector_db
+    await db.exec(loadChatbotSchemaSql());
+  }
+
   private async ensurePgStoreForAdmin(): Promise<PgVectorRagStore> {
     await this.ensureInitialized();
     if (this.pgStore) {
@@ -294,12 +391,14 @@ export class CopilotRagService {
       this.config.ragVectorDatabaseUrl || DEFAULT_RAG_DATABASE_URL;
     const store = new PgVectorRagStore({
       databaseUrl: effectiveRagUrl,
-      dbName: 'rag_vector_db_copilot',
+      dbName: this.config.ragDbName || 'rag_vector_db_copilot',
+      dataDirRoot: this.config.ragDataDirRoot,
       forcePglite: true,
       rrfK: 60,
       embeddingClient: this.embeddingClient,
     });
-    await store.ensureInitialized();
+    const db = await store.ensureInitialized();
+    await this.applyAuxiliarySchemas(db);
     this.pgStore = store;
     const combinedKeyword = new MeilisearchSupplementalKeywordProvider(
       store.asKeywordProvider(),
@@ -314,6 +413,15 @@ export class CopilotRagService {
     this.backendMode =
       store.getMode() === 'postgres' ? 'pgvector-postgres' : 'pgvector-pglite';
     return store;
+  }
+
+  /**
+   * Returns the pure PostgreSQL / PGlite client bound EXCLUSIVELY to `rag_vector_db`.
+   * Guarantees `transactionalDbConnections === 0` at all times.
+   */
+  public async getRagDbClient(): Promise<RagVectorDbClient> {
+    const store = await this.ensurePgStoreForAdmin();
+    return store.getDbClient();
   }
 
   public async getCorpusSummary(): Promise<
@@ -396,6 +504,7 @@ export class CopilotRagService {
       this.config.ragVectorDatabaseUrl || DEFAULT_RAG_DATABASE_URL;
     if (
       !this.config.ragVectorDatabaseUrl &&
+      !this.config.ragDataDirRoot &&
       this.config.ollamaOfflineMode &&
       process.env.MCP_EPHEMERAL_TEST === '1'
     ) {
@@ -404,32 +513,29 @@ export class CopilotRagService {
     }
 
     try {
-      const target = this.config.ragVectorDatabaseUrl
-        ? parseSafeConnectionTarget(this.config.ragVectorDatabaseUrl)
-        : null;
+      const useForcedPglite = Boolean(this.config.ragDataDirRoot);
+      const target =
+        !useForcedPglite && this.config.ragVectorDatabaseUrl
+          ? parseSafeConnectionTarget(this.config.ragVectorDatabaseUrl)
+          : null;
       const tcpReachable = target
         ? (await probeTcpConnectivity(target.host, target.port, 250)).reachable
         : false;
 
-      // Connect strictly to rag_vector_db (vector(768) + persistent AI telemetry/feedback; ZERO transactional DBs!)
+      // Connect strictly to rag_vector_db (vector(768) + 5 chatbot tables + telemetry/feedback; ZERO transactional DBs!)
       const store = new PgVectorRagStore({
         databaseUrl: effectiveRagUrl,
-        dbName: tcpReachable ? 'rag_vector_db' : 'rag_vector_db_copilot',
-        forcePglite: !tcpReachable,
+        dbName:
+          this.config.ragDbName ||
+          (tcpReachable ? 'rag_vector_db' : 'rag_vector_db_copilot'),
+        dataDirRoot: this.config.ragDataDirRoot,
+        forcePglite: useForcedPglite || !tcpReachable,
         rrfK: 60,
         embeddingClient: this.embeddingClient,
       });
 
       const db = await store.ensureInitialized();
-      await db.exec(TELEMETRY_DDL_SQL);
-      await db
-        .exec(
-          `ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS tool_name TEXT;
-           ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS prompt_eval_count INTEGER NOT NULL DEFAULT 0;
-           ALTER TABLE ai_telemetry_events ADD COLUMN IF NOT EXISTS eval_count INTEGER NOT NULL DEFAULT 0;
-           ALTER TABLE ai_copilot_feedback ADD COLUMN IF NOT EXISTS actor_role TEXT NOT NULL DEFAULT 'UNKNOWN';`,
-        )
-        .catch(() => undefined);
+      await this.applyAuxiliarySchemas(db);
 
       this.pgStore = store;
       const combinedKeyword = new MeilisearchSupplementalKeywordProvider(
@@ -450,7 +556,7 @@ export class CopilotRagService {
           embedModel: this.embeddingClient.getModel(),
           embedDim: this.embeddingClient.getDimension(),
         },
-        'MCP Copilot Layer 3 Hybrid RAG + P1-5 Telemetry/Feedback initialized on rag_vector_db',
+        'MCP Copilot Layer 3 Hybrid RAG + Stage 9A 5-Table Chatbot Schema & Telemetry initialized on rag_vector_db',
       );
     } catch (error) {
       this.backendMode = 'in-memory';
@@ -475,12 +581,53 @@ export class CopilotRagService {
       const db = await this.pgStore.getDbClient();
       const roleStr =
         entry.roles && entry.roles.length > 0 ? entry.roles.join(',') : 'UNKNOWN';
+      const meta = entry.metadata ?? {};
+      const userId =
+        (typeof entry.userId === 'string' && entry.userId.trim()) ||
+        (typeof meta.userId === 'string' && meta.userId.trim()) ||
+        null;
+      const sessionId =
+        typeof meta.sessionId === 'string' && meta.sessionId.trim()
+          ? meta.sessionId.trim()
+          : null;
+      const blockedLayer =
+        typeof meta.blockedLayer === 'string' && meta.blockedLayer.trim()
+          ? meta.blockedLayer.trim()
+          : entry.status === 'BLOCKED_GUARDRAIL'
+            ? 'LAYER_6_GUARDRAILS'
+            : entry.status === 'BLOCKED_RBAC'
+              ? 'LAYER_5_RBAC'
+              : null;
+      const matchedRules = Array.isArray(meta.matchedRules)
+        ? meta.matchedRules.map((r) => String(r)).filter(Boolean)
+        : Array.isArray(meta.matchedPatterns)
+          ? meta.matchedPatterns.map((r) => String(r)).filter(Boolean)
+          : [];
+      const promptRedacted =
+        typeof meta.promptRedacted === 'string' && meta.promptRedacted.trim()
+          ? sanitizeFeedbackText(meta.promptRedacted, 2000)
+          : null;
+      const sanitizedMeta = sanitizeTelemetryMetadata({
+        ...meta,
+        ...(userId ? { userId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(blockedLayer ? { blockedLayer } : {}),
+        ...(matchedRules.length > 0 ? { matchedRules } : {}),
+      });
+
       await db.query(
         `INSERT INTO ai_telemetry_events (
            id, trace_id, portal, role, model, tier, latency_ms,
-           tokens_per_sec, cache_hit, status, tool_name, prompt_eval_count, eval_count, created_at
+           tokens_per_sec, cache_hit, status, tool_name, prompt_eval_count, eval_count,
+           user_id, session_id, blocked_layer, matched_rules_jsonb, prompt_redacted, metadata_jsonb,
+           created_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz)
+         VALUES (
+           $1, $2, $3, $4, $5, $6, $7,
+           $8, $9, $10, $11, $12, $13,
+           $14, $15, $16, $17::jsonb, $18, $19::jsonb,
+           $20::timestamptz
+         )
          ON CONFLICT (id) DO NOTHING`,
         [
           entry.id,
@@ -496,6 +643,12 @@ export class CopilotRagService {
           entry.toolName || null,
           Number(entry.promptEvalCount ?? 0),
           Number(entry.evalCount ?? 0),
+          userId,
+          sessionId,
+          blockedLayer,
+          JSON.stringify(matchedRules),
+          promptRedacted,
+          JSON.stringify(sanitizedMeta),
           entry.timestamp || new Date().toISOString(),
         ],
       );
@@ -505,6 +658,68 @@ export class CopilotRagService {
         'Failed to persist ai_telemetry_events row to rag_vector_db',
       );
     }
+  }
+
+  public async listSecurityTelemetryEvents(options?: {
+    sessionId?: string;
+    limit?: number;
+  }): Promise<PersistedSecurityTelemetryRow[]> {
+    await this.ensureInitialized();
+    if (!this.pgStore) {
+      return [];
+    }
+    const db = await this.pgStore.getDbClient();
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const conditions = ["status IN ('BLOCKED_GUARDRAIL', 'BLOCKED_RBAC')"];
+    const params: unknown[] = [];
+    if (options?.sessionId && options.sessionId.trim()) {
+      params.push(options.sessionId.trim());
+      conditions.push(`session_id = $${params.length}`);
+    }
+    params.push(limit);
+
+    const res = await db.query<{
+      id: string;
+      trace_id: string;
+      portal: string;
+      role: string;
+      user_id: string | null;
+      session_id: string | null;
+      status: string;
+      tool_name: string | null;
+      blocked_layer: string | null;
+      matched_rules_jsonb: unknown;
+      prompt_redacted: string | null;
+      metadata_jsonb: unknown;
+      created_at: string | Date;
+    }>(
+      `SELECT id, trace_id, portal, role, user_id, session_id, status, tool_name,
+              blocked_layer, matched_rules_jsonb, prompt_redacted, metadata_jsonb, created_at
+       FROM ai_telemetry_events
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      traceId: String(r.trace_id),
+      portal: String(r.portal || 'ADMIN_PORTAL'),
+      role: String(r.role || 'UNKNOWN'),
+      userId: r.user_id ? String(r.user_id) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      status: String(r.status),
+      toolName: r.tool_name ? String(r.tool_name) : null,
+      blockedLayer: r.blocked_layer ? String(r.blocked_layer) : null,
+      matchedRules: parseJsonArrayStrings(r.matched_rules_jsonb),
+      promptRedacted: r.prompt_redacted ? String(r.prompt_redacted) : null,
+      metadata: parseJsonObjectRecord(r.metadata_jsonb),
+      createdAt:
+        r.created_at instanceof Date
+          ? r.created_at.toISOString()
+          : String(r.created_at || new Date().toISOString()),
+    }));
   }
 
   public async loadHistoricalTelemetry(limit = 500): Promise<{
@@ -577,10 +792,18 @@ export class CopilotRagService {
           tool_name: string | null;
           prompt_eval_count: number | string;
           eval_count: number | string;
+          user_id: string | null;
+          session_id: string | null;
+          blocked_layer: string | null;
+          matched_rules_jsonb: unknown;
+          prompt_redacted: string | null;
+          metadata_jsonb: unknown;
           created_at: string | Date;
         }>(
           `SELECT id, trace_id, portal, role, model, tier, latency_ms, tokens_per_sec,
-                  cache_hit, status, tool_name, prompt_eval_count, eval_count, created_at
+                  cache_hit, status, tool_name, prompt_eval_count, eval_count,
+                  user_id, session_id, blocked_layer, matched_rules_jsonb, prompt_redacted, metadata_jsonb,
+                  created_at
            FROM ai_telemetry_events
            ORDER BY created_at DESC
            LIMIT $1`,
@@ -627,13 +850,25 @@ export class CopilotRagService {
               ? row.created_at.toISOString()
               : String(row.created_at || new Date().toISOString());
 
+          const matchedRules = parseJsonArrayStrings(row.matched_rules_jsonb);
+          const extraMeta = parseJsonObjectRecord(row.metadata_jsonb);
+          const hydratedMeta: Record<string, unknown> = {
+            ...extraMeta,
+            ...(row.session_id ? { sessionId: String(row.session_id) } : {}),
+            ...(row.blocked_layer ? { blockedLayer: String(row.blocked_layer) } : {}),
+            ...(matchedRules.length > 0 ? { matchedRules } : {}),
+            ...(row.prompt_redacted
+              ? { promptRedacted: String(row.prompt_redacted) }
+              : {}),
+          };
+
           return {
             id: String(row.id),
             timestamp: createdIso,
             actor_type: 'AI_COPILOT',
             aiProvider: usedFallback ? 'rule_fallback' : 'ollama',
             modelUsed,
-            userId: 'persisted-history',
+            userId: row.user_id ? String(row.user_id) : 'persisted-history',
             roles: String(row.role || 'UNKNOWN')
               .split(',')
               .map((s) => s.trim())
@@ -656,6 +891,9 @@ export class CopilotRagService {
             portal,
             status,
             usedFallback,
+            ...(Object.keys(hydratedMeta).length > 0
+              ? { metadata: hydratedMeta }
+              : {}),
           };
         });
 
@@ -872,14 +1110,22 @@ export class CopilotRagService {
           ? hit.metadata.parentDocId
           : hit.sourceId.replace(/::chunk_\d+$/, '');
       const domain =
-        typeof hit.metadata?.domain === 'string' ? hit.metadata.domain : '';
+        typeof hit.metadata?.domain === 'string'
+          ? hit.metadata.domain.trim().toLowerCase()
+          : '';
       const category =
-        typeof hit.metadata?.category === 'string' ? hit.metadata.category : '';
+        typeof hit.metadata?.category === 'string'
+          ? hit.metadata.category.trim().toLowerCase()
+          : '';
+      const tags = Array.isArray(hit.metadata?.tags)
+        ? hit.metadata.tags.map((t) => String(t).trim().toLowerCase())
+        : [];
       return (
         INTERNAL_ONLY_RAG_DOC_IDS.has(hit.sourceId) ||
         INTERNAL_ONLY_RAG_DOC_IDS.has(parentDocId) ||
         domain === 'operations_sop' ||
-        category === 'operations_sop'
+        category === 'operations_sop' ||
+        tags.includes('operations_sop')
       );
     };
 
@@ -894,9 +1140,14 @@ export class CopilotRagService {
     }));
 
     if (filteredCitations.length > 0) {
+      // Rebuild answer strictly from customer-safe filteredCitations so pre-filter SOP text can NEVER leak
+      const safeAnswer = filteredCitations
+        .slice(0, 2)
+        .map((item) => `[${item.sourceId}] ${item.title}: ${item.snippet}`)
+        .join(' | ');
       return {
         query: raw.query,
-        answer: raw.answer,
+        answer: safeAnswer,
         rrfK: raw.rrfK,
         status: 'GROUNDED',
         citations: filteredCitations,
@@ -905,7 +1156,7 @@ export class CopilotRagService {
     }
     return {
       query: raw.query,
-      answer: raw.answer,
+      answer: 'NO_GROUNDED_EVIDENCE',
       rrfK: raw.rrfK,
       status: 'NO_GROUNDED_EVIDENCE',
       citations: [],
@@ -935,10 +1186,25 @@ export class CopilotRagService {
     query: string,
     fallbackCitation: RagCitation,
     topK = 3,
+    timeoutMs = 3_000,
   ): Promise<RagCitation[]> {
-    const rag = await this.retrieve(query, topK);
-    if (rag.status === 'GROUNDED' && rag.citations.length > 0) {
-      return rag.citations;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const rag = await Promise.race([
+        this.retrieve(query, topK),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), Math.max(500, timeoutMs));
+        }),
+      ]);
+      if (rag && rag.status === 'GROUNDED' && rag.citations.length > 0) {
+        return rag.citations;
+      }
+    } catch {
+      // Fallback citation on transient embedding/retrieval timeout
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
     return [fallbackCitation];
   }

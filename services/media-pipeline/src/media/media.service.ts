@@ -1,21 +1,30 @@
 import { randomUUID } from 'node:crypto';
+import * as dns from 'node:dns/promises';
+import * as net from 'node:net';
 import * as path from 'node:path';
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  canForceDeleteActiveAsset,
   ErrorCode,
+  HERO_VIDEO_MAX_SIZE_BYTES,
   MediaAssetStatus,
   MediaAssetStatusSchema,
   MediaAssetType,
   MediaAssetTypeSchema,
   MediaVariantEntrySchema,
   PresignUploadRequestSchema,
+  PromoPosterGenerateInputSchema,
+  RoleSchema,
   UpdateSpatialMetadataSchema,
   type AssetSpatialMetadataDto,
+  type DeleteMediaAssetResultDto,
   type MediaAssetDto,
   type MediaAssetProcessedPayload,
   type MediaVariantEntry,
   type PresignUploadResponse,
+  type PromoPosterGenerateResult,
+  type Role,
 } from '@atelier/contracts';
 import { createLogger } from '@atelier/observability';
 import { MediaApiException } from '../common/media-api.exception';
@@ -37,7 +46,75 @@ import {
   inspectAspectAndAlpha,
   type GarmentValidationResult,
 } from '../pipeline/image-processor';
+import { renderPromoPosterPng } from '../pipeline/promo-poster';
 import { MinioStorageService, type StoredObjectResult } from '../storage/minio-storage.service';
+import { HeroAssetLockClient } from './hero-asset-lock.client';
+
+export const STAGE8_EXTRA_ASSET_TYPES = [
+  MediaAssetType.HERO_POSTER,
+  MediaAssetType.EDITORIAL_PHOTO,
+  MediaAssetType.PAYMENT_ADVICE,
+  MediaAssetType.PROMO_POSTER,
+] as const;
+
+export type ExtendedMediaAssetType = MediaAssetType;
+
+const ExtendedMediaAssetTypeSchema = MediaAssetTypeSchema;
+
+function normalizeRawAssetType(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().toUpperCase().replace(/-/g, '_');
+  if (trimmed === 'PAYMENT_ADVICE' || trimmed === 'UNC' || trimmed === 'BANK_SLIP') {
+    return MediaAssetType.PAYMENT_ADVICE;
+  }
+  if (trimmed === 'EDITORIAL' || trimmed === 'EDITORIAL_LOOKBOOK') {
+    return MediaAssetType.EDITORIAL_PHOTO;
+  }
+  if (trimmed === 'POSTER' || trimmed === 'HERO_POSTER_IMAGE') {
+    return MediaAssetType.HERO_POSTER;
+  }
+  return trimmed;
+}
+
+const ExtendedPresignRequestSchema = PresignUploadRequestSchema;
+
+export const GeneratePromoPosterRequestSchema = PromoPosterGenerateInputSchema.extend({
+  imageUrl: z.string().trim().max(2000).nullable().optional(),
+  badgeText: z.string().trim().max(60).nullable().optional(),
+});
+
+export type GeneratePromoPosterInput = z.infer<typeof GeneratePromoPosterRequestSchema>;
+
+export interface GeneratePromoPosterResult extends PromoPosterGenerateResult {
+  bucketName: string;
+  objectKey: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  sizeBytes: number;
+  qrTargetUrl: string;
+  qrVersion: number;
+  createdAt: string;
+}
+
+export interface DeleteAssetOptions {
+  force?: boolean;
+}
+
+export interface DeleteAssetResult extends DeleteMediaAssetResultDto {
+  deleted: true;
+  assetId: string;
+  forced: boolean;
+  affectedSlotIds: string[];
+  pausedSlotIds: string[];
+  fallbackPosterSlotIds: string[];
+  affectedCampaignId: string | null;
+  affectedCampaignName: string | null;
+  invalidateHomeStageCache: boolean;
+  cacheInvalidationRequired: boolean;
+  cacheKeysToInvalidate: string[];
+  auditAction?: 'FORCE_DELETE_ACTIVE_ASSET';
+}
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -107,6 +184,11 @@ export interface MediaActorContext {
   correlationId: string;
   userId: string | null;
   supplierId: string | null;
+  roles?: string[];
+  isSuperAdmin?: boolean;
+  mfaVerified?: boolean;
+  mfaHeaderProvided?: boolean;
+  hasInternalSecret?: boolean;
 }
 
 export interface PresignResult extends PresignUploadResponse {
@@ -158,7 +240,7 @@ export interface ListMediaResult {
 
 interface MediaAssetJoinedRow {
   id: string;
-  asset_type: MediaAssetType;
+  asset_type: ExtendedMediaAssetType;
   bucket_name: string;
   original_key: string;
   variants_jsonb: Record<string, MediaVariantEntry> | string | null;
@@ -220,7 +302,7 @@ function sanitizeFileName(rawName: string): string {
 }
 
 function mapAssetTypeToEventType(
-  assetType: MediaAssetType,
+  assetType: ExtendedMediaAssetType,
 ): MediaAssetProcessedPayload['assetType'] {
   switch (assetType) {
     case MediaAssetType.RACK_CUTOUT_2_3:
@@ -246,7 +328,14 @@ export class MediaService {
     private readonly db: MediaDbService,
     private readonly storage: MinioStorageService,
     private readonly eventPublisher: MediaEventPublisherService,
+    private readonly heroAssetLock: HeroAssetLockClient,
   ) {}
+
+  private maxBytesForAssetType(assetType: ExtendedMediaAssetType): number {
+    return assetType === MediaAssetType.HERO_VIDEO
+      ? Math.min(this.config.maxVideoUploadBytes, HERO_VIDEO_MAX_SIZE_BYTES)
+      : this.config.maxUploadBytes;
+  }
 
   private buildPublicObjectUrl(bucket: string, key: string): string {
     const encodedKey = key
@@ -266,7 +355,7 @@ export class MediaService {
 
   private resolveBucketAndKey(
     assetId: string,
-    assetType: MediaAssetType,
+    assetType: ExtendedMediaAssetType,
     fileName: string,
   ): { bucketName: string; objectKey: string } {
     const safeName = sanitizeFileName(fileName);
@@ -276,9 +365,17 @@ export class MediaService {
         objectKey: `raw/tryon-flat/${assetId}/${safeName}`,
       };
     }
+    const isMarketingAsset =
+      assetType === MediaAssetType.HERO_VIDEO ||
+      assetType === 'HERO_POSTER' ||
+      assetType === 'EDITORIAL_PHOTO' ||
+      assetType === 'PAYMENT_ADVICE' ||
+      assetType === 'PROMO_POSTER';
     const prefix = assetType.toLowerCase().replace(/_/g, '-');
     return {
-      bucketName: this.config.infra.buckets.public,
+      bucketName: isMarketingAsset
+        ? this.config.infra.buckets.assets
+        : this.config.infra.buckets.public,
       objectKey: `raw/${prefix}/${assetId}/${safeName}`,
     };
   }
@@ -296,7 +393,8 @@ export class MediaService {
     } else if (previewEntry && typeof previewEntry === 'object' && previewEntry.url) {
       publicUrl = previewEntry.url;
     } else if (
-      row.bucket_name === this.config.infra.buckets.public &&
+      (row.bucket_name === this.config.infra.buckets.public ||
+        row.bucket_name === this.config.infra.buckets.assets) &&
       row.status === MediaAssetStatus.READY
     ) {
       publicUrl = this.buildPublicObjectUrl(row.bucket_name, row.original_key);
@@ -319,7 +417,7 @@ export class MediaService {
 
     return {
       id: row.id,
-      assetType: row.asset_type,
+      assetType: row.asset_type as MediaAssetType,
       bucketName: row.bucket_name,
       originalKey: row.original_key,
       ...(publicUrl ? { publicUrl } : {}),
@@ -428,7 +526,14 @@ export class MediaService {
   }
 
   async presignUpload(rawBody: unknown, actor: MediaActorContext): Promise<PresignResult> {
-    const parsed = PresignUploadRequestSchema.safeParse(rawBody);
+    const bodyObj =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? {
+            ...(rawBody as Record<string, unknown>),
+            assetType: normalizeRawAssetType((rawBody as Record<string, unknown>).assetType),
+          }
+        : rawBody;
+    const parsed = ExtendedPresignRequestSchema.safeParse(bodyObj);
     if (!parsed.success) {
       throw new MediaApiException(
         HttpStatus.BAD_REQUEST,
@@ -439,12 +544,14 @@ export class MediaService {
     }
 
     const input = parsed.data;
-    if (input.sizeBytes > this.config.maxUploadBytes) {
+    const maxBytes = this.maxBytesForAssetType(input.assetType);
+    if (input.sizeBytes > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
       throw new MediaApiException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
-        'Kích thước tệp vượt quá giới hạn tối đa 10MB. / File size exceeds 10MB limit.',
-        { sizeBytes: input.sizeBytes, maxUploadBytes: this.config.maxUploadBytes },
+        `Kích thước tệp vượt quá giới hạn tối đa ${limitMb}MB. / File size exceeds ${limitMb}MB limit.`,
+        { sizeBytes: input.sizeBytes, maxUploadBytes: maxBytes },
       );
     }
 
@@ -514,13 +621,19 @@ export class MediaService {
     input: DirectUploadInput,
     actor: MediaActorContext,
   ): Promise<MediaAssetDto> {
-    const assetTypeParsed = MediaAssetTypeSchema.safeParse(input.assetType);
+    const normalizedType = normalizeRawAssetType(input.assetType);
+    const assetTypeParsed = ExtendedMediaAssetTypeSchema.safeParse(normalizedType);
     if (!assetTypeParsed.success) {
       throw new MediaApiException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
         'assetType không hợp lệ. / Invalid assetType.',
-        { allowedAssetTypes: Object.values(MediaAssetType) },
+        {
+          allowedAssetTypes: [
+            ...Object.values(MediaAssetType),
+            ...STAGE8_EXTRA_ASSET_TYPES,
+          ],
+        },
       );
     }
 
@@ -535,12 +648,14 @@ export class MediaService {
       );
     }
 
-    if (buffer.length > this.config.maxUploadBytes) {
+    const maxBytes = this.maxBytesForAssetType(assetType);
+    if (buffer.length > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
       throw new MediaApiException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
-        'Kích thước tệp vượt quá giới hạn tối đa 10MB. / File size exceeds 10MB limit.',
-        { sizeBytes: buffer.length, maxUploadBytes: this.config.maxUploadBytes },
+        `Kích thước tệp vượt quá giới hạn tối đa ${limitMb}MB. / File size exceeds ${limitMb}MB limit.`,
+        { sizeBytes: buffer.length, maxUploadBytes: maxBytes },
       );
     }
 
@@ -646,8 +761,10 @@ export class MediaService {
       );
     }
 
-    // 2. Hard size check (<= 10MB, non-empty)
-    if (buffer.length === 0 || buffer.length > this.config.maxUploadBytes) {
+    // 2. Hard size check (<= 25MB for HERO_VIDEO, <= 10MB for images, non-empty)
+    const maxBytes = this.maxBytesForAssetType(row.asset_type);
+    if (buffer.length === 0 || buffer.length > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
       const reason = buffer.length === 0 ? 'EMPTY_FILE' : 'FILE_SIZE_EXCEEDED';
       await this.purgeRawAndReject(assetId, row.bucket_name, row.original_key, reason, {
         sizeBytes: buffer.length,
@@ -657,13 +774,13 @@ export class MediaService {
         ErrorCode.VALIDATION_ERROR,
         buffer.length === 0
           ? 'Tệp tải lên rỗng và đã bị xóa khỏi lưu trữ. / Uploaded file is empty.'
-          : 'Kích thước tệp vượt quá giới hạn 10MB và đã bị xóa khỏi lưu trữ. / File size exceeds 10MB limit.',
+          : `Kích thước tệp vượt quá giới hạn ${limitMb}MB và đã bị xóa khỏi lưu trữ. / File size exceeds ${limitMb}MB limit.`,
         {
           assetId,
           bucketName: row.bucket_name,
           objectKey: row.original_key,
           sizeBytes: buffer.length,
-          maxUploadBytes: this.config.maxUploadBytes,
+          maxUploadBytes: maxBytes,
         },
       );
     }
@@ -991,60 +1108,62 @@ export class MediaService {
       publishedKey = key1600;
     }
 
-    // Persist REAL pixel-computed boundingBoxJsonb for TRYON_FLAT_3_4 & LOOKBOOK_PHOTO as well
-    if (
-      row.asset_type === MediaAssetType.TRYON_FLAT_3_4 ||
-      row.asset_type === MediaAssetType.LOOKBOOK_PHOTO
-    ) {
-      const anchorX = opts.hangerAnchorX ?? DEFAULT_HANGER_ANCHOR_X;
-      const anchorY = opts.hangerAnchorY ?? DEFAULT_HANGER_ANCHOR_Y;
-      const boundingBox =
-        opts.boundingBoxJsonb !== undefined ? opts.boundingBoxJsonb : computedBoundingBox;
-      const layerZHint = opts.layerZHint ?? DEFAULT_LAYER_Z_HINT;
+    // Persist REAL pixel-computed boundingBoxJsonb + READY status atomically in one transaction
+    await this.db.transaction(async (tx) => {
+      if (
+        row.asset_type === MediaAssetType.TRYON_FLAT_3_4 ||
+        row.asset_type === MediaAssetType.LOOKBOOK_PHOTO
+      ) {
+        const anchorX = opts.hangerAnchorX ?? DEFAULT_HANGER_ANCHOR_X;
+        const anchorY = opts.hangerAnchorY ?? DEFAULT_HANGER_ANCHOR_Y;
+        const boundingBox =
+          opts.boundingBoxJsonb !== undefined ? opts.boundingBoxJsonb : computedBoundingBox;
+        const layerZHint = opts.layerZHint ?? DEFAULT_LAYER_Z_HINT;
 
-      await this.db.query(
+        await tx.query(
+          `
+          INSERT INTO asset_spatial_metadata (
+            asset_id, hanger_anchor_x, hanger_anchor_y, bounding_box_jsonb, layer_z_hint, updated_at
+          )
+          VALUES ($1, $2, $3, $4::jsonb, $5, NOW())
+          ON CONFLICT (asset_id) DO UPDATE SET
+            hanger_anchor_x = EXCLUDED.hanger_anchor_x,
+            hanger_anchor_y = EXCLUDED.hanger_anchor_y,
+            bounding_box_jsonb = EXCLUDED.bounding_box_jsonb,
+            layer_z_hint = EXCLUDED.layer_z_hint,
+            updated_at = NOW()
+          `,
+          [assetId, anchorX, anchorY, boundingBox ? JSON.stringify(boundingBox) : null, layerZHint],
+        );
+      }
+
+      await tx.query(
         `
-        INSERT INTO asset_spatial_metadata (
-          asset_id, hanger_anchor_x, hanger_anchor_y, bounding_box_jsonb, layer_z_hint, updated_at
-        )
-        VALUES ($1, $2, $3, $4::jsonb, $5, NOW())
-        ON CONFLICT (asset_id) DO UPDATE SET
-          hanger_anchor_x = EXCLUDED.hanger_anchor_x,
-          hanger_anchor_y = EXCLUDED.hanger_anchor_y,
-          bounding_box_jsonb = EXCLUDED.bounding_box_jsonb,
-          layer_z_hint = EXCLUDED.layer_z_hint,
-          updated_at = NOW()
+        UPDATE media_assets
+        SET
+          mime_type = $2,
+          size_bytes = $3,
+          width = $4,
+          height = $5,
+          has_alpha = $6,
+          dominant_hex = $7,
+          variants_jsonb = $8::jsonb,
+          status = 'READY',
+          rejection_reason = NULL
+        WHERE id = $1
         `,
-        [assetId, anchorX, anchorY, boundingBox ? JSON.stringify(boundingBox) : null, layerZHint],
+        [
+          assetId,
+          magic.mimeType,
+          buffer.length,
+          finalWidth,
+          finalHeight,
+          finalHasAlpha,
+          dominantHex,
+          JSON.stringify(variants),
+        ],
       );
-    }
-
-    await this.db.query(
-      `
-      UPDATE media_assets
-      SET
-        mime_type = $2,
-        size_bytes = $3,
-        width = $4,
-        height = $5,
-        has_alpha = $6,
-        dominant_hex = $7,
-        variants_jsonb = $8::jsonb,
-        status = 'READY',
-        rejection_reason = NULL
-      WHERE id = $1
-      `,
-      [
-        assetId,
-        magic.mimeType,
-        buffer.length,
-        finalWidth,
-        finalHeight,
-        finalHasAlpha,
-        dominantHex,
-        JSON.stringify(variants),
-      ],
-    );
+    });
 
     // 6. Publish media.asset.processed domain event (non-fatal if RabbitMQ offline)
     const eventPayload: MediaAssetProcessedPayload = {
@@ -1079,7 +1198,9 @@ export class MediaService {
     const params: unknown[] = [];
 
     if (query.assetType) {
-      const parsedType = MediaAssetTypeSchema.safeParse(query.assetType);
+      const parsedType = ExtendedMediaAssetTypeSchema.safeParse(
+        normalizeRawAssetType(query.assetType),
+      );
       if (!parsedType.success) {
         throw new MediaApiException(
           HttpStatus.BAD_REQUEST,
@@ -1203,7 +1324,8 @@ export class MediaService {
   async deleteAsset(
     assetId: string,
     actor: MediaActorContext,
-  ): Promise<{ deleted: true; assetId: string }> {
+    options: DeleteAssetOptions = {},
+  ): Promise<DeleteAssetResult> {
     const row = await this.fetchJoinedAssetRow(assetId);
     if (!row) {
       throw new MediaApiException(
@@ -1219,6 +1341,61 @@ export class MediaService {
         ErrorCode.FORBIDDEN,
         'Bạn không có quyền xóa tài nguyên media của nhà cung cấp khác. / Cross-tenant media delete denied.',
       );
+    }
+
+    // Stage 8 Reference Lock: check if asset is attached to SCHEDULED or ACTIVE hero_stage_slots
+    const usage = await this.heroAssetLock.checkAssetUsage(row.id, actor.correlationId);
+    const requestedForce = options.force === true;
+
+    if (usage.inUse) {
+      const parsedRoles: Role[] = Array.isArray(actor.roles)
+        ? actor.roles
+            .map((r) => RoleSchema.safeParse(r))
+            .filter((res): res is { success: true; data: Role } => res.success)
+            .map((res) => res.data)
+        : [];
+      const hasSuperAdminRole =
+        actor.isSuperAdmin === true ||
+        (parsedRoles.length > 0 && canForceDeleteActiveAsset(parsedRoles));
+      const canForce = requestedForce && hasSuperAdminRole;
+
+      if (canForce && actor.mfaHeaderProvided && actor.mfaVerified !== true) {
+        throw new MediaApiException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.MFA_REQUIRED,
+          'Thao tác Force Delete video/ảnh đang chạy chiến dịch yêu cầu xác thực 2FA của SUPER_ADMIN.',
+          {
+            assetId: row.id,
+            campaignId: usage.campaignId,
+            campaignName: usage.campaignName,
+            endsAt: usage.endsAt,
+            slotIds: usage.slotIds,
+          },
+        );
+      }
+
+      if (!canForce) {
+        const campaignLabel = usage.campaignName
+          ? `"${usage.campaignName}"`
+          : usage.campaignId
+            ? `chiến dịch ${usage.campaignId}`
+            : 'chiến dịch đang phát sóng';
+        const endsSuffix = usage.endsAt ? ` (kết thúc lúc ${usage.endsAt})` : '';
+        throw new MediaApiException(
+          HttpStatus.CONFLICT,
+          'ASSET_IN_ACTIVE_CAMPAIGN',
+          `Không thể xóa video/ảnh đang gắn chiến dịch ${campaignLabel}${endsSuffix}. Chỉ SUPER_ADMIN mới có thể ép xóa (force=true).`,
+          {
+            code: 'ASSET_IN_ACTIVE_CAMPAIGN',
+            assetId: row.id,
+            campaignId: usage.campaignId,
+            campaignName: usage.campaignName,
+            endsAt: usage.endsAt,
+            slotIds: usage.slotIds,
+            slots: usage.slots,
+          },
+        );
+      }
     }
 
     const targets = new Map<string, { bucket: string; key: string }>();
@@ -1268,7 +1445,315 @@ export class MediaService {
     }
 
     await this.db.query('DELETE FROM media_assets WHERE id = $1', [row.id]);
-    return { deleted: true, assetId: row.id };
+
+    let affectedSlotIds: string[] = [];
+    let pausedSlotIds: string[] = [];
+    let fallbackPosterSlotIds: string[] = [];
+
+    if (usage.inUse && requestedForce) {
+      const cb = await this.heroAssetLock.notifyAssetDeleted(row.id, {
+        deletedBy: actor.userId,
+        force: true,
+        correlationId: actor.correlationId,
+      });
+      affectedSlotIds =
+        cb.affectedSlotIds.length > 0 ? cb.affectedSlotIds : usage.slotIds;
+      pausedSlotIds = cb.pausedSlotIds;
+      fallbackPosterSlotIds = cb.fallbackPosterSlotIds;
+    }
+
+    const wasForcedActive = usage.inUse && requestedForce;
+    return {
+      deleted: true,
+      assetId: row.id,
+      forced: wasForcedActive,
+      affectedSlotIds,
+      pausedSlotIds,
+      fallbackPosterSlotIds,
+      affectedCampaignId: wasForcedActive ? usage.campaignId : null,
+      affectedCampaignName: wasForcedActive ? usage.campaignName : null,
+      invalidateHomeStageCache: wasForcedActive,
+      cacheInvalidationRequired: wasForcedActive,
+      cacheKeysToInvalidate: wasForcedActive ? ['storefront:home-stage*'] : [],
+      ...(wasForcedActive ? { auditAction: 'FORCE_DELETE_ACTIVE_ASSET' as const } : {}),
+    };
+  }
+
+  private async resolvePosterSourceImageBuffer(imageUrl: string | null | undefined): Promise<Buffer | null> {
+    const clean = imageUrl?.trim();
+    if (!clean) {
+      return null;
+    }
+
+    // Fast path: if URL points to this media-pipeline public proxy, read directly from MinIO
+    const publicPrefixMatch = /\/v1\/media\/public\/([^/]+)\/(.+)$/.exec(clean);
+    if (publicPrefixMatch) {
+      try {
+        const bucket = decodeURIComponent(publicPrefixMatch[1]);
+        const key = publicPrefixMatch[2]
+          .split('/')
+          .map((seg) => decodeURIComponent(seg))
+          .join('/');
+        if (bucket !== this.config.infra.buckets.privateTryOn) {
+          const buf = await this.storage.getObjectBuffer(bucket, key);
+          if (buf && buf.length > 0) {
+            return buf;
+          }
+        }
+      } catch {
+        // Fall through to HTTP fetch or monogram fallback
+      }
+    }
+
+    if (/^https?:\/\//i.test(clean)) {
+      const safeUrl = await this.validatePublicRemoteImageUrlForSsrf(clean);
+      if (!safeUrl) {
+        this.logger.warn(
+          { imageUrl: clean.slice(0, 120) },
+          'Blocked promo-poster remote imageUrl by SSRF guard',
+        );
+        return null;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch(safeUrl.toString(), {
+          signal: controller.signal,
+          redirect: 'error',
+        });
+        if (!res.ok) {
+          return null;
+        }
+        const maxBytes = this.config.maxUploadBytes;
+        const contentLengthRaw = res.headers.get('content-length');
+        if (contentLengthRaw) {
+          const declaredLen = Number.parseInt(contentLengthRaw, 10);
+          if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            return null;
+          }
+        }
+        if (!res.body) {
+          return null;
+        }
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              await reader.cancel().catch(() => undefined);
+              return null;
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        const buf = Buffer.concat(chunks, totalBytes);
+        if (buf.length > 0 && buf.length <= maxBytes) {
+          return buf;
+        }
+      } catch {
+        // Gracefully use luxury fallback frame if remote URL unreachable, redirected, or oversized
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return null;
+  }
+
+  private isBlockedSsrfIpv4(ip: string): boolean {
+    const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // Link-local & cloud metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+    if (a >= 224) return true; // Multicast & reserved/broadcast
+    return false;
+  }
+
+  private isBlockedSsrfIp(rawIp: string): boolean {
+    const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    const ipVersion = net.isIP(ip);
+    if (ipVersion === 4) {
+      return this.isBlockedSsrfIpv4(ip);
+    }
+    if (ipVersion === 6) {
+      if (ip === '::' || ip === '::1') return true;
+      // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
+      if (ip.startsWith('::ffff:')) {
+        const mapped = ip.slice('::ffff:'.length);
+        if (net.isIP(mapped) === 4) {
+          return this.isBlockedSsrfIpv4(mapped);
+        }
+        // Hex form ::ffff:7f00:1
+        const hexParts = mapped.split(':');
+        if (hexParts.length === 2) {
+          const hi = Number.parseInt(hexParts[0]!, 16);
+          const lo = Number.parseInt(hexParts[1]!, 16);
+          if (Number.isFinite(hi) && Number.isFinite(lo)) {
+            const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+            return this.isBlockedSsrfIpv4(v4);
+          }
+        }
+        return true;
+      }
+      const firstHextet = Number.parseInt(ip.split(':')[0] || '0', 16);
+      if (!Number.isFinite(firstHextet)) return true;
+      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+      if (firstHextet === 0) return true; // ::/16 reserved
+      return false;
+    }
+    return true;
+  }
+
+  private async validatePublicRemoteImageUrlForSsrf(rawUrl: string): Promise<URL | null> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      hostname === 'metadata.google.internal' ||
+      hostname === 'metadata.goog'
+    ) {
+      return null;
+    }
+
+    if (net.isIP(hostname) !== 0) {
+      return this.isBlockedSsrfIp(hostname) ? null : parsed;
+    }
+
+    try {
+      const records = await dns.lookup(hostname, { all: true, verbatim: true });
+      if (!records || records.length === 0) {
+        return null;
+      }
+      for (const rec of records) {
+        if (this.isBlockedSsrfIp(rec.address)) {
+          return null;
+        }
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async generatePromoPoster(
+    rawBody: unknown,
+    actor: MediaActorContext,
+  ): Promise<GeneratePromoPosterResult> {
+    const parsed = GeneratePromoPosterRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new MediaApiException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Dữ liệu tạo Promo Poster không hợp lệ. / Invalid promo-poster request payload.',
+        { issues: parsed.error.issues },
+      );
+    }
+
+    const input = parsed.data;
+    const productImageBuffer = await this.resolvePosterSourceImageBuffer(input.imageUrl);
+    const rendered = await renderPromoPosterPng({
+      productName: input.productName,
+      imageUrl: input.imageUrl,
+      productImageBuffer,
+      originalPriceVnd: input.originalPriceVnd,
+      salePriceVnd: input.salePriceVnd,
+      campaignTitle: input.campaignTitle,
+      badgeText: input.badgeText?.trim() || 'ƯU ĐÃI ĐẶC QUYỀN',
+      targetUrl: input.targetUrl,
+      voucherCode: input.voucherCode,
+    });
+
+    const assetId = randomUUID();
+    const bucketName = this.config.infra.buckets.assets;
+    const objectKey = `posters/promo/${assetId}/promo-poster.png`;
+
+    await this.storage.putObject(bucketName, objectKey, rendered.buffer, rendered.mimeType);
+    const url = this.buildPublicObjectUrl(bucketName, objectKey);
+
+    const variants: Record<string, MediaVariantEntry> = {
+      poster: {
+        key: objectKey,
+        url,
+        width: rendered.width,
+        height: rendered.height,
+        mimeType: rendered.mimeType,
+        sizeBytes: rendered.sizeBytes,
+      },
+      preview_url: url,
+    };
+
+    await this.db.query(
+      `
+      INSERT INTO media_assets (
+        id, asset_type, bucket_name, original_key, variants_jsonb,
+        mime_type, size_bytes, width, height, has_alpha, uploaded_by, supplier_id, status
+      )
+      VALUES ($1, 'PROMO_POSTER', $2, $3, $4::jsonb, $5, $6, $7, $8, FALSE, $9, $10, 'READY')
+      `,
+      [
+        assetId,
+        bucketName,
+        objectKey,
+        JSON.stringify(variants),
+        rendered.mimeType,
+        rendered.sizeBytes,
+        rendered.width,
+        rendered.height,
+        actor.userId,
+        actor.supplierId,
+      ],
+    );
+
+    const createdAt = new Date().toISOString();
+    return {
+      assetId,
+      url,
+      publicUrl: url,
+      bucketName,
+      objectKey,
+      width: rendered.width,
+      height: rendered.height,
+      mimeType: rendered.mimeType,
+      sizeBytes: rendered.sizeBytes,
+      qrTargetUrl: input.targetUrl,
+      qrVersion: rendered.qrVersion,
+      createdAt,
+    };
   }
 
   async getSpatialMetadataMap(): Promise<SpatialMetadataMap> {
@@ -1526,8 +2011,10 @@ export class MediaService {
       );
     }
 
-    // Allow atelier-public freely, or strictly authorized preview prefixes on atelier-garments
-    const isPublicBucket = cleanBucket === this.config.infra.buckets.public;
+    // Allow atelier-public & atelier-assets freely, or strictly authorized preview prefixes on atelier-garments
+    const isPublicBucket =
+      cleanBucket === this.config.infra.buckets.public ||
+      cleanBucket === this.config.infra.buckets.assets;
     const isAuthorizedPreview =
       cleanBucket === this.config.infra.buckets.garments && cleanKey.startsWith('previews/');
 

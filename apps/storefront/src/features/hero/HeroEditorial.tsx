@@ -6,19 +6,36 @@ import type { CampaignHero } from '@atelier/contracts';
 import { useMotionState } from '@atelier/motion-kit';
 import { MagneticButton } from '@/components/motion/MagneticButton';
 import { SplitShimmerText } from '@/components/motion/SplitShimmerText';
+import { getStoredSession } from '@/lib/api-client';
+import { requireStorefrontAuthForService } from '@/lib/auth-gate';
+import type { StorefrontHeroView } from '@/lib/bootstrap';
 import { ensureGsapRegistered, gsap } from '@/lib/gsap-setup';
 
 export interface HeroEditorialProps {
-  hero: CampaignHero;
+  hero: StorefrontHeroView | CampaignHero;
   tagline?: string;
 }
 
-const DEFAULT_HERO_POSTER = '/media/atelier-hero-poster.webp';
+const DEFAULT_RETAIL_EYEBROW =
+  'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
+const DEFAULT_RETAIL_LEAD =
+  'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ may sẵn chuẩn phom dáng Việt — ướm thử dáng thật bằng AI trước khi đặt mua.';
+const DEFAULT_RETAIL_SERVICE_NOTE =
+  'Sẵn size XS–XL · Đổi size miễn phí 7–14 ngày · Xóa ảnh AI sau 15 phút';
+const BESPOKE_COPY_RE = /may\s*đo|đặt\s*may|xưởng\s*may|nhà\s*mốt|fashion\s*atelier/i;
 
 function normalizeMediaUrl(url: string | null | undefined): string | null {
   if (!url) return null;
   const trimmed = url.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/bff/') ||
+    trimmed.startsWith('/api/')
+  ) {
+    return trimmed;
+  }
+  return null;
 }
 
 export function HeroEditorial({ hero }: HeroEditorialProps) {
@@ -88,12 +105,30 @@ export function HeroEditorial({ hero }: HeroEditorialProps) {
           0,
         );
     },
-    { scope: sectionRef, dependencies: [reducedMotion, cameraActive] },
+    {
+      scope: sectionRef,
+      dependencies: [reducedMotion, cameraActive],
+      revertOnUpdate: true,
+    },
   );
 
-  const posterSrc = normalizeMediaUrl(hero.posterUrl) ?? DEFAULT_HERO_POSTER;
+  const posterSrc = normalizeMediaUrl(hero.posterUrl);
   const safeTitle = hero.title.normalize('NFC');
-  const safeEyebrow = hero.eyebrow.normalize('NFC');
+  const safeEyebrow = (
+    BESPOKE_COPY_RE.test(hero.eyebrow) ? DEFAULT_RETAIL_EYEBROW : hero.eyebrow
+  ).normalize('NFC');
+  const safeLead = BESPOKE_COPY_RE.test(hero.lead)
+    ? DEFAULT_RETAIL_LEAD
+    : hero.lead;
+  const safeServiceNote = BESPOKE_COPY_RE.test(hero.serviceNote)
+    ? DEFAULT_RETAIL_SERVICE_NOTE
+    : hero.serviceNote;
+  const primaryCtaLabel =
+    !hero.primaryCtaLabel ||
+    BESPOKE_COPY_RE.test(hero.primaryCtaLabel) ||
+    hero.primaryCtaLabel === 'Khám phá bộ sưu tập'
+      ? 'Mua sắm ngay'
+      : hero.primaryCtaLabel;
 
   const shouldShowVideo =
     hasFashionVideo &&
@@ -111,15 +146,22 @@ export function HeroEditorial({ hero }: HeroEditorialProps) {
     >
       <div className="hero__window">
         <div className="hero__film">
-          <img
-            src={posterSrc}
-            alt={`${safeTitle} — ${safeEyebrow}`}
-            width={1920}
-            height={1080}
-            fetchPriority="high"
-            decoding="async"
-            className="hero__kenburns h-full w-full object-cover object-[68%_32%]"
-          />
+          {posterSrc ? (
+            <img
+              src={posterSrc}
+              alt={`${safeTitle} — ${safeEyebrow}`}
+              width={1920}
+              height={1080}
+              fetchPriority="high"
+              decoding="async"
+              className="hero__kenburns h-full w-full object-cover object-[68%_32%]"
+            />
+          ) : (
+            <div
+              aria-hidden="true"
+              className="h-full w-full bg-[radial-gradient(ellipse_at_74%_36%,rgba(235,207,143,0.34),rgba(176,138,74,0.14)_34%,rgba(43,32,25,0.94)_70%,#1C1410_100%)]"
+            />
+          )}
         </div>
 
         {shouldShowVideo ? (
@@ -131,7 +173,7 @@ export function HeroEditorial({ hero }: HeroEditorialProps) {
             playsInline
             loop
             preload="none"
-            poster={posterSrc}
+            poster={posterSrc ?? undefined}
             onError={() => setVideoFailed(true)}
           >
             {videoWebmSrc ? (
@@ -155,17 +197,35 @@ export function HeroEditorial({ hero }: HeroEditorialProps) {
           className="hero__title shimmer"
         />
 
-        <p className="hero__lead">{hero.lead}</p>
+        <p className="hero__lead">{safeLead}</p>
 
         <div className="hero__actions">
           <MagneticButton
-            href="#rack"
+            href="/bo-suu-tap"
             className="btn btn--gold"
-            cursorLabel="Khám phá"
+            cursorLabel="Mua sắm"
           >
-            {hero.primaryCtaLabel}
+            {primaryCtaLabel}
           </MagneticButton>
-          <span className="hero__note">{hero.serviceNote}</span>
+          <MagneticButton
+            href="/thu-do-ai"
+            className="inline-flex items-center gap-2 rounded-full border border-[#EBCF8F]/60 bg-[#1C1410]/45 px-7 py-3.5 text-[11px] font-medium uppercase tracking-[0.2em] text-[#EBCF8F] backdrop-blur-sm transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
+            cursorLabel="Thử AI"
+            onClick={(event) => {
+              if (!getStoredSession()?.accessToken) {
+                event.preventDefault();
+                requireStorefrontAuthForService({
+                  type: 'OPEN_TRYON',
+                  mode: 'PAGE',
+                  returnPath: '/thu-do-ai',
+                  createdAt: Date.now(),
+                });
+              }
+            }}
+          >
+            Thử đồ AI
+          </MagneticButton>
+          <span className="hero__note">{safeServiceNote}</span>
         </div>
       </div>
 

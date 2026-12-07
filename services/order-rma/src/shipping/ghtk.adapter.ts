@@ -3,6 +3,8 @@ import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier
 import { createLogger, type HeaderBag } from '@atelier/observability';
 import { SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import type {
+  CancelShipmentRequest,
+  CancelShipmentResult,
   CreateShipmentRequest,
   CreateShipmentResult,
   IShippingProviderAdapter,
@@ -35,12 +37,30 @@ export class GhtkAdapter implements IShippingProviderAdapter {
     const orderValueVnd = Math.max(0, Math.round(request.orderValueVnd ?? 0));
     const codAmountVnd = Math.max(0, Math.round(request.codAmountVnd ?? 0));
 
+    const originLoc = request.origin
+      ? resolveVnLocation({
+          provinceCode: request.origin.provinceCode,
+          provinceName: request.origin.provinceName,
+          districtCode: request.origin.districtCode,
+          districtName: request.origin.districtName,
+        })
+      : null;
+    const effectiveZone = originLoc
+      ? originLoc.provinceCode &&
+        location.provinceCode &&
+        originLoc.provinceCode === location.provinceCode
+        ? 'INTRA_CITY'
+        : originLoc.region === location.region
+          ? 'INTRA_REGION'
+          : 'INTER_REGION'
+      : location.zone;
+
     let baseFeeVnd = 20_000;
     let estimatedDeliveryHours = 24;
-    if (location.zone === 'INTRA_CITY') {
+    if (effectiveZone === 'INTRA_CITY') {
       baseFeeVnd = location.isInnerDistrict ? 20_000 : 23_000;
       estimatedDeliveryHours = 24;
-    } else if (location.zone === 'INTRA_REGION') {
+    } else if (effectiveZone === 'INTRA_REGION') {
       baseFeeVnd = 25_000;
       estimatedDeliveryHours = 36;
     } else if (location.region === 'CENTRAL') {
@@ -56,7 +76,7 @@ export class GhtkAdapter implements IShippingProviderAdapter {
     const insuranceFeeVnd =
       orderValueVnd > 3_000_000 ? Math.min(40_000, Math.round(orderValueVnd * 0.005)) : 0;
     const codFeeVnd = codAmountVnd > 3_000_000 ? 4_000 : 0;
-    const remoteAreaFeeVnd = location.zone === 'INTER_REGION' && !location.isInnerDistrict ? 3_000 : 0;
+    const remoteAreaFeeVnd = effectiveZone === 'INTER_REGION' && !location.isInnerDistrict ? 3_000 : 0;
 
     const feeVnd =
       baseFeeVnd + weightSurchargeVnd + insuranceFeeVnd + codFeeVnd + remoteAreaFeeVnd;
@@ -76,7 +96,7 @@ export class GhtkAdapter implements IShippingProviderAdapter {
         insuranceFeeVnd,
         codFeeVnd,
         remoteAreaFeeVnd,
-        zone: location.zone,
+        zone: effectiveZone,
         weightGrams,
         provinceCode: location.provinceCode,
         districtCode: location.districtCode,
@@ -97,8 +117,8 @@ export class GhtkAdapter implements IShippingProviderAdapter {
     const orderValueVnd = Math.max(0, Math.round(request.orderValueVnd ?? 0));
 
     const qs = new URLSearchParams({
-      pick_province: this.config.shipping.originProvinceName,
-      pick_district: this.config.shipping.originDistrictName,
+      pick_province: request.origin?.provinceName || this.config.shipping.originProvinceName,
+      pick_district: request.origin?.districtName || this.config.shipping.originDistrictName,
       province: location.provinceName,
       district: location.districtName,
       weight: String(weightGrams),
@@ -181,6 +201,7 @@ export class GhtkAdapter implements IShippingProviderAdapter {
       weightGrams: request.weightGrams,
       orderValueVnd: request.orderValueVnd,
       codAmountVnd: request.codAmountVnd,
+      origin: request.origin,
     });
 
     if (!this.isLiveConfigured()) {
@@ -214,12 +235,12 @@ export class GhtkAdapter implements IShippingProviderAdapter {
       })),
       order: {
         id: request.orderCode,
-        pick_name: this.config.shipping.originName,
-        pick_address: this.config.shipping.originAddress,
-        pick_province: this.config.shipping.originProvinceName,
-        pick_district: this.config.shipping.originDistrictName,
-        pick_ward: this.config.shipping.originWardName,
-        pick_tel: this.config.shipping.originPhone,
+        pick_name: request.origin?.warehouseName || this.config.shipping.originName,
+        pick_address: request.origin?.address || this.config.shipping.originAddress,
+        pick_province: request.origin?.provinceName || this.config.shipping.originProvinceName,
+        pick_district: request.origin?.districtName || this.config.shipping.originDistrictName,
+        pick_ward: request.origin?.wardName || this.config.shipping.originWardName,
+        pick_tel: request.origin?.phone || this.config.shipping.originPhone,
         tel: request.recipientPhone,
         name: request.recipientName,
         address: request.streetLine,
@@ -292,7 +313,64 @@ export class GhtkAdapter implements IShippingProviderAdapter {
         carrier: 'GHTK',
         label: trackingCode,
         fee: quoteRes.feeVnd,
+        originWarehouseCode: request.origin?.warehouseCode ?? request.warehouseCode ?? null,
       },
+    };
+  }
+
+  async cancelShipment(request: CancelShipmentRequest): Promise<CancelShipmentResult> {
+    if (!this.isLiveConfigured()) {
+      return {
+        provider: this.slug,
+        trackingCode: request.trackingCode,
+        cancelled: true,
+        mode: 'SANDBOX_LOCAL',
+        message: `GHTK sandbox shipment ${request.trackingCode} cancelled cleanly.`,
+        rawProviderResponse: {
+          sandbox: true,
+          label: request.trackingCode,
+          reason: request.reason ?? 'ADMIN_CANCELLED',
+        },
+      };
+    }
+
+    const ghtk = this.config.shipping.ghtk;
+    try {
+      const res = await fetchCarrierJsonWithRetry(
+        `${ghtk.apiUrl}/services/shipment/cancel/${encodeURIComponent(request.trackingCode)}`,
+        {
+          method: 'POST',
+          headers: { Token: ghtk.token! },
+        },
+        { timeoutMs: 8_000, maxRetries: 1 },
+      );
+      if (res.ok && res.json?.success !== false) {
+        return {
+          provider: this.slug,
+          trackingCode: request.trackingCode,
+          cancelled: true,
+          mode: 'LIVE',
+          message: `GHTK shipment ${request.trackingCode} cancelled via live API.`,
+          rawProviderResponse: res.json ?? {},
+        };
+      }
+      this.logger.warn(
+        { status: res.status, trackingCode: request.trackingCode },
+        'GHTK live cancelShipment returned non-success; marking locally cancelled',
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), trackingCode: request.trackingCode },
+        'GHTK live cancelShipment failed; marking locally cancelled',
+      );
+    }
+
+    return {
+      provider: this.slug,
+      trackingCode: request.trackingCode,
+      cancelled: true,
+      mode: 'SANDBOX_LOCAL',
+      message: `GHTK shipment ${request.trackingCode} marked cancelled locally after fallback.`,
     };
   }
 

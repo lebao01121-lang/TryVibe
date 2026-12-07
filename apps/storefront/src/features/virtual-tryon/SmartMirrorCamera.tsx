@@ -1,7 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { TryOnCapabilitiesDTO } from '@atelier/contracts';
+import { AnywearSilhouetteGate } from './AnywearSilhouetteGate';
+import { installMediaPipeConsoleGuard } from './lib/mediapipeConsoleGuard';
 import { PrivacyConsentGate } from './PrivacyConsentGate';
+import { hasFullBodyPoseLandmarks } from './vton/sessionPersonStore';
 import type {
   NormalizedPoseLandmark,
   SessionPersonFrame,
@@ -16,9 +20,12 @@ export interface SmartMirrorGarmentPreview {
 
 export interface SmartMirrorCameraProps {
   selectedGarments: SmartMirrorGarmentPreview[];
+  privacyConsent: boolean;
+  onPrivacyConsentChange: (checked: boolean) => void;
+  fullBodyRequired?: boolean;
+  capabilities?: TryOnCapabilitiesDTO | null;
   onFrameCaptured: (frame: SessionPersonFrame) => void;
   onFallbackToUpload: () => void;
-  onFallbackToPresets: () => void;
   onCameraActiveChange?: (active: boolean) => void;
 }
 
@@ -27,11 +34,29 @@ const TARGET_HEIGHT = 1024 as const;
 const TARGET_ASPECT = TARGET_WIDTH / TARGET_HEIGHT; // 0.75 (3:4)
 const SESSION_TTL_MS = 15 * 60 * 1000;
 
-const DETECT_INTERVAL_MS = 60; // ~16.6 fps (within 15-20 fps requirement)
+const DETECT_INTERVAL_MS = 60;
 const STABILITY_HOLD_MS = 650;
-const MAX_JITTER_RATIO = 0.018; // < 1.8%
-const MIN_LUMINANCE = 45; // >= 45/255
+const MAX_JITTER_RATIO = 0.018;
+
+// Real-time 160x214 portrait scan quality thresholds
+const PROBE_WIDTH = 160;
+const PROBE_HEIGHT = 214;
+const MIN_LUMINANCE = 45;
+const MIN_LAPLACIAN_VARIANCE = 135;
+const MAX_HAZE_P5 = 45;
+const MIN_CONTRAST_STD = 40;
+const MAX_CEILING_BLOWOUT_RATIO = 0.22;
+const BLOWOUT_LUMA_THRESHOLD = 245;
 const MAX_SHOULDER_TILT_DEG = 10;
+
+const DARK_QUALITY_HINT =
+  'Ánh sáng hơi tối — hãy hướng mặt về phía nguồn sáng để AI lên màu vải chuẩn nhất';
+const BLUR_QUALITY_HINT =
+  'Ảnh hơi mờ · Giữ đứng yên / lau nhẹ ống kính';
+const HAZE_QUALITY_HINT =
+  'Ngược sáng / mờ sương · Tránh đèn trần chiếu thẳng camera';
+const FULL_BODY_ANKLE_HINT =
+  'Đầm dài cần thấy toàn thân đến mắt cá · Lùi thêm 1–1.5m';
 
 const LOCAL_MODEL_URL = '/models/pose_landmarker_lite.task';
 const CDN_MODEL_URL =
@@ -59,10 +84,26 @@ interface VideoPoseLandmarkerHandle {
   close?: () => void;
 }
 
+interface FrameQualityMetrics {
+  centerLuminance: number;
+  laplacianVariance: number;
+  p5: number;
+  contrastStd: number;
+  ceilingBlowoutRatio: number;
+  isTooDark: boolean;
+  isBlurry: boolean;
+  isHazyOrBacklit: boolean;
+  qualityScore: number;
+  warningMessage: string | null;
+}
+
 interface GateEvaluation {
   allPassed: boolean;
+  isTooClose?: boolean;
   tone: GuideTone;
   hint: string;
+  qualityWarning?: string | null;
+  framingWarning?: string | null;
   shoulderMidX?: number;
   shoulderMidY?: number;
   shoulderWidthRatio?: number;
@@ -133,6 +174,7 @@ function buildFallback33Landmarks(): NormalizedPoseLandmark[] {
 
 async function createVideoLandmarkerSafe(): Promise<VideoPoseLandmarkerHandle | null> {
   if (typeof window === 'undefined') return null;
+  installMediaPipeConsoleGuard();
 
   const task = (async (): Promise<VideoPoseLandmarkerHandle | null> => {
     try {
@@ -205,9 +247,6 @@ async function createVideoLandmarkerSafe(): Promise<VideoPoseLandmarkerHandle | 
   return Promise.race([task, timeout]);
 }
 
-/**
- * Projects raw webcam coordinates onto the visible 3:4 mirrored cover frame.
- */
 function projectRawToMirrored3x4(
   rawX: number,
   rawY: number,
@@ -231,56 +270,228 @@ function projectRawToMirrored3x4(
   return { x: 1 - vx, y: vy };
 }
 
-function measureCenterLuminance(
+function createDefaultQualityMetrics(): FrameQualityMetrics {
+  return {
+    centerLuminance: 120,
+    laplacianVariance: 240,
+    p5: 18,
+    contrastStd: 56,
+    ceilingBlowoutRatio: 0.04,
+    isTooDark: false,
+    isBlurry: false,
+    isHazyOrBacklit: false,
+    qualityScore: 90,
+    warningMessage: null,
+  };
+}
+
+function measureFrameQuality(
   video: HTMLVideoElement,
   probeCanvas: HTMLCanvasElement,
-): number {
+  grayBuffer: Float32Array,
+  histogram: Uint32Array,
+): FrameQualityMetrics {
   const ctx = probeCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || video.videoWidth <= 0 || video.videoHeight <= 0) return 120;
+  if (!ctx || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return createDefaultQualityMetrics();
+  }
+
+  const srcW = video.videoWidth;
+  const srcH = video.videoHeight;
+  const srcAspect = srcW / Math.max(1, srcH);
+
+  // Sample the exact 3:4 portrait center slice so sharpness & haze match captured framing
+  let cropW: number;
+  let cropH: number;
+  if (srcAspect > TARGET_ASPECT) {
+    cropH = srcH;
+    cropW = Math.round(srcH * TARGET_ASPECT);
+  } else {
+    cropW = srcW;
+    cropH = Math.round(srcW / TARGET_ASPECT);
+  }
+  const cropX = Math.max(0, Math.round((srcW - cropW) * 0.5));
+  const cropY = Math.max(0, Math.round((srcH - cropH) * 0.5));
 
   const w = probeCanvas.width;
   const h = probeCanvas.height;
-  ctx.drawImage(video, 0, 0, w, h);
+  ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, w, h);
 
-  const sx = Math.floor(w * 0.22);
-  const sy = Math.floor(h * 0.18);
-  const sw = Math.max(8, Math.floor(w * 0.56));
-  const sh = Math.max(8, Math.floor(h * 0.62));
-  const data = ctx.getImageData(sx, sy, sw, sh).data;
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const totalPixels = w * h;
+  histogram.fill(0);
 
-  let lumSum = 0;
-  let count = 0;
-  for (let i = 0; i < data.length; i += 4) {
-    lumSum +=
-      0.299 * (data[i] ?? 0) +
-      0.587 * (data[i + 1] ?? 0) +
-      0.114 * (data[i + 2] ?? 0);
-    count += 1;
+  const cxMin = Math.floor(w * 0.22);
+  const cxMax = Math.floor(w * 0.78);
+  const cyMin = Math.floor(h * 0.18);
+  const cyMax = Math.floor(h * 0.8);
+  const ceilingEndY = Math.floor(h * 0.3);
+
+  let fullSum = 0;
+  let fullSqSum = 0;
+  let centerLumSum = 0;
+  let centerCount = 0;
+  let upperBlowoutCount = 0;
+  let upperCount = 0;
+  let fullBlowoutCount = 0;
+
+  for (let y = 0; y < h; y += 1) {
+    const rowOffset = y * w;
+    for (let x = 0; x < w; x += 1) {
+      const idx = rowOffset + x;
+      const p = idx * 4;
+      const lum =
+        0.299 * (data[p] ?? 0) +
+        0.587 * (data[p + 1] ?? 0) +
+        0.114 * (data[p + 2] ?? 0);
+      grayBuffer[idx] = lum;
+
+      const bin = clamp(Math.round(lum), 0, 255);
+      histogram[bin] = (histogram[bin] ?? 0) + 1;
+      fullSum += lum;
+      fullSqSum += lum * lum;
+
+      const isBlownOut = lum > BLOWOUT_LUMA_THRESHOLD;
+      if (isBlownOut) {
+        fullBlowoutCount += 1;
+      }
+      if (y < ceilingEndY) {
+        upperCount += 1;
+        if (isBlownOut) {
+          upperBlowoutCount += 1;
+        }
+      }
+
+      if (x >= cxMin && x < cxMax && y >= cyMin && y < cyMax) {
+        centerLumSum += lum;
+        centerCount += 1;
+      }
+    }
   }
 
-  return count > 0 ? lumSum / count : 120;
+  const centerLuminance = centerCount > 0 ? centerLumSum / centerCount : 120;
+  const fullMean = totalPixels > 0 ? fullSum / totalPixels : 120;
+  const contrastStd =
+    totalPixels > 0
+      ? Math.sqrt(Math.max(0, fullSqSum / totalPixels - fullMean * fullMean))
+      : 55;
+
+  // 5th percentile luminance (detects milky black-floor lift from haze / glare)
+  const p5Target = Math.max(1, Math.floor(totalPixels * 0.05));
+  let cumulative = 0;
+  let p5 = 0;
+  for (let bin = 0; bin < 256; bin += 1) {
+    cumulative += histogram[bin] ?? 0;
+    if (cumulative >= p5Target) {
+      p5 = bin;
+      break;
+    }
+  }
+
+  const ceilingBlowoutRatio = Math.max(
+    upperCount > 0 ? upperBlowoutCount / upperCount : 0,
+    totalPixels > 0 ? fullBlowoutCount / totalPixels : 0,
+  );
+
+  // Discrete 4-neighbor Laplacian variance on central face & upper-body ROI
+  const roiX0 = Math.max(1, Math.floor(w * 0.24));
+  const roiX1 = Math.min(w - 2, Math.floor(w * 0.76));
+  const roiY0 = Math.max(1, Math.floor(h * 0.08));
+  const roiY1 = Math.min(h - 2, Math.floor(h * 0.56));
+
+  let lapSum = 0;
+  let lapSqSum = 0;
+  let lapCount = 0;
+
+  for (let y = roiY0; y <= roiY1; y += 1) {
+    const row = y * w;
+    for (let x = roiX0; x <= roiX1; x += 1) {
+      const idx = row + x;
+      const lap =
+        (grayBuffer[idx - w] ?? 0) +
+        (grayBuffer[idx + w] ?? 0) +
+        (grayBuffer[idx - 1] ?? 0) +
+        (grayBuffer[idx + 1] ?? 0) -
+        4 * (grayBuffer[idx] ?? 0);
+      lapSum += lap;
+      lapSqSum += lap * lap;
+      lapCount += 1;
+    }
+  }
+
+  const lapMean = lapCount > 0 ? lapSum / lapCount : 0;
+  const laplacianVariance =
+    lapCount > 0 ? Math.max(0, lapSqSum / lapCount - lapMean * lapMean) : 240;
+
+  const isTooDark = centerLuminance < MIN_LUMINANCE;
+  const isHazyOrBacklit =
+    p5 > MAX_HAZE_P5 ||
+    contrastStd < MIN_CONTRAST_STD ||
+    ceilingBlowoutRatio > MAX_CEILING_BLOWOUT_RATIO;
+  const isBlurry = laplacianVariance < MIN_LAPLACIAN_VARIANCE;
+
+  const sharpnessPts = clamp((laplacianVariance / 300) * 45, 0, 45);
+  const contrastPts =
+    clamp((contrastStd / 62) * 20, 0, 20) +
+    clamp((1 - Math.max(0, p5 - 12) / 55) * 10, 0, 10) +
+    clamp((1 - ceilingBlowoutRatio / 0.32) * 10, 0, 10);
+  const exposurePts = isTooDark
+    ? clamp((centerLuminance / MIN_LUMINANCE) * 10, 0, 10)
+    : centerLuminance > 215
+      ? clamp((1 - (centerLuminance - 215) / 50) * 15, 4, 15)
+      : 15;
+  const qualityScore = Math.round(
+    clamp(sharpnessPts + contrastPts + exposurePts, 0, 100),
+  );
+
+  const warningMessage = isTooDark
+    ? DARK_QUALITY_HINT
+    : isHazyOrBacklit
+      ? HAZE_QUALITY_HINT
+      : isBlurry
+        ? BLUR_QUALITY_HINT
+        : null;
+
+  return {
+    centerLuminance,
+    laplacianVariance,
+    p5,
+    contrastStd,
+    ceilingBlowoutRatio,
+    isTooDark,
+    isBlurry,
+    isHazyOrBacklit,
+    qualityScore,
+    warningMessage,
+  };
 }
 
 function evaluatePoseGates(
   rawLandmarks: RawLandmark[] | undefined,
   videoW: number,
   videoH: number,
-  centerLuminance: number,
+  quality: FrameQualityMetrics,
+  fullBodyRequired: boolean,
 ): GateEvaluation {
-  // Gate 3: Lighting check first if extremely dim
-  if (centerLuminance < MIN_LUMINANCE) {
+  if (quality.isTooDark) {
     return {
       allPassed: false,
       tone: 'amber',
-      hint: 'Ánh sáng hơi tối — hãy hướng mặt về phía nguồn sáng để lên màu vải chuẩn nhất',
+      hint: DARK_QUALITY_HINT,
+      qualityWarning: DARK_QUALITY_HINT,
     };
   }
 
   if (!rawLandmarks || rawLandmarks.length < 25) {
     return {
       allPassed: false,
-      tone: 'neutral',
-      hint: 'Đứng chính diện vào giữa khung dáng để hiện rõ đầu, hai vai và phần eo',
+      tone: quality.warningMessage ? 'amber' : 'neutral',
+      hint:
+        quality.warningMessage ??
+        (fullBodyRequired
+          ? FULL_BODY_ANKLE_HINT
+          : 'Đứng chính diện vào giữa khung dáng để hiện rõ đầu, hai vai và phần eo'),
+      qualityWarning: quality.warningMessage,
     };
   }
 
@@ -293,6 +504,10 @@ function evaluatePoseGates(
   const rw = rawLandmarks[16];
   const lh = rawLandmarks[23];
   const rh = rawLandmarks[24];
+  const lk = rawLandmarks[25];
+  const rk = rawLandmarks[26];
+  const la = rawLandmarks[27];
+  const ra = rawLandmarks[28];
 
   const coreVisible =
     Boolean(nose && ls && rs) &&
@@ -303,8 +518,13 @@ function evaluatePoseGates(
   if (!coreVisible || !nose || !ls || !rs) {
     return {
       allPassed: false,
+      isTooClose: true,
       tone: 'amber',
-      hint: 'Bạn đang ngồi hơi gần camera — hãy lùi nhẹ ra khoảng 80cm–1m để lấy trọn hai vai & dáng lưng',
+      hint: fullBodyRequired
+        ? FULL_BODY_ANKLE_HINT
+        : 'Bạn đang đứng hơi gần camera — hãy lùi nhẹ ra khoảng 80cm–1m để lấy trọn hai vai & dáng lưng',
+      framingWarning: fullBodyRequired ? FULL_BODY_ANKLE_HINT : null,
+      qualityWarning: quality.warningMessage,
     };
   }
 
@@ -317,7 +537,10 @@ function evaluatePoseGates(
   const leftY = pLs.x <= pRs.x ? pLs.y : pRs.y;
   const rightY = pLs.x <= pRs.x ? pRs.y : pLs.y;
 
-  const shoulderWidthRatio = Math.hypot(rightX - leftX, (rightY - leftY) * (4 / 3));
+  const shoulderWidthRatio = Math.hypot(
+    rightX - leftX,
+    (rightY - leftY) * (4 / 3),
+  );
   const shoulderMidX = (leftX + rightX) * 0.5;
   const shoulderMidY = (leftY + rightY) * 0.5;
 
@@ -332,10 +555,58 @@ function evaluatePoseGates(
     Boolean(lh && rh) &&
     (lh?.visibility ?? 0) >= 0.45 &&
     (rh?.visibility ?? 0) >= 0.45 &&
-    projectRawToMirrored3x4(lh!.x, lh!.y, videoW, videoH).y <= 1.04 &&
-    projectRawToMirrored3x4(rh!.x, rh!.y, videoW, videoH).y <= 1.04;
+    projectRawToMirrored3x4(lh!.x, lh!.y, videoW, videoH).y <= 0.98 &&
+    projectRawToMirrored3x4(rh!.x, rh!.y, videoW, videoH).y <= 0.98;
 
-  // Gate 1: Distance & Upper-Body Ratio
+  // Strict Full-Body Ankle/Knee Gate for OVERALL / DRESS / LOWER garments
+  if (fullBodyRequired) {
+    const pLk = lk ? projectRawToMirrored3x4(lk.x, lk.y, videoW, videoH) : null;
+    const pRk = rk ? projectRawToMirrored3x4(rk.x, rk.y, videoW, videoH) : null;
+    const pLa = la ? projectRawToMirrored3x4(la.x, la.y, videoW, videoH) : null;
+    const pRa = ra ? projectRawToMirrored3x4(ra.x, ra.y, videoW, videoH) : null;
+
+    const kneesVisible =
+      Boolean(lk && rk && pLk && pRk) &&
+      (lk?.visibility ?? 0) >= 0.45 &&
+      (rk?.visibility ?? 0) >= 0.45 &&
+      pLk!.y >= 0.35 &&
+      pRk!.y >= 0.35 &&
+      pLk!.y <= 0.96 &&
+      pRk!.y <= 0.96;
+
+    const maxAnkleY = pLa && pRa ? Math.max(pLa.y, pRa.y) : 1.5;
+    const minAnkleY = pLa && pRa ? Math.min(pLa.y, pRa.y) : -1;
+    const maxKneeY = pLk && pRk ? Math.max(pLk.y, pRk.y) : 1.5;
+
+    const anklesVisible =
+      Boolean(la && ra && pLa && pRa) &&
+      (la?.visibility ?? 0) >= 0.45 &&
+      (ra?.visibility ?? 0) >= 0.45 &&
+      maxAnkleY <= 0.97 &&
+      minAnkleY > maxKneeY * 0.98;
+
+    const fullBodyPassed =
+      hipsVisible &&
+      kneesVisible &&
+      anklesVisible &&
+      pNose.y >= 0.05 &&
+      shoulderWidthRatio <= 0.36;
+
+    if (!fullBodyPassed) {
+      return {
+        allPassed: false,
+        isTooClose: true,
+        tone: 'amber',
+        hint: FULL_BODY_ANKLE_HINT,
+        framingWarning: FULL_BODY_ANKLE_HINT,
+        qualityWarning: quality.warningMessage,
+        shoulderMidX,
+        shoulderMidY,
+        shoulderWidthRatio,
+      };
+    }
+  }
+
   if (
     shoulderWidthRatio > 0.52 ||
     (!elbowsVisible && !hipsVisible) ||
@@ -344,37 +615,40 @@ function evaluatePoseGates(
   ) {
     return {
       allPassed: false,
+      isTooClose: true,
       tone: 'amber',
-      hint: 'Bạn đang ngồi hơi gần camera — hãy lùi nhẹ ra khoảng 80cm–1m để lấy trọn hai vai & dáng lưng',
+      hint: 'Bạn đang đứng hơi gần camera — hãy lùi nhẹ ra khoảng 80cm–1m để lấy trọn hai vai & dáng lưng',
+      qualityWarning: quality.warningMessage,
       shoulderMidX,
       shoulderMidY,
       shoulderWidthRatio,
     };
   }
 
-  if (shoulderWidthRatio < 0.18) {
+  if (shoulderWidthRatio < 0.14) {
     return {
       allPassed: false,
       tone: 'amber',
-      hint: 'Hãy tiến lại gần hơn một chút',
+      hint: 'Hãy tiến lại gần hơn một chút để AI nhận rõ chi tiết dáng người',
+      qualityWarning: quality.warningMessage,
       shoulderMidX,
       shoulderMidY,
       shoulderWidthRatio,
     };
   }
 
-  if (shoulderWidthRatio < 0.22) {
+  if (!fullBodyRequired && shoulderWidthRatio < 0.22) {
     return {
       allPassed: false,
       tone: 'amber',
       hint: 'Hãy tiến thêm một bước nhỏ để hai vai khớp khung dáng',
+      qualityWarning: quality.warningMessage,
       shoulderMidX,
       shoulderMidY,
       shoulderWidthRatio,
     };
   }
 
-  // Gate 2: Posture (shoulder tilt <= 10 deg + wrists not covering chest/neck polygon)
   const dxPx = Math.max(0.01, (rightX - leftX) * TARGET_WIDTH);
   const dyPx = (rightY - leftY) * TARGET_HEIGHT;
   const tiltDeg = Math.abs((Math.atan2(dyPx, dxPx) * 180) / Math.PI);
@@ -384,13 +658,13 @@ function evaluatePoseGates(
       allPassed: false,
       tone: 'amber',
       hint: 'Hãy giữ thẳng hai vai cân bằng trong khung dáng',
+      qualityWarning: quality.warningMessage,
       shoulderMidX,
       shoulderMidY,
       shoulderWidthRatio,
     };
   }
 
-  // Chest/neck polygon exclusion for hands
   const chestTopY = pNose.y + (shoulderMidY - pNose.y) * 0.45;
   const chestBottomY = shoulderMidY + shoulderWidthRatio * 0.9;
   const chestMinX = leftX + (rightX - leftX) * 0.12;
@@ -408,7 +682,8 @@ function evaluatePoseGates(
       return {
         allPassed: false,
         tone: 'amber',
-        hint: 'Vui lòng hạ tay khỏi vùng cổ và ngực để chuẩn hóa dáng vải chính xác',
+        hint: 'Vui lòng hạ tay khỏi vùng cổ và ngực để AI Tạo Sinh dựng dáng vải chuẩn xác',
+        qualityWarning: quality.warningMessage,
         shoulderMidX,
         shoulderMidY,
         shoulderWidthRatio,
@@ -416,10 +691,37 @@ function evaluatePoseGates(
     }
   }
 
+  // Real-time Haze / Backlit Glare & Sharpness Gate (never auto-capture blurry/backlit frames!)
+  if (quality.isHazyOrBacklit) {
+    return {
+      allPassed: false,
+      tone: 'amber',
+      hint: HAZE_QUALITY_HINT,
+      qualityWarning: HAZE_QUALITY_HINT,
+      shoulderMidX,
+      shoulderMidY,
+      shoulderWidthRatio,
+    };
+  }
+
+  if (quality.isBlurry) {
+    return {
+      allPassed: false,
+      tone: 'amber',
+      hint: BLUR_QUALITY_HINT,
+      qualityWarning: BLUR_QUALITY_HINT,
+      shoulderMidX,
+      shoulderMidY,
+      shoulderWidthRatio,
+    };
+  }
+
   return {
     allPassed: true,
     tone: 'gold',
     hint: 'Giữ nguyên tư thế trong giây lát...',
+    qualityWarning: null,
+    framingWarning: null,
     shoulderMidX,
     shoulderMidY,
     shoulderWidthRatio,
@@ -473,7 +775,6 @@ function SelectedGarmentPip({
       className="pointer-events-none absolute top-3 right-3 z-20 flex flex-col items-end"
     >
       <div className="relative h-[100px] w-[76px]">
-        {/* Stacked card behind when in outfit mode */}
         {secondary ? (
           <div className="absolute top-1 -left-2 h-[92px] w-[68px] -rotate-6 overflow-hidden rounded-xl border border-[#EBCF8F]/35 bg-[#1C1410]/85 shadow-lg">
             <img
@@ -484,7 +785,6 @@ function SelectedGarmentPip({
           </div>
         ) : null}
 
-        {/* Primary 76×100 frosted obsidian glass PiP card */}
         <div className="relative h-[100px] w-[76px] overflow-hidden rounded-xl border border-[#EBCF8F]/55 bg-[#1C1410]/82 shadow-[0_12px_30px_-8px_rgba(0,0,0,0.85)] backdrop-blur-md">
           {primary ? (
             <>
@@ -525,26 +825,35 @@ function SelectedGarmentPip({
 }
 
 /**
- * Pure Smart Mirror Camera (ZERO 2D garment overlay on live video, ZERO yellow chest dots).
- * Guides the user via 4 MediaPipe PoseLandmarker (lite) gates -> 650ms stability lock ->
- * 3-2-1 auto countdown (or instant manual "Chụp ngay") -> 768×1024 smart crop ->
- * immediate hardware camera track stop!
+ * Clean Generative-Ready Smart Mirror Camera.
+ * Renders ONLY the crisp, unobstructed real webcam video feed + subtle Atelier framing/distance
+ * alignment guide (NEVER any 2D/3D garment sticker/mesh overlaid on top of live webcam video).
+ * Requires explicit 15-minute `privacyConsent`, adapts silhouette & distance guidance for
+ * `OVERALL`/`LOWER` full-body garments, and immediately stops hardware webcam tracks on capture/close.
  */
 export function SmartMirrorCamera({
   selectedGarments,
+  privacyConsent,
+  onPrivacyConsentChange,
+  fullBodyRequired = false,
+  capabilities,
   onFrameCaptured,
   onFallbackToUpload,
-  onFallbackToPresets,
   onCameraActiveChange,
 }: SmartMirrorCameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<VideoPoseLandmarkerHandle | null>(null);
   const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const probeGrayRef = useRef<Float32Array | null>(null);
+  const probeHistRef = useRef<Uint32Array | null>(null);
+  const latestQualityRef = useRef<FrameQualityMetrics | null>(null);
   const rafIdRef = useRef<number>(0);
   const countdownTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef(false);
   const capturingRef = useRef(false);
+  const fullBodyRequiredRef = useRef(fullBodyRequired);
+  fullBodyRequiredRef.current = fullBodyRequired;
 
   const lastDetectMsRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(-1);
@@ -558,15 +867,22 @@ export function SmartMirrorCamera({
   const onCameraActiveChangeRef = useRef(onCameraActiveChange);
   onCameraActiveChangeRef.current = onCameraActiveChange;
 
-  const [consentAccepted, setConsentAccepted] = useState(false);
   const [phase, setPhase] = useState<MirrorPhase>('consent');
   const [videoReady, setVideoReady] = useState(false);
   const [errorReason, setErrorReason] = useState<string | null>(null);
   const [guideTone, setGuideTone] = useState<GuideTone>('neutral');
   const [guideHint, setGuideHint] = useState<string>(
-    'Đứng chính diện vào giữa khung dáng để hiện rõ hai vai và phần eo',
+    fullBodyRequired
+      ? FULL_BODY_ANKLE_HINT
+      : 'Đứng chính diện vào giữa khung dáng để hiện rõ hai vai và phần eo',
   );
   const [poseLocked, setPoseLocked] = useState(false);
+  const [isTooClose, setIsTooClose] = useState(false);
+  const [gatePassed, setGatePassed] = useState(false);
+  const [qualityWarning, setQualityWarning] = useState<string | null>(null);
+  const [framingWarning, setFramingWarning] = useState<string | null>(null);
+  const [isHazyOrBacklit, setIsHazyOrBacklit] = useState(false);
+  const [showBacklitConfirm, setShowBacklitConfirm] = useState(false);
   const [countdownValue, setCountdownValue] = useState<number | null>(null);
   const [capturing, setCapturing] = useState(false);
 
@@ -609,11 +925,16 @@ export function SmartMirrorCamera({
     [clearCountdownTimer],
   );
 
-  // Strict cleanup on unmount: MediaStream + rAF + timers + PoseLandmarker
+  // Strict cleanup on unmount or page navigation: stop every MediaStream track immediately
   useEffect(() => {
     unmountedRef.current = false;
+    const handlePageHide = () => {
+      stopCameraHardware(true);
+    };
+    window.addEventListener('pagehide', handlePageHide);
     return () => {
       unmountedRef.current = true;
+      window.removeEventListener('pagehide', handlePageHide);
       stopCameraHardware(true);
       try {
         landmarkerRef.current?.close?.();
@@ -624,8 +945,32 @@ export function SmartMirrorCamera({
     };
   }, [stopCameraHardware]);
 
-  const captureAndEmitFrame = useCallback(async () => {
+  // If user revokes consent while camera is open, shut down webcam immediately
+  useEffect(() => {
+    if (!privacyConsent && phase !== 'consent') {
+      stopCameraHardware(true);
+      setPhase('consent');
+    }
+  }, [phase, privacyConsent, stopCameraHardware]);
+
+  // Reset framing lock immediately whenever garment framing mode switches (upper <-> full-body)
+  useEffect(() => {
     if (capturingRef.current) return;
+    clearCountdownTimer();
+    stableStartMsRef.current = null;
+    anchorPosRef.current = null;
+    setPoseLocked(false);
+    setGatePassed(false);
+    setFramingWarning(fullBodyRequired ? FULL_BODY_ANKLE_HINT : null);
+    setGuideHint(
+      fullBodyRequired
+        ? FULL_BODY_ANKLE_HINT
+        : 'Đứng chính diện vào giữa khung dáng để hiện rõ hai vai và phần eo',
+    );
+  }, [clearCountdownTimer, fullBodyRequired]);
+
+  const captureAndEmitFrame = useCallback(async () => {
+    if (capturingRef.current || !privacyConsent) return;
     const video = videoRef.current;
     if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) return;
 
@@ -638,7 +983,27 @@ export function SmartMirrorCamera({
       const srcH = video.videoHeight;
       const rawLandmarks = latestLandmarksRef.current;
 
-      // Determine smart 3:4 crop in raw source pixel coordinates
+      // Capture fresh scan quality metrics right before freezing the video frame
+      if (!probeCanvasRef.current) {
+        const c = document.createElement('canvas');
+        c.width = PROBE_WIDTH;
+        c.height = PROBE_HEIGHT;
+        probeCanvasRef.current = c;
+      }
+      if (!probeGrayRef.current) {
+        probeGrayRef.current = new Float32Array(PROBE_WIDTH * PROBE_HEIGHT);
+      }
+      if (!probeHistRef.current) {
+        probeHistRef.current = new Uint32Array(256);
+      }
+      const captureQuality = measureFrameQuality(
+        video,
+        probeCanvasRef.current,
+        probeGrayRef.current,
+        probeHistRef.current,
+      );
+      latestQualityRef.current = captureQuality;
+
       const srcAspect = srcW / Math.max(1, srcH);
       let cropW: number;
       let cropH: number;
@@ -650,8 +1015,10 @@ export function SmartMirrorCamera({
         cropH = Math.round(srcW / TARGET_ASPECT);
       }
 
+      // Reduce top headroom above nose in full-body mode (0.11 vs 0.20) so full gowns & legs fit cleanly
+      const headroomRatio = fullBodyRequiredRef.current ? 0.11 : 0.2;
       let rawCenterX = srcW * 0.5;
-      let cropY = Math.max(0, Math.round((srcH - cropH) * 0.2));
+      let cropY = Math.max(0, Math.round((srcH - cropH) * headroomRatio));
 
       if (rawLandmarks && rawLandmarks.length >= 25) {
         const nose = rawLandmarks[0];
@@ -670,7 +1037,7 @@ export function SmartMirrorCamera({
               ? nose.y * srcH
               : shMidY - cropH * 0.16;
           cropY = clamp(
-            Math.round(noseY - cropH * 0.2),
+            Math.round(noseY - cropH * headroomRatio),
             0,
             Math.max(0, srcH - cropH),
           );
@@ -683,7 +1050,6 @@ export function SmartMirrorCamera({
         Math.max(0, srcW - cropW),
       );
 
-      // Draw mirrored high-res smart crop onto 768×1024 canvas
       const canvas = document.createElement('canvas');
       canvas.width = TARGET_WIDTH;
       canvas.height = TARGET_HEIGHT;
@@ -692,11 +1058,10 @@ export function SmartMirrorCamera({
         throw new Error('Canvas 2D context unavailable');
       }
 
+      // Un-mirrored capture for AI: live <video> stays mirrored via CSS for natural posing,
+      // while the captured image & pose landmarks remain true left/right orientation!
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.save();
-      ctx.translate(TARGET_WIDTH, 0);
-      ctx.scale(-1, 1);
       ctx.drawImage(
         video,
         rawCropX,
@@ -708,9 +1073,8 @@ export function SmartMirrorCamera({
         TARGET_WIDTH,
         TARGET_HEIGHT,
       );
-      ctx.restore();
 
-      // IMMEDIATELY turn off webcam hardware LED right after grabbing the frame!
+      // Turn off webcam hardware LED immediately right after grabbing the frame
       stopCameraHardware(true);
 
       const ambientRgb = sampleCapturedAmbientRgb(ctx);
@@ -726,8 +1090,7 @@ export function SmartMirrorCamera({
           if (!lm) {
             return { x: 0.5, y: 0.5, z: 0, visibility: 0.1 };
           }
-          // Exact mirrored crop projection matching translate(768,0) + scale(-1,1)
-          const outX = 1 - (lm.x * srcW - rawCropX) / Math.max(1, cropW);
+          const outX = (lm.x * srcW - rawCropX) / Math.max(1, cropW);
           const outY = (lm.y * srcH - cropY) / Math.max(1, cropH);
           return {
             x: clamp(outX, -0.15, 1.15),
@@ -740,7 +1103,9 @@ export function SmartMirrorCamera({
         poseLandmarks = buildFallback33Landmarks();
       }
 
+      const isFullBodyCaptured = hasFullBodyPoseLandmarks(poseLandmarks);
       const now = Date.now();
+      const retentionMs = (capabilities?.retentionSeconds ?? 900) * 1000;
       const frame: SessionPersonFrame = {
         frameId: `cam-${now}-${frameHash.slice(0, 8)}`,
         frameHash,
@@ -748,11 +1113,14 @@ export function SmartMirrorCamera({
         width: TARGET_WIDTH,
         height: TARGET_HEIGHT,
         source: 'camera',
-        label: 'Chân dung Gương Thông Minh',
+        label: 'Chân dung Gương Căn Dáng',
         poseLandmarks,
         ambientRgb,
+        isFullBodyCaptured,
+        qualityScore: captureQuality.qualityScore,
+        hazeWarning: captureQuality.warningMessage,
         capturedAt: now,
-        expiresAt: now + SESSION_TTL_MS,
+        expiresAt: now + Math.max(60_000, retentionMs || SESSION_TTL_MS),
       };
 
       onFrameCapturedRef.current(frame);
@@ -770,7 +1138,12 @@ export function SmartMirrorCamera({
         setCapturing(false);
       }
     }
-  }, [clearCountdownTimer, stopCameraHardware]);
+  }, [
+    capabilities?.retentionSeconds,
+    clearCountdownTimer,
+    privacyConsent,
+    stopCameraHardware,
+  ]);
 
   const beginAutoCountdown = useCallback(() => {
     if (countdownActiveRef.current || capturingRef.current) return;
@@ -794,9 +1167,15 @@ export function SmartMirrorCamera({
   const startTrackingLoop = useCallback(() => {
     if (!probeCanvasRef.current) {
       const c = document.createElement('canvas');
-      c.width = 48;
-      c.height = 64;
+      c.width = PROBE_WIDTH;
+      c.height = PROBE_HEIGHT;
       probeCanvasRef.current = c;
+    }
+    if (!probeGrayRef.current) {
+      probeGrayRef.current = new Float32Array(PROBE_WIDTH * PROBE_HEIGHT);
+    }
+    if (!probeHistRef.current) {
+      probeHistRef.current = new Uint32Array(256);
     }
 
     const step = (nowMs: number) => {
@@ -812,7 +1191,17 @@ export function SmartMirrorCamera({
         nowMs - lastDetectMsRef.current >= DETECT_INTERVAL_MS
       ) {
         lastDetectMsRef.current = nowMs;
-        const luminance = measureCenterLuminance(video, probeCanvasRef.current!);
+        const quality = measureFrameQuality(
+          video,
+          probeCanvasRef.current!,
+          probeGrayRef.current!,
+          probeHistRef.current!,
+        );
+        latestQualityRef.current = quality;
+        setIsHazyOrBacklit(quality.isHazyOrBacklit);
+        if (!quality.isHazyOrBacklit) {
+          setShowBacklitConfirm(false);
+        }
 
         let rawLandmarks: RawLandmark[] | undefined;
         const landmarker = landmarkerRef.current;
@@ -825,23 +1214,28 @@ export function SmartMirrorCamera({
               latestLandmarksRef.current = rawLandmarks;
             }
           } catch {
-            // Skip single transient detection frame
+            // Skip transient detection frame
           }
         } else if (latestLandmarksRef.current) {
           rawLandmarks = latestLandmarksRef.current;
         }
 
         if (!landmarker) {
-          // Still warming up MediaPipe — show luminance gate or calm guidance
-          if (luminance < MIN_LUMINANCE) {
+          setIsTooClose(false);
+          setGatePassed(false);
+          setFramingWarning(
+            fullBodyRequiredRef.current ? FULL_BODY_ANKLE_HINT : null,
+          );
+          setQualityWarning(quality.warningMessage);
+          if (quality.warningMessage) {
             setGuideTone('amber');
-            setGuideHint(
-              'Ánh sáng hơi tối — hãy hướng mặt về phía nguồn sáng để lên màu vải chuẩn nhất',
-            );
+            setGuideHint(quality.warningMessage);
           } else {
             setGuideTone('neutral');
             setGuideHint(
-              'Căn vai vào khung hoặc nhấn "Chụp ngay" bất cứ lúc nào',
+              fullBodyRequiredRef.current
+                ? `${FULL_BODY_ANKLE_HINT} hoặc nhấn "Chụp ngay"`
+                : 'Căn vai vào khung hoặc nhấn "Chụp ngay" bất cứ lúc nào',
             );
           }
         } else {
@@ -849,11 +1243,16 @@ export function SmartMirrorCamera({
             rawLandmarks,
             video.videoWidth,
             video.videoHeight,
-            luminance,
+            quality,
+            fullBodyRequiredRef.current,
           );
 
+          setIsTooClose(Boolean(gate.isTooClose));
+          setGatePassed(Boolean(gate.allPassed));
+          setQualityWarning(gate.qualityWarning ?? null);
+          setFramingWarning(gate.framingWarning ?? null);
+
           if (!gate.allPassed) {
-            // If countdown was active and user moved significantly away, abort countdown
             if (countdownActiveRef.current) {
               clearCountdownTimer();
             }
@@ -888,15 +1287,15 @@ export function SmartMirrorCamera({
                 stableStartMsRef.current = nowMs;
                 setPoseLocked(false);
                 setGuideTone('neutral');
-                setGuideHint('Giữ yên cơ thể trong giây lát để khóa khung dáng...');
+                setGuideHint(
+                  'Giữ yên cơ thể trong giây lát để khóa khung dáng...',
+                );
               } else if (jitter > 0.065) {
-                // Only cancel active countdown on large movement
                 clearCountdownTimer();
                 stableStartMsRef.current = nowMs;
                 setPoseLocked(false);
               }
             } else {
-              // Smoothly blend anchor
               anchorPosRef.current = {
                 x: prevAnchor.x * 0.8 + gate.shoulderMidX * 0.2,
                 y: prevAnchor.y * 0.8 + gate.shoulderMidY * 0.2,
@@ -931,12 +1330,24 @@ export function SmartMirrorCamera({
   }, [beginAutoCountdown, clearCountdownTimer]);
 
   const startCamera = useCallback(async () => {
+    if (!privacyConsent) {
+      setPhase('consent');
+      return;
+    }
+
     setErrorReason(null);
     setPhase('starting');
     setVideoReady(false);
     setPoseLocked(false);
+    setIsTooClose(false);
+    setGatePassed(false);
+    setQualityWarning(null);
+    setFramingWarning(null);
+    setIsHazyOrBacklit(false);
+    setShowBacklitConfirm(false);
     setGuideTone('neutral');
     latestLandmarksRef.current = null;
+    latestQualityRef.current = null;
     stableStartMsRef.current = null;
     anchorPosRef.current = null;
 
@@ -954,14 +1365,52 @@ export function SmartMirrorCamera({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: 1280 },
-          height: { ideal: 960 },
-        },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        // Request native 16:9 1080p/720p UVC feed so 3:4 portrait crop stays crisp (810x1080 / 540x720)
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: 1920, min: 1280 },
+            height: { ideal: 1080, min: 720 },
+          },
+          audio: false,
+        });
+      } catch (primaryErr) {
+        const primaryErrName =
+          primaryErr instanceof DOMException ? primaryErr.name : '';
+        if (
+          primaryErrName === 'OverconstrainedError' ||
+          primaryErrName === 'ConstraintNotSatisfiedError'
+        ) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: 'user',
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
+              audio: false,
+            });
+          } catch (fallbackErr) {
+            const fallbackErrName =
+              fallbackErr instanceof DOMException ? fallbackErr.name : '';
+            if (
+              fallbackErrName === 'OverconstrainedError' ||
+              fallbackErrName === 'ConstraintNotSatisfiedError'
+            ) {
+              stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'user' },
+                audio: false,
+              });
+            } else {
+              throw fallbackErr;
+            }
+          }
+        } else {
+          throw primaryErr;
+        }
+      }
 
       if (unmountedRef.current) {
         stopStreamTracks(stream);
@@ -980,7 +1429,10 @@ export function SmartMirrorCamera({
         setErrorReason(
           'Trình duyệt chưa được cấp quyền Camera. Bạn có thể cấp quyền hoặc thử ngay bằng ảnh tải lên / dáng mẫu.',
         );
-      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      } else if (
+        errName === 'NotFoundError' ||
+        errName === 'DevicesNotFoundError'
+      ) {
         setErrorReason(
           'Không tìm thấy thiết bị Camera kết nối. Hãy dùng ảnh của bạn hoặc Dáng Mẫu Thử Nhanh.',
         );
@@ -991,9 +1443,8 @@ export function SmartMirrorCamera({
       }
       setPhase('error');
     }
-  }, []);
+  }, [privacyConsent]);
 
-  // Attach active MediaStream to <video> safely after React commits phase === 'live'
   useEffect(() => {
     if (phase !== 'live') return undefined;
     const video = videoRef.current;
@@ -1011,7 +1462,6 @@ export function SmartMirrorCamera({
         if (cancelled || unmountedRef.current || !streamRef.current) return;
         setVideoReady(true);
 
-        // Warm up MediaPipe PoseLandmarker (lite) asynchronously without blocking manual capture
         if (!landmarkerRef.current) {
           void createVideoLandmarkerSafe().then((inst) => {
             if (unmountedRef.current) {
@@ -1031,16 +1481,9 @@ export function SmartMirrorCamera({
   }, [phase, startTrackingLoop]);
 
   const handleConsentAccept = useCallback(() => {
-    setConsentAccepted(true);
+    if (!privacyConsent) return;
     void startCamera();
-  }, [startCamera]);
-
-  const silhouetteStroke =
-    guideTone === 'gold'
-      ? '#EBCF8F'
-      : guideTone === 'amber'
-        ? '#F5B74F'
-        : 'rgba(251, 247, 239, 0.52)';
+  }, [privacyConsent, startCamera]);
 
   return (
     <div
@@ -1048,19 +1491,21 @@ export function SmartMirrorCamera({
       className="flex h-full w-full flex-col items-center justify-center"
     >
       <div className="relative aspect-[3/4] h-full max-h-full max-w-full overflow-hidden rounded-2xl border border-[#B08A4A]/42 bg-[#16100C] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.88)]">
-        {/* Top-Right 76×100px Selected Garment Picture-in-Picture (visible in all mirror states) */}
+        {/* Top-Right 76×100px Selected Garment Reference Card (never overlaid onto body) */}
         <SelectedGarmentPip garments={selectedGarments} />
 
-        {/* Phase 1: Privacy Consent Gate */}
+        {/* Phase 1: Explicit 15-Minute Privacy Consent Gate */}
         {phase === 'consent' ? (
-          <div className="relative z-10 flex h-full w-full items-center justify-center overflow-y-auto bg-[radial-gradient(circle_at_50%_24%,#2B2019_0%,#1C1410_62%,#120C09_100%)] px-4 pt-16 pb-4">
+          <div className="relative z-10 flex h-full w-full items-center justify-center overflow-y-auto bg-[radial-gradient(circle_at_50%_24%,#2B2019_0%,#1C1410_62%,#120C09_100%)] px-4 pt-14 pb-4">
             <PrivacyConsentGate
-              accepted={consentAccepted}
+              accepted={privacyConsent}
               compact={false}
+              retentionSeconds={capabilities?.retentionSeconds ?? 900}
+              fullBodyRequired={fullBodyRequired}
+              capabilities={capabilities}
               onAccept={handleConsentAccept}
-              onChange={setConsentAccepted}
+              onChange={onPrivacyConsentChange}
               onSwitchToUpload={onFallbackToUpload}
-              onSwitchToPresets={onFallbackToPresets}
             />
           </div>
         ) : null}
@@ -1070,7 +1515,7 @@ export function SmartMirrorCamera({
           <div className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-3 bg-[#1C1410] p-6 text-center text-[#FBF7EF]">
             <span className="h-9 w-9 animate-spin rounded-full border-2 border-[#EBCF8F]/25 border-t-[#EBCF8F]" />
             <p className="font-editorial text-xl text-[#FBF7EF]">
-              Đang kích hoạt Gương Thông Minh...
+              Đang kích hoạt Gương Căn Dáng...
             </p>
             <p className="max-w-[260px] text-xs text-[#FBF7EF]/68">
               Vui lòng chọn <strong className="text-[#EBCF8F]">Cho phép</strong>{' '}
@@ -1094,7 +1539,7 @@ export function SmartMirrorCamera({
               </h3>
               <p className="mt-2 text-xs leading-relaxed text-[#FBF7EF]/75">
                 {errorReason ||
-                  'Không thể mở camera — bạn vẫn có thể thử đồ ngay với ảnh cá nhân hoặc Dáng Mẫu Atelier.'}
+                  'Không thể mở camera — bạn vẫn có thể tải ảnh cá nhân lên để ướm thử AI ngay.'}
               </p>
 
               <div className="mt-5 flex w-full flex-col gap-2">
@@ -1105,14 +1550,6 @@ export function SmartMirrorCamera({
                   className="w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-4 py-2.5 text-xs font-semibold tracking-[0.12em] uppercase text-[#1C1410] transition-all hover:brightness-105"
                 >
                   Tải Ảnh Của Bạn
-                </button>
-                <button
-                  type="button"
-                  data-testid="smart-mirror-fallback-presets"
-                  onClick={onFallbackToPresets}
-                  className="w-full cursor-pointer rounded-full border border-[#EBCF8F]/50 bg-[#2B2019] px-4 py-2 text-xs font-medium text-[#EBCF8F] transition-colors hover:bg-[#38291F]"
-                >
-                  Dáng Mẫu Thử Nhanh
                 </button>
                 <button
                   type="button"
@@ -1127,7 +1564,7 @@ export function SmartMirrorCamera({
           </div>
         ) : null}
 
-        {/* Phase 4: Pure Live Smart Mirror (Mirrored <video>, ZERO 2D garment overlay!) */}
+        {/* Phase 4: Clean Generative-Ready Live Webcam Feed (ZERO 2D/3D garment overlay!) */}
         {phase === 'live' ? (
           <>
             <video
@@ -1141,14 +1578,42 @@ export function SmartMirrorCamera({
               className="block h-full w-full object-cover"
             />
 
-            {/* Top-left live privacy + pose lock status pill */}
-            <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-col items-start gap-1.5">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/40 bg-[#1C1410]/80 px-2.5 py-1 text-[10px] font-medium tracking-[0.12em] uppercase text-[#F4EBDA] backdrop-blur-md">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                <span>Gương Thông Minh</span>
+            {/* Top-left live status pill + Full-body reminder when OVERALL / LOWER */}
+            <div className="pointer-events-none absolute top-3 left-3 z-20 flex max-w-[70%] flex-col items-start gap-1.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/40 bg-[#1C1410]/82 px-2.5 py-1 text-[10px] font-medium tracking-[0.1em] uppercase text-[#F4EBDA] backdrop-blur-md">
+                <span
+                  className={`h-1.5 w-1.5 animate-pulse rounded-full ${
+                    poseLocked && gatePassed
+                      ? 'bg-emerald-400'
+                      : qualityWarning || isTooClose || framingWarning
+                        ? 'bg-amber-400'
+                        : 'bg-[#EBCF8F]'
+                  }`}
+                />
+                <span>Cổng AI Tạo Sinh · Gương Căn Dáng</span>
               </span>
 
-              {poseLocked ? (
+              {fullBodyRequired ? (
+                <span
+                  data-testid="tryon-fullbody-framing-reminder"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/65 bg-[#261A10]/88 px-2.5 py-0.5 text-[10px] font-medium text-amber-100 backdrop-blur-md"
+                >
+                  <span>↔</span>
+                  <span>Toàn thân đến mắt cá · Lùi 1.5m–2m</span>
+                </span>
+              ) : null}
+
+              {qualityWarning ? (
+                <span
+                  data-testid="smart-mirror-quality-warning-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/70 bg-[#261A10]/92 px-2.5 py-0.5 text-[10px] font-medium text-amber-200 backdrop-blur-md"
+                >
+                  <span aria-hidden="true">⚠</span>
+                  <span>{qualityWarning}</span>
+                </span>
+              ) : null}
+
+              {poseLocked && gatePassed ? (
                 <span
                   data-testid="smart-mirror-pose-locked-badge"
                   className="inline-flex items-center gap-1 rounded-full border border-[#EBCF8F] bg-[#1C1410]/88 px-2.5 py-1 text-[10px] font-semibold text-[#EBCF8F] shadow-[0_0_20px_rgba(235,207,143,0.4)] backdrop-blur-md"
@@ -1158,48 +1623,16 @@ export function SmartMirrorCamera({
               ) : null}
             </div>
 
-            {/* Center Refined Silhouette Guide Frame SVG (ZERO dots on chest, ZERO pasted clothes) */}
-            <svg
-              viewBox="0 0 300 400"
-              aria-hidden="true"
-              data-testid="smart-mirror-silhouette-guide"
-              data-guide-tone={guideTone}
-              className="pointer-events-none absolute inset-0 z-10 h-full w-full transition-all duration-300"
-              style={
-                guideTone === 'gold'
-                  ? { filter: 'drop-shadow(0 0 12px rgba(235,207,143,0.65))' }
-                  : undefined
-              }
-            >
-              {/* Framing corner hairlines */}
-              <path
-                d="M24 44 V24 H44 M256 24 H276 V44 M24 356 V376 H44 M256 376 H276 V356"
-                fill="none"
-                stroke={silhouetteStroke}
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-
-              {/* Subtle head & upper-body couture silhouette guide */}
-              <ellipse
-                cx="150"
-                cy="90"
-                rx="32"
-                ry="40"
-                fill="none"
-                stroke={silhouetteStroke}
-                strokeWidth="1.5"
-                strokeDasharray={guideTone === 'gold' ? undefined : '5 5'}
-              />
-              <path
-                d="M132 128 C132 142, 126 148, 108 154 C84 162, 66 184, 62 222 L56 344 M168 128 C168 142, 174 148, 192 154 C216 162, 234 184, 238 222 L244 344"
-                fill="none"
-                stroke={silhouetteStroke}
-                strokeWidth="1.75"
-                strokeLinecap="round"
-                strokeDasharray={guideTone === 'gold' ? undefined : '6 5'}
-              />
-            </svg>
+            {/* Anywear Inverted Translucent Silhouette Gate ("Step back · Lùi lại 1 bước", dissolves ONLY when framing + quality pass) */}
+            <AnywearSilhouetteGate
+              fullBodyRequired={fullBodyRequired}
+              isTooClose={isTooClose}
+              gatePassed={gatePassed}
+              guideTone={guideTone}
+              hint={guideHint}
+              qualityWarning={qualityWarning}
+              framingWarning={framingWarning}
+            />
 
             {/* Centered 3 — 2 — 1 Auto Countdown */}
             {countdownValue !== null ? (
@@ -1213,32 +1646,96 @@ export function SmartMirrorCamera({
               </div>
             ) : null}
 
-            {/* Bottom Guidance Hint + Parallel Manual "Chụp ngay" Action */}
+            {/* Bottom Guidance Hint + Manual Capture + Stop Camera Action */}
             <div className="absolute inset-x-3 bottom-3 z-20 flex flex-col items-center gap-2">
-              <p
-                data-testid="smart-mirror-hint"
-                role="status"
-                aria-live="polite"
-                className={`max-w-full rounded-xl border px-3 py-1.5 text-center text-[11px] leading-snug shadow-lg backdrop-blur-md ${
-                  guideTone === 'gold'
-                    ? 'border-[#EBCF8F]/70 bg-[#1C1410]/88 text-[#EBCF8F]'
-                    : guideTone === 'amber'
-                      ? 'border-amber-400/60 bg-[#261A10]/90 text-amber-100'
-                      : 'border-[#B08A4A]/35 bg-[#1C1410]/84 text-[#FBF7EF]/90'
-                }`}
-              >
-                {guideHint}
-              </p>
+              {showBacklitConfirm ? (
+                <div
+                  role="alertdialog"
+                  aria-label="Cảnh báo ngược sáng khi chụp thủ công"
+                  data-testid="smart-mirror-backlit-confirm-prompt"
+                  className="w-full max-w-[360px] rounded-2xl border border-amber-400/70 bg-[#1C1410]/95 p-3 text-center text-[11px] leading-snug text-amber-100 shadow-[0_20px_48px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+                >
+                  <p className="font-medium text-[#FBF7EF]">
+                    Phát hiện nguồn sáng chói phía sau lưng làm mờ thân trên — nên xoay góc đứng hoặc bấm Vẫn chụp ngay để tiếp tục
+                  </p>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="smart-mirror-backlit-adjust-btn"
+                      onClick={() => {
+                        setShowBacklitConfirm(false);
+                        setGuideTone('amber');
+                        setGuideHint(
+                          'Hãy xoay nhẹ hướng đứng tránh cửa sổ hoặc đèn rọi sau lưng để thân trên rõ nét.',
+                        );
+                      }}
+                      className="cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#2B2019] px-3.5 py-1.5 text-[10.5px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#38291F]"
+                    >
+                      Đổi góc sáng
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="smart-mirror-backlit-force-capture-btn"
+                      disabled={!videoReady || capturing}
+                      onClick={() => {
+                        setShowBacklitConfirm(false);
+                        void captureAndEmitFrame();
+                      }}
+                      className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3.5 py-1.5 text-[10.5px] font-semibold text-[#1C1410] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Vẫn chụp ngay
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p
+                  data-testid="smart-mirror-hint"
+                  role="status"
+                  aria-live="polite"
+                  className={`max-w-full rounded-xl border px-3 py-1.5 text-center text-[11px] leading-snug shadow-lg backdrop-blur-md ${
+                    guideTone === 'gold'
+                      ? 'border-[#EBCF8F]/70 bg-[#1C1410]/88 text-[#EBCF8F]'
+                      : guideTone === 'amber'
+                        ? 'border-amber-400/60 bg-[#261A10]/90 text-amber-100'
+                        : 'border-[#B08A4A]/35 bg-[#1C1410]/84 text-[#FBF7EF]/90'
+                  }`}
+                >
+                  {guideHint}
+                </p>
+              )}
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   data-testid="smart-mirror-capture-now-btn"
                   disabled={!videoReady || capturing}
-                  onClick={() => void captureAndEmitFrame()}
+                  onClick={() => {
+                    const currentlyBacklit =
+                      isHazyOrBacklit ||
+                      Boolean(latestQualityRef.current?.isHazyOrBacklit);
+                    if (currentlyBacklit && !showBacklitConfirm) {
+                      clearCountdownTimer();
+                      setShowBacklitConfirm(true);
+                      return;
+                    }
+                    setShowBacklitConfirm(false);
+                    void captureAndEmitFrame();
+                  }}
                   className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2 text-xs font-semibold tracking-[0.14em] uppercase text-[#1C1410] shadow-[0_12px_28px_-10px_rgba(235,207,143,0.7)] transition-all hover:brightness-105 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {capturing ? 'Đang lưu khung hình...' : 'Chụp ngay'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="smart-mirror-stop-camera-btn"
+                  onClick={() => {
+                    setShowBacklitConfirm(false);
+                    stopCameraHardware(true);
+                    setPhase('consent');
+                  }}
+                  className="cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/86 px-3.5 py-2 text-[11px] font-medium text-[#F4EBDA] backdrop-blur-md transition-colors hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+                >
+                  Tắt Camera
                 </button>
               </div>
             </div>

@@ -121,35 +121,6 @@
   box-shadow: 0 20px 52px -30px rgba(28, 20, 16, 0.2);
 }
 
-/* Shimmering gold combo unlock progress bar */
-@keyframes comboGoldShimmer {
-  0% {
-    background-position: 180% 0;
-  }
-  100% {
-    background-position: -180% 0;
-  }
-}
-
-.comboFillBase {
-  background: linear-gradient(90deg, #9C7535 0%, #D9B46E 65%, #EBCF8F 100%);
-  transition: width 0.55s cubic-bezier(0.22, 0.8, 0.22, 1);
-}
-
-.comboFillUnlocked {
-  background: linear-gradient(
-    105deg,
-    #8A672C 0%,
-    #D9B46E 28%,
-    #FFF2D2 48%,
-    #B08A4A 68%,
-    #8A672C 100%
-  );
-  background-size: 240% 100%;
-  animation: comboGoldShimmer 4.2s linear infinite;
-  transition: width 0.55s cubic-bezier(0.22, 0.8, 0.22, 1);
-}
-
 /* Gold pulse highlight when clicking stage pin */
 @keyframes cardGoldPulse {
   0% {
@@ -229,14 +200,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comboFillUnlocked,
   .itemCardPulse {
     animation: none !important;
   }
 
-  .garmentCard,
-  .comboFillBase,
-  .comboFillUnlocked {
+  .garmentCard {
     transition-duration: 0.01s !important;
   }
 }

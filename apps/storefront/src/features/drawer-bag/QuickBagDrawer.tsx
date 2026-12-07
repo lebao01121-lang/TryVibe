@@ -3,14 +3,18 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  HTTP_HEADERS,
   type CartDto,
   type CartItemDto,
   type PackagingOptionDto,
   type ProductSpuDto,
 } from '@atelier/contracts';
 import { useScrollLock } from '@atelier/motion-kit';
-import { apiFetch } from '@/lib/api-client';
+import { PersonalizedRecommendationsShelf } from '@/components/PersonalizedRecommendationsShelf';
+import { apiFetch, getStoredSession } from '@/lib/api-client';
+import {
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
 import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
 import { GiftCardPreview } from './GiftCardPreview';
 
@@ -19,28 +23,11 @@ export interface QuickBagDrawerProps {
   onClose: () => void;
   quickProduct?: ProductSpuDto | null;
   packagingOptions: PackagingOptionDto[];
+  catalogProducts?: ProductSpuDto[];
   onCartChange?: (cart: CartDto | null) => void;
 }
 
 const DEFAULT_FREESHIP_THRESHOLD = 2_000_000;
-const GUEST_STORAGE_KEY = 'atelier_guest_session_id';
-
-function getGuestHeader(): Record<string, string> {
-  if (typeof window === 'undefined') return {};
-  try {
-    let guestId = window.localStorage.getItem(GUEST_STORAGE_KEY);
-    if (!guestId) {
-      guestId =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? `guest-${crypto.randomUUID()}`
-          : `guest-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      window.localStorage.setItem(GUEST_STORAGE_KEY, guestId);
-    }
-    return { [HTTP_HEADERS.GUEST_SESSION_ID]: guestId };
-  } catch {
-    return {};
-  }
-}
 
 interface CartGroup {
   type: 'bundle' | 'single';
@@ -82,6 +69,7 @@ export function QuickBagDrawer({
   onClose,
   quickProduct,
   packagingOptions,
+  catalogProducts,
   onCartChange,
 }: QuickBagDrawerProps) {
   useScrollLock(open);
@@ -101,6 +89,7 @@ export function QuickBagDrawer({
   // Shared packaging & 140-char calligraphic gift note synced with <GiftCardPreview />
   const defaultPkgId =
     packagingOptions.find((p) => p.isDefault)?.id ?? packagingOptions[0]?.id ?? '';
+  const [giftWrapEnabled, setGiftWrapEnabled] = useState(false);
   const [selectedPkgId, setSelectedPkgId] = useState<string>(defaultPkgId);
   const [giftNote, setGiftNote] = useState<string>('');
   const [savingPkg, setSavingPkg] = useState(false);
@@ -140,10 +129,20 @@ export function QuickBagDrawer({
   }, [open, onClose]);
 
   const fetchActiveCart = useCallback(async () => {
+    if (!getStoredSession()?.accessToken) {
+      setCart(null);
+      setLoadingCart(false);
+      onClose();
+      requireStorefrontAuthForService({
+        type: 'OPEN_CART_DRAWER',
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
     setLoadingCart(true);
     setErrorMsg(null);
     const res = await apiFetch<CartDto>('/bff/v1/storefront/cart', {
-      headers: getGuestHeader(),
       skipAuthRefresh: true,
     });
     setLoadingCart(false);
@@ -156,11 +155,27 @@ export function QuickBagDrawer({
       if (res.data.giftNote != null) {
         setGiftNote(res.data.giftNote);
       }
+      if (
+        (res.data.packagingPriceVnd && res.data.packagingPriceVnd > 0) ||
+        Boolean(res.data.giftNote?.trim())
+      ) {
+        setGiftWrapEnabled(true);
+      }
       onCartChange?.(res.data);
+    } else if (res.status === 401) {
+      setCart(null);
+      onClose();
+      requireStorefrontAuthForService({
+        type: 'OPEN_CART_DRAWER',
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
     } else if (!res.ok) {
-      setErrorMsg(res.error?.message || 'Chưa thể tải giỏ hàng từ BFF.');
+      setErrorMsg(
+        res.error?.message || 'Chưa thể tải giỏ hàng lúc này. Vui lòng thử lại.',
+      );
     }
-  }, [onCartChange]);
+  }, [onCartChange, onClose]);
 
   useEffect(() => {
     if (open) {
@@ -170,10 +185,10 @@ export function QuickBagDrawer({
 
   const persistPackaging = useCallback(
     async (pkgId: string, note: string) => {
+      if (!getStoredSession()?.accessToken) return;
       setSavingPkg(true);
       const res = await apiFetch<CartDto>('/bff/v1/storefront/cart/packaging', {
         method: 'PUT',
-        headers: getGuestHeader(),
         body: JSON.stringify({
           packagingOptionId: pkgId || null,
           giftNote: note.slice(0, 140),
@@ -187,6 +202,17 @@ export function QuickBagDrawer({
     },
     [onCartChange],
   );
+
+  const handleToggleGiftWrap = (checked: boolean) => {
+    setGiftWrapEnabled(checked);
+    if (!checked) {
+      setSelectedPkgId(defaultPkgId);
+      setGiftNote('');
+      if (mode === 'cart' && cart && cart.items.length > 0) {
+        void persistPackaging(defaultPkgId, '');
+      }
+    }
+  };
 
   const handleSelectPackaging = (pkgId: string) => {
     setSelectedPkgId(pkgId);
@@ -229,12 +255,31 @@ export function QuickBagDrawer({
       return;
     }
 
+    if (!getStoredSession()?.accessToken) {
+      onClose();
+      requireStorefrontAuthForService({
+        type: 'ADD_TO_CART',
+        productId: quickProduct.id,
+        variantId: variant?.id,
+        skuId: sku.id,
+        sizeCode: sku.sizeCode,
+        colorName: variant?.colorName,
+        quantity: 1,
+        unitPriceVnd: sku.salePriceVnd ?? quickProduct.minPriceVnd,
+        productTitle: quickProduct.name,
+        thumbnailUrl: getPrimaryVariantImage(quickProduct).lookbookUrl || undefined,
+        openCartDrawer: true,
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
+
     setAddingQuick(true);
     setErrorMsg(null);
 
     const addRes = await apiFetch<CartDto>('/bff/v1/storefront/cart/items', {
       method: 'POST',
-      headers: getGuestHeader(),
       body: JSON.stringify({
         skuId: sku.id,
         productId: quickProduct.id,
@@ -251,10 +296,9 @@ export function QuickBagDrawer({
     }
 
     let finalCart = addRes.data;
-    if (selectedPkgId || giftNote.trim()) {
+    if (giftWrapEnabled && (selectedPkgId || giftNote.trim())) {
       const pkgRes = await apiFetch<CartDto>('/bff/v1/storefront/cart/packaging', {
         method: 'PUT',
-        headers: getGuestHeader(),
         body: JSON.stringify({
           packagingOptionId: selectedPkgId || null,
           giftNote: giftNote.trim() || null,
@@ -275,6 +319,15 @@ export function QuickBagDrawer({
   };
 
   const handleUpdateQty = async (itemId: string, nextQty: number) => {
+    if (!getStoredSession()?.accessToken) {
+      onClose();
+      requireStorefrontAuthForService({
+        type: 'OPEN_CART_DRAWER',
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
     setMutatingItemId(itemId);
     setErrorMsg(null);
 
@@ -283,7 +336,6 @@ export function QuickBagDrawer({
         `/bff/v1/storefront/cart/items/${encodeURIComponent(itemId)}`,
         {
           method: 'DELETE',
-          headers: getGuestHeader(),
         },
       );
       setMutatingItemId(null);
@@ -300,7 +352,6 @@ export function QuickBagDrawer({
       `/bff/v1/storefront/cart/items/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
-        headers: getGuestHeader(),
         body: JSON.stringify({ qty: nextQty }),
       },
     );
@@ -315,6 +366,30 @@ export function QuickBagDrawer({
 
   const groupedCart = useMemo(
     () => groupCartItems(cart?.items ?? []),
+    [cart?.items],
+  );
+
+  const cartExcludedProductIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (cart?.items ?? [])
+            .map((item) => item.productId)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ),
+    [cart?.items],
+  );
+
+  const cartExcludedProductSlugs = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (cart?.items ?? [])
+            .map((item) => item.slug)
+            .filter((slug): slug is string => Boolean(slug)),
+        ),
+      ),
     [cart?.items],
   );
 
@@ -362,7 +437,7 @@ export function QuickBagDrawer({
       />
 
       {/* Floating Slanted Ivory Gift Card (.order__card) on Desktop */}
-      <GiftCardPreview note={giftNote} visible={open} />
+      <GiftCardPreview note={giftNote} visible={open && giftWrapEnabled} />
 
       {/* Right Slide-Over Drawer Panel (.order__panel) */}
       <div
@@ -378,7 +453,7 @@ export function QuickBagDrawer({
         {/* Header */}
         <header className="order__head flex items-center justify-between border-b border-[#8A672C]/20 px-6 py-4">
           <div>
-            <p className="eyebrow">Túi đồ · TryVibe Atelier</p>
+            <p className="eyebrow">Giỏ hàng · TryVibe</p>
             <h2 id="odDrawerTitle" className="font-editorial text-2xl text-[#1C1410]">
               {mode === 'quick' && quickProduct
                 ? 'Chọn nhanh thiết kế'
@@ -537,8 +612,8 @@ export function QuickBagDrawer({
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[#2B2019]">
                     {remainingShip === 0 && subtotalForShip > 0
-                      ? 'Đạt Miễn phí giao hỏa tốc Atelier!'
-                      : `Thêm ${FORMAT_VND(remainingShip)} để Freeship`}
+                      ? 'Chúc mừng! Bạn đạt Miễn phí giao hàng tiêu chuẩn'
+                      : `Thêm ${FORMAT_VND(remainingShip)} để Freeship tiêu chuẩn`}
                   </span>
                   <span className="font-mono text-[11px] text-[#8A672C]">
                     {shipProgressPct}%
@@ -554,7 +629,7 @@ export function QuickBagDrawer({
 
               {loadingCart && !cart ? (
                 <p className="py-10 text-center text-sm text-[#7A6A5B]">
-                  Đang đồng bộ túi đồ từ xưởng...
+                  Đang tải giỏ hàng của bạn...
                 </p>
               ) : groupedCart.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-[#B08A4A]/35 px-4 py-10 text-center">
@@ -667,7 +742,7 @@ export function QuickBagDrawer({
 
                                   {item.lowStockWarning ? (
                                     <p className="mt-1 text-[10px] font-medium text-amber-800">
-                                      Chỉ còn {item.availableQty} chiếc tại xưởng
+                                      Chỉ còn {item.availableQty} sản phẩm trong kho
                                     </p>
                                   ) : null}
 
@@ -714,68 +789,101 @@ export function QuickBagDrawer({
                   })}
                 </div>
               )}
+
+              {/* Cross-sell cá nhân hóa (GET /bff/v1/storefront/recommendations/personalized?surface=cart) */}
+              <PersonalizedRecommendationsShelf
+                surface="cart"
+                enabled={open && mode === 'cart'}
+                excludeProductIds={cartExcludedProductIds}
+                excludeProductSlugs={cartExcludedProductSlugs}
+                limit={3}
+                catalogProducts={catalogProducts}
+                onItemAddedToCart={(updatedCart, addedItem) => {
+                  setCart(updatedCart);
+                  onCartChange?.(updatedCart);
+                  setToastMsg(`Đã thêm ${addedItem.name} vào giỏ hàng.`);
+                }}
+                onNavigate={onClose}
+              />
             </div>
           )}
 
-          {/* Shared Packaging Selector & 140-char Calligraphic Gift Note (synced live with <GiftCardPreview />) */}
+          {/* Collapsible Gift Wrap & Calligraphic Gift Note (opt-in checkbox, default collapsed) */}
           {(mode === 'quick' && quickProduct) || groupedCart.length > 0 ? (
-            <div className="space-y-4 border-t border-[#8A672C]/20 pt-4">
-              <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <p className="text-[11px] font-medium tracking-[0.22em] uppercase text-[#8A672C]">
-                    Đóng gói quà tặng
-                  </p>
-                  {savingPkg ? (
-                    <span className="text-[10px] text-[#7A6A5B]">Đang lưu...</span>
-                  ) : null}
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {packagingOptions.map((pkg) => {
-                    const selected = pkg.id === activePkgObj?.id;
-                    return (
-                      <button
-                        key={pkg.id}
-                        type="button"
-                        onClick={() => handleSelectPackaging(pkg.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors ${
-                          selected
-                            ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                            : 'border-[#8A672C]/30 bg-white text-[#2B2019]'
-                        }`}
-                      >
-                        <span
-                          className="h-3.5 w-3.5 rounded-full border border-black/20"
-                          style={{ backgroundColor: pkg.swatchHex }}
-                        />
-                        <span>{pkg.name}</span>
-                        {pkg.priceVnd > 0 ? (
-                          <small className="opacity-75">
-                            +{FORMAT_VND(pkg.priceVnd)}
-                          </small>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <label className="block space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] font-medium tracking-[0.22em] uppercase text-[#8A672C]">
-                  <span>Lời nhắn trên thiệp viết tay</span>
-                  <span className="font-mono text-[10px] text-[#7A6A5B]">
-                    {giftNote.length}/140
+            <div className="space-y-3 border-t border-[#8A672C]/20 pt-4">
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-2xl border border-[#B08A4A]/25 bg-white/80 px-3.5 py-2.5 text-xs text-[#1C1410]">
+                <span className="flex items-center gap-2.5">
+                  <input
+                    type="checkbox"
+                    data-testid="drawer-gift-wrap-checkbox"
+                    checked={giftWrapEnabled}
+                    onChange={(e) => handleToggleGiftWrap(e.target.checked)}
+                    className="h-4 w-4 rounded border-[#8A672C]/50 accent-[#1C1410]"
+                  />
+                  <span className="font-medium">
+                    Đặt làm quà tặng (Chọn hộp quà &amp; thiệp viết tay)
                   </span>
-                </div>
-                <textarea
-                  id="odMsg"
-                  rows={2}
-                  maxLength={140}
-                  value={giftNote}
-                  onChange={(e) => handleGiftNoteChange(e.target.value)}
-                  placeholder="Viết vài dòng cho người nhận…"
-                  className="w-full resize-none border-0 border-b border-[#8A672C]/45 bg-transparent py-1.5 font-editorial text-lg leading-snug text-[#2B2019] outline-none focus:border-[#8A672C]"
-                />
+                </span>
+                {savingPkg ? (
+                  <span className="text-[10px] text-[#7A6A5B]">Đang lưu...</span>
+                ) : null}
               </label>
+
+              {giftWrapEnabled ? (
+                <div className="space-y-4 rounded-2xl border border-[#B08A4A]/20 bg-[#F4EBDA]/40 p-3.5">
+                  <div>
+                    <p className="mb-2 text-[11px] font-medium tracking-[0.22em] uppercase text-[#8A672C]">
+                      Đóng gói quà tặng
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {packagingOptions.map((pkg) => {
+                        const selected = pkg.id === activePkgObj?.id;
+                        return (
+                          <button
+                            key={pkg.id}
+                            type="button"
+                            onClick={() => handleSelectPackaging(pkg.id)}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                              selected
+                                ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                                : 'border-[#8A672C]/30 bg-white text-[#2B2019]'
+                            }`}
+                          >
+                            <span
+                              className="h-3.5 w-3.5 rounded-full border border-black/20"
+                              style={{ backgroundColor: pkg.swatchHex }}
+                            />
+                            <span>{pkg.name}</span>
+                            {pkg.priceVnd > 0 ? (
+                              <small className="opacity-75">
+                                +{FORMAT_VND(pkg.priceVnd)}
+                              </small>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium tracking-[0.22em] uppercase text-[#8A672C]">
+                      <span>Lời nhắn trên thiệp viết tay</span>
+                      <span className="font-mono text-[10px] text-[#7A6A5B]">
+                        {giftNote.length}/140
+                      </span>
+                    </div>
+                    <textarea
+                      id="odMsg"
+                      rows={2}
+                      maxLength={140}
+                      value={giftNote}
+                      onChange={(e) => handleGiftNoteChange(e.target.value)}
+                      placeholder="Viết vài dòng cho người nhận…"
+                      className="w-full resize-none border-0 border-b border-[#8A672C]/45 bg-transparent py-1.5 font-editorial text-lg leading-snug text-[#2B2019] outline-none focus:border-[#8A672C]"
+                    />
+                  </label>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -791,7 +899,7 @@ export function QuickBagDrawer({
                 <b className="font-editorial text-3xl font-medium text-[#1C1410]">
                   {FORMAT_VND(
                     (activeQuickSku?.salePriceVnd ?? quickProduct.minPriceVnd) +
-                      (activePkgObj?.priceVnd ?? 0),
+                      (giftWrapEnabled ? (activePkgObj?.priceVnd ?? 0) : 0),
                   )}
                 </b>
               </div>

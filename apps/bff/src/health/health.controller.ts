@@ -29,7 +29,7 @@ export class HealthController {
       startedAtMs,
       metadata: {
         role: 'zero-trust-api-gateway-fashion-bff-socket-hub',
-        portals: [Portal.STOREFRONT, Portal.ADMIN_PORTAL, Portal.PARTNER_PORTAL],
+        portals: [Portal.STOREFRONT, Portal.ADMIN_PORTAL],
         realtimeNamespace: '/realtime',
         socketIoRedisAdapter,
         realtimeReplayBackend: this.redis.isConnected() ? 'redis' : 'memory-fallback',

@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -15,7 +15,7 @@ from uuid import uuid4
 import httpx
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
-from app.config import REPO_ROOT
+from app.config import DEFAULT_TRYON_MODELS_DIR, REPO_ROOT
 from app.db.models import utcnow
 from app.providers.base import (
     TryOnGenerationRequest,
@@ -23,6 +23,14 @@ from app.providers.base import (
     get_provider_display_badge,
 )
 from app.providers.mock_provider import get_vton_provider
+from app.security.vton_security_shield import (
+    MAX_IMAGE_BYTES,
+    InvalidImageMagicBytesError,
+    MagicBytesAndPillowSanitizer,
+    OutboundUrlAndSsrfGuard,
+    SsrfUrlBlockedError,
+    VtonSecurityError,
+)
 from app.storage.minio_client import MinioStorageClient
 
 logger = logging.getLogger("atelier.ai_tryon.lookbook_studio")
@@ -31,10 +39,7 @@ LOOKBOOK_WIDTH = 768
 LOOKBOOK_HEIGHT = 1024
 
 STOREFRONT_PUBLIC_DIR = REPO_ROOT / "apps" / "storefront" / "public"
-TRYON_MODELS_DIR = STOREFRONT_PUBLIC_DIR / "images" / "tryon-models"
-SEASONS_VITRINE_LOOKBOOKS_DIR = (
-    STOREFRONT_PUBLIC_DIR / "images" / "seasons-vitrine" / "lookbooks"
-)
+STOREFRONT_IMAGES_DIR = (STOREFRONT_PUBLIC_DIR / "images").resolve()
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class VirtualStudioModel:
     vibe: str
     studio_backdrop: str
     palette: tuple[str, str, str]
-    portrait_rel_path: str
+    portrait_rel_path: str | None = None
     is_dark_scene: bool = False
 
     def as_dict(self) -> dict[str, Any]:
@@ -60,7 +65,11 @@ class VirtualStudioModel:
             "vibe": self.vibe,
             "studioBackdrop": self.studio_backdrop,
             "palette": list(self.palette),
-            "portraitAsset": f"/{self.portrait_rel_path.lstrip('/')}",
+            "portraitAsset": (
+                f"/{self.portrait_rel_path.lstrip('/')}"
+                if self.portrait_rel_path
+                else None
+            ),
         }
 
 
@@ -74,7 +83,7 @@ VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
         vibe="Ánh nắng sớm Hà Nội · Tông kem ngà nhẹ bẫng",
         studio_backdrop="Warm Morning Ivory Studio",
         palette=("#FBF7EF", "#F0E4CE", "#B08A4A"),
-        portrait_rel_path="images/tryon-models/vn-model-petite-xs.webp",
+        portrait_rel_path=None,
         is_dark_scene=False,
     ),
     VirtualStudioModel(
@@ -86,7 +95,7 @@ VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
         vibe="Kiến trúc Đông Dương · Phom dáng thanh lịch Tràng Tiền",
         studio_backdrop="Trang Tien Archway Daylight",
         palette=("#F4EBDA", "#DFCEB4", "#6E5035"),
-        portrait_rel_path="images/tryon-models/vn-model-balanced-s.webp",
+        portrait_rel_path=None,
         is_dark_scene=False,
     ),
     VirtualStudioModel(
@@ -98,7 +107,7 @@ VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
         vibe="Tối giản đương đại · Sắc cát đá & linen tự nhiên",
         studio_backdrop="Warm Sandstone Atelier",
         palette=("#EFE7DA", "#CFC2AE", "#3B2D24"),
-        portrait_rel_path="images/tryon-models/vn-model-tall-m.webp",
+        portrait_rel_path=None,
         is_dark_scene=False,
     ),
     VirtualStudioModel(
@@ -110,7 +119,7 @@ VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
         vibe="Dạ tiệc sang trọng · Ánh đèn champagne trên nền cacao trầm",
         studio_backdrop="Evening Cocoa & Champagne Spotlight",
         palette=("#261B15", "#1C1410", "#EBCF8F"),
-        portrait_rel_path="images/tryon-models/vn-model-curvy-l.webp",
+        portrait_rel_path=None,
         is_dark_scene=True,
     ),
     VirtualStudioModel(
@@ -122,13 +131,59 @@ VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
         vibe="Nghệ thuật triển lãm · Phông nền ngà tinh giản Quiet Luxury",
         studio_backdrop="Gallery Warm Ivory Backdrop",
         palette=("#FAF5EC", "#ECE1CE", "#B08A4A"),
-        portrait_rel_path="images/seasons-vitrine/lookbooks/xuan-tam-xuan-base.webp",
+        portrait_rel_path=None,
         is_dark_scene=False,
     ),
 )
 
 VIRTUAL_STUDIO_MODELS_BY_CODE: dict[str, VirtualStudioModel] = {
     m.code: m for m in VIRTUAL_STUDIO_MODELS
+}
+
+# AI Lookbook Studio lighting & prompt presets (zero demo disk asset dependencies)
+TRYVIBE_6_SEASON_PRESETS: dict[str, dict[str, Any]] = {
+    "xuan-tam-xuan": {
+        "seasonName": "Xuân Tầm Xuân",
+        "modelCode": "MODEL_VN_FEMALE_01",
+        "portraitRelPath": None,
+        "lightingPreset": "morning",
+        "scenePrompt": "Hanoi early spring warm ivory daylight, Bao Loc silk sheen, quiet luxury editorial",
+    },
+    "ha-pho-co": {
+        "seasonName": "Hạ Phố Cổ",
+        "modelCode": "MODEL_VN_FEMALE_02",
+        "portraitRelPath": None,
+        "lightingPreset": "morning",
+        "scenePrompt": "Hanoi Old Quarter summer sunlight, breathable organic linen texture, architectural shadows",
+    },
+    "thu-hoang-hon": {
+        "seasonName": "Thu Hoàng Hôn",
+        "modelCode": "MODEL_VN_MALE_01",
+        "portraitRelPath": None,
+        "lightingPreset": "atelier",
+        "scenePrompt": "Trang Tien autumn sunset amber light, tailored linen blazer and wool drape",
+    },
+    "dong-cashmere": {
+        "seasonName": "Đông Cashmere",
+        "modelCode": "MODEL_VN_MALE_02",
+        "portraitRelPath": None,
+        "lightingPreset": "evening",
+        "scenePrompt": "Hanoi winter cashmere and tweed atelier, warm cocoa and champagne studio light",
+    },
+    "resort-ban-mai": {
+        "seasonName": "Resort Ban Mai",
+        "modelCode": "MODEL_VN_FEMALE_01",
+        "portraitRelPath": None,
+        "lightingPreset": "morning",
+        "scenePrompt": "Morning resort sunlit veranda, fluid pleated silk and organic ivory linen",
+    },
+    "atelier-di-san": {
+        "seasonName": "Atelier Di Sản",
+        "modelCode": "MODEL_EDITORIAL_UNISEX_01",
+        "portraitRelPath": None,
+        "lightingPreset": "evening",
+        "scenePrompt": "TryVibe heritage evening gallery, bias-cut satin & Ao Dai craftsmanship spotlight",
+    },
 }
 
 
@@ -197,12 +252,14 @@ def _normalize_lookbook_provider_used(raw_provider_used: str | None, raw_provide
         token = raw.strip().upper().replace("-", "_")
         if not token or token == "MOCK":
             continue
+        if token in ("SELF_HOSTED_CATVTON_LOCAL", "SELF_HOSTED_CATVTON"):
+            return "SELF_HOSTED_CATVTON_LOCAL"
         if token in ("FAL", "FAL_CATVTON", "CATVTON"):
             return "FAL_CATVTON"
         if token in ("FASHN", "FASHN_VTON"):
             return "FASHN_VTON"
         if token in ("LOCAL_GPU", "LOCAL_GPU_VTON"):
-            return "LOCAL_GPU_VTON"
+            return "SELF_HOSTED_CATVTON_LOCAL"
         if token in ("HF", "HF_GRADIO", "HF_GRADIO_VTON"):
             return "HF_GRADIO_VTON"
         if token in ("PHOTOMETRIC_INPAINT", "SMART_POSE_WARP", "SMART_POSE_WARP_V2", "POSE_WARP"):
@@ -221,7 +278,7 @@ def _normalize_webp_768x1024(image_bytes: bytes) -> tuple[bytes, int, int]:
                 rgb,
                 (LOOKBOOK_WIDTH, LOOKBOOK_HEIGHT),
                 method=Image.Resampling.LANCZOS,
-                centering=(0.5, 0.35),
+                centering=(0.5, 0.50),
             )
         out_buf = io.BytesIO()
         rgb.save(out_buf, format="WEBP", quality=92, method=4)
@@ -273,13 +330,12 @@ def _build_fallback_garment(width: int, height: int, is_dark: bool) -> Image.Ima
     return img
 
 
-def _render_editorial_lookbook_sync(
+def _render_studio_portrait_canvas(
     *,
     model: VirtualStudioModel,
     scene_prompt: str,
-    garment_bytes: bytes | None,
-) -> bytes:
-    """Last-resort 768x1024 (3:4) Pillow render used ONLY if every VTON tier fails."""
+) -> tuple[Image.Image, bool]:
+    """Render a clean 768x1024 procedural Quiet Luxury studio mannequin canvas (zero demo assets)."""
     w, h = LOOKBOOK_WIDTH, LOOKBOOK_HEIGHT
     is_dark = _infer_scene_darkness(model, scene_prompt)
 
@@ -366,6 +422,36 @@ def _render_editorial_lookbook_sync(
     fdraw.polygon(body_poly, fill=base_suit_rgba)
     figure_layer = figure_layer.filter(ImageFilter.GaussianBlur(radius=0.8))
     canvas = Image.alpha_composite(canvas, figure_layer)
+    return canvas, is_dark
+
+
+def _render_virtual_model_canvas_sync(
+    *,
+    model: VirtualStudioModel,
+    scene_prompt: str,
+) -> bytes:
+    """Synthesize a clean 768x1024 studio portrait PNG when no custom model photo is supplied."""
+    canvas, _is_dark = _render_studio_portrait_canvas(
+        model=model,
+        scene_prompt=scene_prompt,
+    )
+    out_buf = io.BytesIO()
+    canvas.convert("RGB").save(out_buf, format="PNG")
+    return out_buf.getvalue()
+
+
+def _render_editorial_lookbook_sync(
+    *,
+    model: VirtualStudioModel,
+    scene_prompt: str,
+    garment_bytes: bytes | None,
+) -> bytes:
+    """Last-resort 768x1024 (3:4) Pillow render used ONLY if every VTON tier fails."""
+    w, h = LOOKBOOK_WIDTH, LOOKBOOK_HEIGHT
+    canvas, is_dark = _render_studio_portrait_canvas(
+        model=model,
+        scene_prompt=scene_prompt,
+    )
 
     box_x = int(w * 0.19)
     box_y = int(h * 0.235)
@@ -444,6 +530,11 @@ class LookbookGenerateResult:
     height: int
     created_at: str
     provider_badge: str = ""
+    season_slug: str | None = None
+    lora_loaded: bool = False
+    lora_path: str | None = None
+    result_data_url: str | None = None
+    latency_ms: int = 0
     status: Literal["NHAP_AI"] = "NHAP_AI"
     auto_attach: Literal[False] = False
     auto_attach_as_tryon_garment: Literal[False] = False
@@ -451,18 +542,27 @@ class LookbookGenerateResult:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "ok": True,
+            "jobId": self.lookbook_id,
             "lookbookId": self.lookbook_id,
             "productId": self.product_id,
             "variantId": self.variant_id,
             "virtualModelCode": self.virtual_model_code,
+            "seasonSlug": self.season_slug,
             "scenePrompt": self.scene_prompt,
             "bucket": self.bucket,
             "objectKey": self.object_key,
             "resultUrl": self.result_url,
+            "imageUrl": self.result_url,
+            "sanitizedMinioPresignedUrl": self.result_url,
+            "resultDataUrl": self.result_data_url,
             "providerUsed": self.provider_used,
             "providerBadge": self.provider_badge or get_provider_display_badge(self.provider_used),
+            "loraLoaded": self.lora_loaded,
+            "loraPath": self.lora_path,
             "width": self.width,
             "height": self.height,
+            "latencyMs": self.latency_ms,
             "status": self.status,
             "autoAttach": self.auto_attach,
             "autoAttachAsTryOnGarment": self.auto_attach_as_tryon_garment,
@@ -473,9 +573,10 @@ class LookbookGenerateResult:
 
 class LookbookStudioService:
     """
-    AI Lookbook Studio powered by multi-tier `AutoVTONProvider` (`CompositeVtonRouter`):
-    maps all 5 virtual models to real studio portraits on disk -> synthesizes 768x1024
-    editorial WebP on `atelier-public` while preserving strict Human-in-the-Loop locks.
+    AI Lookbook Studio powered by self-hosted `LocalGpuVtonProvider` (`:4019` with
+    `tryvibe_catvton_lora.safetensors` when loaded) and multi-tier `CompositeVtonRouter`:
+    maps all 5 virtual models + 6 TryVibe seasons to real studio portraits on disk ->
+    synthesizes 768x1024 editorial WebP on `atelier-public` while preserving strict HITL locks.
     """
 
     def __init__(
@@ -491,15 +592,32 @@ class LookbookStudioService:
         hf_token: str = "",
         hf_vton_enabled: bool = True,
         hf_vton_timeout_seconds: float = 10.0,
-        lookbook_vton_timeout_seconds: float = 11.5,
+        local_vton_endpoint: str = "",
+        local_vton_worker_secret: str = "",
+        local_vton_lora_path: str | None = None,
+        local_vton_timeout_seconds: float = 90.0,
+        engine_strategy: str = "auto",
+        lookbook_vton_timeout_seconds: float = 90.0,
     ) -> None:
         self.minio = minio
         self.catalog_url = catalog_url.rstrip("/")
         self.vton_provider = (vton_provider or "auto").strip().lower()
+        self.engine_strategy = (engine_strategy or "auto").strip().lower()
         self.fal_key = (fal_key or "").strip()
         self.fal_endpoint_url = fal_endpoint_url
         self.fal_timeout_seconds = fal_timeout_seconds
-        self.lookbook_vton_timeout_seconds = max(6.0, float(lookbook_vton_timeout_seconds))
+        self.local_vton_endpoint = (local_vton_endpoint or "").strip().rstrip("/")
+        self.local_vton_worker_secret = (local_vton_worker_secret or "").strip()
+        self.local_vton_lora_path = (
+            local_vton_lora_path
+            or str(
+                DEFAULT_TRYON_MODELS_DIR
+                / "tryvibe-vton-lora"
+                / "tryvibe_catvton_lora.safetensors"
+            )
+        )
+        self.local_vton_timeout_seconds = max(10.0, float(local_vton_timeout_seconds))
+        self.lookbook_vton_timeout_seconds = max(10.0, float(lookbook_vton_timeout_seconds))
 
         if provider is not None:
             self.provider: VTONProvider = provider
@@ -511,11 +629,15 @@ class LookbookStudioService:
                 effective_name,
                 fal_key=self.fal_key,
                 fal_catvton_url=self.fal_endpoint_url,
-                fal_timeout_seconds=min(self.fal_timeout_seconds, 14.0),
+                fal_timeout_seconds=min(self.fal_timeout_seconds, 30.0),
                 hf_token=hf_token,
                 hf_vton_enabled=hf_vton_enabled,
-                hf_vton_timeout_seconds=min(hf_vton_timeout_seconds, 8.0),
-                total_timeout_seconds=14.0 if self.fal_key else self.lookbook_vton_timeout_seconds,
+                hf_vton_timeout_seconds=min(hf_vton_timeout_seconds, 15.0),
+                local_vton_endpoint=self.local_vton_endpoint or None,
+                local_vton_worker_secret=self.local_vton_worker_secret or None,
+                local_vton_timeout_seconds=self.local_vton_timeout_seconds,
+                engine_strategy=self.engine_strategy,
+                total_timeout_seconds=self.lookbook_vton_timeout_seconds,
             )
 
     @staticmethod
@@ -523,126 +645,150 @@ class LookbookStudioService:
         return [m.as_dict() for m in VIRTUAL_STUDIO_MODELS]
 
     @staticmethod
-    def _resolve_model_portrait_path(model: VirtualStudioModel) -> Path | None:
-        candidates = [
-            (STOREFRONT_PUBLIC_DIR / model.portrait_rel_path).resolve(),
-            (TRYON_MODELS_DIR / "vn-model-balanced-s.webp").resolve(),
-            (TRYON_MODELS_DIR / "vn-model-petite-xs.webp").resolve(),
-            (TRYON_MODELS_DIR / "vn-model-tall-m.webp").resolve(),
-            (TRYON_MODELS_DIR / "vn-model-curvy-l.webp").resolve(),
-        ]
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-        return None
+    def list_season_presets() -> list[dict[str, Any]]:
+        return [{"seasonSlug": slug, **meta} for slug, meta in TRYVIBE_6_SEASON_PRESETS.items()]
 
-    async def _load_model_portrait_bytes(self, model: VirtualStudioModel) -> bytes | None:
-        portrait_path = self._resolve_model_portrait_path(model)
-        if portrait_path is None:
-            return None
+    async def _probe_worker_lora_status(self) -> tuple[bool, str | None]:
+        """Inspect whether `tryvibe_catvton_lora.safetensors` is installed/loaded on `:4019`."""
+        lora_file = Path(self.local_vton_lora_path)
+        lora_path_str = str(lora_file) if lora_file.is_file() else None
+        if not self.local_vton_endpoint:
+            return False, lora_path_str
+        parsed = urlparse(self.local_vton_endpoint)
+        health_url = (
+            f"{parsed.scheme}://{parsed.netloc}/health"
+            if parsed.scheme and parsed.netloc
+            else f"{self.local_vton_endpoint}/health"
+        )
         try:
-            data = await asyncio.to_thread(portrait_path.read_bytes)
-            return data if data and len(data) > 128 else None
-        except Exception as exc:
-            logger.warning("Failed to read studio portrait %s: %s", portrait_path, exc)
-            return None
-
-    def _load_manifest_garment_bytes(self, product_id: str) -> tuple[bytes | None, str | None]:
-        processed_dir = REPO_ROOT / "infra" / "seeds" / "real-assets-cache" / "processed"
-        manifest_path = processed_dir / "manifest.json"
-        if not manifest_path.is_file():
-            return None, None
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            products_map = manifest.get("products") or {}
-            if not isinstance(products_map, dict):
-                return None, None
-            entry = products_map.get(product_id.strip())
-            if isinstance(entry, dict):
-                rel = entry.get("tryonFlat") or entry.get("rackFront")
-                if rel:
-                    asset_path = processed_dir / str(rel)
-                    if asset_path.is_file():
-                        return asset_path.read_bytes(), str(asset_path)
-            # Fallback to first real processed flat-lay asset on disk if ID is synthetic
-            for item in products_map.values():
-                if not isinstance(item, dict):
-                    continue
-                rel = item.get("tryonFlat") or item.get("rackFront")
-                if rel:
-                    asset_path = processed_dir / str(rel)
-                    if asset_path.is_file():
-                        return asset_path.read_bytes(), str(asset_path)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(1.2, connect=0.8)) as client:
+                resp = await client.get(health_url)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return bool(data.get("loraLoaded", False)), lora_path_str
         except Exception:
             pass
-        return None, None
+        return False, lora_path_str
+
+    @staticmethod
+    def _resolve_model_portrait_path(model: VirtualStudioModel) -> Path | None:
+        if not model.portrait_rel_path:
+            return None
+        candidate = (STOREFRONT_PUBLIC_DIR / model.portrait_rel_path).resolve()
+        if candidate.is_relative_to(STOREFRONT_PUBLIC_DIR.resolve()) and candidate.is_file():
+            return candidate
+        return None
+
+    async def _load_model_portrait_bytes(
+        self,
+        model: VirtualStudioModel,
+        *,
+        scene_prompt: str = "",
+    ) -> bytes:
+        portrait_path = self._resolve_model_portrait_path(model)
+        if portrait_path is not None:
+            try:
+                data = await asyncio.to_thread(portrait_path.read_bytes)
+                if data and len(data) > 128:
+                    return data
+            except Exception as exc:
+                logger.warning("Failed to read studio portrait %s: %s", portrait_path, exc)
+        return await asyncio.to_thread(
+            _render_virtual_model_canvas_sync,
+            model=model,
+            scene_prompt=scene_prompt,
+        )
 
     async def _fetch_bytes_from_source(self, source: str) -> bytes | None:
         cleaned = (source or "").strip()
         if not cleaned:
             return None
 
-        if cleaned.lower().startswith("data:") and "," in cleaned:
+        lower = cleaned.lower()
+        if lower.startswith("data:") and "," in cleaned:
             try:
                 raw = base64.b64decode(cleaned.split(",", 1)[1].strip())
+                if len(raw) > MAX_IMAGE_BYTES:
+                    raise InvalidImageMagicBytesError(
+                        f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
+                    )
                 return raw if raw and len(raw) > 128 else None
+            except VtonSecurityError:
+                raise
             except Exception:
                 return None
 
+        # Safe relative web path ONLY inside `apps/storefront/public/images/` (no LFI / no localhost SSRF)
         if cleaned.startswith("/"):
-            rel_path = cleaned.split("?", 1)[0].lstrip("/")
-            try:
-                candidate = (STOREFRONT_PUBLIC_DIR / rel_path).resolve()
-                candidate.relative_to(STOREFRONT_PUBLIC_DIR.resolve())
-                if candidate.is_file():
-                    data = await asyncio.to_thread(candidate.read_bytes)
-                    if data and len(data) > 128:
-                        return data
-            except Exception:
-                pass
-            cleaned = f"http://127.0.0.1:3000{cleaned}"
-
-        if cleaned.startswith("minio://"):
-            parsed = urlparse(cleaned)
-            bucket = parsed.netloc
-            key = parsed.path.lstrip("/")
-            if bucket and key:
-                try:
-                    data = await self.minio.get_object_bytes(bucket=bucket, key=key)
-                    if data and len(data) > 128:
-                        return data
-                except Exception:
-                    pass
+            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
+                cleaned,
+                allowed_prefixes=("/images/",),
+            )
+            images_root = STOREFRONT_IMAGES_DIR.resolve()
+            candidate = (STOREFRONT_PUBLIC_DIR / safe_rel.lstrip("/")).resolve()
+            if not candidate.is_relative_to(images_root):
+                raise SsrfUrlBlockedError(
+                    f"Blocked path traversal outside storefront images directory: '{cleaned}'.",
+                    details={"path": cleaned},
+                )
+            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
+                data = await asyncio.to_thread(candidate.read_bytes)
+                if data and len(data) > 128:
+                    return data
             return None
 
-        # Local filesystem path (used in tests or local asset pipelines)
-        if not cleaned.startswith(("http://", "https://")):
+        # Lock `minio://` strictly to public/garment buckets (explicit HTTP 403 on atelier-private-tryon)
+        if lower.startswith("minio://"):
+            bucket, key = OutboundUrlAndSsrfGuard.validate_minio_garment_uri(
+                cleaned,
+                allowed_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
+                private_bucket=self.minio.private_bucket,
+            )
             try:
-                local_path = Path(cleaned)
-                if local_path.is_file():
-                    data = await asyncio.to_thread(local_path.read_bytes)
-                    if data and len(data) > 128:
-                        return data
+                data = await self.minio.get_object_bytes(bucket=bucket, key=key)
+                if data and len(data) > 128:
+                    return data
             except Exception:
                 pass
             return None
 
-        fetch_url = cleaned.replace("http://localhost:", "http://127.0.0.1:")
+        # Reject any non-http(s) string (NEVER execute arbitrary Path(cleaned).read_bytes() LFI!)
+        if not lower.startswith(("http://", "https://")):
+            raise SsrfUrlBlockedError(
+                f"Blocked untrusted local filesystem path or unsupported URL '{cleaned}'.",
+                details={"url": cleaned},
+            )
+
+        # Validate HTTP(S) URL against Shield 2 Anti-SSRF + MinIO public/garment bucket lock
+        validated_url = OutboundUrlAndSsrfGuard.validate_garment_source_url(
+            cleaned,
+            minio_endpoint_url=self.minio.endpoint_url,
+            allowed_minio_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
+            private_bucket=self.minio.private_bucket,
+        )
         try:
-            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-                r = await client.get(fetch_url)
-                if r.status_code == 200 and r.content and len(r.content) > 128:
-                    return r.content
+            data = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
+                validated_url,
+                allow_configured_minio=True,
+                minio_endpoint_url=self.minio.endpoint_url,
+                max_bytes=MAX_IMAGE_BYTES,
+                timeout_seconds=4.0,
+                max_redirects=0,
+            )
+            if data and len(data) > 128:
+                return data
+        except VtonSecurityError:
+            raise
         except Exception:
             pass
 
-        # Direct MinIO bucket fallback if URL points at a known MinIO bucket
-        parsed = urlparse(fetch_url)
+        # Direct MinIO bucket fallback strictly limited to public/garment buckets (NEVER private_bucket!)
+        parsed = urlparse(validated_url)
         parts = [p for p in parsed.path.lstrip("/").split("/") if p]
         if len(parts) >= 2 and parts[0] in (
             self.minio.garments_bucket,
             self.minio.public_bucket,
-            self.minio.private_bucket,
         ):
             try:
                 data = await self.minio.get_object_bytes(
@@ -709,52 +855,138 @@ class LookbookStudioService:
             if fetched:
                 return fetched, resolved_url
 
-        manifest_bytes, manifest_path = await asyncio.to_thread(
-            self._load_manifest_garment_bytes,
-            product_id,
-        )
-        if manifest_bytes:
-            return manifest_bytes, resolved_url or manifest_path
-
         return None, resolved_url
 
     async def generate_lookbook(
         self,
         *,
         product_id: str,
-        virtual_model_code: str,
-        scene_prompt: str,
+        virtual_model_code: str | None = None,
+        scene_prompt: str | None = None,
         variant_id: str | None = None,
         garment_image_url: str | None = None,
+        garment_image_data_url: str | None = None,
         garment_bytes: bytes | None = None,
         product_name: str | None = None,
+        season_slug: str | None = None,
+        model_image_url: str | None = None,
+        model_image_data_url: str | None = None,
+        garment_category: str | None = None,
+        lighting_preset: Literal["morning", "atelier", "evening"] | None = None,
     ) -> LookbookGenerateResult:
-        model = VIRTUAL_STUDIO_MODELS_BY_CODE.get(virtual_model_code)
+        started = time.perf_counter()
+        normalized_season = (season_slug or "").strip().lower() or None
+        season_meta = TRYVIBE_6_SEASON_PRESETS.get(normalized_season or "")
+
+        resolved_model_code = (
+            (virtual_model_code or "").strip()
+            or (str(season_meta["modelCode"]) if season_meta else "MODEL_VN_FEMALE_01")
+        )
+        model = VIRTUAL_STUDIO_MODELS_BY_CODE.get(resolved_model_code)
         if model is None:
             raise ValueError(
-                f"Unknown virtualModelCode '{virtual_model_code}'. "
+                f"Unknown virtualModelCode '{resolved_model_code}'. "
                 f"Allowed: {', '.join(VIRTUAL_STUDIO_MODELS_BY_CODE.keys())}"
             )
 
+        effective_prompt = (
+            (scene_prompt or "").strip()
+            or (
+                str(season_meta["scenePrompt"])
+                if season_meta
+                else "Warm Ivory Hanoi Atelier studio daylight, quiet luxury fashion editorial"
+            )
+        )
+
+        # Resolve garment bytes (data URL -> URL/catalog -> manifest)
         resolved_garment_url = garment_image_url.strip() if garment_image_url else None
+        if garment_bytes is None and garment_image_data_url:
+            raw_g = await self._fetch_bytes_from_source(garment_image_data_url)
+            if raw_g:
+                garment_bytes = await asyncio.to_thread(
+                    MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+                    raw_g,
+                )
         if garment_bytes is None:
+            if resolved_garment_url:
+                OutboundUrlAndSsrfGuard.validate_garment_source_url(
+                    resolved_garment_url,
+                    minio_endpoint_url=self.minio.endpoint_url,
+                    allowed_minio_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
+                    private_bucket=self.minio.private_bucket,
+                    allowed_relative_prefixes=("/images/",),
+                )
             garment_bytes, resolved_garment_url = await self._fetch_garment_bytes(
-                garment_image_url=garment_image_url,
+                garment_image_url=resolved_garment_url,
                 product_id=product_id,
                 variant_id=variant_id,
             )
 
-        portrait_bytes = await self._load_model_portrait_bytes(model)
-        cloth_type = _infer_cloth_type(product_name, scene_prompt)
-        lighting_preset = _infer_lighting_preset(model, scene_prompt)
+        # Resolve model portrait bytes (explicit override -> 6-season base lookbook -> virtual studio model)
+        portrait_bytes: bytes | None = None
+        if model_image_data_url:
+            raw_m = await self._fetch_bytes_from_source(model_image_data_url)
+            if raw_m:
+                portrait_bytes = await asyncio.to_thread(
+                    MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+                    raw_m,
+                )
+        elif model_image_url:
+            OutboundUrlAndSsrfGuard.validate_garment_source_url(
+                model_image_url.strip(),
+                minio_endpoint_url=self.minio.endpoint_url,
+                allowed_minio_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
+                private_bucket=self.minio.private_bucket,
+                allowed_relative_prefixes=("/images/",),
+            )
+            portrait_bytes = await self._fetch_bytes_from_source(model_image_url)
+
+        if portrait_bytes is None and season_meta and season_meta.get("portraitRelPath"):
+            season_portrait_path = (
+                STOREFRONT_PUBLIC_DIR / str(season_meta["portraitRelPath"])
+            ).resolve()
+            if season_portrait_path.is_file():
+                try:
+                    data = await asyncio.to_thread(season_portrait_path.read_bytes)
+                    if data and len(data) > 128:
+                        portrait_bytes = data
+                except Exception:
+                    portrait_bytes = None
+
+        if portrait_bytes is None:
+            portrait_bytes = await self._load_model_portrait_bytes(
+                model,
+                scene_prompt=effective_prompt,
+            )
+
+        if garment_category:
+            cat_up = garment_category.strip().upper()
+            if cat_up in ("OVERALL", "AO_DAI"):
+                cloth_type = "overall"
+            elif cat_up == "LOWER":
+                cloth_type = "lower"
+            elif cat_up == "OUTERWEAR":
+                cloth_type = "outerwear"
+            else:
+                cloth_type = "upper"
+        else:
+            cloth_type = _infer_cloth_type(product_name, effective_prompt)
+
+        resolved_lighting: Literal["morning", "atelier", "evening"] = (
+            lighting_preset
+            or (season_meta["lightingPreset"] if season_meta else None)
+            or _infer_lighting_preset(model, effective_prompt)
+        )
 
         webp_bytes: bytes | None = None
         out_width = LOOKBOOK_WIDTH
         out_height = LOOKBOOK_HEIGHT
         provider_used = "PILLOW_LAST_RESORT_FALLBACK"
-        provider_badge = get_provider_display_badge("SMART_POSE_WARP")
+        provider_badge = get_provider_display_badge("MOCK")
+        lora_loaded = False
+        lora_path: str | None = None
 
-        # Primary path: Real Multi-Tier AutoVTONProvider (FAL_CATVTON -> FASHN -> LAN GPU -> HF_GRADIO -> PhotometricInpaint/SmartPoseWarp)
+        # Primary path: Self-Hosted LocalGpuVtonProvider (:4019 + TryVibe LoRA) / CompositeVtonRouter
         if portrait_bytes is not None:
             try:
                 effective_garment_bytes = garment_bytes
@@ -762,13 +994,17 @@ class LookbookStudioService:
                     fallback_img = _build_fallback_garment(
                         512,
                         680,
-                        _infer_scene_darkness(model, scene_prompt),
+                        _infer_scene_darkness(model, effective_prompt),
                     )
                     g_buf = io.BytesIO()
                     fallback_img.save(g_buf, format="PNG")
                     effective_garment_bytes = g_buf.getvalue()
 
-                vton_timeout = 14.0 if self.fal_key else self.lookbook_vton_timeout_seconds
+                vton_timeout = (
+                    self.local_vton_timeout_seconds
+                    if (self.engine_strategy == "self_hosted" or self.local_vton_endpoint)
+                    else self.lookbook_vton_timeout_seconds
+                )
                 gen_req = TryOnGenerationRequest(
                     person_bytes=portrait_bytes,
                     garment_bytes=effective_garment_bytes,
@@ -780,7 +1016,7 @@ class LookbookStudioService:
                     ),
                     cloth_type=cloth_type,
                     garment_name=(product_name or product_id or "luxury garment").strip(),
-                    lighting_preset=lighting_preset,
+                    lighting_preset=resolved_lighting,
                     step_order=1,
                     total_steps=1,
                     timeout_seconds=vton_timeout,
@@ -800,20 +1036,22 @@ class LookbookStudioService:
                         getattr(gen_res, "provider_badge", None)
                         or get_provider_display_badge(provider_used)
                     )
+                    if provider_used == "SELF_HOSTED_CATVTON_LOCAL":
+                        lora_loaded, lora_path = await self._probe_worker_lora_status()
             except Exception as exc:
                 logger.warning(
-                    "All AutoVTONProvider tiers failed for lookbook (%s: %s); using PILLOW_LAST_RESORT_FALLBACK",
+                    "VTON synthesis failed for lookbook (%s: %s); using PILLOW_LAST_RESORT_FALLBACK",
                     exc.__class__.__name__,
                     str(exc)[:220],
                 )
                 webp_bytes = None
 
-        # Last-resort Pillow 2D fallback ONLY when every VTON tier failed or portrait missing
+        # Last-resort Pillow 2D fallback ONLY when VTON worker is offline or portrait missing
         if webp_bytes is None:
             webp_bytes = await asyncio.to_thread(
                 _render_editorial_lookbook_sync,
                 model=model,
-                scene_prompt=scene_prompt,
+                scene_prompt=effective_prompt,
                 garment_bytes=garment_bytes,
             )
             out_width = LOOKBOOK_WIDTH
@@ -835,35 +1073,27 @@ class LookbookStudioService:
         )
 
         result_url = f"{self.minio.endpoint_url}/{public_bucket}/{object_key}"
-
-        try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                verify_resp = await client.get(result_url)
-                if verify_resp.status_code != 200:
-                    logger.warning(
-                        "Public lookbook readability check returned HTTP %d for %s",
-                        verify_resp.status_code,
-                        result_url,
-                    )
-        except Exception as exc:
-            logger.warning(
-                "Public lookbook readability check skipped (%s)",
-                exc.__class__.__name__,
-            )
+        result_data_url = "data:image/webp;base64," + base64.b64encode(webp_bytes).decode("ascii")
+        latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
 
         return LookbookGenerateResult(
             lookbook_id=lookbook_id,
             product_id=product_id,
             variant_id=variant_id,
             virtual_model_code=model.code,
-            scene_prompt=scene_prompt,
+            scene_prompt=effective_prompt,
             bucket=public_bucket,
             object_key=object_key,
             result_url=result_url,
             provider_used=provider_used,
             provider_badge=provider_badge,
+            season_slug=normalized_season,
+            lora_loaded=lora_loaded,
+            lora_path=lora_path,
+            result_data_url=result_data_url,
             width=out_width,
             height=out_height,
+            latency_ms=latency_ms,
             status="NHAP_AI",
             auto_attach=False,
             auto_attach_as_tryon_garment=False,

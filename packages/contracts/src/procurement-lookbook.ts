@@ -1,4 +1,15 @@
 import { z } from 'zod';
+import {
+  InboundMode,
+  InboundModeSchema,
+  SupplierKycStatusSchema,
+  SupplierPaymentInstallmentDtoSchema,
+  SupplierPaymentTermCodeSchema,
+  SupplierPaymentTypeSchema,
+  SupplierSlaTierSchema,
+  SupplierTaxType,
+  SupplierTaxTypeSchema,
+} from './b2b-procurement';
 
 export const SupplierStatus = {
   ACTIVE: 'ACTIVE',
@@ -11,6 +22,22 @@ export const SupplierDtoSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   name: z.string().min(1),
+  supplierTaxType: SupplierTaxTypeSchema.optional(),
+  legalName: z.string().nullable().optional(),
+  taxCode: z.string().nullable().optional(),
+  zaloPhone: z.string().nullable().optional(),
+  kycStatus: SupplierKycStatusSchema.optional(),
+  bankBin: z.string().nullable().optional(),
+  bankName: z.string().nullable().optional(),
+  bankBranch: z.string().nullable().optional(),
+  bankAccountNo: z.string().nullable().optional(),
+  bankAccountHolder: z.string().nullable().optional(),
+  contractNo: z.string().nullable().optional(),
+  contractValidFrom: z.string().nullable().optional(),
+  contractValidUntil: z.string().nullable().optional(),
+  paymentTermCode: SupplierPaymentTermCodeSchema.optional(),
+  otifTargetPct: z.number().min(0).max(100).optional(),
+  slaTier: SupplierSlaTierSchema.optional(),
   contactName: z.string().nullable().optional(),
   contactEmail: z.string().email(),
   contactPhone: z.string().nullable().optional(),
@@ -27,6 +54,15 @@ export type SupplierDto = SupplierDTO;
 export const CreateSupplierDtoSchema = z.object({
   code: z.string().trim().min(2).max(64),
   name: z.string().trim().min(2).max(200),
+  supplierTaxType: SupplierTaxTypeSchema.default(SupplierTaxType.HOUSEHOLD_WORKSHOP),
+  legalName: z.string().trim().max(240).optional(),
+  taxCode: z.string().trim().max(32).optional(),
+  zaloPhone: z.string().trim().max(32).optional(),
+  bankBin: z.string().trim().max(16).optional(),
+  bankName: z.string().trim().max(160).optional(),
+  bankAccountNo: z.string().trim().max(64).optional(),
+  bankAccountHolder: z.string().trim().max(160).optional(),
+  paymentTermCode: SupplierPaymentTermCodeSchema.optional(),
   contactName: z.string().trim().max(140).optional(),
   contactEmail: z.string().trim().email(),
   contactPhone: z.string().trim().max(32).optional(),
@@ -45,24 +81,69 @@ export type UpdateSupplierDto = UpdateSupplierDTO;
 
 export const PurchaseOrderStatus = {
   NHAP_AI: 'NHAP_AI',
+  PO_DRAFT: 'PO_DRAFT',
+  PO_SENT_ZALO: 'PO_SENT_ZALO',
   CHO_NCC_XAC_NHAN: 'CHO_NCC_XAC_NHAN',
+  NEGOTIATING: 'NEGOTIATING',
+  PO_CONFIRMED: 'PO_CONFIRMED',
   NCC_DA_XAC_NHAN: 'NCC_DA_XAC_NHAN',
-  HOAN_TAT_MOT_PHAN: 'HOAN_TAT_MOT_PHAN',
-  HOAN_TAT: 'HOAN_TAT',
-  DA_HUY: 'DA_HUY',
-  CANCELLED: 'CANCELLED',
   SUPPLIER_REJECTED: 'SUPPLIER_REJECTED',
+  PARTIALLY_SHIPPED: 'PARTIALLY_SHIPPED',
+  IN_TRANSIT: 'IN_TRANSIT',
+  PARTIAL_GRN: 'PARTIAL_GRN',
+  HOAN_TAT_MOT_PHAN: 'HOAN_TAT_MOT_PHAN',
+  COMPLETED: 'COMPLETED',
+  HOAN_TAT: 'HOAN_TAT',
+  MATCHING_3WAY: 'MATCHING_3WAY',
+  AP_APPROVED: 'AP_APPROVED',
+  VARIANCE_HOLD: 'VARIANCE_HOLD',
+  CANCELLED: 'CANCELLED',
+  /** Legacy alias preserved for Stage 0-5 backward compatibility; normalized to CANCELLED in DB. */
+  DA_HUY: 'DA_HUY',
 } as const;
 export type PurchaseOrderStatus = (typeof PurchaseOrderStatus)[keyof typeof PurchaseOrderStatus];
+
+export const STAGE6_PURCHASE_ORDER_STATUSES = [
+  PurchaseOrderStatus.NHAP_AI,
+  PurchaseOrderStatus.PO_DRAFT,
+  PurchaseOrderStatus.PO_SENT_ZALO,
+  PurchaseOrderStatus.CHO_NCC_XAC_NHAN,
+  PurchaseOrderStatus.NEGOTIATING,
+  PurchaseOrderStatus.PO_CONFIRMED,
+  PurchaseOrderStatus.NCC_DA_XAC_NHAN,
+  PurchaseOrderStatus.SUPPLIER_REJECTED,
+  PurchaseOrderStatus.PARTIALLY_SHIPPED,
+  PurchaseOrderStatus.IN_TRANSIT,
+  PurchaseOrderStatus.PARTIAL_GRN,
+  PurchaseOrderStatus.HOAN_TAT_MOT_PHAN,
+  PurchaseOrderStatus.COMPLETED,
+  PurchaseOrderStatus.HOAN_TAT,
+  PurchaseOrderStatus.MATCHING_3WAY,
+  PurchaseOrderStatus.AP_APPROVED,
+  PurchaseOrderStatus.VARIANCE_HOLD,
+  PurchaseOrderStatus.CANCELLED,
+] as const;
+
 export const PurchaseOrderStatusSchema = z.enum([
   PurchaseOrderStatus.NHAP_AI,
+  PurchaseOrderStatus.PO_DRAFT,
+  PurchaseOrderStatus.PO_SENT_ZALO,
   PurchaseOrderStatus.CHO_NCC_XAC_NHAN,
+  PurchaseOrderStatus.NEGOTIATING,
+  PurchaseOrderStatus.PO_CONFIRMED,
   PurchaseOrderStatus.NCC_DA_XAC_NHAN,
-  PurchaseOrderStatus.HOAN_TAT_MOT_PHAN,
-  PurchaseOrderStatus.HOAN_TAT,
-  PurchaseOrderStatus.DA_HUY,
-  PurchaseOrderStatus.CANCELLED,
   PurchaseOrderStatus.SUPPLIER_REJECTED,
+  PurchaseOrderStatus.PARTIALLY_SHIPPED,
+  PurchaseOrderStatus.IN_TRANSIT,
+  PurchaseOrderStatus.PARTIAL_GRN,
+  PurchaseOrderStatus.HOAN_TAT_MOT_PHAN,
+  PurchaseOrderStatus.COMPLETED,
+  PurchaseOrderStatus.HOAN_TAT,
+  PurchaseOrderStatus.MATCHING_3WAY,
+  PurchaseOrderStatus.AP_APPROVED,
+  PurchaseOrderStatus.VARIANCE_HOLD,
+  PurchaseOrderStatus.CANCELLED,
+  PurchaseOrderStatus.DA_HUY,
 ]);
 
 export const PurchaseOrderCreatedSource = {
@@ -119,7 +200,15 @@ export const PurchaseOrderDtoSchema = z.object({
   supplierId: z.string().min(1),
   supplierCode: z.string().optional(),
   supplierName: z.string().optional(),
+  supplierTaxType: SupplierTaxTypeSchema.optional(),
   warehouseCode: z.string().min(1),
+  inboundMode: InboundModeSchema.default(InboundMode.PLANNED_PO).optional(),
+  rfqId: z.string().min(1).nullable().optional(),
+  revisionNo: z.number().int().positive().optional(),
+  paymentTermCode: SupplierPaymentTermCodeSchema.nullable().optional(),
+  depositPaidVnd: z.number().int().nonnegative().optional(),
+  carrierTrackingNote: z.string().nullable().optional(),
+  zaloConfirmProofUrl: z.string().nullable().optional(),
   status: PurchaseOrderStatusSchema,
   createdSource: PurchaseOrderCreatedSourceSchema,
   requiresHumanApproval: z.boolean(),
@@ -179,14 +268,22 @@ export const CreateGoodsReceiptItemDtoSchema = z.object({
   acceptedQty: z.number().int().nonnegative(),
   rejectedDefectQty: z.number().int().nonnegative(),
   batchCode: z.string().trim().min(1).max(64),
+  defectReasonCode: z.string().trim().max(80).nullable().optional(),
+  qcPhotos: z.array(z.string().min(1)).max(6).optional(),
 });
 export type CreateGoodsReceiptItemDTO = z.infer<typeof CreateGoodsReceiptItemDtoSchema>;
 export type CreateGoodsReceiptItemDto = CreateGoodsReceiptItemDTO;
 
 export const CreateGoodsReceiptDtoSchema = z.object({
   poId: z.string().min(1),
+  asnId: z.string().min(1).nullable().optional(),
   warehouseCode: z.string().min(1).default('WH_HN_CENTRAL'),
   note: z.string().max(500).optional(),
+  carrierReceiptPhotoUrl: z.string().max(500).nullable().optional(),
+  freightCostVnd: z.coerce.number().int().nonnegative().default(0),
+  importDutyVnd: z.coerce.number().int().nonnegative().default(0),
+  packagingCostVnd: z.coerce.number().int().nonnegative().default(0),
+  otherLandedCostVnd: z.coerce.number().int().nonnegative().default(0),
   items: z.array(CreateGoodsReceiptItemDtoSchema).min(1).max(100),
 });
 export type CreateGoodsReceiptDTO = z.infer<typeof CreateGoodsReceiptDtoSchema>;
@@ -197,12 +294,19 @@ export const GoodsReceiptDtoSchema = z.object({
   grnNumber: z.string().min(1),
   poId: z.string().min(1),
   poNumber: z.string().optional(),
+  asnId: z.string().min(1).nullable().optional(),
   supplierId: z.string().min(1),
   warehouseCode: z.string().min(1),
   receivedByUserId: z.string().nullable(),
   note: z.string().nullable(),
+  carrierReceiptPhotoUrl: z.string().nullable().optional(),
   totalAcceptedQty: z.number().int().nonnegative(),
   totalRejectedQty: z.number().int().nonnegative(),
+  /** Layer 5 Redacted when caller lacks cost-price permission. */
+  freightCostVnd: z.number().int().nonnegative().optional(),
+  importDutyVnd: z.number().int().nonnegative().optional(),
+  packagingCostVnd: z.number().int().nonnegative().optional(),
+  otherLandedCostVnd: z.number().int().nonnegative().optional(),
   payableId: z.string().nullable(),
   payableAmountVnd: z.number().int().nonnegative().optional(),
   items: z.array(CreateGoodsReceiptItemDtoSchema),
@@ -213,23 +317,48 @@ export type GoodsReceiptDto = GoodsReceiptDTO;
 
 export const SupplierPayableStatus = {
   UNPAID: 'UNPAID',
+  PENDING_RECONCILE: 'PENDING_RECONCILE',
+  PENDING_MATCH: 'PENDING_MATCH',
+  AP_APPROVED: 'AP_APPROVED',
+  APPROVED: 'APPROVED',
+  VARIANCE_HOLD: 'VARIANCE_HOLD',
+  PARTIALLY_PAID: 'PARTIALLY_PAID',
+  OVERDUE: 'OVERDUE',
+  DISPUTED: 'DISPUTED',
   PAID: 'PAID',
 } as const;
 export type SupplierPayableStatus =
   (typeof SupplierPayableStatus)[keyof typeof SupplierPayableStatus];
 export const SupplierPayableStatusSchema = z.enum([
   SupplierPayableStatus.UNPAID,
+  SupplierPayableStatus.PENDING_RECONCILE,
+  SupplierPayableStatus.PENDING_MATCH,
+  SupplierPayableStatus.AP_APPROVED,
+  SupplierPayableStatus.APPROVED,
+  SupplierPayableStatus.VARIANCE_HOLD,
+  SupplierPayableStatus.PARTIALLY_PAID,
+  SupplierPayableStatus.OVERDUE,
+  SupplierPayableStatus.DISPUTED,
   SupplierPayableStatus.PAID,
 ]);
 
 export const SupplierPayableDtoSchema = z.object({
   id: z.string().min(1),
   supplierId: z.string().min(1),
+  supplierTaxType: SupplierTaxTypeSchema.optional(),
   grnId: z.string().min(1),
   poId: z.string().min(1).nullable().optional(),
   poNumber: z.string().nullable().optional(),
   grnNumber: z.string().nullable().optional(),
+  invoiceId: z.string().min(1).nullable().optional(),
   amountPayableVnd: z.number().int().nonnegative(),
+  /** Layer 5 Redacted for non-cost Admin/Storefront roles; allowed for owning Partner. */
+  depositDeductedVnd: z.number().int().nonnegative().optional(),
+  /** Layer 5 Redacted for non-cost Admin/Storefront roles; allowed for owning Partner. */
+  debitOffsetVnd: z.number().int().nonnegative().optional(),
+  paidAmountVnd: z.number().int().nonnegative().optional(),
+  /** Layer 5 Redacted for non-cost Admin/Storefront roles; allowed for owning Partner. */
+  balanceDueVnd: z.number().int().nonnegative().optional(),
   status: SupplierPayableStatusSchema,
   dueDate: z.string(),
   bankReference: z.string().nullable().optional(),
@@ -237,6 +366,7 @@ export const SupplierPayableDtoSchema = z.object({
   paidAt: z.string().nullable().optional(),
   paidBy: z.string().nullable().optional(),
   settlementNote: z.string().nullable().optional(),
+  installments: z.array(SupplierPaymentInstallmentDtoSchema).optional(),
   createdAt: z.string(),
 });
 export type SupplierPayableDTO = z.infer<typeof SupplierPayableDtoSchema>;
@@ -244,6 +374,8 @@ export type SupplierPayableDto = SupplierPayableDTO;
 
 export const MarkPayablePaidDtoSchema = z.object({
   bankReference: z.string().trim().min(2).max(140),
+  paymentType: SupplierPaymentTypeSchema.optional(),
+  paymentAdviceUrl: z.string().max(500).nullable().optional(),
   paidAt: z.string().trim().optional(),
   note: z.string().max(500).optional(),
   actorId: z.string().trim().optional(),

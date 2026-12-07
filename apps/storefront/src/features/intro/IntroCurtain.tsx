@@ -144,12 +144,20 @@ export function IntroCurtain({ intro }: IntroCurtainProps) {
           '<',
         );
     },
-    { scope: curtainRef, dependencies: [visible, reducedMotion, finishIntro] },
+    {
+      scope: curtainRef,
+      dependencies: [visible, reducedMotion, finishIntro],
+      revertOnUpdate: true,
+    },
   );
 
   if (!visible || pathname !== '/') {
     return null;
   }
+
+  const safeTagline = /may\s*đo|xưởng\s*may|nhà\s*mốt/i.test(intro.tagline)
+    ? 'Thời trang may sẵn cao cấp · Hà Nội'
+    : intro.tagline;
 
   return (
     <div
@@ -166,7 +174,7 @@ export function IntroCurtain({ intro }: IntroCurtainProps) {
         <i>{intro.monogramAmp}</i>
         <span>{intro.monogramRight}</span>
       </div>
-      <p className="intro__line">{intro.tagline}</p>
+      <p className="intro__line">{safeTagline}</p>
 
       <button
         type="button"

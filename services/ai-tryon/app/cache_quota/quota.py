@@ -146,19 +146,28 @@ def format_garment_variant_pair(garment: dict[str, Any]) -> str:
     return ":".join(parts)
 
 
+# Pipeline fidelity epoch included in Stage 2 SHA-256 digests so pre-P0 blurry/bodysuit
+# cache entries on external/persistent Redis instances can never be served as cache hits.
+TRYON_V2_CACHE_PIPELINE_EPOCH = "p0_v3"
+
+
 def compute_v2_cache_key(
     *,
     person_frame_sha256: str,
     garments: list[dict[str, Any]],
     lighting_preset: str = "atelier",
+    owner_key: str | None = None,
 ) -> str:
     """
     Compute exact Stage 2 Redis cache key:
-      tryon:v2:<sha256(personFrameSha256 + "|" + orderedVariantPairs + "|" + lightingPreset)>
+      tryon:v2:<sha256(epoch + "|" + ownerScope + personFrameSha256 + "|" + orderedVariantPairs + "|" + lightingPreset)>
     """
     ordered = sort_garments_physically(garments)
     ordered_variant_pairs = ",".join(format_garment_variant_pair(g) for g in ordered)
+    owner_prefix = f"{owner_key.strip().lower()}|" if owner_key and owner_key.strip() else ""
     canonical = (
+        f"{TRYON_V2_CACHE_PIPELINE_EPOCH}|"
+        f"{owner_prefix}"
         f"{person_frame_sha256.strip().lower()}|"
         f"{ordered_variant_pairs}|"
         f"{(lighting_preset or 'atelier').strip().lower()}"
@@ -176,6 +185,7 @@ def compute_v2_step1_cache_key(
     """Intermediate Step 1 cache key for OUTFIT mode so switching Bottom skips Step 1."""
     step1_pair = format_garment_variant_pair(step1_garment)
     canonical = (
+        f"{TRYON_V2_CACHE_PIPELINE_EPOCH}|"
         f"{person_frame_sha256.strip().lower()}|"
         f"{step1_pair}|"
         f"{(lighting_preset or 'atelier').strip().lower()}"
@@ -194,13 +204,20 @@ def compute_session_cache_hash(
     lower_variant_id: str | None = None,
     one_piece_product_id: str | None = None,
     one_piece_variant_id: str | None = None,
+    outerwear_product_id: str | None = None,
+    outerwear_variant_id: str | None = None,
+    owner_key: str | None = None,
 ) -> str:
-    """Compute exact Phase 4 deterministic SHA-256 cache hash for a try-on session."""
+    """Compute exact Phase 4 deterministic SHA-256 cache hash for a try-on session (owner-scoped)."""
     canonical = (
-        f"{sha256_hash}:{mode}:{upper_product_id or ''}:{upper_variant_id or ''}:"
+        f"{sha256_hash.strip().lower()}:{mode}:{upper_product_id or ''}:{upper_variant_id or ''}:"
         f"{lower_product_id or ''}:{lower_variant_id or ''}:"
         f"{one_piece_product_id or ''}:{one_piece_variant_id or ''}"
     )
+    if outerwear_product_id or outerwear_variant_id:
+        canonical = f"{canonical}:{outerwear_product_id or ''}:{outerwear_variant_id or ''}"
+    if owner_key and owner_key.strip():
+        canonical = f"{owner_key.strip().lower()}|{canonical}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -235,6 +252,7 @@ class TryOnCacheQuota:
     CACHE_V2_STEP1_PREFIX = "tryon:v2:step1"
     LEGACY_CACHE_PREFIX = "atelier:tryon:cache"
     QUOTA_PREFIX = "tryon:quota"
+    STREAM_QUOTA_PREFIX = "tryon:stream:quota"
     JOB_STATE_PREFIX = "tryon:job"
     CANCELLED_PREFIX = "tryon:cancelled"
     REFUND_GUARD_PREFIX = "tryon:refunded"
@@ -260,6 +278,7 @@ class TryOnCacheQuota:
         self._redis_client: Any | None = None
         self._memory_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_quota: dict[str, int] = {}
+        self._memory_stream_quota: dict[str, int] = {}
         self._memory_jobs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_cancelled: dict[str, float] = {}
         self._memory_refunded: dict[str, float] = {}
@@ -405,6 +424,27 @@ class TryOnCacheQuota:
             except Exception:
                 return False
         return True
+
+    async def flush_stale_v2_cache(self, *, pattern: str = "tryon:v2:*") -> int:
+        """Delete ONLY `tryon:v2:*` cache keys (never flushes quotas, sessions, DB, or MinIO)."""
+        prefix = pattern.rstrip("*")
+        removed_mem = [k for k in list(self._memory_cache.keys()) if k.startswith(prefix)]
+        for k in removed_mem:
+            self._memory_cache.pop(k, None)
+        deleted_count = len(removed_mem)
+
+        client = await self._get_redis()
+        if client is not None:
+            try:
+                redis_keys: list[str] = []
+                async for k in client.scan_iter(match=pattern, count=500):
+                    redis_keys.append(str(k))
+                if redis_keys:
+                    deleted_redis = await client.delete(*redis_keys)
+                    deleted_count += int(deleted_redis or 0)
+            except Exception:
+                pass
+        return deleted_count
 
     def _limits_and_keys(
         self,
@@ -772,6 +812,64 @@ class TryOnCacheQuota:
             ip_address=client_ip,
             loyalty_tier=loyalty_tier,
         )
+
+    @classmethod
+    def build_stream_quota_key(cls, owner_key: str, now: datetime | None = None) -> str:
+        day_stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d")
+        clean_owner = (owner_key or "ip:127.0.0.1").strip()
+        return f"{cls.STREAM_QUOTA_PREFIX}:{clean_owner}:{day_stamp}"
+
+    async def consume_stream_daily_quota(
+        self,
+        *,
+        owner_key: str,
+        daily_limit: int = 12,
+    ) -> tuple[bool, int, int]:
+        """
+        Enforce Free-Credit Saver daily cap (`TRYON_STREAM_DAILY_LIMIT`) for Live Video sessions.
+        Returns `(allowed, used_today, remaining)`.
+        """
+        limit = max(1, int(daily_limit))
+        key = self.build_stream_quota_key(owner_key)
+        client = await self._get_redis()
+        if client is not None:
+            try:
+                cur_raw = await client.get(key)
+                cur = int(cur_raw) if cur_raw else 0
+                if cur >= limit:
+                    return False, cur, 0
+                new_val = int(await client.incr(key))
+                if new_val == 1:
+                    await client.expire(key, 86400)
+                if new_val > limit:
+                    await client.decr(key)
+                    return False, limit, 0
+                return True, new_val, max(0, limit - new_val)
+            except Exception:
+                pass
+
+        cur_mem = self._memory_stream_quota.get(key, 0)
+        if cur_mem >= limit:
+            return False, cur_mem, 0
+        new_mem = cur_mem + 1
+        self._memory_stream_quota[key] = new_mem
+        return True, new_mem, max(0, limit - new_mem)
+
+    async def refund_stream_daily_quota(self, *, owner_key: str) -> None:
+        """Refund 1 live stream session unit if Decart token mint fails upstream."""
+        key = self.build_stream_quota_key(owner_key)
+        client = await self._get_redis()
+        if client is not None:
+            try:
+                cur_raw = await client.get(key)
+                cur = int(cur_raw) if cur_raw else 0
+                if cur > 0:
+                    await client.set(key, str(max(0, cur - 1)), keepttl=True)
+                return
+            except Exception:
+                pass
+        if key in self._memory_stream_quota:
+            self._memory_stream_quota[key] = max(0, self._memory_stream_quota[key] - 1)
 
     async def consume_quota(
         self,

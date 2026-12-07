@@ -367,6 +367,8 @@ function RackScene({
 
   // 3. Build Extended Horizontal Brass Rail, Sculpted 3D Hangers, Wall Shadows & 118 Spark Particles
   useEffect(() => {
+    const textureCache = textureCacheRef.current;
+    const loadedUrls = loadedUrlsRef.current;
     sceneDisposedRef.current = false;
     const rootGroup = new THREE.Group();
     const rackGroup = new THREE.Group();
@@ -658,11 +660,11 @@ function RackScene({
         }
       });
 
-      for (const texture of textureCacheRef.current.values()) {
+      for (const texture of textureCache.values()) {
         texture.dispose();
       }
-      textureCacheRef.current.clear();
-      loadedUrlsRef.current.clear();
+      textureCache.clear();
+      loadedUrls.clear();
 
       if (transparentTexRef.current) {
         transparentTexRef.current.dispose();

@@ -15,6 +15,7 @@ import {
 } from '@atelier/observability';
 import { AppModule } from './app.module';
 import { loadBffConfig } from './config/env';
+import { createSecurityHeadersMiddleware } from './security/security-headers.middleware';
 
 async function bootstrap(): Promise<void> {
   const config = loadBffConfig();
@@ -32,15 +33,18 @@ async function bootstrap(): Promise<void> {
     bodyParser: false,
   });
 
+  app.disable('x-powered-by');
+  app.use(createSecurityHeadersMiddleware(config.nodeEnv));
+
   app.useBodyParser('json', {
-    limit: '15mb',
+    limit: '30mb',
     verify: (req: IncomingMessage, _res: ServerResponse, buf: Buffer) => {
       (req as IncomingMessage & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
     },
   });
   app.useBodyParser('urlencoded', {
     extended: true,
-    limit: '15mb',
+    limit: '30mb',
     verify: (req: IncomingMessage, _res: ServerResponse, buf: Buffer) => {
       (req as IncomingMessage & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
     },
@@ -50,7 +54,9 @@ async function bootstrap(): Promise<void> {
   app.use(createPrometheusHttpMiddleware('bff', metricsRegistry));
 
   const allowedOriginSet = new Set(
-    config.corsAllowedOrigins.map((origin) => origin.trim().replace(/\/+$/, '')),
+    config.corsAllowedOrigins
+      .map((origin) => origin.trim().replace(/\/+$/, ''))
+      .filter((origin) => origin.length > 0 && origin !== '*'),
   );
 
   app.enableCors({
@@ -77,7 +83,7 @@ async function bootstrap(): Promise<void> {
       HTTP_HEADERS.IDEMPOTENCY_KEY,
       HTTP_HEADERS.CSRF_TOKEN,
       HTTP_HEADERS.GUEST_SESSION_ID,
-      'x-load-test-bypass',
+      ...(config.nodeEnv !== 'production' ? ['x-load-test-bypass'] : []),
     ],
     exposedHeaders: [
       HTTP_HEADERS.CORRELATION_ID,

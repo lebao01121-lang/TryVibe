@@ -10,41 +10,25 @@ export const OCCASION_MACRO_KEYS = [
 
 export type OccasionMacroKey = (typeof OCCASION_MACRO_KEYS)[number];
 
-/**
- * Deterministic fabric macro detail mapping for every curated Atelier product.
- * Mirrors static WebP files under `apps/storefront/public/occasion-macro/<key>.webp`
- * and MinIO `seed/occasion-macro-<key>.webp`.
- */
 export const OCCASION_MACRO_BY_PRODUCT_SLUG: Readonly<
   Record<string, OccasionMacroKey>
 > = {
-  // Silk shirts (pearl-button ivory Bảo Lộc silk cuff macro)
   'ao-so-mi-lua-to-tam-tam-xuan': 'silk-pearl-cuff',
   'ao-so-mi-lua-to-tam-bao-loc': 'silk-pearl-cuff',
-
-  // Pleated silk & bias-cut skirts
   'chan-vay-xep-ly-midi-cap-cao': 'pleated-silk',
   'chan-vay-lua-vat-cheo': 'pleated-silk',
-
-  // Cashmere, Merino & knitwear
   'ao-cardigan-len-merino-khuy-sung': 'cashmere-knit',
   'ao-len-cashmere-co-lo': 'cashmere-knit',
   'ao-polo-det-kim-bong-ai-cap': 'cashmere-knit',
-
-  // Organic linen blazers, culottes, resort dresses & cotton gabardine trenches
   'ao-blazer-linen-dang-suong': 'organic-linen',
   'quan-culottes-linen-huu-co': 'organic-linen',
   'dam-midi-linen-phoi-dai': 'organic-linen',
   'ao-khoac-trench-gabardine-co-dien': 'organic-linen',
   'trench-coat-kaki-co-dien': 'organic-linen',
-
-  // Woven Donegal tweed & tailored wool
   'ao-khoac-tweed-det-thu-cong': 'artisan-tweed',
   'ao-khoac-tweed-nut-dong': 'artisan-tweed',
   'quan-tay-ong-suong-xep-ly-doi': 'artisan-tweed',
   'quan-ong-suong-wool-blend': 'artisan-tweed',
-
-  // Luminous silk satin & organza (evening, bridal, resort)
   'dam-du-tiec-lua-satin-co-do': 'silk-satin-crimson',
   'ao-kieu-lua-organza-phoi-no': 'silk-satin-champagne',
   'dam-midi-co-vuong-chiet-eo': 'silk-satin-champagne',
@@ -94,9 +78,8 @@ export function resolveOccasionMacroKey(
 }
 
 export function resolveOccasionMacroImageUrl(
-  slug: string,
-  fabricComposition?: string | null,
-): string {
-  const key = resolveOccasionMacroKey(slug, fabricComposition);
-  return `/occasion-macro/${key}.webp`;
+  _slug: string,
+  _fabricComposition?: string | null,
+): string | null {
+  return null;
 }

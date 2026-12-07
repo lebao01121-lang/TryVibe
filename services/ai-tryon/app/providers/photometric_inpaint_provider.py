@@ -7,6 +7,7 @@ import importlib.util
 import io
 import logging
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from PIL import Image, ImageOps
 from scipy import ndimage
 from scipy.interpolate import RBFInterpolator
 
-from app.config import bootstrap_d_drive_environment
+from app.config import REPO_ROOT, bootstrap_d_drive_environment
 from app.preprocessing.normalizer import normalize_user_portrait_3x4
 from app.providers.base import (
     DEFAULT_POSE_TOO_CLOSE_MESSAGE,
@@ -639,15 +640,62 @@ def _clean_inner_collar_cavity(
     return out, True
 
 
+_DELICATE_SHEER_OR_PATTERNED_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"organza|voan|ren|lace|sheer|chiffon|mesh|tulle|"
+    r"phối\s+nơ|phoi\s+no|thắt\s+nơ|cổ\s+nơ|bow|"
+    r"họa\s+tiết|hoa\s+tiet|hoa|kẻ|ke\s+soc|ke\s+caro|caro|"
+    r"plaid|floral|striped|stripes|tweed"
+    r")(?!\w)",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+
+def _should_skip_variant_recoloring(
+    *,
+    garment_name: str = "",
+    garment_prompt: str = "",
+    garment_category: str | None = None,
+) -> bool:
+    """
+    Skip naive flat RGB bodice recoloring for sheer, delicate, bow-accented, or multi-tone
+    patterned garments (`organza`, `voan`, `ren`, `lace`, `sheer`, `chiffon`, `mesh`, `phối nơ`,
+    `họa tiết`, `hoa`, `kẻ`, `plaid`, `floral`, `striped`, `tweed`) so translucent studio
+    highlights, lace weaves, and multi-yarn patterns are never washed into flat skin-putty.
+    """
+    combined = " ".join(
+        part
+        for part in (garment_name or "", garment_prompt or "", garment_category or "")
+        if part
+    )
+    if not combined.strip():
+        return False
+    normalized = re.sub(r"[\-_/.]+", " ", combined)
+    return bool(_DELICATE_SHEER_OR_PATTERNED_RE.search(normalized))
+
+
 def _apply_variant_color_recoloring(
     rgba_arr: np.ndarray,
     bodice: dict[str, float],
     target_hex: str | None,
+    *,
+    garment_name: str = "",
+    garment_prompt: str = "",
+    garment_category: str | None = None,
 ) -> np.ndarray:
     """
     Luminance-preserving knit/silk/wool variant color transformation.
-    When `target_hex` closely matches source photography (delta < 32), leaves photo untouched.
+    When `target_hex` closely matches source photography (delta < 32) OR when the garment
+    is sheer/delicate/patterned (`organza`, `lace`, `tweed`, `floral`, `plaid`, etc.),
+    leaves authentic studio garment photography 100% untouched.
     """
+    if _should_skip_variant_recoloring(
+        garment_name=garment_name,
+        garment_prompt=garment_prompt,
+        garment_category=garment_category,
+    ):
+        return rgba_arr
+
     tgt_rgb = _parse_hex_rgb(target_hex)
     if tgt_rgb is None or bodice["sample_count"] < 40:
         return rgba_arr
@@ -821,6 +869,9 @@ def prepare_clean_garment_rgba(
     *,
     cloth_type: str = "upper",
     color_hex: str | None = None,
+    garment_name: str = "",
+    garment_prompt: str = "",
+    garment_category: str | None = None,
 ) -> PreparedGarmentData:
     """
     Full garment preparation shared across ALL 4 VTON tiers:
@@ -828,12 +879,19 @@ def prepare_clean_garment_rgba(
       2. Strip studio background (fast floodfill -> rembg neural fallback if needed)
       3. Decontaminate pale edge halos
       4. Surgical inner-collar mannequin cavity & back-lining removal
-      5. Luminance-preserving variant swatch recoloring (if `color_hex` differs from base photo)
+      5. Luminance-preserving variant swatch recoloring (if `color_hex` differs from base photo
+         and garment is NOT sheer/organza/lace/patterned)
       6. Tight-crop, anatomical anchor extraction, and RGB edge-bleeding
     """
     ct = normalize_cloth_type(cloth_type)
+    skip_recolor = _should_skip_variant_recoloring(
+        garment_name=garment_name,
+        garment_prompt=garment_prompt,
+        garment_category=garment_category,
+    )
+    eff_hex = "" if skip_recolor else (color_hex or "").strip().lower()
     g_hash = hashlib.sha256(garment_bytes).hexdigest()[:24]
-    g_cache_key = f"{g_hash}|{ct}|{(color_hex or '').strip().lower()}"
+    g_cache_key = f"{g_hash}|{ct}|{eff_hex}"
     cached = _lru_get(_GARMENT_PREP_CACHE, g_cache_key)
     if cached is not None:
         return cached
@@ -891,7 +949,14 @@ def prepare_clean_garment_rgba(
     bodice = _measure_bodice_stats(arr, bbox)
 
     arr, clean_collar_applied = _clean_inner_collar_cavity(arr, bbox, bodice, ct)
-    arr = _apply_variant_color_recoloring(arr, bodice, color_hex)
+    arr = _apply_variant_color_recoloring(
+        arr,
+        bodice,
+        color_hex,
+        garment_name=garment_name,
+        garment_prompt=garment_prompt,
+        garment_category=garment_category,
+    )
 
     # Recompute tight bounding box after collar cleaning with 2% safety pad
     fg2 = arr[:, :, 3] >= 24
@@ -928,19 +993,26 @@ def composite_garment_studio_white(
     cloth_type: str = "upper",
     color_hex: str | None = None,
     output_format: str = "PNG",
+    garment_name: str = "",
+    garment_prompt: str = "",
+    garment_category: str | None = None,
 ) -> tuple[bytes, bool]:
     """
-    Prepare a collar-cleaned, variant-recolored garment composited on crisp 768x1024 #FAFAFA
-    studio white — ideal input for Diffusion VTON tiers (Fal, Fashn, HF ZeroGPU, Local GPU).
+    Prepare a collar-cleaned, variant-recolored garment composited on pure 768x1024 #FFFFFF
+    studio white with tight ~4-5% margin (716x968) — ideal input for Diffusion VTON tiers
+    (Local GPU CatVTON, Fal, Fashn, HF ZeroGPU).
     """
     prepared = prepare_clean_garment_rgba(
         garment_bytes,
         cloth_type=cloth_type,
         color_hex=color_hex,
+        garment_name=garment_name,
+        garment_prompt=garment_prompt,
+        garment_category=garment_category,
     )
     garment_im = Image.fromarray(prepared.rgba, mode="RGBA")
-    fitted = ImageOps.contain(garment_im, (680, 920), method=Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), (250, 250, 250, 255))
+    fitted = ImageOps.contain(garment_im, (716, 968), method=Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), (255, 255, 255, 255))
     canvas.paste(
         fitted,
         ((CANVAS_W - fitted.width) // 2, (CANVAS_H - fitted.height) // 2),
@@ -982,21 +1054,58 @@ async def resolve_bytes_or_url(
     if raw_bytes:
         return raw_bytes
     if url:
+        from app.security.vton_security_shield import (
+            MAX_IMAGE_BYTES,
+            InvalidImageMagicBytesError,
+            OutboundUrlAndSsrfGuard,
+            SsrfUrlBlockedError,
+        )
+
         cleaned = url.strip()
-        if cleaned.startswith("data:"):
+        lower = cleaned.lower()
+        if lower.startswith("data:"):
             import base64
 
             _, _, b64_part = cleaned.partition(",")
-            return base64.b64decode(b64_part)
-        if cleaned.startswith("http://") or cleaned.startswith("https://"):
-            fetch_url = cleaned.replace("http://localhost:", "http://127.0.0.1:")
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                resp = await client.get(fetch_url)
-                resp.raise_for_status()
-                return resp.content
-        p = Path(cleaned)
-        if p.is_file():
-            return p.read_bytes()
+            decoded = base64.b64decode(b64_part)
+            if len(decoded) > MAX_IMAGE_BYTES:
+                raise InvalidImageMagicBytesError(
+                    f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
+                )
+            return decoded
+        if lower.startswith("minio://"):
+            # Lock minio:// strictly to public/garment buckets (raises HTTP 403 on private bucket)
+            OutboundUrlAndSsrfGuard.validate_minio_garment_uri(cleaned)
+            raise RuntimeError("Direct minio:// URI must be resolved via MinIO storage client.")
+        if lower.startswith("http://") or lower.startswith("https://"):
+            return await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
+                cleaned,
+                allow_configured_minio=True,
+                max_bytes=MAX_IMAGE_BYTES,
+                timeout_seconds=timeout_seconds,
+                max_redirects=0,
+            )
+        # Allow ONLY safe relative web paths inside `apps/storefront/public/images/` (ZERO arbitrary LFI!)
+        if cleaned.startswith("/"):
+            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
+                cleaned,
+                allowed_prefixes=("/images/",),
+            )
+            storefront_public_dir = (REPO_ROOT / "apps" / "storefront" / "public").resolve()
+            storefront_images_dir = (storefront_public_dir / "images").resolve()
+            candidate = (storefront_public_dir / safe_rel.lstrip("/")).resolve()
+            if not candidate.is_relative_to(storefront_images_dir):
+                raise SsrfUrlBlockedError(
+                    f"Blocked path traversal outside storefront images directory: '{cleaned}'.",
+                    details={"path": cleaned},
+                )
+            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
+                return candidate.read_bytes()
+            raise RuntimeError(f"Storefront image asset not found: '{safe_rel}'.")
+        raise SsrfUrlBlockedError(
+            f"Blocked untrusted local filesystem path or unsupported URL '{cleaned}'.",
+            details={"url": cleaned},
+        )
     raise RuntimeError("Missing required image bytes or reachable URL.")
 
 
@@ -1208,31 +1317,51 @@ def _extract_client_landmarks(
     h: int,
 ) -> dict[str, tuple[float, float, float]]:
     """
-    Parse EITHER MediaPipe 33-point `list[dict]` (Stage 1/2 Storefront)
+    Parse MediaPipe 33-point `list[dict]`, sparse indexed `list[{"index"|"id": ...}]`,
     OR legacy dict `{nose, leftShoulder, rightShoulder, leftHip, rightHip, ...}`.
     """
     parsed: dict[str, tuple[float, float, float]] = {}
-    if isinstance(pose_landmarks, list) and len(pose_landmarks) >= 13:
-        idx_map = {
-            "nose": 0,
-            "left_ear": 7,
-            "right_ear": 8,
-            "mouth_left": 9,
-            "mouth_right": 10,
-            "left_shoulder": 11,
-            "right_shoulder": 12,
-            "left_elbow": 13,
-            "right_elbow": 14,
-            "left_wrist": 15,
-            "right_wrist": 16,
-            "left_hip": 23,
-            "right_hip": 24,
-        }
-        for name, idx in idx_map.items():
-            if idx < len(pose_landmarks):
-                pt = _parse_single_point(pose_landmarks[idx], w, h)
-                if pt is not None and pt[2] >= 0.25 and 4.0 < pt[0] < w - 4.0 and 4.0 < pt[1] < h - 4.0:
-                    parsed[name] = pt
+    idx_map = {
+        "nose": 0,
+        "left_ear": 7,
+        "right_ear": 8,
+        "mouth_left": 9,
+        "mouth_right": 10,
+        "left_shoulder": 11,
+        "right_shoulder": 12,
+        "left_elbow": 13,
+        "right_elbow": 14,
+        "left_wrist": 15,
+        "right_wrist": 16,
+        "left_hip": 23,
+        "right_hip": 24,
+        "left_knee": 25,
+        "right_knee": 26,
+        "left_ankle": 27,
+        "right_ankle": 28,
+    }
+    if isinstance(pose_landmarks, list) and pose_landmarks:
+        by_index: dict[int, dict[str, Any]] = {}
+        has_explicit_index = False
+        for pos, item in enumerate(pose_landmarks):
+            if not isinstance(item, dict):
+                continue
+            raw_idx = item.get("index", item.get("id"))
+            if raw_idx is not None:
+                try:
+                    by_index[int(raw_idx)] = item
+                    has_explicit_index = True
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            by_index[pos] = item
+        if has_explicit_index or len(pose_landmarks) >= 13:
+            for name, idx in idx_map.items():
+                raw_item = by_index.get(idx)
+                if raw_item is not None:
+                    pt = _parse_single_point(raw_item, w, h)
+                    if pt is not None and pt[2] >= 0.25 and 4.0 < pt[0] < w - 4.0 and 4.0 < pt[1] < h - 4.0:
+                        parsed[name] = pt
     elif isinstance(pose_landmarks, dict):
         dict_map = {
             "nose": "nose",
@@ -1244,6 +1373,10 @@ def _extract_client_landmarks(
             "right_wrist": "rightWrist",
             "left_hip": "leftHip",
             "right_hip": "rightHip",
+            "left_knee": "leftKnee",
+            "right_knee": "rightKnee",
+            "left_ankle": "leftAnkle",
+            "right_ankle": "rightAnkle",
         }
         for target, src_key in dict_map.items():
             pt = _parse_single_point(pose_landmarks.get(src_key), w, h)
@@ -2365,6 +2498,7 @@ def _render_photometric_inpaint_sync(
         garment_bytes,
         cloth_type=cloth_type,
         color_hex=color_hex,
+        garment_name=garment_name,
     )
     warped_rgb, alpha_f, front_collar_rim_y, high_neck, rect = _compute_garment_placement_and_tps(
         prepared,

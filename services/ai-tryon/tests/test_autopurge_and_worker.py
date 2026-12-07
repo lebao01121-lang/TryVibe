@@ -12,6 +12,7 @@ import pytest
 from app.cache_quota.quota import TryOnCacheQuota, compute_v2_step1_cache_key
 from app.db.database import TryOnDatabase
 from app.db.models import TempUserImage, TryOnJob, TryOnResult, TryOnSession, utcnow
+from app.security.vton_security_shield import ForbiddenMinioBucketError
 from app.tasks.auto_purge import TryOnAutoPurgeTask
 from app.workers.consumer import (
     RETRY_TIERS_MS,
@@ -538,7 +539,11 @@ class TestRabbitMqTopologyAndWorker:
         )
         assert p_miss["cacheHit"] is False and p_hit["cacheHit"] is True
         assert worker._pick_best_garment_url({"primaryImageUrl": "http://a"}, {"tryonFlatUrl": "http://b"}) == "http://b"
-        assert await worker._fetch_url_or_minio_bytes("minio://atelier-private-tryon/uploads/p-ok.png") == portrait_b
+        fake_minio.seed_object("flat-lay/top.png", garment_b, bucket="atelier-garments", content_type="image/png")
+        assert await worker._fetch_url_or_minio_bytes("minio://atelier-garments/flat-lay/top.png") == garment_b
+        with pytest.raises(ForbiddenMinioBucketError) as priv_err:
+            await worker._fetch_url_or_minio_bytes("minio://atelier-private-tryon/uploads/p-ok.png")
+        assert priv_err.value.status_code == 403
 
         # Legacy route_failure & fallback in-memory worker start/stop
         fake_ch = MagicMock()

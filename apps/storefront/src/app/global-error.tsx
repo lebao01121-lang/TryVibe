@@ -139,7 +139,7 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
                 margin: 0,
               }}
             >
-              TryVibe · Fashion Atelier
+              TryVibe · Fashion Store
             </p>
 
             <h1
@@ -168,8 +168,7 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
               }}
             >
               Một chi tiết hiển thị vừa gặp sự cố ngoài dự kiến. Bạn có thể tải
-              lại trang ngay lập tức hoặc quay về phòng trưng bày chính của nhà
-              mốt.
+              lại trang ngay lập tức hoặc quay về trang chủ TryVibe.
             </p>
 
             {error?.digest ? (

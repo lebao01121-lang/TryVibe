@@ -80,6 +80,21 @@ export interface HydratedSeasonScene {
   workImageData: ImageData;
   masks: Map<string, HydratedMaskLayer>;
   bitmaps: ImageBitmap[];
+  /** True once `releaseScene()` / `dispose()` has zeroed offscreen buffers */
+  disposed?: boolean;
+}
+
+export function isHydratedSeasonSceneUsable(
+  scene: HydratedSeasonScene | null | undefined,
+): scene is HydratedSeasonScene {
+  return Boolean(
+    scene &&
+      !scene.disposed &&
+      scene.width > 0 &&
+      scene.height > 0 &&
+      scene.workCanvas.width > 0 &&
+      scene.workCanvas.height > 0,
+  );
 }
 
 // ============================================================================
@@ -466,6 +481,10 @@ export function renderPhotometricSceneToCanvas(
     maxDpr?: number;
   },
 ): void {
+  if (!isHydratedSeasonSceneUsable(scene)) {
+    return;
+  }
+
   const { width, height, basePixels, workCanvas, workCtx, workImageData, ambientLinearRgb } =
     scene;
 
@@ -644,6 +663,15 @@ export function renderPhotometricSceneToCanvas(
   }
 
   // Commit offscreen working pixels, then draw cleanly to HiDPI display canvas
+  if (
+    scene.disposed ||
+    width <= 0 ||
+    height <= 0 ||
+    workCanvas.width <= 0 ||
+    workCanvas.height <= 0
+  ) {
+    return;
+  }
   workCtx.putImageData(workImageData, 0, 0);
 
   const dpr = Math.min(
@@ -656,9 +684,22 @@ export function renderPhotometricSceneToCanvas(
   const targetW = Math.min(width, Math.max(480, displayW));
   const targetH = Math.min(height, Math.max(600, displayH));
 
+  if (targetW <= 0 || targetH <= 0) {
+    return;
+  }
+
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
+  }
+
+  if (
+    canvas.width <= 0 ||
+    canvas.height <= 0 ||
+    workCanvas.width <= 0 ||
+    workCanvas.height <= 0
+  ) {
+    return;
   }
 
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -677,9 +718,16 @@ export function renderPhotometricSceneToCanvas(
 export class PhotometricLookbookCache {
   private readonly scenes = new Map<string, HydratedSeasonScene>();
   private readonly inflight = new Map<string, Promise<HydratedSeasonScene | null>>();
+  private generation = 0;
 
   getCached(seasonSlug: string): HydratedSeasonScene | null {
-    return this.scenes.get(seasonSlug) ?? null;
+    const cached = this.scenes.get(seasonSlug) ?? null;
+    if (!cached) return null;
+    if (!isHydratedSeasonSceneUsable(cached)) {
+      this.scenes.delete(seasonSlug);
+      return null;
+    }
+    return cached;
   }
 
   async hydrateSeason(
@@ -688,15 +736,23 @@ export class PhotometricLookbookCache {
     slots: PhotometricSlotMaskInput[],
   ): Promise<HydratedSeasonScene | null> {
     const existing = this.scenes.get(seasonSlug);
-    if (existing && existing.baseUrl === baseUrl) {
+    if (existing && existing.baseUrl === baseUrl && isHydratedSeasonSceneUsable(existing)) {
       return existing;
     }
 
     const pending = this.inflight.get(seasonSlug);
     if (pending) return pending;
 
-    const task = this.loadSeasonInternal(seasonSlug, baseUrl, slots).finally(() => {
-      this.inflight.delete(seasonSlug);
+    const loadGeneration = this.generation;
+    const task: Promise<HydratedSeasonScene | null> = this.loadSeasonInternal(
+      seasonSlug,
+      baseUrl,
+      slots,
+      loadGeneration,
+    ).finally(() => {
+      if (this.inflight.get(seasonSlug) === task) {
+        this.inflight.delete(seasonSlug);
+      }
     });
     this.inflight.set(seasonSlug, task);
     return task;
@@ -706,6 +762,7 @@ export class PhotometricLookbookCache {
     seasonSlug: string,
     baseUrl: string,
     slots: PhotometricSlotMaskInput[],
+    loadGeneration: number,
   ): Promise<HydratedSeasonScene | null> {
     if (typeof document === 'undefined') return null;
 
@@ -714,6 +771,17 @@ export class PhotometricLookbookCache {
 
     const bitmaps: ImageBitmap[] = [];
     if (baseLoaded.bitmap) bitmaps.push(baseLoaded.bitmap);
+
+    if (loadGeneration !== this.generation) {
+      for (const bm of bitmaps) {
+        try {
+          bm.close();
+        } catch {
+          // Ignore already-closed bitmap
+        }
+      }
+      return null;
+    }
 
     // Clamp max working resolution to 960x1200 to guarantee < 4ms photometric render latency
     const maxW = 960;
@@ -740,6 +808,8 @@ export class PhotometricLookbookCache {
       );
     } catch {
       for (const bm of bitmaps) bm.close();
+      workCanvas.width = 0;
+      workCanvas.height = 0;
       return null;
     }
 
@@ -763,6 +833,10 @@ export class PhotometricLookbookCache {
       for (const { slot, loaded } of maskResults) {
         if (!loaded) continue;
         if (loaded.bitmap) bitmaps.push(loaded.bitmap);
+
+        if (loadGeneration !== this.generation) {
+          continue;
+        }
 
         maskCtx.clearRect(0, 0, width, height);
         maskCtx.drawImage(loaded.source, 0, 0, width, height);
@@ -799,6 +873,14 @@ export class PhotometricLookbookCache {
     maskCanvas.width = 0;
     maskCanvas.height = 0;
 
+    // If cache was disposed while mask fetches were in-flight, self-release without caching
+    if (loadGeneration !== this.generation) {
+      maskMap.clear();
+      workCanvas.width = 0;
+      workCanvas.height = 0;
+      return null;
+    }
+
     const ambientLinearRgb = sampleSceneAmbientLight(
       basePixels,
       maskMap,
@@ -818,6 +900,7 @@ export class PhotometricLookbookCache {
       workImageData,
       masks: maskMap,
       bitmaps,
+      disposed: false,
     };
 
     const previous = this.scenes.get(seasonSlug);
@@ -849,6 +932,7 @@ export class PhotometricLookbookCache {
   }
 
   private releaseScene(scene: HydratedSeasonScene): void {
+    scene.disposed = true;
     for (const bm of scene.bitmaps) {
       try {
         bm.close();
@@ -863,6 +947,7 @@ export class PhotometricLookbookCache {
   }
 
   dispose(): void {
+    this.generation += 1;
     for (const scene of this.scenes.values()) {
       this.releaseScene(scene);
     }

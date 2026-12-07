@@ -75,6 +75,9 @@ interface FakeOrderRow {
   shipping_actual_fee_vnd: number | null;
   shipping_provider_mode: string | null;
   shipping_tracking_events_jsonb: string | null;
+  vat_invoice_requested?: boolean;
+  buyer_vat_info_jsonb?: string | null;
+  vat_request_deadline_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -186,16 +189,26 @@ class InMemoryOrderDb {
 
     // outbox
     if (norm.startsWith('INSERT INTO outbox_events')) {
-      state.outbox.push({ id: String(params[0]), event_name: String(params[1]) });
+      const eventName = norm.includes('event_id, event_name') ? String(params[2]) : String(params[1]);
+      state.outbox.push({ id: String(params[0]), event_name: eventName });
       return { rows: [], rowCount: 1 };
     }
 
     // processed_events & processed_shipping_webhooks
+    if (norm.startsWith('SELECT event_id FROM processed_events')) {
+      const key = params.length >= 2 ? `${String(params[0])}:${String(params[1])}` : String(params[0]);
+      if (state.processedEvents.has(key)) {
+        return { rows: [{ event_id: String(params[params.length - 1]) }] as unknown as T[], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
     if (norm.startsWith('INSERT INTO processed_events')) {
-      const id = String(params[0]);
-      if (state.processedEvents.has(id)) return { rows: [], rowCount: 0 };
-      state.processedEvents.add(id);
-      return { rows: [{ event_id: id }] as unknown as T[], rowCount: 1 };
+      const hasGroup = norm.includes('consumer_group');
+      const key = hasGroup ? `${String(params[0])}:${String(params[1])}` : String(params[0]);
+      const evId = hasGroup ? String(params[1]) : String(params[0]);
+      if (state.processedEvents.has(key)) return { rows: [], rowCount: 0 };
+      state.processedEvents.add(key);
+      return { rows: [{ event_id: evId }] as unknown as T[], rowCount: 1 };
     }
     if (norm.startsWith('INSERT INTO processed_shipping_webhooks')) {
       const id = String(params[0]);
@@ -217,7 +230,7 @@ class InMemoryOrderDb {
       const rows = state.orders.filter((o) => o.order_code === params[0]).slice(0, 1);
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
-    if (norm.startsWith('SELECT * FROM orders WHERE id = $1 LIMIT 1')) {
+    if (norm.startsWith('SELECT * FROM orders WHERE id = $1')) {
       const rows = state.orders.filter((o) => o.id === params[0]).slice(0, 1);
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
@@ -302,6 +315,9 @@ class InMemoryOrderDb {
         shipping_actual_fee_vnd: null,
         shipping_provider_mode: null,
         shipping_tracking_events_jsonb: null,
+        vat_invoice_requested: Boolean(params[24] ?? false),
+        buyer_vat_info_jsonb: (params[25] as string | null) ?? null,
+        vat_request_deadline_at: (params[26] as string | null) ?? null,
         created_at: now,
         updated_at: now,
       };
@@ -320,6 +336,10 @@ class InMemoryOrderDb {
         order.reservation_expires_at = String(params[3]);
         order.payment_intent_jsonb = String(params[4]);
       } else if (norm.includes('paid_at = COALESCE(paid_at, $3::timestamptz)')) {
+        if (norm.includes('AND status IN (')) {
+          const allowed = params.slice(3);
+          if (!allowed.includes(order.status)) return { rows: [], rowCount: 0 };
+        }
         order.status = String(params[1]);
         order.paid_at = order.paid_at ?? String(params[2]);
       } else if (norm.includes("reservation_expires_at = NOW() - INTERVAL '1 minute'")) {
@@ -810,6 +830,21 @@ function createOrderHarness(overrides?: { codTrustScore?: number; loyaltyTier?: 
       items: [{ skuId: SKU_1, warehouseCode: 'HN_ATELIER', qty: 1 }],
     })),
     commitReservation: vi.fn(async () => undefined),
+    outboundShip: vi.fn(async (req: { orderId: string; shipmentId?: string; warehouseCode?: string; items: Array<{ skuId: string; qty: number }> }) => ({
+      orderId: req.orderId,
+      shipmentId: req.shipmentId,
+      warehouseCode: req.warehouseCode ?? 'HN_ATELIER',
+      idempotencyKey: `outbound-ship:${req.orderId}:${req.shipmentId ?? 'default'}`,
+      alreadyProcessed: false,
+      items: req.items.map((item) => ({
+        skuId: item.skuId,
+        qty: item.qty,
+        warehouseCode: req.warehouseCode ?? 'HN_ATELIER',
+        unitCostSnapshotVnd: 650_000,
+        cogsTotalVnd: 650_000 * item.qty,
+        supplierBatchCode: 'LOT-MOCK-2026',
+      })),
+    })),
     releaseReservationNonFatal: vi.fn(async () => true),
     lockPromotion: vi.fn(async () => undefined),
     releasePromotionNonFatal: vi.fn(async () => undefined),
@@ -1113,7 +1148,7 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
 
     // Shipping quote + Pack + Ship + Webhook delivered + Complete
     const quote = await service.quoteShipping({ provinceCode: '01', districtCode: '001', orderValueVnd: 1_500_000 });
-    expect(quote.quotes).toHaveLength(4);
+    expect(quote.quotes).toHaveLength(5);
     expect(quote.freeShippingEligible).toBe(false);
 
     const packed = await service.packOrder(order.orderCode, { packPhotoUrl: 'https://cdn.test/pack.jpg' }, 'corr-pack');

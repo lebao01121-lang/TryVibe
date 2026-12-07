@@ -123,6 +123,53 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
   const ragUrl =
     process.env.RAG_VECTOR_DATABASE_URL?.trim() || DEFAULT_RAG_DATABASE_URL;
 
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const database = parseIsolatedDatabaseTarget(process.env.CATALOG_DATABASE_URL);
+  const revalidateSecret =
+    process.env.REVALIDATE_SECRET?.trim() || 'Atelier_Isr_Revalidate_2026!';
+  const internalServiceSecret =
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
+  const redisUrl =
+    process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
+
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === 'Atelier_Internal_Svc_2026!' ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (
+      !process.env.REVALIDATE_SECRET?.trim() ||
+      revalidateSecret === 'Atelier_Isr_Revalidate_2026!' ||
+      revalidateSecret.length < 16
+    ) {
+      violations.push('REVALIDATE_SECRET');
+    }
+    if (
+      !process.env.MEILISEARCH_MASTER_KEY?.trim() ||
+      meilisearchMasterKey === 'Atelier_Meili2026!'
+    ) {
+      violations.push('MEILISEARCH_MASTER_KEY');
+    }
+    if (!process.env.MINIO_ROOT_PASSWORD?.trim() || minioRootPassword === 'Atelier_Minio2026!') {
+      violations.push('MINIO_ROOT_PASSWORD');
+    }
+    if (!database.configured || database.url.includes('Atelier_Cat2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (redisUrl.includes('Atelier_Redis2026!')) {
+      violations.push('REDIS_URL');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
+
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
@@ -130,8 +177,8 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
       process.env.CATALOG_LOOKBOOK_PORT ?? process.env.PORT,
       DEFAULT_PORT,
     ),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
-    database: parseIsolatedDatabaseTarget(process.env.CATALOG_DATABASE_URL),
+    nodeEnv,
+    database,
     ragDatabase: {
       envVar: 'RAG_VECTOR_DATABASE_URL',
       url: ragUrl,
@@ -160,12 +207,9 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
       storefrontUrl: (
         process.env.STOREFRONT_URL?.trim() || 'http://127.0.0.1:3000'
       ).replace(/\/+$/, ''),
-      revalidateSecret:
-        process.env.REVALIDATE_SECRET?.trim() || 'Atelier_Isr_Revalidate_2026!',
-      internalServiceSecret:
-        process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!',
-      redisUrl:
-        process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379',
+      revalidateSecret,
+      internalServiceSecret,
+      redisUrl,
       rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
     },
   };

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-25T04:54:21.961Z",
+  "generatedAt": "2026-12-05T09:49:05.602Z",
   "privacyInvariant": {
     "policyRef": "rag_doc_02_tryon_privacy_15min",
     "tryOnUserPhotosExported": 0,
@@ -15,74 +15,74 @@
   "files": {
     "legacyGate3Jsonl": {
       "path": "artifacts/ai-sft-preference-dataset.jsonl",
-      "records": 79
+      "records": 52
     },
     "sftTrain": {
       "path": "artifacts/finetune-dataset/train.jsonl",
       "format": "chatml",
-      "records": 69
+      "records": 97
     },
     "sftVal": {
       "path": "artifacts/finetune-dataset/val.jsonl",
       "format": "chatml",
-      "records": 8
+      "records": 11
     },
     "dpoTrain": {
       "path": "artifacts/finetune-dataset/dpo_train.jsonl",
       "format": "trl_dpo",
-      "records": 34
+      "records": 9
     },
     "dpoVal": {
       "path": "artifacts/finetune-dataset/dpo_val.jsonl",
       "format": "trl_dpo",
-      "records": 4
+      "records": 1
     }
   },
   "deduplication": {
     "method": "sha256_normalized_content",
-    "rawSftCount": 77,
-    "uniqueSftCount": 77,
+    "rawSftCount": 108,
+    "uniqueSftCount": 108,
     "sftDuplicatesRemoved": 0,
-    "rawDpoCount": 38,
-    "uniqueDpoCount": 38,
+    "rawDpoCount": 10,
+    "uniqueDpoCount": 10,
     "dpoDuplicatesRemoved": 0,
     "duplicatesRemoved": 0
   },
   "splitSummary": {
     "strategy": "deterministic_stratified_90_10",
-    "sftTrainCount": 69,
-    "sftValCount": 8,
-    "sftTrainPct": 89.6,
-    "sftValPct": 10.4,
-    "dpoTrainCount": 34,
-    "dpoValCount": 4,
-    "dpoTrainPct": 89.5,
-    "dpoValPct": 10.5
+    "sftTrainCount": 97,
+    "sftValCount": 11,
+    "sftTrainPct": 89.8,
+    "sftValPct": 10.2,
+    "dpoTrainCount": 9,
+    "dpoValCount": 1,
+    "dpoTrainPct": 90,
+    "dpoValPct": 10
   },
   "labelBalance": {
-    "totalFinetuneExamples": 115,
+    "totalFinetuneExamples": 118,
     "categories": {
       "dpo": {
-        "count": 38,
-        "pct": 33
+        "count": 10,
+        "pct": 8.5
       },
       "sft_size_fit": {
-        "count": 61,
-        "pct": 53
+        "count": 92,
+        "pct": 78
       },
       "sft_tool_injection": {
         "count": 16,
-        "pct": 13.9
+        "pct": 13.6
       }
     },
     "originBreakdown": {
-      "liveDbOperational": 78,
+      "liveDbOperational": 81,
       "curatedPolicyBaseline": 37
     }
   },
   "zeroPiiGate": {
     "passed": true,
-    "totalLinesScanned": 194,
+    "totalLinesScanned": 170,
     "totalLeaks": 0,
     "regexLeaks": 0,
     "entropyLeaks": 0,
@@ -102,9 +102,9 @@
     "status": "BOOTSTRAP_PRE_FINETUNE",
     "recommendedMinRealExamples": 1000,
     "recommendedTargetRealExamples": 3000,
-    "currentTotalFinetuneExamples": 115,
-    "currentLiveOperationalExamples": 78,
-    "gapToMinProductionThreshold": 922,
-    "honestAssessmentVi": "Hiện có 115 mẫu chuẩn hóa (78 mẫu từ dữ liệu vận hành thực tế) — chưa đạt ngưỡng khuyến nghị 1,000–3,000 mẫu thực tế cho fine-tune trọng số production. Khuyến nghị dùng Stage 1 custom Ollama model (atelier-copilot:v1 qua Modelfile) ngay lập tức và tiếp tục thu thập telemetry phản hồi/PO/RMA trước khi chạy QLoRA full-scale."
+    "currentTotalFinetuneExamples": 118,
+    "currentLiveOperationalExamples": 81,
+    "gapToMinProductionThreshold": 919,
+    "honestAssessmentVi": "Hiện có 118 mẫu chuẩn hóa (81 mẫu từ dữ liệu vận hành thực tế) — chưa đạt ngưỡng khuyến nghị 1,000–3,000 mẫu thực tế cho fine-tune trọng số production. Khuyến nghị dùng Stage 1 custom Ollama model (atelier-copilot:v1 qua Modelfile) ngay lập tức và tiếp tục thu thập telemetry phản hồi/PO/RMA trước khi chạy QLoRA full-scale."
   }
 }

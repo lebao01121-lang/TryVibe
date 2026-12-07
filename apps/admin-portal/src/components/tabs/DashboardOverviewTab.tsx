@@ -17,6 +17,7 @@ import {
   RmaType,
   Role,
   hasPermission,
+  type BiPnlWaterfallResponseDto,
   type InventoryLedgerEntryDto,
   type OrderDTO,
   type ProductSpuDto,
@@ -46,7 +47,10 @@ import {
   ChevronRightIcon,
   SparklesIcon,
 } from '@/components/AdminIcons';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '@/components/PortalToastBanner';
+import { usePagination } from '@/hooks/usePagination';
+import { fetchCanonicalBiPnlWaterfall } from './bi/bi-utils';
 
 export interface DashboardLiveBadges {
   pendingOrdersRma: number;
@@ -425,6 +429,8 @@ export function DashboardOverviewTab({
   onLiveBadgesChange,
 }: DashboardOverviewTabProps) {
   const [orders, setOrders] = useState<OrderDTO[]>([]);
+  const [pnlWaterfall, setPnlWaterfall] =
+    useState<BiPnlWaterfallResponseDto | null>(null);
   const [rmas, setRmas] = useState<RmaRequestDTO[]>([]);
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
   const [stockLevels, setStockLevels] = useState<StockLevelAdminDto[]>([]);
@@ -482,6 +488,7 @@ export function DashboardOverviewTab({
       }
 
     const [
+      pnlRes,
       ordersRes,
       rmaRes,
       productsRes,
@@ -494,6 +501,7 @@ export function DashboardOverviewTab({
       usersRes,
       dlqRes,
     ] = await Promise.all([
+      fetchCanonicalBiPnlWaterfall(roles, {}, 12_000),
       canReadOrders ? adminFetch<unknown>('/api/v1/admin/orders') : null,
       canReadOrders ? adminFetch<unknown>('/api/v1/admin/rma') : null,
       canReadCatalog
@@ -531,6 +539,7 @@ export function DashboardOverviewTab({
         : null,
     ]);
 
+    if (pnlRes?.ok && pnlRes.data) setPnlWaterfall(pnlRes.data);
     if (ordersRes?.ok) setOrders(extractList<OrderDTO>(ordersRes.data));
     if (rmaRes?.ok) setRmas(extractList<RmaRequestDTO>(rmaRes.data));
     if (productsRes?.ok)
@@ -557,6 +566,7 @@ export function DashboardOverviewTab({
     hasLoadedOnceRef.current = true;
     setLoading(false);
   }, [
+    roles,
     canReadOrders,
     canReadCatalog,
     canReadInventory,
@@ -579,8 +589,12 @@ export function DashboardOverviewTab({
 
   // Derived operational KPIs
   const metrics = useMemo(() => {
+    const pnlTotalOrders = pnlWaterfall
+      ? pnlWaterfall.totalValidOrders + pnlWaterfall.excludedNonRevenueOrders
+      : 0;
     const totalOrders = Math.max(
       orders.length,
+      pnlTotalOrders,
       aiFunnel?.orders?.totalOrders ?? 0,
     );
     const completedOrders = orders.filter(
@@ -613,17 +627,29 @@ export function DashboardOverviewTab({
         o.status === OrderStatus.FAILED_OUT_OF_STOCK,
     ).length;
 
+    // Unified Single-Source SQL P&L GMV (/api/v1/admin/bi/pnl-waterfall with graceful fallback)
+    const validGmvStatuses = new Set<OrderStatus>([
+      OrderStatus.CONFIRMED,
+      OrderStatus.PACKING,
+      OrderStatus.SHIPPED,
+      OrderStatus.DELIVERED,
+      OrderStatus.COMPLETED,
+    ]);
     const gmvFromOrders = orders
-      .filter(
-        (o) =>
-          o.status !== OrderStatus.CANCELLED &&
-          o.status !== OrderStatus.FAILED_OUT_OF_STOCK,
-      )
+      .filter((o) => validGmvStatuses.has(o.status))
       .reduce((sum, o) => sum + (Number(o.totalAmountVnd) || 0), 0);
     const totalRevenueVnd =
-      gmvFromOrders > 0
-        ? gmvFromOrders
-        : Number(aiFunnel?.payments?.totalPaidVnd ?? 0);
+      pnlWaterfall !== null
+        ? pnlWaterfall.gmvVnd
+        : gmvFromOrders > 0
+          ? gmvFromOrders
+          : Number(
+              aiFunnel?.payments?.totalPaidVnd ??
+                liveOverview?.liveMetrics?.totalRevenueVnd ??
+                0,
+            );
+    const netRevenueVnd =
+      pnlWaterfall !== null ? pnlWaterfall.netRevenueVnd : totalRevenueVnd;
 
     const openRmaCount = rmas.filter(
       (r) =>
@@ -750,7 +776,8 @@ export function DashboardOverviewTab({
     const openPos = purchaseOrders.filter(
       (po) =>
         po.status !== PurchaseOrderStatus.HOAN_TAT &&
-        po.status !== PurchaseOrderStatus.DA_HUY,
+        po.status !== PurchaseOrderStatus.DA_HUY &&
+        po.status !== PurchaseOrderStatus.CANCELLED,
     ).length;
     const aiDraftPos = Math.max(
       purchaseOrders.filter((po) => po.status === PurchaseOrderStatus.NHAP_AI)
@@ -787,7 +814,7 @@ export function DashboardOverviewTab({
     const ollamaModel =
       aiFunnel?.localAi?.activeMainModel ??
       healthCluster?.ollama?.activeMainModel ??
-      'qwen2.5:3b';
+      'qwen3.5:4b';
 
     const rmaRatePct =
       totalOrders > 0 ? Number(((totalRmas / totalOrders) * 100).toFixed(1)) : 0;
@@ -800,6 +827,7 @@ export function DashboardOverviewTab({
       latePaymentOrders,
       cancelledOrders,
       totalRevenueVnd,
+      netRevenueVnd,
       openRmaCount,
       totalRmas,
       orderCompletionPct,
@@ -826,6 +854,7 @@ export function DashboardOverviewTab({
     };
   }, [
     orders,
+    pnlWaterfall,
     rmas,
     products,
     stockLevels,
@@ -868,20 +897,39 @@ export function DashboardOverviewTab({
     const ledgerDateMap = new Map<string, number>();
     let earliestTs = now.getTime();
 
-    for (const o of orders) {
-      const dt = new Date(o.createdAt);
-      if (Number.isNaN(dt.getTime())) continue;
-      if (dt.getTime() < earliestTs) earliestTs = dt.getTime();
-      const key = toDayKey(dt);
-      const curr = orderDateMap.get(key) ?? { count: 0, rev: 0 };
-      curr.count += 1;
-      if (
-        o.status !== OrderStatus.CANCELLED &&
-        o.status !== OrderStatus.FAILED_OUT_OF_STOCK
-      ) {
-        curr.rev += Number(o.totalAmountVnd) || 0;
+    const validRevenueStatuses = new Set<OrderStatus>([
+      OrderStatus.CONFIRMED,
+      OrderStatus.PACKING,
+      OrderStatus.SHIPPED,
+      OrderStatus.DELIVERED,
+      OrderStatus.COMPLETED,
+    ]);
+
+    if (pnlWaterfall && pnlWaterfall.dailySeries.length > 0) {
+      for (const pt of pnlWaterfall.dailySeries) {
+        const key = pt.date.slice(0, 10);
+        const dt = new Date(`${key}T00:00:00Z`);
+        if (!Number.isNaN(dt.getTime()) && dt.getTime() < earliestTs) {
+          earliestTs = dt.getTime();
+        }
+        orderDateMap.set(key, {
+          count: pt.validOrderCount,
+          rev: pt.gmvVnd,
+        });
       }
-      orderDateMap.set(key, curr);
+    } else {
+      for (const o of orders) {
+        const dt = new Date(o.createdAt);
+        if (Number.isNaN(dt.getTime())) continue;
+        if (dt.getTime() < earliestTs) earliestTs = dt.getTime();
+        const key = toDayKey(dt);
+        const curr = orderDateMap.get(key) ?? { count: 0, rev: 0 };
+        curr.count += 1;
+        if (validRevenueStatuses.has(o.status)) {
+          curr.rev += Number(o.totalAmountVnd) || 0;
+        }
+        orderDateMap.set(key, curr);
+      }
     }
 
     for (const entry of ledgerEntries) {
@@ -932,7 +980,7 @@ export function DashboardOverviewTab({
         aiActivity: Math.max(allocatedTryOn, o.count > 0 ? o.count : 0),
       };
     });
-  }, [orders, ledgerEntries, timeframe, metrics.tryOnSessions]);
+  }, [orders, pnlWaterfall, ledgerEntries, timeframe, metrics.tryOnSessions]);
 
   // 7-bar sparkline values for Card 1
   const miniBarHeights = useMemo(() => {
@@ -996,20 +1044,23 @@ export function DashboardOverviewTab({
     });
 
     // Prioritize pending RMA approvals & late-payment alerts, then newest chronologically
-    return [...rmaItems, ...orderItems]
-      .sort((a, b) => {
-        if (a.canQuickApproveRma !== b.canQuickApproveRma) {
-          return a.canQuickApproveRma ? -1 : 1;
-        }
-        if ((a.statusTone === 'rose') !== (b.statusTone === 'rose')) {
-          return a.statusTone === 'rose' ? -1 : 1;
-        }
-        return (
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        );
-      })
-      .slice(0, 6);
+    return [...rmaItems, ...orderItems].sort((a, b) => {
+      if (a.canQuickApproveRma !== b.canQuickApproveRma) {
+        return a.canQuickApproveRma ? -1 : 1;
+      }
+      if ((a.statusTone === 'rose') !== (b.statusTone === 'rose')) {
+        return a.statusTone === 'rose' ? -1 : 1;
+      }
+      return (
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+    });
   }, [orders, rmas, canManageRma]);
+
+  const recentQueuePag = usePagination(recentQueue, {
+    defaultPageSize: 6,
+    pageSizeOptions: [6, 10, 20],
+  });
 
   // Category Donut slices from live products
   const categorySlices = useMemo<CategorySlice[]>(() => {
@@ -1245,7 +1296,7 @@ export function DashboardOverviewTab({
       : products.length;
   const primaryCtaLabel =
     primaryCtaTarget === 'orders'
-      ? `+ Quản lý Đơn & RMA (${primaryCtaCount})`
+      ? `+ Quản lý Đơn & Đổi trả (${primaryCtaCount})`
       : `+ Quản lý Danh mục (${primaryCtaCount})`;
 
   const periodOrderTotal = chartBuckets.reduce((s, b) => s + b.orderCount, 0);
@@ -1345,12 +1396,25 @@ export function DashboardOverviewTab({
           value={metrics.totalOrders}
           valueFormat="integer"
           subtitle={
-            <span className={`font-mono text-[11px] ${ui.goldText}`}>
+            <span
+              title={`Doanh thu thuần (Net Revenue): ${formatVnd(metrics.netRevenueVnd)}`}
+              className={`font-mono text-[11px] ${ui.goldText}`}
+            >
               <AnimatedTelemetryNumber
                 value={metrics.totalRevenueVnd}
                 format="compactVnd"
               />{' '}
               GMV
+              {pnlWaterfall ? (
+                <span className={`ml-1.5 text-[10px] ${ui.muted}`}>
+                  (Thuần{' '}
+                  <AnimatedTelemetryNumber
+                    value={metrics.netRevenueVnd}
+                    format="compactVnd"
+                  />
+                  )
+                </span>
+              ) : null}
             </span>
           }
           variant="sparkBars"
@@ -1649,7 +1713,7 @@ export function DashboardOverviewTab({
                     : 'Chưa có đơn hàng hoặc phiếu RMA nào cần xử lý.'}
                 </div>
               ) : (
-                recentQueue.map((item, idx) => (
+                recentQueuePag.paginatedItems.map((item, idx) => (
                   <div
                     key={item.id}
                     style={{ '--row-idx': idx } as CSSProperties}
@@ -1747,6 +1811,19 @@ export function DashboardOverviewTab({
                 ))
               )}
             </div>
+            {recentQueuePag.totalPages > 1 ? (
+              <PaginationBar
+                compact
+                page={recentQueuePag.page}
+                pageSize={recentQueuePag.pageSize}
+                totalItems={recentQueuePag.totalItems}
+                onPageChange={recentQueuePag.setPage}
+                onPageSizeChange={recentQueuePag.setPageSize}
+                pageSizeOptions={recentQueuePag.pageSizeOptions}
+                itemLabel="mục xử lý"
+                className="mt-3 rounded-xl"
+              />
+            ) : null}
           </div>
         </div>
       </section>

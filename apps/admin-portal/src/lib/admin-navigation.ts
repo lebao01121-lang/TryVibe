@@ -13,20 +13,26 @@ export type AdminTabKey =
   | 'procurement'
   | 'catalog'
   | 'categories'
-  | 'promotions'
   | 'media'
+  | 'hero-stage'
   | 'campaign'
   | 'customers'
   | 'iam'
+  | 'campaigns-flash-sale'
+  | 'promotions'
+  | 'marketing-automation'
+  | 'affiliates'
   | 'lookbook'
   | 'tryon-hub'
   | 'rag-kb'
   | 'ops'
+  | 'chatbot-sessions'
   | 'reports';
 
 export type AdminNavGroupId =
   | 'operations'
   | 'catalog_people'
+  | 'marketing_growth'
   | 'ai_hub'
   | 'analytics';
 
@@ -65,12 +71,12 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
       },
       {
         key: 'orders',
-        label: 'Đơn hàng & RMA',
-        shortLabel: 'Đơn & RMA',
+        label: 'Đơn hàng & Đổi trả',
+        shortLabel: 'Đơn & Đổi trả',
         group: 'operations',
         pathSlug: '/admin/orders',
         subtitle:
-          'Đóng gói hộp quà, giao vận, hủy/hoàn tất đơn, in phiếu giao & kiểm định QC đổi size',
+          'Xử lý đơn bán, đóng gói hộp quà, giao vận đa kho, đổi/trả hàng, kiểm định chất lượng & đối soát tiền thu hộ',
       },
       {
         key: 'payments',
@@ -124,33 +130,33 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
           'Cây danh mục phân cấp & quản trị thông số rập, bảng size theo độ co giãn chất liệu',
       },
       {
-        key: 'promotions',
-        label: 'Khuyến mãi & Voucher',
-        shortLabel: 'Khuyến mãi',
-        group: 'catalog_people',
-        pathSlug: '/admin/promotions',
-        subtitle:
-          'Chiến dịch voucher, phê duyệt bản nháp xả hàng NHAP_AI (HITL) & đồng bộ Storefront',
-        badgeText: 'HITL',
-        badgeTone: 'gold',
-      },
-      {
         key: 'media',
-        label: 'Media & Anchor 3D',
-        shortLabel: 'Media 3D',
+        label: 'Thư viện Media & Video',
+        shortLabel: 'Media & Video',
         group: 'catalog_people',
         pathSlug: '/admin/media',
         subtitle:
-          'Xử lý ảnh tách nền, ảnh phẳng Try-On, bounding box pixel & gắn điểm neo Sào đồ 3D',
+          'Kho tải lên Video Hero (MP4/WebM), Ảnh Poster, Ảnh Editorial, tách nền Try-On & điểm neo Sào đồ 3D',
+      },
+      {
+        key: 'hero-stage',
+        label: 'Video & Hero Trang chủ',
+        shortLabel: 'Video Hero',
+        group: 'catalog_people',
+        pathSlug: '/admin/hero-stage',
+        subtitle:
+          'Trung tâm quản trị duy nhất cho Video/Poster nền Trang chủ (:3000), lịch phát sóng theo chiến dịch, Live Preview & Màn mở màn',
+        badgeText: 'HERO',
+        badgeTone: 'gold',
       },
       {
         key: 'campaign',
-        label: 'Chiến dịch & CMS',
-        shortLabel: 'Editorial CMS',
+        label: 'Nội dung & Lookbook',
+        shortLabel: 'Lookbook CMS',
         group: 'catalog_people',
         pathSlug: '/admin/campaign',
         subtitle:
-          'Điều phối Chiến dịch Trang chủ, bộ sưu tập Dịp mặc (Occasions) & 6 Mùa Lookbook',
+          'Tạp chí Lookbook mua sắm, Trạm đăng bài MXH, Dịp mặc, 6 Mùa Lookbook, Ghim Hotspot, SEO 2.0 & Social Feeds',
       },
       {
         key: 'customers',
@@ -159,7 +165,7 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
         group: 'catalog_people',
         pathSlug: '/admin/customers',
         subtitle:
-          'Khách hàng VIP & tín nhiệm COD, kiểm duyệt đánh giá NLP & nhật ký Email / ZNS',
+          'Ma trận RFM, Ví điểm Loyalty, VIP & tín nhiệm COD, kiểm duyệt đánh giá ảnh NLP & nhật ký Email / ZNS',
       },
       {
         key: 'iam',
@@ -169,6 +175,56 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
         pathSlug: '/admin/iam',
         subtitle:
           'Ma trận phân quyền Zero-Trust RBAC, tạo/reset 2FA tài khoản & Audit Logs phân trang',
+      },
+    ],
+  },
+  {
+    id: 'marketing_growth',
+    label: 'MARKETING & TĂNG TRƯỞNG',
+    items: [
+      {
+        key: 'campaigns-flash-sale',
+        label: 'Chiến dịch & Flash Sale',
+        shortLabel: 'Flash Sale',
+        group: 'marketing_growth',
+        pathSlug: '/admin/campaigns-flash-sale',
+        subtitle:
+          'Lịch chiến dịch mở bán, khung giờ Flash Sale giới hạn suất SKU & biểu ngữ ưu đãi Storefront',
+        badgeText: 'LIVE',
+        badgeTone: 'rose',
+      },
+      {
+        key: 'promotions',
+        label: 'Khuyến mãi & Voucher',
+        shortLabel: 'Khuyến mãi',
+        group: 'marketing_growth',
+        pathSlug: '/admin/promotions',
+        subtitle:
+          'Voucher Rule Builder v2 (BXGY, mốc chi tiêu, ghép tầng), bảo vệ biên lợi nhuận & duyệt nháp NHAP_AI',
+        badgeText: 'HITL',
+        badgeTone: 'gold',
+      },
+      {
+        key: 'marketing-automation',
+        label: 'Remarketing & Broadcast',
+        shortLabel: 'Remarketing',
+        group: 'marketing_growth',
+        pathSlug: '/admin/marketing-automation',
+        subtitle:
+          '6 luồng tự động hóa nhắc giỏ hàng, thử đồ AI khan hiếm, báo có hàng lại & gửi tin phân khúc RFM',
+        badgeText: '6 FLOW',
+        badgeTone: 'emerald',
+      },
+      {
+        key: 'affiliates',
+        label: 'Affiliate KOL & ROAS',
+        shortLabel: 'Affiliate KOL',
+        group: 'marketing_growth',
+        pathSlug: '/admin/affiliates',
+        subtitle:
+          'Danh bạ KOL/Affiliate, trình tạo link UTM, sổ cái hoa hồng 14 ngày (Clawback RMA) & phân tích ROAS/CAC',
+        badgeText: 'ROAS',
+        badgeTone: 'gold',
       },
     ],
   },
@@ -219,6 +275,17 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
           'Giám sát cụm 11 Microservices, động cơ Ollama Qwen 2.5 & hàng đợi lỗi DLQ',
         badgeText: 'LLM',
         badgeTone: 'gold',
+      },
+      {
+        key: 'chatbot-sessions',
+        label: 'Phiên Chatbot AI',
+        shortLabel: 'Phiên Chat AI',
+        group: 'ai_hub',
+        pathSlug: '/admin/chatbot-sessions',
+        subtitle:
+          'Giám sát hội thoại đa kênh, bàn giao nhân viên thời gian thực, kiểm định QA & vòng lặp Tri thức RAG 1 chạm',
+        badgeText: 'LIVE',
+        badgeTone: 'emerald',
       },
     ],
   },
@@ -287,7 +354,8 @@ export function canAccessAdminTab(
       return (
         (isSuperAdmin || isOrderStaff) &&
         (hasPermission(roles, Permission.ORDER_READ) ||
-          hasPermission(roles, Permission.ORDER_REFUND_APPROVE))
+          hasPermission(roles, Permission.ORDER_REFUND_APPROVE) ||
+          hasPermission(roles, Permission.EINVOICE_READ))
       );
     case 'inventory':
       return (
@@ -306,13 +374,25 @@ export function canAccessAdminTab(
       );
     case 'categories':
       return isSuperAdmin || isCatalogAi;
+    case 'campaigns-flash-sale':
     case 'promotions':
-      return isSuperAdmin || isCatalogAi || isOrderStaff;
+    case 'marketing-automation':
+    case 'affiliates':
+      return (
+        isSuperAdmin ||
+        hasPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE)
+      );
     case 'media':
       return (
         isSuperAdmin ||
         hasPermission(roles, Permission.CATALOG_MEDIA_PROCESS) ||
         hasPermission(roles, Permission.CATALOG_PRODUCT_WRITE)
+      );
+    case 'hero-stage':
+      return (
+        isSuperAdmin ||
+        isCatalogAi ||
+        hasPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE)
       );
     case 'campaign':
       return isSuperAdmin || isCatalogAi;
@@ -340,6 +420,8 @@ export function canAccessAdminTab(
       );
     case 'ops':
       return isSuperAdmin || isWarehouse;
+    case 'chatbot-sessions':
+      return hasPermission(roles, Permission.CHATBOT_SESSION_READ);
     case 'reports':
       return isSuperAdmin || isWarehouse || isOrderStaff || isCatalogAi;
     default:

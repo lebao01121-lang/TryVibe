@@ -10,25 +10,71 @@ import {
   type FormEvent,
 } from 'react';
 import {
+  EInvoiceStatus,
   MediaAssetType,
+  OrderChannel,
   OrderStatus,
   PaymentMethod,
-  RmaExchangeMode,
-  RmaReasonCode,
-  RmaStatus,
-  RmaType,
+  Permission,
+  Role,
+  hasPermission,
+  type EInvoiceDTO,
   type MediaAssetDto,
   type OrderDTO,
+  type OrderItemDTO,
+  type PaymentReceiptDTO,
   type RmaRequestDTO,
-  type Role,
+  type StockLevelAdminDto,
+  type WarehouseDto,
 } from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
   LiveStackedHealthBar,
 } from '@atelier/motion-kit';
-import { adminFetch, extractList } from '@/lib/api-client';
+import {
+  adminFetch,
+  adminFetchBlob,
+  adminFetchText,
+  buildQueryString,
+  extractList,
+  extractPaginatedList,
+  getAdminSession,
+  triggerBlobDownload,
+} from '@/lib/api-client';
 import { PrinterIcon } from '../AdminIcons';
+import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import { usePagination } from '@/hooks/usePagination';
+import {
+  EINVOICE_STATUS_META,
+  formatInvoiceDisplayNo,
+} from './finance/einvoice-utils';
+import { CodSettlementPanel } from './orders/CodSettlementPanel';
+import { OrderDetailDrawer } from './orders/OrderDetailDrawer';
+import {
+  OrderEditHistoryDrawer,
+  OrderEditModal,
+  PartialCancelItemModal,
+} from './orders/OrderEditAuditModals';
+import { PosOrderCreateModal } from './orders/PosOrderCreateModal';
+import { RmaMultiLinePanel } from './orders/RmaMultiLinePanel';
+import { ShipmentsAwbPanel } from './orders/ShipmentsAwbPanel';
+import {
+  FORMAT_VND,
+  ORDER_CHANNEL_LABELS,
+  ORDER_STATUS_STYLE,
+  PACK_PHOTO_ALLOWED_MIMES,
+  PACK_PHOTO_MAX_BYTES,
+  PAYMENT_METHOD_LABELS,
+  buildPrintableInvoiceHtml,
+  extractUploadedMediaUrl,
+  formatCancelReasonVi,
+  formatDateTime,
+  getOrderShipments,
+  hasValidPackImageMagicBytes,
+  parseRealQrSvgToDataUrl,
+  resolveOrderPackPhotoUrl,
+} from './orders/order-utils';
 
 export interface OrdersRmaTabProps {
   roles?: readonly Role[];
@@ -36,325 +82,42 @@ export interface OrdersRmaTabProps {
   onRefreshOverview?: () => void;
 }
 
-const FORMAT_VND = (amount: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
+type OrdersSubView = 'ORDERS' | 'SHIPMENTS' | 'RMA' | 'COD';
 
-function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 16);
-  }
-}
+const ADMIN_ORDERS_FETCH_LIMIT = 1000;
+const ADMIN_RMA_FETCH_LIMIT = 1000;
 
-const ORDER_STATUS_STYLE: Record<OrderStatus, { label: string; cls: string }> =
-  {
-    [OrderStatus.PENDING_RESERVATION]: {
-      label: 'Chờ giữ tồn',
-      cls: 'border-[#B08A4A]/40 bg-[#FBF7EF] text-[#7A6A5B]',
-    },
-    [OrderStatus.FAILED_OUT_OF_STOCK]: {
-      label: 'Hết hàng',
-      cls: 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]',
-    },
-    [OrderStatus.AWAITING_PAYMENT]: {
-      label: 'Chờ thanh toán',
-      cls: 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]',
-    },
-    [OrderStatus.CONFIRMED]: {
-      label: 'Đã xác nhận',
-      cls: 'border-[#2E6B47]/40 bg-[#F2FBF6] text-[#1E4B32]',
-    },
-    [OrderStatus.PACKING]: {
-      label: 'Đang đóng gói',
-      cls: 'border-[#B08A4A]/55 bg-[#FFF8EB] text-[#8A5A12]',
-    },
-    [OrderStatus.SHIPPED]: {
-      label: 'Đang giao vận',
-      cls: 'border-[#2E5A8B]/40 bg-[#F2F7FC] text-[#1E4066]',
-    },
-    [OrderStatus.DELIVERED]: {
-      label: 'Đã giao',
-      cls: 'border-[#2E6B47]/50 bg-[#EBF9F1] text-[#1E4B32]',
-    },
-    [OrderStatus.COMPLETED]: {
-      label: 'Hoàn tất',
-      cls: 'border-[#1C1410]/30 bg-[#1C1410] text-[#EBCF8F]',
-    },
-    [OrderStatus.CANCELLED]: {
-      label: 'Đã hủy',
-      cls: 'border-[#7A6A5B]/35 bg-[#F4EBDA]/60 text-[#5C4B41]',
-    },
-    [OrderStatus.LATE_PAYMENT_NEEDS_REFUND]: {
-      label: 'THANH TOÁN TRỄ · CẦN HOÀN TIỀN',
-      cls: 'border-[#8B2E2E] bg-[#8B2E2E] text-white font-semibold',
-    },
-  };
+export function OrdersRmaTab({ roles, onRefreshOverview }: OrdersRmaTabProps) {
+  const effectiveRoles = useMemo<readonly Role[]>(
+    () =>
+      roles && roles.length > 0
+        ? roles
+        : (getAdminSession()?.user.roles ?? []),
+    [roles],
+  );
+  const canCreatePos = hasPermission(
+    effectiveRoles,
+    Permission.ORDER_CREATE_POS,
+  );
+  const canEditOrder = hasPermission(effectiveRoles, Permission.ORDER_EDIT);
+  const canReadEInvoice =
+    effectiveRoles.includes(Role.SUPER_ADMIN) ||
+    hasPermission(effectiveRoles, Permission.EINVOICE_READ);
 
-const RMA_TYPE_LABELS: Record<RmaType, string> = {
-  [RmaType.SIZE_EXCHANGE]: 'Đổi Size',
-  [RmaType.COLOR_EXCHANGE]: 'Đổi Màu',
-  [RmaType.RETURN_REFUND]: 'Trả hàng & Hoàn tiền',
-};
+  const [activeSubView, setActiveSubView] = useState<OrdersSubView>('ORDERS');
 
-const RMA_REASON_LABELS: Record<RmaReasonCode, string> = {
-  [RmaReasonCode.SAI_KICH_CO_CHAT]: 'Hơi chật',
-  [RmaReasonCode.SAI_KICH_CO_RONG]: 'Hơi rộng',
-  [RmaReasonCode.SAI_MAU_MO_TA]: 'Khác màu mô tả',
-  [RmaReasonCode.LOI_SAN_XUAT]: 'Lỗi sản xuất',
-  [RmaReasonCode.KHAC]: 'Lý do khác',
-};
-
-const DEFAULT_PACK_PHOTO_URL = `${(
-  process.env.NEXT_PUBLIC_MINIO_URL || 'http://127.0.0.1:9000'
-).replace(/\/+$/, '')}/atelier-public/seed/packaging-hop-lua-co-dien.webp`;
-const PACK_PHOTO_ALLOWED_MIMES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-]);
-const PACK_PHOTO_MAX_BYTES = 10 * 1024 * 1024; // 10MB
-
-async function hasValidPackImageMagicBytes(file: File): Promise<boolean> {
-  try {
-    const headerBuf = await file.slice(0, 12).arrayBuffer();
-    const bytes = new Uint8Array(headerBuf);
-    if (bytes.length < 12) return false;
-    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-      return true;
-    }
-    if (
-      bytes[0] === 0x89 &&
-      bytes[1] === 0x50 &&
-      bytes[2] === 0x4e &&
-      bytes[3] === 0x47 &&
-      bytes[4] === 0x0d &&
-      bytes[5] === 0x0a &&
-      bytes[6] === 0x1a &&
-      bytes[7] === 0x0a
-    ) {
-      return true;
-    }
-    if (
-      bytes[0] === 0x52 &&
-      bytes[1] === 0x49 &&
-      bytes[2] === 0x46 &&
-      bytes[3] === 0x46 &&
-      bytes[8] === 0x57 &&
-      bytes[9] === 0x45 &&
-      bytes[10] === 0x42 &&
-      bytes[11] === 0x50
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function extractUploadedMediaUrl(asset: MediaAssetDto | null): string | null {
-  if (!asset) return null;
-  if (typeof asset.publicUrl === 'string' && asset.publicUrl.trim()) {
-    return asset.publicUrl.trim();
-  }
-  const variants = asset.variants ?? {};
-  for (const key of ['preview_url', '960w', '1600w', '720w', '480w']) {
-    const entry = variants[key];
-    if (typeof entry === 'string' && entry.trim()) {
-      return entry.trim();
-    }
-    if (
-      entry &&
-      typeof entry === 'object' &&
-      'url' in entry &&
-      typeof entry.url === 'string' &&
-      entry.url.trim()
-    ) {
-      return entry.url.trim();
-    }
-  }
-  return null;
-}
-
-/**
- * Deterministic visual 13x13 QR-style matrix derived from order reference string
- * so the printed delivery slip always includes a crisp scannable-style reference block.
- */
-function buildDeterministicMatrixCells(seed: string): boolean[] {
-  const size = 13;
-  const cells = new Array<boolean>(size * size).fill(false);
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  const markFinder = (ox: number, oy: number) => {
-    for (let y = 0; y < 4; y += 1) {
-      for (let x = 0; x < 4; x += 1) {
-        const border = x === 0 || y === 0 || x === 3 || y === 3;
-        const center = x === 1 && y === 1;
-        cells[(oy + y) * size + (ox + x)] = border || center;
-      }
-    }
-  };
-  markFinder(0, 0);
-  markFinder(size - 4, 0);
-  markFinder(0, size - 4);
-
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      const inFinder =
-        (x < 4 && y < 4) ||
-        (x >= size - 4 && y < 4) ||
-        (x < 4 && y >= size - 4);
-      if (inFinder) continue;
-      hash ^= (x + 1) * 31 + (y + 1) * 17;
-      hash = Math.imul(hash, 16777619);
-      cells[y * size + x] = (hash & 1) === 1;
-    }
-  }
-  return cells;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function buildPrintableInvoiceHtml(order: OrderDTO): string {
-  const refCode = order.shipment?.trackingCode || order.orderCode;
-  const addr = order.shippingAddress;
-  const fullAddr = [
-    addr?.streetLine,
-    addr?.wardName,
-    addr?.districtName,
-    addr?.provinceName,
-  ]
-    .filter(Boolean)
-    .join(', ');
-  const totalDiscount =
-    (order.comboDiscountVnd || 0) + (order.voucherDiscountVnd || 0);
-  const codAmount =
-    order.paymentMethod === PaymentMethod.COD
-      ? (order.shipment?.codCollectVnd ?? order.totalAmountVnd)
-      : 0;
-
-  const itemRows = order.items
-    .map(
-      (item, idx) => `
-      <tr>
-        <td style="padding:8px;border-bottom:1px solid #e5d8c3;text-align:center;">${idx + 1}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5d8c3;">
-          <strong>${escapeHtml(item.productName)}</strong><br/>
-          <span style="font-size:11px;color:#6c5c4e;">SKU: ${escapeHtml(item.skuCode)} · ${escapeHtml(item.colorName)} · Size ${escapeHtml(item.sizeCode)}</span>
-        </td>
-        <td style="padding:8px;border-bottom:1px solid #e5d8c3;text-align:center;font-family:monospace;">${item.qty}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5d8c3;text-align:right;font-family:monospace;">${FORMAT_VND(item.unitPriceVnd)}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5d8c3;text-align:right;font-family:monospace;">${FORMAT_VND(item.netRefundableUnitVnd * item.qty)}</td>
-      </tr>`,
-    )
-    .join('');
-
-  return `<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="utf-8" />
-  <title>Phiếu giao hàng & Hóa đơn - ${escapeHtml(order.orderCode)}</title>
-  <style>
-    body { font-family: "Be Vietnam Pro", Arial, sans-serif; color: #1C1410; margin: 0; padding: 28px; background: #fff; }
-    .sheet { max-width: 780px; margin: 0 auto; border: 1px solid #B08A4A; padding: 28px; }
-    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #1C1410; padding-bottom: 16px; }
-    .brand h1 { margin: 0; font-size: 22px; letter-spacing: 0.14em; }
-    .brand p { margin: 4px 0 0; font-size: 11px; color: #6c5c4e; }
-    .doc-title { text-align: right; }
-    .doc-title h2 { margin: 0; font-size: 16px; letter-spacing: 0.08em; }
-    .meta { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 18px; font-size: 12px; }
-    .box { background: #FBF7EF; border: 1px solid #EBD9B4; padding: 12px; border-radius: 8px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 18px; font-size: 12px; }
-    th { background: #F4EBDA; color: #5C4B41; text-align: left; padding: 8px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; }
-    .totals { margin-top: 16px; margin-left: auto; width: 320px; font-size: 12px; }
-    .totals div { display: flex; justify-content: space-between; padding: 4px 0; }
-    .totals .grand { border-top: 2px solid #1C1410; margin-top: 6px; padding-top: 8px; font-size: 15px; font-weight: 700; }
-    .sigs { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 36px; text-align: center; font-size: 12px; }
-    .sig-space { height: 64px; }
-    @media print { body { padding: 0; } .sheet { border: none; } }
-  </style>
-</head>
-<body>
-  <div class="sheet">
-    <div class="header">
-      <div class="brand">
-        <h1>TRYVIBE FASHION ATELIER</h1>
-        <p>Flagship Hà Nội: 28 Tràng Tiền, Hoàn Kiếm · Showroom TP.HCM: 112 Đồng Khởi, Q.1</p>
-        <p>Hotline: 1900 6868 · support@tryvibeatelier.vn</p>
-      </div>
-      <div class="doc-title">
-        <h2>PHIẾU GIAO HÀNG KIÊM HÓA ĐƠN</h2>
-        <p style="margin:4px 0 0;font-family:monospace;font-size:13px;"><strong>${escapeHtml(order.orderCode)}</strong></p>
-        <p style="margin:2px 0 0;font-size:11px;color:#6c5c4e;">Ngày đặt: ${escapeHtml(formatDateTime(order.createdAt))}</p>
-      </div>
-    </div>
-    <div class="meta">
-      <div class="box">
-        <div style="font-size:10px;text-transform:uppercase;color:#8A672C;letter-spacing:0.12em;">Thông tin người nhận</div>
-        <p style="margin:6px 0 2px;"><strong>${escapeHtml(addr?.recipientName || 'Khách hàng Atelier')}</strong></p>
-        <p style="margin:2px 0;">SĐT: ${escapeHtml(addr?.phone || '—')}</p>
-        <p style="margin:2px 0;">Địa chỉ: ${escapeHtml(fullAddr || '—')}</p>
-        ${order.customerEmail ? `<p style="margin:2px 0;">Email: ${escapeHtml(order.customerEmail)}</p>` : ''}
-        ${order.giftNote ? `<p style="margin:6px 0 0;font-style:italic;">Lời chúc quà tặng: "${escapeHtml(order.giftNote)}"</p>` : ''}
-      </div>
-      <div class="box">
-        <div style="font-size:10px;text-transform:uppercase;color:#8A672C;letter-spacing:0.12em;">Vận chuyển & Thanh toán</div>
-        <p style="margin:6px 0 2px;">Vận chuyển: <strong>${escapeHtml(order.shippingMethod)}</strong></p>
-        <p style="margin:2px 0;">Mã vận đơn / Ref: <strong style="font-family:monospace;">${escapeHtml(refCode)}</strong></p>
-        <p style="margin:2px 0;">Kho xuất: <strong style="font-family:monospace;">${escapeHtml(order.shipment?.warehouseCode || 'CENTRAL_WH')}</strong></p>
-        <p style="margin:2px 0;">Thanh toán: <strong>${escapeHtml(order.paymentMethod)}</strong></p>
-        <p style="margin:2px 0;">COD thu hộ: <strong style="font-family:monospace;">${FORMAT_VND(codAmount)}</strong></p>
-      </div>
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th style="text-align:center;width:44px;">STT</th>
-          <th>Sản phẩm / Phân loại</th>
-          <th style="text-align:center;width:54px;">SL</th>
-          <th style="text-align:right;width:110px;">Đơn giá</th>
-          <th style="text-align:right;width:120px;">Thành tiền</th>
-        </tr>
-      </thead>
-      <tbody>${itemRows}</tbody>
-    </table>
-    <div class="totals">
-      <div><span>Tạm tính:</span><span style="font-family:monospace;">${FORMAT_VND(order.subtotalVnd)}</span></div>
-      ${totalDiscount > 0 ? `<div><span>Giảm giá (${escapeHtml(order.voucherCode || 'Ưu đãi')}):</span><span style="font-family:monospace;">-${FORMAT_VND(totalDiscount)}</span></div>` : ''}
-      ${order.packagingPriceVnd > 0 ? `<div><span>Hộp quà Atelier:</span><span style="font-family:monospace;">${FORMAT_VND(order.packagingPriceVnd)}</span></div>` : ''}
-      <div><span>Phí vận chuyển:</span><span style="font-family:monospace;">${FORMAT_VND(order.shippingFeeVnd)}</span></div>
-      <div class="grand"><span>TỔNG THANH TOÁN:</span><span style="font-family:monospace;">${FORMAT_VND(order.totalAmountVnd)}</span></div>
-    </div>
-    <div class="sigs">
-      <div><strong>Người lập phiếu / Đóng gói</strong><div class="sig-space"></div><span>(Ký & ghi rõ họ tên)</span></div>
-      <div><strong>Khách hàng / Người nhận</strong><div class="sig-space"></div><span>(Xác nhận nguyên vẹn & đủ hàng)</span></div>
-    </div>
-  </div>
-</body>
-</html>`;
-}
-
-export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
   const [orders, setOrders] = useState<OrderDTO[]>([]);
+  const [ordersServerTotal, setOrdersServerTotal] = useState<number>(0);
+  const [serverFilteredOrders, setServerFilteredOrders] = useState<
+    OrderDTO[] | null
+  >(null);
+  const [serverOrdersLoading, setServerOrdersLoading] = useState(false);
   const [rmas, setRmas] = useState<RmaRequestDTO[]>([]);
+  const [rmasServerTotal, setRmasServerTotal] = useState<number>(0);
+  const [warehouses, setWarehouses] = useState<WarehouseDto[]>([]);
+  const [stockLevels, setStockLevels] = useState<StockLevelAdminDto[]>([]);
+  const [orderReceipts, setOrderReceipts] = useState<PaymentReceiptDTO[]>([]);
+  const [orderEInvoices, setOrderEInvoices] = useState<EInvoiceDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
@@ -362,13 +125,26 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
     message: string;
   } | null>(null);
 
-  // Filters
+  // Filters & Workflow Guide
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [showGuide, setShowGuide] = useState(false);
+
+  // Stage 6 Modals & Drawers
+  const [selectedOrderCode, setSelectedOrderCode] = useState<string | null>(
+    null,
+  );
+  const [showPosCreateModal, setShowPosCreateModal] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<OrderDTO | null>(null);
+  const [historyOrderCode, setHistoryOrderCode] = useState<string | null>(null);
+  const [partialCancelTarget, setPartialCancelTarget] = useState<{
+    order: OrderDTO;
+    item: OrderItemDTO;
+  } | null>(null);
 
   // Inline Pack Photo & MinIO Upload state
   const [packingOrderCode, setPackingOrderCode] = useState<string | null>(null);
-  const [packPhotoUrl, setPackPhotoUrl] = useState(DEFAULT_PACK_PHOTO_URL);
+  const [packPhotoUrl, setPackPhotoUrl] = useState('');
   const [packPhotoUploading, setPackPhotoUploading] = useState(false);
   const [packPhotoProgress, setPackPhotoProgress] = useState(0);
   const [packPhotoPreviewUrl, setPackPhotoPreviewUrl] = useState<string | null>(
@@ -385,12 +161,10 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
   const [cancellingOrder, setCancellingOrder] = useState<OrderDTO | null>(null);
   const [cancelOrderReason, setCancelOrderReason] = useState('');
 
-  // Reject RMA Modal state
-  const [rejectingRma, setRejectingRma] = useState<RmaRequestDTO | null>(null);
-  const [rejectRmaReason, setRejectRmaReason] = useState('');
-
-  // Printable Invoice / Delivery Slip Overlay state
+  // Printable Invoice / Delivery Slip Overlay state (with REAL ISO/IEC 18004 QR from BFF)
   const [invoiceOrder, setInvoiceOrder] = useState<OrderDTO | null>(null);
+  const [invoiceRealQrUrl, setInvoiceRealQrUrl] = useState<string | null>(null);
+  const [invoiceQrLoading, setInvoiceQrLoading] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -399,6 +173,37 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
       }
     };
   }, []);
+
+  // Load real ISO/IEC 18004 QR SVG from BFF when printable invoice overlay opens
+  useEffect(() => {
+    if (!invoiceOrder) {
+      setInvoiceRealQrUrl(null);
+      setInvoiceQrLoading(false);
+      return;
+    }
+    const primaryShipment = getOrderShipments(invoiceOrder)[0];
+    if (!primaryShipment?.id) {
+      setInvoiceRealQrUrl(null);
+      setInvoiceQrLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setInvoiceQrLoading(true);
+    void adminFetchText(
+      `/api/v1/admin/shipments/${encodeURIComponent(primaryShipment.id)}/qr-svg`,
+    ).then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.data) {
+        setInvoiceRealQrUrl(parseRealQrSvgToDataUrl(res.data));
+      } else {
+        setInvoiceRealQrUrl(null);
+      }
+      setInvoiceQrLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [invoiceOrder]);
 
   const resetPackPhotoUploadState = useCallback(() => {
     if (packPhotoObjectUrlRef.current) {
@@ -515,34 +320,72 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
     }
   };
 
-  // 3-Criterion QC Checklist Dialog state
-  const [qcRma, setQcRma] = useState<RmaRequestDTO | null>(null);
-  const [tagsIntact, setTagsIntact] = useState(true);
-  const [unwashed, setUnwashed] = useState(true);
-  const [noStainsOrOdor, setNoStainsOrOdor] = useState(true);
-  const [qcPassedOverride, setQcPassedOverride] = useState<boolean | null>(
-    null,
-  );
-  const [inspectorNote, setInspectorNote] = useState('');
-
   const loadData = useCallback(async () => {
     setLoading(true);
-    const [ordersRes, rmaRes] = await Promise.all([
-      adminFetch<unknown>('/api/v1/admin/orders'),
-      adminFetch<unknown>('/api/v1/admin/rma'),
-    ]);
+    const ordersQs = buildQueryString({ limit: ADMIN_ORDERS_FETCH_LIMIT });
+    const rmaQs = buildQueryString({ limit: ADMIN_RMA_FETCH_LIMIT });
+    const [ordersRes, rmaRes, whRes, stockRes, receiptsRes, einvoicesRes] =
+      await Promise.all([
+        adminFetch<unknown>(`/api/v1/admin/orders${ordersQs}`),
+        adminFetch<unknown>(`/api/v1/admin/rma${rmaQs}`),
+        adminFetch<unknown>('/api/v1/admin/inventory/warehouses'),
+        adminFetch<unknown>('/api/v1/admin/inventory/stock-levels'),
+        canReadEInvoice
+          ? adminFetch<unknown>('/api/v1/admin/receipts?limit=200')
+          : Promise.resolve(null),
+        canReadEInvoice
+          ? adminFetch<unknown>('/api/v1/admin/einvoices?limit=200')
+          : Promise.resolve(null),
+      ]);
 
     if (ordersRes.ok) {
-      setOrders(
-        extractList<OrderDTO>(ordersRes.data, ['items', 'orders', 'list']),
+      const parsedOrders = extractPaginatedList<OrderDTO>(
+        ordersRes.data,
+        ['items', 'orders', 'list'],
+        ADMIN_ORDERS_FETCH_LIMIT,
       );
+      setOrders(parsedOrders.items);
+      setOrdersServerTotal(parsedOrders.pagination.total);
+      setServerFilteredOrders(null);
     }
     if (rmaRes.ok) {
-      setRmas(
-        extractList<RmaRequestDTO>(rmaRes.data, [
+      const parsedRmas = extractPaginatedList<RmaRequestDTO>(
+        rmaRes.data,
+        ['items', 'rmas', 'requests', 'list'],
+        ADMIN_RMA_FETCH_LIMIT,
+      );
+      setRmas(parsedRmas.items);
+      setRmasServerTotal(parsedRmas.pagination.total);
+    }
+    if (whRes.ok) {
+      setWarehouses(
+        extractList<WarehouseDto>(whRes.data, ['items', 'warehouses', 'list']),
+      );
+    }
+    if (stockRes.ok) {
+      setStockLevels(
+        extractList<StockLevelAdminDto>(stockRes.data, [
           'items',
-          'rmas',
-          'requests',
+          'stockLevels',
+          'list',
+        ]),
+      );
+    }
+    if (receiptsRes?.ok) {
+      setOrderReceipts(
+        extractList<PaymentReceiptDTO>(receiptsRes.data, [
+          'items',
+          'receipts',
+          'list',
+        ]),
+      );
+    }
+    if (einvoicesRes?.ok) {
+      setOrderEInvoices(
+        extractList<EInvoiceDTO>(einvoicesRes.data, [
+          'items',
+          'einvoices',
+          'invoices',
           'list',
         ]),
       );
@@ -552,11 +395,11 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
         kind: 'error',
         message:
           ordersRes.error?.message ||
-          'Chưa thể tải danh sách đơn hàng & RMA. Kiểm tra quyền ORDER_READ và dịch vụ order-rma (:4006).',
+          'Chưa thể tải danh sách đơn hàng & đổi trả. Vui lòng kiểm tra quyền truy cập và kết nối máy chủ.',
       });
     }
     setLoading(false);
-  }, []);
+  }, [canReadEInvoice]);
 
   useEffect(() => {
     void loadData();
@@ -570,19 +413,92 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
     [orders],
   );
 
+  const totalShipmentsCount = useMemo(
+    () => orders.reduce((acc, o) => acc + getOrderShipments(o).length, 0),
+    [orders],
+  );
+
+  const receiptsByOrderCode = useMemo(() => {
+    const map = new Map<string, PaymentReceiptDTO[]>();
+    for (const r of orderReceipts) {
+      const list = map.get(r.orderCode) ?? [];
+      list.push(r);
+      map.set(r.orderCode, list);
+    }
+    return map;
+  }, [orderReceipts]);
+
+  const einvoicesByOrderCode = useMemo(() => {
+    const map = new Map<string, EInvoiceDTO[]>();
+    for (const inv of orderEInvoices) {
+      const list = map.get(inv.orderCode) ?? [];
+      list.push(inv);
+      map.set(inv.orderCode, list);
+    }
+    return map;
+  }, [orderEInvoices]);
+
+  const ordersHitFetchCap =
+    ordersServerTotal > orders.length ||
+    orders.length >= ADMIN_ORDERS_FETCH_LIMIT;
+
+  // When the store has >= 1000 orders, query BFF server-side with `status` & `q` so older rows remain searchable
+  useEffect(() => {
+    const trimmedQ = searchQuery.trim();
+    const hasFilter = statusFilter !== 'ALL' || trimmedQ.length > 0;
+    if (!ordersHitFetchCap || !hasFilter) {
+      setServerFilteredOrders(null);
+      setServerOrdersLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setServerOrdersLoading(true);
+      const qs = buildQueryString({
+        limit: ADMIN_ORDERS_FETCH_LIMIT,
+        status: statusFilter !== 'ALL' ? statusFilter : undefined,
+        q: trimmedQ || undefined,
+      });
+      void adminFetch<unknown>(`/api/v1/admin/orders${qs}`).then((res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          const parsed = extractPaginatedList<OrderDTO>(
+            res.data,
+            ['items', 'orders', 'list'],
+            ADMIN_ORDERS_FETCH_LIMIT,
+          );
+          setServerFilteredOrders(parsed.items);
+        }
+        setServerOrdersLoading(false);
+      });
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [ordersHitFetchCap, statusFilter, searchQuery]);
+
   const filteredOrders = useMemo(() => {
+    const sourceOrders = serverFilteredOrders ?? orders;
     const q = searchQuery.trim().toLowerCase();
-    return orders.filter((order) => {
+    return sourceOrders.filter((order) => {
       if (statusFilter !== 'ALL' && order.status !== statusFilter) {
         return false;
       }
       if (q) {
+        const shipments = getOrderShipments(order);
         const hay = [
           order.orderCode,
           order.customerEmail ?? '',
           order.shippingAddress?.recipientName ?? '',
           order.shippingAddress?.phone ?? '',
           order.paymentMethod,
+          order.orderChannel ?? '',
+          order.parentOrderCode ?? '',
+          order.replacementOrderCode ?? '',
+          ...shipments.map((s) => s.trackingCode),
         ]
           .join(' ')
           .toLowerCase();
@@ -590,7 +506,29 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
       }
       return true;
     });
-  }, [orders, statusFilter, searchQuery]);
+  }, [orders, serverFilteredOrders, statusFilter, searchQuery]);
+
+  const ordersPag = usePagination(filteredOrders, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [statusFilter, searchQuery, activeSubView],
+  });
+
+  const selectedDetailOrder = useMemo(() => {
+    if (!selectedOrderCode) return null;
+    return (
+      (serverFilteredOrders ?? []).find(
+        (o) => o.orderCode === selectedOrderCode,
+      ) ??
+      orders.find((o) => o.orderCode === selectedOrderCode) ??
+      null
+    );
+  }, [orders, serverFilteredOrders, selectedOrderCode]);
+
+  const latePaymentsPag = usePagination(latePaymentOrders, {
+    defaultPageSize: 5,
+    pageSizeOptions: [5, 10, 20],
+  });
 
   const handleRefundLatePayment = async (orderCode: string) => {
     setBusyAction(`refund-${orderCode}`);
@@ -617,14 +555,22 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
   };
 
   const handlePackOrder = async (orderCode: string) => {
+    const trimmedPackPhotoUrl = packPhotoUrl.trim();
+    if (!trimmedPackPhotoUrl) {
+      setPackPhotoError(
+        'Vui lòng tải lên ảnh hộp quà thực tế hoặc nhập URL ảnh đóng gói trước khi xác nhận.',
+      );
+      return;
+    }
     setBusyAction(`pack-${orderCode}`);
     setFeedback(null);
+    setPackPhotoError(null);
     const res = await adminFetch<unknown>(
       `/api/v1/admin/orders/${encodeURIComponent(orderCode)}/pack`,
       {
         method: 'POST',
         body: JSON.stringify({
-          packPhotoUrl: packPhotoUrl.trim() || DEFAULT_PACK_PHOTO_URL,
+          packPhotoUrl: trimmedPackPhotoUrl,
         }),
       },
     );
@@ -647,7 +593,7 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
 
   const handleOrderTransition = async (
     orderCode: string,
-    step: 'ship' | 'deliver' | 'complete',
+    step: 'deliver' | 'complete',
   ) => {
     setBusyAction(`${step}-${orderCode}`);
     setFeedback(null);
@@ -657,11 +603,9 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
     );
     if (res.ok) {
       const msg =
-        step === 'ship'
-          ? `Đơn ${orderCode} đã bàn giao đơn vị vận chuyển (SHIPPED).`
-          : step === 'deliver'
-            ? `Đơn ${orderCode} đã xác nhận giao thành công (DELIVERED).`
-            : `Đơn ${orderCode} đã chuyển sang Hoàn tất (COMPLETED).`;
+        step === 'deliver'
+          ? `Đơn ${orderCode} đã xác nhận giao thành công (DELIVERED).`
+          : `Đơn ${orderCode} đã chuyển sang Hoàn tất (COMPLETED).`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({ kind: 'success', title: 'VẬN HÀNH ĐƠN', message: msg });
       await loadData();
@@ -719,152 +663,110 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
     setBusyAction(null);
   };
 
-  const handleApproveRma = async (rma: RmaRequestDTO) => {
-    setBusyAction(`approve-${rma.id}`);
-    setFeedback(null);
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/rma/${encodeURIComponent(rma.id)}/approve`,
-      { method: 'POST', body: JSON.stringify({}) },
-    );
-    if (res.ok) {
-      const msg = `Đã duyệt phiếu RMA ${rma.rmaCode} (${rma.exchangeMode === RmaExchangeMode.INSTANT_2WAY ? 'Đổi 2 chiều tức thì' : 'Kiểm định QC chuẩn'}).`;
-      setFeedback({ kind: 'success', message: msg });
-      emitPortalToast({ kind: 'success', title: 'DUYỆT RMA', message: msg });
-      await loadData();
-      onRefreshOverview?.();
-    } else {
-      setFeedback({
-        kind: 'error',
-        message:
-          res.error?.message || `Không thể duyệt phiếu RMA ${rma.rmaCode}.`,
-      });
-    }
-    setBusyAction(null);
-  };
-
-  const handleConfirmRejectRma = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!rejectingRma) return;
-    if (rejectRmaReason.trim().length < 2) {
-      setFeedback({
-        kind: 'error',
-        message: 'Vui lòng nhập lý do từ chối RMA để thông báo khách hàng.',
-      });
-      return;
-    }
-
-    setBusyAction(`reject-rma-${rejectingRma.id}`);
-    setFeedback(null);
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/rma/${encodeURIComponent(rejectingRma.id)}/reject`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ reason: rejectRmaReason.trim() }),
-      },
-    );
-
-    if (res.ok) {
-      const msg = `Đã từ chối phiếu RMA ${rejectingRma.rmaCode} và gửi thông báo lý do tới khách hàng.`;
-      setFeedback({ kind: 'success', message: msg });
-      emitPortalToast({ kind: 'info', title: 'TỪ CHỐI RMA', message: msg });
-      setRejectingRma(null);
-      setRejectRmaReason('');
-      await loadData();
-      onRefreshOverview?.();
-    } else {
-      setFeedback({
-        kind: 'error',
-        message:
-          res.error?.message ||
-          `Không thể từ chối phiếu RMA ${rejectingRma.rmaCode}.`,
-      });
-    }
-    setBusyAction(null);
-  };
-
-  const openQcDialog = (rma: RmaRequestDTO) => {
-    setQcRma(rma);
-    setTagsIntact(true);
-    setUnwashed(true);
-    setNoStainsOrOdor(true);
-    setQcPassedOverride(null);
-    setInspectorNote('');
-  };
-
-  const computedQcPassed =
-    qcPassedOverride !== null
-      ? qcPassedOverride
-      : tagsIntact && unwashed && noStainsOrOdor;
-
-  const handleSubmitQc = async () => {
-    if (!qcRma) return;
-    setBusyAction(`qc-${qcRma.id}`);
-    setFeedback(null);
-
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/rma/${encodeURIComponent(qcRma.id)}/qc-complete`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          tagsIntact,
-          unwashed,
-          noStainsOrOdor,
-          passed: computedQcPassed,
-          inspectorNote: inspectorNote.trim() || undefined,
-        }),
-      },
-    );
-
-    if (res.ok) {
-      const msg = computedQcPassed
-        ? `QC ĐẠT cho ${qcRma.rmaCode} — đã hoàn tồn kho / kích hoạt hoàn tiền hoặc chốt đơn đổi.`
-        : `QC KHÔNG ĐẠT cho ${qcRma.rmaCode} — đã ghi nhận trạng thái QC_FAILED.`;
-      setFeedback({ kind: 'success', message: msg });
-      emitPortalToast({ kind: 'success', title: 'KIỂM ĐỊNH QC', message: msg });
-      setQcRma(null);
-      await loadData();
-      onRefreshOverview?.();
-    } else {
-      setFeedback({
-        kind: 'error',
-        message:
-          res.error?.message ||
-          `Không thể hoàn tất kiểm định QC cho ${qcRma.rmaCode}.`,
-      });
-    }
-    setBusyAction(null);
-  };
-
   const handleDownloadInvoiceHtml = (order: OrderDTO) => {
-    const html = buildPrintableInvoiceHtml(order);
+    const html = buildPrintableInvoiceHtml(order, invoiceRealQrUrl);
     const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `phieu-giao-hang-${order.orderCode}.html`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerBlobDownload(blob, `phieu-giao-hang-${order.orderCode}.html`);
     emitPortalToast({
       kind: 'success',
       title: 'PHIẾU GIAO HÀNG & HÓA ĐƠN',
-      message: `Đã tải phiếu giao hàng ${order.orderCode} (.html sẵn sàng in / xuất PDF).`,
+      message: `Đã tải phiếu giao hàng ${order.orderCode} kèm mã QR chuẩn ISO/IEC 18004.`,
     });
   };
 
-  const qrCells = useMemo(
-    () =>
-      invoiceOrder
-        ? buildDeterministicMatrixCells(
-            `${invoiceOrder.orderCode}|${invoiceOrder.shipment?.trackingCode ?? ''}`,
-          )
-        : [],
-    [invoiceOrder],
-  );
+  const handleDownloadInvoiceAwbPdf = async (order: OrderDTO) => {
+    const primaryShipment = getOrderShipments(order)[0];
+    if (!primaryShipment) return;
+    setBusyAction(`invoice-pdf-${primaryShipment.id}`);
+    const res = await adminFetchBlob(
+      `/api/v1/admin/shipments/${encodeURIComponent(primaryShipment.id)}/label-pdf`,
+    );
+    if (res.ok && res.data) {
+      triggerBlobDownload(
+        res.data,
+        `AWB-${order.orderCode}-${primaryShipment.trackingCode}.pdf`,
+      );
+      emitPortalToast({
+        kind: 'success',
+        title: 'TẢI NHÃN AWB PDF',
+        message: `Đã tải AWB PDF thật cho vận đơn ${primaryShipment.trackingCode}.`,
+      });
+    } else {
+      setFeedback({
+        kind: 'error',
+        message:
+          res.error?.message || 'Chưa thể tải nhãn AWB PDF cho vận đơn này.',
+      });
+    }
+    setBusyAction(null);
+  };
+
+  const handleJumpToOrderCode = (orderCode: string) => {
+    setActiveSubView('ORDERS');
+    setStatusFilter('ALL');
+    setSearchQuery(orderCode);
+    setSelectedOrderCode(orderCode);
+  };
+
+  const handleDownloadOrderReceiptPdf = async (receipt: PaymentReceiptDTO) => {
+    setBusyAction(`ord-receipt-pdf-${receipt.id}`);
+    const res = await adminFetchBlob(
+      `/api/v1/admin/receipts/${encodeURIComponent(receipt.id)}/pdf`,
+    );
+    setBusyAction(null);
+    if (res.ok && res.data) {
+      triggerBlobDownload(res.data, `${receipt.receiptNumber}.pdf`);
+      emitPortalToast({
+        kind: 'success',
+        title: 'TẢI BIÊN LAI PDF',
+        message: `Đã tải biên lai ${receipt.receiptNumber} cho đơn ${receipt.orderCode}.`,
+      });
+    } else {
+      setFeedback({
+        kind: 'error',
+        message:
+          res.error?.message ||
+          `Chưa thể tải biên lai PDF ${receipt.receiptNumber}.`,
+      });
+    }
+  };
+
+  const handleDownloadOrderEInvoiceDoc = async (
+    einvoice: EInvoiceDTO,
+    kind: 'pdf' | 'xml',
+  ) => {
+    setBusyAction(`ord-einvoice-${kind}-${einvoice.id}`);
+    const res = await adminFetchBlob(
+      `/api/v1/admin/einvoices/${encodeURIComponent(einvoice.id)}/${kind}`,
+      kind === 'xml'
+        ? { headers: { Accept: 'application/xml, text/xml, */*' } }
+        : undefined,
+    );
+    setBusyAction(null);
+    const displayNo = formatInvoiceDisplayNo(
+      einvoice.symbol,
+      einvoice.invoiceNumber,
+    );
+    if (res.ok && res.data) {
+      const safeStem = displayNo.replace(/[^A-Za-z0-9_-]/g, '_');
+      triggerBlobDownload(res.data, `HDDT-${safeStem}.${kind}`);
+      emitPortalToast({
+        kind: 'success',
+        title: kind === 'pdf' ? 'TẢI HĐĐT PDF' : 'TẢI HĐĐT XML TT 78',
+        message: `Đã tải ${kind.toUpperCase()} hóa đơn ${displayNo} của đơn ${einvoice.orderCode}.`,
+      });
+    } else {
+      setFeedback({
+        kind: 'error',
+        message:
+          res.error?.message ||
+          `Chưa thể tải ${kind.toUpperCase()} hóa đơn ${displayNo}.`,
+      });
+    }
+  };
 
   return (
-    <div data-testid="orders-rma-tab" className="space-y-8">
+    <div data-testid="orders-rma-tab" className="space-y-6">
       {/* Prominent Late-Payment Alert Banner */}
       {latePaymentOrders.length > 0 ? (
         <section
@@ -889,7 +791,7 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
           </div>
 
           <div className="mt-4 space-y-2.5">
-            {latePaymentOrders.map((order) => (
+            {latePaymentsPag.paginatedItems.map((order) => (
               <div
                 key={order.id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#8B2E2E]/35 bg-white px-4 py-3 text-xs"
@@ -926,34 +828,106 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
               </div>
             ))}
           </div>
+          {latePaymentsPag.totalPages > 1 ? (
+            <PaginationBar
+              compact
+              page={latePaymentsPag.page}
+              pageSize={latePaymentsPag.pageSize}
+              totalItems={latePaymentsPag.totalItems}
+              onPageChange={latePaymentsPag.setPage}
+              onPageSizeChange={latePaymentsPag.setPageSize}
+              pageSizeOptions={latePaymentsPag.pageSizeOptions}
+              itemLabel="đơn TT trễ"
+              className="mt-3 rounded-2xl"
+            />
+          ) : null}
         </section>
       ) : null}
 
-      {/* Main Orders Fulfillment Ledger */}
+      {/* Top OMS Overview Header & 4-View Sub-Tab Switcher */}
       <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <p className="ledger-eyebrow text-[#8A672C]">
-              Order Fulfillment Ledger · Đóng gói, Giao vận, Hoàn tất &amp; In
-              Phiếu giao
+              Quản lý Đơn bán · Giao vận · Đổi / Trả hàng · Đối soát thu hộ COD
             </p>
             <h2 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-              Quản lý Đơn hàng (
-              <AnimatedTelemetryNumber value={filteredOrders.length} /> /{' '}
-              <AnimatedTelemetryNumber value={orders.length} />)
+              Đơn hàng &amp; Đổi / Trả hàng (
+              <AnimatedTelemetryNumber
+                value={Math.max(orders.length, ordersServerTotal)}
+              />{' '}
+              đơn ·{' '}
+              <AnimatedTelemetryNumber
+                value={Math.max(rmas.length, rmasServerTotal)}
+              />{' '}
+              phiếu đổi trả)
             </h2>
           </div>
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadData()}
-            className="rounded-full bg-[#1C1410] px-5 py-2 text-xs uppercase tracking-[0.16em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
-          >
-            {loading ? 'Đang tải...' : 'Làm mới đơn & RMA'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGuide((prev) => !prev)}
+              className={`rounded-full border px-3.5 py-2 text-xs font-medium transition-colors ${
+                showGuide
+                  ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                  : 'border-[#B08A4A]/45 bg-[#FBF7EF] text-[#8A672C] hover:bg-[#F4EBDA]'
+              }`}
+            >
+              ? Quy trình xử lý
+            </button>
+            {canCreatePos ? (
+              <button
+                type="button"
+                data-testid="btn-open-pos-create"
+                onClick={() => setShowPosCreateModal(true)}
+                className="rounded-full bg-[#1C1410] px-5 py-2 text-xs font-medium uppercase tracking-[0.12em] text-[#EBCF8F] hover:opacity-90"
+              >
+                + Tạo đơn tại quầy
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadData()}
+              className="rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-4 py-2 text-xs text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-50"
+            >
+              {loading ? 'Đang tải...' : 'Làm mới'}
+            </button>
+          </div>
         </div>
 
+        {/* Collapsible 4-Step Business Workflow Guide */}
+        {showGuide ? (
+          <div className="mt-4 grid gap-2.5 rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl bg-white p-3">
+              <p className="font-semibold text-[#8A672C]">1. Đơn hàng</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
+                Quản lý đơn từ Web, tại quầy &amp; Zalo: xác nhận, đóng gói kèm ảnh hộp quà, in phiếu giao, hoàn tất hoặc hủy đơn.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white p-3">
+              <p className="font-semibold text-[#8A672C]">2. Giao vận &amp; Mã vận đơn</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
+                Tách kiện theo từng kho, bàn giao cho GHN / GHTK / AhaMove / ViettelPost, tải nhãn dán PDF kèm mã QR &amp; phiếu nhặt hàng.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white p-3">
+              <p className="font-semibold text-[#8A672C]">3. Đổi / Trả hàng</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
+                Xử lý khi khách đã nhận hàng muốn đổi size, đổi màu hoặc trả hoàn tiền: duyệt phiếu, kiểm định 3 tiêu chí tại kho &amp; tạo đơn đổi.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white p-3">
+              <p className="font-semibold text-[#8A672C]">4. Đối soát thu hộ COD</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
+                Nạp bảng kê từ hãng vận chuyển để tự khớp tiền shipper đã thu hộ, phát hiện đơn lệch tiền và chốt về sổ quỹ.
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Live Telemetry Health Bar */}
         <div className="mt-4 rounded-2xl border border-[#B08A4A]/20 bg-[#FBF7EF]/80 px-4 py-3">
           <LiveStackedHealthBar
             segments={[
@@ -969,7 +943,7 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
               },
               {
                 id: 'processing',
-                label: 'Đang đóng gói / Vận chuyển',
+                label: 'Đang xử lý / Giao vận',
                 value: orders.filter(
                   (o) =>
                     o.status === OrderStatus.CONFIRMED ||
@@ -981,12 +955,47 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
               },
               {
                 id: 'rma-alerts',
-                label: 'RMA & Thanh toán trễ',
+                label: 'Đổi trả & Thanh toán trễ',
                 value: rmas.length + latePaymentOrders.length,
                 tone: 'crimson',
               },
             ]}
           />
+        </div>
+
+        {/* 4 Clean Sub-View Tabs */}
+        <div
+          role="tablist"
+          aria-label="Phân hệ quản trị Đơn hàng và Đổi trả"
+          className="mt-5 inline-flex flex-wrap gap-1.5 rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-1"
+        >
+          {(
+            [
+              ['ORDERS', `1. Đơn hàng (${orders.length})`],
+              [
+                'SHIPMENTS',
+                `2. Giao vận & Mã vận đơn (${totalShipmentsCount})`,
+              ],
+              ['RMA', `3. Đổi / Trả hàng (${rmas.length})`],
+              ['COD', '4. Đối soát thu hộ COD'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={activeSubView === key}
+              data-testid={`orders-subtab-${key.toLowerCase()}`}
+              onClick={() => setActiveSubView(key)}
+              className={`rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
+                activeSubView === key
+                  ? 'bg-[#1C1410] text-[#EBCF8F] shadow-sm'
+                  : 'text-[#5C4B41] hover:text-[#1C1410]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         {feedback ? (
@@ -1001,519 +1010,523 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
             {feedback.message}
           </div>
         ) : null}
+      </section>
 
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Tìm mã đơn, email, tên người nhận, SĐT..."
-            className="w-72 rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] px-4 py-1.5 text-xs text-[#1C1410] outline-none focus:border-[#1C1410]"
-          />
+      {/* SUB-VIEW 1: ĐƠN HÀNG (BẢNG GỌN + PHÂN TRANG RÕ RÀNG + NGĂN CHI TIẾT) */}
+      {activeSubView === 'ORDERS' ? (
+        <section className="overflow-hidden rounded-3xl border border-[#B08A4A]/30 bg-white">
+          {/* Filter & Search Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 p-5">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Tìm mã đơn, mã vận đơn, tên khách, SĐT..."
+              className="w-72 rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] px-4 py-1.5 text-xs text-[#1C1410] outline-none focus:border-[#1C1410]"
+            />
 
-          <div className="flex flex-wrap gap-1.5">
-            {(
-              [
-                ['ALL', 'Tất cả'],
-                [OrderStatus.CONFIRMED, 'Đã xác nhận'],
-                [OrderStatus.PACKING, 'Đóng gói'],
-                [OrderStatus.SHIPPED, 'Đang giao'],
-                [OrderStatus.DELIVERED, 'Đã giao'],
-                [OrderStatus.COMPLETED, 'Hoàn tất'],
-                [OrderStatus.AWAITING_PAYMENT, 'Chờ TT'],
-                [OrderStatus.CANCELLED, 'Đã hủy'],
-                [OrderStatus.LATE_PAYMENT_NEEDS_REFUND, 'TT Trễ'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setStatusFilter(key)}
-                className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
-                  statusFilter === key
-                    ? 'bg-[#1C1410] text-[#EBCF8F]'
-                    : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="mt-5 space-y-3">
-          {filteredOrders.length === 0 ? (
-            <p className="rounded-2xl border border-[#B08A4A]/20 bg-[#FBF7EF] p-8 text-center text-xs text-[#7A6A5B]">
-              {loading
-                ? 'Đang tải danh sách đơn hàng...'
-                : 'Chưa có đơn hàng nào khớp bộ lọc.'}
-            </p>
-          ) : (
-            filteredOrders.map((order) => {
-              const badge = ORDER_STATUS_STYLE[order.status] ?? {
-                label: order.status,
-                cls: 'border-[#B08A4A]/30 bg-[#FBF7EF] text-[#1C1410]',
-              };
-              const isPackingThis = packingOrderCode === order.orderCode;
-              const canCancelOrder =
-                order.status === OrderStatus.PENDING_RESERVATION ||
-                order.status === OrderStatus.AWAITING_PAYMENT ||
-                order.status === OrderStatus.CONFIRMED ||
-                order.status === OrderStatus.PACKING;
-              const canCompleteOrder =
-                order.status === OrderStatus.DELIVERED ||
-                order.status === OrderStatus.SHIPPED;
-
-              return (
-                <article
-                  key={order.id}
-                  className="rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF]/65 p-4 text-xs"
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['ALL', 'Tất cả'],
+                  [OrderStatus.CONFIRMED, 'Đã xác nhận'],
+                  [OrderStatus.PACKING, 'Đóng gói'],
+                  [OrderStatus.SHIPPED, 'Đang giao'],
+                  [OrderStatus.DELIVERED, 'Đã giao'],
+                  [OrderStatus.COMPLETED, 'Hoàn tất'],
+                  [OrderStatus.AWAITING_PAYMENT, 'Chờ TT'],
+                  [OrderStatus.CANCELLED, 'Đã hủy'],
+                  [OrderStatus.LATE_PAYMENT_NEEDS_REFUND, 'TT Trễ'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setStatusFilter(key)}
+                  className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                    statusFilter === key
+                      ? 'bg-[#1C1410] text-[#EBCF8F]'
+                      : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#1C1410]'
+                  }`}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-bold text-[#1C1410]">
-                          {order.orderCode}
-                        </span>
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 text-[10px] uppercase tracking-[0.1em] ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                        <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] text-[#5C4B41]">
-                          {order.paymentMethod} · {order.shippingMethod}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] text-[#5C4B41]">
-                        {order.shippingAddress?.recipientName} ·{' '}
-                        {order.shippingAddress?.phone} ·{' '}
-                        {order.shippingAddress?.streetLine},{' '}
-                        {order.shippingAddress?.districtName},{' '}
-                        {order.shippingAddress?.provinceName}
-                      </p>
-                      <p className="mt-0.5 font-mono text-[11px] text-[#7A6A5B]">
-                        Tạo: {formatDateTime(order.createdAt)} · Tổng:{' '}
-                        <strong className="text-[#1C1410]">
-                          {FORMAT_VND(order.totalAmountVnd)}
-                        </strong>
-                        {order.voucherCode
-                          ? ` · Voucher: ${order.voucherCode} (-${FORMAT_VND(order.voucherDiscountVnd)})`
-                          : ''}
-                        {order.shipment?.trackingCode
-                          ? ` · Vận đơn: ${order.shipment.trackingCode}`
-                          : ''}
-                      </p>
-                      {order.cancelReason ? (
-                        <p className="mt-1 text-[11px] text-[#8B2E2E]">
-                          Lý do hủy: {order.cancelReason}
-                        </p>
-                      ) : null}
-                    </div>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-                    {/* Fulfillment Action Controls */}
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Print Delivery Slip & Summary Invoice */}
-                      <button
-                        type="button"
-                        data-testid={`btn-print-invoice-${order.orderCode}`}
-                        onClick={() => setInvoiceOrder(order)}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[#B08A4A]/50 bg-white px-3 py-1.5 text-[10px] font-medium text-[#1C1410] hover:bg-[#F4EBDA]"
+          {/* Top Compact Pagination Summary (always visible without scrolling) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/15 bg-[#FBF7EF]/60 px-5 py-2 text-[11px] text-[#5C4B41]">
+            <span className="tabular-nums">
+              {filteredOrders.length === 0
+                ? 'Không có đơn hàng nào khớp bộ lọc'
+                : `Hiển thị ${ordersPag.startIndex + 1}–${ordersPag.endIndex} / tổng ${ordersPag.totalItems} đơn hàng · Bấm vào từng dòng để xem chi tiết & chứng từ`}
+            </span>
+            {ordersPag.totalPages > 1 ? (
+              <div className="flex items-center gap-1.5 tabular-nums">
+                <button
+                  type="button"
+                  aria-label="Trang trước"
+                  disabled={ordersPag.page <= 1}
+                  onClick={() => ordersPag.setPage(ordersPag.page - 1)}
+                  className="rounded-full border border-[#B08A4A]/40 bg-white px-2.5 py-0.5 text-[11px] disabled:opacity-40"
+                >
+                  ← Trước
+                </button>
+                <span className="font-mono text-[11px] font-semibold text-[#1C1410]">
+                  Trang {ordersPag.page}/{ordersPag.totalPages}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Trang sau"
+                  disabled={ordersPag.page >= ordersPag.totalPages}
+                  onClick={() => ordersPag.setPage(ordersPag.page + 1)}
+                  className="rounded-full border border-[#B08A4A]/40 bg-white px-2.5 py-0.5 text-[11px] disabled:opacity-40"
+                >
+                  Sau →
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Compact 1-Row-Per-Order Table */}
+          <div className="w-full overflow-x-auto">
+            <table className="w-full min-w-[920px] text-left text-xs">
+              <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.12em] text-[#8A672C]">
+                <tr>
+                  <th className="whitespace-nowrap px-5 py-3">Mã đơn &amp; Kênh</th>
+                  <th className="px-4 py-3">Khách hàng</th>
+                  <th className="px-4 py-3">Sản phẩm</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">
+                    Tổng tiền &amp; TT
+                  </th>
+                  <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
+                  <th className="whitespace-nowrap px-5 py-3 text-right">
+                    Thao tác
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#B08A4A]/15">
+                {filteredOrders.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-6 py-10 text-center text-xs text-[#7A6A5B]"
+                    >
+                      {loading
+                        ? 'Đang tải danh sách đơn hàng...'
+                        : 'Chưa có đơn hàng nào khớp bộ lọc.'}
+                    </td>
+                  </tr>
+                ) : (
+                  ordersPag.paginatedItems.map((order) => {
+                    const badge = ORDER_STATUS_STYLE[order.status] ?? {
+                      label: order.status,
+                      cls: 'border-[#B08A4A]/30 bg-[#FBF7EF] text-[#1C1410]',
+                    };
+                    const shipments = getOrderShipments(order);
+                    const firstItem = order.items[0];
+                    const extraItemCount = Math.max(0, order.items.length - 1);
+                    const totalQty = order.items.reduce(
+                      (sum, it) => sum + Math.max(0, it.qty - (it.cancelledQty ?? 0)),
+                      0,
+                    );
+                    const orderRcList =
+                      receiptsByOrderCode.get(order.orderCode) ?? [];
+                    const orderInvList =
+                      einvoicesByOrderCode.get(order.orderCode) ?? [];
+                    const hasTaxBadge =
+                      canReadEInvoice &&
+                      (orderRcList.length > 0 ||
+                        orderInvList.length > 0 ||
+                        Boolean(order.vatInvoiceRequested));
+                    const canCompleteOrder =
+                      order.status === OrderStatus.DELIVERED ||
+                      order.status === OrderStatus.SHIPPED;
+
+                    const channelLabel =
+                      ORDER_CHANNEL_LABELS[
+                        order.orderChannel ?? OrderChannel.STOREFRONT
+                      ] || order.orderChannel;
+                    const paymentLabel =
+                      PAYMENT_METHOD_LABELS[order.paymentMethod] ||
+                      order.paymentMethod;
+                    const locationShort = [
+                      order.shippingAddress?.districtName,
+                      order.shippingAddress?.provinceName,
+                    ]
+                      .filter(Boolean)
+                      .join(', ');
+
+                    return (
+                      <tr
+                        key={order.id}
+                        onClick={() => setSelectedOrderCode(order.orderCode)}
+                        className={`cursor-pointer transition-colors hover:bg-[#FBF7EF] ${
+                          selectedOrderCode === order.orderCode
+                            ? 'bg-[#F4EBDA]/45'
+                            : ''
+                        }`}
                       >
-                        <PrinterIcon size={12} />
-                        In phiếu giao
-                      </button>
-
-                      {order.status === OrderStatus.CONFIRMED ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextCode = isPackingThis
-                              ? null
-                              : order.orderCode;
-                            setPackingOrderCode(nextCode);
-                            setPackPhotoUrl(DEFAULT_PACK_PHOTO_URL);
-                            resetPackPhotoUploadState();
-                          }}
-                          className="rounded-full bg-[#1C1410] px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[#EBCF8F]"
-                        >
-                          Đóng gói + Ảnh hộp quà
-                        </button>
-                      ) : null}
-
-                      {order.status === OrderStatus.PACKING ||
-                      order.status === OrderStatus.CONFIRMED ? (
-                        <button
-                          type="button"
-                          disabled={busyAction === `ship-${order.orderCode}`}
-                          onClick={() =>
-                            void handleOrderTransition(order.orderCode, 'ship')
-                          }
-                          className="rounded-full border border-[#1C1410] bg-white px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F] disabled:opacity-50"
-                        >
-                          {busyAction === `ship-${order.orderCode}`
-                            ? 'Đang giao...'
-                            : 'Giao vận'}
-                        </button>
-                      ) : null}
-
-                      {order.status === OrderStatus.SHIPPED ? (
-                        <button
-                          type="button"
-                          disabled={busyAction === `deliver-${order.orderCode}`}
-                          onClick={() =>
-                            void handleOrderTransition(
-                              order.orderCode,
-                              'deliver',
-                            )
-                          }
-                          className="rounded-full bg-[#1E4B32] px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-white disabled:opacity-50"
-                        >
-                          {busyAction === `deliver-${order.orderCode}`
-                            ? 'Đang xác nhận...'
-                            : 'Đã giao'}
-                        </button>
-                      ) : null}
-
-                      {canCompleteOrder ? (
-                        <button
-                          type="button"
-                          data-testid={`btn-complete-order-${order.orderCode}`}
-                          disabled={
-                            busyAction === `complete-${order.orderCode}`
-                          }
-                          onClick={() =>
-                            void handleOrderTransition(
-                              order.orderCode,
-                              'complete',
-                            )
-                          }
-                          className="rounded-full bg-[#1C1410] px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
-                        >
-                          {busyAction === `complete-${order.orderCode}`
-                            ? 'Đang hoàn tất...'
-                            : 'Hoàn tất đơn'}
-                        </button>
-                      ) : null}
-
-                      {canCancelOrder ? (
-                        <button
-                          type="button"
-                          data-testid={`btn-cancel-order-${order.orderCode}`}
-                          onClick={() => {
-                            setCancellingOrder(order);
-                            setCancelOrderReason('');
-                          }}
-                          className="rounded-full border border-[#8B2E2E]/45 bg-white px-3 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white"
-                        >
-                          Hủy đơn
-                        </button>
-                      ) : null}
-
-                      {order.status ===
-                      OrderStatus.LATE_PAYMENT_NEEDS_REFUND ? (
-                        <button
-                          type="button"
-                          disabled={busyAction === `refund-${order.orderCode}`}
-                          onClick={() =>
-                            void handleRefundLatePayment(order.orderCode)
-                          }
-                          className="rounded-full bg-[#8B2E2E] px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-white disabled:opacity-50"
-                        >
-                          Hoàn tiền thanh toán trễ
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {/* Inline Pack Photo Upload + URL Input */}
-                  {isPackingThis ? (
-                    <div className="mt-3 space-y-2.5 rounded-xl border border-[#B08A4A]/35 bg-white p-3.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <label
-                          data-testid="pack-photo-upload-btn"
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#B08A4A]/55 bg-[#F4EBDA] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F] ${
-                            packPhotoUploading
-                              ? 'pointer-events-none opacity-60'
-                              : ''
-                          }`}
-                        >
-                          {packPhotoUploading
-                            ? `Đang tải lên (${packPhotoProgress}%)...`
-                            : 'Tải ảnh hộp quà (JPG/PNG/WebP ≤ 10MB)'}
-                          <input
-                            type="file"
-                            data-testid="pack-photo-file-input"
-                            accept="image/jpeg,image/png,image/webp"
-                            disabled={packPhotoUploading}
-                            onChange={(e) => void handlePackPhotoFileChange(e)}
-                            className="hidden"
-                          />
-                        </label>
-
-                        <input
-                          type="url"
-                          value={packPhotoUrl}
-                          onChange={(e) => setPackPhotoUrl(e.target.value)}
-                          placeholder="URL ảnh hộp quà đã đóng gói (MinIO)..."
-                          className="min-w-[240px] flex-1 rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-3 py-1.5 font-mono text-[11px]"
-                        />
-
-                        <button
-                          type="button"
-                          disabled={
-                            packPhotoUploading ||
-                            busyAction === `pack-${order.orderCode}`
-                          }
-                          onClick={() => void handlePackOrder(order.orderCode)}
-                          className="rounded-full bg-[#1C1410] px-4 py-1.5 text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F] disabled:opacity-50"
-                        >
-                          {busyAction === `pack-${order.orderCode}`
-                            ? 'Đang lưu...'
-                            : 'Xác nhận đóng gói'}
-                        </button>
-                      </div>
-
-                      {packPhotoUploading || packPhotoProgress === 100 ? (
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between font-mono text-[10px] text-[#7A6A5B]">
-                            <span>
-                              {packPhotoUploading
-                                ? 'Đang kiểm định Magic Bytes & tải lên MinIO...'
-                                : '✓ Ảnh hộp quà đã lưu trên MinIO và tự động điền URL'}
+                        {/* Col 1: Code, Date, Channel */}
+                        <td className="whitespace-nowrap px-5 py-3.5 align-top">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-xs font-bold text-[#1C1410]">
+                              {order.orderCode}
                             </span>
-                            <span>{packPhotoProgress}%</span>
+                            {order.parentOrderCode ? (
+                              <span
+                                title={`Đơn đổi từ ${order.parentOrderCode}`}
+                                className="rounded bg-[#FFF8EB] px-1.5 py-0.5 text-[9.5px] font-semibold text-[#8A5A12]"
+                              >
+                                Đổi hàng
+                              </span>
+                            ) : null}
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#F4EBDA]">
-                            <div
-                              style={{ width: `${packPhotoProgress}%` }}
-                              className={`h-full rounded-full transition-all duration-300 ${
-                                packPhotoProgress === 100
-                                  ? 'bg-[#2E6B47]'
-                                  : 'bg-[#B08A4A]'
-                              }`}
-                            />
-                          </div>
-                        </div>
-                      ) : null}
+                          <p className="mt-0.5 font-mono text-[10.5px] tabular-nums text-[#7A6A5B]">
+                            {formatDateTime(order.createdAt)} · {channelLabel}
+                          </p>
+                        </td>
 
-                      {packPhotoError ? (
-                        <p
-                          role="alert"
-                          className="rounded-lg border border-[#8B2E2E]/35 bg-[#FFF5F4] px-3 py-1.5 text-[11px] text-[#8B2E2E]"
-                        >
-                          {packPhotoError}
-                        </p>
-                      ) : null}
-
-                      {packPhotoPreviewUrl ||
-                      (packPhotoUrl.trim() &&
-                        packPhotoUrl.trim() !== DEFAULT_PACK_PHOTO_URL) ? (
-                        <div className="flex items-center gap-3 rounded-xl border border-[#B08A4A]/25 bg-[#FBF7EF] p-2.5">
-                          <img
-                            src={packPhotoPreviewUrl || packPhotoUrl.trim()}
-                            alt={`Ảnh đóng gói đơn ${order.orderCode}`}
-                            data-testid="pack-photo-preview"
-                            className="h-16 w-16 rounded-lg border border-[#B08A4A]/30 bg-white object-cover"
-                          />
-                          <div className="min-w-0 flex-1 text-[11px]">
-                            <p className="font-medium text-[#1C1410]">
-                              Xem trước ảnh hộp quà đóng gói
-                              {packPhotoMeta
-                                ? ` · ${packPhotoMeta.fileName} (${packPhotoMeta.sizeKb} KB)`
-                                : ''}
-                            </p>
-                            <p className="mt-0.5 truncate font-mono text-[10px] text-[#7A6A5B]">
-                              {packPhotoUrl.trim()}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              resetPackPhotoUploadState();
-                              setPackPhotoUrl(DEFAULT_PACK_PHOTO_URL);
-                            }}
-                            className="rounded-full border border-[#B08A4A]/40 px-2.5 py-1 text-[10px] text-[#5C4B41] hover:border-[#1C1410]"
+                        {/* Col 2: Customer */}
+                        <td className="px-4 py-3.5 align-top">
+                          <p
+                            className="max-w-[180px] truncate font-medium text-[#1C1410]"
+                            title={order.shippingAddress?.recipientName || ''}
                           >
-                            Xóa ảnh
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
+                            {order.shippingAddress?.recipientName || 'Khách lẻ'}
+                          </p>
+                          <p
+                            className="mt-0.5 max-w-[180px] truncate text-[11px] text-[#7A6A5B]"
+                            title={`${order.shippingAddress?.phone ?? ''} · ${locationShort}`}
+                          >
+                            {order.shippingAddress?.phone || '—'}
+                            {locationShort ? ` · ${locationShort}` : ''}
+                          </p>
+                        </td>
 
-                  {/* Line Items Summary */}
-                  {order.items.length > 0 ? (
-                    <div className="mt-3 grid gap-1.5 border-t border-[#B08A4A]/15 pt-2.5 sm:grid-cols-2">
-                      {order.items.map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between rounded-xl bg-white px-3 py-1.5 text-[11px]"
+                        {/* Col 3: Compact Items Summary */}
+                        <td className="px-4 py-3.5 align-top">
+                          {firstItem ? (
+                            <>
+                              <p
+                                className="max-w-[230px] truncate font-medium text-[#1C1410]"
+                                title={`${firstItem.productName} (${firstItem.colorName} · ${firstItem.sizeCode})`}
+                              >
+                                {firstItem.productName}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[#7A6A5B] tabular-nums">
+                                {firstItem.colorName} · {firstItem.sizeCode}
+                                {extraItemCount > 0
+                                  ? ` · +${extraItemCount} SP khác`
+                                  : ''}{' '}
+                                ({totalQty} món)
+                              </p>
+                            </>
+                          ) : (
+                            <span className="text-[#7A6A5B]">—</span>
+                          )}
+                        </td>
+
+                        {/* Col 4: Amount + Payment + Tax Doc Indicator */}
+                        <td className="whitespace-nowrap px-4 py-3.5 text-right align-top tabular-nums">
+                          <p className="font-mono text-xs font-bold text-[#1C1410]">
+                            {FORMAT_VND(order.totalAmountVnd)}
+                          </p>
+                          <div className="mt-0.5 flex items-center justify-end gap-1 text-[10.5px] text-[#7A6A5B]">
+                            <span>{paymentLabel}</span>
+                            {hasTaxBadge ? (
+                              <span
+                                title="Có biên lai / chứng từ thuế — mở Chi tiết để tải PDF/XML"
+                                className="rounded bg-[#F4EBDA] px-1.5 py-0 text-[9.5px] font-semibold text-[#8A672C]"
+                              >
+                                {orderInvList.length > 0
+                                  ? 'HĐĐT'
+                                  : orderRcList.length > 0
+                                    ? 'Biên lai'
+                                    : 'VAT'}
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+
+                        {/* Col 5: Status + concise note */}
+                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                          <span
+                            className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                          {order.cancelReason ? (
+                            <p
+                              className="mt-1 max-w-[190px] truncate text-[10.5px] text-[#8B2E2E]"
+                              title={formatCancelReasonVi(order.cancelReason)}
+                            >
+                              {formatCancelReasonVi(order.cancelReason)}
+                            </p>
+                          ) : shipments.length > 0 ? (
+                            <p
+                              className="mt-1 max-w-[190px] truncate font-mono text-[10.5px] text-[#7A6A5B]"
+                              title={shipments
+                                .map((s) => s.trackingCode)
+                                .join(', ')}
+                            >
+                              {shipments.length > 1
+                                ? `${shipments.length} kiện · `
+                                : ''}
+                              {shipments[0]?.trackingCode}
+                            </p>
+                          ) : null}
+                        </td>
+
+                        {/* Col 6: Primary Next Action + Detail Button */}
+                        <td
+                          className="whitespace-nowrap px-5 py-3.5 text-right align-top"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          <span className="truncate font-medium text-[#1C1410]">
-                            {item.productName} ({item.colorName} ·{' '}
-                            {item.sizeCode}) × {item.qty}
-                          </span>
-                          <span className="ml-2 shrink-0 font-mono text-[#8A672C]">
-                            Net: {FORMAT_VND(item.netRefundableUnitVnd)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </article>
-              );
-            })
-          )}
-        </div>
-      </section>
+                          <div className="inline-flex shrink-0 items-center justify-end gap-1.5">
+                            {order.status === OrderStatus.CONFIRMED ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedOrderCode(order.orderCode);
+                                  setPackingOrderCode(order.orderCode);
+                                  setPackPhotoUrl(
+                                    resolveOrderPackPhotoUrl(order) ?? '',
+                                  );
+                                  resetPackPhotoUploadState();
+                                }}
+                                className="whitespace-nowrap rounded-full bg-[#1C1410] px-3 py-1 text-[10.5px] font-semibold text-[#EBCF8F] hover:opacity-90"
+                              >
+                                Đóng gói
+                              </button>
+                            ) : null}
 
-      {/* RMA Queue & 3-Criterion QC Checklist */}
-      <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="ledger-eyebrow text-[#8A672C]">
-              RMA &amp; Size Exchange Queue · Đổi Size 2 Chiều, Từ chối &amp;
-              Kiểm định QC
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-              Yêu cầu Đổi / Trả hàng ({rmas.length})
-            </h2>
+                            {order.status === OrderStatus.PACKING ? (
+                              <button
+                                type="button"
+                                onClick={() => setActiveSubView('SHIPMENTS')}
+                                className="whitespace-nowrap rounded-full border border-[#1C1410] bg-white px-3 py-1 text-[10.5px] font-semibold text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                              >
+                                Giao vận →
+                              </button>
+                            ) : null}
+
+                            {order.status === OrderStatus.SHIPPED ? (
+                              <button
+                                type="button"
+                                disabled={
+                                  busyAction === `deliver-${order.orderCode}`
+                                }
+                                onClick={() =>
+                                  void handleOrderTransition(
+                                    order.orderCode,
+                                    'deliver',
+                                  )
+                                }
+                                className="whitespace-nowrap rounded-full bg-[#1E4B32] px-3 py-1 text-[10.5px] font-semibold text-white disabled:opacity-50"
+                              >
+                                {busyAction === `deliver-${order.orderCode}`
+                                  ? '...'
+                                  : 'Đã giao'}
+                              </button>
+                            ) : null}
+
+                            {canCompleteOrder &&
+                            order.status === OrderStatus.DELIVERED ? (
+                              <button
+                                type="button"
+                                data-testid={`btn-complete-order-${order.orderCode}`}
+                                disabled={
+                                  busyAction === `complete-${order.orderCode}`
+                                }
+                                onClick={() =>
+                                  void handleOrderTransition(
+                                    order.orderCode,
+                                    'complete',
+                                  )
+                                }
+                                className="whitespace-nowrap rounded-full bg-[#1C1410] px-3 py-1 text-[10.5px] font-semibold text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+                              >
+                                {busyAction === `complete-${order.orderCode}`
+                                  ? '...'
+                                  : 'Hoàn tất'}
+                              </button>
+                            ) : null}
+
+                            <button
+                              type="button"
+                              data-testid={`btn-order-detail-${order.orderCode}`}
+                              onClick={() =>
+                                setSelectedOrderCode(order.orderCode)
+                              }
+                              className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-3 py-1 text-[10.5px] font-medium text-[#1C1410] hover:border-[#1C1410]"
+                            >
+                              Chi tiết
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
           </div>
-        </div>
 
-        <div className="mt-5 space-y-3">
-          {rmas.length === 0 ? (
-            <p className="rounded-2xl border border-[#B08A4A]/20 bg-[#FBF7EF] p-8 text-center text-xs text-[#7A6A5B]">
-              Chưa có yêu cầu RMA nào.
-            </p>
-          ) : (
-            rmas.map((rma) => {
-              const isInstant =
-                rma.exchangeMode === RmaExchangeMode.INSTANT_2WAY;
-              const canApprove = rma.status === RmaStatus.RMA_REQUESTED;
-              const canReject =
-                rma.status === RmaStatus.RMA_REQUESTED ||
-                rma.status === RmaStatus.RMA_APPROVED ||
-                rma.status === RmaStatus.EXCHANGE_RESERVED ||
-                rma.status === RmaStatus.QC_INSPECTING;
-              const canRunQc =
-                rma.status === RmaStatus.EXCHANGE_RESERVED ||
-                rma.status === RmaStatus.INSTANT_2WAY_DISPATCHED ||
-                rma.status === RmaStatus.RETURN_IN_TRANSIT ||
-                rma.status === RmaStatus.QC_INSPECTING ||
-                rma.status === RmaStatus.RMA_APPROVED;
+          <PaginationBar
+            page={ordersPag.page}
+            pageSize={ordersPag.pageSize}
+            totalItems={ordersPag.totalItems}
+            onPageChange={ordersPag.setPage}
+            onPageSizeChange={ordersPag.setPageSize}
+            pageSizeOptions={ordersPag.pageSizeOptions}
+            itemLabel="đơn hàng"
+            loading={loading || serverOrdersLoading}
+          />
+        </section>
+      ) : null}
 
-              return (
-                <article
-                  key={rma.id}
-                  className="rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF]/70 p-4 text-xs"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-bold text-[#1C1410]">
-                          {rma.rmaCode}
-                        </span>
-                        {rma.orderCode ? (
-                          <span className="font-mono text-[11px] text-[#7A6A5B]">
-                            Đơn {rma.orderCode}
-                          </span>
-                        ) : null}
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] ${
-                            rma.status === RmaStatus.RMA_REJECTED
-                              ? 'bg-[#8B2E2E] text-white'
-                              : 'bg-[#1C1410] text-[#EBCF8F]'
-                          }`}
-                        >
-                          {rma.status}
-                        </span>
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
-                            isInstant
-                              ? 'border-[#2E6B47]/45 bg-[#F2FBF6] text-[#1E4B32]'
-                              : 'border-[#B08A4A]/45 bg-[#FFF8EB] text-[#8A5A12]'
-                          }`}
-                        >
-                          {isInstant
-                            ? 'INSTANT_2WAY · Đổi 2 chiều tức thì'
-                            : 'STANDARD_QC · Kiểm định QC chuẩn'}
-                        </span>
-                      </div>
+      {/* SUB-VIEW 2: VẬN ĐƠN ĐA KHO, IN AWB THẬT & PICKING LIST */}
+      {activeSubView === 'SHIPMENTS' ? (
+        <ShipmentsAwbPanel
+          orders={orders}
+          warehouses={warehouses}
+          onRefresh={async () => {
+            await loadData();
+            onRefreshOverview?.();
+          }}
+        />
+      ) : null}
 
-                      <p className="text-[11px] text-[#2B2019]">
-                        <strong>{RMA_TYPE_LABELS[rma.type]}</strong> · Lý do:{' '}
-                        <strong>{RMA_REASON_LABELS[rma.reasonCode]}</strong> ·
-                        SL: {rma.qty}
-                        {rma.refundAmountVnd != null
-                          ? ` · Hoàn dự kiến: ${FORMAT_VND(rma.refundAmountVnd)}`
-                          : ''}
-                        {rma.supplierBatchCode
-                          ? ` · Lô NCC: ${rma.supplierBatchCode}`
-                          : ''}
-                      </p>
+      {/* SUB-VIEW 3: RMA ĐA DÒNG, ẢNH CHỨNG CỨ & ĐƠN ĐỔI THAY THẾ */}
+      {activeSubView === 'RMA' ? (
+        <RmaMultiLinePanel
+          rmas={rmas}
+          warehouses={warehouses}
+          onRefresh={async () => {
+            await loadData();
+            onRefreshOverview?.();
+          }}
+          onJumpToOrderCode={handleJumpToOrderCode}
+        />
+      ) : null}
 
-                      {rma.customerNote ? (
-                        <p className="rounded-xl border border-[#B08A4A]/20 bg-white px-3 py-1.5 text-[11px] text-[#5C4B41]">
-                          Ghi chú khách: &ldquo;{rma.customerNote}&rdquo;
-                        </p>
-                      ) : null}
+      {/* SUB-VIEW 4: ĐỐI SOÁT COD VẬN CHUYỂN */}
+      {activeSubView === 'COD' ? (
+        <CodSettlementPanel
+          roles={effectiveRoles}
+          onRefreshOrders={async () => {
+            await loadData();
+            onRefreshOverview?.();
+          }}
+        />
+      ) : null}
 
-                      {rma.rejectionReason ? (
-                        <p className="rounded-xl border border-[#8B2E2E]/30 bg-[#FFF5F4] px-3 py-1.5 text-[11px] text-[#8B2E2E]">
-                          Lý do từ chối gửi khách: &ldquo;{rma.rejectionReason}
-                          &rdquo;
-                        </p>
-                      ) : null}
-                    </div>
+      {/* SLIDE-OVER ORDER DETAIL DRAWER */}
+      <OrderDetailDrawer
+        order={selectedDetailOrder}
+        warehouses={warehouses}
+        receipts={
+          selectedDetailOrder
+            ? (receiptsByOrderCode.get(selectedDetailOrder.orderCode) ?? [])
+            : []
+        }
+        einvoices={
+          selectedDetailOrder
+            ? (einvoicesByOrderCode.get(selectedDetailOrder.orderCode) ?? [])
+            : []
+        }
+        canEditOrder={canEditOrder}
+        canReadEInvoice={canReadEInvoice}
+        busyAction={busyAction}
+        isPackingOpen={
+          Boolean(selectedDetailOrder) &&
+          packingOrderCode === selectedDetailOrder?.orderCode
+        }
+        packPhotoUrl={packPhotoUrl}
+        packPhotoUploading={packPhotoUploading}
+        packPhotoProgress={packPhotoProgress}
+        packPhotoPreviewUrl={packPhotoPreviewUrl}
+        packPhotoMeta={packPhotoMeta}
+        packPhotoError={packPhotoError}
+        onTogglePacking={() => {
+          if (!selectedDetailOrder) return;
+          const next =
+            packingOrderCode === selectedDetailOrder.orderCode
+              ? null
+              : selectedDetailOrder.orderCode;
+          setPackingOrderCode(next);
+          setPackPhotoUrl(resolveOrderPackPhotoUrl(selectedDetailOrder) ?? '');
+          resetPackPhotoUploadState();
+        }}
+        onChangePackPhotoUrl={setPackPhotoUrl}
+        onPackPhotoFileChange={(e) => void handlePackPhotoFileChange(e)}
+        onResetPackPhoto={() => {
+          resetPackPhotoUploadState();
+          setPackPhotoUrl('');
+        }}
+        onConfirmPack={(code) => void handlePackOrder(code)}
+        onClose={() => {
+          setSelectedOrderCode(null);
+          setPackingOrderCode(null);
+        }}
+        onPrintInvoice={(order) => setInvoiceOrder(order)}
+        onEditOrder={(order) => setEditingOrder(order)}
+        onOpenEditHistory={(code) => setHistoryOrderCode(code)}
+        onGoShipments={() => setActiveSubView('SHIPMENTS')}
+        onTransitionOrder={(code, step) => void handleOrderTransition(code, step)}
+        onCancelOrder={(order) => {
+          setCancellingOrder(order);
+          setCancelOrderReason('');
+        }}
+        onPartialCancelItem={(order, item) =>
+          setPartialCancelTarget({ order, item })
+        }
+        onJumpToOrderCode={handleJumpToOrderCode}
+        onDownloadReceiptPdf={(rc) => void handleDownloadOrderReceiptPdf(rc)}
+        onDownloadEInvoiceDoc={(inv, kind) =>
+          void handleDownloadOrderEInvoiceDoc(inv, kind)
+        }
+      />
 
-                    <div className="flex flex-wrap gap-2">
-                      {canApprove ? (
-                        <button
-                          type="button"
-                          disabled={busyAction === `approve-${rma.id}`}
-                          onClick={() => void handleApproveRma(rma)}
-                          className="rounded-full bg-[#1C1410] px-4 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[#EBCF8F] disabled:opacity-50"
-                        >
-                          {busyAction === `approve-${rma.id}`
-                            ? 'Đang duyệt...'
-                            : 'Duyệt RMA'}
-                        </button>
-                      ) : null}
+      {/* STAGE 6 MODALS & DRAWERS */}
+      <PosOrderCreateModal
+        open={showPosCreateModal}
+        warehouses={warehouses}
+        stockLevels={stockLevels}
+        onClose={() => setShowPosCreateModal(false)}
+        onCreated={() => {
+          void loadData();
+          onRefreshOverview?.();
+        }}
+      />
 
-                      {canRunQc ? (
-                        <button
-                          type="button"
-                          onClick={() => openQcDialog(rma)}
-                          className="rounded-full border border-[#8A672C] bg-[#F4EBDA] px-4 py-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
-                        >
-                          Kiểm định QC (3 tiêu chí)
-                        </button>
-                      ) : null}
+      <OrderEditModal
+        order={editingOrder}
+        warehouses={warehouses}
+        onClose={() => setEditingOrder(null)}
+        onSaved={() => {
+          void loadData();
+          onRefreshOverview?.();
+        }}
+      />
 
-                      {canReject ? (
-                        <button
-                          type="button"
-                          data-testid={`btn-reject-rma-${rma.id}`}
-                          onClick={() => {
-                            setRejectingRma(rma);
-                            setRejectRmaReason('');
-                          }}
-                          className="rounded-full border border-[#8B2E2E]/45 bg-white px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white"
-                        >
-                          Từ chối RMA
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                </article>
-              );
-            })
-          )}
-        </div>
-      </section>
+      <OrderEditHistoryDrawer
+        orderCode={historyOrderCode}
+        onClose={() => setHistoryOrderCode(null)}
+      />
 
-      {/* MODAL: Hủy đơn hàng */}
+      <PartialCancelItemModal
+        target={partialCancelTarget}
+        onClose={() => setPartialCancelTarget(null)}
+        onCancelled={() => {
+          void loadData();
+          onRefreshOverview?.();
+        }}
+      />
+
+      {/* MODAL: Hủy toàn bộ đơn hàng */}
       {cancellingOrder ? (
         <div
           role="dialog"
@@ -1575,545 +1588,457 @@ export function OrdersRmaTab({ onRefreshOverview }: OrdersRmaTabProps) {
         </div>
       ) : null}
 
-      {/* MODAL: Từ chối RMA */}
-      {rejectingRma ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Từ chối yêu cầu RMA"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
-        >
-          <form
-            onSubmit={handleConfirmRejectRma}
-            className="w-full max-w-md rounded-3xl border border-[#8B2E2E]/40 bg-[#FBF7EF] p-6 shadow-2xl"
-          >
-            <p className="ledger-eyebrow text-[#8B2E2E]">
-              Reject RMA · {rejectingRma.rmaCode}
-            </p>
-            <h3 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-              Từ chối yêu cầu Đổi / Trả hàng
-            </h3>
-            <p className="mt-2 text-xs text-[#5C4B41]">
-              Lý do từ chối sẽ được lưu vào hồ sơ RMA và gửi thông báo qua Email
-              / ZNS tới khách hàng.
-            </p>
-
-            <label className="mt-4 block text-xs">
-              <span className="uppercase tracking-[0.14em] text-[#8A672C]">
-                Lý do từ chối gửi khách hàng (Bắt buộc)
-              </span>
-              <textarea
-                rows={3}
-                required
-                minLength={2}
-                value={rejectRmaReason}
-                onChange={(e) => setRejectRmaReason(e.target.value)}
-                placeholder="VD: Sản phẩm vượt quá thời hạn đổi size 14 ngày hoặc đã tháo tem niêm phong..."
-                className="mt-1 w-full rounded-2xl border border-[#B08A4A]/35 bg-white p-3 text-xs"
-              />
-            </label>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRejectingRma(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs text-[#5C4B41]"
-              >
-                Đóng
-              </button>
-              <button
-                type="submit"
-                disabled={busyAction === `reject-rma-${rejectingRma.id}`}
-                className="rounded-full bg-[#8B2E2E] px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] text-white disabled:opacity-50"
-              >
-                {busyAction === `reject-rma-${rejectingRma.id}`
-                  ? 'Đang xử lý...'
-                  : 'Xác nhận từ chối RMA'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {/* 3-Criterion QC Checklist Modal Dialog */}
-      {qcRma ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Biểu mẫu Kiểm định QC 3 Tiêu chí"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-lg rounded-3xl border border-[#B08A4A]/40 bg-[#FBF7EF] p-6 shadow-2xl">
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className="ledger-eyebrow text-[#8A672C]">
-                  QC Inspection · {qcRma.rmaCode}
-                </p>
-                <h3 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-                  Bảng kiểm QC 3 tiêu chí hoàn kho
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setQcRma(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs text-[#5C4B41]"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-5 space-y-3 text-xs">
-              <label className="flex cursor-pointer items-center gap-3 rounded-2xl border border-[#B08A4A]/25 bg-white p-3.5">
-                <input
-                  type="checkbox"
-                  checked={tagsIntact}
-                  onChange={(e) => {
-                    setTagsIntact(e.target.checked);
-                    setQcPassedOverride(null);
-                  }}
-                  className="h-4 w-4 accent-[#1C1410]"
-                />
-                <span>
-                  <strong className="text-[#1C1410]">
-                    1. Còn nguyên tem mác / seal xưởng
-                  </strong>{' '}
-                  (<code>tagsIntact</code>)
-                </span>
-              </label>
-
-              <label className="flex cursor-pointer items-center gap-3 rounded-2xl border border-[#B08A4A]/25 bg-white p-3.5">
-                <input
-                  type="checkbox"
-                  checked={unwashed}
-                  onChange={(e) => {
-                    setUnwashed(e.target.checked);
-                    setQcPassedOverride(null);
-                  }}
-                  className="h-4 w-4 accent-[#1C1410]"
-                />
-                <span>
-                  <strong className="text-[#1C1410]">
-                    2. Chưa giặt / chưa chỉnh sửa phom
-                  </strong>{' '}
-                  (<code>unwashed</code>)
-                </span>
-              </label>
-
-              <label className="flex cursor-pointer items-center gap-3 rounded-2xl border border-[#B08A4A]/25 bg-white p-3.5">
-                <input
-                  type="checkbox"
-                  checked={noStainsOrOdor}
-                  onChange={(e) => {
-                    setNoStainsOrOdor(e.target.checked);
-                    setQcPassedOverride(null);
-                  }}
-                  className="h-4 w-4 accent-[#1C1410]"
-                />
-                <span>
-                  <strong className="text-[#1C1410]">
-                    3. Không vết bẩn / không mùi lạ
-                  </strong>{' '}
-                  (<code>noStainsOrOdor</code>)
-                </span>
-              </label>
-
-              <div className="flex items-center justify-between rounded-2xl border border-[#B08A4A]/30 bg-[#F4EBDA]/65 px-4 py-3">
-                <span className="font-medium text-[#1C1410]">
-                  Kết luận kiểm định QC:
-                </span>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setQcPassedOverride(true)}
-                    className={`rounded-full px-3.5 py-1 font-medium ${
-                      computedQcPassed
-                        ? 'bg-[#1E4B32] text-white'
-                        : 'border border-[#2E6B47]/35 bg-white text-[#1E4B32]'
-                    }`}
-                  >
-                    ĐẠT (QC_PASSED)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setQcPassedOverride(false)}
-                    className={`rounded-full px-3.5 py-1 font-medium ${
-                      !computedQcPassed
-                        ? 'bg-[#8B2E2E] text-white'
-                        : 'border border-[#8B2E2E]/35 bg-white text-[#8B2E2E]'
-                    }`}
-                  >
-                    KHÔNG ĐẠT (QC_FAILED)
-                  </button>
-                </div>
-              </div>
-
-              <label className="block">
-                <span className="text-[11px] uppercase tracking-[0.14em] text-[#8A672C]">
-                  Ghi chú kiểm định viên
-                </span>
-                <textarea
-                  rows={2}
-                  value={inspectorNote}
-                  onChange={(e) => setInspectorNote(e.target.value)}
-                  placeholder="Ghi nhận tình trạng sợi vải, tem mác hoặc lỗi sản xuất..."
-                  className="mt-1 w-full rounded-2xl border border-[#B08A4A]/35 bg-white p-3 text-xs"
-                />
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setQcRma(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs text-[#5C4B41]"
-              >
-                Hủy
-              </button>
-              <button
-                type="button"
-                disabled={busyAction === `qc-${qcRma.id}`}
-                onClick={() => void handleSubmitQc()}
-                className="rounded-full bg-[#1C1410] px-6 py-2 text-xs font-medium uppercase tracking-[0.16em] text-[#EBCF8F] disabled:opacity-50"
-              >
-                {busyAction === `qc-${qcRma.id}`
-                  ? 'Đang xử lý...'
-                  : 'Xác nhận hoàn tất QC'}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* PRINT-READY OVERLAY: Phiếu giao hàng kiêm Hóa đơn tóm tắt */}
-      {invoiceOrder ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Phiếu giao hàng kiêm Hóa đơn tóm tắt"
-          data-testid="order-invoice-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
-        >
-          <style>{`
-            @media print {
-              body * { visibility: hidden !important; }
-              #atelier-printable-invoice, #atelier-printable-invoice * { visibility: visible !important; }
-              #atelier-printable-invoice {
-                position: fixed !important;
-                inset: 0 !important;
-                width: 100% !important;
-                max-width: none !important;
-                max-height: none !important;
-                overflow: visible !important;
-                border: none !important;
-                border-radius: 0 !important;
-                box-shadow: none !important;
-                padding: 20px !important;
-                background: #ffffff !important;
-              }
-              .atelier-no-print { display: none !important; }
-            }
-          `}</style>
-
+      {/* PRINT-READY OVERLAY: Phiếu giao hàng kiêm Hóa đơn (REAL ISO/IEC 18004 QR & AWB PDF) */}
+      {invoiceOrder ? (() => {
+        const invoiceShipments = getOrderShipments(invoiceOrder);
+        const primaryShipment = invoiceShipments[0] ?? null;
+        return (
           <div
-            id="atelier-printable-invoice"
-            className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-3xl border border-[#B08A4A]/50 bg-white p-7 text-[#1C1410] shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Phiếu giao hàng kiêm Hóa đơn tóm tắt"
+            data-testid="order-invoice-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
           >
-            {/* Screen-only Action Toolbar */}
-            <div className="atelier-no-print mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/25 pb-4">
-              <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-[#8A672C]">
-                Bản xem trước In Ấn · Chuẩn A4 / A5
-              </span>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1C1410] px-4 py-2 text-xs font-medium text-[#EBCF8F] hover:opacity-90"
-                >
-                  <PrinterIcon size={14} />
-                  In phiếu / Lưu PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDownloadInvoiceHtml(invoiceOrder)}
-                  className="rounded-full border border-[#1C1410] bg-[#FBF7EF] px-4 py-2 text-xs font-medium text-[#1C1410] hover:bg-[#F4EBDA]"
-                >
-                  ↓ Tải Hóa đơn HTML
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInvoiceOrder(null)}
-                  className="rounded-full border border-[#B08A4A]/40 px-3.5 py-2 text-xs text-[#5C4B41]"
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
+            <style>{`
+              @media print {
+                body * { visibility: hidden !important; }
+                #atelier-printable-invoice, #atelier-printable-invoice * { visibility: visible !important; }
+                #atelier-printable-invoice {
+                  position: fixed !important;
+                  inset: 0 !important;
+                  width: 100% !important;
+                  max-width: none !important;
+                  max-height: none !important;
+                  overflow: visible !important;
+                  border: none !important;
+                  border-radius: 0 !important;
+                  box-shadow: none !important;
+                  padding: 20px !important;
+                  background: #ffffff !important;
+                }
+                .atelier-no-print { display: none !important; }
+              }
+            `}</style>
 
-            {/* Atelier Brand Header */}
-            <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-[#1C1410] pb-4">
-              <div className="flex items-start gap-3">
-                <div className="font-editorial flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#1C1410] text-xl font-bold text-[#EBCF8F]">
-                  TV
+            <div
+              id="atelier-printable-invoice"
+              className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-3xl border border-[#B08A4A]/50 bg-white p-7 text-[#1C1410] shadow-2xl"
+            >
+              {/* Screen-only Action Toolbar */}
+              <div className="atelier-no-print mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/25 pb-4">
+                <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-[#8A672C]">
+                  Phiếu giao hàng &amp; AWB ISO/IEC 18004
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {primaryShipment ? (
+                    <button
+                      type="button"
+                      disabled={
+                        busyAction === `invoice-pdf-${primaryShipment.id}`
+                      }
+                      onClick={() =>
+                        void handleDownloadInvoiceAwbPdf(invoiceOrder)
+                      }
+                      className="rounded-full bg-[#1E4B32] px-4 py-2 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      ↓ Tải AWB PDF thật
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#1C1410] px-4 py-2 text-xs font-medium text-[#EBCF8F] hover:opacity-90"
+                  >
+                    <PrinterIcon size={14} />
+                    In phiếu / Lưu PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadInvoiceHtml(invoiceOrder)}
+                    className="rounded-full border border-[#1C1410] bg-[#FBF7EF] px-4 py-2 text-xs font-medium text-[#1C1410] hover:bg-[#F4EBDA]"
+                  >
+                    ↓ Tải Hóa đơn HTML
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInvoiceOrder(null)}
+                    className="rounded-full border border-[#B08A4A]/40 px-3.5 py-2 text-xs text-[#5C4B41]"
+                  >
+                    Đóng
+                  </button>
                 </div>
-                <div>
-                  <h3 className="font-editorial text-2xl font-semibold tracking-wider text-[#1C1410]">
-                    TRYVIBE FASHION ATELIER
-                  </h3>
-                  <p className="text-[11px] text-[#5C4B41]">
-                    Flagship Hà Nội: 28 Tràng Tiền, Hoàn Kiếm · Showroom TP.HCM:
-                    112 Đồng Khởi, Q.1
+              </div>
+
+              {/* Screen-only Quick Receipt & E-Invoice Links inside Order Detail Overlay */}
+              {canReadEInvoice &&
+              ((receiptsByOrderCode.get(invoiceOrder.orderCode)?.length ?? 0) >
+                0 ||
+                (einvoicesByOrderCode.get(invoiceOrder.orderCode)?.length ??
+                  0) > 0 ||
+                invoiceOrder.vatInvoiceRequested) ? (
+                <div className="atelier-no-print mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-4 py-2.5 text-[11px]">
+                  <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8A672C]">
+                    Biên lai &amp; HĐĐT:
+                  </span>
+                  {(receiptsByOrderCode.get(invoiceOrder.orderCode) ?? []).map(
+                    (rc) => (
+                      <button
+                        key={rc.id}
+                        type="button"
+                        disabled={busyAction === `ord-receipt-pdf-${rc.id}`}
+                        onClick={() => void handleDownloadOrderReceiptPdf(rc)}
+                        className="rounded-full border border-[#1C1410] bg-white px-3 py-1 font-mono text-[10px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                      >
+                        ↓ Biên lai {rc.receiptNumber} (PDF)
+                      </button>
+                    ),
+                  )}
+                  {(einvoicesByOrderCode.get(invoiceOrder.orderCode) ?? []).map(
+                    (inv) => {
+                      const issued =
+                        inv.status !== EInvoiceStatus.REQUESTED &&
+                        inv.status !== EInvoiceStatus.DRAFT;
+                      const labelNo = formatInvoiceDisplayNo(
+                        inv.symbol,
+                        inv.invoiceNumber,
+                      );
+                      return (
+                        <span
+                          key={inv.id}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#B08A4A]/45 bg-white px-2.5 py-0.5 font-mono text-[10px]"
+                        >
+                          <strong>{labelNo}</strong>
+                          {issued ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={
+                                  busyAction === `ord-einvoice-pdf-${inv.id}`
+                                }
+                                onClick={() =>
+                                  void handleDownloadOrderEInvoiceDoc(
+                                    inv,
+                                    'pdf',
+                                  )
+                                }
+                                className="rounded-full bg-[#1E4B32] px-2 py-0.5 text-[9.5px] text-white"
+                              >
+                                PDF
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  busyAction === `ord-einvoice-xml-${inv.id}`
+                                }
+                                onClick={() =>
+                                  void handleDownloadOrderEInvoiceDoc(
+                                    inv,
+                                    'xml',
+                                  )
+                                }
+                                className="rounded-full border border-[#B08A4A]/50 bg-[#FBF7EF] px-2 py-0.5 text-[9.5px] text-[#5C431C]"
+                              >
+                                XML
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-[#9A5B13]">
+                              ({EINVOICE_STATUS_META[inv.status]?.label ?? inv.status})
+                            </span>
+                          )}
+                        </span>
+                      );
+                    },
+                  )}
+                  {invoiceOrder.buyerVatInfo?.taxCode ? (
+                    <span className="font-mono text-[10px] text-[#5C4B41]">
+                      MST VAT: <strong>{invoiceOrder.buyerVatInfo.taxCode}</strong>
+                      {invoiceOrder.buyerVatInfo.companyName
+                        ? ` · ${invoiceOrder.buyerVatInfo.companyName}`
+                        : ''}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Atelier Brand Header */}
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-[#1C1410] pb-4">
+                <div className="flex items-start gap-3">
+                  <div className="font-editorial flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#1C1410] text-xl font-bold text-[#EBCF8F]">
+                    TV
+                  </div>
+                  <div>
+                    <h3 className="font-editorial text-2xl font-semibold tracking-wider text-[#1C1410]">
+                      TRYVIBE FASHION ATELIER
+                    </h3>
+                    <p className="text-[11px] text-[#5C4B41]">
+                      Flagship Hà Nội: 28 Tràng Tiền, Hoàn Kiếm · Showroom
+                      TP.HCM: 112 Đồng Khởi, Q.1
+                    </p>
+                    <p className="font-mono text-[10.5px] text-[#7A6A5B]">
+                      Hotline: 1900 6868 · support@tryvibeatelier.vn
+                    </p>
+                  </div>
+                </div>
+
+                <div className="text-right">
+                  <p className="text-xs font-bold uppercase tracking-[0.14em] text-[#1C1410]">
+                    PHIẾU GIAO HÀNG KIÊM HÓA ĐƠN
+                  </p>
+                  <p className="mt-1 font-mono text-base font-bold text-[#8A672C]">
+                    {invoiceOrder.orderCode}
                   </p>
                   <p className="font-mono text-[10.5px] text-[#7A6A5B]">
-                    Hotline: 1900 6868 · support@tryvibeatelier.vn
+                    Ngày tạo: {formatDateTime(invoiceOrder.createdAt)}
                   </p>
                 </div>
               </div>
 
-              <div className="text-right">
-                <p className="text-xs font-bold uppercase tracking-[0.14em] text-[#1C1410]">
-                  PHIẾU GIAO HÀNG KIÊM HÓA ĐƠN
-                </p>
-                <p className="mt-1 font-mono text-base font-bold text-[#8A672C]">
-                  {invoiceOrder.orderCode}
-                </p>
-                <p className="font-mono text-[10.5px] text-[#7A6A5B]">
-                  Ngày tạo: {formatDateTime(invoiceOrder.createdAt)}
-                </p>
-              </div>
-            </div>
-
-            {/* Recipient + Shipping + QR Reference */}
-            <div className="mt-5 grid gap-4 md:grid-cols-[1.2fr_1fr_auto]">
-              <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
-                  Người nhận hàng
-                </p>
-                <p className="mt-1.5 text-sm font-semibold text-[#1C1410]">
-                  {invoiceOrder.shippingAddress?.recipientName}
-                </p>
-                <p className="mt-0.5 font-mono text-[11px] text-[#2B2019]">
-                  SĐT: {invoiceOrder.shippingAddress?.phone}
-                </p>
-                <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
-                  {invoiceOrder.shippingAddress?.streetLine},{' '}
-                  {invoiceOrder.shippingAddress?.wardName},{' '}
-                  {invoiceOrder.shippingAddress?.districtName},{' '}
-                  {invoiceOrder.shippingAddress?.provinceName}
-                </p>
-                {invoiceOrder.customerEmail ? (
-                  <p className="mt-0.5 font-mono text-[10.5px] text-[#7A6A5B]">
-                    {invoiceOrder.customerEmail}
+              {/* Recipient + Shipping + REAL ISO/IEC 18004 QR Block */}
+              <div className="mt-5 grid gap-4 md:grid-cols-[1.2fr_1fr_auto]">
+                <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
+                  <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
+                    Người nhận hàng
                   </p>
-                ) : null}
-                {invoiceOrder.giftNote ? (
-                  <p className="mt-2 rounded-lg bg-white px-2.5 py-1.5 italic text-[11px] text-[#8A672C]">
-                    Thiệp tặng: &ldquo;{invoiceOrder.giftNote}&rdquo;
+                  <p className="mt-1.5 text-sm font-semibold text-[#1C1410]">
+                    {invoiceOrder.shippingAddress?.recipientName}
                   </p>
-                ) : null}
-              </div>
+                  <p className="mt-0.5 font-mono text-[11px] text-[#2B2019]">
+                    SĐT: {invoiceOrder.shippingAddress?.phone}
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[#5C4B41]">
+                    {invoiceOrder.shippingAddress?.streetLine},{' '}
+                    {invoiceOrder.shippingAddress?.wardName},{' '}
+                    {invoiceOrder.shippingAddress?.districtName},{' '}
+                    {invoiceOrder.shippingAddress?.provinceName}
+                  </p>
+                  {invoiceOrder.customerEmail ? (
+                    <p className="mt-0.5 font-mono text-[10.5px] text-[#7A6A5B]">
+                      {invoiceOrder.customerEmail}
+                    </p>
+                  ) : null}
+                  {invoiceOrder.giftNote ? (
+                    <p className="mt-2 rounded-lg bg-white px-2.5 py-1.5 italic text-[11px] text-[#8A672C]">
+                      Thiệp tặng: &ldquo;{invoiceOrder.giftNote}&rdquo;
+                    </p>
+                  ) : null}
+                </div>
 
-              <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
-                  Giao vận &amp; Thanh toán
-                </p>
-                <dl className="mt-1.5 space-y-1 text-[11px]">
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-[#7A6A5B]">Đơn vị vận chuyển:</dt>
-                    <dd className="font-semibold">
-                      {invoiceOrder.shippingMethod}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-[#7A6A5B]">Mã vận đơn:</dt>
-                    <dd className="font-mono font-semibold">
-                      {invoiceOrder.shipment?.trackingCode ||
-                        invoiceOrder.orderCode}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-[#7A6A5B]">Kho xuất:</dt>
-                    <dd className="font-mono">
-                      {invoiceOrder.shipment?.warehouseCode || 'CENTRAL_WH'}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-[#7A6A5B]">Thanh toán:</dt>
-                    <dd className="font-mono font-semibold">
-                      {invoiceOrder.paymentMethod}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2 border-t border-[#B08A4A]/20 pt-1">
-                    <dt className="font-semibold text-[#1C1410]">
-                      Thu hộ COD:
-                    </dt>
-                    <dd className="font-mono font-bold text-[#8B2E2E]">
-                      {invoiceOrder.paymentMethod === PaymentMethod.COD
-                        ? FORMAT_VND(
-                            invoiceOrder.shipment?.codCollectVnd ??
-                              invoiceOrder.totalAmountVnd,
-                          )
-                        : '0₫ (Đã thanh toán)'}
-                    </dd>
-                  </div>
-                </dl>
-              </div>
+                <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
+                  <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
+                    Giao vận &amp; Thanh toán
+                  </p>
+                  <dl className="mt-1.5 space-y-1 text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#7A6A5B]">Đơn vị vận chuyển:</dt>
+                      <dd className="font-semibold">
+                        {primaryShipment?.carrier ||
+                          invoiceOrder.shippingMethod}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#7A6A5B]">Mã vận đơn:</dt>
+                      <dd className="font-mono font-semibold">
+                        {primaryShipment?.trackingCode ||
+                          invoiceOrder.orderCode}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#7A6A5B]">Kho xuất:</dt>
+                      <dd className="font-mono">
+                        {invoiceShipments
+                          .map((s) => s.warehouseCode)
+                          .join(', ') || 'CENTRAL_WH'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#7A6A5B]">Thanh toán:</dt>
+                      <dd className="font-mono font-semibold">
+                        {invoiceOrder.paymentMethod}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2 border-t border-[#B08A4A]/20 pt-1">
+                      <dt className="font-semibold text-[#1C1410]">
+                        Thu hộ COD:
+                      </dt>
+                      <dd className="font-mono font-bold text-[#8B2E2E]">
+                        {invoiceOrder.paymentMethod === PaymentMethod.COD
+                          ? FORMAT_VND(
+                              primaryShipment?.codCollectVnd ??
+                                invoiceOrder.totalAmountVnd,
+                            )
+                          : '0₫ (Đã thanh toán)'}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
 
-              {/* QR / Shipping Reference Block */}
-              <div className="flex flex-col items-center justify-center rounded-2xl border border-[#B08A4A]/30 bg-white p-3">
-                <svg
-                  width="92"
-                  height="92"
-                  viewBox="0 0 13 13"
-                  aria-label="Mã QR tham chiếu vận đơn"
-                  className="rounded border border-[#EBD9B4] p-1"
-                >
-                  {qrCells.map((filled, idx) =>
-                    filled ? (
-                      <rect
-                        key={idx}
-                        x={idx % 13}
-                        y={Math.floor(idx / 13)}
-                        width="1"
-                        height="1"
-                        fill="#1C1410"
-                      />
-                    ) : null,
+                {/* REAL ISO/IEC 18004 QR fetched from /api/v1/admin/shipments/:id/qr-svg */}
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-[#B08A4A]/30 bg-white p-3">
+                  {invoiceQrLoading ? (
+                    <div className="flex h-[96px] w-[96px] items-center justify-center rounded border border-[#EBD9B4] bg-[#FBF7EF] text-[10px] text-[#7A6A5B]">
+                      Đang tạo QR...
+                    </div>
+                  ) : invoiceRealQrUrl ? (
+                    <img
+                      src={invoiceRealQrUrl}
+                      alt={`Mã QR ISO/IEC 18004 vận đơn ${primaryShipment?.trackingCode || invoiceOrder.orderCode}`}
+                      data-testid="invoice-real-qr-img"
+                      width={96}
+                      height={96}
+                      className="h-[96px] w-[96px] rounded border border-[#EBD9B4] bg-white p-1 object-contain"
+                    />
+                  ) : (
+                    <div className="flex h-[96px] w-[96px] items-center justify-center rounded border border-dashed border-[#B08A4A]/40 bg-[#FBF7EF] p-2 text-center font-mono text-[9.5px] text-[#7A6A5B]">
+                      Chưa cấp vận đơn AWB
+                    </div>
                   )}
-                </svg>
-                <span className="mt-1.5 font-mono text-[9.5px] font-semibold tracking-wider text-[#5C4B41]">
-                  {invoiceOrder.shipment?.trackingCode || invoiceOrder.orderCode}
-                </span>
+                  <span className="mt-1.5 font-mono text-[9.5px] font-semibold tracking-wider text-[#5C4B41]">
+                    {primaryShipment?.trackingCode || invoiceOrder.orderCode}
+                  </span>
+                  <span className="font-mono text-[8.5px] uppercase text-[#8A672C]">
+                    ISO/IEC 18004
+                  </span>
+                </div>
               </div>
-            </div>
 
-            {/* Line Items Table */}
-            <div className="mt-5 overflow-hidden rounded-2xl border border-[#B08A4A]/30">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#F4EBDA] text-[10px] uppercase tracking-[0.12em] text-[#5C4B41]">
-                  <tr>
-                    <th className="px-3 py-2.5 text-center">STT</th>
-                    <th className="px-3 py-2.5">Sản phẩm &amp; Phân loại</th>
-                    <th className="px-3 py-2.5 text-center">SL</th>
-                    <th className="px-3 py-2.5 text-right">Đơn giá</th>
-                    <th className="px-3 py-2.5 text-right">Giảm phân bổ</th>
-                    <th className="px-3 py-2.5 text-right">Thành tiền</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#B08A4A]/20">
-                  {invoiceOrder.items.map((item, idx) => (
-                    <tr key={item.id}>
-                      <td className="px-3 py-2.5 text-center font-mono text-[#7A6A5B]">
-                        {idx + 1}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <p className="font-semibold text-[#1C1410]">
-                          {item.productName}
-                        </p>
-                        <p className="font-mono text-[10.5px] text-[#7A6A5B]">
-                          {item.skuCode} · {item.colorName} · Size{' '}
-                          {item.sizeCode}
-                        </p>
-                      </td>
-                      <td className="px-3 py-2.5 text-center font-mono font-semibold">
-                        {item.qty}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono">
-                        {FORMAT_VND(item.unitPriceVnd)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-[#7A6A5B]">
-                        {item.allocatedDiscountVnd > 0
-                          ? `-${FORMAT_VND(item.allocatedDiscountVnd)}`
-                          : '—'}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
-                        {FORMAT_VND(item.netRefundableUnitVnd * item.qty)}
-                      </td>
+              {/* Line Items Table */}
+              <div className="mt-5 overflow-x-auto rounded-2xl border border-[#B08A4A]/30">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#F4EBDA] text-[10px] uppercase tracking-[0.12em] text-[#5C4B41]">
+                    <tr>
+                      <th className="whitespace-nowrap px-3 py-2.5 text-center">STT</th>
+                      <th className="whitespace-nowrap px-3 py-2.5">Sản phẩm &amp; Phân loại</th>
+                      <th className="whitespace-nowrap px-3 py-2.5 text-center">SL</th>
+                      <th className="whitespace-nowrap px-3 py-2.5 text-right">Đơn giá</th>
+                      <th className="whitespace-nowrap px-3 py-2.5 text-right">Giảm phân bổ</th>
+                      <th className="whitespace-nowrap px-3 py-2.5 text-right">Thành tiền</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-[#B08A4A]/20">
+                    {invoiceOrder.items.map((item, idx) => (
+                      <tr key={item.id}>
+                        <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-center font-mono text-[#7A6A5B]">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <p
+                            className="max-w-[260px] truncate font-semibold text-[#1C1410]"
+                            title={item.productName}
+                          >
+                            {item.productName}
+                          </p>
+                          <p className="whitespace-nowrap font-mono text-[10.5px] text-[#7A6A5B]">
+                            {item.skuCode} · {item.colorName} · Size{' '}
+                            {item.sizeCode}
+                          </p>
+                        </td>
+                        <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-center font-mono font-semibold">
+                          {item.qty}
+                          {item.cancelledQty ? ` (-${item.cancelledQty})` : ''}
+                        </td>
+                        <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono">
+                          {FORMAT_VND(item.unitPriceVnd)}
+                        </td>
+                        <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#7A6A5B]">
+                          {item.allocatedDiscountVnd > 0
+                            ? `-${FORMAT_VND(item.allocatedDiscountVnd)}`
+                            : '—'}
+                        </td>
+                        <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
+                          {FORMAT_VND(
+                            item.netRefundableUnitVnd *
+                              Math.max(0, item.qty - (item.cancelledQty ?? 0)),
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
-            {/* Totals Block */}
-            <div className="mt-4 flex justify-end">
-              <div className="w-full max-w-xs space-y-1.5 rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-[#5C4B41]">Tạm tính:</span>
-                  <span className="font-mono">
-                    {FORMAT_VND(invoiceOrder.subtotalVnd)}
-                  </span>
-                </div>
-                {invoiceOrder.comboDiscountVnd > 0 ? (
-                  <div className="flex justify-between text-[#1E4B32]">
-                    <span>Ưu đãi Combo Outfit:</span>
-                    <span className="font-mono">
-                      -{FORMAT_VND(invoiceOrder.comboDiscountVnd)}
-                    </span>
-                  </div>
-                ) : null}
-                {invoiceOrder.voucherDiscountVnd > 0 ? (
-                  <div className="flex justify-between text-[#1E4B32]">
-                    <span>
-                      Voucher ({invoiceOrder.voucherCode || 'PROMO'}):
-                    </span>
-                    <span className="font-mono">
-                      -{FORMAT_VND(invoiceOrder.voucherDiscountVnd)}
-                    </span>
-                  </div>
-                ) : null}
-                {invoiceOrder.packagingPriceVnd > 0 ? (
+              {/* Totals Block */}
+              <div className="mt-4 flex justify-end">
+                <div className="w-full max-w-xs space-y-1.5 rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4 text-xs">
                   <div className="flex justify-between">
-                    <span className="text-[#5C4B41]">Hộp quà Atelier:</span>
+                    <span className="text-[#5C4B41]">Tạm tính:</span>
                     <span className="font-mono">
-                      {FORMAT_VND(invoiceOrder.packagingPriceVnd)}
+                      {FORMAT_VND(invoiceOrder.subtotalVnd)}
                     </span>
                   </div>
-                ) : null}
-                <div className="flex justify-between">
-                  <span className="text-[#5C4B41]">Phí vận chuyển:</span>
-                  <span className="font-mono">
-                    {FORMAT_VND(invoiceOrder.shippingFeeVnd)}
-                  </span>
-                </div>
-                <div className="flex justify-between border-t-2 border-[#1C1410] pt-2 text-sm font-bold text-[#1C1410]">
-                  <span>TỔNG THANH TOÁN:</span>
-                  <span className="font-mono">
-                    {FORMAT_VND(invoiceOrder.totalAmountVnd)}
-                  </span>
+                  {invoiceOrder.comboDiscountVnd > 0 ? (
+                    <div className="flex justify-between text-[#1E4B32]">
+                      <span>Ưu đãi Combo Outfit:</span>
+                      <span className="font-mono">
+                        -{FORMAT_VND(invoiceOrder.comboDiscountVnd)}
+                      </span>
+                    </div>
+                  ) : null}
+                  {invoiceOrder.voucherDiscountVnd > 0 ? (
+                    <div className="flex justify-between text-[#1E4B32]">
+                      <span>
+                        Voucher ({invoiceOrder.voucherCode || 'PROMO'}):
+                      </span>
+                      <span className="font-mono">
+                        -{FORMAT_VND(invoiceOrder.voucherDiscountVnd)}
+                      </span>
+                    </div>
+                  ) : null}
+                  {invoiceOrder.packagingPriceVnd > 0 ? (
+                    <div className="flex justify-between">
+                      <span className="text-[#5C4B41]">Hộp quà Atelier:</span>
+                      <span className="font-mono">
+                        {FORMAT_VND(invoiceOrder.packagingPriceVnd)}
+                      </span>
+                    </div>
+                  ) : null}
+                  <div className="flex justify-between">
+                    <span className="text-[#5C4B41]">Phí vận chuyển:</span>
+                    <span className="font-mono">
+                      {FORMAT_VND(invoiceOrder.shippingFeeVnd)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t-2 border-[#1C1410] pt-2 text-sm font-bold text-[#1C1410]">
+                    <span>TỔNG THANH TOÁN:</span>
+                    <span className="font-mono">
+                      {FORMAT_VND(invoiceOrder.totalAmountVnd)}
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {/* Signature Block */}
-            <div className="mt-8 grid grid-cols-2 gap-6 border-t border-dashed border-[#B08A4A]/45 pt-5 text-center text-xs">
-              <div>
-                <p className="font-semibold text-[#1C1410]">
-                  Người lập phiếu / Đóng gói
-                </p>
-                <p className="text-[10.5px] text-[#7A6A5B]">
-                  TryVibe Fashion Atelier
-                </p>
-                <div className="h-14" />
-                <p className="text-[10.5px] text-[#7A6A5B]">
-                  (Ký và ghi rõ họ tên)
-                </p>
-              </div>
-              <div>
-                <p className="font-semibold text-[#1C1410]">
-                  Khách hàng / Người nhận hàng
-                </p>
-                <p className="text-[10.5px] text-[#7A6A5B]">
-                  Xác nhận hàng nguyên tem mác &amp; đủ số lượng
-                </p>
-                <div className="h-14" />
-                <p className="text-[10.5px] text-[#7A6A5B]">
-                  (Ký và ghi rõ họ tên)
-                </p>
+              {/* Signature Block */}
+              <div className="mt-8 grid grid-cols-2 gap-6 border-t border-dashed border-[#B08A4A]/45 pt-5 text-center text-xs">
+                <div>
+                  <p className="font-semibold text-[#1C1410]">
+                    Người lập phiếu / Đóng gói
+                  </p>
+                  <p className="text-[10.5px] text-[#7A6A5B]">
+                    TryVibe Fashion Atelier
+                  </p>
+                  <div className="h-14" />
+                  <p className="text-[10.5px] text-[#7A6A5B]">
+                    (Ký và ghi rõ họ tên)
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#1C1410]">
+                    Khách hàng / Người nhận hàng
+                  </p>
+                  <p className="text-[10.5px] text-[#7A6A5B]">
+                    Xác nhận hàng nguyên tem mác &amp; đủ số lượng
+                  </p>
+                  <div className="h-14" />
+                  <p className="text-[10.5px] text-[#7A6A5B]">
+                    (Ký và ghi rõ họ tên)
+                  </p>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
     </div>
   );
 }

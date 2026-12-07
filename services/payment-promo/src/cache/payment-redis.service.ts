@@ -7,6 +7,81 @@ import {
   type PaymentPromoConfig,
 } from '../config/env';
 
+const FLASH_SALE_RESERVE_LUA = `
+local soldKey = KEYS[1]
+local userKey = KEYS[2]
+local qty = tonumber(ARGV[1])
+local quota = tonumber(ARGV[2])
+local userLimit = tonumber(ARGV[3])
+local baseSold = tonumber(ARGV[4])
+local baseUser = tonumber(ARGV[5])
+local ttl = tonumber(ARGV[6])
+
+if redis.call('EXISTS', soldKey) == 0 then
+  redis.call('SET', soldKey, baseSold, 'EX', ttl)
+end
+if redis.call('EXISTS', userKey) == 0 then
+  redis.call('SET', userKey, baseUser, 'EX', ttl)
+end
+
+local curSold = tonumber(redis.call('GET', soldKey) or '0')
+local curUser = tonumber(redis.call('GET', userKey) or '0')
+
+if curSold + qty > quota then
+  return {0, 'QUOTA_EXHAUSTED', curSold, curUser}
+end
+if curUser + qty > userLimit then
+  return {0, 'USER_LIMIT_EXCEEDED', curSold, curUser}
+end
+
+local nextSold = redis.call('INCRBY', soldKey, qty)
+local nextUser = redis.call('INCRBY', userKey, qty)
+redis.call('EXPIRE', soldKey, ttl)
+redis.call('EXPIRE', userKey, ttl)
+return {1, 'OK', nextSold, nextUser}
+`;
+
+const FLASH_SALE_RELEASE_LUA = `
+local soldKey = KEYS[1]
+local userKey = KEYS[2]
+local qty = tonumber(ARGV[1])
+
+local curSold = tonumber(redis.call('GET', soldKey) or '0')
+local curUser = tonumber(redis.call('GET', userKey) or '0')
+
+local nextSold = math.max(0, curSold - qty)
+local nextUser = math.max(0, curUser - qty)
+
+if redis.call('EXISTS', soldKey) == 1 then
+  redis.call('SET', soldKey, nextSold, 'KEEPTTL')
+end
+if redis.call('EXISTS', userKey) == 1 then
+  redis.call('SET', userKey, nextUser, 'KEEPTTL')
+end
+
+return {1, nextSold, nextUser}
+`;
+
+export interface FlashSaleLuaReserveParams {
+  flashSaleId: string;
+  skuId: string;
+  userId: string;
+  qty: number;
+  flashQuota: number;
+  perUserLimit: number;
+  baselineSold: number;
+  baselineUserBought: number;
+  ttlSeconds?: number;
+}
+
+export interface FlashSaleLuaReserveResult {
+  available: boolean;
+  allowed: boolean;
+  reason: 'OK' | 'QUOTA_EXHAUSTED' | 'USER_LIMIT_EXCEEDED' | 'REDIS_UNAVAILABLE';
+  soldCount: number;
+  userBoughtCount: number;
+}
+
 @Injectable()
 export class PaymentRedisService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger(SERVICE_NAME);
@@ -53,6 +128,9 @@ export class PaymentRedisService implements OnModuleInit, OnModuleDestroy {
     usageLimit: number,
     baselineUsedCount: number,
   ): Promise<{ available: boolean; allowed: boolean; count: number }> {
+    if (usageLimit <= 0) {
+      return { available: false, allowed: true, count: Math.max(0, baselineUsedCount) + 1 };
+    }
     const key = `promo:flash:${code.toUpperCase()}`;
     try {
       const ok = await this.client.connect();
@@ -94,6 +172,123 @@ export class PaymentRedisService implements OnModuleInit, OnModuleDestroy {
         { key, err: error instanceof Error ? error.message : String(error) },
         'Non-fatal Redis flash counter release failure',
       );
+    }
+  }
+
+  /**
+   * Stage 8 Atomic Flash Sale Lua reserve enforcing BOTH `flash_sold + qty <= flash_quota`
+   * AND `user_bought + qty <= per_user_limit` in a single Redis round-trip.
+   */
+  async tryReserveFlashSaleItemLua(
+    params: FlashSaleLuaReserveParams,
+  ): Promise<FlashSaleLuaReserveResult> {
+    const soldKey = `flashsale:${params.flashSaleId}:sku:${params.skuId}:sold`;
+    const userKey = `flashsale:${params.flashSaleId}:sku:${params.skuId}:user:${params.userId}`;
+    const ttl = Math.max(60, Math.min(7 * 24 * 3600, Math.round(params.ttlSeconds ?? 3600)));
+
+    try {
+      const ok = await this.client.connect();
+      if (!ok) {
+        return {
+          available: false,
+          allowed: true,
+          reason: 'REDIS_UNAVAILABLE',
+          soldCount: params.baselineSold,
+          userBoughtCount: params.baselineUserBought,
+        };
+      }
+
+      const raw = await this.client.eval(
+        FLASH_SALE_RESERVE_LUA,
+        2,
+        soldKey,
+        userKey,
+        params.qty,
+        params.flashQuota,
+        params.perUserLimit,
+        Math.max(0, params.baselineSold),
+        Math.max(0, params.baselineUserBought),
+        ttl,
+      );
+
+      if (!Array.isArray(raw) || raw.length < 4) {
+        return {
+          available: false,
+          allowed: true,
+          reason: 'REDIS_UNAVAILABLE',
+          soldCount: params.baselineSold,
+          userBoughtCount: params.baselineUserBought,
+        };
+      }
+
+      const allowed = Number(raw[0]) === 1;
+      const reasonRaw = String(raw[1] ?? 'OK');
+      const reason: FlashSaleLuaReserveResult['reason'] =
+        reasonRaw === 'QUOTA_EXHAUSTED'
+          ? 'QUOTA_EXHAUSTED'
+          : reasonRaw === 'USER_LIMIT_EXCEEDED'
+            ? 'USER_LIMIT_EXCEEDED'
+            : 'OK';
+
+      return {
+        available: true,
+        allowed,
+        reason,
+        soldCount: Number(raw[2] ?? params.baselineSold),
+        userBoughtCount: Number(raw[3] ?? params.baselineUserBought),
+      };
+    } catch (error: unknown) {
+      this.logger.warn(
+        { soldKey, err: error instanceof Error ? error.message : String(error) },
+        'Non-fatal Redis Flash Sale Lua reserve failure — falling back to PostgreSQL FOR UPDATE guard',
+      );
+      return {
+        available: false,
+        allowed: true,
+        reason: 'REDIS_UNAVAILABLE',
+        soldCount: params.baselineSold,
+        userBoughtCount: params.baselineUserBought,
+      };
+    }
+  }
+
+  async releaseFlashSaleItemLua(
+    flashSaleId: string,
+    skuId: string,
+    userId: string,
+    qty: number,
+  ): Promise<void> {
+    const soldKey = `flashsale:${flashSaleId}:sku:${skuId}:sold`;
+    const userKey = `flashsale:${flashSaleId}:sku:${skuId}:user:${userId}`;
+    try {
+      const ok = await this.client.connect();
+      if (!ok) {
+        return;
+      }
+      await this.client.eval(
+        FLASH_SALE_RELEASE_LUA,
+        2,
+        soldKey,
+        userKey,
+        Math.max(1, Math.round(qty)),
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        { soldKey, err: error instanceof Error ? error.message : String(error) },
+        'Non-fatal Redis Flash Sale Lua release failure',
+      );
+    }
+  }
+
+  async clearFlashSaleCounters(flashSaleId: string): Promise<number> {
+    try {
+      const ok = await this.client.connect();
+      if (!ok) {
+        return 0;
+      }
+      return this.client.delByPattern(`flashsale:${flashSaleId}:*`);
+    } catch {
+      return 0;
     }
   }
 

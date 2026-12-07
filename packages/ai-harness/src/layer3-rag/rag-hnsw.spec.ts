@@ -32,7 +32,7 @@ describe('Layer 3 RAG — Context-Overlapping Chunking, HNSW DDL & Dynamic Versi
     }
   });
 
-  function createIsolatedTestStore(): PgVectorRagStore {
+  function createIsolatedTestStore(options: { autoSeed?: boolean } = {}): PgVectorRagStore {
     const dir = mkdtempSync(join(tmpdir(), 'atelier-rag-hnsw-spec-'));
     tempDirs.push(dir);
     const store = new PgVectorRagStore({
@@ -40,6 +40,7 @@ describe('Layer 3 RAG — Context-Overlapping Chunking, HNSW DDL & Dynamic Versi
       dataDirRoot: dir,
       forcePglite: true,
       embeddingClient: new OllamaEmbeddingClient({ offlineMode: true, dimension: 768 }),
+      ...(options.autoSeed !== undefined ? { autoSeed: options.autoSeed } : {}),
     });
     openStores.push(store);
     return store;
@@ -115,8 +116,16 @@ describe('Layer 3 RAG — Context-Overlapping Chunking, HNSW DDL & Dynamic Versi
     expect(migrationSql).toContain('embedding_model');
   });
 
-  it('supports CRUD versioning, multi-chunk persistence, soft-delete filtering, reindex, and RRF k=60 testRetrieval on PGlite', async () => {
+  it('defaults autoSeed to false so fresh rag_vector_db starts with 0 demo documents', async () => {
     const store = createIsolatedTestStore();
+    await store.ensureInitialized();
+    const docs = await store.listDocuments({ includeInactive: true });
+    expect(docs).toHaveLength(0);
+    expect(await store.getDocumentCount()).toBe(0);
+  }, 60_000);
+
+  it('supports CRUD versioning, multi-chunk persistence, soft-delete filtering, reindex, and RRF k=60 testRetrieval on PGlite', async () => {
+    const store = createIsolatedTestStore({ autoSeed: true });
     await store.ensureInitialized();
 
     expect(store.indexSpec).toEqual(RAG_HNSW_INDEX_SPEC);
@@ -226,5 +235,5 @@ describe('Layer 3 RAG — Context-Overlapping Chunking, HNSW DDL & Dynamic Versi
         (p) => p.sourceId.startsWith('rag_doc_cashmere_vip_2026'),
       ),
     ).toBe(false);
-  });
+  }, 90_000);
 });

@@ -13,6 +13,8 @@ import {
   Permission,
   Role,
   UserStatus,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
   type AuditLogDto,
   type SupplierDTO,
   type UserSummaryDto,
@@ -29,6 +31,8 @@ import {
   getAdminSession,
   type PaginationMeta,
 } from '@/lib/api-client';
+import { PaginationBar } from '@/components/PaginationBar';
+import { usePagination } from '@/hooks/usePagination';
 import { emitPortalToast } from '../PortalToastBanner';
 
 export interface IamAuditTabProps {
@@ -78,7 +82,7 @@ const PERMISSION_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    label: 'Đơn hàng & RMA',
+    label: 'Đơn hàng & Đổi trả',
     items: [
       Permission.ORDER_READ,
       Permission.ORDER_MANAGE,
@@ -94,13 +98,11 @@ const PERMISSION_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    label: 'AI Hub & Partner Portal',
+    label: 'AI Hub & Thu mua Nội bộ',
     items: [
       Permission.TRYON_SIGNALS_READ,
       Permission.COPILOT_ACCESS,
       Permission.CUSTOMER_COPILOT_ACCESS,
-      Permission.SUPPLIER_PORTAL_ACCESS,
-      Permission.SUPPLIER_PO_CONFIRM,
     ],
   },
   {
@@ -108,6 +110,25 @@ const PERMISSION_GROUPS: ReadonlyArray<{
     items: [Permission.ADMIN_RBAC_MANAGE, Permission.ADMIN_AUDIT_READ],
   },
 ];
+
+function formatUserStatusVi(status: string): string {
+  switch (status.trim().toUpperCase()) {
+    case UserStatus.ACTIVE:
+      return 'Hoạt động';
+    case UserStatus.LOCKED:
+      return 'Tạm khóa';
+    case UserStatus.PENDING:
+      return 'Chờ kích hoạt';
+    case 'DISABLED':
+      return 'Vô hiệu hóa';
+    default:
+      return status;
+  }
+}
+
+function formatRoleTooltip(role: Role): string {
+  return `${getRoleDescriptionVi(role)} (${role})`;
+}
 
 function computeChangedKeys(
   before: Record<string, unknown> | null,
@@ -164,6 +185,7 @@ export function IamAuditTab({
     kind: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [showRoleGuide, setShowRoleGuide] = useState(false);
 
   // Create User Modal state
   const [showCreateUserModal, setShowCreateUserModal] = useState(false);
@@ -308,6 +330,17 @@ export function IamAuditTab({
     void loadAuditLogs();
   }, [loadAuditLogs, appliedFiltersNonce]);
 
+  // Keep server-side auditPage clamped if totalPages shrinks after filtering
+  useEffect(() => {
+    if (auditPage > auditPagination.totalPages) {
+      setAuditPage(Math.max(1, auditPagination.totalPages));
+    }
+  }, [auditPage, auditPagination.totalPages]);
+
+  const usersPag = usePagination(users, {
+    defaultPageSize: 15,
+  });
+
   const activeRoleRow = useMemo(
     () =>
       roleMatrix.find(
@@ -352,7 +385,7 @@ export function IamAuditTab({
     );
 
     if (res.ok) {
-      const msg = `Đã lưu Ma trận phân quyền cho vai trò ${roleRow.code} (${nextPerms.length} quyền) & nâng permissionVersion trên Redis.`;
+      const msg = `Đã lưu Ma trận phân quyền cho vai trò ${formatRoleLabelVi(roleRow.code)} (${nextPerms.length} quyền) & nâng phiên quyền trên Redis.`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({
         kind: 'success',
@@ -365,7 +398,7 @@ export function IamAuditTab({
         kind: 'error',
         message:
           res.error?.message ||
-          `Cập nhật phân quyền cho ${roleRow.code} thất bại.`,
+          `Cập nhật phân quyền cho ${formatRoleLabelVi(roleRow.code)} thất bại.`,
       });
     }
     setBusyAction(null);
@@ -395,7 +428,7 @@ export function IamAuditTab({
     );
 
     if (res.ok) {
-      const msg = `Đã cập nhật vai trò cho ${user.email} → [${nextRoles.join(', ')}] (đã nâng permissionVersion & đồng bộ Redis).`;
+      const msg = `Đã cập nhật vai trò cho ${user.email} → [${nextRoles.map(formatRoleLabelVi).join(', ')}] (đã đồng bộ phiên quyền trên Redis).`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({ kind: 'success', title: 'CẬP NHẬT RBAC', message: msg });
       await Promise.all([loadUsersAndRoles(), loadAuditLogs()]);
@@ -426,7 +459,7 @@ export function IamAuditTab({
     );
 
     if (res.ok) {
-      const msg = `Đã chuyển trạng thái ${user.email} sang ${nextStatus} (thu hồi phiên tức thì qua Redis).`;
+      const msg = `Đã chuyển trạng thái ${user.email} sang ${formatUserStatusVi(nextStatus)} (thu hồi phiên tức thì qua Redis).`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({ kind: 'info', title: 'TRẠNG THÁI TÀI KHOẢN', message: msg });
       await Promise.all([loadUsersAndRoles(), loadAuditLogs()]);
@@ -461,7 +494,7 @@ export function IamAuditTab({
     if (isSupplierAccount && !newSupplierId.trim()) {
       setFeedback({
         kind: 'error',
-        message: 'Tài khoản SUPPLIER bắt buộc phải gắn Nhà cung cấp (supplierId).',
+        message: `Tài khoản ${formatRoleLabelVi(Role.SUPPLIER)} bắt buộc phải gắn Nhà cung cấp (supplierId).`,
       });
       return;
     }
@@ -482,7 +515,7 @@ export function IamAuditTab({
     });
 
     if (res.ok) {
-      const msg = `Đã tạo tài khoản ${newEmail.trim().toLowerCase()} với vai trò [${newRoles.join(', ')}].`;
+      const msg = `Đã tạo tài khoản ${newEmail.trim().toLowerCase()} với vai trò [${newRoles.map(formatRoleLabelVi).join(', ')}].`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({ kind: 'success', title: 'TẠO TÀI KHOẢN', message: msg });
       setShowCreateUserModal(false);
@@ -591,7 +624,7 @@ export function IamAuditTab({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
           <div>
             <p className="ledger-eyebrow text-[#8A672C]">
-              IAM &amp; RBAC · Redis permissionVersion Instant Revocation
+              Quản trị Tài khoản &amp; Phân quyền · Thu hồi phiên tức thì qua Redis
             </p>
             <h2 className="font-editorial mt-1 text-3xl text-[#1C1410]">
               Quản lý tài khoản &amp; Phân quyền (
@@ -638,138 +671,224 @@ export function IamAuditTab({
           </div>
         </div>
 
+        {/* Compact Collapsible Role Guide */}
+        <div className="border-b border-[#B08A4A]/20 bg-[#FBF7EF]/75 px-6 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-[#5C4B41]">
+              <span className="font-semibold text-[#8A672C]">
+                Chú thích vai trò:
+              </span>{' '}
+              Nhấn từng thẻ vai trò để gán hoặc thu hồi quyền, hoặc di chuột để
+              xem mô tả phạm vi chi tiết.
+            </p>
+            <button
+              type="button"
+              aria-expanded={showRoleGuide}
+              onClick={() => setShowRoleGuide((prev) => !prev)}
+              className="rounded-full border border-[#B08A4A]/40 bg-white px-3 py-1 text-[10.5px] font-medium text-[#8A672C] transition-colors hover:border-[#1C1410] hover:text-[#1C1410]"
+            >
+              {showRoleGuide
+                ? 'Ẩn chú thích 6 vai trò ▲'
+                : 'Xem chú thích 6 vai trò ▼'}
+            </button>
+          </div>
+
+          {showRoleGuide ? (
+            <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {ALL_ROLES.map((r) => (
+                <div
+                  key={r}
+                  className="rounded-xl border border-[#B08A4A]/25 bg-white px-3 py-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-semibold text-[#1C1410]">
+                      {formatRoleLabelVi(r)}
+                    </span>
+                    <span className="rounded bg-[#F4EBDA] px-1.5 py-0.5 font-mono text-[9.5px] text-[#8A672C]">
+                      {r}
+                    </span>
+                  </div>
+                  <p className="mt-1 leading-relaxed text-[#7A6A5B]">
+                    {getRoleDescriptionVi(r)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
         {loading ? (
           <p className="p-6 text-xs text-[#7A6A5B]">
             Đang tải danh sách tài khoản...
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.16em] text-[#8A672C]">
-                <tr>
-                  <th className="px-5 py-3">Tài khoản</th>
-                  <th className="px-5 py-3">Trạng thái / MFA / Ver</th>
-                  <th className="px-5 py-3">Gán / Thu hồi vai trò (RBAC)</th>
-                  <th className="px-5 py-3 text-right">Thao tác bảo mật</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
-                {users.map((u) => {
-                  const isSelf = u.id === currentUserId;
-                  return (
-                    <tr key={u.id} className="hover:bg-[#FBF7EF]">
-                      <td className="px-5 py-3.5">
-                        <p className="font-medium text-[#1C1410]">
-                          {u.fullName}
-                          {isSelf ? (
-                            <span className="ml-1.5 rounded bg-[#F4EBDA] px-1.5 py-0.5 font-mono text-[9.5px] text-[#8A672C]">
-                              BẠN
-                            </span>
-                          ) : null}
-                        </p>
-                        <p className="font-mono text-[11px] text-[#7A6A5B]">
-                          {u.email}
-                        </p>
-                        {u.supplierId ? (
-                          <p className="font-mono text-[10px] text-[#8A672C]">
-                            supplier_id: {u.supplierId}
-                          </p>
-                        ) : null}
-                      </td>
-                      <td className="px-5 py-3.5 font-mono">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] ${
-                              u.status === UserStatus.ACTIVE
-                                ? 'bg-[#2E6B47]/15 text-[#2E6B47]'
-                                : 'bg-[#8B2E2E]/15 text-[#8B2E2E]'
-                            }`}
-                          >
-                            {u.status}
-                          </span>
-                          <span
-                            className={`inline-block rounded-full px-2 py-0.5 text-[10px] ${
-                              u.mfaEnabled
-                                ? 'bg-[#1C1410] text-[#EBCF8F]'
-                                : 'bg-[#F4EBDA] text-[#7A6A5B]'
-                            }`}
-                          >
-                            {u.mfaEnabled ? '2FA ON' : '2FA OFF'}
-                          </span>
-                          <span className="text-[11px] text-[#7A6A5B]">
-                            v{u.permissionVersion}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="px-5 py-3.5">
-                        <div className="flex flex-wrap gap-1.5">
-                          {ALL_ROLES.map((r) => {
-                            const assigned = u.roles.includes(r);
-                            return (
-                              <button
-                                key={r}
-                                type="button"
-                                disabled={busyAction === `user-role-${u.id}`}
-                                onClick={() => void handleToggleRole(u, r)}
-                                className={`rounded-full px-2.5 py-1 font-mono text-[10px] transition-colors disabled:opacity-50 ${
-                                  assigned
-                                    ? 'bg-[#1C1410] text-[#EBCF8F]'
-                                    : 'border border-[#B08A4A]/30 bg-white text-[#7A6A5B] hover:border-[#1C1410]'
-                                }`}
-                              >
-                                {assigned ? '✓ ' : '+ '}
-                                {r}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </td>
-                      <td className="px-5 py-3.5 text-right">
-                        <div className="inline-flex flex-wrap justify-end gap-1.5">
-                          <button
-                            type="button"
-                            disabled={
-                              isSelf || busyAction === `user-status-${u.id}`
-                            }
-                            onClick={() => void handleToggleStatus(u)}
-                            className={`rounded-full px-3 py-1.5 text-[10.5px] font-medium disabled:opacity-40 ${
-                              u.status === UserStatus.LOCKED
-                                ? 'bg-[#2E6B47] text-white'
-                                : 'border border-[#D9822B]/55 text-[#9A5B13] hover:bg-[#FFF6E5]'
-                            }`}
-                          >
-                            {u.status === UserStatus.LOCKED
-                              ? 'Mở khóa'
-                              : 'Khóa'}
-                          </button>
-
-                          {canReset2Fa ? (
-                            <button
-                              type="button"
-                              data-testid={`btn-reset-2fa-${u.id}`}
-                              onClick={() => setConfirmReset2FaUser(u)}
-                              className="rounded-full border border-[#B08A4A]/55 bg-[#FBF7EF] px-3 py-1.5 text-[10.5px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
-                            >
-                              Reset 2FA
-                            </button>
-                          ) : null}
-
-                          <button
-                            type="button"
-                            disabled={isSelf}
-                            data-testid={`btn-deactivate-user-${u.id}`}
-                            onClick={() => setConfirmDeactivateUser(u)}
-                            className="rounded-full border border-[#8B2E2E]/50 px-3 py-1.5 text-[10.5px] font-medium text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white disabled:opacity-35"
-                          >
-                            Vô hiệu hóa
-                          </button>
-                        </div>
+          <div>
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[820px] text-left text-xs">
+                <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.16em] text-[#8A672C]">
+                  <tr>
+                    <th className="px-5 py-3">Tài khoản</th>
+                    <th className="px-5 py-3">Trạng thái &amp; Bảo mật</th>
+                    <th className="px-5 py-3">Phân quyền vai trò</th>
+                    <th className="px-5 py-3 text-right">Thao tác bảo mật</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {usersPag.paginatedItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-8 text-center text-xs text-[#7A6A5B]">
+                        Chưa có tài khoản người dùng nào.
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  ) : (
+                    usersPag.paginatedItems.map((u) => {
+                      const isSelf = u.id === currentUserId;
+                      const statusLabel = formatUserStatusVi(u.status);
+                      const statusClass =
+                        u.status === UserStatus.ACTIVE
+                          ? 'bg-[#2E6B47]/15 text-[#2E6B47]'
+                          : u.status === UserStatus.PENDING
+                            ? 'bg-[#D9822B]/15 text-[#9A5B13]'
+                            : 'bg-[#8B2E2E]/15 text-[#8B2E2E]';
+                      return (
+                        <tr key={u.id} className="hover:bg-[#FBF7EF]">
+                          <td className="px-5 py-3.5">
+                            <p className="flex items-center gap-1.5 font-medium text-[#1C1410]">
+                              <span title={u.fullName} className="max-w-[200px] truncate">
+                                {u.fullName}
+                              </span>
+                              {isSelf ? (
+                                <span
+                                  title="Tài khoản đang đăng nhập của bạn"
+                                  className="shrink-0 whitespace-nowrap rounded-full border border-[#B08A4A]/40 bg-[#F4EBDA] px-2 py-0.5 text-[10px] font-semibold leading-none text-[#8A672C]"
+                                >
+                                  BẠN
+                                </span>
+                              ) : null}
+                            </p>
+                            <p
+                              title={u.email}
+                              className="max-w-[220px] truncate font-mono text-[11px] text-[#7A6A5B]"
+                            >
+                              {u.email}
+                            </p>
+                            {u.supplierId ? (
+                              <p className="whitespace-nowrap font-mono text-[10px] text-[#8A672C]">
+                                supplier_id: {u.supplierId}
+                              </p>
+                            ) : null}
+                          </td>
+                          <td className="whitespace-nowrap px-5 py-3.5 tabular-nums">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                title={`Trạng thái tài khoản: ${statusLabel} (${u.status})`}
+                                className={`inline-block whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${statusClass}`}
+                              >
+                                {statusLabel}
+                              </span>
+                              <span
+                                title={
+                                  u.mfaEnabled
+                                    ? 'Đã bật xác thực 2 lớp (2FA)'
+                                    : 'Chưa bật xác thực 2 lớp (2FA)'
+                                }
+                                className={`inline-block whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                  u.mfaEnabled
+                                    ? 'bg-[#1C1410] text-[#EBCF8F]'
+                                    : 'bg-[#F4EBDA] text-[#7A6A5B]'
+                                }`}
+                              >
+                                {u.mfaEnabled ? '2FA: Bật' : '2FA: Tắt'}
+                              </span>
+                              <span
+                                title={`Phiên đăng nhập v${u.permissionVersion} — tự động tăng khi thay đổi quyền để thu hồi phiên cũ trên Redis`}
+                                className="whitespace-nowrap rounded-full border border-[#B08A4A]/25 bg-[#FBF7EF] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[#7A6A5B]"
+                              >
+                                Phiên v{u.permissionVersion}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-5 py-3.5">
+                            <div className="flex flex-wrap gap-1.5">
+                              {ALL_ROLES.map((r) => {
+                                const assigned = u.roles.includes(r);
+                                return (
+                                  <button
+                                    key={r}
+                                    type="button"
+                                    title={formatRoleTooltip(r)}
+                                    disabled={busyAction === `user-role-${u.id}`}
+                                    onClick={() => void handleToggleRole(u, r)}
+                                    className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                      assigned
+                                        ? 'bg-[#1C1410] text-[#EBCF8F]'
+                                        : 'border border-[#B08A4A]/30 bg-white text-[#7A6A5B] hover:border-[#1C1410] hover:text-[#1C1410]'
+                                    }`}
+                                  >
+                                    {assigned ? '✓ ' : '+ '}
+                                    {formatRoleLabelVi(r)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-5 py-3.5 text-right">
+                            <div className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={
+                                  isSelf || busyAction === `user-status-${u.id}`
+                                }
+                                onClick={() => void handleToggleStatus(u)}
+                                className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-[10.5px] font-medium disabled:opacity-40 ${
+                                  u.status === UserStatus.LOCKED
+                                    ? 'bg-[#2E6B47] text-white'
+                                    : 'border border-[#D9822B]/55 text-[#9A5B13] hover:bg-[#FFF6E5]'
+                                }`}
+                              >
+                                {u.status === UserStatus.LOCKED
+                                  ? 'Mở khóa'
+                                  : 'Khóa'}
+                              </button>
+
+                              {canReset2Fa ? (
+                                <button
+                                  type="button"
+                                  data-testid={`btn-reset-2fa-${u.id}`}
+                                  onClick={() => setConfirmReset2FaUser(u)}
+                                  className="shrink-0 whitespace-nowrap rounded-full border border-[#B08A4A]/55 bg-[#FBF7EF] px-3 py-1.5 text-[10.5px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                                >
+                                  Reset 2FA
+                                </button>
+                              ) : null}
+
+                              <button
+                                type="button"
+                                disabled={isSelf}
+                                data-testid={`btn-deactivate-user-${u.id}`}
+                                onClick={() => setConfirmDeactivateUser(u)}
+                                className="shrink-0 whitespace-nowrap rounded-full border border-[#8B2E2E]/50 px-3 py-1.5 text-[10.5px] font-medium text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white disabled:opacity-35"
+                              >
+                                Vô hiệu hóa
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={usersPag.page}
+              pageSize={usersPag.pageSize}
+              totalItems={usersPag.totalItems}
+              onPageChange={usersPag.setPage}
+              onPageSizeChange={usersPag.setPageSize}
+              pageSizeOptions={usersPag.pageSizeOptions}
+              itemLabel="tài khoản"
+            />
           </div>
         )}
       </section>
@@ -819,11 +938,11 @@ export function IamAuditTab({
                   busyAction === `role-perms-${activeRoleRow.id}`
                 }
                 onClick={() => void handleSaveRolePermissions(activeRoleRow)}
-                className="rounded-full bg-[#1C1410] px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-45"
+                className="rounded-full bg-[#1C1410] px-5 py-2 text-xs font-medium text-[#EBCF8F] hover:opacity-90 disabled:opacity-45"
               >
                 {busyAction === `role-perms-${activeRoleRow.id}`
                   ? 'Đang lưu...'
-                  : `Lưu phân quyền ${activeRoleRow.code}`}
+                  : `Lưu phân quyền ${formatRoleLabelVi(activeRoleRow.code)}`}
               </button>
             </div>
           ) : null}
@@ -838,18 +957,31 @@ export function IamAuditTab({
               <button
                 key={roleRow.id}
                 type="button"
+                title={formatRoleTooltip(roleRow.code)}
                 onClick={() => setSelectedRoleCode(roleRow.code)}
-                className={`rounded-full px-3.5 py-1.5 font-mono text-[11px] transition-colors ${
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                   active
                     ? 'bg-[#1C1410] text-[#EBCF8F]'
                     : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#1C1410]'
                 }`}
               >
-                {roleRow.code} ({permCount})
+                {formatRoleLabelVi(roleRow.code)} ({permCount})
               </button>
             );
           })}
         </div>
+
+        {activeRoleRow ? (
+          <p className="mt-3 text-xs text-[#5C4B41]">
+            <strong className="text-[#1C1410]">
+              {formatRoleLabelVi(activeRoleRow.code)}:
+            </strong>{' '}
+            {getRoleDescriptionVi(activeRoleRow.code)}{' '}
+            <span className="ml-1 rounded bg-[#F4EBDA] px-1.5 py-0.5 font-mono text-[10px] text-[#8A672C]">
+              {activeRoleRow.code}
+            </span>
+          </p>
+        ) : null}
 
         {/* Grouped Interactive Checkboxes for Active Role */}
         {activeRoleRow ? (
@@ -1111,56 +1243,19 @@ export function IamAuditTab({
         </div>
 
         {/* True Server-Side Pagination Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#B08A4A]/20 bg-[#FBF7EF]/60 px-6 py-3.5 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] text-[#7A6A5B]">Số dòng / trang:</span>
-            <select
-              value={auditLimit}
-              onChange={(e) => {
-                setAuditLimit(Number(e.target.value));
-                setAuditPage(1);
-              }}
-              aria-label="Số dòng nhật ký mỗi trang"
-              className="rounded-lg border border-[#B08A4A]/35 bg-white px-2.5 py-1 font-mono text-[11px]"
-            >
-              <option value={10}>10</option>
-              <option value={20}>20</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-            </select>
-            <span className="font-mono text-[11px] text-[#7A6A5B]">
-              · Tổng {auditPagination.total} bản ghi
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={auditPage <= 1 || auditLoading}
-              onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
-              className="rounded-full border border-[#B08A4A]/45 bg-white px-3.5 py-1 text-[11px] text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-40"
-            >
-              ← Trang trước
-            </button>
-            <span className="font-mono text-[11px] font-semibold text-[#1C1410]">
-              Trang {auditPagination.page} / {auditPagination.totalPages}
-            </span>
-            <button
-              type="button"
-              disabled={
-                auditPage >= auditPagination.totalPages || auditLoading
-              }
-              onClick={() =>
-                setAuditPage((p) =>
-                  Math.min(auditPagination.totalPages, p + 1),
-                )
-              }
-              className="rounded-full border border-[#B08A4A]/45 bg-white px-3.5 py-1 text-[11px] text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-40"
-            >
-              Trang sau →
-            </button>
-          </div>
-        </div>
+        <PaginationBar
+          page={auditPage}
+          pageSize={auditLimit}
+          totalItems={auditPagination.total}
+          onPageChange={(nextPage) => setAuditPage(nextPage)}
+          onPageSizeChange={(nextLimit) => {
+            setAuditLimit(nextLimit);
+            setAuditPage(1);
+          }}
+          pageSizeOptions={[10, 20, 50, 100]}
+          itemLabel="bản ghi"
+          loading={auditLoading}
+        />
       </section>
 
       {/* MODAL: Tạo tài khoản User (Internal Staff OR SUPPLIER with supplierId dropdown) */}
@@ -1217,7 +1312,7 @@ export function IamAuditTab({
                   required
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
-                  placeholder="nhanvien@atelier.local"
+                  placeholder="ten@gmail.com"
                   className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 font-mono text-xs"
                 />
               </label>
@@ -1233,7 +1328,7 @@ export function IamAuditTab({
                     minLength={8}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Atelier@2026!"
+                    placeholder="Nhập mật khẩu mạnh (tối thiểu 10 ký tự)"
                     className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 font-mono text-xs"
                   />
                 </label>
@@ -1254,7 +1349,7 @@ export function IamAuditTab({
 
               <div>
                 <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                  Gán vai trò (RBAC) *
+                  Chọn vai trò phân quyền *
                 </span>
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   {ALL_ROLES.map((r) => {
@@ -1263,6 +1358,7 @@ export function IamAuditTab({
                       <button
                         key={r}
                         type="button"
+                        title={formatRoleTooltip(r)}
                         onClick={() =>
                           setNewRoles((prev) =>
                             prev.includes(r)
@@ -1270,14 +1366,14 @@ export function IamAuditTab({
                               : [...prev, r],
                           )
                         }
-                        className={`rounded-full px-3 py-1 font-mono text-[10.5px] transition-colors ${
+                        className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                           selected
                             ? 'bg-[#1C1410] text-[#EBCF8F]'
-                            : 'border border-[#B08A4A]/35 bg-white text-[#5C4B41]'
+                            : 'border border-[#B08A4A]/35 bg-white text-[#5C4B41] hover:border-[#1C1410]'
                         }`}
                       >
                         {selected ? '✓ ' : '+ '}
-                        {r}
+                        {formatRoleLabelVi(r)}
                       </button>
                     );
                   })}

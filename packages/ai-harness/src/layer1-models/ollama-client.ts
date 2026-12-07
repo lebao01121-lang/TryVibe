@@ -8,8 +8,8 @@ import {
 
 export const DEFAULT_OLLAMA_BASE_URL_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_BASE_URL_DOCKER = 'http://host.docker.internal:11434';
-export const DEFAULT_OLLAMA_MAIN_MODEL = 'qwen2.5:7b';
-export const DEFAULT_OLLAMA_FAST_MODEL = 'qwen2.5:3b';
+export const DEFAULT_OLLAMA_MAIN_MODEL = 'qwen3.5:4b';
+export const DEFAULT_OLLAMA_FAST_MODEL = 'qwen3.5:4b';
 export const DEFAULT_OLLAMA_EMBED_MODEL = 'nomic-embed-text';
 export const DEFAULT_OLLAMA_EMBED_DIM = 768;
 export const DEFAULT_OLLAMA_NUM_CTX = 8192;
@@ -38,6 +38,7 @@ export interface OllamaToolCall {
 export interface OllamaChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: readonly string[];
   tool_calls?: OllamaToolCall[];
   tool_name?: string;
 }
@@ -48,7 +49,7 @@ export interface OllamaClientOptions {
   fastModel?: string;
   embedModel?: string;
   numCtx?: number;
-  keepAlive?: string;
+  keepAlive?: string | number;
   timeoutMs?: number;
   circuitBreaker?: CircuitBreaker;
   offlineMode?: boolean;
@@ -60,10 +61,15 @@ export interface OllamaChatRequest {
   tools?: readonly OllamaToolDefinition[];
   jsonSchema?: Record<string, unknown>;
   format?: 'json' | Record<string, unknown>;
+  /**
+   * Controls Qwen 3 / Qwen 3.5 reasoning mode in Ollama `/api/chat`.
+   * Defaults to `false` for fast deterministic tool-calling, JSON, and Vietnamese chat replies.
+   */
+  think?: boolean;
   temperature?: number;
   topP?: number;
   numCtx?: number;
-  keepAlive?: string;
+  keepAlive?: string | number;
   timeoutMs?: number;
   allowFallback?: boolean;
   fallbackText?: string;
@@ -144,6 +150,46 @@ export function resolveOllamaBaseUrl(explicitBaseUrl?: string): string {
   }
   const inDocker = existsSync('/.dockerenv');
   return inDocker ? DEFAULT_OLLAMA_BASE_URL_DOCKER : DEFAULT_OLLAMA_BASE_URL_HOST;
+}
+
+/**
+ * Strips a `data:image/<type>;base64,` prefix (case-insensitive) and all whitespace/newlines,
+ * returning raw base64 suitable for Ollama multimodal `/api/chat` `message.images` payloads
+ * (returns `''` if input is empty).
+ */
+export function stripDataUrlBase64Prefix(rawImage: string): string {
+  if (!rawImage || typeof rawImage !== 'string') {
+    return '';
+  }
+  return rawImage
+    .trim()
+    .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '')
+    .replace(/\s+/g, '');
+}
+
+/**
+ * Strips a `data:image/<type>;base64,` prefix and validates base64 characters,
+ * returning empty string if the input is empty or contains non-base64 characters.
+ */
+export function normalizeOllamaImageBase64(raw: string): string {
+  const stripped = stripDataUrlBase64Prefix(raw);
+  if (!stripped || !/^[A-Za-z0-9+/=_-]+$/.test(stripped)) {
+    return '';
+  }
+  return stripped;
+}
+
+function normalizeOllamaChatMessages(
+  messages: readonly OllamaChatMessage[],
+): OllamaChatMessage[] {
+  return messages.map((msg) =>
+    msg.images && msg.images.length > 0
+      ? {
+          ...msg,
+          images: msg.images.map(stripDataUrlBase64Prefix).filter(Boolean),
+        }
+      : msg,
+  );
 }
 
 function modelMatchesName(installed: string, target: string): boolean {
@@ -282,7 +328,23 @@ function extractToolCallsFromJsonBlock(jsonCandidate: string): OllamaToolCall[] 
 }
 
 /**
- * Fallback parser for quantized local models (e.g. Qwen2.5 3B/7B) that occasionally
+ * Strips `<think>...</think>` reasoning blocks emitted by thinking-capable local models
+ * (e.g. Qwen3 / Qwen3.5) so user-facing replies, JSON payloads, and tool-call fallbacks stay clean.
+ */
+export function stripThinkingBlocks(content: string): string {
+  if (!content || typeof content !== 'string') {
+    return '';
+  }
+  return content
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/^[\s\S]*?<\/think>/i, '')
+    .replace(/<\/?think>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Fallback parser for quantized local models (e.g. Qwen3.5 / Qwen2.5) that occasionally
  * emit `<tool_call>{...}</tool_call>` tags or fenced ```json tool-call blocks inside `message.content`.
  */
 export function parseToolCallsFromContent(content: string): {
@@ -294,7 +356,7 @@ export function parseToolCallsFromContent(content: string): {
   }
 
   const found: OllamaToolCall[] = [];
-  let cleaned = content;
+  let cleaned = stripThinkingBlocks(content);
 
   // 1. Parse <tool_call>...</tool_call> tags
   const tagRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
@@ -346,7 +408,7 @@ export class OllamaModelClient {
   private readonly fastModel: string;
   private readonly embedModel: string;
   private readonly numCtx: number;
-  private readonly keepAlive: string;
+  private readonly keepAlive: string | number;
   private readonly timeoutMs: number;
   private readonly circuitBreaker: CircuitBreaker;
   private readonly offlineMode: boolean;
@@ -591,8 +653,9 @@ export class OllamaModelClient {
       const timeoutMs = request.timeoutMs ?? this.timeoutMs;
       const bodyPayload: Record<string, unknown> = {
         model: targetModel,
-        messages: request.messages,
+        messages: normalizeOllamaChatMessages(request.messages),
         stream: false,
+        think: request.think ?? false,
         keep_alive: request.keepAlive ?? this.keepAlive,
         options: {
           temperature: request.temperature ?? 0.1,
@@ -631,7 +694,7 @@ export class OllamaModelClient {
         return (await response.json()) as RawOllamaChatResponse;
       });
 
-      const rawContent = raw.message?.content ?? '';
+      const rawContent = stripThinkingBlocks(raw.message?.content ?? '');
       let toolCalls: OllamaToolCall[] = Array.isArray(raw.message?.tool_calls)
         ? raw.message.tool_calls
             .map((entry) => normalizeToolCallEntry(entry))
@@ -723,8 +786,9 @@ export class OllamaModelClient {
     const timeoutMs = request.timeoutMs ?? this.timeoutMs;
     const bodyPayload: Record<string, unknown> = {
       model: targetModel,
-      messages: request.messages,
+      messages: normalizeOllamaChatMessages(request.messages),
       stream: true,
+      think: request.think ?? false,
       keep_alive: request.keepAlive ?? this.keepAlive,
       options: {
         temperature: request.temperature ?? 0.1,
@@ -760,6 +824,56 @@ export class OllamaModelClient {
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let insideThink = false;
+    let thinkBuffer = '';
+
+    const filterStreamDelta = (chunk: string, isDone: boolean): string => {
+      if (!chunk && !isDone) return '';
+      if (!insideThink && !thinkBuffer && !chunk.includes('<') && !isDone) {
+        return chunk;
+      }
+      thinkBuffer += chunk;
+      let output = '';
+
+      while (thinkBuffer.length > 0) {
+        if (insideThink) {
+          const closeIdx = thinkBuffer.toLowerCase().indexOf('</think>');
+          if (closeIdx === -1) {
+            // Keep tail in case closing tag is split across chunks
+            thinkBuffer = thinkBuffer.slice(-8);
+            break;
+          }
+          thinkBuffer = thinkBuffer.slice(closeIdx + '</think>'.length);
+          insideThink = false;
+        } else {
+          const openIdx = thinkBuffer.toLowerCase().indexOf('<think>');
+          if (openIdx !== -1) {
+            output += thinkBuffer.slice(0, openIdx);
+            thinkBuffer = thinkBuffer.slice(openIdx + '<think>'.length);
+            insideThink = true;
+          } else if (!isDone && thinkBuffer.includes('<')) {
+            const lastLt = thinkBuffer.lastIndexOf('<');
+            const tail = thinkBuffer.slice(lastLt).toLowerCase();
+            if ('<think>'.startsWith(tail) || '</think>'.startsWith(tail)) {
+              output += thinkBuffer.slice(0, lastLt);
+              thinkBuffer = thinkBuffer.slice(lastLt);
+              break;
+            }
+            output += thinkBuffer;
+            thinkBuffer = '';
+          } else {
+            output += thinkBuffer;
+            thinkBuffer = '';
+          }
+        }
+      }
+
+      if (isDone) {
+        thinkBuffer = '';
+        insideThink = false;
+      }
+      return output.replace(/<\/?think>/gi, '');
+    };
 
     try {
       while (true) {
@@ -783,8 +897,12 @@ export class OllamaModelClient {
               const evalCount = Number(parsed.eval_count ?? 0);
               const durationSec =
                 ((parsed.eval_duration || parsed.total_duration || 0) as number) / 1e9;
+              const cleanDelta = filterStreamDelta(
+                parsed.message?.content ?? '',
+                Boolean(parsed.done),
+              );
               yield {
-                delta: parsed.message?.content ?? '',
+                delta: cleanDelta,
                 done: Boolean(parsed.done),
                 ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
                 model: parsed.model ?? targetModel,

@@ -16,6 +16,7 @@
   --sf-gold-deep: var(--gold-deep, #8A672C);
   --sf-ink: var(--ink, #2B2019);
   --sf-muted: var(--muted, #7A6A5B);
+  --announcement-h: 0px;
 }
 
 html {
@@ -224,7 +225,7 @@ body.is-loading {
  * ============================================================================ */
 .nav {
   position: fixed;
-  top: 0;
+  top: var(--announcement-h, 0px);
   left: 0;
   right: 0;
   z-index: 70;
@@ -361,8 +362,12 @@ body.is-loading {
  * ============================================================================ */
 .hero {
   position: relative;
-  height: 100svh;
-  min-height: 640px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 100svh;
+  padding: clamp(132px, 16vh, 180px) clamp(16px, 4vw, 64px) clamp(76px, 11vh, 124px)
+    clamp(16px, 6vw, 96px);
   background: var(--cocoa);
   color: var(--ivory);
   overflow: hidden;
@@ -423,21 +428,20 @@ body[data-camera-active="true"] .hero__kenburns {
 }
 
 .hero__copy {
-  position: absolute;
-  left: clamp(16px, 6vw, 96px);
-  right: 16px;
-  bottom: clamp(82px, 14vh, 145px);
+  position: relative;
   z-index: 2;
+  max-width: min(1040px, 100%);
 }
 
 .hero__title {
   font-family: var(--serif);
   font-weight: 300;
-  font-size: clamp(58px, 12.5vw, 196px);
-  line-height: 1.06;
+  font-size: clamp(42px, 7.2vw, 108px);
+  line-height: 1.05;
   letter-spacing: -0.02em;
-  margin: 16px 0 20px;
-  padding-bottom: 0.2em;
+  margin: 14px 0 18px;
+  padding-bottom: 0.1em;
+  max-width: 15ch;
 }
 
 .hero__title .ch {
@@ -605,7 +609,7 @@ body[data-camera-active="true"] .hero__kenburns {
 }
 
 /* ============================================================================
- * Section 6: Atelier Golden Thread (#atelier)
+ * Section 6: Deals, Best-Sellers & Guarantees (#atelier — Option B)
  * ============================================================================ */
 .atelier {
   position: relative;
@@ -621,240 +625,6 @@ body[data-camera-active="true"] .hero__kenburns {
   inset: 0;
   background: radial-gradient(ellipse 60% 40% at 50% 0%, rgba(176, 138, 74, 0.18), transparent 70%);
   pointer-events: none;
-}
-
-.atelier__head {
-  position: relative;
-  text-align: center;
-  margin-bottom: clamp(28px, 4.2vh, 44px);
-}
-
-.atelier__head .h2 em {
-  color: var(--gold-hi);
-}
-
-.atelier__body {
-  position: relative;
-  max-width: 1100px;
-  margin: 0 auto;
-}
-
-.thread {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-  pointer-events: none;
-  z-index: 2;
-}
-
-.thread path {
-  fill: none;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.thread #threadTrack {
-  stroke: rgba(235, 207, 143, 0.28);
-  stroke-width: 1.25;
-  stroke-dasharray: 4 7;
-  opacity: 1;
-}
-
-.thread #threadPath {
-  stroke: #f2d898;
-  stroke-width: 2;
-  opacity: 1;
-}
-
-.thread #threadGlow {
-  stroke: #f2d898;
-  stroke-width: 7;
-  opacity: 0.44;
-  filter: blur(4.5px);
-}
-
-.thread__pearl {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 18px;
-  height: 18px;
-  margin: -9px 0 0 -9px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #fff, #f8efd8 30%, #e4ca90 70%, #b08a4a);
-  box-shadow:
-    0 0 18px 5px rgba(242, 216, 152, 0.78),
-    0 0 54px 12px rgba(235, 207, 143, 0.34);
-  z-index: 4;
-  pointer-events: none;
-  will-change: transform;
-}
-
-.steps {
-  list-style: none;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: clamp(64px, 11vh, 130px);
-  z-index: 1;
-}
-
-.step {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: clamp(30px, 6vw, 110px);
-  align-items: center;
-  opacity: 1;
-  transition: opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.step[data-step-state="upcoming"] {
-  opacity: 0.72;
-}
-
-.step[data-step-state="completed"] {
-  opacity: 0.92;
-}
-
-.step[data-step-state="active"] {
-  opacity: 1;
-}
-
-.step:nth-child(2n) .step__media {
-  order: 2;
-}
-
-.step__media {
-  position: relative;
-  aspect-ratio: 4 / 5;
-  max-width: 380px;
-  width: 100%;
-  justify-self: center;
-  border-radius: 999px 999px 24px 24px;
-  overflow: hidden;
-  border: 1px solid rgba(235, 207, 143, 0.32);
-  background: var(--cocoa-2);
-  transform: translateY(0) scale(1);
-  transition:
-    transform 0.65s cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 0.5s ease,
-    box-shadow 0.6s ease;
-}
-
-.step[data-step-state="upcoming"] .step__media {
-  transform: translateY(12px) scale(0.975);
-  border-color: rgba(235, 207, 143, 0.24);
-}
-
-.step[data-step-state="active"] .step__media {
-  transform: translateY(0) scale(1);
-  border-color: rgba(242, 216, 152, 0.72);
-  box-shadow:
-    0 24px 58px rgba(8, 5, 3, 0.52),
-    0 0 0 1px rgba(235, 207, 143, 0.24),
-    0 0 38px rgba(235, 207, 143, 0.16);
-}
-
-.step__media img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  transform: scale(1);
-  transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.step[data-step-state="upcoming"] .step__media img {
-  transform: scale(1.045);
-}
-
-.step[data-step-state="active"] .step__media img {
-  transform: scale(1);
-}
-
-.step__txt {
-  transform: translateY(0);
-  transition: transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.step[data-step-state="upcoming"] .step__txt {
-  transform: translateY(10px);
-}
-
-.step__time {
-  font-family: var(--serif);
-  font-size: clamp(52px, 6.5vw, 96px);
-  font-weight: 300;
-  line-height: 1;
-  color: var(--gold-hi);
-  display: block;
-  font-variant-numeric: tabular-nums;
-  transition: text-shadow 0.5s ease, color 0.45s ease;
-}
-
-.step[data-step-state="active"] .step__time {
-  color: #f2d898;
-  text-shadow: 0 0 28px rgba(242, 216, 152, 0.24);
-}
-
-.step__txt h3 {
-  font-family: var(--serif);
-  font-weight: 400;
-  font-size: clamp(28px, 2.5vw, 40px);
-  margin: 12px 0 10px;
-}
-
-.step__txt p {
-  color: rgba(251, 247, 239, 0.78);
-  max-width: 400px;
-}
-
-@media (max-width: 820px) {
-  .steps {
-    padding-left: 42px;
-    gap: 52px;
-  }
-  .step {
-    grid-template-columns: 1fr;
-    gap: 20px;
-  }
-  .step:nth-child(2n) .step__media {
-    order: 0;
-  }
-  .step__media {
-    max-width: 300px;
-    justify-self: start;
-  }
-  .step__txt {
-    text-align: left;
-  }
-  .step__txt p {
-    margin: 0;
-  }
-  .thread__pearl {
-    width: 14px;
-    height: 14px;
-    margin: -7px 0 0 -7px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .step,
-  .step[data-step-state="upcoming"],
-  .step[data-step-state="completed"],
-  .step[data-step-state="active"] {
-    opacity: 1;
-    transition: none;
-  }
-  .step__media,
-  .step__media img,
-  .step__txt,
-  .step__time {
-    transform: none !important;
-    transition: none !important;
-  }
 }
 
 /* ============================================================================
@@ -1088,7 +858,143 @@ html[data-perf-tier="LOW"] .finale__lit {
   animation: none !important;
 }
 
-html[data-perf-tier="LOW"] .thread #threadGlow {
-  filter: none !important;
-  opacity: 0.32;
+/* ============================================================================
+ * Quiet Luxury Storefront Chat Drawer Scrollbar & 60fps Motion
+ * ============================================================================ */
+.sf-chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(176, 138, 74, 0.38) transparent;
+}
+
+.sf-chat-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.sf-chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sf-chat-scroll::-webkit-scrollbar-thumb {
+  background: rgba(176, 138, 74, 0.32);
+  border-radius: 9999px;
+}
+
+.sf-chat-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 103, 44, 0.56);
+}
+
+@keyframes sfChatBackdropIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes sfChatDrawerIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sfChatMsgIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sfChatTypingDot {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.42;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+@keyframes sfChatPanelReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sfChatChampagneSheen {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.sf-chat-backdrop-in {
+  animation: sfChatBackdropIn 220ms cubic-bezier(0.22, 0.8, 0.22, 1) both;
+}
+
+.sf-chat-drawer-in {
+  animation: sfChatDrawerIn 280ms cubic-bezier(0.22, 0.8, 0.22, 1) both;
+  transform-origin: bottom right;
+  will-change: transform, opacity;
+}
+
+.sf-chat-msg-in {
+  animation: sfChatMsgIn 210ms cubic-bezier(0.22, 0.8, 0.22, 1) both;
+}
+
+.sf-chat-typing-dot {
+  animation: sfChatTypingDot 1.25s ease-in-out infinite;
+}
+
+.sf-chat-panel-reveal {
+  animation: sfChatPanelReveal 200ms cubic-bezier(0.22, 0.8, 0.22, 1) both;
+}
+
+.sf-chat-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(244, 235, 218, 0.72) 20%,
+    rgba(255, 252, 244, 0.98) 50%,
+    rgba(235, 207, 143, 0.34) 65%,
+    rgba(244, 235, 218, 0.72) 85%
+  );
+  background-size: 220% 100%;
+  animation: sfChatChampagneSheen 1.85s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-chat-backdrop-in,
+  .sf-chat-drawer-in,
+  .sf-chat-msg-in,
+  .sf-chat-typing-dot,
+  .sf-chat-panel-reveal,
+  .sf-chat-shimmer {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+html[data-perf-tier="LOW"] .sf-chat-shimmer {
+  animation: none !important;
 }

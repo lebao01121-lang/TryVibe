@@ -25,7 +25,7 @@ import {
   getCorrelationIdFromRequest,
 } from '../common/api-exception';
 import { hashPassword } from '../crypto/password';
-import { getDailyTryOnLimitForTier } from '../db/seed';
+import { getDailyTryOnLimitForTier } from '../db/auth-helpers';
 import { DatabaseService } from '../infra/database.service';
 import { AuthRedisService } from '../infra/redis.service';
 import { AuditService } from './audit.service';

@@ -1,6 +1,10 @@
 import { Module } from '@nestjs/common';
 import { loadNotifyReviewConfig, NOTIFY_CONFIG_TOKEN } from './config/env';
 import { NotifyDbService } from './db/notify-db.service';
+import { InternalMarketingController, MarketingController } from './marketing/marketing.controller';
+import { MarketingPolicyGuard } from './marketing/marketing-policy.guard';
+import { RemarketingAutomationService } from './marketing/remarketing-automation.service';
+import { NotifyMessagingLifecycleService } from './messaging/notify-messaging.service';
 import { ReviewEventPublisherService } from './messaging/review-event-publisher.service';
 import { InternalNotifyController } from './notifications/internal-notify.controller';
 import { NotificationService } from './notifications/notification.service';
@@ -12,7 +16,13 @@ import { SentimentService } from './reviews/sentiment.service';
 import { NotifyReviewController } from './service.controller';
 
 @Module({
-  controllers: [NotifyReviewController, ReviewsController, InternalNotifyController],
+  controllers: [
+    NotifyReviewController,
+    ReviewsController,
+    InternalNotifyController,
+    InternalMarketingController,
+    MarketingController,
+  ],
   providers: [
     {
       provide: NOTIFY_CONFIG_TOKEN,
@@ -22,6 +32,9 @@ import { NotifyReviewController } from './service.controller';
     ZaloZnsClient,
     NotifyDlqService,
     NotificationService,
+    MarketingPolicyGuard,
+    RemarketingAutomationService,
+    NotifyMessagingLifecycleService,
     ReviewEventPublisherService,
     SentimentService,
     ReviewsService,

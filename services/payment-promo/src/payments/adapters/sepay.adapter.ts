@@ -146,7 +146,7 @@ export function buildSePayQrImageUrl(params: {
 }
 
 /**
- * Masks a bank account number for safe operational display (e.g. `0888****9999`).
+ * Masks a bank account number for safe operational display (e.g. `0000****0000`).
  */
 export function maskAccountNumber(accountNo: string): string {
   const clean = accountNo.trim();
@@ -534,10 +534,7 @@ export class SePayAdapter {
 
     const query = new URLSearchParams();
     const effectiveAccountNo =
-      input.accountNo?.trim() ||
-      (this.config.sepay.accountNo && this.config.sepay.accountNo !== '088820269999'
-        ? this.config.sepay.accountNo
-        : '');
+      input.accountNo?.trim() || this.config.sepay.accountNo?.trim() || '';
     if (effectiveAccountNo) {
       query.set('account_number', effectiveAccountNo);
     }

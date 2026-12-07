@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  LookbookCollectionType,
   Permission,
   Role,
   hasPermission,
+  type HomeStageResponse,
   type ProductSpuDto,
 } from '@atelier/contracts';
 import {
@@ -16,8 +18,18 @@ import {
   getAdminSession,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
-import { HomepageCampaignTab } from './HomepageCampaignTab';
+import type { AdminTabKey } from '@/lib/admin-navigation';
+import {
+  EditorialArticlesPublisherPanel,
+  LookbookHotspotEditorPanel,
+  SeoMetadataEditorPanel,
+  SocialPostKitStationPanel,
+  SocialProductFeedsHealthPanel,
+  type EditorialCollectionSummary,
+} from './EditorialStage8Panels';
 
 export interface EditorialCmsNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -30,11 +42,19 @@ export interface EditorialCmsTabProps {
   session?: AdminStoredSession | null;
   mfaVerified?: boolean;
   darkMode?: boolean;
+  onNavigateTab?: (tab: AdminTabKey) => void;
   onNotify?: (payload: EditorialCmsNotifyPayload) => void;
   onRefreshOverview?: () => void;
 }
 
-type EditorialSection = 'CAMPAIGN' | 'OCCASIONS' | 'SEASONS';
+type EditorialSection =
+  | 'ARTICLES'
+  | 'SOCIAL'
+  | 'OCCASIONS'
+  | 'SEASONS'
+  | 'HOTSPOTS'
+  | 'SEO'
+  | 'FEEDS';
 
 interface OpticalSwatchEntry {
   name: string;
@@ -59,6 +79,9 @@ interface OccasionAdminItem {
   isActive: boolean;
   spuIds: string[];
   productSlugs: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
 }
 
 interface SeasonAdminItem {
@@ -76,6 +99,9 @@ interface SeasonAdminItem {
   swatches: OpticalSwatchEntry[];
   spuIds: string[];
   productSlugs: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
 }
 
 function slugifyVi(input: string): string {
@@ -167,6 +193,9 @@ function normalizeOccasion(raw: Record<string, unknown>): OccasionAdminItem {
     isActive: raw.isActive !== false,
     spuIds: Array.from(new Set(derivedIds)),
     productSlugs,
+    seoTitle: typeof raw.seoTitle === 'string' ? raw.seoTitle : null,
+    seoDescription: typeof raw.seoDescription === 'string' ? raw.seoDescription : null,
+    ogImageUrl: typeof raw.ogImageUrl === 'string' ? raw.ogImageUrl : null,
   };
 }
 
@@ -202,6 +231,9 @@ function normalizeSeason(raw: Record<string, unknown>): SeasonAdminItem {
     swatches,
     spuIds: Array.from(new Set(derivedIds)),
     productSlugs,
+    seoTitle: typeof raw.seoTitle === 'string' ? raw.seoTitle : null,
+    seoDescription: typeof raw.seoDescription === 'string' ? raw.seoDescription : null,
+    ogImageUrl: typeof raw.ogImageUrl === 'string' ? raw.ogImageUrl : null,
   };
 }
 
@@ -247,8 +279,8 @@ const EMPTY_SEASON_FORM: SeasonAdminItem = {
 export function EditorialCmsTab({
   roles: rolesProp,
   session: sessionProp,
-  mfaVerified,
   darkMode = false,
+  onNavigateTab,
   onNotify,
   onRefreshOverview,
 }: EditorialCmsTabProps) {
@@ -259,6 +291,7 @@ export function EditorialCmsTab({
   );
   const canWrite =
     roles.includes(Role.SUPER_ADMIN) ||
+    hasPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE) ||
     hasPermission(roles, Permission.CATALOG_PRODUCT_WRITE);
 
   const notify = useCallback(
@@ -269,10 +302,15 @@ export function EditorialCmsTab({
     [onNotify],
   );
 
-  const [section, setSection] = useState<EditorialSection>('CAMPAIGN');
+  const [section, setSection] = useState<EditorialSection>('ARTICLES');
 
   // Shared live catalog products for Multi-SPU Pickers
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
+  const [liveHeroSummary, setLiveHeroSummary] = useState<{
+    brandName: string | null;
+    lineName: string | null;
+    canonicalUrl: string | null;
+  } | null>(null);
 
   // Occasions state
   const [occasions, setOccasions] = useState<OccasionAdminItem[]>([]);
@@ -356,11 +394,31 @@ export function EditorialCmsTab({
     setSeasonsLoading(false);
   }, []);
 
+  const loadLiveHeroSummary = useCallback(async () => {
+    const res = await adminFetch<HomeStageResponse>(
+      '/bff/v1/storefront/home-stage',
+    );
+    if (res.ok && res.data) {
+      const promoted = res.data.promotedBrandLine;
+      const slot = res.data.activeSlot;
+      const brandName =
+        promoted?.brandName ?? slot?.targetBrandName ?? null;
+      const lineName =
+        promoted?.productLineNameVi ?? slot?.targetProductLineName ?? null;
+      const canonicalUrl =
+        promoted?.canonicalUrl ?? slot?.primaryCtaUrl ?? null;
+      if (brandName || lineName) {
+        setLiveHeroSummary({ brandName, lineName, canonicalUrl });
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void loadProducts();
     void loadOccasions();
     void loadSeasons();
-  }, [loadProducts, loadOccasions, loadSeasons]);
+    void loadLiveHeroSummary();
+  }, [loadProducts, loadOccasions, loadSeasons, loadLiveHeroSummary]);
 
   // Helper to resolve productIds <-> slugs
   const productBySlug = useMemo(() => {
@@ -664,6 +722,47 @@ export function EditorialCmsTab({
     );
   }, [products, seasonSpuSearch]);
 
+  const occasionsPag = usePagination(occasions, {
+    defaultPageSize: 10,
+    resetDeps: [section],
+  });
+  const seasonsPag = usePagination(seasons, {
+    defaultPageSize: 10,
+    resetDeps: [section],
+  });
+  const occasionSpuPag = usePagination(filteredOccasionSpus, {
+    defaultPageSize: 10,
+    resetDeps: [occasionSpuSearch, occasionModalOpen],
+  });
+  const seasonSpuPag = usePagination(filteredSeasonSpus, {
+    defaultPageSize: 10,
+    resetDeps: [seasonSpuSearch, seasonModalOpen],
+  });
+
+  const editorialCollections = useMemo<EditorialCollectionSummary[]>(() => {
+    const seasonCols: EditorialCollectionSummary[] = seasons.map((s) => ({
+      id: s.id,
+      slug: s.slug,
+      name: s.name,
+      collectionType: LookbookCollectionType.SEASONAL,
+      imageUrl: s.heroImageUrl,
+      seoTitle: s.seoTitle ?? null,
+      seoDescription: s.seoDescription ?? null,
+      ogImageUrl: s.ogImageUrl ?? null,
+    }));
+    const occasionCols: EditorialCollectionSummary[] = occasions.map((o) => ({
+      id: o.id,
+      slug: o.slug,
+      name: o.name,
+      collectionType: LookbookCollectionType.OCCASION,
+      imageUrl: o.coverImageUrl,
+      seoTitle: o.seoTitle ?? null,
+      seoDescription: o.seoDescription ?? null,
+      ogImageUrl: o.ogImageUrl ?? null,
+    }));
+    return [...seasonCols, ...occasionCols];
+  }, [occasions, seasons]);
+
   return (
     <div data-testid="editorial-cms-tab" className="space-y-6">
       {/* Unified Editorial CMS Header & Sub-Tab Bar */}
@@ -671,24 +770,60 @@ export function EditorialCmsTab({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Editorial CMS Hub · Storefront Storytelling &amp; Lookbook Control
+              Editorial CMS Hub · Shoppable Hotspots · SEO 2.0 · Social Product Feeds
             </p>
             <h2 className="font-editorial mt-1 text-3xl font-normal tracking-tight">
-              Nội dung Biên tập: Chiến dịch, Dịp mặc &amp; 6 Mùa Lookbook
+              Nội dung &amp; Lookbook: Tạp chí, MXH, Hotspots, SEO &amp; Feeds
             </h2>
             <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Quản trị tập trung toàn bộ lớp kể chuyện Storefront — tự động xóa
-              cache Redis và kích hoạt On-Demand ISR ngay khi xuất bản.
+              Quản trị bài viết Tạp chí mua sắm, Trạm đăng bài MXH, Dịp mặc, 6 Mùa Lookbook,
+              Ghim Hotspot, SEO 2.0 và kiểm định nguồn cấp Google / Meta / TikTok.
             </p>
+          </div>
+          <div className="flex shrink-0 flex-col items-end gap-1.5">
+            {onNavigateTab ? (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('hero-stage')}
+                className={`shrink-0 rounded-full border px-4 py-2 text-xs font-medium transition-colors ${
+                  darkMode
+                    ? 'border-[#EBCF8F]/45 bg-[#231912] text-[#EBCF8F] hover:bg-[#2F2117]'
+                    : 'border-[#B08A4A]/45 bg-[#FBF7EF] text-[#8A672C] hover:border-[#1C1410]'
+                }`}
+              >
+                Mở Video &amp; Hero Trang chủ →
+              </button>
+            ) : null}
+            {liveHeroSummary ? (
+              <span
+                title={
+                  liveHeroSummary.canonicalUrl
+                    ? `Hero đang quảng bá: ${liveHeroSummary.brandName ?? ''} · ${liveHeroSummary.lineName ?? ''} (${liveHeroSummary.canonicalUrl})`
+                    : undefined
+                }
+                className={`max-w-[280px] truncate rounded-full border border-[#B08A4A]/30 px-2.5 py-0.5 text-[10.5px] ${mutedCls}`}
+              >
+                Hero đang phát:{' '}
+                <strong className={goldTextCls}>
+                  {[liveHeroSummary.brandName, liveHeroSummary.lineName]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </strong>
+              </span>
+            ) : null}
           </div>
         </div>
 
         <div className="mt-5 flex flex-wrap gap-2">
           {(
             [
-              ['CAMPAIGN', '1. Chiến dịch Trang chủ'],
-              ['OCCASIONS', `2. Dịp mặc · Occasions (${occasions.length})`],
-              ['SEASONS', `3. 6 Mùa Lookbook · Seasons (${seasons.length})`],
+              ['ARTICLES', '1. Tạp chí & Lookbook Mua sắm'],
+              ['SOCIAL', '2. Trạm Đăng Bài MXH & Poster QR'],
+              ['OCCASIONS', `3. Dịp mặc · Occasions (${occasions.length})`],
+              ['SEASONS', `4. 6 Mùa Lookbook · Seasons (${seasons.length})`],
+              ['HOTSPOTS', '5. Ghim Lookbook Hotspots'],
+              ['SEO', '6. SEO 2.0 Metadata'],
+              ['FEEDS', '7. Social Feeds (Google/Meta/TikTok)'],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -746,15 +881,23 @@ export function EditorialCmsTab({
         </div>
       </section>
 
-      {/* SECTION 1: Homepage Campaign */}
-      {section === 'CAMPAIGN' ? (
-        <HomepageCampaignTab
-          roles={roles}
-          session={effectiveSession}
-          mfaVerified={mfaVerified}
+      {/* SECTION 1: Shoppable Lookbook & Editorial Articles Publisher */}
+      {section === 'ARTICLES' ? (
+        <EditorialArticlesPublisherPanel
+          products={products}
+          canWrite={canWrite}
           darkMode={darkMode}
           onNotify={notify}
-          onRefreshOverview={onRefreshOverview}
+        />
+      ) : null}
+
+      {/* SECTION 3: Multi-Mode Social Post Kit & Promo Poster Station */}
+      {section === 'SOCIAL' ? (
+        <SocialPostKitStationPanel
+          products={products}
+          canWrite={canWrite}
+          darkMode={darkMode}
+          onNotify={notify}
         />
       ) : null}
 
@@ -808,8 +951,9 @@ export function EditorialCmsTab({
               Chưa có dịp mặc nào trong hệ thống.
             </p>
           ) : (
+            <>
             <div className="mt-5 grid gap-4 md:grid-cols-2">
-              {occasions.map((occ) => {
+              {occasionsPag.paginatedItems.map((occ) => {
                 const linkedCount = Math.max(
                   occ.spuIds.length,
                   occ.productSlugs.length,
@@ -922,6 +1066,19 @@ export function EditorialCmsTab({
                 );
               })}
             </div>
+            <div className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+              <PaginationBar
+                page={occasionsPag.page}
+                pageSize={occasionsPag.pageSize}
+                totalItems={occasionsPag.totalItems}
+                onPageChange={occasionsPag.setPage}
+                onPageSizeChange={occasionsPag.setPageSize}
+                pageSizeOptions={occasionsPag.pageSizeOptions}
+                itemLabel="dịp mặc"
+                loading={occasionsLoading}
+              />
+            </div>
+            </>
           )}
       </section>
       ) : null}
@@ -976,8 +1133,9 @@ export function EditorialCmsTab({
               Chưa có mùa Lookbook nào.
             </p>
           ) : (
+            <>
             <div className="mt-5 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-              {seasons.map((season) => {
+              {seasonsPag.paginatedItems.map((season) => {
                 const linkedCount = Math.max(
                   season.spuIds.length,
                   season.productSlugs.length,
@@ -1088,8 +1246,54 @@ export function EditorialCmsTab({
                 );
               })}
             </div>
+            <div className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+              <PaginationBar
+                page={seasonsPag.page}
+                pageSize={seasonsPag.pageSize}
+                totalItems={seasonsPag.totalItems}
+                onPageChange={seasonsPag.setPage}
+                onPageSizeChange={seasonsPag.setPageSize}
+                pageSizeOptions={seasonsPag.pageSizeOptions}
+                itemLabel="mùa Lookbook"
+                loading={seasonsLoading}
+              />
+            </div>
+            </>
           )}
       </section>
+      ) : null}
+
+      {/* SECTION 4: SHOPPABLE LOOKBOOK HOTSPOTS */}
+      {section === 'HOTSPOTS' ? (
+        <LookbookHotspotEditorPanel
+          collections={editorialCollections}
+          products={products}
+          canWrite={canWrite}
+          darkMode={darkMode}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {/* SECTION 5: SEO 2.0 METADATA EDITOR */}
+      {section === 'SEO' ? (
+        <SeoMetadataEditorPanel
+          products={products}
+          collections={editorialCollections}
+          canWrite={canWrite}
+          darkMode={darkMode}
+          onNotify={notify}
+          onSaved={() => {
+            void loadProducts();
+            void loadOccasions();
+            void loadSeasons();
+            onRefreshOverview?.();
+          }}
+        />
+      ) : null}
+
+      {/* SECTION 6: SOCIAL PRODUCT FEEDS HEALTH PANEL */}
+      {section === 'FEEDS' ? (
+        <SocialProductFeedsHealthPanel darkMode={darkMode} onNotify={notify} />
       ) : null}
 
       {/* Occasion Create/Edit Modal */}
@@ -1346,39 +1550,49 @@ export function EditorialCmsTab({
                     className={`w-52 rounded-full border px-3 py-1 text-[11px] outline-none ${inputCls}`}
                   />
                 </div>
-                <div
-                  className={`mt-2 grid max-h-44 gap-1.5 overflow-y-auto rounded-2xl border p-2.5 sm:grid-cols-2 ${subCardCls}`}
-                >
-                  {filteredOccasionSpus.map((prod) => {
-                    const checked = occasionForm.spuIds.includes(prod.id);
-                    return (
-                      <label
-                        key={prod.id}
-                        className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
-                          checked
-                            ? darkMode
-                              ? 'border-[#EBCF8F]/60 bg-[#2E2116] text-[#EBCF8F]'
-                              : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                            : 'border-transparent hover:border-[#B08A4A]/35'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setOccasionForm((prev) => ({
-                              ...prev,
-                              spuIds: prev.spuIds.includes(prod.id)
-                                ? prev.spuIds.filter((id) => id !== prod.id)
-                                : [...prev.spuIds, prod.id],
-                            }))
-                          }
-                          className="accent-[#B08A4A]"
-                        />
-                        <span className="truncate">{prod.name}</span>
-                      </label>
-                    );
-                  })}
+                <div className={`mt-2 overflow-hidden rounded-2xl border ${subCardCls}`}>
+                  <div className="grid gap-1.5 p-2.5 sm:grid-cols-2">
+                    {occasionSpuPag.paginatedItems.map((prod) => {
+                      const checked = occasionForm.spuIds.includes(prod.id);
+                      return (
+                        <label
+                          key={prod.id}
+                          className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                            checked
+                              ? darkMode
+                                ? 'border-[#EBCF8F]/60 bg-[#2E2116] text-[#EBCF8F]'
+                                : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                              : 'border-transparent hover:border-[#B08A4A]/35'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setOccasionForm((prev) => ({
+                                ...prev,
+                                spuIds: prev.spuIds.includes(prod.id)
+                                  ? prev.spuIds.filter((id) => id !== prod.id)
+                                  : [...prev.spuIds, prod.id],
+                              }))
+                            }
+                            className="accent-[#B08A4A]"
+                          />
+                          <span className="truncate" title={prod.name}>{prod.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <PaginationBar
+                    page={occasionSpuPag.page}
+                    pageSize={occasionSpuPag.pageSize}
+                    totalItems={occasionSpuPag.totalItems}
+                    onPageChange={occasionSpuPag.setPage}
+                    onPageSizeChange={occasionSpuPag.setPageSize}
+                    pageSizeOptions={occasionSpuPag.pageSizeOptions}
+                    itemLabel="sản phẩm SPU"
+                    compact
+                  />
                 </div>
               </div>
             </div>
@@ -1674,39 +1888,49 @@ export function EditorialCmsTab({
                     className={`w-52 rounded-full border px-3 py-1 text-[11px] outline-none ${inputCls}`}
                   />
                 </div>
-                <div
-                  className={`mt-2 grid max-h-44 gap-1.5 overflow-y-auto rounded-2xl border p-2.5 sm:grid-cols-2 ${subCardCls}`}
-                >
-                  {filteredSeasonSpus.map((prod) => {
-                    const checked = seasonForm.spuIds.includes(prod.id);
-                    return (
-                      <label
-                        key={prod.id}
-                        className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
-                          checked
-                            ? darkMode
-                              ? 'border-[#EBCF8F]/60 bg-[#2E2116] text-[#EBCF8F]'
-                              : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                            : 'border-transparent hover:border-[#B08A4A]/35'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setSeasonForm((prev) => ({
-                              ...prev,
-                              spuIds: prev.spuIds.includes(prod.id)
-                                ? prev.spuIds.filter((id) => id !== prod.id)
-                                : [...prev.spuIds, prod.id],
-                            }))
-                          }
-                          className="accent-[#B08A4A]"
-                        />
-                        <span className="truncate">{prod.name}</span>
-                      </label>
-                    );
-                  })}
+                <div className={`mt-2 overflow-hidden rounded-2xl border ${subCardCls}`}>
+                  <div className="grid gap-1.5 p-2.5 sm:grid-cols-2">
+                    {seasonSpuPag.paginatedItems.map((prod) => {
+                      const checked = seasonForm.spuIds.includes(prod.id);
+                      return (
+                        <label
+                          key={prod.id}
+                          className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                            checked
+                              ? darkMode
+                                ? 'border-[#EBCF8F]/60 bg-[#2E2116] text-[#EBCF8F]'
+                                : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                              : 'border-transparent hover:border-[#B08A4A]/35'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSeasonForm((prev) => ({
+                                ...prev,
+                                spuIds: prev.spuIds.includes(prod.id)
+                                  ? prev.spuIds.filter((id) => id !== prod.id)
+                                  : [...prev.spuIds, prod.id],
+                              }))
+                            }
+                            className="accent-[#B08A4A]"
+                          />
+                          <span className="truncate" title={prod.name}>{prod.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <PaginationBar
+                    page={seasonSpuPag.page}
+                    pageSize={seasonSpuPag.pageSize}
+                    totalItems={seasonSpuPag.totalItems}
+                    onPageChange={seasonSpuPag.setPage}
+                    onPageSizeChange={seasonSpuPag.setPageSize}
+                    pageSizeOptions={seasonSpuPag.pageSizeOptions}
+                    itemLabel="sản phẩm SPU"
+                    compact
+                  />
                 </div>
               </div>
             </div>

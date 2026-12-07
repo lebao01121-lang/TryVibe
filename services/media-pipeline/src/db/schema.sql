@@ -12,7 +12,11 @@ CREATE TABLE IF NOT EXISTS media_assets (
       'PACKAGING_LAYER',
       'TRYON_FLAT_3_4',
       'LOOKBOOK_PHOTO',
-      'HERO_VIDEO'
+      'HERO_VIDEO',
+      'HERO_POSTER',
+      'EDITORIAL_PHOTO',
+      'PAYMENT_ADVICE',
+      'PROMO_POSTER'
     )
   ),
   bucket_name VARCHAR(128) NOT NULL,
@@ -44,6 +48,39 @@ CREATE TABLE IF NOT EXISTS asset_spatial_metadata (
 
 ALTER TABLE asset_spatial_metadata
   ALTER COLUMN hanger_anchor_y SET DEFAULT 0.14;
+
+-- Stage 8: Idempotently expand media_assets.asset_type CHECK constraint for
+-- HERO_POSTER, EDITORIAL_PHOTO, PAYMENT_ADVICE, PROMO_POSTER
+DO $$
+DECLARE
+  chk_name TEXT;
+BEGIN
+  FOR chk_name IN
+    SELECT c.conname
+    FROM pg_constraint c
+    WHERE c.conrelid = 'media_assets'::regclass
+      AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) LIKE '%asset_type%'
+  LOOP
+    EXECUTE format('ALTER TABLE media_assets DROP CONSTRAINT %I', chk_name);
+  END LOOP;
+
+  ALTER TABLE media_assets
+    ADD CONSTRAINT media_assets_asset_type_check CHECK (
+      asset_type IN (
+        'RACK_CUTOUT_2_3',
+        'STUDIO_LAYER_2_3',
+        'PACKAGING_LAYER',
+        'TRYON_FLAT_3_4',
+        'LOOKBOOK_PHOTO',
+        'HERO_VIDEO',
+        'HERO_POSTER',
+        'EDITORIAL_PHOTO',
+        'PAYMENT_ADVICE',
+        'PROMO_POSTER'
+      )
+    );
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_media_assets_type_status
   ON media_assets (asset_type, status, created_at DESC);

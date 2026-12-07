@@ -22,7 +22,11 @@ import {
   type HeaderBag,
 } from '@atelier/observability';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
-import { OrderRmaService, type RmaMutationResult } from '../services/order-rma.service';
+import {
+  OrderRmaService,
+  type CreateReplacementOrderResult,
+  type RmaMutationResult,
+} from '../services/order-rma.service';
 import { extractOrderActor } from './orders.controller';
 
 @Controller()
@@ -194,15 +198,36 @@ export class RmaController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const traceparent = getOrCreateTraceparent(headers);
-    const data = await this.orderRmaService.completeRmaQc(rmaId, body, {
-      correlationId,
-      traceparent,
-    });
+    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
+    const data = await this.orderRmaService.completeRmaQc(rmaId, body, actor);
     return createApiResponse(data, {
-      correlationId,
+      correlationId: actor.correlationId,
       service: SERVICE_NAME,
     });
+  }
+
+  @Post('v1/orders/admin/rma/:rmaId/create-replacement-order')
+  @HttpCode(HttpStatus.CREATED)
+  async createReplacementOrderPrimary(
+    @Param('rmaId') rmaId: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<CreateReplacementOrderResult>> {
+    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
+    const data = await this.orderRmaService.createReplacementOrderForRma(rmaId, body, actor);
+    return createApiResponse(data, {
+      correlationId: actor.correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('v1/admin/rma/:rmaId/create-replacement-order')
+  @HttpCode(HttpStatus.CREATED)
+  async createReplacementOrderAlias(
+    @Param('rmaId') rmaId: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<CreateReplacementOrderResult>> {
+    return this.createReplacementOrderPrimary(rmaId, body, headers);
   }
 }

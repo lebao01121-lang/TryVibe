@@ -1,5 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { ProductSpuDto } from '@atelier/contracts';
+import {
+  normalizeColorFamily,
+  type ProductFitStatsDto,
+  type ProductSpuDto,
+} from '@atelier/contracts';
 import { isTcpReachable } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import { MeiliSearch } from 'meilisearch';
@@ -16,6 +20,11 @@ export interface MeiliProductDocument {
   slug: string;
   name: string;
   subtitle: string;
+  brandSlug: string | null;
+  brandName: string;
+  productLineId: string | null;
+  productLineSlug: string | null;
+  productLineName: string | null;
   categorySlug: string;
   categoryName: string;
   fabricComposition: string;
@@ -27,19 +36,28 @@ export interface MeiliProductDocument {
   inStock: boolean;
   stockStatusSummary: string;
   colorFamily: string[];
+  colorFamilySlugs: string[];
+  colorNames: string[];
   gender: string;
   isTryonEnabled: boolean;
   minPriceVnd: number;
+  averageRating: number;
+  reviewCount: number;
   status: string;
   createdAt: string;
 }
 
 export interface ProductSearchQuery {
   q?: string;
+  brandSlug?: string;
+  productLineId?: string;
+  productLineSlug?: string;
   categorySlug?: string;
   size?: string;
   inStockSize?: string;
+  inStock?: boolean;
   color?: string;
+  colorFamily?: string;
   occasion?: string;
   season?: string;
   gender?: string;
@@ -89,13 +107,20 @@ function escapeFilterValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-export function toMeiliDocument(product: ProductSpuDto): MeiliProductDocument {
+export function toMeiliDocument(
+  product: ProductSpuDto & { fitStats?: ProductFitStatsDto | null },
+): MeiliProductDocument {
   const sizesSet = new Set<string>();
   const inStockSizesSet = new Set<string>();
-  const colorsSet = new Set<string>();
+  const colorFamiliesSet = new Set<string>();
+  const colorFamilySlugsSet = new Set<string>();
+  const colorNamesSet = new Set<string>();
 
   for (const variant of product.variants) {
-    colorsSet.add(variant.colorName);
+    colorNamesSet.add(variant.colorName);
+    const normalized = normalizeColorFamily(variant.colorFamily || variant.colorName);
+    colorFamiliesSet.add(normalized.label);
+    colorFamilySlugsSet.add(normalized.slug);
     for (const sku of variant.skus) {
       sizesSet.add(sku.sizeCode);
       if (sku.inStock) {
@@ -109,6 +134,11 @@ export function toMeiliDocument(product: ProductSpuDto): MeiliProductDocument {
     slug: product.slug,
     name: product.name,
     subtitle: product.subtitle ?? '',
+    brandSlug: product.brandSlug ?? null,
+    brandName: product.brandName,
+    productLineId: product.productLineId ?? null,
+    productLineSlug: product.productLineSlug ?? null,
+    productLineName: product.productLineName ?? null,
     categorySlug: product.categorySlug,
     categoryName: product.categoryName,
     fabricComposition: product.fabricComposition,
@@ -119,10 +149,14 @@ export function toMeiliDocument(product: ProductSpuDto): MeiliProductDocument {
     inStockSizes: Array.from(inStockSizesSet),
     inStock: inStockSizesSet.size > 0,
     stockStatusSummary: product.stockStatusSummary,
-    colorFamily: Array.from(colorsSet),
+    colorFamily: Array.from(colorFamiliesSet),
+    colorFamilySlugs: Array.from(colorFamilySlugsSet),
+    colorNames: Array.from(colorNamesSet),
     gender: product.gender,
     isTryonEnabled: product.isTryonEnabled,
     minPriceVnd: product.minPriceVnd,
+    averageRating: Number(product.fitStats?.averageRating ?? 0),
+    reviewCount: Number(product.fitStats?.totalReviews ?? 0),
     status: product.status,
     createdAt: product.createdAt,
   };
@@ -185,6 +219,10 @@ export class MeilisearchService {
         searchableAttributes: [
           'name',
           'subtitle',
+          'brandName',
+          'brandSlug',
+          'productLineName',
+          'productLineSlug',
           'categoryName',
           'fabricComposition',
           'description',
@@ -192,12 +230,19 @@ export class MeilisearchService {
           'seasonSlugs',
         ],
         filterableAttributes: [
+          'brandSlug',
+          'brandName',
+          'productLineId',
+          'productLineSlug',
+          'productLineName',
           'categorySlug',
           'sizes',
           'inStockSizes',
           'inStock',
           'stockStatusSummary',
           'colorFamily',
+          'colorFamilySlugs',
+          'colorNames',
           'occasionSlugs',
           'seasonSlugs',
           'gender',
@@ -205,7 +250,7 @@ export class MeilisearchService {
           'minPriceVnd',
           'status',
         ],
-        sortableAttributes: ['minPriceVnd', 'createdAt'],
+        sortableAttributes: ['minPriceVnd', 'createdAt', 'averageRating', 'reviewCount'],
         synonyms: VIETNAMESE_CATALOG_SYNONYMS,
       });
 
@@ -270,6 +315,15 @@ export class MeilisearchService {
     if (query.status) {
       filters.push(`status = "${escapeFilterValue(query.status)}"`);
     }
+    if (query.brandSlug) {
+      filters.push(`brandSlug = "${escapeFilterValue(query.brandSlug)}"`);
+    }
+    if (query.productLineId) {
+      filters.push(`productLineId = "${escapeFilterValue(query.productLineId)}"`);
+    }
+    if (query.productLineSlug) {
+      filters.push(`productLineSlug = "${escapeFilterValue(query.productLineSlug)}"`);
+    }
     if (query.categorySlug) {
       filters.push(`categorySlug = "${escapeFilterValue(query.categorySlug)}"`);
     }
@@ -281,8 +335,21 @@ export class MeilisearchService {
         `inStockSizes = "${escapeFilterValue(query.inStockSize.toUpperCase())}"`,
       );
     }
-    if (query.color) {
-      filters.push(`colorFamily = "${escapeFilterValue(query.color)}"`);
+    if (query.inStock === true) {
+      filters.push('inStock = true');
+    }
+    const rawColorFilter = query.colorFamily ?? query.color;
+    if (rawColorFilter) {
+      const normalized = normalizeColorFamily(rawColorFilter);
+      if (normalized.slug !== 'khac') {
+        filters.push(
+          `(colorFamilySlugs = "${escapeFilterValue(normalized.slug)}" OR colorFamily = "${escapeFilterValue(normalized.label)}" OR colorNames = "${escapeFilterValue(rawColorFilter)}")`,
+        );
+      } else {
+        filters.push(
+          `(colorFamily = "${escapeFilterValue(rawColorFilter)}" OR colorNames = "${escapeFilterValue(rawColorFilter)}")`,
+        );
+      }
     }
     if (query.occasion) {
       filters.push(`occasionSlugs = "${escapeFilterValue(query.occasion)}"`);
@@ -310,6 +377,10 @@ export class MeilisearchService {
       sort.push('minPriceVnd:desc');
     } else if (query.sort === 'newest' || query.sort === 'createdAt:desc') {
       sort.push('createdAt:desc');
+    } else if (query.sort === 'rating') {
+      sort.push('averageRating:desc', 'reviewCount:desc');
+    } else if (query.sort === 'bestseller') {
+      sort.push('reviewCount:desc', 'averageRating:desc');
     }
 
     try {

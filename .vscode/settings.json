@@ -1,0 +1,47 @@
+{
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "node_modules/**": true,
+    "**/node_modules/**": true,
+    ".next/**": true,
+    "**/.next/**": true,
+    "dist/**": true,
+    "**/dist/**": true,
+    ".turbo/**": true,
+    "**/.turbo/**": true,
+    ".project-data/**": true,
+    "**/.project-data/**": true,
+    "**/.venv/**": true,
+    ".local-pgdata/**": true,
+    ".local-minio/**": true
+  },
+  "search.exclude": {
+    "node_modules/**": true,
+    "**/node_modules/**": true,
+    ".next/**": true,
+    "**/.next/**": true,
+    "dist/**": true,
+    "**/dist/**": true,
+    ".turbo/**": true,
+    "**/.turbo/**": true,
+    ".project-data/**": true,
+    "**/.project-data/**": true,
+    "**/.venv/**": true,
+    ".local-pgdata/**": true,
+    ".local-minio/**": true
+  },
+  "files.exclude": {
+    "node_modules/**": true,
+    "**/node_modules/**": true,
+    ".next/**": true,
+    "**/.next/**": true,
+    "dist/**": true,
+    "**/dist/**": true,
+    ".turbo/**": true,
+    "**/.turbo/**": true,
+    ".project-data/**": true,
+    "**/.project-data/**": true,
+    "**/.venv/**": true
+  }
+}

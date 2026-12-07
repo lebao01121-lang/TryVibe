@@ -133,6 +133,13 @@ export function setStoredSession(session: StoredSession | null): void {
 
 export function clearStoredSession(): void {
   setStoredSession(null);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem('atelier_cached_cart_v1');
+    } catch {
+      // Ignore storage errors
+    }
+  }
 }
 
 export function subscribeSession(listener: () => void): () => void {
@@ -204,6 +211,14 @@ async function performSilentRefresh(): Promise<string | null> {
   })();
 
   return activeRefreshPromise;
+}
+
+export async function restoreSessionFromRefreshCookie(): Promise<StoredSession | null> {
+  const token = await performSilentRefresh();
+  if (!token) {
+    return null;
+  }
+  return getStoredSession();
 }
 
 export interface ApiFetchOptions extends Omit<RequestInit, 'headers'> {
@@ -321,6 +336,142 @@ export async function apiFetch<T>(
             : 'Không thể kết nối máy chủ BFF.',
       },
       headers: null,
+    };
+  }
+}
+
+export interface ApiDownloadResult {
+  ok: boolean;
+  status: number;
+  filename: string | null;
+  error: ApiError | null;
+}
+
+function parseFilenameFromDisposition(
+  headerValue: string | null,
+  fallbackFilename: string,
+): string {
+  if (!headerValue) return fallbackFilename;
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(headerValue);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+  const plainMatch = /filename="?([^";]+)"?/i.exec(headerValue);
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallbackFilename;
+}
+
+/**
+ * Fetches a binary or XML document (e.g. Receipt PDF, E-Invoice PDF/XML) from BFF
+ * with full JWT/Guest-Session headers and triggers a browser download.
+ */
+export async function apiDownloadFile(
+  path: string,
+  fallbackFilename: string,
+  options: { skipAuthRefresh?: boolean; timeoutMs?: number } = {},
+): Promise<ApiDownloadResult> {
+  const { skipAuthRefresh = false, timeoutMs = 20_000 } = options;
+  const url = resolveApiRequestUrl(path);
+
+  const execute = async (overrideToken?: string): Promise<Response> => {
+    const session = getStoredSession();
+    const token = overrideToken ?? session?.accessToken;
+    const csrfToken = getEffectiveCsrfToken();
+
+    const reqHeaders = new Headers({
+      [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
+      traceparent: generateW3CTraceparent(),
+    });
+
+    if (typeof window !== 'undefined') {
+      reqHeaders.set(HTTP_HEADERS.GUEST_SESSION_ID, getOrCreateGuestSessionId());
+    }
+    if (token) {
+      reqHeaders.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
+    }
+    if (csrfToken) {
+      reqHeaders.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
+    }
+
+    return fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: reqHeaders,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  try {
+    let response = await execute();
+    if (response.status === 401 && !skipAuthRefresh) {
+      const refreshedToken = await performSilentRefresh();
+      if (refreshedToken) {
+        response = await execute(refreshedToken);
+      }
+    }
+
+    if (!response.ok) {
+      let errPayload: ApiError | null = null;
+      try {
+        const json = (await response.json()) as ApiResponse<unknown>;
+        errPayload = json?.error ?? null;
+      } catch {
+        errPayload = null;
+      }
+      return {
+        ok: false,
+        status: response.status,
+        filename: null,
+        error: errPayload ?? {
+          code: 'INTERNAL_ERROR',
+          message: `Không thể tải chứng từ (HTTP ${response.status}).`,
+        },
+      };
+    }
+
+    const blob = await response.blob();
+    const filename = parseFilenameFromDisposition(
+      response.headers.get('content-disposition'),
+      fallbackFilename,
+    );
+
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const objectUrl = window.URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => {
+        window.URL.revokeObjectURL(objectUrl);
+      }, 2000);
+    }
+
+    return {
+      ok: true,
+      status: response.status,
+      filename,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      filename: null,
+      error: {
+        code: 'DEPENDENCY_UNAVAILABLE',
+        message:
+          err instanceof Error
+            ? `Không thể kết nối tải chứng từ: ${err.message}`
+            : 'Không thể kết nối tải chứng từ từ BFF.',
+      },
     };
   }
 }

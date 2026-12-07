@@ -79,6 +79,7 @@ export function AtelierToastProvider() {
   }, []);
 
   useEffect(() => {
+    const timers = timersRef.current;
     const handleToastEvent = (event: Event) => {
       const custom = event as CustomEvent<AtelierToastDetail>;
       const rawMessage = custom.detail?.message;
@@ -120,8 +121,8 @@ export function AtelierToastProvider() {
     window.addEventListener(ATELIER_TOAST_EVENT, handleToastEvent);
     return () => {
       window.removeEventListener(ATELIER_TOAST_EVENT, handleToastEvent);
-      timersRef.current.forEach((timer) => window.clearTimeout(timer));
-      timersRef.current.clear();
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
     };
   }, []);
 

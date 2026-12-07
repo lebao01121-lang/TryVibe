@@ -208,8 +208,30 @@ export class NotifyDlqService implements OnModuleInit, OnModuleDestroy {
 
   private async publishViaRabbitMgmtHttp(envelope: NotifyDlqEnvelope, failureReason: string): Promise<boolean> {
     const mgmtUrl = (process.env.RABBITMQ_MGMT_URL?.trim() || 'http://127.0.0.1:15672').replace(/\/+$/, '');
-    const user = process.env.RABBITMQ_USER?.trim() || process.env.RABBITMQ_DEFAULT_USER?.trim() || 'atelier_mq';
-    const pass = process.env.RABBITMQ_PASSWORD?.trim() || process.env.RABBITMQ_DEFAULT_PASS?.trim() || 'Atelier_Mq2026!';
+    let urlUser: string | undefined;
+    let urlPass: string | undefined;
+    try {
+      const parsedMq = new URL(this.config.infra.rabbitmqUrl);
+      if (parsedMq.username) urlUser = decodeURIComponent(parsedMq.username);
+      if (parsedMq.password) urlPass = decodeURIComponent(parsedMq.password);
+    } catch {
+      // Ignore malformed URL fallback
+    }
+    const isProd = this.config.nodeEnv === 'production';
+    const user =
+      process.env.RABBITMQ_USER?.trim() ||
+      process.env.RABBITMQ_DEFAULT_USER?.trim() ||
+      urlUser ||
+      (isProd ? '' : 'atelier_mq');
+    const pass =
+      process.env.RABBITMQ_PASSWORD?.trim() ||
+      process.env.RABBITMQ_DEFAULT_PASS?.trim() ||
+      urlPass ||
+      (isProd ? '' : 'Atelier_Mq2026!');
+    if (!user || !pass) {
+      this.logger.error('Missing RabbitMQ management credentials in production for DLQ HTTP publish');
+      return false;
+    }
     const authHeader = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
 
     const controller = new AbortController();

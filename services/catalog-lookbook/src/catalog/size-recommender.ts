@@ -502,7 +502,7 @@ export function computeHonestSizeRecommendation(params: {
   if (rows.length === 0) {
     const fallbackSize: CanonicalSizeCode = 'M';
     const rationaleVi =
-      'Sản phẩm chưa có bảng số đo chi tiết; hệ thống đối chiếu tạm theo tiêu chuẩn Atelier cỡ M.';
+      'Sản phẩm chưa có bảng số đo chi tiết; hệ thống đối chiếu tạm theo tiêu chuẩn TryVibe cỡ M.';
     return {
       recommendedSize: fallbackSize,
       confidence: 0.5,
@@ -650,7 +650,7 @@ export function computeHonestSizeRecommendation(params: {
     if (bumped) {
       chosen = bumped;
       crowdAdjusted = true;
-      crowdAdjustmentReason = `${fitStats.runsSmallPct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi ôm vai và thân trên, xưởng khuyên chọn Size ${chosen.row.sizeCode} để cử động thoải mái.`;
+      crowdAdjustmentReason = `${fitStats.runsSmallPct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi ôm vai và thân trên, TryVibe gợi ý chọn Size ${chosen.row.sizeCode} để cử động thoải mái.`;
       rationaleVi = crowdAdjustmentReason;
       fitNotes.push(crowdAdjustmentReason);
     }
@@ -665,7 +665,7 @@ export function computeHonestSizeRecommendation(params: {
     if (lowered) {
       chosen = lowered;
       crowdAdjusted = true;
-      crowdAdjustmentReason = `${fitStats.runsLargePct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi rộng, xưởng khuyên chọn Size ${chosen.row.sizeCode} để phom dáng gọn gàng hơn.`;
+      crowdAdjustmentReason = `${fitStats.runsLargePct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi rộng, TryVibe gợi ý chọn Size ${chosen.row.sizeCode} để phom dáng gọn gàng hơn.`;
       rationaleVi = crowdAdjustmentReason;
       fitNotes.push(crowdAdjustmentReason);
     }
@@ -679,7 +679,7 @@ export function computeHonestSizeRecommendation(params: {
     if (bumped) {
       const tightLabel = tightAnatomicalZones.map((z) => z.labelVi.toLowerCase()).join(', ');
       chosen = bumped;
-      rationaleVi = `Chất liệu không co giãn và vùng ${tightLabel} hơi sát ở cỡ tiêu chuẩn, xưởng khuyên chọn Size ${chosen.row.sizeCode} cho vóc dáng ${bodySummaryVi} để cử động thoải mái.`;
+      rationaleVi = `Chất liệu không co giãn và vùng ${tightLabel} hơi sát ở cỡ tiêu chuẩn, TryVibe gợi ý chọn Size ${chosen.row.sizeCode} cho vóc dáng ${bodySummaryVi} để cử động thoải mái.`;
       fitNotes.push(rationaleVi);
     }
   } else if (
@@ -711,7 +711,7 @@ export function computeHonestSizeRecommendation(params: {
     if (fitStats && fitStats.totalReviews >= 3 && fitStats.runsSmallPct >= 50) {
       rationaleVi = `Size ${chosen.row.sizeCode} phù hợp nhất với vóc dáng ${bodySummaryVi} (${fitStats.runsSmallPct}% khách đánh giá mẫu này hơi ôm, cỡ ${chosen.row.sizeCode} đảm bảo độ thoáng vai và cử động).`;
     } else {
-      rationaleVi = `Size ${chosen.row.sizeCode} khớp chuẩn rập ${sizeChart.name} cho vóc dáng ${bodySummaryVi} (phom ${fitType}, độ co giãn ${effectiveStretchLevel}).`;
+      rationaleVi = `Size ${chosen.row.sizeCode} khớp chuẩn phom dáng ${sizeChart.name} cho vóc dáng ${bodySummaryVi} (phom ${fitType}, độ co giãn ${effectiveStretchLevel}).`;
     }
   }
 
@@ -740,7 +740,7 @@ export function computeHonestSizeRecommendation(params: {
     );
   }
   if (fitCalibrationNote) {
-    fitNotes.push(`Ghi chú cân chỉnh rập: ${fitCalibrationNote}`);
+    fitNotes.push(`Ghi chú phom dáng sản phẩm: ${fitCalibrationNote}`);
   }
 
   const alternatives: Array<{ sizeCode: SizeCode; reason: string }> = [];

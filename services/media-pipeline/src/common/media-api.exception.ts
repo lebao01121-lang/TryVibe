@@ -15,12 +15,12 @@ import type { Request, Response } from 'express';
 import { SERVICE_NAME } from '../config/env';
 
 export class MediaApiException extends HttpException {
-  public readonly errorCode: ErrorCode;
+  public readonly errorCode: ErrorCode | string;
   public readonly details?: Record<string, unknown>;
 
   constructor(
     status: HttpStatus,
-    errorCode: ErrorCode,
+    errorCode: ErrorCode | string,
     message: string,
     details?: Record<string, unknown>,
   ) {
@@ -67,11 +67,23 @@ export class ApiExceptionFilter implements ExceptionFilter {
     if (exception instanceof MediaApiException) {
       const status = exception.getStatus();
       const body = createApiErrorResponse(
-        exception.errorCode,
+        exception.errorCode as ErrorCode,
         exception.message,
         exception.details,
         { correlationId, service: SERVICE_NAME },
       );
+      if (exception.errorCode === 'ASSET_IN_ACTIVE_CAMPAIGN' && exception.details) {
+        response.status(status).json({
+          ...body,
+          code: 'ASSET_IN_ACTIVE_CAMPAIGN',
+          message: exception.message,
+          campaignId: exception.details.campaignId ?? null,
+          campaignName: exception.details.campaignName ?? null,
+          endsAt: exception.details.endsAt ?? null,
+          slotIds: exception.details.slotIds ?? [],
+        });
+        return;
+      }
       response.status(status).json(body);
       return;
     }
@@ -111,8 +123,8 @@ export class ApiExceptionFilter implements ExceptionFilter {
       if (errObj.code === 'LIMIT_FILE_SIZE' || errObj.status === 413) {
         const body = createApiErrorResponse(
           ErrorCode.VALIDATION_ERROR,
-          'Kích thước tệp vượt quá giới hạn tối đa 10MB. / File size exceeds maximum allowed limit (10MB).',
-          { maxSizeBytes: 10 * 1024 * 1024 },
+          'Kích thước tệp vượt quá giới hạn cho phép (tối đa 25MB cho video, 10MB cho ảnh). / File size exceeds maximum allowed limit (25MB video, 10MB image).',
+          { maxImageSizeBytes: 10 * 1024 * 1024, maxVideoSizeBytes: 25 * 1024 * 1024 },
           { correlationId, service: SERVICE_NAME },
         );
         response.status(HttpStatus.BAD_REQUEST).json(body);

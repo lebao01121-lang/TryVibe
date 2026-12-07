@@ -1,5 +1,9 @@
 import {
+  ADMIN_PORTAL_ROLES,
   HTTP_HEADERS,
+  Portal,
+  canAccessPortal,
+  isMfaRequiredForRoles,
   type ApiError,
   type ApiResponse,
   type RefreshResponse,
@@ -14,6 +18,17 @@ export interface AdminStoredSession {
   user: UserSummaryDto;
 }
 
+export type AdminSessionChangeReason =
+  | 'updated'
+  | 'refreshed'
+  | 'logout'
+  | 'expired';
+
+export type AdminSessionListener = (
+  session: AdminStoredSession | null,
+  reason: AdminSessionChangeReason,
+) => void;
+
 export interface ApiFetchResult<T> {
   ok: boolean;
   status: number;
@@ -24,9 +39,198 @@ export interface ApiFetchResult<T> {
 
 const STORAGE_KEY = 'atelier_admin_session_v1';
 const REFRESH_ENDPOINT = '/api/v1/auth/refresh';
+const JWT_EXPIRY_SKEW_SECONDS = 15;
+const SESSION_EXPIRED_MESSAGE_VI =
+  'Phiên đăng nhập quản trị đã hết hạn hoặc thiếu mã xác thực. Vui lòng đăng nhập lại.';
 
 let memorySession: AdminStoredSession | null = null;
 let activeRefreshPromise: Promise<string | null> | null = null;
+const sessionListeners = new Set<AdminSessionListener>();
+
+function notifySessionListeners(
+  session: AdminStoredSession | null,
+  reason: AdminSessionChangeReason,
+): void {
+  sessionListeners.forEach((listener) => {
+    try {
+      listener(session, reason);
+    } catch {
+      // Isolate individual subscriber errors
+    }
+  });
+}
+
+export function subscribeAdminSession(
+  listener: AdminSessionListener,
+): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+function isValidAdminPortalUser(
+  user: UserSummaryDto | null | undefined,
+): user is UserSummaryDto {
+  if (!user || !Array.isArray(user.roles) || user.roles.length === 0) {
+    return false;
+  }
+  const hasInternalRole = user.roles.some((role) =>
+    ADMIN_PORTAL_ROLES.includes(role),
+  );
+  return hasInternalRole && canAccessPortal(user.roles, Portal.ADMIN_PORTAL);
+}
+
+function normalizeStoredSession(raw: unknown): AdminStoredSession | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<AdminStoredSession>;
+  const accessToken =
+    typeof candidate.accessToken === 'string'
+      ? candidate.accessToken.trim()
+      : '';
+  if (!accessToken || !candidate.user || !Array.isArray(candidate.user.roles)) {
+    return null;
+  }
+  return {
+    accessToken,
+    csrfToken:
+      typeof candidate.csrfToken === 'string' ? candidate.csrfToken : '',
+    mfaRequired: Boolean(candidate.mfaRequired),
+    mfaVerified: Boolean(candidate.mfaVerified),
+    user: candidate.user,
+  };
+}
+
+function decodeBase64UrlToUtf8(segment: string): string | null {
+  try {
+    const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    if (typeof atob === 'function') {
+      const binary = atob(padded);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      if (typeof TextDecoder !== 'undefined') {
+        return new TextDecoder().decode(bytes);
+      }
+      return binary;
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(padded, 'base64').toString('utf8');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Client-side optimization to detect an expired or about-to-expire RS256 JWT
+ * before dispatching a protected Admin request. Never replaces server RS256 verification.
+ */
+export function isJwtExpiringSoon(
+  token: string | null | undefined,
+  skewSeconds = JWT_EXPIRY_SKEW_SECONDS,
+): boolean {
+  if (!token) return false;
+  const trimmed = token.trim();
+  const segments = trimmed.split('.');
+  if (segments.length !== 3 || !segments[1]) {
+    return false;
+  }
+  const decoded = decodeBase64UrlToUtf8(segments[1]);
+  if (!decoded) return false;
+  try {
+    const payload = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+      return false;
+    }
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    return nowSeconds + skewSeconds >= payload.exp;
+  } catch {
+    return false;
+  }
+}
+
+function extractNormalizedPathname(path: string): string {
+  try {
+    const parsed = path.startsWith('http')
+      ? new URL(path)
+      : new URL(path.startsWith('/') ? path : `/${path}`, 'http://localhost');
+    return parsed.pathname.toLowerCase();
+  } catch {
+    return (path.split('?')[0] ?? path).toLowerCase();
+  }
+}
+
+function isPublicAuthPath(path: string): boolean {
+  const pathname = extractNormalizedPathname(path);
+  return (
+    pathname.endsWith('/auth/login') ||
+    pathname.endsWith('/auth/refresh') ||
+    pathname.endsWith('/auth/logout') ||
+    pathname.endsWith('/auth/register') ||
+    pathname.endsWith('/auth/forgot-password') ||
+    pathname.endsWith('/auth/reset-password') ||
+    pathname.includes('/auth/oauth/') ||
+    pathname === '/health' ||
+    pathname === '/ready'
+  );
+}
+
+function isCredentialVerifyPath(path: string): boolean {
+  const pathname = extractNormalizedPathname(path);
+  return (
+    pathname.endsWith('/auth/2fa/totp/verify') ||
+    pathname.endsWith('/auth/2fa/email-otp/verify') ||
+    pathname.endsWith('/auth/change-password')
+  );
+}
+
+function hasCustomAuthorizationHeader(
+  customHeaders?: Record<string, string>,
+): boolean {
+  if (!customHeaders) return false;
+  return Object.entries(customHeaders).some(
+    ([k, v]) => k.toLowerCase() === 'authorization' && v.trim().length > 0,
+  );
+}
+
+function isTokenLevelAuthFailureMessage(message: string | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('missing or malformed authorization bearer token') ||
+    lower.includes('empty bearer token') ||
+    lower.includes('access token has expired') ||
+    lower.includes('access token has been revoked') ||
+    lower.includes('invalid rs256 jwt signature') ||
+    lower.includes('malformed jwt') ||
+    lower.includes('thiếu authorization bearer token') ||
+    lower.includes('access token không hợp lệ hoặc đã hết hạn')
+  );
+}
+
+function normalizeUnauthorizedError(
+  err: ApiError | null,
+  status: number,
+  fallbackMessage: string,
+): ApiError {
+  if (
+    status === 401 &&
+    (!err?.message || isTokenLevelAuthFailureMessage(err.message))
+  ) {
+    return {
+      code: err?.code || 'UNAUTHORIZED',
+      message: SESSION_EXPIRED_MESSAGE_VI,
+      ...(err?.details !== undefined ? { details: err.details } : {}),
+    };
+  }
+  return (
+    err ?? {
+      code: 'INTERNAL_ERROR',
+      message: fallbackMessage,
+    }
+  );
+}
 
 export function getBffBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_BFF_URL?.trim().replace(/\/+$/, '');
@@ -86,28 +290,43 @@ function readCookie(name: string): string | null {
 }
 
 export function getAdminSession(): AdminStoredSession | null {
-  if (memorySession) return memorySession;
+  if (memorySession) {
+    const validMemory = normalizeStoredSession(memorySession);
+    if (validMemory) {
+      memorySession = validMemory;
+      return memorySession;
+    }
+    memorySession = null;
+  }
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as AdminStoredSession;
-    if (parsed && typeof parsed.accessToken === 'string' && parsed.user) {
-      memorySession = parsed;
+    const parsed = JSON.parse(raw) as unknown;
+    const normalized = normalizeStoredSession(parsed);
+    if (normalized) {
+      memorySession = normalized;
       return memorySession;
     }
+    // Remove corrupted or empty-token session artifacts so protected routes never send headerless requests
+    window.sessionStorage.removeItem(STORAGE_KEY);
   } catch {
     return null;
   }
   return null;
 }
 
-export function setAdminSession(session: AdminStoredSession | null): void {
-  memorySession = session;
+export function setAdminSession(
+  session: AdminStoredSession | null,
+  reason?: AdminSessionChangeReason,
+): void {
+  const normalized = session ? normalizeStoredSession(session) : null;
+  const previous = memorySession;
+  memorySession = normalized;
   if (typeof window !== 'undefined') {
     try {
-      if (session) {
-        window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+      if (normalized) {
+        window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
       } else {
         window.sessionStorage.removeItem(STORAGE_KEY);
       }
@@ -115,10 +334,21 @@ export function setAdminSession(session: AdminStoredSession | null): void {
       // Ignore storage errors
     }
   }
+  const effectiveReason: AdminSessionChangeReason =
+    reason ?? (normalized ? 'updated' : 'logout');
+  if (
+    previous !== null ||
+    normalized !== null ||
+    effectiveReason === 'expired'
+  ) {
+    notifySessionListeners(normalized, effectiveReason);
+  }
 }
 
-export function clearAdminSession(): void {
-  setAdminSession(null);
+export function clearAdminSession(
+  reason: 'logout' | 'expired' = 'logout',
+): void {
+  setAdminSession(null, reason);
 }
 
 function getEffectiveCsrfToken(): string | null {
@@ -151,30 +381,53 @@ async function performSilentRefresh(): Promise<string | null> {
         method: 'POST',
         credentials: 'include',
         headers,
+        signal: AbortSignal.timeout(10000),
       });
 
+      if (response.status === 401 || response.status === 403) {
+        clearAdminSession('expired');
+        return null;
+      }
+
       if (!response.ok) {
-        clearAdminSession();
+        // Preserve session across transient 5xx restarts instead of wiping valid local state
         return null;
       }
 
       const payload = (await response.json()) as ApiResponse<RefreshResponse>;
-      if (!payload?.success || !payload.data?.accessToken) {
-        clearAdminSession();
+      const refreshedToken = payload?.data?.accessToken?.trim() ?? '';
+      if (!payload?.success || !refreshedToken) {
+        clearAdminSession('expired');
         return null;
       }
 
       const current = getAdminSession();
-      if (!current) return null;
+      const refreshedUser = payload.data?.user ?? current?.user ?? null;
+
+      // Guard against cross-portal cookie collision (e.g. Storefront customer session on localhost)
+      if (!isValidAdminPortalUser(refreshedUser)) {
+        clearAdminSession('expired');
+        return null;
+      }
+
+      const mfaRequiredByRole = isMfaRequiredForRoles(refreshedUser.roles);
+      const mfaVerified =
+        typeof refreshedUser.mfaVerified === 'boolean'
+          ? refreshedUser.mfaVerified
+          : (current?.mfaVerified ?? !mfaRequiredByRole);
 
       const updated: AdminStoredSession = {
-        ...current,
-        accessToken: payload.data.accessToken,
-        csrfToken: payload.data.csrfToken || current.csrfToken,
-        user: payload.data.user ?? current.user,
-        mfaVerified: payload.data.user?.mfaVerified ?? current.mfaVerified,
+        accessToken: refreshedToken,
+        csrfToken:
+          payload.data?.csrfToken || current?.csrfToken || csrfToken || '',
+        mfaRequired: mfaRequiredByRole && !mfaVerified,
+        mfaVerified,
+        user: {
+          ...refreshedUser,
+          mfaVerified,
+        },
       };
-      setAdminSession(updated);
+      setAdminSession(updated, 'refreshed');
       return updated.accessToken;
     } catch {
       return null;
@@ -186,10 +439,111 @@ async function performSilentRefresh(): Promise<string | null> {
   return activeRefreshPromise;
 }
 
+export async function refreshAdminSession(): Promise<AdminStoredSession | null> {
+  const token = await performSilentRefresh();
+  return token ? getAdminSession() : null;
+}
+
 export interface AdminFetchOptions extends Omit<RequestInit, 'headers'> {
   headers?: Record<string, string>;
   skipAuthRefresh?: boolean;
   timeoutMs?: number;
+}
+
+type AuthExecutionResult =
+  | { response: Response; sessionExpired: false }
+  | { response: null; sessionExpired: true };
+
+async function executeWithAuthRecovery(
+  path: string,
+  options: {
+    customHeaders?: Record<string, string>;
+    skipAuthRefresh: boolean;
+    execute: (overrideToken?: string) => Promise<Response>;
+  },
+): Promise<AuthExecutionResult> {
+  const { customHeaders, skipAuthRefresh, execute } = options;
+  const requiresBearer =
+    !isPublicAuthPath(path) && !hasCustomAuthorizationHeader(customHeaders);
+
+  let tokenToUse: string | null =
+    getAdminSession()?.accessToken?.trim() || null;
+
+  if (requiresBearer) {
+    if (!tokenToUse) {
+      if (!skipAuthRefresh) {
+        tokenToUse = await performSilentRefresh();
+      }
+      if (!tokenToUse) {
+        clearAdminSession('expired');
+        return { response: null, sessionExpired: true };
+      }
+    } else if (!skipAuthRefresh && isJwtExpiringSoon(tokenToUse)) {
+      const strictlyExpired = isJwtExpiringSoon(tokenToUse, 0);
+      const refreshed = await performSilentRefresh();
+      if (refreshed) {
+        tokenToUse = refreshed;
+      } else if (strictlyExpired && !getAdminSession()) {
+        return { response: null, sessionExpired: true };
+      }
+    }
+  }
+
+  let response = await execute(tokenToUse ?? undefined);
+
+  if (response.status === 401 && !skipAuthRefresh && requiresBearer) {
+    let shouldAttemptRefresh = true;
+    if (isCredentialVerifyPath(path)) {
+      try {
+        const cloned = (await response
+          .clone()
+          .json()) as ApiResponse<unknown> | null;
+        const msg = cloned?.error?.message;
+        shouldAttemptRefresh =
+          isTokenLevelAuthFailureMessage(msg) ||
+          (Boolean(tokenToUse) && isJwtExpiringSoon(tokenToUse, 0));
+      } catch {
+        shouldAttemptRefresh =
+          Boolean(tokenToUse) && isJwtExpiringSoon(tokenToUse, 0);
+      }
+    }
+
+    if (shouldAttemptRefresh) {
+      // If another parallel request already refreshed the token while we were in-flight,
+      // reuse it directly without triggering a duplicate refresh rotation.
+      const latestToken = getAdminSession()?.accessToken?.trim() || null;
+      if (
+        latestToken &&
+        latestToken !== tokenToUse &&
+        !isJwtExpiringSoon(latestToken, 0)
+      ) {
+        response = await execute(latestToken);
+      } else {
+        const refreshed = await performSilentRefresh();
+        if (refreshed) {
+          response = await execute(refreshed);
+        }
+      }
+
+      if (response.status === 401) {
+        try {
+          const clonedAfter = (await response
+            .clone()
+            .json()) as ApiResponse<unknown> | null;
+          if (
+            !isCredentialVerifyPath(path) &&
+            isTokenLevelAuthFailureMessage(clonedAfter?.error?.message)
+          ) {
+            clearAdminSession('expired');
+          }
+        } catch {
+          // Ignore non-JSON body inspection failures
+        }
+      }
+    }
+  }
+
+  return { response, sessionExpired: false };
 }
 
 export async function adminFetch<T>(
@@ -209,7 +563,7 @@ export async function adminFetch<T>(
 
   const execute = async (overrideToken?: string): Promise<Response> => {
     const session = getAdminSession();
-    const token = overrideToken ?? session?.accessToken;
+    const token = (overrideToken ?? session?.accessToken)?.trim();
     const csrfToken = getEffectiveCsrfToken();
 
     const reqHeaders = new Headers({
@@ -240,17 +594,25 @@ export async function adminFetch<T>(
   };
 
   try {
-    let response = await execute();
-    const isAuthEndpoint =
-      path.includes('/auth/login') || path.includes('/auth/refresh');
-
-    if (response.status === 401 && !skipAuthRefresh && !isAuthEndpoint) {
-      const refreshed = await performSilentRefresh();
-      if (refreshed) {
-        response = await execute(refreshed);
-      }
+    const outcome = await executeWithAuthRecovery(path, {
+      customHeaders,
+      skipAuthRefresh,
+      execute,
+    });
+    if (outcome.sessionExpired) {
+      return {
+        ok: false,
+        status: 401,
+        data: null,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: SESSION_EXPIRED_MESSAGE_VI,
+        },
+        headers: null,
+      };
     }
 
+    const { response } = outcome;
     let json: ApiResponse<T> | null = null;
     try {
       json = (await response.json()) as ApiResponse<T>;
@@ -263,10 +625,11 @@ export async function adminFetch<T>(
         ok: false,
         status: response.status,
         data: null,
-        error: json?.error ?? {
-          code: 'INTERNAL_ERROR',
-          message: `Yêu cầu thất bại (HTTP ${response.status})`,
-        },
+        error: normalizeUnauthorizedError(
+          json?.error ?? null,
+          response.status,
+          `Yêu cầu thất bại (HTTP ${response.status})`,
+        ),
         headers: response.headers,
       };
     }
@@ -400,6 +763,233 @@ function escapeCsvCell(value: string | number | boolean | null | undefined): str
   return str;
 }
 
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function adminFetchText(
+  path: string,
+  options: AdminFetchOptions = {},
+): Promise<ApiFetchResult<string>> {
+  const {
+    headers: customHeaders,
+    skipAuthRefresh = false,
+    timeoutMs = 15000,
+    ...rest
+  } = options;
+
+  const url = path.startsWith('http')
+    ? path
+    : `${getBffBaseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
+
+  const execute = async (overrideToken?: string): Promise<Response> => {
+    const session = getAdminSession();
+    const token = (overrideToken ?? session?.accessToken)?.trim();
+    const csrfToken = getEffectiveCsrfToken();
+
+    const reqHeaders = new Headers({
+      Accept: 'image/svg+xml, text/plain, */*',
+      [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
+      traceparent: generateW3cTraceparent(),
+    });
+    if (token) {
+      reqHeaders.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
+    }
+    if (csrfToken) {
+      reqHeaders.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
+    }
+    if (customHeaders) {
+      Object.entries(customHeaders).forEach(([k, v]) => reqHeaders.set(k, v));
+    }
+
+    return fetch(url, {
+      ...rest,
+      credentials: 'include',
+      headers: reqHeaders,
+      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  try {
+    const outcome = await executeWithAuthRecovery(path, {
+      customHeaders,
+      skipAuthRefresh,
+      execute,
+    });
+    if (outcome.sessionExpired) {
+      return {
+        ok: false,
+        status: 401,
+        data: null,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: SESSION_EXPIRED_MESSAGE_VI,
+        },
+        headers: null,
+      };
+    }
+
+    const { response } = outcome;
+    const text = await response.text();
+    if (!response.ok) {
+      let parsedErr: ApiError | null = null;
+      try {
+        const json = JSON.parse(text) as ApiResponse<unknown>;
+        parsedErr = json?.error ?? null;
+      } catch {
+        parsedErr = null;
+      }
+      return {
+        ok: false,
+        status: response.status,
+        data: null,
+        error: normalizeUnauthorizedError(
+          parsedErr,
+          response.status,
+          `Yêu cầu thất bại (HTTP ${response.status})`,
+        ),
+        headers: response.headers,
+      };
+    }
+    return {
+      ok: true,
+      status: response.status,
+      data: text,
+      error: null,
+      headers: response.headers,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: {
+        code: 'DEPENDENCY_UNAVAILABLE',
+        message:
+          err instanceof Error
+            ? `Không thể kết nối BFF: ${err.message}`
+            : 'Không thể kết nối BFF.',
+      },
+      headers: null,
+    };
+  }
+}
+
+export async function adminFetchBlob(
+  path: string,
+  options: AdminFetchOptions = {},
+): Promise<ApiFetchResult<Blob>> {
+  const {
+    headers: customHeaders,
+    skipAuthRefresh = false,
+    timeoutMs = 20000,
+    ...rest
+  } = options;
+
+  const url = path.startsWith('http')
+    ? path
+    : `${getBffBaseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
+
+  const execute = async (overrideToken?: string): Promise<Response> => {
+    const session = getAdminSession();
+    const token = (overrideToken ?? session?.accessToken)?.trim();
+    const csrfToken = getEffectiveCsrfToken();
+
+    const reqHeaders = new Headers({
+      Accept: 'application/pdf, application/octet-stream, */*',
+      [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
+      traceparent: generateW3cTraceparent(),
+    });
+    if (token) {
+      reqHeaders.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
+    }
+    if (csrfToken) {
+      reqHeaders.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
+    }
+    if (customHeaders) {
+      Object.entries(customHeaders).forEach(([k, v]) => reqHeaders.set(k, v));
+    }
+
+    return fetch(url, {
+      ...rest,
+      credentials: 'include',
+      headers: reqHeaders,
+      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  try {
+    const outcome = await executeWithAuthRecovery(path, {
+      customHeaders,
+      skipAuthRefresh,
+      execute,
+    });
+    if (outcome.sessionExpired) {
+      return {
+        ok: false,
+        status: 401,
+        data: null,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: SESSION_EXPIRED_MESSAGE_VI,
+        },
+        headers: null,
+      };
+    }
+
+    const { response } = outcome;
+    if (!response.ok) {
+      let parsedErr: ApiError | null = null;
+      try {
+        const json = (await response.json()) as ApiResponse<unknown>;
+        parsedErr = json?.error ?? null;
+      } catch {
+        parsedErr = null;
+      }
+      return {
+        ok: false,
+        status: response.status,
+        data: null,
+        error: normalizeUnauthorizedError(
+          parsedErr,
+          response.status,
+          `Tải tệp thất bại (HTTP ${response.status})`,
+        ),
+        headers: response.headers,
+      };
+    }
+    const blob = await response.blob();
+    return {
+      ok: true,
+      status: response.status,
+      data: blob,
+      error: null,
+      headers: response.headers,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: {
+        code: 'DEPENDENCY_UNAVAILABLE',
+        message:
+          err instanceof Error
+            ? `Không thể kết nối BFF: ${err.message}`
+            : 'Không thể kết nối BFF.',
+      },
+      headers: null,
+    };
+  }
+}
+
 export function downloadUtf8BomCsv(
   filename: string,
   headers: readonly string[],
@@ -411,12 +1001,5 @@ export function downloadUtf8BomCsv(
   ];
   const bomCsv = `\uFEFF${csvLines.join('\r\n')}`;
   const blob = new Blob([bomCsv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerBlobDownload(blob, filename);
 }

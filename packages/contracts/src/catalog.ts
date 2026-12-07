@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { FitPreference, FitPreferenceSchema } from './auth';
 import { ProductFitStatsDtoSchema, VerifiedReviewDtoSchema } from './reviews';
+import { TryOnGarmentCategorySchema } from './tryon';
 
 export const FitType = {
   SLIM: 'SLIM',
@@ -35,21 +36,6 @@ export const Gender = {
 } as const;
 export type Gender = (typeof Gender)[keyof typeof Gender];
 export const GenderSchema = z.enum([Gender.MEN, Gender.WOMEN, Gender.UNISEX]);
-
-export const TryOnGarmentCategory = {
-  UPPER: 'UPPER',
-  LOWER: 'LOWER',
-  OVERALL: 'OVERALL',
-  NONE: 'NONE',
-} as const;
-export type TryOnGarmentCategory =
-  (typeof TryOnGarmentCategory)[keyof typeof TryOnGarmentCategory];
-export const TryOnGarmentCategorySchema = z.enum([
-  TryOnGarmentCategory.UPPER,
-  TryOnGarmentCategory.LOWER,
-  TryOnGarmentCategory.OVERALL,
-  TryOnGarmentCategory.NONE,
-]);
 
 export const StockStatusSummary = {
   IN_STOCK: 'IN_STOCK',
@@ -113,10 +99,51 @@ export const CategoryDtoSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
   description: z.string().nullable().optional(),
+  seoTitle: z.string().nullable().optional(),
+  seoDescription: z.string().nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
   sortOrder: z.number().int(),
   isActive: z.boolean(),
 });
 export type CategoryDto = z.infer<typeof CategoryDtoSchema>;
+
+export const CatalogFacetCountSchema = z.object({
+  value: z.string().min(1),
+  label: z.string().optional(),
+  hex: z.string().optional(),
+  count: z.number().int().nonnegative(),
+});
+export type CatalogFacetCount = z.infer<typeof CatalogFacetCountSchema>;
+
+export const CatalogFacetDistributionSchema = z.object({
+  categories: z.array(CatalogFacetCountSchema).optional(),
+  brands: z.array(CatalogFacetCountSchema).optional(),
+  productLines: z.array(CatalogFacetCountSchema).optional(),
+  colorFamilies: z.array(CatalogFacetCountSchema).optional(),
+  occasions: z.array(CatalogFacetCountSchema).optional(),
+  seasons: z.array(CatalogFacetCountSchema).optional(),
+  priceRange: z
+    .object({
+      minVnd: z.number().int().nonnegative(),
+      maxVnd: z.number().int().nonnegative(),
+    })
+    .optional(),
+});
+export type CatalogFacetDistribution = z.infer<typeof CatalogFacetDistributionSchema>;
+
+export const CatalogProductFlashSaleBadgeSchema = z.object({
+  flashSaleId: z.string().min(1),
+  name: z.string().optional(),
+  skuId: z.string().min(1).optional(),
+  originalPriceVnd: z.number().int().nonnegative(),
+  flashPriceVnd: z.number().int().nonnegative(),
+  flashQuota: z.number().int().positive(),
+  flashSold: z.number().int().nonnegative(),
+  perUserLimit: z.number().int().positive().optional(),
+  startsAt: z.string(),
+  endsAt: z.string(),
+});
+export type CatalogProductFlashSaleBadge = z.infer<typeof CatalogProductFlashSaleBadgeSchema>;
 
 export const SizeMeasurementRowSchema = z.object({
   sizeCode: SizeCodeSchema,
@@ -159,6 +186,9 @@ export const SkuDtoSchema = z.object({
   weightGrams: z.number().int().nonnegative(),
   inStock: z.boolean(),
   isReturnable: z.boolean(),
+  colorFamily: z.string().nullable().optional(),
+  colorHex: z.string().min(4).max(16).nullable().optional(),
+  flashSale: CatalogProductFlashSaleBadgeSchema.nullable().optional(),
 });
 export type SkuDto = z.infer<typeof SkuDtoSchema>;
 
@@ -166,8 +196,10 @@ export const ProductVariantDtoSchema = z.object({
   id: z.string().min(1),
   productId: z.string().min(1),
   colorName: z.string().min(1),
+  colorFamily: z.string().nullable().optional(),
   colorHex: z.string().min(4).max(16),
   lookbookMainUrl: z.string().nullable(),
+  lookbookGalleryUrls: z.array(z.string()).nullable().optional(),
   rackFrontAssetId: z.string().nullable(),
   rackBackAssetId: z.string().nullable(),
   studioLayerAssetId: z.string().nullable(),
@@ -189,6 +221,11 @@ export const ProductSpuDtoSchema = z.object({
   name: z.string().min(1),
   subtitle: z.string().nullable().optional(),
   brandName: z.string().min(1),
+  brandId: z.string().min(1).nullable().optional(),
+  brandSlug: z.string().min(1).nullable().optional(),
+  productLineId: z.string().min(1).nullable().optional(),
+  productLineSlug: z.string().min(1).nullable().optional(),
+  productLineName: z.string().min(1).nullable().optional(),
   description: z.string(),
   fabricComposition: z.string(),
   fitType: FitTypeSchema,
@@ -206,11 +243,28 @@ export const ProductSpuDtoSchema = z.object({
   sizeChart: SizeChartDtoSchema.nullable().optional(),
   occasionSlugs: z.array(z.string()),
   seasonSlugs: z.array(z.string()),
+  seoTitle: z.string().nullable().optional(),
+  seoDescription: z.string().nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
+  colorFamily: z.string().nullable().optional(),
+  colorHex: z.string().nullable().optional(),
+  facetDistribution: CatalogFacetDistributionSchema.nullable().optional(),
+  flashSale: CatalogProductFlashSaleBadgeSchema.nullable().optional(),
   variants: z.array(ProductVariantDtoSchema),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type ProductSpuDto = z.infer<typeof ProductSpuDtoSchema>;
+
+export const CatalogProductListResponseDtoSchema = z.object({
+  items: z.array(ProductSpuDtoSchema),
+  total: z.number().int().nonnegative(),
+  page: z.number().int().positive(),
+  pageSize: z.number().int().positive(),
+  totalPages: z.number().int().nonnegative(),
+  facetDistribution: CatalogFacetDistributionSchema.optional(),
+});
+export type CatalogProductListResponseDto = z.infer<typeof CatalogProductListResponseDtoSchema>;
 
 export const OccasionLookbookItemDtoSchema = z.object({
   productId: z.string().min(1),
@@ -240,6 +294,9 @@ export const OccasionLookbookDtoSchema = z.object({
   badgeTag: z.string().nullable().optional(),
   heroCutoutUrl: z.string().nullable().optional(),
   macroImageUrl: z.string().nullable().optional(),
+  seoTitle: z.string().nullable().optional(),
+  seoDescription: z.string().nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
   sortOrder: z.number().int(),
   productSlugs: z.array(z.string()),
   featuredProducts: z.array(ProductSpuDtoSchema).optional(),
@@ -366,6 +423,9 @@ export const SeasonalCollectionDtoSchema = z.object({
   featuredProductSlugs: z.array(z.string()).optional(),
   interactiveLookbook: SeasonInteractiveLookbookSchema.nullable().optional(),
   heroProducts: z.array(ProductSpuDtoSchema).optional(),
+  seoTitle: z.string().nullable().optional(),
+  seoDescription: z.string().nullable().optional(),
+  ogImageUrl: z.string().nullable().optional(),
 });
 export type SeasonalCollectionDto = z.infer<typeof SeasonalCollectionDtoSchema>;
 
@@ -651,6 +711,9 @@ export const CreateOccasionDtoSchema = z.object({
   isActive: z.boolean().optional(),
   spuIds: z.array(z.string().min(1)).optional(),
   productSlugs: z.array(z.string().min(1)).optional(),
+  seoTitle: z.string().trim().max(200).nullable().optional(),
+  seoDescription: z.string().trim().max(500).nullable().optional(),
+  ogImageUrl: z.string().max(1000).nullable().optional(),
 });
 export type CreateOccasionDto = z.infer<typeof CreateOccasionDtoSchema>;
 
@@ -684,6 +747,9 @@ export const CreateSeasonDtoSchema = z.object({
   isActive: z.boolean().optional(),
   spuIds: z.array(z.string().min(1)).optional(),
   productSlugs: z.array(z.string().min(1)).optional(),
+  seoTitle: z.string().trim().max(200).nullable().optional(),
+  seoDescription: z.string().trim().max(500).nullable().optional(),
+  ogImageUrl: z.string().max(1000).nullable().optional(),
 });
 export type CreateSeasonDto = z.infer<typeof CreateSeasonDtoSchema>;
 
@@ -695,6 +761,9 @@ export const CreateCategoryDtoSchema = z.object({
   slug: z.string().trim().min(2).max(120),
   name: z.string().trim().min(2).max(180),
   description: z.string().max(1000).nullable().optional(),
+  seoTitle: z.string().trim().max(200).nullable().optional(),
+  seoDescription: z.string().trim().max(500).nullable().optional(),
+  ogImageUrl: z.string().max(1000).nullable().optional(),
   sortOrder: z.coerce.number().int().default(0),
   isActive: z.boolean().default(true),
 });
@@ -767,6 +836,7 @@ export const CreateProductVariantDtoSchema = z.object({
   size: SizeCodeSchema.optional(),
   sizeCode: SizeCodeSchema.optional(),
   colorName: z.string().trim().min(1).max(100),
+  colorFamily: z.string().trim().max(48).nullable().optional(),
   colorHex: z.string().trim().min(4).max(16).default('#1C1410'),
   priceVnd: z.coerce.number().int().nonnegative().optional(),
   basePriceVnd: z.coerce.number().int().nonnegative().optional(),
@@ -796,3 +866,311 @@ export const AttachMediaToProductDtoSchema = z.object({
     .default('LOOKBOOK_MAIN'),
 });
 export type AttachMediaToProductDto = z.infer<typeof AttachMediaToProductDtoSchema>;
+
+// ----------------------------------------------------------------------------
+// Brand & Product Line Hero Merchandising + Copyright Licensing + Vitrine DTOs
+// ----------------------------------------------------------------------------
+
+export const DEFAULT_ATELIER_BRAND_ID = '81000000-0000-4000-8000-000000000001';
+export const DEFAULT_ATELIER_BRAND_SLUG = 'tryvibe-atelier';
+export const DEFAULT_SILK_LINEN_LINE_ID = '82000000-0000-4000-8000-000000000001';
+export const DEFAULT_SILK_LINEN_LINE_SLUG = 'lua-to-tam-linen-huu-co';
+export const DEFAULT_EVENING_SATIN_LINE_ID = '82000000-0000-4000-8000-000000000002';
+export const DEFAULT_EVENING_SATIN_LINE_SLUG = 'da-tiec-lua-satin-tweed';
+export const DEFAULT_TAILORED_OFFICE_LINE_ID = '82000000-0000-4000-8000-000000000003';
+export const DEFAULT_TAILORED_OFFICE_LINE_SLUG = 'cong-so-di-san-may-san';
+
+export const BrandType = {
+  IN_HOUSE_ATELIER: 'IN_HOUSE_ATELIER',
+  PARTNER_BRAND: 'PARTNER_BRAND',
+  LIMITED_COLLAB: 'LIMITED_COLLAB',
+} as const;
+export type BrandType = (typeof BrandType)[keyof typeof BrandType];
+export const BrandTypeSchema = z.enum([
+  BrandType.IN_HOUSE_ATELIER,
+  BrandType.PARTNER_BRAND,
+  BrandType.LIMITED_COLLAB,
+]);
+
+export const BrandProductLineStatus = {
+  DRAFT: 'DRAFT',
+  ACTIVE: 'ACTIVE',
+  ARCHIVED: 'ARCHIVED',
+} as const;
+export type BrandProductLineStatus =
+  (typeof BrandProductLineStatus)[keyof typeof BrandProductLineStatus];
+export const BrandProductLineStatusSchema = z.enum([
+  BrandProductLineStatus.DRAFT,
+  BrandProductLineStatus.ACTIVE,
+  BrandProductLineStatus.ARCHIVED,
+]);
+
+export const CopyrightReadinessStatus = {
+  VALID: 'VALID',
+  IN_HOUSE_EXEMPT: 'IN_HOUSE_EXEMPT',
+  EXPIRING_SOON: 'EXPIRING_SOON',
+  EXPIRED: 'EXPIRED',
+} as const;
+export type CopyrightReadinessStatus =
+  (typeof CopyrightReadinessStatus)[keyof typeof CopyrightReadinessStatus];
+export const CopyrightReadinessStatusSchema = z.enum([
+  CopyrightReadinessStatus.VALID,
+  CopyrightReadinessStatus.IN_HOUSE_EXEMPT,
+  CopyrightReadinessStatus.EXPIRING_SOON,
+  CopyrightReadinessStatus.EXPIRED,
+]);
+
+export const BrandCopyrightStatus = {
+  ACTIVE: 'ACTIVE',
+  EXPIRED: 'EXPIRED',
+  REVOKED: 'REVOKED',
+} as const;
+export type BrandCopyrightStatus =
+  (typeof BrandCopyrightStatus)[keyof typeof BrandCopyrightStatus];
+export const BrandCopyrightStatusSchema = z.enum([
+  BrandCopyrightStatus.ACTIVE,
+  BrandCopyrightStatus.EXPIRED,
+  BrandCopyrightStatus.REVOKED,
+]);
+
+export const BrandCopyrightDtoSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  brandId: z.string().min(1).nullable().optional(),
+  titleVi: z.string().min(1),
+  licensorName: z.string().min(1),
+  contractRef: z.string().nullable().optional(),
+  startsAt: z.string().nullable().optional(),
+  ngayHetHan: z.string().min(1),
+  status: BrandCopyrightStatusSchema.default(BrandCopyrightStatus.ACTIVE),
+  notes: z.string().nullable().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type BrandCopyrightDto = z.infer<typeof BrandCopyrightDtoSchema>;
+export type BrandCopyrightDTO = BrandCopyrightDto;
+
+export const CreateBrandCopyrightInputSchema = z.object({
+  code: z.string().trim().min(2).max(80).optional(),
+  brandId: z.string().min(1).nullable().optional(),
+  titleVi: z.string().trim().min(2).max(240),
+  licensorName: z.string().trim().min(2).max(200),
+  contractRef: z.string().trim().max(200).nullable().optional(),
+  startsAt: z.string().nullable().optional(),
+  ngayHetHan: z.string().min(1),
+  status: BrandCopyrightStatusSchema.default(BrandCopyrightStatus.ACTIVE),
+  notes: z.string().trim().max(2000).nullable().optional(),
+});
+export type CreateBrandCopyrightInput = z.infer<typeof CreateBrandCopyrightInputSchema>;
+
+export const UpdateBrandCopyrightInputSchema = CreateBrandCopyrightInputSchema.partial();
+export type UpdateBrandCopyrightInput = z.infer<typeof UpdateBrandCopyrightInputSchema>;
+
+export const BrandDtoSchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  logoUrl: z.string().nullable().optional(),
+  coverImageUrl: z.string().nullable().optional(),
+  originCountry: z.string().default('Việt Nam'),
+  brandType: BrandTypeSchema.default(BrandType.IN_HOUSE_ATELIER),
+  storyVi: z.string().nullable().optional(),
+  isActive: z.boolean().default(true),
+  sortOrder: z.number().int().default(0),
+  productLineCount: z.number().int().nonnegative().optional(),
+  publishedProductCount: z.number().int().nonnegative().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type BrandDto = z.infer<typeof BrandDtoSchema>;
+export type BrandDTO = BrandDto;
+
+export const CreateBrandInputSchema = z.object({
+  slug: z.string().trim().min(2).max(140),
+  name: z.string().trim().min(2).max(200),
+  logoUrl: z.string().trim().max(2000).nullable().optional(),
+  coverImageUrl: z.string().trim().max(2000).nullable().optional(),
+  originCountry: z.string().trim().min(1).max(120).default('Việt Nam'),
+  brandType: BrandTypeSchema.default(BrandType.IN_HOUSE_ATELIER),
+  storyVi: z.string().trim().max(5000).nullable().optional(),
+  isActive: z.boolean().default(true),
+  sortOrder: z.coerce.number().int().default(0),
+});
+export type CreateBrandInput = z.infer<typeof CreateBrandInputSchema>;
+
+export const UpdateBrandInputSchema = CreateBrandInputSchema.partial();
+export type UpdateBrandInput = z.infer<typeof UpdateBrandInputSchema>;
+
+export const BrandProductLineDtoSchema = z.object({
+  id: z.string().min(1),
+  brandId: z.string().min(1),
+  brandSlug: z.string().min(1).optional(),
+  brandName: z.string().min(1).optional(),
+  brandLogoUrl: z.string().nullable().optional(),
+  brandType: BrandTypeSchema.optional(),
+  licenseId: z.string().min(1).nullable().default(null),
+  ngayHetHan: z.string().nullable().optional(),
+  licenseExpiresAt: z.string().nullable().optional(),
+  copyrightStatus: CopyrightReadinessStatusSchema.optional(),
+  code: z.string().min(1),
+  slug: z.string().min(1),
+  nameVi: z.string().min(1),
+  taglineVi: z.string().nullable().optional(),
+  storyVi: z.string().nullable().optional(),
+  signatureMaterial: z.string().nullable().optional(),
+  heroBannerUrl: z.string().nullable().optional(),
+  heroVideoUrl: z.string().nullable().optional(),
+  lookbookMoodPreset: z.string().min(1).default('ATELIER_GOLD'),
+  enable3dRack: z.boolean().default(true),
+  status: BrandProductLineStatusSchema.default(BrandProductLineStatus.ACTIVE),
+  sortOrder: z.number().int().default(0),
+  canonicalUrl: z.string().min(1).optional(),
+  publishedProductCount: z.number().int().nonnegative().optional(),
+  inStockProductCount: z.number().int().nonnegative().optional(),
+  tryonProductCount: z.number().int().nonnegative().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type BrandProductLineDto = z.infer<typeof BrandProductLineDtoSchema>;
+export type BrandProductLineDTO = BrandProductLineDto;
+
+export const CreateBrandProductLineInputSchema = z.object({
+  brandId: z.string().min(1),
+  licenseId: z.string().min(1).nullable().optional(),
+  code: z.string().trim().min(2).max(80).optional(),
+  slug: z.string().trim().min(2).max(140),
+  nameVi: z.string().trim().min(2).max(200),
+  taglineVi: z.string().trim().max(300).nullable().optional(),
+  storyVi: z.string().trim().max(5000).nullable().optional(),
+  signatureMaterial: z.string().trim().max(240).nullable().optional(),
+  heroBannerUrl: z.string().trim().max(2000).nullable().optional(),
+  heroVideoUrl: z.string().trim().max(2000).nullable().optional(),
+  lookbookMoodPreset: z.string().trim().min(1).max(64).default('ATELIER_GOLD'),
+  enable3dRack: z.boolean().default(true),
+  status: BrandProductLineStatusSchema.default(BrandProductLineStatus.ACTIVE),
+  sortOrder: z.coerce.number().int().default(0),
+  productIds: z.array(z.string().min(1)).optional(),
+  ngayHetHan: z.string().nullable().optional(),
+  licensorName: z.string().trim().max(200).nullable().optional(),
+  licenseCode: z.string().trim().max(80).nullable().optional(),
+});
+export type CreateBrandProductLineInput = z.infer<typeof CreateBrandProductLineInputSchema>;
+
+export const UpdateBrandProductLineInputSchema = CreateBrandProductLineInputSchema.partial();
+export type UpdateBrandProductLineInput = z.infer<typeof UpdateBrandProductLineInputSchema>;
+
+export const ProductLineMerchandisingColorSwatchSchema = z
+  .object({
+    variantId: z.string().min(1).optional(),
+    colorName: z.string().min(1),
+    colorHex: z.string().min(4).max(16),
+  })
+  .strict();
+export type ProductLineMerchandisingColorSwatch = z.infer<
+  typeof ProductLineMerchandisingColorSwatchSchema
+>;
+
+/**
+ * Layer-5 Safe merchandising product item for Hero Filmstrip & Line Readiness.
+ * Strictly `.strict()` — ZERO cost / WAC / COGS / margin fields are permitted.
+ */
+export const ProductLineMerchandisingProductItemSchema = z
+  .object({
+    productId: z.string().min(1),
+    slug: z.string().min(1),
+    name: z.string().min(1),
+    subtitle: z.string().nullable().optional(),
+    minPriceVnd: z.number().int().nonnegative(),
+    salePriceVnd: z.number().int().nonnegative().nullable().optional(),
+    flashPriceVnd: z.number().int().nonnegative().nullable().optional(),
+    isFlashSale: z.boolean().optional(),
+    primaryImageUrl: z.string().nullable(),
+    tryonFlatAssetUrl: z.string().nullable().optional(),
+    colorSwatches: z.array(ProductLineMerchandisingColorSwatchSchema).default([]),
+    availableQty: z.number().int().nonnegative(),
+    inStock: z.boolean(),
+    inStockSizes: z.array(z.string()).default([]),
+    defaultSkuId: z.string().min(1).nullable().optional(),
+    defaultVariantId: z.string().min(1).nullable().optional(),
+    isTryonEnabled: z.boolean(),
+    tryonGarmentCategory: TryOnGarmentCategorySchema.nullable().optional(),
+  })
+  .strict();
+export type ProductLineMerchandisingProductItem = z.infer<
+  typeof ProductLineMerchandisingProductItemSchema
+>;
+
+/**
+ * Layer-5 Safe Hero Merchandising Readiness snapshot for a Brand Product Line.
+ * Strictly `.strict()` — ZERO cost / WAC / COGS / margin fields are permitted.
+ */
+export const ProductLineMerchandisingReadinessDtoSchema = z
+  .object({
+    brand: BrandDtoSchema,
+    line: BrandProductLineDtoSchema,
+    canonicalUrl: z.string().min(1),
+    publishedCount: z.number().int().nonnegative(),
+    inStockCount: z.number().int().nonnegative(),
+    tryonEnabledCount: z.number().int().nonnegative(),
+    copyrightStatus: CopyrightReadinessStatusSchema,
+    licenseId: z.string().min(1).nullable(),
+    ngayHetHan: z.string().nullable(),
+    expiresAt: z.string().nullable().optional(),
+    daysUntilExpiry: z.number().int().nullable(),
+    canPublishOnHero: z.boolean(),
+    warnings: z.array(z.string()).default([]),
+    products: z.array(ProductLineMerchandisingProductItemSchema).default([]),
+  })
+  .strict();
+export type ProductLineMerchandisingReadinessDto = z.infer<
+  typeof ProductLineMerchandisingReadinessDtoSchema
+>;
+export type ProductLineMerchandisingReadinessDTO = ProductLineMerchandisingReadinessDto;
+
+export const StorefrontBrandLineStatsSchema = z.object({
+  totalPublished: z.number().int().nonnegative(),
+  inStockCount: z.number().int().nonnegative(),
+  tryonEnabledCount: z.number().int().nonnegative(),
+});
+export type StorefrontBrandLineStats = z.infer<typeof StorefrontBrandLineStatsSchema>;
+
+export const StorefrontBrandLineProductDtoSchema = ProductSpuDtoSchema.extend({
+  availableQty: z.number().int().nonnegative().optional(),
+  inStock: z.boolean().optional(),
+});
+export type StorefrontBrandLineProductDto = z.infer<typeof StorefrontBrandLineProductDtoSchema>;
+
+export const StorefrontBrandOverviewDtoSchema = z.object({
+  brand: BrandDtoSchema,
+  lines: z.array(BrandProductLineDtoSchema),
+  copyrightVerified: z.boolean().default(true),
+  copyrightBadgeLabelVi: z.string().nullable().optional(),
+  stats: StorefrontBrandLineStatsSchema.optional(),
+  products: z.array(StorefrontBrandLineProductDtoSchema).optional(),
+  rackItems: z.array(RackGarmentItemDtoSchema).optional(),
+  tryonProducts: z.array(ProductSpuDtoSchema).optional(),
+});
+export type StorefrontBrandOverviewDto = z.infer<typeof StorefrontBrandOverviewDtoSchema>;
+export type StorefrontBrandOverviewDTO = StorefrontBrandOverviewDto;
+
+export const StorefrontBrandLineDetailDtoSchema = z.object({
+  brand: BrandDtoSchema,
+  line: BrandProductLineDtoSchema,
+  copyrightVerified: z.boolean(),
+  copyrightBadgeLabelVi: z.string().nullable().optional(),
+  stats: StorefrontBrandLineStatsSchema,
+  products: z.array(StorefrontBrandLineProductDtoSchema).default([]),
+  rackItems: z.array(RackGarmentItemDtoSchema).default([]),
+  tryonProducts: z.array(ProductSpuDtoSchema).default([]),
+});
+export type StorefrontBrandLineDetailDto = z.infer<typeof StorefrontBrandLineDetailDtoSchema>;
+export type StorefrontBrandLineDetailDTO = StorefrontBrandLineDetailDto;
+
+export const TryOnLineContextSchema = z.object({
+  productLineId: z.string().min(1),
+  productLineSlug: z.string().min(1).optional(),
+  brandSlug: z.string().min(1).optional(),
+  productLineName: z.string().min(1),
+  lineProductIds: z.array(z.string().min(1)).default([]),
+});
+export type TryOnLineContext = z.infer<typeof TryOnLineContextSchema>;

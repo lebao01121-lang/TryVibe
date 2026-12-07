@@ -1,456 +1,647 @@
 'use client';
 
-import { useLenis } from 'lenis/react';
+import Link from 'next/link';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-} from 'react';
-import type { AtelierStep } from '@atelier/contracts';
-import { useMotionState } from '@atelier/motion-kit';
-import { ensureGsapRegistered, gsap } from '@/lib/gsap-setup';
-import { GoldenThreadSvg, type ThreadStepLabel } from './GoldenThreadSvg';
-import styles from './atelier-story.module.css';
+  TryOnGarmentCategory,
+  TryOnMode,
+  type AtelierStep,
+  type ProductSpuDto,
+} from '@atelier/contracts';
+import { FlashSaleCountdown } from '@/components/FlashSaleCountdown';
+import {
+  FORMAT_VND,
+  buildFlashSaleLookup,
+  findFlashSaleForProduct,
+  getPrimaryVariantImage,
+  type ActiveFlashSaleEventView,
+  type ActiveFlashSaleItemView,
+} from '@/lib/catalog-data';
+import {
+  openQuickBagDrawer,
+  openVirtualTryOnModal,
+  type OpenTryOnOptions,
+  type TryOnGarmentRef,
+} from '@/lib/storefront-actions';
 
 export interface AtelierCraftJourneyProps {
-  steps: AtelierStep[];
+  steps?: AtelierStep[];
+  products?: ProductSpuDto[];
+  flashSales?: ActiveFlashSaleEventView[];
 }
 
-function parseMinutes(timeStr: string): number {
-  const match = timeStr.match(/(\d{1,2})\s*:\s*(\d{2})/);
-  if (!match) return 0;
-  return Number(match[1]) * 60 + Number(match[2]);
+interface ShoppingGuarantee {
+  readonly id: string;
+  readonly title: string;
+  readonly description: string;
+  readonly icon: ReactNode;
 }
 
-function formatMinutes(totalMinutes: number): string {
-  const clamped = Math.max(0, Math.round(totalMinutes));
-  const h = Math.floor(clamped / 60);
-  const m = clamped % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+const STANDARD_SIZES = ['XS', 'S', 'M', 'L', 'XL'] as const;
+
+const SHOPPING_GUARANTEES: readonly ShoppingGuarantee[] = [
+  {
+    id: 'ready-stock',
+    title: 'Sẵn kho đủ size XS–XL',
+    description:
+      'Hàng tuyển chọn sẵn kho, cập nhật tồn kho thật theo từng kích cỡ.',
+    icon: (
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 5a2 2 0 1 0-2-2" />
+        <path d="M12 5v2l8 5.2a1.5 1.5 0 0 1-.8 2.8H4.8a1.5 1.5 0 0 1-.8-2.8L12 7Z" />
+        <path d="M6 15v4h12v-4" />
+      </svg>
+    ),
+  },
+  {
+    id: 'private-tryon',
+    title: 'Thử đồ AI riêng tư',
+    description:
+      'Ướm thử trên dáng thật, hệ thống tự động xóa ảnh bảo mật sau 15 phút.',
+    icon: (
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 3l1.9 4.7L18.5 9.5l-4.6 1.8L12 16l-1.9-4.7L5.5 9.5l4.6-1.8L12 3z" />
+        <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
+      </svg>
+    ),
+  },
+  {
+    id: 'freeship-cod',
+    title: 'Freeship từ 2.000.000₫ & COD',
+    description:
+      'Miễn phí giao hàng tiêu chuẩn toàn quốc, kiểm tra hàng trước khi thanh toán.',
+    icon: (
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3 7h11v10H3z" />
+        <path d="M14 10h4l3 3v4h-7v-7Z" />
+        <circle cx="7.5" cy="17.5" r="2" />
+        <circle cx="17.5" cy="17.5" r="2" />
+      </svg>
+    ),
+  },
+  {
+    id: 'free-exchange',
+    title: 'Đổi size miễn phí 14 ngày',
+    description:
+      'Hỗ trợ đổi kích cỡ và đổi trả nhanh tận nhà tại Hà Nội, TP.HCM và toàn quốc.',
+    icon: (
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3 12a9 9 0 0 1 15.3-6.3L21 8" />
+        <path d="M21 3v5h-5" />
+        <path d="M21 12a9 9 0 0 1-15.3 6.3L3 16" />
+        <path d="M3 21v-5h5" />
+      </svg>
+    ),
+  },
+];
+
+interface CuratedDealCard {
+  product: ProductSpuDto;
+  flashSale: ActiveFlashSaleItemView | null;
+  displayPriceVnd: number;
+  originalPriceVnd: number | null;
+  discountPct: number | null;
+  inStockSizes: Set<string>;
 }
 
-export function AtelierCraftJourney({ steps }: AtelierCraftJourneyProps) {
-  const sectionRef = useRef<HTMLElement | null>(null);
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const paginationBarRef = useRef<HTMLDivElement | null>(null);
-  const progressFillRef = useRef<HTMLDivElement | null>(null);
-  const stepRefs = useRef<Array<HTMLLIElement | null>>([]);
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+function inferTryOnSlot(
+  product: ProductSpuDto,
+): 'upper' | 'lower' | 'onePiece' | 'outerwear' {
+  if (product.tryonGarmentCategory === TryOnGarmentCategory.OVERALL) {
+    return 'onePiece';
+  }
+  if (product.tryonGarmentCategory === TryOnGarmentCategory.LOWER) {
+    return 'lower';
+  }
 
-  const activeStepRef = useRef<number>(0);
-  const scrollLockTargetRef = useRef<{ index: number; until: number } | null>(
-    null,
-  );
-  const activeEvalRef = useRef<(() => void) | null>(null);
+  const text = `${product.categorySlug ?? ''} ${product.categoryName ?? ''} ${product.slug} ${product.name}`.toLowerCase();
+  if (
+    text.includes('dam-') ||
+    text.includes('đầm') ||
+    text.includes('vay-lien') ||
+    text.includes('ao-dai') ||
+    text.includes('áo dài')
+  ) {
+    return 'onePiece';
+  }
+  if (
+    text.includes('quan-') ||
+    text.includes('quần') ||
+    text.includes('chan-vay') ||
+    text.includes('chân váy')
+  ) {
+    return 'lower';
+  }
+  if (
+    text.includes('ao-khoac') ||
+    text.includes('áo khoác') ||
+    text.includes('blazer') ||
+    text.includes('trench') ||
+    text.includes('tweed') ||
+    text.includes('cardigan')
+  ) {
+    return 'outerwear';
+  }
+  return 'upper';
+}
 
-  const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
+function computeProductPricing(
+  product: ProductSpuDto,
+  flashSale: ActiveFlashSaleItemView | null,
+): {
+  displayPriceVnd: number;
+  originalPriceVnd: number | null;
+  discountPct: number | null;
+} {
+  let lowestBase = Number.POSITIVE_INFINITY;
+  let lowestSale = Number.POSITIVE_INFINITY;
 
-  const lenis = useLenis(() => {
-    activeEvalRef.current?.();
-  });
-  const { reducedMotion, cameraActive } = useMotionState();
-  const isStaticMode = reducedMotion || cameraActive;
-
-  const stepLabels = useMemo<ThreadStepLabel[]>(
-    () =>
-      steps.map((step, idx) => ({
-        order: String(idx + 1).padStart(2, '0'),
-        time: step.timeTarget,
-        title: step.title,
-      })),
-    [steps],
-  );
-
-  // Sync GPU golden progress fill inside the pagination bar without React re-renders
-  const handleThreadProgressChange = useCallback((progress: number) => {
-    const fill = progressFillRef.current;
-    if (!fill) return;
-    const clamped = Math.max(0, Math.min(1, progress));
-    fill.style.transform = `scaleX(${clamped.toFixed(4)})`;
-  }, []);
-
-  // Deterministic active-step scroll tracker (nearest step center to 46% viewport)
-  useEffect(() => {
-    if (steps.length === 0) return;
-    let rafId: number | null = null;
-
-    const evaluateActiveStep = () => {
-      const lock = scrollLockTargetRef.current;
-      if (lock && performance.now() < lock.until) {
-        return;
+  for (const variant of product.variants ?? []) {
+    for (const sku of variant.skus ?? []) {
+      if (sku.basePriceVnd > 0) {
+        lowestBase = Math.min(lowestBase, sku.basePriceVnd);
       }
-      if (lock) {
-        scrollLockTargetRef.current = null;
+      const effectiveSkuPrice =
+        typeof sku.salePriceVnd === 'number' && sku.salePriceVnd > 0
+          ? sku.salePriceVnd
+          : sku.basePriceVnd;
+      if (effectiveSkuPrice > 0) {
+        lowestSale = Math.min(lowestSale, effectiveSkuPrice);
       }
+    }
+  }
 
-      const vh = window.innerHeight || 1;
-      const probeY = vh * 0.46;
+  const fallbackPrice =
+    Number.isFinite(lowestSale) && lowestSale > 0
+      ? lowestSale
+      : product.minPriceVnd;
+  const fallbackBase =
+    Number.isFinite(lowestBase) && lowestBase > 0
+      ? lowestBase
+      : product.minPriceVnd;
 
-      let bestIdx = 0;
-      let bestDist = Number.POSITIVE_INFINITY;
+  if (flashSale && flashSale.flashPriceVnd > 0) {
+    const orig =
+      flashSale.originalPriceVnd &&
+      flashSale.originalPriceVnd > flashSale.flashPriceVnd
+        ? flashSale.originalPriceVnd
+        : fallbackBase > flashSale.flashPriceVnd
+          ? fallbackBase
+          : null;
+    const pct =
+      orig && orig > flashSale.flashPriceVnd
+        ? Math.round(((orig - flashSale.flashPriceVnd) / orig) * 100)
+        : null;
+    return {
+      displayPriceVnd: flashSale.flashPriceVnd,
+      originalPriceVnd: orig,
+      discountPct: pct,
+    };
+  }
 
-      for (let i = 0; i < steps.length; i += 1) {
-        const el = stepRefs.current[i];
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.height <= 0) continue;
-        const centerY = rect.top + rect.height * 0.5;
-        const dist = Math.abs(centerY - probeY);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
+  const original = fallbackBase > fallbackPrice ? fallbackBase : null;
+  const discountPct =
+    original && original > fallbackPrice
+      ? Math.round(((original - fallbackPrice) / original) * 100)
+      : null;
+
+  return {
+    displayPriceVnd: fallbackPrice,
+    originalPriceVnd: original,
+    discountPct,
+  };
+}
+
+export function AtelierCraftJourney({
+  products,
+  flashSales = [],
+}: AtelierCraftJourneyProps) {
+  const [brokenImages, setBrokenImages] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const activeFlashEvent = useMemo(() => {
+    const nowMs = Date.now();
+    return (
+      flashSales.find((ev) => {
+        const endMs = Date.parse(ev.endsAt);
+        return Number.isFinite(endMs) && endMs > nowMs;
+      }) ?? null
+    );
+  }, [flashSales]);
+
+  const curatedCards = useMemo<CuratedDealCard[]>(() => {
+    const sourceProducts = products ?? [];
+    if (sourceProducts.length === 0) return [];
+    const lookup = buildFlashSaleLookup(flashSales);
+
+    const enriched: CuratedDealCard[] = sourceProducts.map((product) => {
+      const flashSale = findFlashSaleForProduct(product, lookup);
+      const { displayPriceVnd, originalPriceVnd, discountPct } =
+        computeProductPricing(product, flashSale);
+
+      const inStockSizes = new Set<string>();
+      for (const variant of product.variants ?? []) {
+        for (const sku of variant.skus ?? []) {
+          if (sku.inStock) {
+            inStockSizes.add(sku.sizeCode.toUpperCase());
+          }
         }
       }
 
-      if (bestIdx !== activeStepRef.current) {
-        activeStepRef.current = bestIdx;
-        setActiveStepIndex(bestIdx);
-      }
-    };
-
-    const scheduleEvaluate = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        evaluateActiveStep();
-      });
-    };
-
-    activeEvalRef.current = scheduleEvaluate;
-    evaluateActiveStep();
-
-    window.addEventListener('scroll', scheduleEvaluate, { passive: true });
-    window.addEventListener('resize', scheduleEvaluate, { passive: true });
-
-    return () => {
-      activeEvalRef.current = null;
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
-      window.removeEventListener('scroll', scheduleEvaluate);
-      window.removeEventListener('resize', scheduleEvaluate);
-    };
-  }, [steps.length]);
-
-  // Viewport-gated `.step__time` counter roll-up (fires ONLY when step enters viewport)
-  useEffect(() => {
-    ensureGsapRegistered();
-    const body = bodyRef.current;
-    if (!body || isStaticMode || steps.length === 0) return;
-
-    const activeTweens: gsap.core.Tween[] = [];
-    const triggered = new WeakSet<Element>();
-
-    const animateTimeForStep = (stepEl: Element) => {
-      const timeNode = stepEl.querySelector<HTMLElement>('.step__time');
-      if (!timeNode) return;
-      const targetText =
-        timeNode.dataset.time || timeNode.textContent || '08:00';
-      const targetMinutes = parseMinutes(targetText);
-      if (targetMinutes <= 0) return;
-
-      const startMinutes = Math.max(0, targetMinutes - 90);
-      const counter = { val: startMinutes };
-      const tween = gsap.to(counter, {
-        val: targetMinutes,
-        duration: 0.95,
-        ease: 'power2.out',
-        onUpdate: () => {
-          timeNode.textContent = formatMinutes(counter.val);
-        },
-        onComplete: () => {
-          timeNode.textContent = targetText;
-        },
-      });
-      activeTweens.push(tween);
-    };
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting && !triggered.has(entry.target)) {
-            triggered.add(entry.target);
-            observer.unobserve(entry.target);
-            animateTimeForStep(entry.target);
-          }
-        });
-      },
-      {
-        rootMargin: '-8% 0px -12% 0px',
-        threshold: 0.25,
-      },
-    );
-
-    stepRefs.current.forEach((el) => {
-      if (el) observer.observe(el);
+      return {
+        product,
+        flashSale,
+        displayPriceVnd,
+        originalPriceVnd,
+        discountPct,
+        inStockSizes,
+      };
     });
 
-    return () => {
-      observer.disconnect();
-      activeTweens.forEach((tween) => tween.kill());
+    // Prioritize active Flash Sale items first, then discounted items, then in-stock best-sellers
+    const sorted = [...enriched].sort((a, b) => {
+      const aFlash = a.flashSale ? 1 : 0;
+      const bFlash = b.flashSale ? 1 : 0;
+      if (bFlash !== aFlash) return bFlash - aFlash;
+
+      const aDisc = a.discountPct ?? 0;
+      const bDisc = b.discountPct ?? 0;
+      if (bDisc !== aDisc) return bDisc - aDisc;
+
+      const aStock = a.inStockSizes.size > 0 ? 1 : 0;
+      const bStock = b.inStockSizes.size > 0 ? 1 : 0;
+      if (bStock !== aStock) return bStock - aStock;
+
+      return 0;
+    });
+
+    // Keep balanced 4-column desktop rows (8 cards when catalog >= 8, otherwise 4)
+    const targetCount = sorted.length >= 8 ? 8 : Math.min(4, sorted.length);
+    return sorted.slice(0, targetCount);
+  }, [products, flashSales]);
+
+  const handleTryOn = useCallback((product: ProductSpuDto) => {
+    const firstVariant = product.variants[0];
+    const firstSku =
+      firstVariant?.skus.find((s) => s.inStock) ?? firstVariant?.skus[0];
+    const { lookbookUrl, flatUrl } = getPrimaryVariantImage(product, 0);
+
+    const garmentRef: TryOnGarmentRef = {
+      productId: product.id,
+      ...(firstVariant?.id ? { variantId: firstVariant.id } : {}),
+      ...(firstSku?.id ? { skuId: firstSku.id } : {}),
+      slug: product.slug,
+      productName: product.name,
+      imageUrl: flatUrl || lookbookUrl,
     };
-  }, [steps, isStaticMode]);
 
-  // Smoothly scroll to any craft step cleanly below fixed SiteHeader + sticky pagination bar
-  const scrollToStep = useCallback(
-    (index: number) => {
-      if (steps.length === 0) return;
-      const clampedIdx = Math.max(0, Math.min(steps.length - 1, index));
-      const targetEl = stepRefs.current[clampedIdx];
-      if (!targetEl) return;
+    const slot = inferTryOnSlot(product);
+    const opts: OpenTryOnOptions = {
+      mode: TryOnMode.SINGLE,
+      ...(slot === 'onePiece'
+        ? { onePiece: garmentRef }
+        : slot === 'lower'
+          ? { lower: garmentRef }
+          : slot === 'outerwear'
+            ? { outerwear: garmentRef }
+            : { upper: garmentRef }),
+    };
 
-      activeStepRef.current = clampedIdx;
-      setActiveStepIndex(clampedIdx);
-
-      const prefersReduced =
-        isStaticMode ||
-        (typeof window !== 'undefined' &&
-          window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-
-      // Hold the selected active step cleanly while Lenis glides into position
-      scrollLockTargetRef.current = {
-        index: clampedIdx,
-        until: performance.now() + (prefersReduced ? 120 : 950),
-      };
-
-      const barHeight =
-        paginationBarRef.current?.getBoundingClientRect().height ?? 68;
-      const headerClearance = window.innerWidth <= 820 ? 76 : 84;
-      const topOffset = Math.round(
-        Math.min(220, Math.max(152, headerClearance + barHeight + 28)),
-      );
-
-      if (lenis && !lenis.isStopped) {
-        lenis.resize();
-        if (prefersReduced) {
-          lenis.scrollTo(targetEl, { offset: -topOffset, immediate: true });
-        } else {
-          lenis.scrollTo(targetEl, { offset: -topOffset, duration: 0.9 });
-        }
-      } else {
-        const targetTop = Math.max(
-          0,
-          targetEl.getBoundingClientRect().top + window.scrollY - topOffset,
-        );
-        window.scrollTo({
-          top: targetTop,
-          behavior: prefersReduced ? 'auto' : 'smooth',
-        });
-      }
-    },
-    [steps.length, isStaticMode, lenis],
-  );
-
-  const handleTabKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-      if (steps.length <= 1) return;
-      let nextIndex: number | null = null;
-
-      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-        nextIndex = (index + 1) % steps.length;
-      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-        nextIndex = (index - 1 + steps.length) % steps.length;
-      } else if (event.key === 'Home') {
-        nextIndex = 0;
-      } else if (event.key === 'End') {
-        nextIndex = steps.length - 1;
-      }
-
-      if (nextIndex !== null) {
-        event.preventDefault();
-        tabRefs.current[nextIndex]?.focus();
-        scrollToStep(nextIndex);
-      }
-    },
-    [steps.length, scrollToStep],
-  );
-
-  const totalStepsFormatted = String(steps.length).padStart(2, '0');
-  const activeStepFormatted = String(
-    Math.min(steps.length, activeStepIndex + 1),
-  ).padStart(2, '0');
+    openVirtualTryOnModal(opts);
+  }, []);
 
   return (
     <section
-      ref={sectionRef}
       className="atelier"
       id="atelier"
       data-nav-theme="dark"
+      data-testid="home-deals-bestsellers-section"
+      aria-labelledby="home-deals-bestsellers-heading"
     >
-      <div className="atelier__head">
-        <p className="eyebrow">Xưởng may đo · Sợi chỉ vàng</p>
-        <h2 className="h2">
-          Một thiết kế
-          <br />
-          <em>ra đời thế nào.</em>
-        </h2>
-      </div>
-
-      {steps.length > 0 ? (
-        <nav
-          className={styles.paginationDock}
-          aria-label="Phân đoạn quy trình xưởng may"
-          data-testid="atelier-pagination"
-        >
-          <div ref={paginationBarRef} className={styles.paginationBar}>
-            <div
-              className={styles.counterBlock}
-              data-testid="atelier-step-counter"
+      <div className="relative z-10 mx-auto max-w-7xl">
+        {/* Header & Flash Sale Strip */}
+        <div className="flex flex-col gap-6 border-b border-[#EBCF8F]/20 pb-8 lg:flex-row lg:items-end lg:justify-between">
+          <div className="max-w-2xl">
+            <p className="eyebrow text-[#EBCF8F]">
+              Ưu đãi &amp; Bán chạy · Sẵn kho giao nhanh
+            </p>
+            <h2
+              id="home-deals-bestsellers-heading"
+              className="h2 mt-2 text-[#FBF7EF]"
             >
-              <span className={styles.counterEyebrow}>Công đoạn</span>
-              <span className={styles.counterValue}>
-                {activeStepFormatted}
-                <span className={styles.counterDivider}>/</span>
-                <span className={styles.counterTotal}>
-                  {totalStepsFormatted}
-                </span>
-              </span>
-            </div>
-
-            <div
-              className={styles.stepTabs}
-              style={{ '--step-count': steps.length } as CSSProperties}
-            >
-              {steps.map((step, index) => {
-                const isActive = index === activeStepIndex;
-                const isCompleted = index < activeStepIndex;
-                const state = isActive
-                  ? 'active'
-                  : isCompleted
-                    ? 'completed'
-                    : 'upcoming';
-                const orderNum = String(index + 1).padStart(2, '0');
-
-                return (
-                  <button
-                    key={`page-tab-${step.stepOrder}-${step.title}`}
-                    ref={(node) => {
-                      tabRefs.current[index] = node;
-                    }}
-                    type="button"
-                    className={styles.stepTab}
-                    data-testid={`atelier-page-btn-${index + 1}`}
-                    data-step-index={index}
-                    data-step-state={state}
-                    aria-current={isActive ? 'step' : undefined}
-                    onClick={() => scrollToStep(index)}
-                    onKeyDown={(event) => handleTabKeyDown(event, index)}
-                  >
-                    <span className={styles.stepTabMeta}>
-                      <span className={styles.stepTabIndex}>{orderNum}</span>
-                      <span className={styles.stepTabTime}>
-                        {step.timeTarget}
-                      </span>
-                    </span>
-                    <span className={styles.stepTabTitle}>{step.title}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className={styles.navControls}>
-              <button
-                type="button"
-                className={styles.navBtn}
-                data-testid="atelier-page-prev"
-                aria-label="Bước trước"
-                disabled={activeStepIndex <= 0}
-                onClick={() => scrollToStep(activeStepIndex - 1)}
-              >
-                <span aria-hidden="true">←</span>
-                <span>Trước</span>
-              </button>
-              <button
-                type="button"
-                className={styles.navBtn}
-                data-testid="atelier-page-next"
-                aria-label="Bước tiếp theo"
-                disabled={activeStepIndex >= steps.length - 1}
-                onClick={() => scrollToStep(activeStepIndex + 1)}
-              >
-                <span>Tiếp</span>
-                <span aria-hidden="true">→</span>
-              </button>
-            </div>
-
-            <div className={styles.progressTrack} aria-hidden="true">
-              <div
-                ref={progressFillRef}
-                className={styles.progressFill}
-                data-testid="atelier-pagination-progress"
-              />
-            </div>
+              Ưu Đãi Nổi Bật &amp;
+              <br />
+              <em className="text-[#EBCF8F]">Thiết Kế Bán Chạy</em>
+            </h2>
           </div>
-        </nav>
-      ) : null}
 
-      <div ref={bodyRef} className="atelier__body">
-        <GoldenThreadSvg
-          bodyRef={bodyRef}
-          stepCount={steps.length}
-          activeStepIndex={activeStepIndex}
-          stepLabels={stepLabels}
-          onWaypointSelect={scrollToStep}
-          onProgressChange={handleThreadProgressChange}
-        />
+          <div className="flex flex-wrap items-center gap-3.5">
+            {activeFlashEvent ? (
+              <FlashSaleCountdown
+                endsAt={activeFlashEvent.endsAt}
+                label={activeFlashEvent.title || 'Flash Sale'}
+                variant="hero"
+              />
+            ) : (
+              <div
+                data-testid="optionb-ready-stock-banner"
+                className="inline-flex items-center gap-2.5 rounded-2xl border border-[#EBCF8F]/30 bg-[#241A15]/90 px-4 py-3 text-xs tracking-[0.04em] text-[#FBF7EF]/90"
+              >
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full bg-[#EBCF8F]"
+                  aria-hidden="true"
+                />
+                <span>
+                  Sẵn kho XS–XL · Giao hỏa tốc 2H · Miễn phí đổi size 14 ngày
+                </span>
+              </div>
+            )}
 
-        <ol className="steps">
-          {steps.map((step, index) => {
-            const isActive = index === activeStepIndex;
-            const isCompleted = index < activeStepIndex;
-            const state = isActive
-              ? 'active'
-              : isCompleted
-                ? 'completed'
-                : 'upcoming';
-            const orderNum = String(index + 1).padStart(2, '0');
+            <Link
+              href="/khuyen-mai"
+              data-testid="optionb-view-all-promos"
+              className="inline-flex items-center gap-2 rounded-full border border-[#EBCF8F]/60 bg-[#EBCF8F] px-5 py-3 text-[11px] font-medium uppercase tracking-[0.18em] text-[#1C1410] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#FBF7EF]"
+            >
+              <span>Xem tất cả ưu đãi</span>
+              <span aria-hidden="true">→</span>
+            </Link>
+          </div>
+        </div>
+
+        {/* Curated 4–8 Product Cards Grid (only render when live products exist) */}
+        {curatedCards.length > 0 ? (
+        <div
+          data-testid="optionb-deals-grid"
+          className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {curatedCards.map((card, index) => {
+            const {
+              product,
+              flashSale,
+              displayPriceVnd,
+              originalPriceVnd,
+              discountPct,
+              inStockSizes,
+            } = card;
+            const { lookbookUrl } = getPrimaryVariantImage(product, 0);
+            const hasBrokenImg = brokenImages.has(product.id);
+            const hasQuota =
+              Boolean(flashSale) &&
+              typeof flashSale?.flashQuota === 'number' &&
+              flashSale.flashQuota > 0;
+            const quotaSoldPct =
+              hasQuota && flashSale
+                ? Math.min(
+                    100,
+                    Math.round((flashSale.soldQty / flashSale.flashQuota) * 100),
+                  )
+                : 0;
 
             return (
-              <li
-                key={`${step.stepOrder}-${step.title}`}
-                id={`atelier-step-${index + 1}`}
-                ref={(node) => {
-                  stepRefs.current[index] = node;
-                }}
-                className="step"
-                data-step-index={index}
-                data-step-state={state}
-                aria-current={isActive ? 'step' : undefined}
+              <article
+                key={product.id}
+                data-testid="optionb-product-card"
+                className="group flex flex-col rounded-3xl border border-[#EBCF8F]/20 bg-[#241A15]/90 p-3 transition-all duration-300 hover:border-[#EBCF8F]/55 hover:bg-[#2A1E17] hover:shadow-[0_22px_54px_-26px_rgba(0,0,0,0.75)]"
               >
-                <div className="step__media aspect-[4/5]">
-                  <img
-                    src={step.imageUrl}
-                    alt={step.imageAlt}
-                    width={400}
-                    height={500}
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </div>
-                <div className="step__txt">
-                  <div className={styles.stepChapterRow}>
-                    <span className={styles.stepChapterBadge}>
-                      <span
-                        className={styles.stepChapterDot}
-                        aria-hidden="true"
+                {/* Portrait 3:4 Media Frame */}
+                <div className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[#1C1410]">
+                  <Link
+                    href={`/san-pham/${encodeURIComponent(product.slug)}`}
+                    data-cursor="view"
+                    data-cursor-label="XEM"
+                    className="block h-full w-full"
+                  >
+                    {!hasBrokenImg && lookbookUrl ? (
+                      <img
+                        src={lookbookUrl}
+                        alt={product.name}
+                        width={600}
+                        height={800}
+                        loading="lazy"
+                        decoding="async"
+                        onError={() =>
+                          setBrokenImages((prev) =>
+                            new Set(prev).add(product.id),
+                          )
+                        }
+                        className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]"
                       />
-                      Công đoạn {orderNum} / {totalStepsFormatted}
-                    </span>
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#2A1E17] to-[#1C1410] px-4 text-center">
+                        <span className="font-editorial text-4xl font-light italic text-[#EBCF8F]">
+                          TryVibe
+                        </span>
+                        <span className="mt-1 text-[10px] uppercase tracking-[0.22em] text-[#FBF7EF]/60">
+                          Ready-to-Wear
+                        </span>
+                      </div>
+                    )}
+                  </Link>
+
+                  {/* Top-Left Deal / Bestseller Pill */}
+                  <div className="pointer-events-none absolute top-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5">
+                    {flashSale ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/60 bg-[#8B2E2E] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#FBF7EF] shadow-sm">
+                        <span>FLASH SALE</span>
+                        {discountPct && discountPct > 0
+                          ? ` -${discountPct}%`
+                          : ''}
+                      </span>
+                    ) : discountPct && discountPct > 0 ? (
+                      <span className="inline-flex items-center rounded-full border border-[#EBCF8F]/55 bg-[#1C1410]/90 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#EBCF8F] backdrop-blur-sm">
+                        -{discountPct}%
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/85 px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[#EBCF8F] backdrop-blur-sm">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full bg-[#EBCF8F]"
+                          aria-hidden="true"
+                        />
+                        {index < 4 ? 'BÁN CHẠY' : 'SẴN KHO'}
+                      </span>
+                    )}
                   </div>
-                  <span className="step__time" data-time={step.timeTarget}>
-                    {step.timeTarget}
-                  </span>
-                  <h3>{step.title}</h3>
-                  <p>{step.description}</p>
+
+                  {/* Top-Right Color Variant Swatches */}
+                  {product.variants.length > 0 ? (
+                    <div
+                      className="pointer-events-none absolute top-2.5 right-2.5 z-10 flex items-center gap-1 rounded-full border border-[#EBCF8F]/25 bg-[#1C1410]/75 px-2 py-1 backdrop-blur-sm"
+                      aria-hidden="true"
+                    >
+                      {product.variants.slice(0, 3).map((v) => (
+                        <span
+                          key={v.id}
+                          className="h-2.5 w-2.5 rounded-full border border-[#FBF7EF]/45"
+                          style={{ backgroundColor: v.colorHex || '#EBD9B4' }}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {/* Bottom Flash Quota Progress (if active) */}
+                  {hasQuota && flashSale ? (
+                    <div className="pointer-events-none absolute right-2.5 bottom-2.5 left-2.5 z-10 rounded-xl border border-[#EBCF8F]/30 bg-[#1C1410]/88 px-2.5 py-1.5 backdrop-blur-sm">
+                      <div className="flex items-center justify-between text-[10px] text-[#FBF7EF]/85">
+                        <span>
+                          Đã bán {flashSale.soldQty}/{flashSale.flashQuota} suất
+                        </span>
+                        <span className="font-mono text-[#EBCF8F]">
+                          {quotaSoldPct}%
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#FBF7EF]/15">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-[#B08A4A] to-[#EBCF8F]"
+                          style={{
+                            width: `${Math.max(quotaSoldPct, flashSale.soldQty > 0 ? 10 : 4)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
-              </li>
+
+                {/* Card Copy & Actions */}
+                <div className="mt-3.5 flex flex-1 flex-col justify-between px-1">
+                  <div>
+                    <p className="truncate text-[10px] uppercase tracking-[0.2em] text-[#EBCF8F]/75">
+                      {product.categoryName || 'TryVibe Store'}
+                    </p>
+                    <Link
+                      href={`/san-pham/${encodeURIComponent(product.slug)}`}
+                      className="font-editorial mt-1 line-clamp-2 block text-xl leading-snug text-[#FBF7EF] transition-colors hover:text-[#EBCF8F]"
+                    >
+                      {product.name}
+                    </Link>
+
+                    {/* Price Row */}
+                    <div className="mt-2 flex flex-wrap items-baseline gap-2">
+                      <span className="font-editorial text-2xl font-medium text-[#EBCF8F]">
+                        {FORMAT_VND(displayPriceVnd)}
+                      </span>
+                      {originalPriceVnd && originalPriceVnd > displayPriceVnd ? (
+                        <span className="text-xs text-[#FBF7EF]/45 line-through">
+                          {FORMAT_VND(originalPriceVnd)}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* Available Size Dots (XS–XL) */}
+                    <div
+                      className="mt-2.5 flex flex-wrap items-center gap-1"
+                      aria-label="Kích cỡ sẵn kho"
+                    >
+                      {STANDARD_SIZES.map((sz) => {
+                        const available = inStockSizes.has(sz);
+                        return (
+                          <span
+                            key={`${product.id}-${sz}`}
+                            className={`inline-flex h-5 min-w-[26px] items-center justify-center rounded-md border px-1 font-mono text-[10px] ${
+                              available
+                                ? 'border-[#EBCF8F]/35 bg-[#1C1410]/85 text-[#FBF7EF]/90'
+                                : 'border-[#FBF7EF]/10 bg-transparent text-[#FBF7EF]/28 line-through'
+                            }`}
+                          >
+                            {sz}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Quick Add + Virtual Try-On Buttons */}
+                  <div className="mt-4 flex items-center gap-2 border-t border-[#EBCF8F]/15 pt-3">
+                    <button
+                      type="button"
+                      data-testid="optionb-add-cart-btn"
+                      onClick={() => openQuickBagDrawer(product)}
+                      className="flex-1 cursor-pointer rounded-full bg-[#EBCF8F] px-3 py-2 text-[11px] font-semibold tracking-[0.06em] text-[#1C1410] transition-colors hover:bg-[#FBF7EF]"
+                    >
+                      + Thêm giỏ
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="optionb-tryon-btn"
+                      onClick={() => handleTryOn(product)}
+                      className="cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-transparent px-3 py-2 text-[11px] font-medium tracking-[0.05em] text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
+                    >
+                      ✦ Thử đồ AI
+                    </button>
+                  </div>
+                </div>
+              </article>
             );
           })}
-        </ol>
+        </div>
+        ) : null}
+
+        {/* 4 Shopping Guarantees Strip */}
+        <div
+          data-testid="optionb-guarantees-strip"
+          className="mt-12 grid gap-4 border-t border-[#EBCF8F]/20 pt-10 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {SHOPPING_GUARANTEES.map((item) => (
+            <div
+              key={item.id}
+              data-testid={`guarantee-card-${item.id}`}
+              className="flex items-start gap-3.5 rounded-2xl border border-[#EBCF8F]/20 bg-[#241A15]/75 p-5 transition-colors hover:border-[#EBCF8F]/45"
+            >
+              <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[#EBCF8F]/40 bg-[#1C1410] text-[#EBCF8F]">
+                {item.icon}
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-editorial text-lg font-medium leading-snug text-[#FBF7EF]">
+                  {item.title}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#FBF7EF]/70">
+                  {item.description}
+                </p>
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     </section>
   );

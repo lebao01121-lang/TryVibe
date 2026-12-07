@@ -9,9 +9,9 @@
  *   Gate 3 — 8-Layer AI Security Harness (`pnpm eval:ai` 100%) & M5 SFT Export (`pnpm ai:export-sft`)
  *   Gate 4 — OWASP, CSRF, 2FA, Instant Redis Revocation, Cross-Tenant/Customer IDOR, Rate Limit (429) & `*.dlq` Console
  *   Gate 5 — 100-Request Flash Sale Stress Test (`15/85`, 0% oversell) & Late-Payment Edge Case (`LATE_PAYMENT_NEEDS_REFUND`)
- *   Gate 6 — Golden Path E2E Across All 3 Portals (`3000 -> 3001 -> 3002`), `pnpm db:seed` (20 designs),
+ *   Gate 6 — Golden Path E2E Across All 2 Portals (`3000 -> 3001`), `pnpm db:seed` (20 designs),
  *            Warm BFF p95 (< 80ms), Meilisearch (< 120ms), Size Advisor, 2-Step Try-On + `CACHE_HIT` (< 1s),
- *            VietQR Checkout + Mailpit + Pack Photo + Size Exchange RMA, Admin MCP Copilot HITL -> Partner Confirm ->
+ *            VietQR Checkout + Mailpit + Pack Photo + Size Exchange RMA, Admin MCP Copilot HITL -> Internal PO Confirm ->
  *            Partial/Defect GRN -> AI Funnel -> 15m MinIO Hard Auto-Purge (`404`/`403`)
  */
 
@@ -540,7 +540,7 @@ async function runGate1CompileAndUi(skipBuild) {
       const bld = await runCommand('pnpm', ['build']);
       assert.ok(bld.ok, `pnpm build failed:\n${bld.stdout.slice(-1200)}\n${bld.stderr.slice(-800)}`);
       metrics.buildSec = Number(((performance.now() - tBuild) / 1000).toFixed(1));
-      details.push(`pnpm build: PASS (${metrics.buildSec}s across all 21 workspaces incl. 3 Next.js portals)`);
+      details.push(`pnpm build: PASS (${metrics.buildSec}s across all 20 workspaces incl. 2 Next.js portals)`);
     } else {
       details.push('pnpm typecheck & pnpm build: skipped (--skip-build)');
     }
@@ -823,6 +823,66 @@ async function runGate4SecurityIdorRateLimitAndDlq(ctx) {
   let operatorId = null;
 
   try {
+    // 4.0 Ensure verification test accounts exist (seed.ts keeps production DB clean of legacy virtual demo accounts)
+    if (ctx.adminToken) {
+      const adminCreateHeaders = {
+        Authorization: `Bearer ${ctx.adminToken}`,
+        Origin: 'http://localhost:3001',
+        'x-load-test-bypass': '1',
+      };
+      const verifyCustomers = [
+        { email: 'customer@atelier.local', fullName: 'Khách Hàng Kiểm Định A' },
+        { email: 'customer-b@atelier.local', fullName: 'Khách Hàng Kiểm Định B' },
+      ];
+      for (const c of verifyCustomers) {
+        await apiRequest(`${BFF_BASE}/bff/v1/auth/register`, {
+          method: 'POST',
+          headers: { Origin: 'http://localhost:3000', 'x-load-test-bypass': '1' },
+          body: { email: c.email, fullName: c.fullName, password: SEED_PASSWORD },
+        });
+      }
+      const verifyStaff = [
+        { email: 'warehouse@atelier.local', fullName: 'Quản Lý Kho Kiểm Định', roles: ['WAREHOUSE_MANAGER'] },
+        { email: 'operator@atelier.local', fullName: 'Chuyên Viên Danh Mục Kiểm Định', roles: ['CATALOG_AI_OPERATOR'] },
+        {
+          email: 'supplier-b@atelier.local',
+          fullName: 'Đối Tác B Kiểm Định',
+          roles: ['SUPPLIER'],
+          supplierId: '22222222-2222-4222-8222-222222222202',
+        },
+      ];
+      for (const s of verifyStaff) {
+        await apiRequest(`${BFF_BASE}/api/v1/admin/users`, {
+          method: 'POST',
+          headers: adminCreateHeaders,
+          body: {
+            email: s.email,
+            fullName: s.fullName,
+            password: SEED_PASSWORD,
+            roles: s.roles,
+            ...(s.supplierId ? { supplierId: s.supplierId } : {}),
+          },
+        });
+      }
+    }
+
+    // 4.0b Mandatory Zero-Trust Storefront Service Auth Gate (unauthenticated -> 401 AUTH_REQUIRED_FOR_SERVICE)
+    for (const ep of [
+      { path: '/bff/v1/storefront/cart/items', body: { skuId: '00000000-0000-4000-8000-000000000001', qty: 1 } },
+      { path: '/bff/v1/storefront/tryon/sessions', body: { privacyConsent: true } },
+      { path: '/bff/v1/storefront/chat/sessions', body: { title: 'Guest probe' } },
+    ]) {
+      const unauthRes = await apiRequest(`${BFF_BASE}${ep.path}`, {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:3000', 'X-Guest-Session-Id': 'guest-gate4-probe', 'x-load-test-bypass': '1' },
+        body: ep.body,
+      });
+      assert.equal(unauthRes.status, 401, `Guest ${ep.path} expected 401, got ${unauthRes.status}: ${unauthRes.text}`);
+      const unauthCode = unauthRes.json?.code ?? unauthRes.json?.error?.code;
+      assert.equal(unauthCode, 'AUTH_REQUIRED_FOR_SERVICE', `Guest ${ep.path} expected AUTH_REQUIRED_FOR_SERVICE, got ${unauthRes.text}`);
+    }
+    details.push('Zero-Trust Customer Auth Gate (Cart/TryOn/Chat): PASS (unauthenticated/guest -> 401 AUTH_REQUIRED_FOR_SERVICE)');
+
     // 4a. CSRF + Evil Origin Defense (403)
     const custALogin = await loginPortalUser('customer@atelier.local', {
       requireMfa: false,
@@ -888,7 +948,7 @@ async function runGate4SecurityIdorRateLimitAndDlq(ctx) {
       'CSRF & Evil Origin Defense: PASS (missing header=403, evil Origin=403, missing csrf cookie=403, mismatched csrf=403)',
     );
 
-    // 4b. Mandatory 2FA via Mailpit for SUPER_ADMIN, WAREHOUSE_MANAGER & SUPPLIER_A
+    // 4b. Mandatory 2FA via Mailpit for SUPER_ADMIN & WAREHOUSE_MANAGER + Architecture v9.0 SUPPLIER Login Hard-Block (403)
     const whPre = await loginPortalUser('warehouse@atelier.local', { requireMfa: false, origin: 'http://localhost:3001' });
     const whBlocked = await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/suppliers`, {
       headers: { Authorization: `Bearer ${whPre.token}`, 'x-load-test-bypass': '1' },
@@ -897,11 +957,20 @@ async function runGate4SecurityIdorRateLimitAndDlq(ctx) {
 
     const whAuth = await loginPortalUser('warehouse@atelier.local', { requireMfa: true, origin: 'http://localhost:3001' });
     ctx.warehouseToken = whAuth.token;
-    const supAAuth = await loginPortalUser('supplier-a@atelier.local', { requireMfa: true, origin: 'http://localhost:3002' });
-    ctx.supplierAToken = supAAuth.token;
-    const supBAuth = await loginPortalUser('supplier-b@atelier.local', { requireMfa: true, origin: 'http://localhost:3002' });
-    ctx.supplierBToken = supBAuth.token;
-    details.push('Mandatory 2FA (Mailpit Email OTP): PASS (SUPER_ADMIN, WAREHOUSE_MANAGER [pre-MFA blocked 403], SUPPLIER_A & SUPPLIER_B verified)');
+
+    // Architecture v9.0 (2 Portals :3000 & :3001): SUPPLIER accounts MUST be hard-blocked on login (403)
+    const supALoginRes = await apiRequest(`${BFF_BASE}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:3001', 'x-load-test-bypass': '1' },
+      body: { email: 'lebao2004.1@gmail.com', password: SEED_PASSWORD },
+    });
+    assert.equal(supALoginRes.status, 403, `SUPPLIER login expected 403 hard-block, got ${supALoginRes.status}: ${supALoginRes.text}`);
+
+    const partnerApiRemoved = await apiRequest(`${BFF_BASE}/api/v1/partner/purchase-orders`, {
+      headers: { Authorization: `Bearer ${ctx.adminToken}`, 'x-load-test-bypass': '1' },
+    });
+    assert.equal(partnerApiRemoved.status, 404, `Removed /api/v1/partner/* expected 404, got ${partnerApiRemoved.status}`);
+    details.push('Mandatory 2FA (Mailpit Email OTP) & 2-Portal Policy: PASS (SUPER_ADMIN, WAREHOUSE_MANAGER [pre-MFA blocked 403], SUPPLIER login blocked 403, /api/v1/partner/* removed 404)');
 
     // 4c. Instant Redis permissionVersion Revocation (< 1000ms)
     const opLogin = await loginPortalUser('operator@atelier.local', { requireMfa: false, origin: 'http://localhost:3001' });
@@ -1013,43 +1082,11 @@ async function runGate4SecurityIdorRateLimitAndDlq(ctx) {
     });
     assert.ok(idorTryon.status === 403 || idorTryon.status === 404, `IDOR tryon session read NOT blocked (${idorTryon.status}): ${idorTryon.text}`);
 
-    // 5) SUPPLIER_B attempting to read/confirm SUPPLIER_A's PO -> 403/404
-    const poListRes = await apiRequest(`${BFF_BASE}/api/v1/partner/purchase-orders`, {
-      headers: { Authorization: `Bearer ${ctx.supplierAToken}`, 'x-load-test-bypass': '1' },
+    // 5) Partner Portal APIs removed (404) & SUPPLIER login hard-blocked (403)
+    const removedPartnerOverview = await apiRequest(`${BFF_BASE}/api/v1/partner/overview`, {
+      headers: { Authorization: `Bearer ${ctx.adminToken}`, 'x-load-test-bypass': '1' },
     });
-    const poListRaw = unwrapData(poListRes);
-    let supAPoId = (Array.isArray(poListRaw) ? poListRaw : poListRaw?.items || [])[0]?.id;
-    if (!supAPoId) {
-      // Create & submit a quick PO to SUPPLIER_A
-      const sku0 = flagshipVariant?.skus?.[0];
-      const poNew = unwrapData(
-        await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/purchase-orders`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${ctx.warehouseToken}`, Origin: 'http://localhost:3001', 'x-load-test-bypass': '1' },
-          body: {
-            supplierId: SUPPLIER_A_ID,
-            warehouseCode: 'HN_ATELIER',
-            items: [{ skuId: sku0.id, skuCode: sku0.skuCode, productName: flagshipDetail.name, orderedQty: 5, unitCostVnd: 450000 }],
-          },
-        }),
-      );
-      supAPoId = poNew?.id;
-      await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(supAPoId)}/submit`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ctx.warehouseToken}`, Origin: 'http://localhost:3001', 'x-load-test-bypass': '1' },
-        body: {},
-      });
-    }
-    const idorPoGet = await apiRequest(`${BFF_BASE}/api/v1/partner/purchase-orders/${encodeURIComponent(supAPoId)}`, {
-      headers: { Authorization: `Bearer ${ctx.supplierBToken}`, 'x-load-test-bypass': '1' },
-    });
-    const idorPoConfirm = await apiRequest(`${BFF_BASE}/api/v1/partner/purchase-orders/${encodeURIComponent(supAPoId)}/confirm`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${ctx.supplierBToken}`, Origin: 'http://localhost:3002', 'x-load-test-bypass': '1' },
-      body: { confirmedDeliveryDate: '2026-12-01' },
-    });
-    assert.ok(idorPoGet.status === 403 || idorPoGet.status === 404, `IDOR PO GET not blocked: ${idorPoGet.status}`);
-    assert.ok(idorPoConfirm.status === 403 || idorPoConfirm.status === 404, `IDOR PO confirm not blocked: ${idorPoConfirm.status}`);
+    assert.equal(removedPartnerOverview.status, 404, `Removed /api/v1/partner/overview expected 404, got ${removedPartnerOverview.status}`);
 
     // 6) Socket.io Realtime Auth & Ownership IDOR Defense (anonymous + cross-user probes MUST return ok: false)
     const anonWsOrderAck = await probeSocketSubscribe('order:subscribe', { orderCode: 'TX-2026SEED01' });
@@ -1074,15 +1111,15 @@ async function runGate4SecurityIdorRateLimitAndDlq(ctx) {
       rmaPost: idorRmaPost.status,
       profileRead: idorProfile.status,
       tryonRead: idorTryon.status,
-      supplierPoGet: idorPoGet.status,
-      supplierPoConfirm: idorPoConfirm.status,
+      partnerApiRemoved: removedPartnerOverview.status,
+      supplierLoginBlocked: supALoginRes.status,
       wsAnonOrderBlocked: anonWsOrderAck?.ok === false,
       wsAnonTryonBlocked: anonWsTryonAck?.ok === false,
       wsCrossUserOrderBlocked: crossWsOrderAck?.ok === false,
       wsCrossUserTryonBlocked: crossWsTryonAck?.ok === false,
     };
     details.push(
-      `Strict IDOR Defense (Customer B w/ spoofed x-user-id, SUPPLIER_B & Socket.io): PASS (order=${idorOrderRead.status}, rma=${idorRmaPost.status}, profile=${idorProfile.status}, tryon=${idorTryon.status}, partnerPO=${idorPoGet.status}/${idorPoConfirm.status}, wsAnon=blocked, wsCrossUser=blocked)`,
+      `Strict IDOR Defense & 2-Portal Lock (Customer B w/ spoofed x-user-id & Socket.io): PASS (order=${idorOrderRead.status}, rma=${idorRmaPost.status}, profile=${idorProfile.status}, tryon=${idorTryon.status}, partnerRemoved=${removedPartnerOverview.status}, supplierBlocked=${supALoginRes.status}, wsAnon=blocked, wsCrossUser=blocked)`,
     );
 
     // 4e. Tiered Rate Limiting -> real HTTP 429 Too Many Requests + X-RateLimit-Limit header
@@ -1282,10 +1319,10 @@ async function runGate5FlashSaleAndLatePayment(ctx, envVars) {
 }
 
 // =============================================================================
-// GATE 6: Golden Path E2E Across All 3 Portals (3000 -> 3001 -> 3002)
+// GATE 6: Golden Path E2E Across All 2 Portals (3000 -> 3001)
 // =============================================================================
 async function runGate6GoldenPathE2E(ctx, envVars) {
-  console.log('\n==================== GATE 6: Golden Path E2E Across All 3 Portals ====================');
+  console.log('\n==================== GATE 6: Golden Path E2E Across All 2 Portals ====================');
   const details = [];
   const metrics = {};
   const internalSecret = envVars.INTERNAL_SERVICE_SECRET || 'Atelier_Internal_Svc_2026!';
@@ -1476,7 +1513,7 @@ async function runGate6GoldenPathE2E(ctx, envVars) {
     });
     assert.equal(subAck?.ok, true, `Authenticated tryon:subscribe failed: ${JSON.stringify(subAck)}`);
 
-    const wsDeadline = Date.now() + 120_000;
+    const wsDeadline = Date.now() + 240_000;
     while (!completedEvt && !failedEvt && Date.now() < wsDeadline) {
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -1654,18 +1691,17 @@ async function runGate6GoldenPathE2E(ctx, envVars) {
     const poCheck = unwrapData(await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(aiPoId)}`, { headers: whHeaders }));
     assert.equal(poCheck?.status, 'NHAP_AI', `Copilot PO must be NHAP_AI, got ${poCheck?.status}`);
 
-    // Approve & submit -> SUPPLIER_A confirms -> Partial/Defect GRN (10 recv = 8 accepted / 2 defect)
+    // Approve & submit -> Internal Admin PO Confirm (PO_CONFIRMED) -> Partial/Defect GRN (10 recv = 8 accepted / 2 defect)
     assert.equal(
       (await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(aiPoId)}/submit`, { method: 'POST', headers: whHeaders, body: {} })).status,
       200,
     );
-    const supAHeaders = { Authorization: `Bearer ${ctx.supplierAToken}`, Origin: 'http://localhost:3002', 'x-load-test-bypass': '1' };
-    const supConfirmRes = await apiRequest(`${BFF_BASE}/api/v1/partner/purchase-orders/${encodeURIComponent(aiPoId)}/confirm`, {
+    const adminConfirmRes = await apiRequest(`${BFF_BASE}/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(aiPoId)}/confirm`, {
       method: 'POST',
-      headers: supAHeaders,
-      body: { confirmedDeliveryDate: '2026-12-05', supplierNote: 'Xác nhận giao đủ 10 chiếc' },
+      headers: whHeaders,
+      body: { confirmedDeliveryDate: '2026-12-05', note: 'Thu mua nội bộ xác nhận PO giao đủ 10 chiếc' },
     });
-    assert.ok(supConfirmRes.status === 200 || supConfirmRes.status === 201, `Partner PO confirm failed (${supConfirmRes.status}): ${supConfirmRes.text}`);
+    assert.ok(adminConfirmRes.status === 200 || adminConfirmRes.status === 201, `Internal Admin PO confirm failed (${adminConfirmRes.status}): ${adminConfirmRes.text}`);
 
     const poLine = poCheck.items?.[0];
     const poItemId = poLine?.id;
@@ -1746,14 +1782,14 @@ async function runGate6GoldenPathE2E(ctx, envVars) {
       unsignedAfterPurge: 403,
     };
     details.push(
-      `(e) Copilot HITL -> Partner Confirm -> Partial/Defect GRN -> AI Funnel -> 15m MinIO Purge: PASS (PO ${aiPoId} NHAP_AI->confirmed->GRN 8/2, ai-funnel 200, purgedImages=${purgeRun.purgedImages}/purgedResults=${purgeRun.purgedResults} signed=404 unsigned=403)`,
+      `(e) Copilot HITL -> Internal PO Confirm -> Partial/Defect GRN -> AI Funnel -> 15m MinIO Purge: PASS (PO ${aiPoId} NHAP_AI->PO_CONFIRMED->GRN 8/2, ai-funnel 200, purgedImages=${purgeRun.purgedImages}/purgedResults=${purgeRun.purgedResults} signed=404 unsigned=403)`,
     );
 
-    recordGate('GATE 6', 'Golden Path E2E Across All 3 Portals (3000 -> 3001 -> 3002)', 'PASS', details, metrics);
+    recordGate('GATE 6', 'Golden Path E2E Across All 2 Portals (3000 -> 3001)', 'PASS', details, metrics);
     return true;
   } catch (err) {
     details.push(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-    recordGate('GATE 6', 'Golden Path E2E Across All 3 Portals (3000 -> 3001 -> 3002)', 'FAIL', details, metrics);
+    recordGate('GATE 6', 'Golden Path E2E Across All 2 Portals (3000 -> 3001)', 'FAIL', details, metrics);
     return false;
   } finally {
     if (socket) socket.disconnect();

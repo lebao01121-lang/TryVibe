@@ -17,7 +17,7 @@ import {
   type UserStatus as UserStatusValue,
 } from '@atelier/contracts';
 import { ApiDomainException } from '../common/api-exception';
-import { getDailyTryOnLimitForTier } from '../db/seed';
+import { getDailyTryOnLimitForTier } from '../db/auth-helpers';
 import { DatabaseService } from '../infra/database.service';
 import { AuditService } from './audit.service';
 
@@ -106,6 +106,8 @@ export interface UserCheckoutProfileDto {
   loyaltyTier: LoyaltyTier;
   codTrustScore: number;
   status: string;
+  availableLoyaltyPoints?: number;
+  referralCode?: string | null;
 }
 
 export interface ListCustomersAdminQuery {
@@ -522,8 +524,14 @@ export class CustomerService {
       loyalty_tier: LoyaltyTier;
       cod_trust_score: number;
       status: string;
+      referral_code: string | null;
+      available_points: number | string | null;
     }>(
-      'SELECT id, email, full_name, loyalty_tier, cod_trust_score, status FROM users WHERE id = $1',
+      `SELECT u.id, u.email, u.full_name, u.loyalty_tier, u.cod_trust_score, u.status,
+              u.referral_code, lw.available_points
+       FROM users u
+       LEFT JOIN loyalty_wallets lw ON lw.user_id = u.id
+       WHERE u.id = $1`,
       [userId],
     );
 
@@ -543,6 +551,8 @@ export class CustomerService {
       loyaltyTier: row.loyalty_tier,
       codTrustScore: Number(row.cod_trust_score),
       status: row.status,
+      availableLoyaltyPoints: Math.max(0, Number(row.available_points ?? 0)),
+      referralCode: row.referral_code ?? null,
     };
   }
 

@@ -17,21 +17,30 @@ import {
   GetTryOnDemandSignalsOutputSchema,
   McpToolName,
   McpToolSchemas,
+  Permission,
   Role,
   SearchCatalogAndSizeGuideInputSchema,
   SearchCatalogAndSizeGuideOutputSchema,
   SearchInStockOutfitsInputSchema,
   SearchInStockOutfitsOutputSchema,
   SizeCode,
+  TryOnDemandSignalItemSchema,
+  TryOnDemandSignalsResponseSchema,
   ValidateAndProcessGarmentImageInputSchema,
   ValidateAndProcessGarmentImageOutputSchema,
+  type BiGmroiBand,
   type CalculateVerifiedSizeInput,
   type CalculateVerifiedSizeOutput,
+  type ClearanceOddSizeCandidate,
   type GetOutfitCompatibilityAdviceInput,
   type GroundedCitation,
+  type NhapAiV2AppliedMoqTier,
+  type NhapAiV2ItemRecommendation,
+  type NhapAiV2PricingSource,
   type ProductFitStatsDto,
   type SearchCatalogAndSizeGuideInput,
   type SearchInStockOutfitsInput,
+  type TryOnDemandSignalItem,
 } from '@atelier/contracts';
 import {
   DEFAULT_TIER0_CATALOG_SNAPSHOT,
@@ -50,9 +59,78 @@ import {
 } from '@atelier/ai-harness';
 import { BffHttpError, type BffPassThroughClient } from './bff-client.js';
 import type { McpCopilotConfig } from './config.js';
+import {
+  DEFAULT_MIN_MARGIN_GUARD_PCT,
+  MISSING_SUPPLIER_COST_CONFIG_CODE,
+  buildClearanceOddSizeCandidates,
+  computeTryOnVelocityMultiplier,
+  parseInventoryHealthResponse,
+  parseNhapAiInputsResponse,
+  resolveNhapAiV2Line,
+  type InventoryHealthCandidateInputRow,
+  type NhapAiV2SkuInputRow,
+} from './nhap-ai-v2.js';
 import type { CopilotRagService } from './rag-service.js';
 
 export const CUSTOMER_ORDERS_RMA_TOOL_NAME = 'get_customer_orders_and_rma_status' as const;
+export const SUGGEST_NHAP_AI_TRYON_DEMAND_TOOL_NAME =
+  'suggest_nhap_ai_from_tryon_demand' as const;
+
+export const SuggestNhapAiFromTryOnDemandInputSchema = z.object({
+  limit: z.number().int().min(1).max(50).default(10),
+  minTryonCount: z.number().int().nonnegative().default(1),
+  maxStockQty: z.number().int().nonnegative().optional(),
+  skuCodes: z.array(z.string().trim().min(1)).max(25).optional(),
+  supplierId: z.string().trim().min(1).optional(),
+  warehouseCode: z.string().trim().min(1).default('wh-hanoi-central'),
+  operatorNote: z.string().trim().max(400).optional(),
+});
+export type SuggestNhapAiFromTryOnDemandInput = z.infer<
+  typeof SuggestNhapAiFromTryOnDemandInputSchema
+>;
+
+export const NhapAiReplenishmentLineSchema = z.object({
+  draftCode: z.string().min(1),
+  spuId: z.string().min(1),
+  title: z.string().min(1),
+  skuCode: z.string().min(1),
+  colorName: z.string().min(1),
+  size: z.string().min(1),
+  tryonCount: z.number().int().nonnegative(),
+  stockQty: z.number().int().nonnegative(),
+  demandRatio: z.number().nonnegative(),
+  recommendedQty: z.number().int().nonnegative(),
+  priority: z.string().min(1),
+  rationale: z.string().min(1),
+});
+
+export const SuggestNhapAiFromTryOnDemandOutputSchema = z.object({
+  proposalId: z.string().min(1),
+  draftPrefix: z.literal('NHAP_AI'),
+  status: z.literal('NHAP_AI'),
+  requiresHumanApproval: z.literal(true),
+  createdByActorType: z.literal('AI_COPILOT'),
+  supplierId: z.string().min(1),
+  warehouseCode: z.string().min(1),
+  generatedAt: z.string().min(1),
+  sourceMode: z.enum(['live-ai-tryon', 'offline-fallback']),
+  totalRecommendedUnits: z.number().int().nonnegative(),
+  signals: z.array(TryOnDemandSignalItemSchema),
+  proposals: z.array(NhapAiReplenishmentLineSchema),
+  approveEndpoint: z.string().min(1),
+  summary: z.string().min(1),
+  citations: z.array(
+    z.object({
+      sourceId: z.string().min(1),
+      title: z.string().min(1),
+      snippet: z.string().min(1),
+      score: z.number().min(0),
+    }),
+  ),
+});
+export type SuggestNhapAiFromTryOnDemandOutput = z.infer<
+  typeof SuggestNhapAiFromTryOnDemandOutputSchema
+>;
 
 export const GetCustomerOrdersRmaInputSchema = z.object({
   orderCode: z.string().trim().min(1).max(64).optional(),
@@ -171,12 +249,28 @@ export interface LiveDemandSignalEntry {
   skuCode: string;
   size: string;
   tryOnSessions: number;
+  tryonCount7d?: number;
   addToCartCount: number;
   purchaseCount: number;
   currentAvailableQty: number;
   safetyThreshold: number;
   tryOnToCartRate: number;
   tryOnToCartRatePct: number;
+  tryonToOrderRatePct?: number;
+  tryonVelocityMultiplier?: number;
+  unmetDemandCount?: number;
+  ropUnits?: number;
+  doiDays?: number | null;
+  strPct?: number;
+  gmroi?: number;
+  gmroiBand?: BiGmroiBand;
+  capitalPriority?: boolean;
+  leadTimeDays?: number;
+  moq?: number;
+  supplierSlaTier?: 'A' | 'B' | 'C' | 'D' | null;
+  supplierOtifPct?: number | null;
+  pricingSource?: NhapAiV2PricingSource;
+  weightedAvgCostVnd?: number;
   stockoutRisk: 'LOW' | 'MEDIUM' | 'HIGH';
   cost_price?: number;
 }
@@ -211,6 +305,7 @@ export interface EnrichedPurchaseOrderResult {
   poId: string;
   draftId: string;
   poNumber: string;
+  modelVersion: 'NHAP_AI_V2';
   status: 'NHAP_AI';
   nguonTao: 'AI_COPILOT';
   createdSource: 'AI_COPILOT';
@@ -218,6 +313,14 @@ export interface EnrichedPurchaseOrderResult {
   requiresHumanApproval: true;
   supplierId: string;
   supplierName?: string;
+  supplierSlaTier?: 'A' | 'B' | 'C' | 'D' | null;
+  supplierOtifPct?: number | null;
+  leadTimeDays?: number;
+  pricingSource?: NhapAiV2PricingSource;
+  appliedMoqTier?: NhapAiV2AppliedMoqTier | null;
+  apBudgetChecked: boolean;
+  apBalanceDueVnd?: number;
+  costDataRedacted: boolean;
   warehouseCode: string;
   expectedDeliveryDate: string;
   totalQuantity: number;
@@ -230,9 +333,35 @@ export interface EnrichedPurchaseOrderResult {
     productName?: string;
     quantity: number;
     orderedQty?: number;
+    recommendedOrderQty?: number;
     cost_price?: number;
     unitCostVnd?: number;
+    appliedUnitCostVnd?: number;
+    weightedAvgCostVnd?: number;
+    lastGrnUnitCostVnd?: number | null;
+    lineCostVnd?: number;
+    gmroi?: number;
+    gmroiBand?: BiGmroiBand;
+    capitalPriority?: boolean;
+    ropUnits?: number;
+    doiDays?: number | null;
+    leadTimeDays?: number;
+    strPct?: number;
+    tryonCount7d?: number;
+    tryonToCartRatePct?: number;
+    tryonToOrderRatePct?: number;
+    tryonVelocityMultiplier?: number;
+    unmetDemandCount?: number;
+    supplierSlaTier?: 'A' | 'B' | 'C' | 'D' | null;
+    supplierOtifPct?: number | null;
+    moq?: number;
+    appliedMoqTier?: NhapAiV2AppliedMoqTier | null;
+    pricingSource?: NhapAiV2PricingSource;
+    apBudgetChecked?: boolean;
+    apBalanceDueVnd?: number;
+    rationaleVi?: string;
   }>;
+  nhapAiV2Items: NhapAiV2ItemRecommendation[];
   rationale: string;
   approveEndpoint: string;
   actionEndpoint: string;
@@ -300,8 +429,16 @@ export interface EnrichedClearanceDraftResult {
   code: string;
   name: string;
   type: 'CLEARANCE_ODD_SIZE';
+  campaignType: 'CLEARANCE_ODD_SIZE';
   status: 'NHAP_AI';
   discountPercent: number;
+  minMarginGuardPct: number;
+  marginGuardRespected: boolean;
+  totalCandidateSkus: number;
+  totalClearanceUnits: number;
+  candidates: ClearanceOddSizeCandidate[];
+  summaryRationaleVi: string;
+  costDataRedacted: boolean;
   targetSizes: string[];
   targetProductIds: string[];
   targetSkuCodes: string[];
@@ -311,42 +448,20 @@ export interface EnrichedClearanceDraftResult {
   sourceMode: 'live-bff' | 'offline-fallback';
 }
 
+export interface EnrichedInventoryHealthResult {
+  periodDays: number;
+  costDataRedacted: boolean;
+  items: InventoryHealthCandidateInputRow[];
+  belowRopCount: number;
+  deadStockCandidateCount: number;
+  rawSummary: Record<string, unknown> | null;
+  generatedAt: string;
+  sourceMode: 'live-bff' | 'offline-fallback';
+}
+
 const FLAGSHIP_PRODUCT_ID = 'abc8d089-785d-4562-89dc-e788ab683f30';
 const FLAGSHIP_SIZE_M_SKU_ID = '86f73860-17cd-4361-87f1-41a47c66aa9a';
 const FLAGSHIP_SIZE_M_SKU_CODE = 'AT-AOBLLI-C1-M';
-
-const DEMO_CATALOG = [
-  {
-    productId: FLAGSHIP_PRODUCT_ID,
-    slug: 'ao-blazer-linen-dang-suong',
-    name: 'Áo Blazer Linen Dáng Suông',
-    fabric: 'Linen hữu cơ châu Âu 240gsm · Dựng vai thủ công',
-    priceVnd: 2_850_000,
-    availableSizes: ['S', 'M', 'L', 'XL'],
-    fitType: 'RELAXED' as const,
-    tryOnEnabled: true,
-  },
-  {
-    productId: '50863e07-0006-47a0-8bc9-4f076498f5c3',
-    slug: 'dam-du-tiec-lua-satin-co-do',
-    name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-    fabric: 'Lụa satin cao cấp · Lót habotai',
-    priceVnd: 3_450_000,
-    availableSizes: ['XS', 'S', 'M'],
-    fitType: 'SLIM' as const,
-    tryOnEnabled: true,
-  },
-  {
-    productId: 'prod_quan_au_linen_ngay_nang',
-    slug: 'quan-au-linen-ong-suong',
-    name: 'Quần Âu Linen Ống Suông',
-    fabric: 'Linen Bỉ 220gsm · Thoáng mát',
-    priceVnd: 1_650_000,
-    availableSizes: ['S', 'M', 'L', 'XL'],
-    fitType: 'REGULAR' as const,
-    tryOnEnabled: true,
-  },
-] as const;
 
 function asArray<T>(raw: unknown, nestedKeys: readonly string[] = ['items', 'data', 'rows']): T[] {
   if (Array.isArray(raw)) {
@@ -370,6 +485,145 @@ function asNumber(value: unknown, fallback = 0): number {
 
 function asString(value: unknown, fallback = ''): string {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : fallback;
+}
+
+const VALID_SIZE_SET = new Set<string>(Object.values(SizeCode));
+
+export interface LiveStorefrontProductRecord extends Tier0CatalogItemSnapshot {
+  thumbnailUrl: string | null;
+  colorName: string | null;
+  variantId: string | null;
+  tryonGarmentCategory: string | null;
+  description: string;
+}
+
+function normalizeFitType(
+  raw: unknown,
+): 'SLIM' | 'REGULAR' | 'RELAXED' | 'OVERSIZE' {
+  const s = asString(raw, 'REGULAR').toUpperCase();
+  if (s === 'SLIM' || s === 'RELAXED' || s === 'OVERSIZE') return s;
+  return 'REGULAR';
+}
+
+function normalizeStretchLevel(
+  raw: unknown,
+): 'NONE' | 'LOW' | 'LIGHT' | 'MEDIUM' | 'HIGH' {
+  const s = asString(raw, 'NONE').toUpperCase();
+  if (s === 'LOW' || s === 'LIGHT' || s === 'MEDIUM' || s === 'HIGH') return s;
+  return 'NONE';
+}
+
+export function parseLiveProductRow(
+  raw: Record<string, unknown>,
+): LiveStorefrontProductRecord | null {
+  const clean = redactStorefrontPayload(raw);
+  const productId = asString(clean.id ?? clean.productId);
+  const slug = asString(clean.slug);
+  const name = asString(clean.name);
+  if (!productId || !slug || !name) {
+    return null;
+  }
+
+  const variants = Array.isArray(clean.variants)
+    ? (clean.variants as Array<Record<string, unknown>>)
+    : [];
+  const primaryVariant = variants[0];
+
+  const inStockSizeSet = new Set<SizeCode>();
+  let minSkuPrice = Number.POSITIVE_INFINITY;
+
+  for (const v of variants) {
+    const skus = Array.isArray(v.skus)
+      ? (v.skus as Array<Record<string, unknown>>)
+      : [];
+    for (const s of skus) {
+      const sizeRaw = asString(s.sizeCode ?? s.size).toUpperCase();
+      const priceCandidate = asNumber(
+        s.salePriceVnd ?? s.basePriceVnd ?? s.priceVnd,
+        0,
+      );
+      if (priceCandidate > 0 && priceCandidate < minSkuPrice) {
+        minSkuPrice = priceCandidate;
+      }
+      if (VALID_SIZE_SET.has(sizeRaw)) {
+        const code = sizeRaw as SizeCode;
+        const availableQty =
+          s.availableQty !== undefined ? asNumber(s.availableQty, 0) : undefined;
+        const isInStock =
+          s.inStock !== undefined
+            ? Boolean(s.inStock)
+            : availableQty !== undefined
+              ? availableQty > 0
+              : true;
+        if (isInStock) {
+          inStockSizeSet.add(code);
+        }
+      }
+    }
+  }
+
+  if (inStockSizeSet.size === 0 && Array.isArray(clean.inStockSizes)) {
+    for (const sz of clean.inStockSizes) {
+      const s = asString(sz).toUpperCase();
+      if (VALID_SIZE_SET.has(s)) {
+        inStockSizeSet.add(s as SizeCode);
+      }
+    }
+  }
+  // Never fabricate in-stock sizes from allSizeSet or hardcoded ['S', 'M', 'L'] when sold out.
+  const finalSizes = Array.from(inStockSizeSet);
+
+  const minPriceVnd =
+    asNumber(clean.minPriceVnd ?? clean.priceVnd, 0) ||
+    (Number.isFinite(minSkuPrice) ? minSkuPrice : 1_890_000);
+
+  const lookbookMainUrl =
+    asString(
+      primaryVariant?.lookbookMainUrl ??
+        clean.lookbookMainUrl ??
+        primaryVariant?.tryonFlatPreviewUrl ??
+        clean.tryonFlatAssetUrl,
+    ) || null;
+  const thumbnailUrl =
+    lookbookMainUrl ??
+    (asString(primaryVariant?.tryonFlatPreviewUrl ?? clean.tryonFlatAssetUrl) ||
+      null);
+
+  const occasionSlugs = Array.isArray(clean.occasionSlugs)
+    ? clean.occasionSlugs.map((s) => String(s)).filter(Boolean)
+    : [];
+  const seasonSlugs = Array.isArray(clean.seasonSlugs)
+    ? clean.seasonSlugs.map((s) => String(s)).filter(Boolean)
+    : [];
+
+  return {
+    productId,
+    slug,
+    name,
+    categorySlug: asString(clean.categorySlug, 'atelier-collection'),
+    fabricComposition: asString(
+      clean.fabricComposition ?? clean.fabric,
+      'Lụa tơ tằm & Linen cao cấp TryVibe',
+    ),
+    stretchLevel: normalizeStretchLevel(clean.stretchLevel),
+    fitType: normalizeFitType(clean.fitType),
+    minPriceVnd,
+    inStockSizes: finalSizes,
+    isTryonEnabled:
+      clean.isTryonEnabled !== undefined ? Boolean(clean.isTryonEnabled) : true,
+    occasionSlugs,
+    seasonSlugs,
+    lookbookMainUrl,
+    thumbnailUrl,
+    colorName: asString(primaryVariant?.colorName) || null,
+    variantId: asString(primaryVariant?.id) || null,
+    tryonGarmentCategory: asString(clean.tryonGarmentCategory) || null,
+    description: asString(clean.description, ''),
+    fitStats:
+      clean.fitStats && typeof clean.fitStats === 'object'
+        ? (clean.fitStats as ProductFitStatsDto)
+        : null,
+  };
 }
 
 function inferSizeFromSkuCode(skuCode: string): string {
@@ -437,6 +691,23 @@ export interface EnrichedVerifiedSizeResult extends CalculateVerifiedSizeOutput 
   sourceMode: 'live-bff' | 'offline-fallback';
 }
 
+export type PartnerReadOnlyTopic =
+  | 'OVERVIEW'
+  | 'PO'
+  | 'RFQ'
+  | 'ASN'
+  | 'GRN'
+  | 'PAYABLES'
+  | 'SLA';
+
+export interface PartnerReadOnlySummaryResult {
+  supplierId: string;
+  topic: PartnerReadOnlyTopic;
+  summary: string;
+  data: Record<string, unknown>;
+  sourceMode: 'live-bff' | 'offline-fallback';
+}
+
 export interface LiveToolExecutors {
   validateGarmentImage: (
     input: {
@@ -452,17 +723,33 @@ export interface LiveToolExecutors {
     input: { periodDays?: number; categorySlug?: string; limit?: number },
     callerRoles: readonly Role[],
   ) => Promise<EnrichedDemandAnalytics>;
+  getInventoryHealth: (
+    input: {
+      warehouseCode?: string;
+      skuId?: string;
+      belowRopOnly?: boolean;
+      deadStockOnly?: boolean;
+      periodDays?: number;
+    },
+    callerRoles: readonly Role[],
+  ) => Promise<EnrichedInventoryHealthResult>;
+  suggestNhapAiFromTryOnDemand: (
+    input: Partial<SuggestNhapAiFromTryOnDemandInput>,
+    callerRoles: readonly Role[],
+  ) => Promise<SuggestNhapAiFromTryOnDemandOutput>;
   createPurchaseOrderDraft: (
     input: {
       supplierId?: string;
       warehouseCode?: string;
       expectedDeliveryDate?: string;
       rationale: string;
+      targetCoverDays?: number;
       items: Array<{
         skuId?: string;
         skuCode: string;
         productName?: string;
-        quantity: number;
+        quantity?: number;
+        useQuantitativeQty?: boolean;
         unitCostVnd?: number;
       }>;
     },
@@ -482,10 +769,12 @@ export interface LiveToolExecutors {
       code?: string;
       name?: string;
       discountPercent?: number;
+      minMarginGuardPct?: number;
       targetProductIds?: string[];
       targetSkuCodes?: string[];
       rationale?: string;
     },
+    callerRoles?: readonly Role[],
   ) => Promise<EnrichedClearanceDraftResult>;
   calculateVerifiedSize: (
     input: CalculateVerifiedSizeInput,
@@ -507,6 +796,10 @@ export interface LiveToolExecutors {
     input: GetCustomerOrdersRmaInput,
     caller: { userId: string; bearerToken: string; roles: readonly Role[] },
   ) => Promise<EnrichedCustomerOrdersRmaResult>;
+  getPartnerReadOnlySummary: (input: {
+    topic: PartnerReadOnlyTopic;
+    supplierId: string;
+  }) => Promise<PartnerReadOnlySummaryResult>;
 }
 
 export function createLiveToolExecutors(
@@ -618,18 +911,34 @@ export function createLiveToolExecutors(
     const periodDays = input.periodDays ?? 14;
     const limit = input.limit ?? 10;
 
-    const [demandRes, stockRes, suppliersRes, productsRes] = await Promise.all([
+    const [demandRes, stockRes, suppliersRes, productsRes, nhapInputsRes] = await Promise.all([
       bffClient.getJson<Record<string, unknown>>(
         `/api/v1/admin/tryon/demand-summary?periodDays=${encodeURIComponent(String(periodDays))}&limit=${encodeURIComponent(String(limit))}`,
+        undefined,
+        4_000,
       ),
-      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200'),
-      bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers'),
+      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200', undefined, 4_000),
+      bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers', undefined, 4_000),
       bffClient
-        .getJson<unknown>('/api/v1/admin/products?pageSize=100')
+        .getJson<unknown>('/api/v1/admin/products?pageSize=100', undefined, 4_000)
+        .catch(() => null),
+      bffClient
+        .getJson<unknown>('/api/v1/admin/bi/nhap-ai-inputs', undefined, 4_000)
         .catch(() => null),
     ]);
 
     throwIfAuthOrClientError(demandRes);
+
+    const nhapRows: NhapAiV2SkuInputRow[] =
+      nhapInputsRes?.ok && nhapInputsRes.data
+        ? parseNhapAiInputsResponse(nhapInputsRes.data)
+        : [];
+    const nhapBySkuId = new Map<string, NhapAiV2SkuInputRow>();
+    const nhapBySkuCode = new Map<string, NhapAiV2SkuInputRow>();
+    for (const nr of nhapRows) {
+      if (nr.skuId) nhapBySkuId.set(nr.skuId, nr);
+      if (nr.skuCode) nhapBySkuCode.set(nr.skuCode.toUpperCase(), nr);
+    }
 
     const demandRows = asArray<Record<string, unknown>>(demandRes.data, [
       'items',
@@ -780,6 +1089,33 @@ export function createLiveToolExecutors(
             : 'LOW';
 
       const rawCost = matchedStock?.costPriceVnd ?? matchedStock?.unitCostVnd ?? matchedStock?.cost_price;
+      const nhapMatch =
+        (skuId ? nhapBySkuId.get(skuId) : undefined) ??
+        nhapBySkuCode.get(skuCode.toUpperCase());
+      const tryonCount7d = asNumber(
+        d.tryonCount7d ?? d.tryon_count_7d ?? nhapMatch?.tryonCount7d,
+        tryOnSessions,
+      );
+      const tryonToOrderRatePct =
+        d.tryonToOrderRatePct !== undefined
+          ? asNumber(d.tryonToOrderRatePct, 0)
+          : tryOnSessions > 0
+            ? Number(((purchaseCount / tryOnSessions) * 100).toFixed(2))
+            : 0;
+      const unmetDemandCount = asNumber(
+        d.unmetDemandCount ?? d.unmet_demand_count ?? nhapMatch?.unmetDemandCount,
+        0,
+      );
+      const tryonVelocityMultiplier =
+        d.tryonVelocityMultiplier !== undefined
+          ? asNumber(d.tryonVelocityMultiplier, 1)
+          : computeTryOnVelocityMultiplier({
+              tryonCount7d,
+              tryonToCartRatePct: tryOnToCartRatePct,
+              tryonToOrderRatePct,
+              unmetDemandCount,
+            });
+      const preferredSup = nhapMatch?.suppliers[0];
 
       const entry: LiveDemandSignalEntry = {
         productId,
@@ -790,12 +1126,22 @@ export function createLiveToolExecutors(
         skuCode,
         size,
         tryOnSessions,
+        tryonCount7d,
         addToCartCount,
         purchaseCount,
         currentAvailableQty,
         safetyThreshold,
         tryOnToCartRate,
         tryOnToCartRatePct,
+        tryonToOrderRatePct,
+        tryonVelocityMultiplier,
+        unmetDemandCount,
+        ...(nhapMatch?.ropUnits !== undefined ? { ropUnits: nhapMatch.ropUnits } : {}),
+        ...(nhapMatch ? { doiDays: nhapMatch.doiDays, strPct: nhapMatch.strPct, gmroiBand: nhapMatch.gmroiBand, leadTimeDays: nhapMatch.leadTimeDays } : {}),
+        ...(nhapMatch?.capitalPriority !== undefined ? { capitalPriority: nhapMatch.capitalPriority } : {}),
+        ...(preferredSup ? { moq: preferredSup.moq, supplierSlaTier: preferredSup.slaTier ?? null, supplierOtifPct: preferredSup.onTimeInFullPct ?? null } : {}),
+        ...(canSeeCost && nhapMatch?.gmroi !== undefined ? { gmroi: nhapMatch.gmroi } : {}),
+        ...(canSeeCost && nhapMatch?.weightedAvgCostVnd !== undefined ? { weightedAvgCostVnd: nhapMatch.weightedAvgCostVnd } : {}),
         stockoutRisk,
         ...(canSeeCost && rawCost !== undefined ? { cost_price: asNumber(rawCost) } : {}),
       };
@@ -959,33 +1305,220 @@ export function createLiveToolExecutors(
     return redactRestrictedFields(result, callerRoles);
   };
 
+  const getInventoryHealth: LiveToolExecutors['getInventoryHealth'] = async (
+    input,
+    callerRoles,
+  ) => {
+    const canSeeCost = canRolesReadCostFields(callerRoles);
+    const params = new URLSearchParams();
+    if (input.warehouseCode) params.set('warehouseCode', input.warehouseCode);
+    if (input.skuId) params.set('skuId', input.skuId);
+    if (input.belowRopOnly) params.set('belowRopOnly', 'true');
+    if (input.deadStockOnly) params.set('deadStockOnly', 'true');
+    if (input.periodDays) params.set('periodDays', String(input.periodDays));
+    const qs = params.toString();
+
+    const healthRes = await bffClient.getJson<Record<string, unknown>>(
+      `/api/v1/admin/bi/inventory-health${qs ? `?${qs}` : ''}`,
+    );
+    throwIfAuthOrClientError(healthRes);
+
+    const items =
+      healthRes.ok && healthRes.data ? parseInventoryHealthResponse(healthRes.data) : [];
+    const summaryObj =
+      healthRes.ok &&
+      healthRes.data &&
+      typeof healthRes.data === 'object' &&
+      healthRes.data.summary &&
+      typeof healthRes.data.summary === 'object'
+        ? (healthRes.data.summary as Record<string, unknown>)
+        : null;
+
+    const belowRopCount = asNumber(
+      summaryObj?.belowRopCount,
+      items.filter((i) => i.doiDays !== null && i.doiDays <= 7).length,
+    );
+    const deadStockCandidateCount = asNumber(
+      summaryObj?.deadStockCandidateCount,
+      items.filter((i) => i.deadStockClearanceCandidate).length,
+    );
+
+    const result: EnrichedInventoryHealthResult = {
+      periodDays: asNumber(healthRes.data?.periodDays, input.periodDays ?? 30),
+      costDataRedacted: !canSeeCost,
+      items,
+      belowRopCount,
+      deadStockCandidateCount,
+      rawSummary: summaryObj,
+      generatedAt: asString(healthRes.data?.generatedAt, new Date().toISOString()),
+      sourceMode: healthRes.ok ? 'live-bff' : 'offline-fallback',
+    };
+
+    return redactRestrictedFields(result, callerRoles);
+  };
+
   const createPurchaseOrderDraft: LiveToolExecutors['createPurchaseOrderDraft'] = async (
     input,
     callerRoles,
   ) => {
     const canSeeCost = canRolesReadCostFields(callerRoles);
 
-    // Resolve real supplierId & skuIds from live BFF if needed
-    let resolvedSupplierId = input.supplierId?.trim() || '';
-    const stockBySkuCode = new Map<string, Record<string, unknown>>();
+    const explicitSupplierId = input.supplierId?.trim() || '';
+    const requestedSkuCodes = input.items
+      .map((item) => item.skuCode.trim())
+      .filter((code) => code.length > 0);
+    const nhapInputsPath =
+      requestedSkuCodes.length > 0
+        ? `/api/v1/admin/bi/nhap-ai-inputs?skuCodes=${encodeURIComponent(requestedSkuCodes.join(','))}`
+        : '/api/v1/admin/bi/nhap-ai-inputs';
 
-    const needStockLookup = input.items.some((item) => !item.skuId);
-    const [stockRes, suppliersRes] = await Promise.all([
-      needStockLookup
-        ? bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200')
+    const [nhapInputsRes, stockRes, suppliersRes, demandRes] = await Promise.all([
+      bffClient.getJson<unknown>(nhapInputsPath, undefined, 4_000),
+      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200', undefined, 4_000),
+      !explicitSupplierId
+        ? bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers', undefined, 4_000)
         : Promise.resolve(null),
-      !resolvedSupplierId
-        ? bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers')
-        : Promise.resolve(null),
+      bffClient
+        .getJson<Record<string, unknown>>(
+          '/api/v1/admin/tryon/demand-summary?periodDays=14&limit=50',
+          undefined,
+          3_000,
+        )
+        .catch(() => null),
     ]);
 
+    throwIfAuthOrClientError(nhapInputsRes);
+    if (stockRes) throwIfAuthOrClientError(stockRes);
+    if (suppliersRes) throwIfAuthOrClientError(suppliersRes);
+
+    const nhapRows: NhapAiV2SkuInputRow[] =
+      nhapInputsRes.ok && nhapInputsRes.data
+        ? parseNhapAiInputsResponse(nhapInputsRes.data)
+        : [];
+    const nhapBySkuCode = new Map<string, NhapAiV2SkuInputRow>();
+    const nhapBySkuId = new Map<string, NhapAiV2SkuInputRow>();
+    for (const nr of nhapRows) {
+      if (nr.skuCode) nhapBySkuCode.set(nr.skuCode.toUpperCase(), nr);
+      if (nr.skuId) nhapBySkuId.set(nr.skuId, nr);
+    }
+
+    const stockBySkuCode = new Map<string, Record<string, unknown>>();
+    const stockBySkuId = new Map<string, Record<string, unknown>>();
     if (stockRes?.ok) {
       for (const row of asArray<Record<string, unknown>>(stockRes.data, ['items', 'stockLevels'])) {
         const scode = asString(row.skuCode ?? row.sku_code);
+        const sid = asString(row.skuId ?? row.sku_id);
         if (scode) stockBySkuCode.set(scode.toUpperCase(), row);
+        if (sid) stockBySkuId.set(sid, row);
       }
     }
 
+    const tryonBySkuCode = new Map<
+      string,
+      {
+        tryonCount7d?: number;
+        tryonToCartRatePct?: number;
+        tryonToOrderRatePct?: number;
+        tryonVelocityMultiplier?: number;
+        unmetDemandCount?: number;
+      }
+    >();
+    if (demandRes?.ok && demandRes.data) {
+      for (const d of asArray<Record<string, unknown>>(demandRes.data, ['items', 'signals', 'data'])) {
+        const scode = asString(d.skuCode ?? d.sku_code);
+        if (!scode) continue;
+        const sessions = asNumber(d.tryOnSessions ?? d.try_on_sessions, 0);
+        const atc = asNumber(d.addToCartCount ?? d.add_to_cart_count, 0);
+        const purchases = asNumber(d.purchaseCount ?? d.purchase_count, 0);
+        tryonBySkuCode.set(scode.toUpperCase(), {
+          tryonCount7d: asNumber(d.tryonCount7d ?? d.tryon_count_7d, sessions),
+          tryonToCartRatePct:
+            d.tryonToCartRatePct !== undefined || d.tryOnToCartRatePct !== undefined
+              ? asNumber(d.tryonToCartRatePct ?? d.tryOnToCartRatePct, 0)
+              : sessions > 0
+                ? Number(((atc / sessions) * 100).toFixed(2))
+                : 0,
+          tryonToOrderRatePct:
+            d.tryonToOrderRatePct !== undefined
+              ? asNumber(d.tryonToOrderRatePct, 0)
+              : sessions > 0
+                ? Number(((purchases / sessions) * 100).toFixed(2))
+                : 0,
+          tryonVelocityMultiplier:
+            d.tryonVelocityMultiplier !== undefined
+              ? asNumber(d.tryonVelocityMultiplier, 1)
+              : undefined,
+          unmetDemandCount: asNumber(d.unmetDemandCount ?? d.unmet_demand_count, 0),
+        });
+      }
+    }
+
+    const warehouseCode = input.warehouseCode || 'WH_HN_CENTRAL';
+    const maskedCallerRationale = maskPii(input.rationale);
+
+    const resolvedLines = input.items.map((item) => {
+      const upperCode = item.skuCode.trim().toUpperCase();
+      const nhapRow =
+        (item.skuId ? nhapBySkuId.get(item.skuId) : undefined) ??
+        nhapBySkuCode.get(upperCode);
+      const stockRow =
+        (item.skuId ? stockBySkuId.get(item.skuId) : undefined) ??
+        stockBySkuCode.get(upperCode);
+      const tryonSig = tryonBySkuCode.get(upperCode);
+
+      return resolveNhapAiV2Line({
+        skuId:
+          item.skuId ||
+          nhapRow?.skuId ||
+          asString(stockRow?.skuId ?? stockRow?.sku_id) ||
+          FLAGSHIP_SIZE_M_SKU_ID,
+        skuCode: item.skuCode.trim(),
+        productName:
+          item.productName ??
+          nhapRow?.productName ??
+          asString(stockRow?.productName ?? stockRow?.product_name, item.skuCode.trim()),
+        warehouseCode,
+        explicitSupplierId: explicitSupplierId || undefined,
+        explicitQuantity: item.quantity,
+        useQuantitativeQty: item.useQuantitativeQty ?? item.quantity === undefined,
+        explicitUnitCostVnd: item.unitCostVnd,
+        nhapAiRow: nhapRow,
+        stockFallbackRow: stockRow,
+        tryonSignal: tryonSig,
+        canSeeCost,
+        targetCoverDays: input.targetCoverDays,
+      });
+    });
+
+    // ZERO FABRICATED COST INVARIANT:
+    // If ANY SKU lacks supplier_price_tiers, WAC, last GRN cost, base catalog cost, AND explicit caller unitCostVnd ->
+    // return structured MISSING_SUPPLIER_COST_CONFIG error instead of inventing a dummy cost!
+    const missingCostLines = resolvedLines.filter((line) => line.missingCost);
+    if (missingCostLines.length > 0) {
+      const missingSkuList = missingCostLines.map((l) => l.recommendation.skuCode).join(', ');
+      throw new BffHttpError(
+        422,
+        MISSING_SUPPLIER_COST_CONFIG_CODE,
+        `Không thể khởi tạo bản nháp NHAP_AI v2 vì thiếu cấu hình giá Nhà cung cấp (supplier_price_tiers) và chưa có giá vốn WAC/GRN cho SKU: ${missingSkuList}. Vui lòng cấu hình bảng giá Nhà cung cấp (MOQ) trước khi lập PO.`,
+        {
+          errorCode: MISSING_SUPPLIER_COST_CONFIG_CODE,
+          pricingSource: 'MISSING_SUPPLIER_COST',
+          missingSkus: missingCostLines.map((l) => ({
+            skuId: l.recommendation.skuId,
+            skuCode: l.recommendation.skuCode,
+            supplierId: l.recommendation.supplierId,
+            pricingSource: l.recommendation.pricingSource,
+          })),
+          actionRequiredVi:
+            'Vui lòng thiết lập bảng giá Nhà cung cấp theo bậc MOQ (supplier_sku_catalog / supplier_price_tiers) hoặc ghi nhận phiếu nhập kho GRN có giá vốn WAC trước khi lập nháp NHAP_AI v2.',
+        },
+      );
+    }
+
+    let resolvedSupplierId =
+      explicitSupplierId ||
+      resolvedLines.find((l) => Boolean(l.recommendation.supplierId))?.recommendation.supplierId ||
+      '';
     if (!resolvedSupplierId && suppliersRes?.ok) {
       const supList = asArray<Record<string, unknown>>(suppliersRes.data, ['items', 'suppliers']);
       const activeSup = supList.find((s) => s.status !== 'SUSPENDED') ?? supList[0];
@@ -997,31 +1530,26 @@ export function createLiveToolExecutors(
       resolvedSupplierId = config.defaultSupplierId;
     }
 
+    const primaryLine = resolvedLines[0];
+    const leadTimeDays = primaryLine?.recommendation.leadTimeDays ?? 7;
     const expectedDeliveryDate =
       input.expectedDeliveryDate ||
-      new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const warehouseCode = input.warehouseCode || 'WH_HN_CENTRAL';
-    const maskedRationale = maskPii(input.rationale);
+      new Date(Date.now() + leadTimeDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-    const preparedItems = input.items.map((item) => {
-      const stockMatch = stockBySkuCode.get(item.skuCode.toUpperCase());
-      const resolvedSkuId =
-        item.skuId ||
-        asString(stockMatch?.skuId ?? stockMatch?.sku_id) ||
-        FLAGSHIP_SIZE_M_SKU_ID;
-      const unitCostVnd =
-        item.unitCostVnd ??
-        asNumber(stockMatch?.costPriceVnd ?? stockMatch?.unitCostVnd, 850_000);
-      return {
-        skuId: resolvedSkuId,
-        skuCode: item.skuCode,
-        productName:
-          item.productName ??
-          asString(stockMatch?.productName ?? stockMatch?.product_name, item.skuCode),
-        orderedQty: Math.max(1, Math.min(10_000, Math.floor(item.quantity))),
-        unitCostVnd: Math.max(0, Math.floor(unitCostVnd)),
-      };
-    });
+    const explainableRationale =
+      resolvedLines.map((l) => l.recommendation.rationaleVi).join(' | ') || maskedCallerRationale;
+    const bffPoRationale =
+      explainableRationale.length > 595
+        ? `${explainableRationale.slice(0, 592)}...`
+        : explainableRationale;
+
+    const preparedItems = resolvedLines.map((line) => ({
+      skuId: line.recommendation.skuId,
+      skuCode: line.recommendation.skuCode,
+      productName: line.recommendation.productName ?? line.recommendation.skuCode,
+      orderedQty: line.orderedQty,
+      unitCostVnd: line.resolvedUnitCostVnd ?? 0,
+    }));
 
     const bffRes = await bffClient.postJson<Record<string, unknown>>(
       '/api/v1/admin/procurement/purchase-orders/ai-draft',
@@ -1029,7 +1557,7 @@ export function createLiveToolExecutors(
         supplierId: resolvedSupplierId,
         warehouseCode,
         expectedDeliveryDate,
-        rationale: maskedRationale,
+        rationale: bffPoRationale,
         createdSource: 'AI_COPILOT',
         items: preparedItems,
       },
@@ -1048,12 +1576,14 @@ export function createLiveToolExecutors(
 
     const po = bffRes.ok && bffRes.data ? bffRes.data : null;
     const poId = asString(po?.id, `po_nhap_ai_${randomUUID().slice(0, 8)}`);
-    const poNumber = asString(po?.poNumber ?? po?.po_number, `PO-AI-${poId.slice(0, 8).toUpperCase()}`);
-    const totalQuantity =
-      asNumber(
-        po?.totalOrderedQty ?? po?.total_ordered_qty,
-        preparedItems.reduce((sum, i) => sum + i.orderedQty, 0),
-      );
+    const poNumber = asString(
+      po?.poNumber ?? po?.po_number,
+      `PO-AI-${poId.slice(0, 8).toUpperCase()}`,
+    );
+    const totalQuantity = asNumber(
+      po?.totalOrderedQty ?? po?.total_ordered_qty,
+      preparedItems.reduce((sum, i) => sum + i.orderedQty, 0),
+    );
     const totalCostVnd = asNumber(
       po?.totalCostVnd ?? po?.total_amount_vnd,
       preparedItems.reduce((sum, i) => sum + i.orderedQty * i.unitCostVnd, 0),
@@ -1062,16 +1592,100 @@ export function createLiveToolExecutors(
       ? (po.items as Array<Record<string, unknown>>)
       : (preparedItems as unknown as Array<Record<string, unknown>>);
 
+    const resolvedBySkuCode = new Map(
+      resolvedLines.map((l) => [l.recommendation.skuCode.toUpperCase(), l]),
+    );
+    const apBudgetChecked = resolvedLines.every((l) => l.recommendation.apBudgetChecked);
+    const primaryRec = primaryLine?.recommendation;
+
+    const mappedItems = poItemsRaw.map((line, idx) => {
+      const scode = asString(
+        line.skuCode ?? line.sku_code,
+        resolvedLines[idx]?.recommendation.skuCode ?? FLAGSHIP_SIZE_M_SKU_CODE,
+      );
+      const matched = resolvedBySkuCode.get(scode.toUpperCase()) ?? resolvedLines[idx];
+      const rec = matched?.recommendation;
+      const qty = asNumber(
+        line.orderedQty ?? line.ordered_qty ?? line.quantity,
+        matched?.orderedQty ?? 1,
+      );
+      const uCost = asNumber(
+        line.unitCostVnd ?? line.unit_cost_vnd ?? line.cost_price,
+        matched?.resolvedUnitCostVnd ?? 0,
+      );
+      return {
+        skuId: asString(line.skuId ?? line.sku_id, rec?.skuId ?? '') || undefined,
+        skuCode: scode,
+        productName: asString(line.productName ?? line.product_name, rec?.productName ?? '') || undefined,
+        quantity: qty,
+        orderedQty: qty,
+        recommendedOrderQty: rec?.recommendedOrderQty ?? qty,
+        ...(canSeeCost
+          ? {
+              cost_price: uCost,
+              unitCostVnd: uCost,
+              appliedUnitCostVnd: uCost,
+              ...(rec?.weightedAvgCostVnd !== undefined
+                ? { weightedAvgCostVnd: rec.weightedAvgCostVnd }
+                : {}),
+              ...(rec?.lastGrnUnitCostVnd !== undefined
+                ? { lastGrnUnitCostVnd: rec.lastGrnUnitCostVnd }
+                : {}),
+              lineCostVnd: uCost * qty,
+              ...(rec?.gmroi !== undefined ? { gmroi: rec.gmroi } : {}),
+              ...(rec?.apBalanceDueVnd !== undefined
+                ? { apBalanceDueVnd: rec.apBalanceDueVnd }
+                : {}),
+            }
+          : {}),
+        ...(rec
+          ? {
+              gmroiBand: rec.gmroiBand,
+              capitalPriority: rec.capitalPriority,
+              ropUnits: rec.ropUnits,
+              doiDays: rec.doiDays,
+              leadTimeDays: rec.leadTimeDays,
+              strPct: rec.strPct,
+              tryonCount7d: rec.tryonCount7d,
+              tryonToCartRatePct: rec.tryonToCartRatePct,
+              tryonToOrderRatePct: rec.tryonToOrderRatePct,
+              tryonVelocityMultiplier: rec.tryonVelocityMultiplier,
+              unmetDemandCount: rec.unmetDemandCount,
+              supplierSlaTier: rec.supplierSlaTier,
+              supplierOtifPct: rec.supplierOtifPct,
+              moq: rec.moq,
+              appliedMoqTier: rec.appliedMoqTier,
+              pricingSource: rec.pricingSource,
+              apBudgetChecked: rec.apBudgetChecked,
+              rationaleVi: rec.rationaleVi,
+            }
+          : {}),
+      };
+    });
+
     const enforced = enforceHumanInTheLoop({
       draftId: poId,
       poId,
       poNumber,
+      modelVersion: 'NHAP_AI_V2' as const,
       status: 'NHAP_AI' as const,
       createdSource: 'AI_COPILOT' as const,
       createdByActorType: 'AI_COPILOT' as const,
       requiresHumanApproval: true as const,
       supplierId: asString(po?.supplierId ?? po?.supplier_id, resolvedSupplierId),
-      supplierName: asString(po?.supplierName ?? po?.supplier_name) || undefined,
+      supplierName:
+        asString(po?.supplierName ?? po?.supplier_name, primaryRec?.supplierName ?? '') ||
+        undefined,
+      supplierSlaTier: primaryRec?.supplierSlaTier ?? null,
+      supplierOtifPct: primaryRec?.supplierOtifPct ?? null,
+      leadTimeDays,
+      pricingSource: primaryRec?.pricingSource,
+      appliedMoqTier: primaryRec?.appliedMoqTier ?? null,
+      apBudgetChecked,
+      ...(canSeeCost && primaryRec?.apBalanceDueVnd !== undefined
+        ? { apBalanceDueVnd: primaryRec.apBalanceDueVnd }
+        : {}),
+      costDataRedacted: !canSeeCost,
       warehouseCode: asString(po?.warehouseCode ?? po?.warehouse_code, warehouseCode),
       expectedDeliveryDate: asString(
         po?.expectedDeliveryDate ?? po?.expected_delivery_date,
@@ -1080,19 +1694,9 @@ export function createLiveToolExecutors(
       totalQuantity,
       totalOrderedQty: totalQuantity,
       ...(canSeeCost ? { estimatedCostVnd: totalCostVnd, totalCostVnd } : {}),
-      items: poItemsRaw.map((line) => {
-        const qty = asNumber(line.orderedQty ?? line.ordered_qty ?? line.quantity, 10);
-        const uCost = asNumber(line.unitCostVnd ?? line.unit_cost_vnd ?? line.cost_price, 850_000);
-        return {
-          skuId: asString(line.skuId ?? line.sku_id) || undefined,
-          skuCode: asString(line.skuCode ?? line.sku_code, FLAGSHIP_SIZE_M_SKU_CODE),
-          productName: asString(line.productName ?? line.product_name) || undefined,
-          quantity: qty,
-          orderedQty: qty,
-          ...(canSeeCost ? { cost_price: uCost, unitCostVnd: uCost } : {}),
-        };
-      }),
-      rationale: asString(po?.rationale, maskedRationale),
+      items: mappedItems,
+      nhapAiV2Items: resolvedLines.map((l) => l.recommendation),
+      rationale: explainableRationale,
       approveEndpoint: `/api/v1/admin/procurement/purchase-orders/${poId}/submit`,
       actionEndpoint: `/api/v1/admin/procurement/purchase-orders/${poId}/submit`,
       createdAt: asString(po?.createdAt ?? po?.created_at, new Date().toISOString()),
@@ -1103,6 +1707,7 @@ export function createLiveToolExecutors(
       poId: enforced.poId,
       draftId: enforced.draftId,
       poNumber: enforced.poNumber,
+      modelVersion: 'NHAP_AI_V2',
       status: 'NHAP_AI',
       nguonTao: 'AI_COPILOT',
       createdSource: 'AI_COPILOT',
@@ -1110,6 +1715,16 @@ export function createLiveToolExecutors(
       requiresHumanApproval: true,
       supplierId: enforced.supplierId,
       supplierName: enforced.supplierName,
+      supplierSlaTier: enforced.supplierSlaTier,
+      supplierOtifPct: enforced.supplierOtifPct,
+      leadTimeDays: enforced.leadTimeDays,
+      pricingSource: enforced.pricingSource,
+      appliedMoqTier: enforced.appliedMoqTier,
+      apBudgetChecked: enforced.apBudgetChecked,
+      ...(canSeeCost && enforced.apBalanceDueVnd !== undefined
+        ? { apBalanceDueVnd: enforced.apBalanceDueVnd }
+        : {}),
+      costDataRedacted: !canSeeCost,
       warehouseCode: enforced.warehouseCode,
       expectedDeliveryDate: enforced.expectedDeliveryDate,
       totalQuantity: enforced.totalQuantity,
@@ -1121,6 +1736,7 @@ export function createLiveToolExecutors(
           }
         : {}),
       items: enforced.items,
+      nhapAiV2Items: enforced.nhapAiV2Items,
       rationale: enforced.rationale,
       approveEndpoint: enforced.approveEndpoint,
       actionEndpoint: enforced.actionEndpoint,
@@ -1302,27 +1918,119 @@ export function createLiveToolExecutors(
 
   const createClearanceCampaignDraft: LiveToolExecutors['createClearanceCampaignDraft'] = async (
     input,
+    callerRoles = [Role.SUPER_ADMIN],
   ) => {
+    const canSeeCost = canRolesReadCostFields(callerRoles);
+    const minMarginGuardPct = Math.max(
+      0,
+      Math.min(80, Number(input.minMarginGuardPct ?? DEFAULT_MIN_MARGIN_GUARD_PCT)),
+    );
+
+    const [healthRes, productsRes] = await Promise.all([
+      bffClient.getJson<Record<string, unknown>>('/api/v1/admin/bi/inventory-health', undefined, 4_000),
+      bffClient
+        .getJson<unknown>('/api/v1/admin/products?pageSize=100', undefined, 4_000)
+        .catch(() => null),
+    ]);
+    throwIfAuthOrClientError(healthRes);
+
+    const retailPriceBySkuCode = new Map<string, number>();
+    if (productsRes?.ok && productsRes.data) {
+      for (const prod of asArray<Record<string, unknown>>(productsRes.data, ['items', 'products', 'data'])) {
+        const variants = Array.isArray(prod.variants)
+          ? (prod.variants as Array<Record<string, unknown>>)
+          : [];
+        for (const v of variants) {
+          const skus = Array.isArray(v.skus) ? (v.skus as Array<Record<string, unknown>>) : [];
+          for (const s of skus) {
+            const scode = asString(s.skuCode ?? s.sku_code);
+            const price = asNumber(s.salePriceVnd ?? s.basePriceVnd ?? s.priceVnd, 0);
+            if (scode && price > 0) {
+              retailPriceBySkuCode.set(scode.toUpperCase(), price);
+            }
+          }
+        }
+      }
+    }
+
+    const healthRows =
+      healthRes.ok && healthRes.data ? parseInventoryHealthResponse(healthRes.data) : [];
+    const candidates = buildClearanceOddSizeCandidates(healthRows, {
+      targetSkuCodes: input.targetSkuCodes,
+      targetProductIds: input.targetProductIds,
+      requestedDiscountPct: input.discountPercent,
+      minMarginGuardPct,
+      canSeeCost,
+      retailPriceBySkuCode,
+    });
+
     const suffix = randomUUID().slice(0, 6).toUpperCase();
-    const code = input.code ?? `CLEARANCE_AI_${suffix}`;
+    const code = input.code ?? `CLEARANCE_ODD_SIZE_${suffix}`;
     const name =
-      input.name ?? 'Đề xuất Xả hàng Lẻ Size (XS/XL/XXL) — Bản nháp AI';
-    const discountPercent = Math.min(70, Math.max(5, input.discountPercent ?? 15));
+      input.name ?? 'Đề xuất Xả kho Tồn Lâu & Lẻ Size (CLEARANCE_ODD_SIZE) — Bản nháp AI';
+
+    const effectiveDiscountPercent =
+      candidates.length > 0
+        ? Math.min(...candidates.map((c) => c.suggestedMarkdownPct))
+        : Math.min(70, Math.max(5, input.discountPercent ?? 15));
+    const marginGuardRespected =
+      candidates.length > 0 ? candidates.every((c) => c.marginGuardRespected) : true;
+    const resolvedTargetSkuCodes =
+      candidates.length > 0
+        ? candidates.map((c) => c.skuCode)
+        : input.targetSkuCodes && input.targetSkuCodes.length > 0
+          ? input.targetSkuCodes
+          : ['AT-AOBLLI-C1-XL'];
+    const resolvedTargetProductIds =
+      candidates.length > 0
+        ? Array.from(
+            new Set(
+              candidates
+                .map((c) => c.productId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          )
+        : input.targetProductIds && input.targetProductIds.length > 0
+          ? input.targetProductIds
+          : [FLAGSHIP_PRODUCT_ID];
+    const resolvedTargetSizes =
+      candidates.length > 0
+        ? Array.from(new Set(candidates.map((c) => c.sizeCode)))
+        : ['XS', 'XL', 'XXL'];
+    const totalClearanceUnits = candidates.reduce((sum, c) => sum + c.availableQty, 0);
+
+    const summaryRationaleVi =
+      candidates.length > 0
+        ? `Phát hiện ${candidates.length} SKU tồn lâu (>60–90 ngày, STR < 30%) / lẻ size (${totalClearanceUnits} sp). Đề xuất xả kho CLEARANCE_ODD_SIZE giảm ${effectiveDiscountPercent}% tuân thủ sàn bảo vệ biên gộp tối thiểu ${minMarginGuardPct}% (marginGuardRespected=${marginGuardRespected}). ` +
+          candidates
+            .slice(0, 3)
+            .map((c) => c.rationaleVi)
+            .join(' | ')
+        : maskPii(
+            input.rationale ??
+              `Đề xuất xả kho CLEARANCE_ODD_SIZE giảm ${effectiveDiscountPercent}% cho kích cỡ lẻ (${resolvedTargetSizes.join('/')}), bảo vệ biên tối thiểu ${minMarginGuardPct}%, khóa NHAP_AI chờ duyệt + 2FA.`,
+          );
+
+    const bffClearanceRationale =
+      summaryRationaleVi.length > 495
+        ? `${summaryRationaleVi.slice(0, 492)}...`
+        : summaryRationaleVi;
 
     const bffRes = await bffClient.postJson<Record<string, unknown>>(
       '/api/v1/admin/promotions/ai-clearance-draft',
       {
         code,
         name,
+        campaignType: 'CLEARANCE_ODD_SIZE',
+        minMarginGuardPct,
         description:
-          'Chiến dịch xả kho lẻ size do AI Copilot đề xuất, khóa trạng thái NHAP_AI chờ duyệt.',
-        discountPercent,
-        targetProductIds: input.targetProductIds ?? [FLAGSHIP_PRODUCT_ID],
-        targetSkuCodes: input.targetSkuCodes ?? ['AT-AOBLLI-C1-XL'],
-        maxUses: 100,
-        rationale: maskPii(
-          input.rationale ?? 'Tối ưu vòng quay tồn kho cho các kích cỡ lẻ XS/XL/XXL.',
-        ),
+          'Chiến dịch xả kho tồn lâu & lẻ size (CLEARANCE_ODD_SIZE) do AI Copilot đề xuất, khóa trạng thái NHAP_AI chờ Admin + 2FA phê duyệt.',
+        discountPercent: effectiveDiscountPercent,
+        targetProductIds:
+          resolvedTargetProductIds.length > 0 ? resolvedTargetProductIds : [FLAGSHIP_PRODUCT_ID],
+        targetSkuCodes: resolvedTargetSkuCodes,
+        maxUses: Math.max(100, totalClearanceUnits),
+        rationale: bffClearanceRationale,
       },
     );
 
@@ -1334,42 +2042,54 @@ export function createLiveToolExecutors(
       code: asString(promo?.code, code),
       name: asString(promo?.name, name),
       type: 'CLEARANCE_ODD_SIZE' as const,
+      campaignType: 'CLEARANCE_ODD_SIZE' as const,
       status: 'NHAP_AI' as const,
-      discountPercent: asNumber(promo?.discountPercent ?? promo?.discount_value, discountPercent),
-      targetSizes: ['XS', 'XL', 'XXL'],
-      targetProductIds: input.targetProductIds ?? [FLAGSHIP_PRODUCT_ID],
-      targetSkuCodes: input.targetSkuCodes ?? ['AT-AOBLLI-C1-XL'],
+      discountPercent: asNumber(
+        promo?.discountPercent ?? promo?.discount_value,
+        effectiveDiscountPercent,
+      ),
+      minMarginGuardPct,
+      marginGuardRespected,
+      totalCandidateSkus: candidates.length,
+      totalClearanceUnits,
+      candidates,
+      summaryRationaleVi,
+      costDataRedacted: !canSeeCost,
+      targetSizes: resolvedTargetSizes,
+      targetProductIds:
+        resolvedTargetProductIds.length > 0 ? resolvedTargetProductIds : [FLAGSHIP_PRODUCT_ID],
+      targetSkuCodes: resolvedTargetSkuCodes,
       requiresHumanApproval: true as const,
       createdByActorType: 'AI_COPILOT' as const,
       createdAt: asString(promo?.createdAt ?? promo?.created_at, new Date().toISOString()),
     });
 
-    return {
+    const output: EnrichedClearanceDraftResult = {
       promotionId: enforced.promotionId,
       code: enforced.code,
       name: enforced.name,
       type: 'CLEARANCE_ODD_SIZE',
+      campaignType: 'CLEARANCE_ODD_SIZE',
       status: 'NHAP_AI',
       discountPercent: enforced.discountPercent,
+      minMarginGuardPct: enforced.minMarginGuardPct,
+      marginGuardRespected: enforced.marginGuardRespected,
+      totalCandidateSkus: enforced.totalCandidateSkus,
+      totalClearanceUnits: enforced.totalClearanceUnits,
+      candidates: enforced.candidates,
+      summaryRationaleVi: enforced.summaryRationaleVi,
+      costDataRedacted: enforced.costDataRedacted,
       targetSizes: enforced.targetSizes,
       targetProductIds: enforced.targetProductIds,
       targetSkuCodes: enforced.targetSkuCodes,
       requiresHumanApproval: true,
       createdByActorType: 'AI_COPILOT',
       createdAt: enforced.createdAt,
-      sourceMode: bffRes.ok ? 'live-bff' : 'offline-fallback',
+      sourceMode: bffRes.ok || healthRes.ok ? 'live-bff' : 'offline-fallback',
     };
+
+    return redactRestrictedFields(output, callerRoles);
   };
-
-  const VALID_SIZE_SET = new Set<string>(Object.values(SizeCode));
-
-  interface LiveStorefrontProductRecord extends Tier0CatalogItemSnapshot {
-    thumbnailUrl: string | null;
-    colorName: string | null;
-    variantId: string | null;
-    tryonGarmentCategory: string | null;
-    description: string;
-  }
 
   function foldViSearch(text: string): string {
     return text
@@ -1380,22 +2100,6 @@ export function createLiveToolExecutors(
       .replace(/[^a-z0-9\s-]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-  }
-
-  function normalizeFitType(
-    raw: unknown,
-  ): 'SLIM' | 'REGULAR' | 'RELAXED' | 'OVERSIZE' {
-    const s = asString(raw, 'REGULAR').toUpperCase();
-    if (s === 'SLIM' || s === 'RELAXED' || s === 'OVERSIZE') return s;
-    return 'REGULAR';
-  }
-
-  function normalizeStretchLevel(
-    raw: unknown,
-  ): 'NONE' | 'LOW' | 'LIGHT' | 'MEDIUM' | 'HIGH' {
-    const s = asString(raw, 'NONE').toUpperCase();
-    if (s === 'LOW' || s === 'LIGHT' || s === 'MEDIUM' || s === 'HIGH') return s;
-    return 'NONE';
   }
 
   function inferSlotCategory(
@@ -1456,125 +2160,6 @@ export function createLiveToolExecutors(
       variantId: item.variantId,
       tryonGarmentCategory: item.tryonGarmentCategory,
     });
-  }
-
-  function parseLiveProductRow(
-    raw: Record<string, unknown>,
-  ): LiveStorefrontProductRecord | null {
-    const clean = redactStorefrontPayload(raw);
-    const productId = asString(clean.id ?? clean.productId);
-    const slug = asString(clean.slug);
-    const name = asString(clean.name);
-    if (!productId || !slug || !name) {
-      return null;
-    }
-
-    const variants = Array.isArray(clean.variants)
-      ? (clean.variants as Array<Record<string, unknown>>)
-      : [];
-    const primaryVariant = variants[0];
-
-    const inStockSizeSet = new Set<SizeCode>();
-    const allSizeSet = new Set<SizeCode>();
-    let minSkuPrice = Number.POSITIVE_INFINITY;
-
-    for (const v of variants) {
-      const skus = Array.isArray(v.skus)
-        ? (v.skus as Array<Record<string, unknown>>)
-        : [];
-      for (const s of skus) {
-        const sizeRaw = asString(s.sizeCode ?? s.size).toUpperCase();
-        const priceCandidate = asNumber(
-          s.salePriceVnd ?? s.basePriceVnd ?? s.priceVnd,
-          0,
-        );
-        if (priceCandidate > 0 && priceCandidate < minSkuPrice) {
-          minSkuPrice = priceCandidate;
-        }
-        if (VALID_SIZE_SET.has(sizeRaw)) {
-          const code = sizeRaw as SizeCode;
-          allSizeSet.add(code);
-          const availableQty =
-            s.availableQty !== undefined ? asNumber(s.availableQty, 0) : undefined;
-          const isInStock =
-            s.inStock !== undefined
-              ? Boolean(s.inStock)
-              : availableQty !== undefined
-                ? availableQty > 0
-                : true;
-          if (isInStock) {
-            inStockSizeSet.add(code);
-          }
-        }
-      }
-    }
-
-    if (inStockSizeSet.size === 0 && Array.isArray(clean.inStockSizes)) {
-      for (const sz of clean.inStockSizes) {
-        const s = asString(sz).toUpperCase();
-        if (VALID_SIZE_SET.has(s)) {
-          inStockSizeSet.add(s as SizeCode);
-        }
-      }
-    }
-    const finalSizes =
-      inStockSizeSet.size > 0
-        ? Array.from(inStockSizeSet)
-        : allSizeSet.size > 0
-          ? Array.from(allSizeSet)
-          : [SizeCode.S, SizeCode.M, SizeCode.L];
-
-    const minPriceVnd =
-      asNumber(clean.minPriceVnd ?? clean.priceVnd, 0) ||
-      (Number.isFinite(minSkuPrice) ? minSkuPrice : 1_850_000);
-
-    const lookbookMainUrl =
-      asString(
-        primaryVariant?.lookbookMainUrl ??
-          clean.lookbookMainUrl ??
-          primaryVariant?.tryonFlatPreviewUrl ??
-          clean.tryonFlatAssetUrl,
-      ) || null;
-    const thumbnailUrl =
-      lookbookMainUrl ??
-      (asString(primaryVariant?.tryonFlatPreviewUrl ?? clean.tryonFlatAssetUrl) ||
-        null);
-
-    const occasionSlugs = Array.isArray(clean.occasionSlugs)
-      ? clean.occasionSlugs.map((s) => String(s)).filter(Boolean)
-      : [];
-    const seasonSlugs = Array.isArray(clean.seasonSlugs)
-      ? clean.seasonSlugs.map((s) => String(s)).filter(Boolean)
-      : [];
-
-    return {
-      productId,
-      slug,
-      name,
-      categorySlug: asString(clean.categorySlug, 'atelier-collection'),
-      fabricComposition: asString(
-        clean.fabricComposition ?? clean.fabric,
-        'Lụa tơ tằm & Linen cao cấp Atelier',
-      ),
-      stretchLevel: normalizeStretchLevel(clean.stretchLevel),
-      fitType: normalizeFitType(clean.fitType),
-      minPriceVnd,
-      inStockSizes: finalSizes,
-      isTryonEnabled:
-        clean.isTryonEnabled !== undefined ? Boolean(clean.isTryonEnabled) : true,
-      occasionSlugs,
-      seasonSlugs,
-      lookbookMainUrl,
-      thumbnailUrl,
-      colorName: asString(primaryVariant?.colorName) || null,
-      variantId: asString(primaryVariant?.id) || null,
-      tryonGarmentCategory: asString(clean.tryonGarmentCategory) || null,
-      description: asString(clean.description, ''),
-      fitStats:
-        clean.fitStats && typeof clean.fitStats === 'object'
-          ? (clean.fitStats as ProductFitStatsDto)
-          : null,
-    };
   }
 
   function snapshotFallbackCatalog(): LiveStorefrontProductRecord[] {
@@ -1856,7 +2441,7 @@ export function createLiveToolExecutors(
         sizeChartSummary,
         fitAdvice: sizeChartSummary
           ? `Kích cỡ gợi ý là Size ${recommendedSize}. ${sizeChartSummary}`
-          : `Dựa trên thông tin quý khách cung cấp, kích cỡ phù hợp là Size ${recommendedSize}. Các thiết kế lụa tơ tằm và linen hữu cơ tại TryVibe Atelier được dựng rập chuẩn phom Việt.`,
+          : `Dựa trên thông tin quý khách cung cấp, kích cỡ phù hợp là Size ${recommendedSize}. Các thiết kế lụa tơ tằm và linen hữu cơ may sẵn tại TryVibe được chuẩn hóa phom dáng Việt.`,
         citations,
         sourceMode,
       });
@@ -1901,7 +2486,7 @@ export function createLiveToolExecutors(
           ...(input.size ? { recommendedSize: input.size } : {}),
           availableSizes: it.inStockSizes.map((s) => String(s)),
           inStockSizes: it.inStockSizes.map((s) => String(s)),
-          fabric: 'Lụa tơ tằm & Linen Atelier',
+          fabric: 'Lụa tơ tằm & Linen TryVibe',
           fitType: 'REGULAR' as const,
           isTryonEnabled: it.isTryonEnabled,
           lookbookMainUrl: it.lookbookMainUrl,
@@ -1915,7 +2500,7 @@ export function createLiveToolExecutors(
         ? [
             {
               sourceId: 'storefront_live_catalog_inventory',
-              title: 'Kho sản phẩm còn hàng trực tiếp tại TryVibe Atelier',
+              title: 'Kho sản phẩm còn hàng trực tiếp tại TryVibe Fashion Store',
               snippet: `Tìm thấy ${tier0Res.totalMatched} thiết kế còn hàng khớp tiêu chí lọc hiện tại.`,
               score: 1,
             },
@@ -2031,7 +2616,11 @@ export function createLiveToolExecutors(
         ? `/bff/v1/storefront/orders/${encodeURIComponent(input.orderCode)}`
         : `/bff/v1/storefront/orders/me?limit=${encodeURIComponent(String(input.limit ?? 5))}`;
 
-      const bffRes = await bffClient.getStorefrontJson<unknown>(path, undefined, 5_000);
+      const bffRes = await bffClient.getStorefrontJson<unknown>(
+        path,
+        { 'x-portal-scope': 'STOREFRONT' },
+        5_000,
+      );
       if (!bffRes.ok) {
         if (bffRes.status === 401 || bffRes.status === 403) {
           return {
@@ -2095,9 +2684,376 @@ export function createLiveToolExecutors(
       });
     };
 
+  const suggestNhapAiFromTryOnDemand: LiveToolExecutors['suggestNhapAiFromTryOnDemand'] =
+    async (rawInput, _callerRoles) => {
+      const parsedInput = SuggestNhapAiFromTryOnDemandInputSchema.parse(rawInput ?? {});
+      const limit = parsedInput.limit;
+      const supplierId = parsedInput.supplierId ?? config.defaultSupplierId;
+      const warehouseCode = parsedInput.warehouseCode;
+      const nowIso = new Date().toISOString();
+
+      let sourceMode: 'live-ai-tryon' | 'offline-fallback' = 'offline-fallback';
+      let generatedAt = nowIso;
+      let signals: TryOnDemandSignalItem[] = [];
+
+      try {
+        const targetUrl = `${config.aiTryonServiceUrl}/v1/tryon/demand-signals?limit=${encodeURIComponent(String(limit))}`;
+        const response = await fetch(targetUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(config.internalServiceSecret
+              ? { 'x-internal-secret': config.internalServiceSecret }
+              : {}),
+          },
+          signal: AbortSignal.timeout(4_000),
+        });
+
+        if (response.ok) {
+          const json: unknown = await response.json();
+          const candidate =
+            json &&
+            typeof json === 'object' &&
+            !Array.isArray(json) &&
+            (json as Record<string, unknown>).data &&
+            typeof (json as Record<string, unknown>).data === 'object'
+              ? (json as Record<string, unknown>).data
+              : json;
+          const validated = TryOnDemandSignalsResponseSchema.safeParse(candidate);
+          if (validated.success) {
+            sourceMode = 'live-ai-tryon';
+            generatedAt = validated.data.generatedAt;
+            signals = validated.data.signals;
+          }
+        }
+      } catch {
+        // Graceful offline fallback when services/ai-tryon:4009 is offline or unreachable
+      }
+
+      if (sourceMode === 'offline-fallback' && signals.length === 0) {
+        signals = [
+          {
+            spuId: FLAGSHIP_PRODUCT_ID,
+            title: 'Áo Blazer Linen Dáng Suông',
+            skuCode: FLAGSHIP_SIZE_M_SKU_CODE,
+            colorName: 'Kem Ngà',
+            size: 'M',
+            tryonCount: 42,
+            stockQty: 3,
+            demandRatio: 14,
+            recommendedQty: 30,
+            priority: 'CRITICAL',
+            draftCode: 'NHAP_AI-AOBLLI-M',
+          },
+          {
+            spuId: '50863e07-0006-47a0-8bc9-4f076498f5c3',
+            title: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
+            skuCode: 'AT-DAMDT-DO-S',
+            colorName: 'Đỏ Rượu Vang',
+            size: 'S',
+            tryonCount: 29,
+            stockQty: 4,
+            demandRatio: 7.25,
+            recommendedQty: 20,
+            priority: 'HIGH',
+            draftCode: 'NHAP_AI-DAMDT-S',
+          },
+        ];
+      }
+
+      const skuFilterSet = parsedInput.skuCodes
+        ? new Set(parsedInput.skuCodes.map((s) => s.trim().toUpperCase()))
+        : null;
+
+      const filteredSignals = signals
+        .filter((item) => item.tryonCount >= parsedInput.minTryonCount)
+        .filter((item) =>
+          parsedInput.maxStockQty === undefined
+            ? true
+            : item.stockQty <= parsedInput.maxStockQty,
+        )
+        .filter((item) =>
+          skuFilterSet ? skuFilterSet.has(item.skuCode.trim().toUpperCase()) : true,
+        )
+        .slice(0, limit);
+
+      const proposals = filteredSignals.map((sig) => {
+        const normalizedDraftCode = sig.draftCode.startsWith('NHAP_AI')
+          ? sig.draftCode
+          : `NHAP_AI-${sig.skuCode}`;
+        const noteSuffix = parsedInput.operatorNote
+          ? ` · Ghi chú: ${maskPii(parsedInput.operatorNote)}`
+          : '';
+        return {
+          draftCode: normalizedDraftCode,
+          spuId: sig.spuId,
+          title: sig.title,
+          skuCode: sig.skuCode,
+          colorName: sig.colorName,
+          size: sig.size,
+          tryonCount: sig.tryonCount,
+          stockQty: sig.stockQty,
+          demandRatio: sig.demandRatio,
+          recommendedQty: sig.recommendedQty,
+          priority: sig.priority,
+          rationale: `${sig.title} (${sig.colorName} · Size ${sig.size}) ghi nhận ${sig.tryonCount} lượt thử đồ AI nhưng tồn kho chỉ còn ${sig.stockQty} sản phẩm (tỷ lệ cầu/tồn ${sig.demandRatio}x). Đề xuất nhập bổ sung ${sig.recommendedQty} chiếc dưới trạng thái NHAP_AI chờ duyệt${noteSuffix}.`,
+        };
+      });
+
+      const totalRecommendedUnits = proposals.reduce(
+        (sum, line) => sum + line.recommendedQty,
+        0,
+      );
+
+      const citations = await ragService.resolveCitations(
+        'Quy trình đề xuất phiếu nhập hàng NHAP_AI HITL từ tín hiệu thử đồ ảo Try-On',
+        {
+          sourceId: 'rag_doc_nhap_ai_hitl_sop',
+          title: 'SOP Đề xuất nhập hàng NHAP_AI từ Phễu Tín Hiệu Phòng Thử Đồ AI',
+          snippet:
+            'Mọi đề xuất nhập hàng tự động từ tín hiệu Try-On mang tiền tố NHAP_AI và bắt buộc Quản trị viên / Quản lý kho phê duyệt (HITL) trước khi phát hành PO chính thức.',
+          score: 0.041,
+        },
+      );
+
+      const summary =
+        proposals.length > 0
+          ? `Đã tổng hợp ${proposals.length} mã SKU thử đồ cao / tồn kho thấp (${totalRecommendedUnits} sản phẩm đề xuất nhập) từ ${sourceMode === 'live-ai-tryon' ? 'dịch vụ AI Try-On trực tiếp (:4009)' : 'bộ đệm an toàn khi AI Try-On ngoại tuyến'}. Toàn bộ phiếu giữ trạng thái NHAP_AI chờ Quản trị viên phê duyệt (HITL).`
+          : `Hiện chưa có SKU nào khớp ngưỡng lọc thử đồ cao / tồn kho thấp (${sourceMode}). Không tạo dòng đề xuất NHAP_AI dư thừa.`;
+
+      const enforced = enforceHumanInTheLoop({
+        proposalId: `NHAP_AI-${randomUUID().slice(0, 8).toUpperCase()}`,
+        draftPrefix: 'NHAP_AI' as const,
+        status: 'NHAP_AI' as const,
+        requiresHumanApproval: true as const,
+        createdByActorType: 'AI_COPILOT' as const,
+        supplierId,
+        warehouseCode,
+        generatedAt,
+        sourceMode,
+        totalRecommendedUnits,
+        signals: filteredSignals,
+        proposals,
+        approveEndpoint: '/api/v1/admin/procurement/purchase-orders',
+        summary,
+        citations,
+      });
+
+      return enforced;
+    };
+
+  const getPartnerReadOnlySummary: LiveToolExecutors['getPartnerReadOnlySummary'] =
+    async (input) => {
+      const supplierId = input.supplierId.trim();
+      const topic = input.topic;
+
+      const sanitizePartnerRows = (raw: unknown): Record<string, unknown>[] => {
+        const rows = asArray<Record<string, unknown>>(raw, [
+          'items',
+          'purchaseOrders',
+          'rfqs',
+          'asns',
+          'goodsReceipts',
+          'payables',
+          'statements',
+          'signals',
+          'data',
+        ]);
+        return rows
+          .filter((row) => {
+            const st = String(
+              row.status ?? row.poStatus ?? row.draftStatus ?? '',
+            )
+              .trim()
+              .toUpperCase();
+            if (st === 'NHAP_AI') return false;
+            const sid = asString(row.supplierId ?? row.supplier_id);
+            if (sid && sid !== supplierId) return false;
+            return true;
+          })
+          .map((row) => redactRestrictedFields(row, [Role.SUPPLIER]));
+      };
+
+      const fetchReadOnlyPartnerPath = async (
+        path: string,
+      ): Promise<{ ok: boolean; data: unknown }> => {
+        if (!path.startsWith('/api/v1/partner/')) {
+          throw new BffHttpError(
+            403,
+            ErrorCode.FORBIDDEN,
+            'Partner Copilot strictly permits read-only /api/v1/partner/* endpoints.',
+          );
+        }
+        const res = await bffClient.getJson<unknown>(path);
+        throwIfAuthOrClientError(res);
+        return { ok: res.ok, data: res.data };
+      };
+
+      let sourceMode: 'live-bff' | 'offline-fallback' = 'offline-fallback';
+      const data: Record<string, unknown> = { supplierId, topic };
+      const lines: string[] = [];
+
+      if (topic === 'PO') {
+        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/purchase-orders');
+        if (res.ok) {
+          sourceMode = 'live-bff';
+          const items = sanitizePartnerRows(res.data);
+          data.purchaseOrders = items.slice(0, 10);
+          data.total = items.length;
+          lines.push(
+            items.length > 0
+              ? `Nhà cung cấp (${supplierId}) hiện có **${items.length} đơn đặt hàng (PO)** đã được TryVibe duyệt gửi: ${items
+                  .slice(0, 4)
+                  .map(
+                    (po) =>
+                      `${asString(po.poNumber ?? po.po_number ?? po.id, 'PO')} (${asString(po.status, 'SENT')})`,
+                  )
+                  .join('; ')}.`
+              : `Hiện chưa có đơn đặt hàng (PO) đã phát hành nào cho nhà cung cấp ${supplierId}.`,
+          );
+        }
+      } else if (topic === 'RFQ') {
+        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/rfqs');
+        if (res.ok) {
+          sourceMode = 'live-bff';
+          const items = sanitizePartnerRows(res.data);
+          data.rfqs = items.slice(0, 10);
+          data.total = items.length;
+          lines.push(
+            items.length > 0
+              ? `Hiện có **${items.length} yêu cầu báo giá (RFQ)** được mời tham gia: ${items
+                  .slice(0, 4)
+                  .map(
+                    (r) =>
+                      `${asString(r.rfqCode ?? r.code ?? r.id, 'RFQ')} (${asString(r.status, 'OPEN')})`,
+                  )
+                  .join('; ')}.`
+              : `Hiện chưa có yêu cầu báo giá (RFQ) nào đang mở cho nhà cung cấp ${supplierId}.`,
+          );
+        }
+      } else if (topic === 'ASN') {
+        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/asns');
+        if (res.ok) {
+          sourceMode = 'live-bff';
+          const items = sanitizePartnerRows(res.data);
+          data.asns = items.slice(0, 10);
+          data.total = items.length;
+          lines.push(
+            items.length > 0
+              ? `Hiện có **${items.length} phiếu báo giao hàng (ASN)**: ${items
+                  .slice(0, 4)
+                  .map(
+                    (a) =>
+                      `${asString(a.asnCode ?? a.code ?? a.id, 'ASN')} (${asString(a.status, 'DRAFT')})`,
+                  )
+                  .join('; ')}.`
+              : `Chưa có phiếu báo giao hàng (ASN) nào được ghi nhận cho nhà cung cấp ${supplierId}.`,
+          );
+        }
+      } else if (topic === 'GRN') {
+        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/goods-receipts');
+        if (res.ok) {
+          sourceMode = 'live-bff';
+          const items = sanitizePartnerRows(res.data);
+          data.goodsReceipts = items.slice(0, 10);
+          data.total = items.length;
+          lines.push(
+            items.length > 0
+              ? `Có **${items.length} biên bản nhập kho & QC (GRN)** cho nhà cung cấp ${supplierId}: ${items
+                  .slice(0, 4)
+                  .map(
+                    (g) =>
+                      `${asString(g.grnCode ?? g.code ?? g.id, 'GRN')} (${asString(g.status, 'COMPLETED')})`,
+                  )
+                  .join('; ')}.`
+              : `Chưa có biên bản nhập kho (GRN) nào hoàn tất cho nhà cung cấp ${supplierId}.`,
+          );
+        }
+      } else if (topic === 'PAYABLES') {
+        const [payRes, stmtRes] = await Promise.all([
+          fetchReadOnlyPartnerPath('/api/v1/partner/payables'),
+          fetchReadOnlyPartnerPath('/api/v1/partner/statements'),
+        ]);
+        if (payRes.ok || stmtRes.ok) {
+          sourceMode = 'live-bff';
+          const payables = payRes.ok ? sanitizePartnerRows(payRes.data) : [];
+          const statements = stmtRes.ok ? sanitizePartnerRows(stmtRes.data) : [];
+          data.payables = payables.slice(0, 10);
+          data.statements = statements.slice(0, 10);
+          lines.push(
+            `Công nợ & đối soát của nhà cung cấp (${supplierId}): **${payables.length} lịch thanh toán công nợ** và **${statements.length} bảng đối soát định kỳ**.`,
+          );
+        }
+      } else if (topic === 'SLA') {
+        const [slaRes, demandRes] = await Promise.all([
+          fetchReadOnlyPartnerPath('/api/v1/partner/sla-scorecard'),
+          fetchReadOnlyPartnerPath('/api/v1/partner/seasonal-demand-signals'),
+        ]);
+        if (slaRes.ok || demandRes.ok) {
+          sourceMode = 'live-bff';
+          if (slaRes.ok && slaRes.data) {
+            data.slaScorecard = redactRestrictedFields(slaRes.data, [Role.SUPPLIER]);
+          }
+          if (demandRes.ok) {
+            data.seasonalSignals = sanitizePartnerRows(demandRes.data).slice(0, 6);
+          }
+          lines.push(
+            `Điểm SLA & tín hiệu nhu cầu mùa vụ của nhà cung cấp (${supplierId}) đã được tổng hợp chỉ đọc theo phạm vi hợp đồng của quý đối tác.`,
+          );
+        }
+      } else {
+        const [ovRes, slaRes] = await Promise.all([
+          fetchReadOnlyPartnerPath('/api/v1/partner/overview'),
+          fetchReadOnlyPartnerPath('/api/v1/partner/sla-scorecard'),
+        ]);
+        if (ovRes.ok || slaRes.ok) {
+          sourceMode = 'live-bff';
+          if (ovRes.ok && ovRes.data) {
+            data.overview = redactRestrictedFields(ovRes.data, [Role.SUPPLIER]);
+          }
+          if (slaRes.ok && slaRes.data) {
+            data.slaScorecard = redactRestrictedFields(slaRes.data, [Role.SUPPLIER]);
+          }
+          const ovRec =
+            ovRes.ok && ovRes.data && typeof ovRes.data === 'object'
+              ? (ovRes.data as Record<string, unknown>)
+              : null;
+          const b2b =
+            ovRec?.b2bSummary && typeof ovRec.b2bSummary === 'object'
+              ? (ovRec.b2bSummary as Record<string, unknown>)
+              : null;
+          if (b2b) {
+            lines.push(
+              `Tổng quan Cổng Đối tác (${supplierId}): **${asNumber(b2b.purchaseOrdersAwaitingConfirmation, 0)} PO chờ xác nhận**, **${asNumber(b2b.scheduledGrnDeliveries, 0)} lịch giao GRN**, **${asNumber(b2b.submissionsTotal, 0)} mẫu đề xuất**, tỷ lệ giao hàng đúng hạn SLA đạt **${asNumber(b2b.onTimeFulfillmentSlaPct, 98)}%**.`,
+            );
+          } else {
+            lines.push(
+              `Đã tải dữ liệu tổng quan B2B chỉ đọc cho nhà cung cấp ${supplierId}.`,
+            );
+          }
+        }
+      }
+
+      if (lines.length === 0) {
+        lines.push(
+          `Trợ lý Đối tác B2B (${supplierId}) hoạt động ở chế độ chỉ đọc an toàn cho RFQ, PO đã duyệt, ASN, GRN, Công nợ/Đối soát và Điểm SLA. Hiện kết nối dữ liệu BFF đang ở chế độ dự phòng ngoại tuyến.`,
+        );
+      }
+
+      return {
+        supplierId,
+        topic,
+        summary: lines.join('\n'),
+        data: redactRestrictedFields(data, [Role.SUPPLIER]),
+        sourceMode,
+      };
+    };
+
   return {
     validateGarmentImage,
     getTryOnDemandAnalytics,
+    getInventoryHealth,
+    suggestNhapAiFromTryOnDemand,
     createPurchaseOrderDraft,
     analyzeRefundAndSizing,
     createClearanceCampaignDraft,
@@ -2107,6 +3063,7 @@ export function createLiveToolExecutors(
     searchInStockOutfits,
     getOutfitCompatibilityAdvice,
     getCustomerOrdersAndRmaStatus,
+    getPartnerReadOnlySummary,
   };
 }
 
@@ -2192,6 +3149,35 @@ export function registerAtelierMcpTools(
           summary: analytics.summary,
           citations: analytics.citations,
         };
+      },
+    },
+    { override: true },
+  );
+
+  // --------------------------------------------------------------------------
+  // Admin Stage 4 HITL Tool: suggest_nhap_ai_from_tryon_demand (MUTATING_DRAFT)
+  // --------------------------------------------------------------------------
+  toolRegistry.register(
+    {
+      name: SUGGEST_NHAP_AI_TRYON_DEMAND_TOOL_NAME,
+      description:
+        'Fetch high-tryon / low-stock demand signals from AI Try-On (/v1/tryon/demand-signals) and format an NHAP_AI replenishment proposal locked for Admin HITL approval.',
+      classification: 'MUTATING_DRAFT',
+      scope: 'ADMIN',
+      allowedRoles: [
+        Role.SUPER_ADMIN,
+        Role.WAREHOUSE_MANAGER,
+        Role.CATALOG_AI_OPERATOR,
+      ],
+      requiredPermissions: [
+        Permission.TRYON_SIGNALS_READ,
+        Permission.COPILOT_ACCESS,
+      ],
+      inputSchema: SuggestNhapAiFromTryOnDemandInputSchema,
+      outputSchema: SuggestNhapAiFromTryOnDemandOutputSchema,
+      handler: async (input, ctx) => {
+        const roles = ctx.roles as readonly Role[];
+        return executors.suggestNhapAiFromTryOnDemand(input, roles);
       },
     },
     { override: true },
@@ -2430,7 +3416,6 @@ export function registerAtelierMcpTools(
 
   void bffClient;
   void ragService;
-  void DEMO_CATALOG;
 
   // --------------------------------------------------------------------------
   // Register matching definitions on @modelcontextprotocol/sdk McpServer
@@ -2441,7 +3426,7 @@ export function registerAtelierMcpTools(
   });
 
   const registerSdkTool = (
-    name: McpToolName,
+    name: string,
     description: string,
     shape: Record<string, unknown>,
     scope: 'ADMIN' | 'CUSTOMER',
@@ -2489,6 +3474,12 @@ export function registerAtelierMcpTools(
     McpToolName.GET_TRYON_DEMAND_SIGNALS,
     signalsSchema.description,
     GetTryOnDemandSignalsInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    SUGGEST_NHAP_AI_TRYON_DEMAND_TOOL_NAME,
+    'Fetch high-tryon / low-stock demand signals from AI Try-On (/v1/tryon/demand-signals) and format an NHAP_AI inventory replenishment proposal for Admin HITL approval.',
+    SuggestNhapAiFromTryOnDemandInputSchema.shape,
     'ADMIN',
   );
   registerSdkTool(

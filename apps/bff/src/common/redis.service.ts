@@ -107,6 +107,14 @@ export class BffRedisService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async getStrict(key: string): Promise<string | null> {
+    const ok = await this.client.connect();
+    if (!ok || !this.client.isConnected()) {
+      throw new Error('Redis connection unavailable');
+    }
+    return this.client.get(key);
+  }
+
   async setSafe(key: string, value: string, ttlSeconds?: number): Promise<boolean> {
     try {
       await this.client.set(key, value, ttlSeconds);

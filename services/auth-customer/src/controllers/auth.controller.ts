@@ -40,24 +40,24 @@ import { OAuthService } from '../services/oauth.service';
 
 const FlexibleTwoFactorVerifySchema = z.object({
   method: TwoFactorMethodSchema.optional(),
-  code: z.string().trim().min(4).max(32),
+  code: z.string().trim().min(1).max(32),
 });
 
 const ForgotPasswordRequestSchema = z.object({
   email: z.string().trim().email().max(255),
 });
 
-const ResetPasswordRequestSchema = z
-  .object({
-    email: z.string().trim().email().max(255).optional(),
-    code: z.string().trim().min(4).max(128).optional(),
-    otp: z.string().trim().min(4).max(128).optional(),
-    token: z.string().trim().min(4).max(256).optional(),
-    newPassword: z.string().min(8).max(128),
-  })
-  .refine((data) => Boolean(data.code || data.otp || data.token), {
-    message: 'Vui lòng cung cấp mã xác thực (code) hoặc token khôi phục.',
-  });
+const ResetPasswordRequestSchema = z.object({
+  email: z
+    .string({ required_error: 'Vui lòng cung cấp địa chỉ email tài khoản.' })
+    .trim()
+    .email('Địa chỉ email không hợp lệ.')
+    .max(255),
+  code: z.string().trim().max(128).optional(),
+  otp: z.string().trim().max(128).optional(),
+  token: z.string().trim().max(256).optional(),
+  newPassword: z.string().max(128),
+});
 
 const ChangePasswordRequestSchema = z
   .object({
@@ -95,12 +95,15 @@ export class AuthController {
     @Param('provider') provider: string,
     @Query('portal') portal: string | undefined,
     @Query('returnTo') returnTo: string | undefined,
+    @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
     const { redirectUrl } = await this.oauthService.startOAuth({
       providerRaw: provider,
       portalRaw: portal,
       returnToRaw: returnTo,
+      req,
+      res,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.redirect(HttpStatus.FOUND, redirectUrl);
@@ -123,6 +126,7 @@ export class AuthController {
       error,
       errorDescription,
       req,
+      res,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.redirect(HttpStatus.FOUND, redirectUrl);
@@ -276,7 +280,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async setupTotp(@Req() req: Request): Promise<ApiResponse<TotpSetupResponse>> {
     const authUser = await this.authService.authenticateRequest(req);
-    const data = await this.authService.setupTotp(authUser);
+    const data = await this.authService.setupTotp(authUser, {
+      mfaVerified: authUser.mfaVerified === true,
+    });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,

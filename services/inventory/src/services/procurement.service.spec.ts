@@ -267,8 +267,16 @@ class InMemoryProcurementDb {
       state.suppliers.push(row);
       return { rows: [row] as unknown as T[], rowCount: 1 };
     }
+    if (norm.startsWith('UPDATE suppliers SET defect_rate_pct = $1')) {
+      const s = state.suppliers.find((x) => x.id === params[1]);
+      if (s) {
+        s.defect_rate_pct = Number(params[0]);
+        s.updated_at = now;
+      }
+      return { rows: [], rowCount: s ? 1 : 0 };
+    }
     if (norm.startsWith('UPDATE suppliers SET')) {
-      const s = state.suppliers.find((x) => x.id === params[10]);
+      const s = state.suppliers.find((x) => x.id === params[params.length - 1]);
       if (!s) return { rows: [], rowCount: 0 };
       s.code = String(params[0]);
       s.name = String(params[1]);
@@ -293,6 +301,32 @@ class InMemoryProcurementDb {
     if (norm.startsWith('SELECT id, code, name FROM warehouses WHERE is_active = TRUE')) {
       const rows = state.warehouses.filter((w) => w.is_active).slice(0, 1);
       return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('SELECT available_qty, reserved_qty, committed_qty, damaged_qty FROM stock_levels')) {
+      const rows = state.stockLevels
+        .filter((s) => s.sku_id === params[0] && s.warehouse_id === params[1])
+        .map((s) => ({
+          available_qty: s.available_qty,
+          reserved_qty: 0,
+          committed_qty: 0,
+          damaged_qty: s.damaged_qty,
+        }));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('SELECT COALESCE(SUM(gri.received_qty), 0)::bigint AS total_received')) {
+      const supId = String(params[0]);
+      const supPoIds = new Set(state.purchaseOrders.filter((p) => p.supplier_id === supId).map((p) => p.id));
+      const supGrnIds = new Set(state.goodsReceipts.filter((g) => supPoIds.has(g.po_id)).map((g) => g.id));
+      const items = state.goodsReceiptItems.filter((it) => supGrnIds.has(it.grn_id));
+      return {
+        rows: [
+          {
+            total_received: items.reduce((s, it) => s + it.received_qty, 0),
+            total_rejected: items.reduce((s, it) => s + it.rejected_defect_qty, 0),
+          },
+        ] as unknown as T[],
+        rowCount: 1,
+      };
     }
     if (norm.startsWith('SELECT sku_id, sku_code, product_id FROM stock_levels WHERE sku_id = $1')) {
       const rows = state.stockLevels.filter((s) => s.sku_id === params[0]).slice(0, 1);
@@ -568,8 +602,12 @@ class InMemoryProcurementDb {
       state.ledger.push({
         sku_id: String(params[1]),
         delta_available: Number(params[3]),
-        reason: String(params[5]),
-        reference_id: String(params[6]),
+        reason: String(
+          params.find((p) =>
+            Object.values(InventoryLedgerReason).includes(p as InventoryLedgerReason),
+          ) ?? InventoryLedgerReason.GRN_INBOUND,
+        ),
+        reference_id: String(params[12] ?? params[6] ?? ''),
       });
       return { rows: [], rowCount: 1 };
     }
@@ -767,12 +805,49 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
     const item1 = po.items.find((i) => i.skuId === SKU_1)!;
     const item2 = po.items.find((i) => i.skuId === SKU_2)!;
 
+    // B9 hard lock: GRN MUST fail on unconfirmed PO (CHO_NCC_XAC_NHAN)
+    await expect(
+      service.createGoodsReceipt(
+        {
+          poId: po.id,
+          warehouseCode: 'CENTRAL_WH',
+          freightCostVnd: 0,
+          importDutyVnd: 0,
+          packagingCostVnd: 0,
+          otherLandedCostVnd: 0,
+          items: [
+            {
+              poItemId: item1.id,
+              skuId: SKU_1,
+              receivedQty: 5,
+              acceptedQty: 5,
+              rejectedDefectQty: 0,
+              batchCode: 'BATCH-PRECONFIRM',
+            },
+          ],
+        },
+        { actorId: 'wh-mgr-1', correlationId: 'corr-preconfirm' },
+      ),
+    ).rejects.toMatchObject({ code: ErrorCode.CONFLICT });
+
+    // Supplier confirms PO -> NCC_DA_XAC_NHAN before GRN is allowed
+    await service.confirmPartnerPurchaseOrder(
+      SUP_A_ID,
+      po.id,
+      { confirmedDeliveryDate: '2026-12-06' },
+      { actorId: 'sup-a', correlationId: 'corr-confirm-grn' },
+    );
+
     // Hard validation: acceptedQty + rejectedDefectQty > receivedQty MUST fail
     await expect(
       service.createGoodsReceipt(
         {
           poId: po.id,
           warehouseCode: 'CENTRAL_WH',
+          freightCostVnd: 0,
+          importDutyVnd: 0,
+          packagingCostVnd: 0,
+          otherLandedCostVnd: 0,
           items: [
             {
               poItemId: item1.id,
@@ -796,6 +871,10 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
         poId: po.id,
         warehouseCode: 'CENTRAL_WH',
         note: '3 áo blazer lỗi đường chỉ',
+        freightCostVnd: 0,
+        importDutyVnd: 0,
+        packagingCostVnd: 0,
+        otherLandedCostVnd: 0,
         items: [
           {
             poItemId: item1.id,
@@ -842,6 +921,10 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
       {
         poId: po.id,
         warehouseCode: 'CENTRAL_WH',
+        freightCostVnd: 0,
+        importDutyVnd: 0,
+        packagingCostVnd: 0,
+        otherLandedCostVnd: 0,
         items: [
           {
             poItemId: item1.id,
@@ -940,6 +1023,10 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
         {
           poId: po.id,
           warehouseCode: 'CENTRAL_WH',
+          freightCostVnd: 0,
+          importDutyVnd: 0,
+          packagingCostVnd: 0,
+          otherLandedCostVnd: 0,
           items: [{ poItemId: po.items[0]!.id, skuId: SKU_1, receivedQty: 1, acceptedQty: 1, rejectedDefectQty: 0, batchCode: 'B1' }],
         },
         { correlationId: 'c4' },

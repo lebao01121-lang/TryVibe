@@ -9,8 +9,7 @@
  *
  * Flags:
  *   ./run                 Full 6-step boot + Local Ollama AI + live color logs
- *   ./run --seed          Force re-run `pnpm db:seed` before launch
- *   ./run --reset         Reset volumes / local DBs, rebuild, migrate, seed, run
+ *   ./run --reset         Reset volumes / local DBs & MinIO cleanly (no demo seed), migrate & run
  *   ./run --status        Print live status table for infra + Ollama + ports 3000..4010
  *   ./run --down          Free ports 3000..4010 and run `docker compose down`
  *   ./run --verify        Ensure infra ready, run `pnpm eval:ai` + `pnpm verify:all`
@@ -18,6 +17,7 @@
  *   ./run --docker        Require Docker Desktop strictly (exit 1 if unavailable)
  *   ./run --ollama-docker Start optional `atelier-ollama` Docker profile (`--profile ollama-docker`)
  *   ./run --local         Explicitly use Local Dev Harness (no Docker required)
+ *   ./run --tryon-dev     Lightweight 7-service mode (Storefront + AI Try-On, 16 GB RAM safe)
  *   ./run --dev           Run Next.js & services in hot-reload `dev` mode
  *   ./run --help          Print detailed usage instructions
  */
@@ -35,11 +35,15 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const IS_WIN = process.platform === 'win32';
 const COMPOSE_FILE = path.join(ROOT_DIR, 'infra', 'docker-compose.yml');
-const SEED_MARKER = path.join(ROOT_DIR, '.secrets', '.seeded-v3');
 const PROJECT_DATA_DIR = path.join(ROOT_DIR, '.project-data');
 const PROJECT_STORAGE_DIRS = {
   tmp: path.join(PROJECT_DATA_DIR, 'tmp'),
   uvCache: path.join(PROJECT_DATA_DIR, 'uv-cache'),
+  pipCache: path.join(PROJECT_DATA_DIR, 'pip-cache'),
+  hfHome: path.join(PROJECT_DATA_DIR, 'hf-home'),
+  gradioTemp: path.join(PROJECT_DATA_DIR, 'gradio-tmp'),
+  aiModels: path.join(PROJECT_DATA_DIR, 'ai-models'),
+  torchHome: path.join(PROJECT_DATA_DIR, 'ai-models', 'torch'),
   u2netHome: path.join(PROJECT_DATA_DIR, 'ai-models', 'u2net'),
   u2netModels: path.join(PROJECT_DATA_DIR, 'ai-models', 'u2net', 'models'),
   turboCache: path.join(PROJECT_DATA_DIR, 'turbo-cache'),
@@ -56,6 +60,10 @@ function configureProjectLocalStorageEnv() {
     TMP: PROJECT_STORAGE_DIRS.tmp,
     TMPDIR: PROJECT_STORAGE_DIRS.tmp,
     UV_CACHE_DIR: PROJECT_STORAGE_DIRS.uvCache,
+    PIP_CACHE_DIR: PROJECT_STORAGE_DIRS.pipCache,
+    HF_HOME: PROJECT_STORAGE_DIRS.hfHome,
+    TORCH_HOME: PROJECT_STORAGE_DIRS.torchHome,
+    GRADIO_TEMP_DIR: PROJECT_STORAGE_DIRS.gradioTemp,
     U2NET_HOME: PROJECT_STORAGE_DIRS.u2netHome,
     REMBG_HOME: PROJECT_STORAGE_DIRS.u2netHome,
     TURBO_CACHE_DIR: PROJECT_STORAGE_DIRS.turboCache,
@@ -97,9 +105,11 @@ const DOCKER_PERSISTENT_CONTAINERS = [
 const DOCKER_INIT_CONTAINER = 'atelier-minio-mc';
 
 const MANAGED_APP_PORTS = [
-  3000, 3001, 3002,
-  4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010,
+  3000, 3001,
+  4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010, 4019,
 ];
+
+const TRYON_DEV_PORTS = new Set([3000, 4000, 4001, 4002, 4003, 4005, 4009, 4019]);
 
 const INFRA_PORTS = [
   { name: 'PostgreSQL 16 (pgvector)', port: 5432, dockerOnly: true },
@@ -121,7 +131,6 @@ function parseArgs(argv) {
   const flags = new Set(argv.map((a) => a.trim()).filter(Boolean));
   return {
     help: flags.has('--help') || flags.has('-h'),
-    seed: flags.has('--seed'),
     reset: flags.has('--reset'),
     status: flags.has('--status'),
     down: flags.has('--down'),
@@ -130,7 +139,9 @@ function parseArgs(argv) {
     strictDocker: flags.has('--docker') || flags.has('--strict-docker'),
     ollamaDocker: flags.has('--ollama-docker'),
     forceLocal: flags.has('--local'),
+    tryonDev: flags.has('--tryon-dev'),
     devMode: flags.has('--dev'),
+    prodMode: flags.has('--prod') || flags.has('--production'),
   };
 }
 
@@ -146,32 +157,35 @@ ${ANSI.bold}Cách dùng:${ANSI.reset}
   Windows CMD                    :  ${ANSI.cyan}run [cờ]${ANSI.reset}    hoặc  ${ANSI.cyan}.\\run.cmd [cờ]${ANSI.reset}
 
 ${ANSI.bold}Các cờ hỗ trợ:${ANSI.reset}
-  ${ANSI.green}(không truyền cờ)${ANSI.reset}   Bật trọn gói Hạ tầng + Local Ollama AI + Build packages + Migrate
-                      + Smart Auto-Seed + Toàn bộ 14 ứng dụng/dịch vụ (log màu trực tiếp).
-  ${ANSI.green}--seed${ANSI.reset}              Ép nạp lại dữ liệu mẫu (pnpm db:seed) trước khi mở hệ thống.
-  ${ANSI.green}--reset${ANSI.reset}             Xóa sạch volume/DB cục bộ cũ, dựng lại 10 DB cô lập từ đầu,
-                      migrate, seed lại và khởi chạy.
-  ${ANSI.green}--status${ANSI.reset}            In bảng kiểm tra nhanh trạng thái Docker/Hạ tầng, Ollama & cổng 3000..4010.
-  ${ANSI.green}--down${ANSI.reset}              Giải phóng sạch cổng 3000..4010 và tắt cụm Docker (compose down).
+  ${ANSI.green}(không truyền cờ)${ANSI.reset}   Chế độ Hybrid mặc định: Hạ tầng + Local Ollama AI + 12 Backend chạy bản dist
+                      nhẹ RAM + 2 Giao diện (:3000 & :3001) chạy ${ANSI.cyan}next dev${ANSI.reset} tự động Hot-Reload khi sửa code!
+  ${ANSI.green}--dev${ANSI.reset}               Bật Hot-Reload toàn phần cho cả Backend (tsx watch) lẫn 2 Giao diện (next dev).
+  ${ANSI.green}--prod${ANSI.reset}              Ép chạy chế độ Production tĩnh (next build + next start) cho 2 Giao diện.
+  ${ANSI.green}--reset${ANSI.reset}             Xóa sạch volume/DB cục bộ (.local-pgdata) & object trong .local-minio,
+                      dựng lại 10 DB cô lập sạch (chỉ RBAC + SUPER_ADMIN, không nạp dữ liệu mẫu).
+                      (Để sao lưu trước khi làm sạch toàn bộ, dùng: ${ANSI.cyan}pnpm db:clean-slate${ANSI.reset})
+  ${ANSI.green}--status${ANSI.reset}            In bảng kiểm tra nhanh trạng thái Hạ tầng, Ollama, VTON & 15 cổng 3000..4019.
+  ${ANSI.green}--down${ANSI.reset}              Giải phóng sạch cổng 3000..4019 và tắt cụm Docker (compose down).
   ${ANSI.green}--verify${ANSI.reset}            Đảm bảo hạ tầng sẵn sàng, chạy ${ANSI.cyan}pnpm eval:ai${ANSI.reset} + ${ANSI.cyan}pnpm verify:all${ANSI.reset}.
-  ${ANSI.green}--smoke-test${ANSI.reset}        Chạy trọn Bước 1 -> Bước 6, xác minh 14/14 cổng trả ${ANSI.green}200 OK${ANSI.reset},
+  ${ANSI.green}--smoke-test${ANSI.reset}        Chạy trọn Bước 1 -> Bước 6, xác minh 15/15 cổng trả ${ANSI.green}200 OK${ANSI.reset},
                       in bảng xanh rồi tự động tắt gọn tiến trình (exit 0).
   ${ANSI.green}--docker${ANSI.reset}            Ép bắt buộc Docker Desktop phải đang bật (thoát mã 1 nếu không có).
   ${ANSI.green}--ollama-docker${ANSI.reset}     Chạy thêm container ${ANSI.cyan}atelier-ollama${ANSI.reset} qua ${ANSI.cyan}--profile ollama-docker${ANSI.reset}.
   ${ANSI.green}--local${ANSI.reset}             Chạy chủ động bằng Local Dev Harness (không cần Docker Desktop).
-  ${ANSI.green}--dev${ANSI.reset}               Khởi chạy ở chế độ hot-reload dev (tsx watch / next dev).
+  ${ANSI.green}--tryon-dev${ANSI.reset}         Chế độ tiết kiệm RAM 16 GB: chỉ bật 8 dịch vụ cốt lõi cho Storefront + AI Try-On
+                      (3000, 4000, 4001, 4002, 4003, 4005, 4009, 4019 GPU Worker) + Local Infra Harness.
   ${ANSI.green}--help, -h${ANSI.reset}          Hiển thị hướng dẫn chi tiết này.
 
-${ANSI.bold}Bản đồ 14 Cổng Ứng Dụng:${ANSI.reset}
+${ANSI.bold}Bản đồ 14 Cổng Ứng Dụng (Kiến trúc v9.0 · 2 Portals):${ANSI.reset}
   3000  Storefront (Khách hàng · 3D Rack · Outfit Studio · AI Try-On)
-  3001  Admin Portal (Quản trị nội bộ · MCP Copilot · AI Ops & *.dlq)
-  3002  Partner Portal (Nhà cung cấp B2B khóa cứng supplier_id)
+  3001  Admin Portal (Quản trị nội bộ · Thu mua nội bộ · MCP Copilot · AI Ops & *.dlq)
   4000  Fashion BFF, API Gateway & Socket.io /realtime Hub
   4001  auth-customer       (auth_db)     | 4006  order-rma       (order_db)
   4002  catalog-lookbook    (catalog_db)  | 4007  payment-promo   (payment_db)
   4003  media-pipeline      (media_db)    | 4008  notify-review   (notify_db)
   4004  inventory           (inventory_db)| 4009  ai-tryon Python (tryon_db)
   4005  cart-outfit         (cart_db)     | 4010  mcp-copilot     (rag_vector_db)
+  4019  ai-tryon-worker     (100% Offline CatVTON 4GB GPU Worker trên ổ D:)
 `);
 }
 
@@ -269,6 +283,22 @@ function resolvePythonBin() {
     if (!c.includes(path.sep) || fs.existsSync(c)) return c;
   }
   return candidates[0];
+}
+
+function resolveLocalVtonWorker() {
+  const venvDir = path.join(PROJECT_DATA_DIR, 'vton-worker-venv');
+  const pythonBin = IS_WIN
+    ? path.join(venvDir, 'Scripts', 'python.exe')
+    : path.join(venvDir, 'bin', 'python');
+  const workerDir = path.join(ROOT_DIR, 'services', 'ai-tryon-worker');
+  const appEntry = path.join(workerDir, 'app', 'main.py');
+  return {
+    venvDir,
+    pythonBin,
+    workerDir,
+    exists: fs.existsSync(pythonBin),
+    appExists: fs.existsSync(appEntry),
+  };
 }
 
 function runForeground(cmd, args, opts = {}) {
@@ -562,8 +592,8 @@ async function probeOllamaTags(baseUrl, timeoutMs = 2000) {
 
 async function ensureOllamaReady(envVars, flags, infraMode) {
   const baseUrl = String(envVars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-  const configuredMain = String(envVars.OLLAMA_MAIN_MODEL || 'qwen2.5:7b').trim();
-  const fastModel = String(envVars.OLLAMA_FAST_MODEL || 'qwen2.5:3b').trim();
+  const configuredMain = String(envVars.OLLAMA_MAIN_MODEL || 'qwen3.5:4b').trim();
+  const fastModel = String(envVars.OLLAMA_FAST_MODEL || 'qwen3.5:4b').trim();
   const embedModel = String(envVars.OLLAMA_EMBED_MODEL || 'nomic-embed-text').trim();
   const embedDim = Number.parseInt(String(envVars.OLLAMA_EMBED_DIM || '768'), 10) || 768;
   const totalRamGb = Number((os.totalmem() / 1024 ** 3).toFixed(2));
@@ -691,46 +721,55 @@ ${ANSI.bold}${ANSI.red}=========================================================
 }
 
 // ============================================================================
-// Service Process Definitions (14 processes: 4001..4010, 4000, 3000..3002)
+// Service Process Definitions (14 processes: 4001..4010, 4019, 4000, 3000..3001)
 // ============================================================================
-function buildProcessSpecs(devMode) {
+function buildProcessSpecs(devMode, tryonDev = false, envVars = {}, portalDev = devMode) {
   const pyBin = resolvePythonBin();
+  const localWorker = resolveLocalVtonWorker();
+  const vtonWorkerPort = Number.parseInt(String(envVars.LOCAL_VTON_WORKER_PORT || '4019'), 10) || 4019;
   const pnpmCmd = IS_WIN ? 'cmd.exe' : 'pnpm';
   const pnpmArgs = (...args) => (IS_WIN ? ['/d', '/c', 'pnpm', ...args] : args);
 
-  const nodeSvc = (tag, color, port, filterPkg, distEntry, extraEnv = {}) => ({
-    tag,
-    color,
-    port,
-    healthUrl: `http://127.0.0.1:${port}/health`,
-    readyUrl: `http://127.0.0.1:${port}/ready`,
-    cmd: devMode ? pnpmCmd : process.execPath,
-    args: devMode ? pnpmArgs('--filter', filterPkg, 'dev') : [distEntry],
-    distEntry,
-    cwd: ROOT_DIR,
-    env: extraEnv,
-    kind: 'backend',
-  });
+  const nodeSvc = (tag, color, port, filterPkg, distEntry, extraEnv = {}) => {
+    const workspaceDir = path.dirname(path.dirname(path.join(ROOT_DIR, distEntry)));
+    return {
+      tag,
+      color,
+      port,
+      filterPkg,
+      workspaceDir,
+      healthUrl: `http://127.0.0.1:${port}/health`,
+      readyUrl: `http://127.0.0.1:${port}/ready`,
+      cmd: devMode ? pnpmCmd : process.execPath,
+      args: devMode ? pnpmArgs('--filter', filterPkg, 'dev') : [distEntry],
+      distEntry: devMode ? null : distEntry,
+      cwd: ROOT_DIR,
+      env: extraEnv,
+      kind: 'backend',
+    };
+  };
 
   const portalApp = (tag, color, port, filterPkg, nextDir) => ({
     tag,
     color,
     port,
+    filterPkg,
+    workspaceDir: path.join(ROOT_DIR, nextDir),
     healthUrl: `http://127.0.0.1:${port}/`,
     readyUrl: `http://127.0.0.1:${port}/`,
     cmd: pnpmCmd,
-    args: pnpmArgs('--filter', filterPkg, devMode ? 'dev' : 'start'),
-    nextBuildMarker: path.join(ROOT_DIR, nextDir, '.next', 'BUILD_ID'),
+    args: pnpmArgs('--filter', filterPkg, portalDev ? 'dev' : 'start'),
+    nextBuildMarker: portalDev ? null : path.join(ROOT_DIR, nextDir, '.next', 'BUILD_ID'),
     cwd: ROOT_DIR,
     env: {
       PORT: String(port),
       NEXT_PUBLIC_BFF_URL: 'http://localhost:4000',
-      NODE_ENV: devMode ? 'development' : 'production',
+      NODE_ENV: portalDev ? 'development' : 'production',
     },
     kind: 'portal',
   });
 
-  return [
+  const allSpecs = [
     nodeSvc('AUTH     :4001', ANSI.cyan, 4001, '@atelier/auth-customer', 'services/auth-customer/dist/main.js', { AUTH_SERVICE_PORT: '4001' }),
     nodeSvc('CATALOG  :4002', ANSI.brightCyan, 4002, '@atelier/catalog-lookbook', 'services/catalog-lookbook/dist/main.js', { CATALOG_SERVICE_PORT: '4002' }),
     nodeSvc('MEDIA    :4003', ANSI.blue, 4003, '@atelier/media-pipeline', 'services/media-pipeline/dist/main.js', { MEDIA_SERVICE_PORT: '4003' }),
@@ -743,6 +782,7 @@ function buildProcessSpecs(devMode) {
       tag: 'AI-TRYON :4009',
       color: ANSI.green,
       port: 4009,
+      filterPkg: null,
       healthUrl: 'http://127.0.0.1:4009/health',
       readyUrl: 'http://127.0.0.1:4009/ready',
       cmd: pyBin,
@@ -751,22 +791,205 @@ function buildProcessSpecs(devMode) {
       env: { AI_TRYON_PORT: '4009' },
       kind: 'backend',
     },
+    {
+      tag: `VTON-GPU :${vtonWorkerPort}`,
+      color: ANSI.brightMagenta,
+      port: vtonWorkerPort,
+      filterPkg: null,
+      healthUrl: `http://127.0.0.1:${vtonWorkerPort}/health`,
+      readyUrl: `http://127.0.0.1:${vtonWorkerPort}/health`,
+      cmd: localWorker.pythonBin,
+      args: [
+        '-m',
+        'uvicorn',
+        'app.main:app',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(vtonWorkerPort),
+        '--workers',
+        '1',
+      ],
+      cwd: localWorker.workerDir,
+      env: {
+        LOCAL_VTON_WORKER_HOST: '127.0.0.1',
+        LOCAL_VTON_WORKER_PORT: String(vtonWorkerPort),
+        HF_HUB_OFFLINE: '1',
+        TRANSFORMERS_OFFLINE: '1',
+        DIFFUSERS_OFFLINE: '1',
+        LOCAL_VTON_OFFLINE_ONLY: 'true',
+        TEMP: PROJECT_STORAGE_DIRS.tmp,
+        TMP: PROJECT_STORAGE_DIRS.tmp,
+        TMPDIR: PROJECT_STORAGE_DIRS.tmp,
+        TRYON_TMP_DIR: PROJECT_STORAGE_DIRS.tmp,
+        HF_HOME: PROJECT_STORAGE_DIRS.hfHome,
+        HUGGINGFACE_HUB_CACHE: path.join(PROJECT_STORAGE_DIRS.hfHome, 'hub'),
+        TORCH_HOME: PROJECT_STORAGE_DIRS.torchHome,
+        XDG_CACHE_HOME: path.join(PROJECT_STORAGE_DIRS.aiModels, 'cache'),
+        LOCAL_VTON_MODELS_DIR: envVars.LOCAL_VTON_MODELS_DIR || PROJECT_STORAGE_DIRS.aiModels,
+        LOCAL_VTON_LORA_PATH:
+          envVars.LOCAL_VTON_LORA_PATH ||
+          path.join(PROJECT_STORAGE_DIRS.aiModels, 'tryvibe-vton-lora', 'tryvibe_catvton_lora.safetensors'),
+        LOCAL_VTON_SEGFORMER_ONNX:
+          envVars.LOCAL_VTON_SEGFORMER_ONNX ||
+          path.join(PROJECT_STORAGE_DIRS.aiModels, 'segformer-clothes', 'segformer_b2_clothes.onnx'),
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+      },
+      kind: 'backend',
+      optionalMissing: !(localWorker.exists && localWorker.appExists),
+      missingVenvDir: localWorker.venvDir,
+    },
     nodeSvc('MCP-AI   :4010', ANSI.brightGreen, 4010, '@atelier/mcp-copilot', 'apps/mcp-copilot/dist/main.js', { MCP_COPILOT_PORT: '4010' }),
     nodeSvc('BFF-GW   :4000', ANSI.bold + ANSI.brightYellow, 4000, '@atelier/bff', 'apps/bff/dist/main.js', { BFF_PORT: '4000' }),
     portalApp('STORE    :3000', ANSI.bold + ANSI.cyan, 3000, '@atelier/storefront', 'apps/storefront'),
     portalApp('ADMIN    :3001', ANSI.bold + ANSI.magenta, 3001, '@atelier/admin-portal', 'apps/admin-portal'),
-    portalApp('PARTNER  :3002', ANSI.bold + ANSI.green, 3002, '@atelier/partner-portal', 'apps/partner-portal'),
   ];
+
+  return tryonDev ? allSpecs.filter((s) => TRYON_DEV_PORTS.has(s.port)) : allSpecs;
+}
+
+// ============================================================================
+// Stale Build Detection & Live Video VTON Status Helpers
+// ============================================================================
+function getNewestMtimeMs(targetPath, ignoreDirs = new Set(['node_modules', '.next', 'dist', '.turbo', '__pycache__', '.venv'])) {
+  if (!targetPath || !fs.existsSync(targetPath)) return 0;
+  let newest = 0;
+  let stat;
+  try {
+    stat = fs.statSync(targetPath);
+  } catch {
+    return 0;
+  }
+  if (stat.isFile()) return stat.mtimeMs;
+  if (!stat.isDirectory()) return 0;
+
+  const stack = [targetPath];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (ignoreDirs.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        try {
+          const mt = fs.statSync(full).mtimeMs;
+          if (mt > newest) newest = mt;
+        } catch {
+          // ignore transient files
+        }
+      }
+    }
+  }
+  return newest;
+}
+
+function areSharedPackagesStale() {
+  const pkgRoot = path.join(ROOT_DIR, 'packages');
+  if (!fs.existsSync(pkgRoot)) return false;
+  for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgDir = path.join(pkgRoot, entry.name);
+    const srcDir = path.join(pkgDir, 'src');
+    if (!fs.existsSync(srcDir)) continue;
+    const distDir = path.join(pkgDir, 'dist');
+    if (!fs.existsSync(distDir)) return true;
+    const distMtime = getNewestMtimeMs(distDir, new Set(['node_modules']));
+    const srcMtime = Math.max(
+      getNewestMtimeMs(srcDir),
+      getNewestMtimeMs(path.join(pkgDir, 'package.json')),
+    );
+    if (distMtime <= 0 || srcMtime > distMtime + 500) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getSharedPackagesNewestMtimeMs() {
+  const pkgRoot = path.join(ROOT_DIR, 'packages');
+  if (!fs.existsSync(pkgRoot)) return 0;
+  let newest = 0;
+  for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const distDir = path.join(pkgRoot, entry.name, 'dist');
+    const mt = getNewestMtimeMs(distDir, new Set(['node_modules']));
+    if (mt > newest) newest = mt;
+  }
+  return newest;
+}
+
+function isSpecBuildMissingOrStale(spec, sharedPkgNewestMtime) {
+  const markerPath = spec.nextBuildMarker
+    ? spec.nextBuildMarker
+    : spec.distEntry
+      ? path.join(ROOT_DIR, spec.distEntry)
+      : null;
+  if (!markerPath) return { needsBuild: false, reason: null };
+  if (!fs.existsSync(markerPath)) {
+    return { needsBuild: true, reason: 'missing' };
+  }
+  let builtMtime = 0;
+  try {
+    builtMtime = fs.statSync(markerPath).mtimeMs;
+  } catch {
+    return { needsBuild: true, reason: 'missing' };
+  }
+  if (sharedPkgNewestMtime > builtMtime + 500) {
+    return { needsBuild: true, reason: 'shared-packages-updated' };
+  }
+  if (spec.workspaceDir && fs.existsSync(spec.workspaceDir)) {
+    const srcMtime = getNewestMtimeMs(path.join(spec.workspaceDir, 'src'));
+    const pkgJsonMtime = getNewestMtimeMs(path.join(spec.workspaceDir, 'package.json'));
+    const nextCfgMtime = Math.max(
+      getNewestMtimeMs(path.join(spec.workspaceDir, 'next.config.ts')),
+      getNewestMtimeMs(path.join(spec.workspaceDir, 'next.config.mjs')),
+      getNewestMtimeMs(path.join(spec.workspaceDir, 'next.config.js')),
+    );
+    const newestSource = Math.max(srcMtime, pkgJsonMtime, nextCfgMtime);
+    if (newestSource > builtMtime + 500) {
+      return { needsBuild: true, reason: 'source-updated' };
+    }
+  }
+  return { needsBuild: false, reason: null };
+}
+
+function formatVtonLiveVideoLine(envVars) {
+  const liveProviderPref = String(envVars.TRYON_LIVE_VIDEO_PROVIDER || 'auto').trim().toLowerCase();
+  const hasDecartKey = Boolean(String(envVars.DECART_API_KEY || '').trim());
+  const hasFalKey = Boolean(String(envVars.FAL_KEY || '').trim());
+  const decartModel = String(envVars.DECART_VTON_MODEL || 'lucy-vton-latest').trim();
+  const falRealtimeModel = String(envVars.FAL_REALTIME_VTON_MODEL || 'decart/lucy2-vton/realtime').trim();
+  const remoteUrl = String(envVars.REMOTE_STREAM_VTON_URL || '').trim();
+  const maxSecs = Number.parseInt(String(envVars.TRYON_STREAM_MAX_SECONDS || '40'), 10) || 40;
+
+  if (liveProviderPref === 'fal_lucy' && hasFalKey) {
+    return `${ANSI.green}ONLINE${ANSI.reset} (fal.ai ${falRealtimeModel} WebRTC 25-30 FPS · Cầu dao 0:${String(maxSecs).padStart(2, '0')} · Cần số dư fal.ai/dashboard/billing)`;
+  }
+  if (liveProviderPref !== 'disabled' && liveProviderPref !== 'remote_gpu' && liveProviderPref !== 'fal_lucy' && hasDecartKey) {
+    return `${ANSI.green}ONLINE${ANSI.reset} (Decart ${decartModel} WebRTC 25-30 FPS · Cầu dao 0:${String(maxSecs).padStart(2, '0')} Free-Credit Saver)`;
+  }
+  if (liveProviderPref !== 'disabled' && remoteUrl) {
+    return `${ANSI.green}ONLINE${ANSI.reset} (Self-Hosted Remote GPU WebRTC -> ${remoteUrl} · Cầu dao 0:${String(maxSecs).padStart(2, '0')})`;
+  }
+  return `${ANSI.yellow}STANDBY${ANSI.reset} (Dán DECART_API_KEY hoặc FAL_KEY + TRYON_LIVE_VIDEO_PROVIDER=fal_lucy vào .env · Dự phòng 0₫: RTX 3050 Ti :4019)`;
 }
 
 // ============================================================================
 // Subcommands: --status, --down, --verify
 // ============================================================================
-async function handleStatus() {
+async function handleStatus(flags = {}) {
   const docker = inspectDockerStatus();
   const envVars = { ...loadDotEnv(path.join(ROOT_DIR, '.env')), ...process.env };
   const ollamaUrl = String(envVars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-  const ollamaMain = String(envVars.OLLAMA_MAIN_MODEL || 'qwen2.5:3b').trim();
+  const ollamaMain = String(envVars.OLLAMA_MAIN_MODEL || 'qwen3.5:4b').trim();
   const ollamaEmbed = String(envVars.OLLAMA_EMBED_MODEL || 'nomic-embed-text').trim();
   const ollamaEmbedDim = Number.parseInt(String(envVars.OLLAMA_EMBED_DIM || '768'), 10) || 768;
   const ollamaProbe = await probeOllamaTags(ollamaUrl, 2000);
@@ -803,23 +1026,29 @@ async function handleStatus() {
   console.log(
     `  Ollama Engine (${ollamaUrl} — Main: ${ollamaMain} | Embed: ${ollamaEmbed} ${ollamaEmbedDim}-dim) : ${ollamaBadge}`,
   );
+  console.log(`  Live Video VTON (WebRTC 25-30 FPS) : ${formatVtonLiveVideoLine(envVars)}`);
 
-  console.log(`\n${ANSI.bold}[3] 14 Ứng dụng & Microservices (Cổng 3000..3002 & 4000..4010)${ANSI.reset}`);
-  const specs = buildProcessSpecs(false);
+  const specs = buildProcessSpecs(false, Boolean(flags.tryonDev), envVars);
+  const sectionTitle = flags.tryonDev
+    ? `[3] 8 Dịch vụ Cốt lõi TRYON-DEV (3000, 4000, 4001, 4002, 4003, 4005, 4009, 4019)`
+    : `[3] 14 Ứng dụng & Microservices (Cổng 3000..3001, 4000..4010 & 4019 GPU Worker)`;
+  console.log(`\n${ANSI.bold}${sectionTitle}${ANSI.reset}`);
   for (const s of specs) {
     const res = await probeHttp(s.healthUrl, 1200);
     const badge = res.status === 200
       ? `${ANSI.green}200 OK${ANSI.reset} (${res.latencyMs}ms)`
       : res.status > 0
         ? `${ANSI.yellow}HTTP ${res.status}${ANSI.reset}`
-        : `${ANSI.red}OFFLINE${ANSI.reset}`;
+        : s.optionalMissing
+          ? `${ANSI.yellow}OFFLINE (chưa cài venv ổ D:)${ANSI.reset}`
+          : `${ANSI.red}OFFLINE${ANSI.reset}`;
     console.log(`  [${s.tag}]  ${s.healthUrl.padEnd(32)} -> ${badge}`);
   }
   console.log('');
 }
 
 async function handleDown() {
-  console.log(`\n${ANSI.bold}${ANSI.yellow}[DOWN] Đang dừng toàn bộ ứng dụng & giải phóng cổng 3000..4010...${ANSI.reset}`);
+  console.log(`\n${ANSI.bold}${ANSI.yellow}[DOWN] Đang dừng toàn bộ ứng dụng & giải phóng cổng 3000..4010 & 4019...${ANSI.reset}`);
   const appKilled = freePorts(MANAGED_APP_PORTS);
   const localInfraKilled = freePorts([6379, 7700, 9000, 1025, 8025, 15672]);
   cleanStalePgliteLocks();
@@ -865,49 +1094,56 @@ async function handleVerify(flags) {
 // ============================================================================
 // Dashboard Banner (Step 6)
 // ============================================================================
-function printDashboard(infraMode, probeResults, seededThisRun, ollamaInfo) {
+function printDashboard(infraMode, probeResults, ollamaInfo, tryonDev = false, envVars = {}) {
   const httpsNote = infraMode === 'DOCKER_COMPOSE'
     ? 'HTTPS Nginx sẵn sàng'
     : 'HTTP cục bộ (HTTPS qua Nginx khi chạy Docker)';
-  const ollamaStatusText = ollamaInfo?.reachable
-    ? `${ANSI.green}ONLINE${ANSI.reset} (${ollamaInfo.installedModels.length} model(s) · 0₫ Offline Privacy)`
-    : `${ANSI.yellow}OFFLINE${ANSI.reset} (RuleBasedMcpOrchestrator dự phòng)`;
+  const totalCount = probeResults.length;
+  const modeSuffix = tryonDev
+    ? `TRYON-DEV TIẾT KIỆM RAM (${totalCount}/${totalCount} · 200 OK)`
+    : `SẴN SÀNG ${totalCount}/${totalCount} (200 OK)`;
+  const ollamaStatusText = tryonDev
+    ? `${ANSI.cyan}SKIPPED (--tryon-dev tiết kiệm RAM 16 GB)${ANSI.reset}`
+    : ollamaInfo?.reachable
+      ? `${ANSI.green}ONLINE${ANSI.reset} (${ollamaInfo.installedModels.length} model(s) · 0₫ Offline Privacy)`
+      : `${ANSI.yellow}OFFLINE${ANSI.reset} (RuleBasedMcpOrchestrator dự phòng)`;
   const ollamaLine = ollamaInfo
     ? `Ollama Engine (${ollamaInfo.baseUrl} — Main: ${ollamaInfo.activeMainModel} | Embed: ${ollamaInfo.activeEmbedModel} ${ollamaInfo.embedDim}-dim) : ${ollamaStatusText}`
     : `Ollama Engine (http://127.0.0.1:11434) : ${ollamaStatusText}`;
+  const liveVideoLine = formatVtonLiveVideoLine(envVars);
+  const superAdminEmail = String(envVars.ADMIN_BOOTSTRAP_EMAIL || 'lebao01121@gmail.com').trim();
 
   console.log(`
 ${ANSI.bold}${ANSI.brightGreen}================================================================================${ANSI.reset}
-${ANSI.bold}${ANSI.brightGreen}  TRYVIBE · FASHION ATELIER AI PLATFORM (v3.1) — SẴN SÀNG 14/14 (200 OK)${ANSI.reset}
+${ANSI.bold}${ANSI.brightGreen}  TRYVIBE · FASHION ATELIER AI PLATFORM (v3.1) — ${modeSuffix}${ANSI.reset}
 ${ANSI.bold}${ANSI.brightGreen}================================================================================${ANSI.reset}
   Chế độ hạ tầng : ${ANSI.bold}${ANSI.yellow}${infraMode}${ANSI.reset}  (${httpsNote})
+  Cache/Temp D:  : ${ANSI.cyan}${PROJECT_DATA_DIR}${ANSI.reset}
   Local AI       : ${ollamaLine}
-  Auto-Seed      : ${seededThisRun ? `${ANSI.green}Đã nạp mới dữ liệu mẫu (20 thiết kế, 6 RBAC, 3 NCC)${ANSI.reset}` : `${ANSI.cyan}Dữ liệu mẫu đã sẵn sàng (.secrets/.seeded-v3)${ANSI.reset}`}
+  Live Video AI  : ${liveVideoLine}
+  Chế độ dữ liệu : ${ANSI.green}100% Dữ liệu thật (RBAC + SUPER_ADMIN bootstrap · 0 dữ liệu mẫu)${ANSI.reset}
 
-${ANSI.bold}  [1] 3 CỔNG GIAO DIỆN TÁCH RỜI VẬT LÝ${ANSI.reset}
-      • Trang chủ Mua sắm & 3D Rack : ${ANSI.cyan}http://localhost:3000${ANSI.reset}  |  ${ANSI.dim}https://localhost${ANSI.reset}
-      • Cổng Quản trị & MCP Copilot : ${ANSI.magenta}http://localhost:3001${ANSI.reset}  |  ${ANSI.dim}https://admin.localhost${ANSI.reset}
-      • Cổng Đối tác B2B (Supplier) : ${ANSI.green}http://localhost:3002${ANSI.reset}  |  ${ANSI.dim}https://partner.localhost${ANSI.reset}
+${ANSI.bold}  [1] CỔNG GIAO DIỆN ĐANG CHẠY${ANSI.reset}
+      • Trang chủ Mua sắm & AI Try-On : ${ANSI.cyan}http://localhost:3000${ANSI.reset}  |  ${ANSI.dim}http://localhost:3000/thu-do-ai${ANSI.reset}${tryonDev ? '' : `
+      • Cổng Quản trị & MCP Copilot   : ${ANSI.magenta}http://localhost:3001${ANSI.reset}  |  ${ANSI.dim}https://admin.localhost${ANSI.reset}`}
 
 ${ANSI.bold}  [2] CÔNG CỤ VẬN HÀNH & GIÁM SÁT${ANSI.reset}
       • BFF Gateway & Socket.io     : ${ANSI.yellow}http://localhost:4000/health${ANSI.reset}
+      • AI Try-On Service (Python)  : ${ANSI.yellow}http://localhost:4009/health${ANSI.reset}
+      • Self-Hosted VTON GPU Worker : ${ANSI.magenta}http://localhost:4019/health${ANSI.reset} (100% Offline · RTX 3050 Ti 4GB)
       • ${ollamaLine}
       • Mailpit Webmail (OTP 2FA)   : ${ANSI.yellow}http://localhost:8025${ANSI.reset}
       • MinIO Object Storage        : ${ANSI.yellow}http://localhost:9001${ANSI.reset}  (API :9000 · atelier_minio / Atelier_Minio2026!)
       • RabbitMQ Management & *.dlq : ${ANSI.yellow}http://localhost:15672${ANSI.reset} (atelier_mq / Atelier_Mq2026!)
 
-${ANSI.bold}  [3] TÀI KHOẢN ĐĂNG NHẬP NHANH — 6 VAI TRÒ RBAC (Mật khẩu: ${ANSI.brightYellow}Atelier@2026!${ANSI.reset}${ANSI.bold})${ANSI.reset}
-      Vai trò              | Email đăng nhập           | 2FA Mailpit | Cổng
-      ---------------------+---------------------------+-------------+-----------------
-      SUPER_ADMIN          | lebao01121@gmail.com      | Bắt buộc    | :3001 Admin
-      CATALOG_AI_OPERATOR  | operator@atelier.local    | Tùy chọn    | :3001 Admin
-      WAREHOUSE_MANAGER    | warehouse@atelier.local   | Bắt buộc    | :3001 Admin
-      ORDER_STAFF          | staff@atelier.local       | Tùy chọn    | :3001 Admin
-      SUPPLIER (A / B / C) | supplier-a@atelier.local  | Bắt buộc    | :3002 Partner
-                           | supplier-b@atelier.local  | Bắt buộc    | :3002 Partner
-      CUSTOMER (A / B)     | customer@atelier.local    | Tùy chọn    | :3000 Storefront
+${ANSI.bold}  [3] TÀI KHOẢN CHÍNH CHỦ HỆ THỐNG (100% Dữ liệu thật · Không nạp dữ liệu mẫu)${ANSI.reset}
+      Vai trò              | Email đăng nhập                | Mật khẩu / 2FA                  | Cổng
+      ---------------------+--------------------------------+---------------------------------+-----------------
+      Quản trị tối cao     | ${superAdminEmail.padEnd(30)} | Cấu hình trong .env (2FA)       | :3001 Admin
+      Khách hàng / NV khác | Đăng ký email thật / IAM / OAuth| Tự thiết lập khi đăng ký        | :3000 / :3001
+      ${ANSI.dim}(Mật khẩu khởi tạo SUPER_ADMIN được cấu hình qua ADMIN_BOOTSTRAP_PASSWORD trong tệp .env)${ANSI.reset}
 
-${ANSI.bold}  [4] KẾT QUẢ KIỂM TRA SỨC KHỎE 14/14 ENDPOINTS${ANSI.reset}`);
+${ANSI.bold}  [4] KẾT QUẢ KIỂM TRA SỨC KHỎE ${totalCount}/${totalCount} ENDPOINTS${ANSI.reset}`);
 
   for (const r of probeResults) {
     console.log(
@@ -929,7 +1165,7 @@ async function main() {
   }
   const projectStorageEnv = configureProjectLocalStorageEnv();
   if (flags.status) {
-    await handleStatus();
+    await handleStatus(flags);
     process.exit(0);
   }
   if (flags.down) {
@@ -941,7 +1177,12 @@ async function main() {
     process.exit(0);
   }
 
-  console.log(`\n${ANSI.bold}${ANSI.brightYellow}>>> TRYVIBE · FASHION ATELIER AI PLATFORM (v3.1) — ONE-COMMAND LAUNCHER <<<${ANSI.reset}`);
+  console.log(
+    `\n${ANSI.bold}${ANSI.brightYellow}>>> TRYVIBE · FASHION ATELIER AI PLATFORM (v3.1) — ${flags.tryonDev ? 'TRYON-DEV LIGHTWEIGHT LAUNCHER (8 DỊCH VỤ + GPU :4019)' : 'ONE-COMMAND LAUNCHER'} <<<${ANSI.reset}`,
+  );
+  logOk(
+    `Cô lập Cache/Temp 100% ổ D: (${PROJECT_DATA_DIR} | TEMP/TMP, UV_CACHE_DIR, PIP_CACHE_DIR, HF_HOME, GRADIO_TEMP_DIR, TURBO_CACHE_DIR)`,
+  );
 
   // --------------------------------------------------------------------------
   // BƯỚC 1: Kiểm tra Môi trường, .env, Chứng chỉ HTTPS & Giải phóng Cổng
@@ -971,9 +1212,11 @@ async function main() {
     printDockerRequiredGuide(docker.installed);
     process.exit(1);
   } else if (docker.installed && !docker.running) {
-    // Docker Desktop IS installed on the machine, but daemon is turned off -> obey Step 1 strictly
-    printDockerRequiredGuide(true);
-    process.exit(1);
+    // Docker Desktop is installed but not opened — auto-fallback cleanly to LOCAL_DEV_HARNESS
+    // so a single `./run` command ALWAYS boots everything out of the box (use `./run --docker` to require Docker).
+    infraMode = 'LOCAL_DEV_HARNESS';
+    logWarn('Docker Desktop đã cài nhưng hiện chưa mở -> tự động chuyển sang INFRA_MODE=LOCAL_DEV_HARNESS (không cần bật Docker).');
+    logInfo('Gợi ý: Mở Docker Desktop hoặc chạy `./run --docker` nếu muốn ép chạy qua Docker Compose.');
   } else {
     // Docker is NOT installed on this host -> honestly report & auto-switch to LOCAL_DEV_HARNESS so `./run` works out of the box!
     infraMode = 'LOCAL_DEV_HARNESS';
@@ -996,9 +1239,13 @@ async function main() {
     logOk('Đã tìm thấy tệp .env');
   }
 
+  const dotEnvVars = loadDotEnv(envPath);
+  const nonEmptyProcessEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([, v]) => v !== undefined && String(v).trim() !== ''),
+  );
   const envVars = {
-    ...loadDotEnv(envPath),
-    ...process.env,
+    ...dotEnvVars,
+    ...nonEmptyProcessEnv,
     ...projectStorageEnv,
     NODE_ENV: 'development',
   };
@@ -1018,13 +1265,13 @@ async function main() {
     logOk('Chứng chỉ HTTPS local đã tồn tại (infra/nginx/certs/atelier.crt).');
   }
 
-  // Clean stale processes occupying 3000..3002 & 4000..4010
+  // Clean stale processes occupying 3000..3001 & 4000..4010
   const killedCount = freePorts(MANAGED_APP_PORTS);
   if (killedCount > 0) {
-    logOk(`Đã giải phóng ${killedCount} tiến trình mồ côi trên các cổng 3000..3002 & 4000..4010.`);
+    logOk(`Đã giải phóng ${killedCount} tiến trình mồ côi trên các cổng 3000..3001 & 4000..4010.`);
     await new Promise((r) => setTimeout(r, 400));
   } else {
-    logOk('Toàn bộ cổng ứng dụng 3000..3002 & 4000..4010 đã sạch (không có EADDRINUSE).');
+    logOk('Toàn bộ cổng ứng dụng 3000..3001 & 4000..4010 đã sạch (không có EADDRINUSE).');
   }
   cleanStalePgliteLocks();
 
@@ -1041,9 +1288,8 @@ async function main() {
       composeBaseArgs.push('--profile', 'ollama-docker');
     }
     if (flags.reset) {
-      logWarn('Cờ --reset: đang xóa sạch volume Docker cũ (docker compose down -v)...');
+      logWarn('Cờ --reset: đang xóa sạch volume Docker cũ (docker compose down -v) — không nạp dữ liệu mẫu...');
       await runForeground('docker', [...composeBaseArgs, 'down', '-v'], { env: envVars });
-      if (fs.existsSync(SEED_MARKER)) fs.rmSync(SEED_MARKER, { force: true });
     }
     const upRes = await runForeground('docker', [...composeBaseArgs, 'up', '-d'], { env: envVars });
     if (!upRes.ok) {
@@ -1058,10 +1304,19 @@ async function main() {
     );
   } else {
     if (flags.reset) {
-      logWarn('Cờ --reset: đang xóa sạch dữ liệu cục bộ .local-pgdata & dấu seed...');
+      logWarn('Cờ --reset: đang xóa sạch dữ liệu cục bộ (.local-pgdata & object trong .local-minio) — không nạp dữ liệu mẫu...');
       const localPgDir = path.join(ROOT_DIR, '.local-pgdata');
+      const localMinioDir = path.join(ROOT_DIR, '.local-minio');
       if (fs.existsSync(localPgDir)) fs.rmSync(localPgDir, { recursive: true, force: true });
-      if (fs.existsSync(SEED_MARKER)) fs.rmSync(SEED_MARKER, { force: true });
+      if (fs.existsSync(localMinioDir)) fs.rmSync(localMinioDir, { recursive: true, force: true });
+      for (const bucket of [
+        envVars.MINIO_BUCKET_PUBLIC || 'atelier-public',
+        envVars.MINIO_BUCKET_GARMENTS || 'atelier-garments',
+        envVars.MINIO_BUCKET_PRIVATE_TRYON || 'atelier-private-tryon',
+        envVars.MINIO_BUCKET_DOCUMENTS || 'atelier-documents',
+      ]) {
+        fs.mkdirSync(path.join(localMinioDir, bucket), { recursive: true });
+      }
     }
     const { startLocalInfraIfNeeded } = await import('./local-infra-dev.mjs');
     localInfraHandle = await startLocalInfraIfNeeded(envVars);
@@ -1069,7 +1324,29 @@ async function main() {
   }
 
   // Ensure Local Ollama Engine & RAM-aware model auto-selection / auto-pull
-  const ollamaInfo = await ensureOllamaReady(envVars, flags, infraMode);
+  // In --tryon-dev mode, skip spawning/pulling Ollama to preserve 16 GB laptop RAM for Storefront + AI Try-On!
+  let ollamaInfo;
+  if (flags.tryonDev) {
+    const baseUrl = String(envVars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    const probe = await probeOllamaTags(baseUrl, 1200);
+    ollamaInfo = {
+      reachable: probe.reachable,
+      baseUrl,
+      activeMainModel: String(envVars.OLLAMA_FAST_MODEL || 'qwen3.5:4b').trim(),
+      activeEmbedModel: String(envVars.OLLAMA_EMBED_MODEL || 'nomic-embed-text').trim(),
+      embedDim: Number.parseInt(String(envVars.OLLAMA_EMBED_DIM || '768'), 10) || 768,
+      installedModels: probe.models,
+      latencyMs: probe.latencyMs,
+      totalRamGb: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+      freeRamGb: Number((os.freemem() / 1024 ** 3).toFixed(2)),
+      spawnedChild: null,
+    };
+    logInfo(
+      `Chế độ --tryon-dev (tiết kiệm RAM 16 GB): bỏ qua tự khởi chạy Ollama/Admin/Partner/MCP (RAM khả dụng ${ollamaInfo.freeRamGb}/${ollamaInfo.totalRamGb} GB).`,
+    );
+  } else {
+    ollamaInfo = await ensureOllamaReady(envVars, flags, infraMode);
+  }
 
   const spawnedChildren = [];
   const earlyFailures = [];
@@ -1114,12 +1391,16 @@ async function main() {
     // ------------------------------------------------------------------------
     logStep(3, 'Kiểm tra phụ thuộc (pnpm / Python uv) & build cụm packages/*');
 
-    if (!fs.existsSync(path.join(ROOT_DIR, 'node_modules'))) {
-      logInfo('Chưa có node_modules -> đang chạy `pnpm install`...');
+    const hasLiveVideoSdks =
+      fs.existsSync(path.join(ROOT_DIR, 'apps', 'bff', 'node_modules', '@decartai', 'sdk')) &&
+      fs.existsSync(path.join(ROOT_DIR, 'apps', 'storefront', 'node_modules', '@decartai', 'sdk')) &&
+      fs.existsSync(path.join(ROOT_DIR, 'apps', 'storefront', 'node_modules', '@fal-ai', 'client'));
+    if (!fs.existsSync(path.join(ROOT_DIR, 'node_modules')) || !hasLiveVideoSdks) {
+      logInfo('Phát hiện thiếu gói phụ thuộc (node_modules / @decartai/sdk / @fal-ai/client) -> đang chạy `pnpm install`...');
       const inst = await runForeground('pnpm', ['install'], { env: envVars });
       if (!inst.ok) throw new Error('pnpm install thất bại');
     } else {
-      logOk('Thư mục node_modules đã sẵn sàng.');
+      logOk('Thư mục node_modules, @decartai/sdk & @fal-ai/client đã sẵn sàng.');
     }
 
     const pyDir = path.join(ROOT_DIR, 'services', 'ai-tryon');
@@ -1136,32 +1417,67 @@ async function main() {
       logOk('Môi trường Python services/ai-tryon/.venv đã sẵn sàng.');
     }
 
-    logInfo('Đang build cụm shared packages (`pnpm --filter "./packages/*" build`)...');
-    const pkgBuild = await runForeground('pnpm', ['--filter', './packages/*', 'build'], { env: envVars });
-    if (!pkgBuild.ok) throw new Error('Build cụm packages/* thất bại');
-    logOk('Đã build xanh @atelier/{contracts,observability,ai-harness,ui-tokens,motion-kit,db-client}.');
+    // Next.js 15 `next build` requires NODE_ENV=production (passing NODE_ENV=development breaks /_error /404 prerendering!)
+    const buildEnv = { ...envVars, NODE_ENV: 'production' };
+    if (areSharedPackagesStale()) {
+      logInfo('Đang build cụm shared packages (`pnpm --filter "./packages/*" build`)...');
+      const pkgBuild = await runForeground('pnpm', ['--filter', './packages/*', 'build'], { env: buildEnv });
+      if (!pkgBuild.ok) throw new Error('Build cụm packages/* thất bại');
+      logOk('Đã build xanh @atelier/{contracts,observability,ai-harness,ui-tokens,motion-kit,db-client}.');
+    } else {
+      logOk('Cụm shared packages/* đã là bản build mới nhất.');
+    }
 
-    const specs = buildProcessSpecs(flags.devMode);
-    if (!flags.devMode) {
-      const missingDist = specs.some(
-        (s) =>
-          (s.distEntry && !fs.existsSync(path.join(ROOT_DIR, s.distEntry))) ||
-          (s.nextBuildMarker && !fs.existsSync(s.nextBuildMarker)),
+    // Default `./run` enables Fast Refresh (`next dev`) for both UI portals (:3000 & :3001)
+    // while keeping 12 backend services on lightweight compiled `dist` (16 GB RAM safe).
+    const portalHotReload =
+      flags.devMode || (!flags.prodMode && !flags.smokeTest && !flags.verify);
+    const allSelectedSpecs = buildProcessSpecs(
+      flags.devMode,
+      flags.tryonDev,
+      envVars,
+      portalHotReload,
+    );
+    const missingOptionalSpecs = allSelectedSpecs.filter((s) => s.optionalMissing);
+    for (const ms of missingOptionalSpecs) {
+      logWarn(
+        `Chưa tìm thấy môi trường GPU Worker cục bộ tại ${ms.missingVenvDir} — bỏ qua tự khởi chạy ${ms.tag} (hệ thống vẫn chạy bình thường, không crash). Cài đặt 100% trên ổ D: bằng lệnh: powershell -ExecutionPolicy Bypass -File scripts/setup-local-vton-worker.ps1 -Install`,
       );
-      if (missingDist) {
-        logInfo('Phát hiện ứng dụng/dịch vụ chưa có bản build -> đang chạy `pnpm build`...');
-        const fullBuild = await runForeground('pnpm', ['build'], { env: envVars });
-        if (!fullBuild.ok) throw new Error('pnpm build thất bại');
-        logOk('Đã build xanh toàn bộ 21 workspaces.');
+    }
+    const specs = allSelectedSpecs.filter((s) => !s.optionalMissing);
+    if (specs.some((s) => s.port === 4019)) {
+      logOk('Self-Hosted VTON GPU Worker (:4019 · RTX 3050 Ti 4 GB Offline trên ổ D:) đã được gộp tự chạy trong `./run`.');
+    }
+    logInfo(`Live Video VTON: ${formatVtonLiveVideoLine(envVars)}`);
+
+    if (!flags.devMode) {
+      const sharedPkgNewestMtime = getSharedPackagesNewestMtimeMs();
+      const staleSpecs = specs
+        .map((s) => ({ spec: s, check: isSpecBuildMissingOrStale(s, sharedPkgNewestMtime) }))
+        .filter((entry) => entry.check.needsBuild);
+
+      if (staleSpecs.length > 0) {
+        const filterPkgs = [...new Set(staleSpecs.map((e) => e.spec.filterPkg).filter(Boolean))];
+        const filterArgs = filterPkgs.flatMap((pkg) => ['--filter', pkg]);
+        logInfo(
+          `Phát hiện ${staleSpecs.length} dịch vụ/cổng chưa build hoặc có mã nguồn mới hơn bản build cũ -> tự động build lại (${filterPkgs.join(', ')})...`,
+        );
+        const partialBuild = await runForeground('pnpm', [...filterArgs, 'build'], { env: buildEnv });
+        if (!partialBuild.ok) throw new Error(`Build lại cụm dịch vụ thất bại (${filterPkgs.join(', ')})`);
+        logOk(`Đã build mới nhất cho ${filterPkgs.length} workspace (${filterPkgs.join(', ')}).`);
       } else {
-        logOk('Bản build cho toàn bộ 11 dịch vụ & 3 cổng Next.js đã sẵn sàng.');
+        logOk(
+          flags.tryonDev
+            ? `Bản build mới nhất cho ${specs.length} dịch vụ cốt lõi --tryon-dev đã sẵn sàng.`
+            : `Bản build mới nhất cho toàn bộ ${specs.length} dịch vụ & 3 cổng Next.js đã sẵn sàng.`,
+        );
       }
     }
 
     // ------------------------------------------------------------------------
-    // BƯỚC 4: Chạy Database Migrations (Python Alembic + 10 DB) & Chuẩn bị Seed
+    // BƯỚC 4: Chạy Database Migrations (Python Alembic + 10 DB · Chế độ Dữ liệu thật)
     // ------------------------------------------------------------------------
-    logStep(4, 'Chạy Database Migrations (Alembic + 10 DB cô lập) & kiểm tra Smart Auto-Seed');
+    logStep(4, 'Chạy Database Migrations (Alembic + 10 DB cô lập · 100% Dữ liệu thật)');
 
     const pyBin = resolvePythonBin();
     const alembicCmd = uvInfo ? uvInfo.bin : pyBin;
@@ -1190,17 +1506,10 @@ async function main() {
       throw new Error(`Alembic upgrade head thất bại: ${alembicRes.output}`);
     }
     logOk('Python services/ai-tryon: `alembic upgrade head` thành công (tryon_db).');
-    logOk('8 Dịch vụ DDD TypeScript & rag_vector_db sẽ tự chạy idempotent DDL migration khi boot.');
-
-    const needsSeed = flags.seed || flags.reset || !fs.existsSync(SEED_MARKER);
-    if (needsSeed) {
-      logInfo('Smart Auto-Seed: sẽ tự động nạp `pnpm db:seed` ngay sau khi các dịch vụ nền đạt sẵn sàng.');
-    } else {
-      logOk('Smart Auto-Seed: phát hiện `.secrets/.seeded-v3` (dùng `--seed` để ép nạp lại).');
-    }
+    logOk('8 Dịch vụ DDD TypeScript & rag_vector_db sẽ tự chạy idempotent DDL migration + RBAC/SUPER_ADMIN bootstrap khi boot (0 dữ liệu mẫu).');
 
     // ------------------------------------------------------------------------
-    // BƯỚC 5: Khởi chạy theo tầng (11 Backend + Smart Auto-Seed TRƯỚC, 3 Portals SAU)
+    // BƯỚC 5: Khởi chạy theo tầng (12 Backend TRƯỚC, 2 Portals SAU)
     // ------------------------------------------------------------------------
     const backendSpecs = specs.filter((s) => s.kind === 'backend');
     const portalSpecs = specs.filter((s) => s.kind === 'portal');
@@ -1243,9 +1552,12 @@ async function main() {
       attachPipe(child.stderr, true);
     }
 
+    const backendPortsLabel = backendSpecs.map((s) => s.port).join(', ');
+    const portalPortsLabel = portalSpecs.map((s) => s.port).join(', ');
+
     logStep(
       5,
-      `Khởi chạy 11 dịch vụ nền (4000..4010) trước & nạp dữ liệu mẫu trước khi mở 3 Portals · chế độ ${flags.devMode ? 'DEV' : 'START'}`,
+      `Khởi chạy ${backendSpecs.length} dịch vụ nền (${backendPortsLabel}) trước khi mở ${portalSpecs.length} Portal (${portalPortsLabel}) · chế độ ${flags.tryonDev ? 'TRYON-DEV' : flags.devMode ? 'FULL-DEV' : portalHotReload ? 'HYBRID (Backend dist + UI Hot-Reload)' : 'PROD-START'}`,
     );
 
     for (const spec of backendSpecs) {
@@ -1253,9 +1565,9 @@ async function main() {
     }
 
     // ------------------------------------------------------------------------
-    // BƯỚC 6: Poll Backend 200 OK -> Smart Auto-Seed -> Khởi chạy 3 Portals -> In Dashboard
+    // BƯỚC 6: Poll Backend 200 OK -> Khởi chạy Portals -> In Dashboard
     // ------------------------------------------------------------------------
-    logStep(6, 'Chờ 11/11 Backend (4000..4010 /health) sẵn sàng, nạp Seed rồi mới mở 3 Portals (3000..3002)');
+    logStep(6, `Chờ ${backendSpecs.length}/${backendSpecs.length} Backend (${backendPortsLabel} /health) sẵn sàng rồi mới mở ${portalSpecs.length} Portal (${portalPortsLabel})`);
 
     const backendResults = await Promise.all(
       backendSpecs.map(async (s) => {
@@ -1268,36 +1580,19 @@ async function main() {
       throw new Error(`Phát hiện tiến trình nền thoát sớm khi khởi chạy: ${earlyFailures.join('; ')}`);
     }
 
-    let seededThisRun = false;
-    if (needsSeed) {
-      logInfo('Đang thực thi Smart Auto-Seed (`pnpm db:seed`) trên cụm dịch vụ nền đang sống...');
-      const seedRes = await runForeground('pnpm', ['db:seed'], { env: envVars });
-      if (!seedRes.ok) {
-        throw new Error('Smart Auto-Seed (`pnpm db:seed`) thất bại.');
-      }
-      fs.mkdirSync(path.dirname(SEED_MARKER), { recursive: true });
-      fs.writeFileSync(
-        SEED_MARKER,
-        `${JSON.stringify({ seededAt: new Date().toISOString(), infraMode }, null, 2)}\n`,
-        'utf8',
-      );
-      seededThisRun = true;
-      logOk('Đã hoàn tất Smart Auto-Seed (MinIO + 10 DB sẵn sàng) và ghi dấu `.secrets/.seeded-v3`.');
-    }
-
-    logInfo('Toàn bộ 11 Backend & dữ liệu mẫu đã sẵn sàng -> khởi chạy 3 cổng Next.js (3000..3002)...');
+    logInfo(`Toàn bộ ${backendSpecs.length} Backend đã sẵn sàng -> khởi chạy ${portalSpecs.length} cổng Next.js (${portalPortsLabel})...`);
     for (const spec of portalSpecs) {
       spawnServiceProcess(spec);
     }
 
     const portalResults = await Promise.all(
       portalSpecs.map(async (s) => {
-        const res = await waitForHttp200(s.tag, s.healthUrl, 65_000);
+        const res = await waitForHttp200(s.tag, s.healthUrl, 90_000);
         return { tag: s.tag, color: s.color, url: s.healthUrl, status: res.status, latencyMs: res.latencyMs };
       }),
     );
 
-    if (seededThisRun || flags.seed) {
+    if (flags.reset) {
       try {
         const revalidateSecret = String(envVars.REVALIDATE_SECRET || 'Atelier_Isr_Revalidate_2026!').trim();
         const revRes = await fetch('http://127.0.0.1:3000/api/revalidate', {
@@ -1325,11 +1620,11 @@ async function main() {
     if (earlyFailures.length > 0) {
       throw new Error(`Phát hiện tiến trình thoát sớm khi khởi chạy: ${earlyFailures.join('; ')}`);
     }
-    printDashboard(infraMode, allResults, seededThisRun, ollamaInfo);
+    printDashboard(infraMode, allResults, ollamaInfo, flags.tryonDev, envVars);
 
     if (flags.smokeTest) {
       console.log(
-        `${ANSI.bold}${ANSI.brightGreen}[SMOKE-TEST PASS]${ANSI.reset} Tất cả ${allResults.length}/14 cổng (3000..3002 & 4000..4010 /health) đều trả về 200 OK!`,
+        `${ANSI.bold}${ANSI.brightGreen}[SMOKE-TEST PASS]${ANSI.reset} Tất cả ${allResults.length}/${specs.length} cổng (${portalPortsLabel} & ${backendPortsLabel} /health) đều trả về 200 OK!`,
       );
       await cleanupAll('SMOKE_TEST_DONE', 0);
       return;

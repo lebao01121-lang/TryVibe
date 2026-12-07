@@ -1,12 +1,151 @@
 import {
   TRYON_SESSION_TTL_MS,
   type LightingPresetId,
+  type NormalizedPoseLandmark,
   type SessionPersonFrame,
   type TryOnSynthesisGarmentInput,
   type TryOnSynthesisResult,
 } from './types';
 
 const MAX_SYNTHESIS_CACHE_ENTRIES = 36;
+
+export const TRYON_SESSION_STORAGE_KEY = 'tryvibe_vton_session_v4';
+
+const LEGACY_TRYON_SESSION_STORAGE_KEYS = [
+  'tryvibe_vton_session',
+  'tryvibe_vton_session_v1',
+  'tryvibe_vton_session_v2',
+  'tryvibe_vton_session_v3',
+  'atelier_vton_session',
+  'atelier_vton_session_v1',
+  'atelier_vton_session_v2',
+  'atelier_tryon_session_v1',
+  'atelier_tryon_session_v2',
+] as const;
+
+interface SessionVersionMarker {
+  version: 4;
+  initializedAt: number;
+  expiresAt: number;
+}
+
+/**
+ * Evaluates whether a 33-point MediaPipe pose array genuinely captures a full-body
+ * portrait down to knees (25, 26) and ankles (27, 28) with valid head clearance and distance.
+ */
+export function hasFullBodyPoseLandmarks(
+  landmarks: readonly NormalizedPoseLandmark[] | null | undefined,
+): boolean {
+  if (!landmarks || landmarks.length < 29) return false;
+  const nose = landmarks[0];
+  const ls = landmarks[11];
+  const rs = landmarks[12];
+  const lh = landmarks[23];
+  const rh = landmarks[24];
+  const lk = landmarks[25];
+  const rk = landmarks[26];
+  const la = landmarks[27];
+  const ra = landmarks[28];
+
+  if (!nose || !ls || !rs || !lh || !rh || !lk || !rk || !la || !ra) {
+    return false;
+  }
+
+  const coreVisible =
+    (nose.visibility ?? 0) >= 0.45 &&
+    (ls.visibility ?? 0) >= 0.45 &&
+    (rs.visibility ?? 0) >= 0.45 &&
+    (lh.visibility ?? 0) >= 0.45 &&
+    (rh.visibility ?? 0) >= 0.45;
+  if (!coreVisible) return false;
+
+  const kneesVisible =
+    (lk.visibility ?? 0) >= 0.45 &&
+    (rk.visibility ?? 0) >= 0.45 &&
+    lk.y >= 0.35 &&
+    rk.y >= 0.35 &&
+    lk.y <= 0.96 &&
+    rk.y <= 0.96;
+  if (!kneesVisible) return false;
+
+  const maxAnkleY = Math.max(la.y, ra.y);
+  const minAnkleY = Math.min(la.y, ra.y);
+  const maxKneeY = Math.max(lk.y, rk.y);
+  const anklesVisible =
+    (la.visibility ?? 0) >= 0.45 &&
+    (ra.visibility ?? 0) >= 0.45 &&
+    maxAnkleY <= 0.97 &&
+    minAnkleY > maxKneeY * 0.98;
+  if (!anklesVisible) return false;
+
+  const shoulderWidthRatio = Math.hypot(
+    ls.x - rs.x,
+    (ls.y - rs.y) * (4 / 3),
+  );
+  if (nose.y < 0.05 || shoulderWidthRatio > 0.36) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Purges stale cached Try-On sessions from earlier UI schema versions (v1/v2/v3)
+ * on reload and writes a lightweight non-PII v4 version marker to sessionStorage.
+ * User portraits remain strictly RAM-only (15-min auto-purge).
+ */
+export function purgeStaleTryOnSessions(): void {
+  if (typeof window === 'undefined') return;
+  const stores: Storage[] = [];
+  try {
+    stores.push(window.localStorage);
+  } catch {
+    // Ignore restricted localStorage
+  }
+  try {
+    stores.push(window.sessionStorage);
+  } catch {
+    // Ignore restricted sessionStorage
+  }
+
+  for (const store of stores) {
+    for (const legacyKey of LEGACY_TRYON_SESSION_STORAGE_KEYS) {
+      try {
+        store.removeItem(legacyKey);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }
+
+  try {
+    const raw = window.sessionStorage.getItem(TRYON_SESSION_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SessionVersionMarker> | null;
+      const now = Date.now();
+      if (
+        !parsed ||
+        parsed.version !== 4 ||
+        typeof parsed.expiresAt !== 'number' ||
+        parsed.expiresAt <= now
+      ) {
+        window.sessionStorage.removeItem(TRYON_SESSION_STORAGE_KEY);
+      }
+    }
+    const now = Date.now();
+    const marker: SessionVersionMarker = {
+      version: 4,
+      initializedAt: now,
+      expiresAt: now + TRYON_SESSION_TTL_MS,
+    };
+    window.sessionStorage.setItem(
+      TRYON_SESSION_STORAGE_KEY,
+      JSON.stringify(marker),
+    );
+  } catch {
+    // Ignore private-mode storage quota errors
+  }
+}
 
 function fnv1aDeterministic64Hex(bytes: Uint8Array): string {
   // Four independent 32-bit FNV-1a lanes mixed with avalanche constants -> 64 hex chars
@@ -107,7 +246,7 @@ export async function computeTryOnCacheKey(
     .sort()
     .join('|');
 
-  const canonical = `vton-v2|${personFrameHash.trim()}|${garmentSignature}|${lightingPreset}`;
+  const canonical = `vton-v4|${personFrameHash.trim()}|${garmentSignature}|${lightingPreset}`;
   return computeSha256Hex(canonical);
 }
 
@@ -120,6 +259,7 @@ export class SessionPersonFrameStore {
 
   constructor(maxCacheEntries = MAX_SYNTHESIS_CACHE_ENTRIES) {
     this.maxCacheEntries = Math.max(4, maxCacheEntries);
+    purgeStaleTryOnSessions();
   }
 
   private clearPurgeTimer(): void {
@@ -172,10 +312,21 @@ export class SessionPersonFrameStore {
         ? frame.expiresAt
         : capturedAt + TRYON_SESSION_TTL_MS;
 
+    const isFullBodyCaptured =
+      typeof frame.isFullBodyCaptured === 'boolean'
+        ? frame.isFullBodyCaptured
+        : hasFullBodyPoseLandmarks(frame.poseLandmarks);
+
     const normalized: SessionPersonFrame = {
       ...frame,
       width: 768,
       height: 1024,
+      isFullBodyCaptured,
+      ...(typeof frame.qualityScore === 'number' &&
+      Number.isFinite(frame.qualityScore)
+        ? { qualityScore: Math.max(0, Math.min(100, Math.round(frame.qualityScore))) }
+        : {}),
+      ...(frame.hazeWarning !== undefined ? { hazeWarning: frame.hazeWarning } : {}),
       capturedAt,
       expiresAt,
     };

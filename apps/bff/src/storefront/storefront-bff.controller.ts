@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
+  ADMIN_PORTAL_ROLES,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
@@ -44,7 +45,7 @@ import {
 } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { CurrentUser, type AuthenticatedRequest } from '../security/auth-types';
-import { JwtAuthGuard } from '../security/guards';
+import { CustomerAuthGuard, JwtAuthGuard } from '../security/guards';
 import { JwtVerifierService } from '../security/jwt-verifier.service';
 
 export { STOREFRONT_BOOTSTRAP_CACHE_KEY };
@@ -172,7 +173,7 @@ function stripExtraChatInternalFields(
   }
 }
 
-function sanitizeStorefrontChatPayload<T>(payload: T): T {
+export function sanitizeStorefrontChatPayload<T>(payload: T): T {
   const step1 = stripStorefrontSensitiveFields(payload);
   const step2 = redactRestrictedFields(step1, [Role.CUSTOMER]);
   return stripExtraChatInternalFields(step2) as T;
@@ -307,8 +308,40 @@ function enrichReviewEnvelopeWithSentiment(payload: unknown): unknown {
 }
 
 const HERO_EYEBROW_CANONICAL =
-  'FASHION ATELIER · EST. 2019 · MAY ĐO THỦ CÔNG TẠI HÀ NỘI';
-const DEFAULT_HERO_POSTER_URL = `${(process.env.MINIO_PUBLIC_URL || 'http://127.0.0.1:9000').replace(/\/$/, '')}/atelier-public/seed/atelier-hero-poster.webp`;
+  'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
+
+interface StorefrontHomepageCampaignHero {
+  eyebrow: string;
+  title: string;
+  lead: string;
+  primaryCtaLabel: string;
+  serviceNote: string;
+  posterUrl: string | null;
+  videoWebmUrl: string | null;
+  videoMp4Url: string | null;
+}
+
+type StorefrontHomepageCampaign = Omit<HomepageCampaignDto, 'hero'> & {
+  hero: StorefrontHomepageCampaignHero;
+};
+
+function sanitizeHeroMediaUrl(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  return null;
+}
 
 function sanitizeHeroVideoUrl(value: unknown): string | null {
   if (typeof value !== 'string') {
@@ -318,251 +351,62 @@ function sanitizeHeroVideoUrl(value: unknown): string | null {
   if (
     trimmed.startsWith('http://') ||
     trimmed.startsWith('https://') ||
-    trimmed.startsWith('/media/atelier-')
+    trimmed.startsWith('/media/')
   ) {
     return trimmed;
   }
   return null;
 }
 
-const FALLBACK_HOMEPAGE_CAMPAIGN: HomepageCampaignDto = {
-  id: 'fallback-homepage-campaign',
-  code: 'ATELIER_AW2026_SILK',
-  slug: 'tryvibe-aw2026',
-  eyebrow: HERO_EYEBROW_CANONICAL,
-  title: 'TryVibe',
-  subtitle:
-    'Thiết kế may đo thủ công trên lụa tơ tằm và linen hữu cơ — ướm thử dáng thật bằng AI trước khi đặt may.',
-  heroTitle: 'TryVibe',
-  heroSubtitle:
-    'Thiết kế may đo thủ công trên lụa tơ tằm và linen hữu cơ — ướm thử dáng thật bằng AI trước khi đặt may.',
-  atelierManifesto:
-    'Mỗi thiết kế tại xưởng TryVibe được dựng rập 3D, cắt tay từ vải tự nhiên và hoàn thiện từng mũi khâu thủ công.',
-  privacyGuaranteeMinutes: 15,
-  heroImageUrl: DEFAULT_HERO_POSTER_URL,
-  heroVideoUrl: null,
-  heroPosterUrl: DEFAULT_HERO_POSTER_URL,
-  ctaLabel: 'Khám phá bộ sưu tập',
-  serviceNote: 'May đo theo số đo · Đổi size 7–14 ngày · Xóa ảnh AI sau 15 phút',
-  isActive: true,
-  updatedAt: '2026-01-01T00:00:00.000Z',
-  intro: {
-    monogramLeft: 'T',
-    monogramAmp: '&',
-    monogramRight: 'V',
-    tagline: 'May đo thủ công · Hà Nội',
-    brandName: 'TryVibe',
-    brandSub: 'Fashion Atelier',
-  },
-  hero: {
+function createNeutralBrandCampaign(): StorefrontHomepageCampaign {
+  return {
+    id: 'neutral-brand-shell',
+    code: 'TRYVIBE_STOREFRONT',
+    slug: 'tryvibe-storefront',
     eyebrow: HERO_EYEBROW_CANONICAL,
     title: 'TryVibe',
-    lead: 'Thiết kế may đo thủ công trên lụa tơ tằm và linen hữu cơ — ướm thử dáng thật bằng AI trước khi đặt may.',
-    primaryCtaLabel: 'Khám phá bộ sưu tập',
-    serviceNote: 'May đo theo số đo · Đổi size 7–14 ngày · Xóa ảnh AI sau 15 phút',
-    posterUrl: DEFAULT_HERO_POSTER_URL,
-    videoWebmUrl: null,
-    videoMp4Url: null,
-  },
-  atelierSteps: [
-    {
-      stepOrder: 1,
-      timeTarget: '08:00',
-      title: 'Tuyển chọn lụa & linen',
-      description:
-        'Kiểm định từng cuộn lụa tơ tằm Bảo Lộc 19 momme và linen hữu cơ theo độ rủ, mật độ sợi và ánh màu tự nhiên.',
-      imageUrl: 'http://127.0.0.1:9000/atelier-public/seed/atelier-step-1.webp',
-      imageAlt: 'Tuyển chọn lụa tơ tằm và linen tại xưởng TryVibe',
+    subtitle: '',
+    heroTitle: 'TryVibe',
+    heroSubtitle: '',
+    atelierManifesto: '',
+    privacyGuaranteeMinutes: 15,
+    heroImageUrl: null,
+    heroVideoUrl: null,
+    heroPosterUrl: null,
+    ctaLabel: 'Khám phá cửa hàng',
+    serviceNote: '',
+    isActive: false,
+    updatedAt: new Date(0).toISOString(),
+    intro: {
+      monogramLeft: 'T',
+      monogramAmp: '&',
+      monogramRight: 'V',
+      tagline: 'TryVibe · Fashion Store',
+      brandName: 'TryVibe',
+      brandSub: 'Fashion Store',
     },
-    {
-      stepOrder: 2,
-      timeTarget: '11:00',
-      title: 'Dựng rập & cắt thủ công',
-      description:
-        'Nghệ nhân dựng rập tỉ lệ chuẩn dáng Việt, căn chính xác đường canh sợi và cắt từng mảnh vải thủ công.',
-      imageUrl: 'http://127.0.0.1:9000/atelier-public/seed/atelier-step-2.webp',
-      imageAlt: 'Dựng rập và cắt vải thủ công tại xưởng may đo',
+    hero: {
+      eyebrow: HERO_EYEBROW_CANONICAL,
+      title: 'TryVibe',
+      lead: '',
+      primaryCtaLabel: 'Khám phá cửa hàng',
+      serviceNote: '',
+      posterUrl: null,
+      videoWebmUrl: null,
+      videoMp4Url: null,
     },
-    {
-      stepOrder: 3,
-      timeTarget: '14:30',
-      title: 'Khâu tay chi tiết',
-      description:
-        'Hoàn thiện ve áo, khuyết tay và đường viền lót bằng chỉ lụa mịn để trang phục mềm mại khi cử động.',
-      imageUrl: 'http://127.0.0.1:9000/atelier-public/seed/atelier-step-3.webp',
-      imageAlt: 'Khâu tay chi tiết thủ công trên nền lụa',
+    atelierSteps: [],
+    finale: {
+      eyebrow: 'TryVibe · Fashion Store',
+      leadMain: 'TryVibe',
+      leadEmphasis: 'Fashion Store',
+      ctaLabel: 'Khám phá cửa hàng',
+      showroomInfo: '',
+      wordmark: 'TryVibe',
+      featuredVoices: [],
     },
-    {
-      stepOrder: 4,
-      timeTarget: '17:00',
-      title: 'Là hơi, kiểm chuẩn & đóng hộp',
-      description:
-        'Là hơi tạo phom, kiểm chuẩn 12 điểm đường may, đóng hộp signature và gửi ảnh hoàn thiện trước khi giao.',
-      imageUrl: 'http://127.0.0.1:9000/atelier-public/seed/atelier-step-4.webp',
-      imageAlt: 'Là hơi kiểm chuẩn và đóng hộp quà cao cấp',
-    },
-  ],
-  finale: {
-    eyebrow: 'Đặt may & Phòng thử AI',
-    leadMain: 'Ghé xưởng hoặc ướm thử trực tuyến —',
-    leadEmphasis: 'mỗi đường kim đều chuẩn theo dáng bạn.',
-    ctaLabel: 'Khám phá bộ sưu tập',
-    showroomInfo: 'Phố Phan Đình Phùng, Ba Đình · Mở cửa 9:00 – 21:00 mỗi ngày',
-    wordmark: 'TryVibe',
-    featuredVoices: [
-      {
-        quote:
-          'Blazer linen đứng vai rất nhẹ, tôi ướm thử AI trước rồi chọn đúng size S — nhận hàng mặc vừa khít không cần sửa.',
-        author: 'Chị Minh Anh · Ba Đình',
-        fitMeta: '163cm · 52kg · Mặc Size S (Vừa vai)',
-      },
-      {
-        quote:
-          'Sơ mi lụa mát và ít nhăn hơn hẳn hàng công nghiệp, đổi size rất nhanh nhưng lần này tư vấn bảng đo chuẩn ngay từ đầu.',
-        author: 'Anh Quang Đức · Tây Hồ',
-        fitMeta: '176cm · 70kg · Mặc Size L (Thoải mái)',
-      },
-      {
-        quote:
-          'Đầm lụa dự tiệc có độ rủ đẹp và đóng hộp chỉnh chu như quà tặng, yên tâm nhất là ảnh thử đồ tự xóa sau 15 phút.',
-        author: 'Chị Thu Hà · Hoàn Kiếm',
-        fitMeta: '167cm · 56kg · Mặc Size M (Chuẩn eo)',
-      },
-    ],
-  },
-};
-
-const FALLBACK_OCCASIONS: StorefrontOccasionSummary[] = [
-  {
-    key: 'office',
-    slug: 'cong-so-hien-dai',
-    name: 'Công sở thanh lịch',
-    tagline: 'Đường cắt chuẩn mực, lụa và len nhẹ cho nhịp sống thành thị.',
-    themeBg: '#F4EBDA',
-    themeInk: '#2B2019',
-    themeAccent: '#8A672C',
-    isDark: false,
-    itemCount: 4,
-  },
-  {
-    key: 'evening',
-    slug: 'du-tiec-toi',
-    name: 'Tiệc tối & Sự kiện',
-    tagline: 'Sắc cacao trầm ấm điểm ánh kim, rủ mềm theo từng bước di chuyển.',
-    themeBg: '#1C1410',
-    themeInk: '#FBF7EF',
-    themeAccent: '#EBCF8F',
-    isDark: true,
-    itemCount: 4,
-  },
-  {
-    key: 'weekend',
-    slug: 'dao-pho-cuoi-tuan',
-    name: 'Dạo phố cuối tuần',
-    tagline: 'Phom dáng thư thái, chất liệu thoáng nhẹ cho những buổi hẹn gần.',
-    themeBg: '#ECEEEB',
-    themeInk: '#24302C',
-    themeAccent: '#5C736B',
-    isDark: false,
-    itemCount: 4,
-  },
-  {
-    key: 'resort',
-    slug: 'du-lich-resort',
-    name: 'Du lịch & Resort',
-    tagline: 'Linen nguyên bản và sắc cát ngà ôm trọn ánh nắng biển.',
-    themeBg: '#F7EFE3',
-    themeInk: '#4A3525',
-    themeAccent: '#B57D4C',
-    isDark: false,
-    itemCount: 4,
-  },
-  {
-    key: 'ceremony',
-    slug: 'cuoi-ao-dai',
-    name: 'Cưới & Áo dài',
-    tagline: 'Trắng ngọc và lụa Bảo Lộc thêu tay cho khoảnh khắc trọn vẹn.',
-    themeBg: '#FAF6F0',
-    themeInk: '#3A2622',
-    themeAccent: '#B08A4A',
-    isDark: false,
-    itemCount: 4,
-  },
-  {
-    key: 'minimal',
-    slug: 'trien-lam-nghe-thuat',
-    name: 'Tối giản & Quà tặng',
-    tagline: 'Tông hồng phấn đất tinh tế kèm hộp quà signature và thiệp viết tay.',
-    themeBg: '#F5ECE9',
-    themeInk: '#3F2B28',
-    themeAccent: '#A36B63',
-    isDark: false,
-    itemCount: 4,
-  },
-];
-
-const FALLBACK_SEASONS: StorefrontSeasonSummary[] = [
-  {
-    slug: 'xuan-tam-xuan',
-    months: 'T1–T2',
-    name: 'Xuân Lụa Bảo Lộc',
-    shortName: 'Xuân Lụa',
-    materialHeadline: 'Lụa Tơ Tằm Bảo Lộc 22 Momme',
-    note: 'Lụa Tơ Tằm Bảo Lộc 22 Momme — áo sơ mi lụa kem ngà phối chân váy xếp ly kem sữa và ví clutch champagne.',
-    isCurrent: true,
-    isCurrentSeason: true,
-  },
-  {
-    slug: 'ha-pho-co',
-    months: 'T3–T4',
-    name: 'Hạ Linen Hữu Cơ',
-    shortName: 'Hạ Linen',
-    materialHeadline: '100% Organic French Linen Thoáng Khí',
-    note: '100% Organic French Linen Thoáng Khí — áo sơ mi ngà sữa phối quần culottes linen cát biển và khăn lụa hoa mai.',
-    isCurrent: false,
-    isCurrentSeason: false,
-  },
-  {
-    slug: 'resort-ban-mai',
-    months: 'T5–T6',
-    name: 'Resort Biển & Lụa Bay',
-    shortName: 'Resort Biển',
-    materialHeadline: 'Linen Pháp & Len Merino 16 Gauge',
-    note: 'Linen Pháp & Len Merino 16 Gauge — đầm midi linen phối đai eo khoác hờ cardigan yến mạch và khăn lụa cổ.',
-    isCurrent: false,
-    isCurrentSeason: false,
-  },
-  {
-    slug: 'thu-hoang-hon',
-    months: 'T7–T8',
-    name: 'Thu Công Sở Thanh Lịch',
-    shortName: 'Thu Công Sở',
-    materialHeadline: 'Lụa Organza & Wool Blend Đứng Phom',
-    note: 'Lụa Organza & Wool Blend Đứng Phom — áo kiểu lụa kem ngà phối quần tây xếp ly đôi xám than và thắt lưng da khóa đồng.',
-    isCurrent: false,
-    isCurrentSeason: false,
-  },
-  {
-    slug: 'dong-cashmere',
-    months: 'T9–T10',
-    name: 'Dạ Tweed & Cashmere',
-    shortName: 'Dạ Tweed',
-    materialHeadline: 'Dạ Tweed Dệt Nổi Thủ Công',
-    note: 'Dạ Tweed Dệt Nổi Thủ Công — áo khoác tweed ngà ánh đồng khoác ngoài đầm midi cổ vuông trắng ngọc và clutch đen tuyền.',
-    isCurrent: false,
-    isCurrentSeason: false,
-  },
-  {
-    slug: 'atelier-di-san',
-    months: 'T11–T12',
-    name: 'Dạ Tiệc Cuối Năm',
-    shortName: 'Dạ Tiệc',
-    materialHeadline: 'Lụa Satin Ánh Ngọc & Nhung Couture',
-    note: 'Lụa Satin Ánh Ngọc & Nhung Couture — đầm dự tiệc lụa satin đỏ rượu vang khoác hờ blazer cát ngà và ví clutch champagne.',
-    isCurrent: false,
-    isCurrentSeason: false,
-  },
-];
+  };
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -581,9 +425,10 @@ function unwrapDataPayload(body: unknown): Record<string, unknown> | null {
 
 function mergeHomepageCampaign(
   rawCampaign: Record<string, unknown> | null,
-): HomepageCampaignDto {
+): StorefrontHomepageCampaign {
+  const neutral = createNeutralBrandCampaign();
   if (!rawCampaign) {
-    return FALLBACK_HOMEPAGE_CAMPAIGN;
+    return neutral;
   }
 
   const rawIntro = asRecord(rawCampaign.intro);
@@ -591,51 +436,53 @@ function mergeHomepageCampaign(
   const rawFinale = asRecord(rawCampaign.finale);
   const rawSteps = Array.isArray(rawCampaign.atelierSteps)
     ? rawCampaign.atelierSteps
-    : null;
+    : [];
 
   const mergedIntro = {
-    ...FALLBACK_HOMEPAGE_CAMPAIGN.intro!,
+    ...neutral.intro!,
     ...(rawIntro ?? {}),
   };
-  const mergedHero = {
-    ...FALLBACK_HOMEPAGE_CAMPAIGN.hero!,
-    ...(rawHero ?? {}),
+  const resolvedPosterUrl = sanitizeHeroMediaUrl(
+    rawHero?.posterUrl ?? rawCampaign.heroPosterUrl ?? rawCampaign.heroImageUrl,
+  );
+  const mergedHero: StorefrontHomepageCampaignHero = {
+    ...neutral.hero,
+    ...(rawHero ? (rawHero as Partial<StorefrontHomepageCampaignHero>) : {}),
+    posterUrl: resolvedPosterUrl,
     videoWebmUrl: sanitizeHeroVideoUrl(rawHero?.videoWebmUrl),
     videoMp4Url: sanitizeHeroVideoUrl(rawHero?.videoMp4Url),
   };
   const mergedFinale = {
-    ...FALLBACK_HOMEPAGE_CAMPAIGN.finale!,
+    ...neutral.finale!,
     ...(rawFinale ?? {}),
     featuredVoices:
       rawFinale && Array.isArray(rawFinale.featuredVoices)
         ? rawFinale.featuredVoices
-        : FALLBACK_HOMEPAGE_CAMPAIGN.finale!.featuredVoices,
+        : [],
   };
-  const mergedSteps =
-    rawSteps && rawSteps.length > 0
-      ? rawSteps
-      : FALLBACK_HOMEPAGE_CAMPAIGN.atelierSteps!;
 
   return {
-    ...FALLBACK_HOMEPAGE_CAMPAIGN,
-    ...(rawCampaign as Partial<HomepageCampaignDto>),
-    id: String(rawCampaign.id ?? FALLBACK_HOMEPAGE_CAMPAIGN.id),
-    code: String(rawCampaign.code ?? rawCampaign.slug ?? FALLBACK_HOMEPAGE_CAMPAIGN.code),
+    ...neutral,
+    ...(rawCampaign as Partial<StorefrontHomepageCampaign>),
+    id: String(rawCampaign.id ?? neutral.id),
+    code: String(rawCampaign.code ?? rawCampaign.slug ?? neutral.code),
     eyebrow: String(rawCampaign.eyebrow ?? mergedHero.eyebrow),
     title: String(rawCampaign.title ?? rawCampaign.heroTitle ?? mergedHero.title),
     subtitle: String(rawCampaign.subtitle ?? rawCampaign.heroSubtitle ?? mergedHero.lead),
     ctaLabel: String(rawCampaign.ctaLabel ?? mergedHero.primaryCtaLabel),
     serviceNote: String(rawCampaign.serviceNote ?? mergedHero.serviceNote),
-    heroPosterUrl:
-      typeof rawCampaign.heroPosterUrl === 'string'
-        ? rawCampaign.heroPosterUrl
-        : mergedHero.posterUrl,
+    heroImageUrl: sanitizeHeroMediaUrl(
+      rawCampaign.heroImageUrl ?? rawCampaign.heroPosterUrl ?? mergedHero.posterUrl,
+    ),
+    heroPosterUrl: sanitizeHeroMediaUrl(
+      rawCampaign.heroPosterUrl ?? mergedHero.posterUrl ?? rawCampaign.heroImageUrl,
+    ),
     heroVideoUrl: sanitizeHeroVideoUrl(rawCampaign.heroVideoUrl ?? mergedHero.videoWebmUrl),
     isActive: typeof rawCampaign.isActive === 'boolean' ? rawCampaign.isActive : true,
     updatedAt: String(rawCampaign.updatedAt ?? new Date().toISOString()),
     intro: mergedIntro as HomepageCampaignDto['intro'],
-    hero: mergedHero as HomepageCampaignDto['hero'],
-    atelierSteps: mergedSteps as HomepageCampaignDto['atelierSteps'],
+    hero: mergedHero,
+    atelierSteps: rawSteps as HomepageCampaignDto['atelierSteps'],
     finale: mergedFinale as HomepageCampaignDto['finale'],
   };
 }
@@ -653,26 +500,61 @@ export class StorefrontBffService {
     @Inject(JwtVerifierService) private readonly jwtVerifier: JwtVerifierService,
   ) {}
 
-  async handleBootstrap(req: Request, res: Response): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-
-    // Fast path: serve pre-serialized JSON envelope straight from Redis (< 5ms, p95 << 80ms)
-    const cachedEnvelopeJson = await this.redis.getSafe(STOREFRONT_BOOTSTRAP_CACHE_KEY);
-    if (cachedEnvelopeJson) {
-      res.setHeader('X-Cache', 'HIT');
-      res.setHeader('X-Cache-Key', STOREFRONT_BOOTSTRAP_CACHE_KEY);
-      res.status(200).type('application/json').send(cachedEnvelopeJson);
-      return;
+  private async isAuthorizedBootstrapTopologyCaller(req: Request): Promise<boolean> {
+    const rawSecret = req.headers?.['x-internal-secret'];
+    const suppliedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret)?.trim();
+    const expectedSecret = this.config.internalServiceSecret?.trim();
+    if (suppliedSecret && expectedSecret) {
+      const a = Buffer.from(suppliedSecret, 'utf8');
+      const b = Buffer.from(expectedSecret, 'utf8');
+      if (a.length === b.length && timingSafeEqual(a, b)) {
+        return true;
+      }
     }
 
-    const [catalogRes, authHealth, catalogHealth, mediaHealth, notifyHealth, tryOnHealth] =
-      await Promise.allSettled([
-        this.proxy.request({
-          method: 'GET',
-          url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/bootstrap`,
-          correlationId,
-          timeoutMs: 4000,
-        }),
+    const user = await this.jwtVerifier.verifyRequestOptional(req as AuthenticatedRequest);
+    if (user && user.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role))) {
+      return true;
+    }
+
+    return false;
+  }
+
+  async handleBootstrap(req: Request, res: Response): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const includeInternalTopology = await this.isAuthorizedBootstrapTopologyCaller(req);
+
+    // Fast path: serve pre-serialized public JSON envelope straight from Redis (< 5ms, p95 << 80ms)
+    if (!includeInternalTopology) {
+      const cachedEnvelopeJson = await this.redis.getSafe(STOREFRONT_BOOTSTRAP_CACHE_KEY);
+      if (cachedEnvelopeJson) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('X-Cache-Key', STOREFRONT_BOOTSTRAP_CACHE_KEY);
+        res.status(200).type('application/json').send(cachedEnvelopeJson);
+        return;
+      }
+    }
+
+    const catalogPromise = this.proxy.request({
+      method: 'GET',
+      url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/bootstrap`,
+      correlationId,
+      timeoutMs: 4000,
+    });
+
+    let catalogRes: PromiseSettledResult<Awaited<typeof catalogPromise>>;
+    let servicesStatus: Record<string, 'ok' | 'degraded' | 'down'> | undefined;
+
+    if (includeInternalTopology) {
+      const [
+        settledCatalog,
+        authHealth,
+        catalogHealth,
+        mediaHealth,
+        notifyHealth,
+        tryOnHealth,
+      ] = await Promise.allSettled([
+        catalogPromise,
         this.proxy.request({
           method: 'GET',
           url: `${this.config.upstreams.authCustomerUrl}/health`,
@@ -704,23 +586,28 @@ export class StorefrontBffService {
           timeoutMs: 1500,
         }),
       ]);
+      catalogRes = settledCatalog;
+      servicesStatus = {
+        bff: 'ok',
+        authCustomer:
+          authHealth.status === 'fulfilled' && authHealth.value.ok ? 'ok' : 'degraded',
+        catalogLookbook:
+          catalogHealth.status === 'fulfilled' && catalogHealth.value.ok ? 'ok' : 'degraded',
+        mediaPipeline:
+          mediaHealth.status === 'fulfilled' && mediaHealth.value.ok ? 'ok' : 'degraded',
+        notifyReview:
+          notifyHealth.status === 'fulfilled' && notifyHealth.value.ok ? 'ok' : 'degraded',
+        aiTryOn:
+          tryOnHealth.status === 'fulfilled' && tryOnHealth.value.ok ? 'ok' : 'degraded',
+      };
+    } else {
+      const [settledCatalog] = await Promise.allSettled([catalogPromise]);
+      catalogRes = settledCatalog;
+    }
 
-    const catalogOk = catalogRes.status === 'fulfilled' && catalogRes.value.ok;
-    const catalogData = catalogOk ? unwrapDataPayload(catalogRes.value.body) : null;
-
-    const servicesStatus: Record<string, 'ok' | 'degraded' | 'down'> = {
-      bff: 'ok',
-      authCustomer:
-        authHealth.status === 'fulfilled' && authHealth.value.ok ? 'ok' : 'degraded',
-      catalogLookbook:
-        catalogHealth.status === 'fulfilled' && catalogHealth.value.ok ? 'ok' : 'degraded',
-      mediaPipeline:
-        mediaHealth.status === 'fulfilled' && mediaHealth.value.ok ? 'ok' : 'degraded',
-      notifyReview:
-        notifyHealth.status === 'fulfilled' && notifyHealth.value.ok ? 'ok' : 'degraded',
-      aiTryOn:
-        tryOnHealth.status === 'fulfilled' && tryOnHealth.value.ok ? 'ok' : 'degraded',
-    };
+    const catalogValue = catalogRes.status === 'fulfilled' ? catalogRes.value : null;
+    const catalogOk = Boolean(catalogValue && catalogValue.ok);
+    const catalogData = catalogOk && catalogValue ? unwrapDataPayload(catalogValue.body) : null;
 
     const rawFeatured = Array.isArray(catalogData?.featuredProducts)
       ? catalogData.featuredProducts
@@ -746,82 +633,106 @@ export class StorefrontBffService {
     const rawCampaign = asRecord(catalogData?.homepageCampaign ?? catalogData?.campaign);
     const mergedCampaign = mergeHomepageCampaign(rawCampaign);
 
-    const mappedOccasions: StorefrontOccasionSummary[] =
-      rawOccasions.length > 0
-        ? rawOccasions.map((item, idx) => {
-            const o = asRecord(item) ?? {};
-            const fallback = FALLBACK_OCCASIONS[idx % FALLBACK_OCCASIONS.length];
-            const productSlugs = Array.isArray(o.productSlugs) ? o.productSlugs : [];
-            const itemsArr = Array.isArray(o.items) ? o.items : [];
-            return {
-              key: String(o.key ?? o.slug ?? fallback.key),
-              slug: String(o.slug ?? fallback.slug ?? fallback.key),
-              name: String(o.name ?? o.title ?? fallback.name),
-              tagline: String(o.tagline ?? o.subtitle ?? fallback.tagline),
-              themeBg: String(o.themeBg ?? o.paletteBg ?? fallback.themeBg),
-              themeInk: String(o.themeInk ?? o.paletteInk ?? fallback.themeInk),
-              themeAccent: String(o.themeAccent ?? o.paletteAccent ?? fallback.themeAccent),
-              isDark: Boolean(o.isDark ?? fallback.isDark),
-              itemCount:
-                typeof o.itemCount === 'number'
-                  ? o.itemCount
-                  : Math.max(productSlugs.length, itemsArr.length, fallback.itemCount),
-            };
-          })
-        : FALLBACK_OCCASIONS;
+    const mappedOccasions: StorefrontOccasionSummary[] = [];
+    for (const item of rawOccasions) {
+      const o = asRecord(item);
+      if (!o) continue;
+      const slug = String(o.slug ?? o.key ?? '').trim();
+      const name = String(o.name ?? o.title ?? '').trim();
+      if (!slug && !name) continue;
+      const productSlugs = Array.isArray(o.productSlugs) ? o.productSlugs : [];
+      const itemsArr = Array.isArray(o.items) ? o.items : [];
+      mappedOccasions.push({
+        key: String(o.key ?? slug),
+        slug: slug || String(o.key ?? ''),
+        name: name || slug,
+        tagline: String(o.tagline ?? o.subtitle ?? ''),
+        themeBg: String(o.themeBg ?? o.paletteBg ?? '#FBF7EF'),
+        themeInk: String(o.themeInk ?? o.paletteInk ?? '#1C1410'),
+        themeAccent: String(o.themeAccent ?? o.paletteAccent ?? '#B08A4A'),
+        isDark: Boolean(o.isDark ?? false),
+        itemCount:
+          typeof o.itemCount === 'number'
+            ? o.itemCount
+            : Math.max(productSlugs.length, itemsArr.length),
+      });
+    }
 
-    const mappedSeasons: StorefrontSeasonSummary[] =
-      rawSeasons.length > 0
-        ? rawSeasons.map((item, idx) => {
-            const s = asRecord(item) ?? {};
-            const fallback = FALLBACK_SEASONS[idx % FALLBACK_SEASONS.length];
-            const isCurrent = Boolean(
-              s.isCurrent ?? s.isCurrentSeason ?? s.isNow ?? fallback.isCurrent,
-            );
-            return {
-              slug: String(s.slug ?? fallback.slug),
-              months: String(s.months ?? s.seasonTag ?? fallback.months),
-              name: String(s.name ?? s.title ?? fallback.name),
-              shortName:
-                typeof s.shortName === 'string' && s.shortName.trim()
-                  ? s.shortName
-                  : fallback.shortName,
-              materialHeadline:
-                typeof s.materialHeadline === 'string' && s.materialHeadline.trim()
-                  ? s.materialHeadline
-                  : fallback.materialHeadline,
-              note: String(s.note ?? s.subtitle ?? fallback.note),
-              isCurrent,
-              isCurrentSeason: isCurrent,
-              coverAssetUrl:
-                typeof s.coverAssetUrl === 'string'
-                  ? s.coverAssetUrl
-                  : typeof s.heroImageUrl === 'string'
-                    ? s.heroImageUrl
-                    : null,
-              productCount:
-                typeof s.productCount === 'number'
-                  ? s.productCount
-                  : Array.isArray(s.productSlugs)
-                    ? s.productSlugs.length
-                    : undefined,
-              interactiveLookbook:
-                (s.interactiveLookbook as StorefrontSeasonSummary['interactiveLookbook']) ??
-                null,
-              heroProducts: Array.isArray(s.heroProducts)
-                ? (s.heroProducts as StorefrontSeasonSummary['heroProducts'])
-                : undefined,
-            };
-          })
-        : FALLBACK_SEASONS;
+    const mappedSeasons: StorefrontSeasonSummary[] = [];
+    for (const item of rawSeasons) {
+      const s = asRecord(item);
+      if (!s) continue;
+      const slug = String(s.slug ?? '').trim();
+      const name = String(s.name ?? s.title ?? '').trim();
+      if (!slug && !name) continue;
+      const isCurrent = Boolean(s.isCurrent ?? s.isCurrentSeason ?? s.isNow ?? false);
+      mappedSeasons.push({
+        slug: slug || name,
+        months: String(s.months ?? s.seasonTag ?? ''),
+        name: name || slug,
+        shortName:
+          typeof s.shortName === 'string' && s.shortName.trim()
+            ? s.shortName.trim()
+            : undefined,
+        materialHeadline:
+          typeof s.materialHeadline === 'string' && s.materialHeadline.trim()
+            ? s.materialHeadline.trim()
+            : undefined,
+        note: String(s.note ?? s.subtitle ?? ''),
+        isCurrent,
+        isCurrentSeason: isCurrent,
+        coverAssetUrl:
+          typeof s.coverAssetUrl === 'string'
+            ? s.coverAssetUrl
+            : typeof s.heroImageUrl === 'string'
+              ? s.heroImageUrl
+              : null,
+        productCount:
+          typeof s.productCount === 'number'
+            ? s.productCount
+            : Array.isArray(s.productSlugs)
+              ? s.productSlugs.length
+              : undefined,
+        interactiveLookbook:
+          (s.interactiveLookbook as StorefrontSeasonSummary['interactiveLookbook']) ??
+          null,
+        heroProducts: Array.isArray(s.heroProducts)
+          ? (s.heroProducts as StorefrontSeasonSummary['heroProducts'])
+          : undefined,
+      });
+    }
 
-    const hero = mergedCampaign.hero ?? FALLBACK_HOMEPAGE_CAMPAIGN.hero!;
+    const hero = mergedCampaign.hero;
+    const isEmpty =
+      !catalogOk ||
+      (rawFeatured.length === 0 &&
+        mappedOccasions.length === 0 &&
+        mappedSeasons.length === 0 &&
+        !rawCampaign);
 
-    const payload: StorefrontBootstrapDto = stripStorefrontSensitiveFields({
+    type PublicStorefrontBootstrapPayload = Omit<
+      StorefrontBootstrapDto,
+      'serviceStatus' | 'servicesStatus' | 'homepageCampaign'
+    > & {
+      degraded: boolean;
+      isEmpty: boolean;
+      homepageCampaign: StorefrontHomepageCampaign | null;
+      serviceStatus: {
+        bff: 'ok' | 'degraded';
+        status: 'ok' | 'unavailable';
+        phase: string;
+        aiTryOnMode?: StorefrontBootstrapDto['serviceStatus']['aiTryOnMode'];
+      };
+      servicesStatus?: Record<string, 'ok' | 'degraded' | 'down'>;
+    };
+
+    const payload: PublicStorefrontBootstrapPayload = stripStorefrontSensitiveFields({
       brand: mergedCampaign.intro?.brandName
         ? `${mergedCampaign.intro.brandName} · ${mergedCampaign.intro.brandSub}`
-        : 'TryVibe · Fashion Atelier',
+        : 'TryVibe · Fashion Store',
       platformVersion: '3.0.0',
+      degraded: !catalogOk,
+      isEmpty,
       campaign: {
         code: mergedCampaign.code,
         title: hero.title || mergedCampaign.title,
@@ -831,18 +742,17 @@ export class StorefrontBffService {
           sanitizeHeroVideoUrl(hero.videoWebmUrl ?? mergedCampaign.heroVideoUrl) ??
           undefined,
         heroPosterUrl:
-          hero.posterUrl ??
-          mergedCampaign.heroPosterUrl ??
-          DEFAULT_HERO_POSTER_URL,
+          hero.posterUrl ?? mergedCampaign.heroPosterUrl ?? undefined,
         ctaLabel: hero.primaryCtaLabel || mergedCampaign.ctaLabel,
         serviceNote: hero.serviceNote || mergedCampaign.serviceNote,
       },
-      rackPreviewCount: rawFeatured.length > 0 ? rawFeatured.length : 12,
+      rackPreviewCount: rawFeatured.length,
       occasions: mappedOccasions,
       seasonalCollections: mappedSeasons,
       serviceStatus: {
         bff: catalogOk ? 'ok' : 'degraded',
-        aiTryOnMode: this.config.vtonProvider,
+        status: catalogOk ? 'ok' : 'unavailable',
+        ...(includeInternalTopology ? { aiTryOnMode: this.config.vtonProvider } : {}),
         phase: 'phase-3',
       },
       generatedAt: new Date().toISOString(),
@@ -852,7 +762,7 @@ export class StorefrontBffService {
       seasons: rawSeasons as StorefrontBootstrapDto['seasons'],
       packagingOptions: rawPackaging as StorefrontBootstrapDto['packagingOptions'],
       homepageCampaign: mergedCampaign,
-      servicesStatus,
+      ...(includeInternalTopology && servicesStatus ? { servicesStatus } : {}),
     });
 
     const responseEnvelope = createApiResponse(payload, {
@@ -861,7 +771,7 @@ export class StorefrontBffService {
     });
     const serializedEnvelope = JSON.stringify(responseEnvelope);
 
-    if (catalogOk) {
+    if (catalogOk && !includeInternalTopology) {
       await this.redis.setSafe(
         STOREFRONT_BOOTSTRAP_CACHE_KEY,
         serializedEnvelope,
@@ -871,7 +781,7 @@ export class StorefrontBffService {
       res.setHeader('Cache-Control', 'no-store');
     }
 
-    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('X-Cache', includeInternalTopology ? 'BYPASS' : 'MISS');
     res.setHeader('X-Cache-Key', STOREFRONT_BOOTSTRAP_CACHE_KEY);
     res.status(200).type('application/json').send(serializedEnvelope);
   }
@@ -890,7 +800,7 @@ export class StorefrontBffService {
     await this.handleCachedCatalogProxy({
       cacheKey: STOREFRONT_OCCASIONS_CACHE_KEY,
       ttlSeconds: OCCASIONS_TTL_SECONDS,
-      downstreamPath: '/v1/catalog/occasions',
+      downstreamPath: '/v1/catalog/occasions?activeOnly=true',
       req,
       res,
     });
@@ -900,7 +810,7 @@ export class StorefrontBffService {
     await this.handleCachedCatalogProxy({
       cacheKey: STOREFRONT_SEASONS_CACHE_KEY,
       ttlSeconds: SEASONS_TTL_SECONDS,
-      downstreamPath: '/v1/catalog/seasons',
+      downstreamPath: '/v1/catalog/seasons?activeOnly=true',
       req,
       res,
     });
@@ -1060,7 +970,24 @@ export class StorefrontBffService {
     req: Request,
     res: Response,
   ): Promise<void> {
-    const canonical = buildCanonicalQueryString(query);
+    const normalizedQuery: Record<string, unknown> = { ...query };
+    const queryAliases: ReadonlyArray<[string, string]> = [
+      ['color_family', 'colorFamily'],
+      ['category_slug', 'categorySlug'],
+      ['min_price', 'minPrice'],
+      ['max_price', 'maxPrice'],
+      ['in_stock', 'inStock'],
+      ['page_size', 'pageSize'],
+      ['size_code', 'sizeCode'],
+    ];
+    for (const [snakeKey, camelKey] of queryAliases) {
+      if (normalizedQuery[camelKey] === undefined && normalizedQuery[snakeKey] !== undefined) {
+        normalizedQuery[camelKey] = normalizedQuery[snakeKey];
+      }
+      delete normalizedQuery[snakeKey];
+    }
+
+    const canonical = buildCanonicalQueryString(normalizedQuery);
     const cacheKey = `bff:storefront:products:${canonical || 'all'}`;
     const querySuffix = canonical ? `?${canonical}` : '';
 
@@ -1215,15 +1142,100 @@ export class StorefrontBffService {
     );
   }
 
-  async handleRagQuery(body: unknown, req: Request, res: Response): Promise<void> {
+  async handleRagQuery(
+    body: unknown,
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const clientIp = this.proxy.extractClientIp(req);
+
+    // Strip any client-spoofed privileged headers before optional JWT verification
+    delete req.headers['x-user-id'];
+    delete req.headers['x-user-roles'];
+    delete req.headers['x-actor-roles'];
+    delete req.headers['x-supplier-id'];
+    delete req.headers['x-internal-secret'];
+    delete req.headers['x-user-email'];
+    delete req.headers['x-user-name'];
+    delete req.headers['x-loyalty-tier'];
+
+    const user = await this.jwtVerifier.verifyRequestOptional(req);
+    const bodyObj = asRecord(body) ?? {};
+    const rawQuery =
+      typeof bodyObj.query === 'string'
+        ? bodyObj.query.trim()
+        : typeof bodyObj.question === 'string'
+          ? bodyObj.question.trim()
+          : typeof bodyObj.q === 'string'
+            ? bodyObj.q.trim()
+            : '';
+
+    if (!rawQuery || rawQuery.length > 2000) {
+      res.status(400).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Trường "query" (hoặc "question") phải là chuỗi từ 1 đến 2000 ký tự.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const limitCandidate = Number(bodyObj.limit ?? bodyObj.topK ?? 5);
+    const limit =
+      Number.isInteger(limitCandidate) && limitCandidate >= 1 && limitCandidate <= 20
+        ? limitCandidate
+        : 5;
+
+    const headerGuestRaw = req.headers['x-guest-session-id'];
+    const headerGuest = Array.isArray(headerGuestRaw) ? headerGuestRaw[0] : headerGuestRaw;
+    const guestSessionId =
+      typeof headerGuest === 'string' && headerGuest.trim().length > 0
+        ? headerGuest.trim().slice(0, 128)
+        : typeof bodyObj.guestSessionId === 'string' && bodyObj.guestSessionId.trim().length > 0
+          ? bodyObj.guestSessionId.trim().slice(0, 128)
+          : `guest-${createHash('sha256').update(clientIp).digest('hex').slice(0, 16)}`;
+
+    // Stage 9A Fix B14: Route /bff/v1/storefront/rag/query through mcp-copilot:4010
+    // so every Storefront RAG query passes through 8-Layer AI Guardrails & Telemetry
+    // instead of bypassing directly to catalog-lookbook:4002.
     const upstream = await this.proxy.request({
       method: 'POST',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/rag/query`,
-      req,
-      body,
+      url: `${this.config.upstreams.mcpCopilotUrl}/internal/chatbot/storefront/rag-query`,
+      req: user ? req : undefined,
+      body: {
+        query: rawQuery,
+        portal: 'STOREFRONT',
+        limit,
+        topK: limit,
+        guestSessionId,
+        ...(user ? { userId: user.sub } : {}),
+      },
+      correlationId,
+      timeoutMs: 25_000,
+      extraHeaders: {
+        'x-internal-secret': this.config.internalServiceSecret,
+        ...(user
+          ? {
+              'x-user-id': user.sub,
+              'x-user-email': user.email,
+              'x-user-roles': Role.CUSTOMER,
+              'x-actor-roles': Role.CUSTOMER,
+              'x-loyalty-tier': user.loyaltyTier,
+            }
+          : {
+              'x-user-roles': 'GUEST_CUSTOMER',
+              'x-actor-roles': 'GUEST_CUSTOMER',
+            }),
+        'x-guest-session-id': guestSessionId,
+        'x-client-ip': clientIp,
+        'X-Forwarded-For': clientIp,
+      },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
+      sanitizeStorefrontChatPayload(payload),
     );
   }
 
@@ -1377,6 +1389,7 @@ export class StorefrontBffService {
           correlationId,
           timeoutMs: 65_000,
           extraHeaders: {
+            'x-internal-secret': this.config.internalServiceSecret,
             'x-user-id': user.sub,
             'x-user-roles': Role.CUSTOMER,
             'x-actor-roles': Role.CUSTOMER,
@@ -1582,18 +1595,67 @@ export class StorefrontBffService {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const bodyRec =
       body && typeof body === 'object' && !Array.isArray(body)
-        ? (body as Record<string, unknown>)
+        ? { ...(body as Record<string, unknown>) }
         : {};
     const derivedUserName =
       typeof bodyRec.reviewerName === 'string' && bodyRec.reviewerName.trim().length > 0
         ? bodyRec.reviewerName.trim()
         : user.email.split('@')[0] || 'Khách hàng TryVibe';
 
+    // Validate & sanitize optional Stage 8 review photoUrls (max 5 safe URLs)
+    const rawPhotoUrls = bodyRec.photoUrls ?? bodyRec.photo_urls;
+    if (rawPhotoUrls !== undefined) {
+      if (!Array.isArray(rawPhotoUrls) || rawPhotoUrls.length > 5) {
+        res.status(400).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'Danh sách ảnh đánh giá (photoUrls) phải là mảng tối đa 5 đường dẫn hợp lệ.',
+            undefined,
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      const sanitizedUrls: string[] = [];
+      for (const entry of rawPhotoUrls) {
+        if (typeof entry !== 'string') {
+          res.status(400).json(
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Đường dẫn ảnh đánh giá không hợp lệ.',
+              undefined,
+              { correlationId, service: this.config.serviceName },
+            ),
+          );
+          return;
+        }
+        const trimmedUrl = entry.trim();
+        const isSafeUrl =
+          trimmedUrl.startsWith('https://') ||
+          trimmedUrl.startsWith('http://') ||
+          trimmedUrl.startsWith('/media/');
+        if (!isSafeUrl || trimmedUrl.length > 1000) {
+          res.status(400).json(
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Ảnh đánh giá chỉ chấp nhận URL ảnh hợp lệ (https://, http:// hoặc /media/).',
+              undefined,
+              { correlationId, service: this.config.serviceName },
+            ),
+          );
+          return;
+        }
+        sanitizedUrls.push(trimmedUrl);
+      }
+      bodyRec.photoUrls = sanitizedUrls;
+      delete bodyRec.photo_urls;
+    }
+
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.notifyReviewServiceUrl}/v1/reviews`,
       req,
-      body,
+      body: bodyRec,
       correlationId,
       extraHeaders: {
         'x-user-id': user.sub,
@@ -1720,6 +1782,7 @@ export class StorefrontBffController {
   }
 
   @Post('chat')
+  @UseGuards(CustomerAuthGuard)
   async chatStorefront(
     @Body() body: unknown,
     @Req() req: AuthenticatedRequest,
@@ -1743,9 +1806,10 @@ export class StorefrontBffController {
   }
 
   @Post('rag/query')
+  @UseGuards(CustomerAuthGuard)
   async queryRag(
     @Body() body: unknown,
-    @Req() req: Request,
+    @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
     await this.storefront.handleRagQuery(body, req, res);

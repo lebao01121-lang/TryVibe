@@ -1,3 +1,7 @@
+# ==============================================================================
+# TryVibe Fashion Store Monorepo — Hardened .gitignore (GitHub Push-Safe)
+# ==============================================================================
+
 # Dependencies
 node_modules/
 .pnpm-store/
@@ -10,30 +14,80 @@ out/
 .turbo/
 *.tsbuildinfo
 
-# Environment & Local Secrets / Dev Harness Storage
+# Environment & Local Secrets (NEVER commit real .env, keys, or credentials!)
 .env
-.env.local
-.env.*.local
+.env.*
+*.env
+!.env.example
+!**/.env.example
 .secrets/
-.local-pgdata/
-.local-minio/
-.project-data/
-services/ai-tryon/.tmp_vton/
+**/.secrets/
+kaggle.json
+**/kaggle.json
+*credentials*.json
+*service-account*.json
+.npmrc.local
 
-# Generated local TLS certificates
+# Private Keys, Certificates & Keystores
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
 infra/nginx/certs/*.crt
 infra/nginx/certs/*.key
 infra/nginx/certs/*.pem
 
+# Local Databases, Storage, Backups & Dev Harness Data (D: Drive / Local Only)
+.local-pgdata/
+.local-minio/
+.project-data/
+services/ai-tryon/.tmp_vton/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.dump
+*.sql.gz
+*.bak
+
+# Large AI Model Weights & Training Archives (>100MB GitHub limit protection)
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.gguf
+*.onnx
+!services/ai-tryon/app/preprocessing/models/face_detection_yunet_2023mar.onnx
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+
 # Python
 .venv/
+**/.venv/
 venv/
+**/venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Coverage & Logs
 coverage/
+.coverage
+**/.coverage*
 *.log
 npm-debug.log*
 pnpm-debug.log*
@@ -43,7 +97,8 @@ pnpm-debug.log*
 Thumbs.db
 .idea/
 *.swp
+*.swo
 
 # Office temp files
-~\$*
+~$*
 ~WR*.tmp

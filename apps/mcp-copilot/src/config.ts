@@ -16,6 +16,7 @@ export interface McpCopilotConfig {
   port: number;
   host: string;
   bffUrl: string;
+  aiTryonServiceUrl: string;
   ragVectorDatabaseUrl: string;
   redisUrl: string;
   meilisearchHost: string;
@@ -34,6 +35,10 @@ export interface McpCopilotConfig {
   defaultSupplierId: string;
   semanticCacheTtlSeconds: number;
   internalServiceSecret: string;
+  piiEncryptionSecret: string;
+  piiRetentionIntervalMs: number;
+  ragDataDirRoot?: string;
+  ragDbName?: string;
 }
 
 function loadEnvFileIfPresent(): void {
@@ -92,6 +97,9 @@ export function loadConfig(): McpCopilotConfig {
     port,
     host: process.env.MCP_COPILOT_HOST ?? '0.0.0.0',
     bffUrl: (process.env.BFF_URL ?? 'http://127.0.0.1:4000').replace(/\/+$/, ''),
+    aiTryonServiceUrl: (
+      process.env.AI_TRYON_SERVICE_URL ?? 'http://127.0.0.1:4009'
+    ).replace(/\/+$/, ''),
     ragVectorDatabaseUrl: (process.env.RAG_VECTOR_DATABASE_URL ?? '').trim(),
     redisUrl: (
       process.env.REDIS_URL ?? 'redis://:Atelier_Redis2026!@127.0.0.1:6379'
@@ -134,6 +142,17 @@ export function loadConfig(): McpCopilotConfig {
     internalServiceSecret: (
       process.env.INTERNAL_SERVICE_SECRET ?? 'Atelier_Internal_Svc_2026!'
     ).trim(),
+    piiEncryptionSecret: (
+      process.env.CHAT_PII_ENCRYPTION_KEY ??
+      process.env.INTERNAL_SERVICE_SECRET ??
+      'Atelier_Internal_Svc_2026!'
+    ).trim(),
+    piiRetentionIntervalMs: (() => {
+      const raw = Number(process.env.CHAT_PII_RETENTION_INTERVAL_MS ?? 21_600_000);
+      return Number.isFinite(raw) && raw >= 0 ? raw : 21_600_000;
+    })(),
+    ragDataDirRoot: process.env.RAG_PGLITE_DATA_DIR?.trim() || undefined,
+    ragDbName: process.env.RAG_DB_NAME?.trim() || undefined,
   };
 }
 

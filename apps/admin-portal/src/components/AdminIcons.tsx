@@ -345,6 +345,13 @@ export function AdminNavIcon({
         </svg>
       );
 
+    case 'campaigns-flash-sale':
+      return (
+        <svg {...props} {...rest}>
+          <path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" />
+        </svg>
+      );
+
     case 'promotions':
       return (
         <svg {...props} {...rest}>
@@ -355,12 +362,42 @@ export function AdminNavIcon({
         </svg>
       );
 
+    case 'marketing-automation':
+      return (
+        <svg {...props} {...rest}>
+          <path d="m3 11 18-5v12L3 13v-2Z" />
+          <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+          <path d="M18 8.5v7" />
+        </svg>
+      );
+
+    case 'affiliates':
+      return (
+        <svg {...props} {...rest}>
+          <circle cx="18" cy="5" r="3" />
+          <circle cx="6" cy="12" r="3" />
+          <circle cx="18" cy="19" r="3" />
+          <path d="m8.6 13.5 6.8 4" />
+          <path d="m15.4 6.5-6.8 4" />
+        </svg>
+      );
+
     case 'media':
       return (
         <svg {...props} {...rest}>
           <rect width="18" height="18" x="3" y="3" rx="2.5" />
           <circle cx="9" cy="9" r="2" />
           <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+        </svg>
+      );
+
+    case 'hero-stage':
+      return (
+        <svg {...props} {...rest}>
+          <rect width="20" height="14" x="2" y="4" rx="2.5" />
+          <polygon points="10 8.5 15.5 11 10 13.5 10 8.5" />
+          <path d="M8 21h8" />
+          <path d="M12 18v3" />
         </svg>
       );
 
@@ -422,6 +459,16 @@ export function AdminNavIcon({
       return (
         <svg {...props} {...rest}>
           <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+        </svg>
+      );
+
+    case 'chatbot-sessions':
+      return (
+        <svg {...props} {...rest}>
+          <path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
+          <path d="M9 9h6" />
+          <path d="M9 13h4" />
+          <circle cx="17" cy="13" r="0.9" fill="currentColor" stroke="none" />
         </svg>
       );
 

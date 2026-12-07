@@ -59,7 +59,7 @@ const AUDIT_SCREENSHOT_DIR =
   process.env.VISUAL_AUDIT_DIR ||
   'C:\\Users\\Admin\\.gemini\\antigravity\\brain\\d1783908-6521-4608-8b37-41aae3ee9a65\\scratch\\visual-audit';
 
-const EXPECTED_HERO_EYEBROW = 'FASHION ATELIER · EST. 2019 · MAY ĐO THỦ CÔNG TẠI HÀ NỘI';
+const EXPECTED_HERO_EYEBROW = 'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
 
 const results = [];
 

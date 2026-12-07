@@ -8,14 +8,24 @@ import {
   Post,
   Req,
   Res,
+  UseGuards,
 } from '@nestjs/common';
+import {
+  createApiErrorResponse,
+  ErrorCode,
+  Role,
+  type JwtAccessPayload,
+} from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
 import {
   collectRawRequestBody,
   HttpProxyService,
 } from '../common/http-proxy.service';
+import { stripStorefrontSensitiveFields } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import { CurrentUser, type AuthenticatedRequest } from '../security/auth-types';
+import { CustomerAuthGuard } from '../security/guards';
 
 type RequestWithRawBody = Request & { rawBody?: Buffer };
 
@@ -31,6 +41,8 @@ const FORWARDED_WEBHOOK_HEADERS: readonly string[] = [
   'x-ghn-signature',
   'x-ghtk-signature',
   'x-ahamove-signature',
+  'x-viettelpost-signature',
+  'x-vtp-signature',
   'x-payos-signature',
   'x-momo-signature',
   'x-vnpay-signature',
@@ -221,6 +233,66 @@ export class PublicWebhooksController {
       `${this.config.paymentPromoServiceUrl}/v1/payments/sepay/webhook`,
       req,
       res,
+    );
+  }
+
+  /**
+   * Authenticated Storefront SePay live payment status endpoint (`/bff/v1/payments/sepay/status/:orderCode`).
+   * Mirrors `/bff/v1/storefront/payments/sepay/status/:orderCode` with strict CustomerAuthGuard
+   * and zero-trust owner identity binding so customer ownership is always enforced in payment-promo.
+   */
+  @Get('payments/sepay/status/:orderCode')
+  @UseGuards(CustomerAuthGuard)
+  async getSePayOrderStatus(
+    @Param('orderCode') orderCode: string,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+    @CurrentUser() user?: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const effectiveUser = user ?? req.user;
+    if (!effectiveUser?.sub) {
+      res.status(HttpStatus.UNAUTHORIZED).json(
+        createApiErrorResponse(
+          ErrorCode.UNAUTHORIZED,
+          'Vui lòng đăng nhập để kiểm tra trạng thái thanh toán SePay.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    delete req.headers['x-user-id'];
+    delete req.headers['x-user-roles'];
+    delete req.headers['x-actor-roles'];
+    delete req.headers['x-portal-scope'];
+    delete req.headers['x-supplier-id'];
+    delete req.headers['x-internal-secret'];
+
+    const extraHeaders: Record<string, string | undefined> = {
+      'x-user-id': effectiveUser.sub,
+      'x-user-roles': Role.CUSTOMER,
+      'x-actor-roles': Role.CUSTOMER,
+      'x-portal-scope': 'STOREFRONT',
+      'x-user-email': effectiveUser.email,
+      'x-loyalty-tier': effectiveUser.loyaltyTier,
+      'x-client-ip': this.proxy.extractClientIp(req),
+      'x-correlation-id': correlationId,
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
+
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/v1/payments/sepay/status/${encodeURIComponent(orderCode)}`,
+      req,
+      correlationId,
+      extraHeaders,
+      timeoutMs: 20_000,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      stripStorefrontSensitiveFields(payload),
     );
   }
 

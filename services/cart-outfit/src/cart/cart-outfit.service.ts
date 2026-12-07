@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AddCartItemSchema,
   AddOutfitBundleSchema,
+  AUTH_REQUIRED_FOR_SERVICE_MESSAGE,
   CreateSavedOutfitSchema,
   ErrorCode,
   MergeCartRequestSchema,
@@ -186,26 +187,19 @@ export class CartOutfitService {
   ) {}
 
   private resolveOwnerTarget(actor: CartActorContext): CartOwnerTarget {
-    if (actor.userId) {
+    if (actor.userId && actor.userId.trim().length > 0) {
+      const normalizedUserId = actor.userId.trim();
       return {
-        ownerKey: `user:${actor.userId}`,
-        redisKey: `cart:user:${actor.userId}`,
-        userId: actor.userId,
+        ownerKey: `user:${normalizedUserId}`,
+        redisKey: `cart:user:${normalizedUserId}`,
+        userId: normalizedUserId,
         guestSessionId: null,
       };
     }
-    if (actor.guestSessionId) {
-      return {
-        ownerKey: `guest:${actor.guestSessionId}`,
-        redisKey: `cart:guest:${actor.guestSessionId}`,
-        userId: null,
-        guestSessionId: actor.guestSessionId,
-      };
-    }
     throw new CartApiException(
-      HttpStatus.BAD_REQUEST,
-      ErrorCode.VALIDATION_ERROR,
-      'Thiếu định danh giỏ hàng (x-user-id hoặc x-guest-session-id). / Missing cart identity header.',
+      HttpStatus.UNAUTHORIZED,
+      ErrorCode.AUTH_REQUIRED_FOR_SERVICE,
+      AUTH_REQUIRED_FOR_SERVICE_MESSAGE,
     );
   }
 
@@ -285,7 +279,7 @@ export class CartOutfitService {
       SELECT id, owner_key, user_id, guest_session_id, packaging_option_id, gift_note, updated_at
       FROM carts
       WHERE owner_key = $1
-      LIMIT 1
+      FOR UPDATE
       `,
       [owner.ownerKey],
     );
@@ -993,6 +987,22 @@ export class CartOutfitService {
     const availRes = await this.upstream.fetchBatchAvailability(allSkuIds, actor.correlationId);
 
     const mergedState = await this.db.transaction(async (tx) => {
+      // Lock both carts rows in deterministic owner_key ASC order to prevent AB/BA deadlocks
+      // and serialize concurrent mergeGuestCart / addItem requests on the same carts.
+      const orderedKeys = [guestOwner.ownerKey, userOwner.ownerKey].sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      await tx.query<{ id: string }>(
+        `
+        SELECT id
+        FROM carts
+        WHERE owner_key IN ($1, $2)
+        ORDER BY owner_key ASC
+        FOR UPDATE
+        `,
+        [orderedKeys[0], orderedKeys[1]],
+      );
+
       const dbGuestState = await this.loadStateFromDb(tx, guestOwner);
       const guestHasContent =
         dbGuestState !== null &&
@@ -1229,6 +1239,7 @@ export class CartOutfitService {
   }
 
   async createSavedOutfit(rawBody: unknown, actor: CartActorContext): Promise<SavedOutfitDto> {
+    this.resolveOwnerTarget(actor);
     const parsed = CreateSavedOutfitSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new CartApiException(
@@ -1365,33 +1376,19 @@ export class CartOutfitService {
   }
 
   async listMySavedOutfits(actor: CartActorContext): Promise<SavedOutfitDto[]> {
-    if (!actor.userId && !actor.guestSessionId) {
-      return [];
-    }
+    const owner = this.resolveOwnerTarget(actor);
 
-    const res = actor.userId
-      ? await this.db.query<SavedOutfitRow>(
-          `
-          SELECT id, user_id, guest_session_id, share_code, title, slots_jsonb,
-                 packaging_option_id, gift_note, preview_url, created_at
-          FROM saved_outfits
-          WHERE user_id = $1
-          ORDER BY created_at DESC
-          LIMIT 50
-          `,
-          [actor.userId],
-        )
-      : await this.db.query<SavedOutfitRow>(
-          `
-          SELECT id, user_id, guest_session_id, share_code, title, slots_jsonb,
-                 packaging_option_id, gift_note, preview_url, created_at
-          FROM saved_outfits
-          WHERE guest_session_id = $1
-          ORDER BY created_at DESC
-          LIMIT 50
-          `,
-          [actor.guestSessionId],
-        );
+    const res = await this.db.query<SavedOutfitRow>(
+      `
+      SELECT id, user_id, guest_session_id, share_code, title, slots_jsonb,
+             packaging_option_id, gift_note, preview_url, created_at
+      FROM saved_outfits
+      WHERE user_id = $1
+      ORDER BY created_at DESC
+      LIMIT 50
+      `,
+      [owner.userId],
+    );
 
     const results: SavedOutfitDto[] = [];
     for (const row of res.rows) {

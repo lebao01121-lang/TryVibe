@@ -8,7 +8,6 @@ import tseslint from 'typescript-eslint';
 const NEXT_APP_FILES = [
   'apps/storefront/src/**/*.{ts,tsx}',
   'apps/admin-portal/src/**/*.{ts,tsx}',
-  'apps/partner-portal/src/**/*.{ts,tsx}',
   'packages/motion-kit/src/**/*.{ts,tsx}',
 ];
 
@@ -17,7 +16,6 @@ const NODE_FILES = [
   'apps/mcp-copilot/**/*.{ts,tsx,js,mjs,cjs}',
   'apps/storefront/*.{ts,js,mjs,cjs}',
   'apps/admin-portal/*.{ts,js,mjs,cjs}',
-  'apps/partner-portal/*.{ts,js,mjs,cjs}',
   'services/**/*.{ts,tsx,js,mjs,cjs}',
   'packages/**/*.{ts,tsx,js,mjs,cjs}',
   'scripts/**/*.{ts,js,mjs,cjs}',

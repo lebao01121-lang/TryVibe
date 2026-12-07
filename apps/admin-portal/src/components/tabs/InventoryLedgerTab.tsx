@@ -8,13 +8,18 @@ import {
   type FormEvent,
 } from 'react';
 import {
+  InventoryAgingBucketKey,
   InventoryLedgerReason,
   Permission,
   ReservationStatus,
   WarehouseType,
+  canReadCostPrice,
   hasPermission,
+  type InventoryAgingBucketSummary,
   type InventoryLedgerEntryDto,
+  type InventoryValuationsResponseDto,
   type Role,
+  type StockCardResponseDto,
   type StockLevelAdminDto,
   type StockReservationAdminDto,
   type WarehouseDto,
@@ -32,7 +37,11 @@ import {
   getAdminSession,
   type PaginationMeta,
 } from '@/lib/api-client';
+import { ShieldLockIcon } from '../AdminIcons';
+import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import { usePagination } from '@/hooks/usePagination';
+import { TwoStepTransfersPanel } from './inventory/TwoStepTransfersPanel';
 
 export interface InventoryLedgerTabProps {
   roles?: readonly Role[];
@@ -79,6 +88,10 @@ function formatSignedDelta(value: number): string {
   return String(value);
 }
 
+function formatVnd(amount: number): string {
+  return `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
+}
+
 const RESERVATION_STATUS_META: Record<
   ReservationStatus,
   { label: string; className: string }
@@ -105,13 +118,17 @@ const LEDGER_REASON_LABELS: Record<string, string> = {
   [InventoryLedgerReason.INITIAL_SEED]: 'Khởi tạo tồn',
   [InventoryLedgerReason.RESERVE]: 'Giữ chỗ (Reserve)',
   [InventoryLedgerReason.COMMIT]: 'Chốt đơn (Commit)',
+  [InventoryLedgerReason.OUTBOUND_SHIP]: 'Xuất kho giao vận',
   [InventoryLedgerReason.RELEASE_EXPIRED]: 'Tự nhả hết hạn',
-  [InventoryLedgerReason.CANCEL_RELEASE]: 'Hủy giữ chỗ',
+  [InventoryLedgerReason.CANCEL_RELEASE]: 'Hủy giữ chỗ / Hoàn tồn',
   [InventoryLedgerReason.GRN_INBOUND]: 'Nhập kho GRN',
   [InventoryLedgerReason.RMA_RESTOCK]: 'Hoàn kho RMA',
+  [InventoryLedgerReason.OUTBOUND_RTV]: 'Xuất trả NCC (RTV)',
+  [InventoryLedgerReason.SHRINKAGE_WRITE_OFF]: 'Hao hụt / Hủy hàng',
   [InventoryLedgerReason.ADJUSTMENT]: 'Kiểm kê / Điều chỉnh',
-  TRANSFER_OUT: 'Xuất chuyển kho',
-  TRANSFER_IN: 'Nhập chuyển kho',
+  [InventoryLedgerReason.TRANSFER_IN_TRANSIT]: 'Chuyển kho đi đường',
+  [InventoryLedgerReason.TRANSFER_OUT]: 'Xuất chuyển kho',
+  [InventoryLedgerReason.TRANSFER_IN]: 'Nhập chuyển kho',
 };
 
 const ADJUSTMENT_REASON_CODES = [
@@ -124,17 +141,51 @@ const ADJUSTMENT_REASON_CODES = [
 
 const LEDGER_TYPE_OPTIONS = [
   { value: 'ALL', label: 'Tất cả loại biến động' },
-  { value: 'ADJUSTMENT', label: 'Kiểm kê / Điều chỉnh' },
-  { value: 'TRANSFER_OUT', label: 'Chuyển kho đi (TRANSFER_OUT)' },
-  { value: 'TRANSFER_IN', label: 'Chuyển kho đến (TRANSFER_IN)' },
   { value: 'GRN_INBOUND', label: 'Nhập kho GRN' },
+  { value: 'OUTBOUND_SHIP', label: 'Xuất kho giao vận (OUTBOUND_SHIP)' },
   { value: 'RESERVE', label: 'Giữ chỗ 15p' },
-  { value: 'COMMIT', label: 'Chốt đơn' },
+  { value: 'COMMIT', label: 'Chốt đơn (COMMIT)' },
   { value: 'CANCEL_RELEASE', label: 'Hủy giữ chỗ' },
   { value: 'RELEASE_EXPIRED', label: 'Hết hạn giữ chỗ' },
   { value: 'RMA_RESTOCK', label: 'Hoàn kho RMA' },
+  { value: 'OUTBOUND_RTV', label: 'Xuất trả NCC (RTV)' },
+  { value: 'SHRINKAGE_WRITE_OFF', label: 'Hao hụt / Hư hỏng' },
+  { value: 'ADJUSTMENT', label: 'Kiểm kê / Điều chỉnh' },
+  { value: 'TRANSFER_IN_TRANSIT', label: 'Chuyển kho đi đường' },
+  { value: 'TRANSFER_OUT', label: 'Chuyển kho đi (TRANSFER_OUT)' },
+  { value: 'TRANSFER_IN', label: 'Chuyển kho đến (TRANSFER_IN)' },
 ] as const;
 
+const AGING_BUCKET_META: Record<
+  InventoryAgingBucketKey,
+  { label: string; tone: 'emerald' | 'gold' | 'amber' | 'crimson'; badgeCls: string }
+> = {
+  [InventoryAgingBucketKey.DAYS_0_30]: {
+    label: '0 – 30 ngày (Hàng mới)',
+    tone: 'emerald',
+    badgeCls: 'border-[#2E6B47]/35 bg-[#F2FBF6] text-[#1E4B32]',
+  },
+  [InventoryAgingBucketKey.DAYS_31_60]: {
+    label: '31 – 60 ngày (Bình thường)',
+    tone: 'gold',
+    badgeCls: 'border-[#B08A4A]/45 bg-[#FFF8EB] text-[#8A5A12]',
+  },
+  [InventoryAgingBucketKey.DAYS_61_90]: {
+    label: '61 – 90 ngày (Cần thúc đẩy)',
+    tone: 'amber',
+    badgeCls: 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]',
+  },
+  [InventoryAgingBucketKey.DAYS_90_PLUS]: {
+    label: '90+ ngày (Tồn chậm / Xả kho)',
+    tone: 'crimson',
+    badgeCls: 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]',
+  },
+};
+
+type InventorySubTab =
+  | 'OPERATIONS'
+  | 'TRANSFERS_2STEP'
+  | 'STOCK_CARD_VALUATIONS';
 type StockStatusFilter = 'ALL' | 'LOW' | 'OUT' | 'RESERVED';
 type ReservationStatusFilter = 'ALL' | ReservationStatus;
 
@@ -153,6 +204,22 @@ export function InventoryLedgerTab({
     effectiveRoles,
     Permission.INVENTORY_STOCK_WRITE,
   );
+  // Strict Layer-5 RBAC check: hides WAC / Unit Cost / Inventory Value / Landed Cost for ORDER_STAFF & CATALOG_AI_OPERATOR
+  const showCostData = canReadCostPrice(effectiveRoles);
+
+  const [activeSubTab, setActiveSubTab] =
+    useState<InventorySubTab>('OPERATIONS');
+  const [valuationsData, setValuationsData] =
+    useState<InventoryValuationsResponseDto | null>(null);
+  const [valuationsLoading, setValuationsLoading] = useState(false);
+  const [valuationsSearch, setValuationsSearch] = useState('');
+  const [selectedStockCardSku, setSelectedStockCardSku] = useState('');
+  const [stockCardDateFrom, setStockCardDateFrom] = useState('');
+  const [stockCardDateTo, setStockCardDateTo] = useState('');
+  const [stockCardData, setStockCardData] =
+    useState<StockCardResponseDto | null>(null);
+  const [stockCardLoading, setStockCardLoading] = useState(false);
+  const [stockCardError, setStockCardError] = useState<string | null>(null);
 
   const [warehouses, setWarehouses] = useState<WarehouseDto[]>([]);
   const [stockLevels, setStockLevels] = useState<ExtendedStockLevel[]>([]);
@@ -343,9 +410,101 @@ export function InventoryLedgerTab({
     setLoading(false);
   }, [loadLedger]);
 
+  const loadValuations = useCallback(
+    async (whCode = selectedWarehouseCode, searchText = valuationsSearch) => {
+      setValuationsLoading(true);
+      const qs = buildQueryString({
+        warehouseCode: whCode !== 'ALL' ? whCode : undefined,
+        search: searchText.trim() || undefined,
+      });
+      const res = await adminFetch<InventoryValuationsResponseDto>(
+        `/api/v1/admin/inventory/valuations${qs}`,
+      );
+      if (res.ok && res.data) {
+        setValuationsData(res.data);
+        if (res.data.items.length > 0) {
+          setSelectedStockCardSku(
+            (prev) => prev || res.data!.items[0]!.skuId,
+          );
+        }
+      }
+      setValuationsLoading(false);
+    },
+    [selectedWarehouseCode, valuationsSearch],
+  );
+
+  const loadStockCard = useCallback(
+    async (
+      skuKey: string,
+      whCode = selectedWarehouseCode,
+      fromDate = stockCardDateFrom,
+      toDate = stockCardDateTo,
+    ) => {
+      if (!skuKey.trim()) {
+        setStockCardData(null);
+        return;
+      }
+      setStockCardLoading(true);
+      setStockCardError(null);
+      const qs = buildQueryString({
+        warehouseCode: whCode !== 'ALL' ? whCode : undefined,
+        dateFrom: fromDate || undefined,
+        dateTo: toDate || undefined,
+      });
+      const res = await adminFetch<StockCardResponseDto>(
+        `/api/v1/admin/inventory/stock-card/${encodeURIComponent(skuKey.trim())}${qs}`,
+      );
+      if (res.ok && res.data) {
+        setStockCardData(res.data);
+      } else {
+        setStockCardData(null);
+        setStockCardError(
+          res.error?.message ||
+            'Chưa thể tải Thẻ kho Giá trị cho SKU này. Kiểm tra dịch vụ inventory (:4004).',
+        );
+      }
+      setStockCardLoading(false);
+    },
+    [selectedWarehouseCode, stockCardDateFrom, stockCardDateTo],
+  );
+
   useEffect(() => {
     void loadAllInventoryData();
   }, [loadAllInventoryData]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'STOCK_CARD_VALUATIONS') return;
+    void loadValuations(selectedWarehouseCode, valuationsSearch);
+  }, [activeSubTab, loadValuations, selectedWarehouseCode, valuationsSearch]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'STOCK_CARD_VALUATIONS') return;
+    const effectiveSku =
+      selectedStockCardSku ||
+      valuationsData?.items?.[0]?.skuId ||
+      stockLevels[0]?.skuId ||
+      '';
+    if (!effectiveSku) return;
+    if (effectiveSku !== selectedStockCardSku) {
+      setSelectedStockCardSku(effectiveSku);
+      return;
+    }
+    void loadStockCard(
+      effectiveSku,
+      selectedWarehouseCode,
+      stockCardDateFrom,
+      stockCardDateTo,
+    );
+  }, [
+    activeSubTab,
+    loadStockCard,
+    selectedStockCardSku,
+    selectedWarehouseCode,
+    stockCardDateFrom,
+    stockCardDateTo,
+    stockLevels,
+    valuationsData?.items,
+  ]);
 
   useEffect(() => {
     void loadLedger(
@@ -564,6 +723,53 @@ export function InventoryLedgerTab({
       return true;
     });
   }, [reservations, reservationFilter, selectedWarehouseCode]);
+
+  const stockPag = usePagination(filteredStockLevels, {
+    defaultPageSize: 15,
+    pageSizeOptions: [10, 15, 20, 50, 100],
+    resetDeps: [selectedWarehouseCode, searchQuery, stockStatusFilter],
+  });
+
+  const reservationsPag = usePagination(filteredReservations, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [reservationFilter, selectedWarehouseCode],
+  });
+
+  const valuationItems = useMemo(
+    () => valuationsData?.items ?? [],
+    [valuationsData?.items],
+  );
+  const valuationsPag = usePagination(valuationItems, {
+    defaultPageSize: 15,
+    pageSizeOptions: [10, 15, 20, 50, 100],
+    resetDeps: [selectedWarehouseCode, valuationsSearch, activeSubTab],
+  });
+
+  const stockCardMovements = useMemo(
+    () => stockCardData?.movements ?? [],
+    [stockCardData?.movements],
+  );
+  const stockCardPag = usePagination(stockCardMovements, {
+    defaultPageSize: 15,
+    pageSizeOptions: [10, 15, 20, 50, 100],
+    resetDeps: [
+      selectedStockCardSku,
+      selectedWarehouseCode,
+      stockCardDateFrom,
+      stockCardDateTo,
+    ],
+  });
+
+  const fifoLotItems = useMemo(
+    () => valuationsData?.fifoLots ?? [],
+    [valuationsData?.fifoLots],
+  );
+  const fifoLotsPag = usePagination(fifoLotItems, {
+    defaultPageSize: 15,
+    pageSizeOptions: [10, 15, 20, 50, 100],
+    resetDeps: [selectedWarehouseCode, valuationsSearch, activeSubTab],
+  });
 
   // Write Handlers
   const handleSubmitAdjustment = async (e: FormEvent<HTMLFormElement>) => {
@@ -898,6 +1104,56 @@ export function InventoryLedgerTab({
           </div>
         ) : null}
 
+        {/* Stage 5 Sub-Tab Switcher: Operations vs Stock Card / FIFO / WAC */}
+        <div
+          role="tablist"
+          aria-label="Phân hệ tồn kho"
+          className="mt-5 inline-flex flex-wrap gap-1.5 rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'OPERATIONS'}
+            data-testid="inventory-subtab-operations"
+            onClick={() => setActiveSubTab('OPERATIONS')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
+              activeSubTab === 'OPERATIONS'
+                ? 'bg-[#1C1410] text-[#EBCF8F] shadow-sm'
+                : 'text-[#5C4B41] hover:text-[#1C1410]'
+            }`}
+          >
+            Tồn kho &amp; Sổ cái Vận hành
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'TRANSFERS_2STEP'}
+            data-testid="inventory-subtab-transfers-2step"
+            onClick={() => setActiveSubTab('TRANSFERS_2STEP')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
+              activeSubTab === 'TRANSFERS_2STEP'
+                ? 'bg-[#1C1410] text-[#EBCF8F] shadow-sm'
+                : 'text-[#5C4B41] hover:text-[#1C1410]'
+            }`}
+          >
+            Phiếu chuyển kho 2 bước (IN_TRANSIT)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'STOCK_CARD_VALUATIONS'}
+            data-testid="inventory-subtab-valuations"
+            onClick={() => setActiveSubTab('STOCK_CARD_VALUATIONS')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
+              activeSubTab === 'STOCK_CARD_VALUATIONS'
+                ? 'bg-[#1C1410] text-[#EBCF8F] shadow-sm'
+                : 'text-[#5C4B41] hover:text-[#1C1410]'
+            }`}
+          >
+            Thẻ kho Giá trị &amp; Lô FIFO/WAC
+          </button>
+        </div>
+
         {/* Warehouse Summary Filter Pills */}
         <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <button
@@ -1025,8 +1281,23 @@ export function InventoryLedgerTab({
         </div>
       </section>
 
-      {/* Searchable & Filterable SKU Stock Table with Inline safetyThreshold Edit */}
-      <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
+      {activeSubTab === 'TRANSFERS_2STEP' ? (
+        <TwoStepTransfersPanel
+          warehouses={warehouseOptions}
+          stockLevels={stockLevels}
+          canWriteInventory={canWriteInventory}
+          showCostData={showCostData}
+          onRefreshInventory={async () => {
+            await loadAllInventoryData();
+            onRefreshOverview?.();
+          }}
+        />
+      ) : null}
+
+      {activeSubTab === 'OPERATIONS' ? (
+        <>
+          {/* Searchable & Filterable SKU Stock Table with Inline safetyThreshold Edit */}
+          <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="ledger-eyebrow text-[#8A672C]">
@@ -1071,18 +1342,18 @@ export function InventoryLedgerTab({
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
               <tr>
-                <th className="px-3.5 py-3">Kho</th>
-                <th className="px-3.5 py-3">SKU</th>
-                <th className="px-3.5 py-3 text-right">Available</th>
-                <th className="px-3.5 py-3 text-right">Reserved</th>
-                <th className="px-3.5 py-3 text-right">Committed</th>
-                <th className="px-3.5 py-3 text-right">Damaged</th>
-                <th className="px-3.5 py-3 text-right">Ngưỡng an toàn</th>
-                <th className="px-3.5 py-3">Trạng thái</th>
+                <th className="whitespace-nowrap px-3.5 py-3">Kho</th>
+                <th className="whitespace-nowrap px-3.5 py-3">SKU</th>
+                <th className="whitespace-nowrap px-3.5 py-3 text-right">Available</th>
+                <th className="whitespace-nowrap px-3.5 py-3 text-right">Reserved</th>
+                <th className="whitespace-nowrap px-3.5 py-3 text-right">Committed</th>
+                <th className="whitespace-nowrap px-3.5 py-3 text-right">Damaged</th>
+                <th className="whitespace-nowrap px-3.5 py-3 text-right">Ngưỡng an toàn</th>
+                <th className="whitespace-nowrap px-3.5 py-3">Trạng thái</th>
                 {canWriteInventory ? (
-                  <th className="px-3.5 py-3 text-right">Thao tác</th>
+                  <th className="whitespace-nowrap px-3.5 py-3 text-right">Thao tác</th>
                 ) : (
-                  <th className="px-3.5 py-3">Cập nhật</th>
+                  <th className="whitespace-nowrap px-3.5 py-3">Cập nhật</th>
                 )}
               </tr>
             </thead>
@@ -1099,7 +1370,7 @@ export function InventoryLedgerTab({
                   </td>
                 </tr>
               ) : (
-                filteredStockLevels.slice(0, 150).map((row) => {
+                stockPag.paginatedItems.map((row) => {
                   const threshold =
                     row.safetyThreshold ?? row.lowStockThreshold ?? 3;
                   const isOut = row.availableQty === 0;
@@ -1110,20 +1381,23 @@ export function InventoryLedgerTab({
 
                   return (
                     <tr key={row.id} className="hover:bg-[#FBF7EF]/70">
-                      <td className="px-3.5 py-2.5">
+                      <td className="whitespace-nowrap px-3.5 py-2.5">
                         <span className="rounded-md bg-[#F4EBDA] px-2 py-0.5 font-mono text-[11px] font-medium text-[#1C1410]">
                           {row.warehouseCode}
                         </span>
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono">
-                        <p className="font-semibold text-[#1C1410]">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono">
+                        <p
+                          className="max-w-[220px] truncate font-semibold text-[#1C1410]"
+                          title={row.skuCode || row.skuId}
+                        >
                           {row.skuCode || row.skuId.slice(0, 14)}
                         </p>
                         <p className="text-[10px] text-[#7A6A5B]">
                           {row.skuId.slice(0, 18)}…
                         </p>
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
+                      <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
                         <span>{row.availableQty}</span>
                         <div className="ml-auto mt-1 w-20">
                           <LiveStreamProgressBar
@@ -1141,16 +1415,16 @@ export function InventoryLedgerTab({
                           />
                         </div>
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-[#8A5A12]">
+                      <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[#8A5A12]">
                         {row.reservedQty}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-[#1E4B32]">
+                      <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[#1E4B32]">
                         {row.committedQty}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-[#8B2E2E]">
+                      <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[#8B2E2E]">
                         {row.damagedQty ?? 0}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono">
+                      <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono">
                         {isEditingThreshold && canWriteInventory ? (
                           <div className="inline-flex items-center justify-end gap-1">
                             <input
@@ -1201,42 +1475,42 @@ export function InventoryLedgerTab({
                           </div>
                         )}
                       </td>
-                      <td className="px-3.5 py-2.5">
+                      <td className="whitespace-nowrap px-3.5 py-2.5">
                         {isOut ? (
-                          <span className="inline-flex rounded-full border border-[#8B2E2E]/40 bg-[#FFF5F4] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#8B2E2E]">
+                          <span className="inline-flex whitespace-nowrap rounded-full border border-[#8B2E2E]/40 bg-[#FFF5F4] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#8B2E2E]">
                             Out of Stock
                           </span>
                         ) : isLow ? (
-                          <span className="inline-flex rounded-full border border-[#D9822B]/45 bg-[#FFF6E5] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#9A5B13]">
+                          <span className="inline-flex whitespace-nowrap rounded-full border border-[#D9822B]/45 bg-[#FFF6E5] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#9A5B13]">
                             Low Stock · Còn {row.availableQty}
                           </span>
                         ) : (
-                          <span className="inline-flex rounded-full border border-[#2E6B47]/35 bg-[#F2FBF6] px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.1em] text-[#1E4B32]">
+                          <span className="inline-flex whitespace-nowrap rounded-full border border-[#2E6B47]/35 bg-[#F2FBF6] px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.1em] text-[#1E4B32]">
                             Ổn định
                           </span>
                         )}
                       </td>
                       {canWriteInventory ? (
-                        <td className="px-3.5 py-2.5 text-right">
+                        <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openQuickAdjustForRow(row)}
-                              className="rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-2.5 py-1 text-[10px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                              className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-2.5 py-1 text-[10px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
                             >
                               ± Điều chỉnh
                             </button>
                             <button
                               type="button"
                               onClick={() => openQuickTransferForRow(row)}
-                              className="rounded-full border border-[#B08A4A]/35 bg-white px-2.5 py-1 text-[10px] font-medium text-[#8A672C] hover:bg-[#F4EBDA]"
+                              className="whitespace-nowrap rounded-full border border-[#B08A4A]/35 bg-white px-2.5 py-1 text-[10px] font-medium text-[#8A672C] hover:bg-[#F4EBDA]"
                             >
                               ⇄ Chuyển
                             </button>
                           </div>
                         </td>
                       ) : (
-                        <td className="px-3.5 py-2.5 font-mono text-[11px] text-[#7A6A5B]">
+                        <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-[#7A6A5B]">
                           {formatDateTime(row.updatedAt)}
                         </td>
                       )}
@@ -1247,6 +1521,16 @@ export function InventoryLedgerTab({
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          page={stockPag.page}
+          pageSize={stockPag.pageSize}
+          totalItems={stockPag.totalItems}
+          onPageChange={stockPag.setPage}
+          onPageSizeChange={stockPag.setPageSize}
+          pageSizeOptions={stockPag.pageSizeOptions}
+          itemLabel="dòng SKU"
+          className="mt-2 rounded-b-2xl"
+        />
       </section>
 
       {/* Bottom 2-Column Operational Panels: Soft Reservations & Paginated Inventory Ledger */}
@@ -1289,13 +1573,13 @@ export function InventoryLedgerTab({
             </div>
           </div>
 
-          <div className="mt-4 max-h-[440px] space-y-3 overflow-y-auto pr-1">
+          <div className="mt-4 space-y-3">
             {filteredReservations.length === 0 ? (
               <p className="rounded-2xl border border-[#B08A4A]/20 bg-[#FBF7EF] p-6 text-center text-xs text-[#7A6A5B]">
                 Chưa có phiếu giữ chỗ nào trong bộ lọc hiện tại.
               </p>
             ) : (
-              filteredReservations.map((resv) => {
+              reservationsPag.paginatedItems.map((resv) => {
                 const badge = RESERVATION_STATUS_META[resv.status];
                 return (
                   <article
@@ -1336,6 +1620,17 @@ export function InventoryLedgerTab({
               })
             )}
           </div>
+          <PaginationBar
+            compact
+            page={reservationsPag.page}
+            pageSize={reservationsPag.pageSize}
+            totalItems={reservationsPag.totalItems}
+            onPageChange={reservationsPag.setPage}
+            onPageSizeChange={reservationsPag.setPageSize}
+            pageSizeOptions={reservationsPag.pageSizeOptions}
+            itemLabel="phiếu giữ chỗ"
+            className="mt-3 rounded-2xl"
+          />
         </section>
 
         {/* Server-Side Paginated Immutable Inventory Ledger */}
@@ -1494,55 +1789,795 @@ export function InventoryLedgerTab({
           </div>
 
           {/* Pagination Footer */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/20 pt-3 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-[#7A6A5B]">Hiển thị:</span>
-              <select
-                value={ledgerLimit}
-                onChange={(e) => {
-                  setLedgerLimit(Number(e.target.value));
-                  setLedgerPage(1);
-                }}
-                aria-label="Số dòng sổ cái mỗi trang"
-                className="rounded-lg border border-[#B08A4A]/35 bg-[#FBF7EF] px-2 py-1 font-mono text-[11px]"
-              >
-                <option value={10}>10</option>
-                <option value={15}>15</option>
-                <option value={30}>30</option>
-                <option value={50}>50</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={ledgerPage <= 1 || ledgerLoading}
-                onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-40"
-              >
-                ← Trước
-              </button>
-              <span className="font-mono text-[11px] text-[#5C4B41]">
-                {ledgerPagination.page} / {ledgerPagination.totalPages}
-              </span>
-              <button
-                type="button"
-                disabled={
-                  ledgerPage >= ledgerPagination.totalPages || ledgerLoading
-                }
-                onClick={() =>
-                  setLedgerPage((p) =>
-                    Math.min(ledgerPagination.totalPages, p + 1),
-                  )
-                }
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-40"
-              >
-                Sau →
-              </button>
-            </div>
-          </div>
+          <PaginationBar
+            compact
+            page={ledgerPagination.page}
+            pageSize={ledgerLimit}
+            totalItems={ledgerPagination.total}
+            onPageChange={(nextPage) => setLedgerPage(nextPage)}
+            onPageSizeChange={(nextLimit) => {
+              setLedgerLimit(nextLimit);
+              setLedgerPage(1);
+            }}
+            pageSizeOptions={[10, 15, 20, 50, 100]}
+            loading={ledgerLoading}
+            itemLabel="bút toán"
+            className="mt-3 rounded-2xl"
+          />
         </section>
       </div>
+        </>
+      ) : activeSubTab === 'STOCK_CARD_VALUATIONS' ? (
+        <div
+          data-testid="inventory-valuations-panel"
+          className="space-y-6"
+        >
+          {/* Explicit Layer-5 RBAC Banner when caller lacks cost-price permission */}
+          {!showCostData ? (
+            <div
+              data-testid="inventory-valuation-layer5-notice"
+              role="note"
+              className="flex items-start gap-3 rounded-2xl border border-[#B08A4A]/55 bg-[#FFF8EB] px-4 py-3.5 text-xs text-[#7A5316]"
+            >
+              <ShieldLockIcon size={18} className="mt-0.5 shrink-0" />
+              <div>
+                <p className="font-semibold">
+                  Chế độ Bảo vệ Giá vốn Layer 5 RBAC (Ẩn WAC, Landed Cost &amp; Giá trị tiền)
+                </p>
+                <p className="mt-0.5 opacity-90">
+                  Vai trò hiện tại không có quyền <code>finance.cost_price.read</code> hoặc{' '}
+                  <code>procurement.cost_price.read</code>. BFF đã cắt hoàn toàn các trường đơn giá
+                  nhập, Moving WAC và tổng giá trị tồn kho — chỉ hiển thị số lượng vật lý &amp; tuổi
+                  lô FIFO.
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Clean Stock Buckets & Valuation Summary Strip */}
+          <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <p className="ledger-eyebrow text-[#8A672C]">
+                  Moving WAC Valuation &amp; Clean Stock Buckets (Zero committed_qty Leak)
+                </p>
+                <h3 className="font-editorial mt-0.5 text-2xl text-[#1C1410]">
+                  Định giá Tồn kho Bình quân (WAC) &amp; Phân bổ Ngăn tồn
+                </h3>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  value={valuationsSearch}
+                  onChange={(e) => setValuationsSearch(e.target.value)}
+                  placeholder="Lọc mã SKU, kho..."
+                  className="w-56 rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] px-4 py-1.5 text-xs text-[#1C1410] outline-none focus:border-[#1C1410]"
+                />
+                <button
+                  type="button"
+                  disabled={valuationsLoading}
+                  onClick={() =>
+                    void loadValuations(selectedWarehouseCode, valuationsSearch)
+                  }
+                  className="rounded-full bg-[#1C1410] px-4 py-1.5 text-xs font-medium text-[#EBCF8F] disabled:opacity-50"
+                >
+                  {valuationsLoading ? 'Đang tải...' : 'Cập nhật định giá'}
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`mt-4 grid grid-cols-2 gap-3 ${
+                showCostData ? 'sm:grid-cols-3 lg:grid-cols-6' : 'sm:grid-cols-5'
+              }`}
+            >
+              <div className="rounded-2xl border border-[#2E6B47]/25 bg-[#F2FBF6] p-3.5">
+                <p className="text-[10px] uppercase tracking-[0.14em] text-[#1E4B32]">
+                  Available (Khả dụng)
+                </p>
+                <p className="mt-1 font-mono text-2xl font-semibold text-[#1E4B32]">
+                  <AnimatedTelemetryNumber
+                    value={
+                      valuationsData?.summary.totalAvailableQty ??
+                      kpiTotals.available
+                    }
+                  />
+                </p>
+              </div>
+              <div className="rounded-2xl border border-[#B08A4A]/35 bg-[#FFF8EB] p-3.5">
+                <p className="text-[10px] uppercase tracking-[0.14em] text-[#8A5A12]">
+                  Reserved (Giữ 15p)
+                </p>
+                <p className="mt-1 font-mono text-2xl font-semibold text-[#8A5A12]">
+                  <AnimatedTelemetryNumber
+                    value={
+                      valuationsData?.summary.totalReservedQty ??
+                      kpiTotals.reserved
+                    }
+                  />
+                </p>
+              </div>
+              <div className="rounded-2xl border border-[#1C1410]/20 bg-[#F4EBDA]/60 p-3.5">
+                <p className="text-[10px] uppercase tracking-[0.14em] text-[#5C4B41]">
+                  Committed (Chờ xuất)
+                </p>
+                <p className="mt-1 font-mono text-2xl font-semibold text-[#1C1410]">
+                  <AnimatedTelemetryNumber
+                    value={
+                      valuationsData?.summary.totalCommittedQty ??
+                      kpiTotals.committed
+                    }
+                  />
+                </p>
+              </div>
+              <div className="rounded-2xl border border-sky-600/25 bg-sky-50/70 p-3.5">
+                <p className="text-[10px] uppercase tracking-[0.14em] text-sky-900">
+                  In-Transit (Đi đường)
+                </p>
+                <p className="mt-1 font-mono text-2xl font-semibold text-sky-900">
+                  <AnimatedTelemetryNumber
+                    value={valuationsData?.summary.totalInTransitQty ?? 0}
+                  />
+                </p>
+              </div>
+              <div className="rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] p-3.5">
+                <p className="text-[10px] uppercase tracking-[0.14em] text-[#8B2E2E]">
+                  Damaged (Hàng lỗi)
+                </p>
+                <p className="mt-1 font-mono text-2xl font-semibold text-[#8B2E2E]">
+                  <AnimatedTelemetryNumber
+                    value={valuationsData?.summary.totalDamagedQty ?? 0}
+                  />
+                </p>
+              </div>
+              {showCostData ? (
+                <div className="rounded-2xl border border-[#B08A4A]/50 bg-[#1C1410] p-3.5 text-[#FBF7EF]">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]">
+                    Tổng Giá trị Tồn (WAC)
+                  </p>
+                  <p className="mt-1 font-mono text-xl font-bold text-[#EBCF8F]">
+                    {typeof valuationsData?.summary.totalInventoryValueVnd ===
+                    'number' ? (
+                      <AnimatedTelemetryNumber
+                        value={valuationsData.summary.totalInventoryValueVnd}
+                        format="vnd"
+                      />
+                    ) : (
+                      '—'
+                    )}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+
+            {/* SKU Valuation Matrix Table */}
+            <div className="mt-5 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
+                  <tr>
+                    <th className="px-3.5 py-3">Kho</th>
+                    <th className="px-3.5 py-3">SKU</th>
+                    <th className="px-3 py-3 text-right">Available</th>
+                    <th className="px-3 py-3 text-right">Reserved</th>
+                    <th className="px-3 py-3 text-right">Committed</th>
+                    <th className="px-3 py-3 text-right">Damaged</th>
+                    {showCostData ? (
+                      <>
+                        <th className="px-3 py-3 text-right">Moving WAC</th>
+                        <th className="px-3 py-3 text-right">Giá GRN gần nhất</th>
+                        <th className="px-3 py-3 text-right">Tổng Giá trị tồn</th>
+                      </>
+                    ) : null}
+                    <th className="px-3.5 py-3 text-right">Thẻ kho</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {!valuationsData || valuationsData.items.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={showCostData ? 10 : 7}
+                        className="px-4 py-8 text-center text-xs text-[#7A6A5B]"
+                      >
+                        {valuationsLoading
+                          ? 'Đang tải bảng định giá WAC & tồn kho...'
+                          : 'Chưa có dữ liệu định giá SKU nào trong phạm vi lọc.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    valuationsPag.paginatedItems.map((item) => {
+                      const isSelected = selectedStockCardSku === item.skuId;
+                      return (
+                        <tr
+                          key={`${item.skuId}-${item.warehouseId ?? 'global'}`}
+                          className={
+                            isSelected
+                              ? 'bg-[#F4EBDA]/65'
+                              : 'hover:bg-[#FBF7EF]/80'
+                          }
+                        >
+                          <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px]">
+                            <span className="rounded bg-[#F4EBDA] px-2 py-0.5 font-medium text-[#1C1410]">
+                              {item.warehouseCode ?? 'ALL'}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-3.5 py-2.5 font-mono">
+                            <p
+                              className="max-w-[200px] truncate font-semibold text-[#1C1410]"
+                              title={item.skuCode ?? item.skuId}
+                            >
+                              {item.skuCode ?? item.skuId.slice(0, 14)}
+                            </p>
+                            <p className="text-[10px] text-[#7A6A5B]">
+                              On-hand: {item.onHandQty} sp
+                            </p>
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#1E4B32]">
+                            {item.availableQty ?? item.onHandQty}
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#8A5A12]">
+                            {item.reservedQty ?? 0}
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#1C1410]">
+                            {item.committedQty ?? 0}
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#8B2E2E]">
+                            {item.damagedQty ?? 0}
+                          </td>
+                          {showCostData ? (
+                            <>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#8A672C]">
+                                {typeof item.weightedAvgCostVnd === 'number'
+                                  ? formatVnd(item.weightedAvgCostVnd)
+                                  : '—'}
+                              </td>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#5C4B41]">
+                                {typeof item.lastGrnUnitCostVnd === 'number'
+                                  ? formatVnd(item.lastGrnUnitCostVnd)
+                                  : '—'}
+                              </td>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-bold text-[#1C1410]">
+                                {typeof item.totalInventoryValueVnd === 'number'
+                                  ? formatVnd(item.totalInventoryValueVnd)
+                                  : '—'}
+                              </td>
+                            </>
+                          ) : null}
+                          <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedStockCardSku(item.skuId)}
+                              className={`whitespace-nowrap rounded-full px-3 py-1 text-[10px] font-semibold transition-colors ${
+                                isSelected
+                                  ? 'bg-[#1C1410] text-[#EBCF8F]'
+                                  : 'border border-[#B08A4A]/45 bg-[#FBF7EF] text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]'
+                              }`}
+                            >
+                              {isSelected ? 'Đang xem' : 'Xem Thẻ kho →'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={valuationsPag.page}
+              pageSize={valuationsPag.pageSize}
+              totalItems={valuationsPag.totalItems}
+              onPageChange={valuationsPag.setPage}
+              onPageSizeChange={valuationsPag.setPageSize}
+              pageSizeOptions={valuationsPag.pageSizeOptions}
+              itemLabel="SKU định giá"
+              className="mt-2 rounded-b-2xl"
+            />
+          </section>
+
+          {/* SKU Stock Card: Opening -> Movements -> Closing + Balanced Check Badge */}
+          <section
+            data-testid="sku-stock-card-section"
+            className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="ledger-eyebrow text-[#8A672C]">
+                    SKU Stock Card · Nhập – Xuất – Tồn &amp; Phương trình Cân đối
+                  </p>
+                  {stockCardData ? (
+                    <span
+                      data-testid="stock-card-balanced-badge"
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 font-mono text-[10px] font-semibold ${
+                        stockCardData.balanced
+                          ? 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]'
+                          : 'border-[#8B2E2E]/45 bg-[#FFF5F4] text-[#8B2E2E]'
+                      }`}
+                    >
+                      {stockCardData.balanced
+                        ? `✓ Cân đối 100% (Sai lệch: ${stockCardData.equation?.qtyVariance ?? 0} sp)`
+                        : `⚠ Lệch kiểm toán (${stockCardData.equation?.qtyVariance ?? '?'} sp)`}
+                    </span>
+                  ) : null}
+                </div>
+                <h3 className="font-editorial mt-0.5 text-2xl text-[#1C1410]">
+                  Thẻ kho Chi tiết SKU{' '}
+                  {stockCardData?.skuCode || selectedStockCardSku.slice(0, 14) || '—'}
+                </h3>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  aria-label="Chọn SKU xem thẻ kho"
+                  value={selectedStockCardSku}
+                  onChange={(e) => setSelectedStockCardSku(e.target.value)}
+                  className="rounded-xl border border-[#B08A4A]/40 bg-[#FBF7EF] px-3 py-1.5 font-mono text-xs text-[#1C1410]"
+                >
+                  {(valuationsData?.items ?? []).length > 0
+                    ? Array.from(
+                        new Map(
+                          (valuationsData?.items ?? []).map((it) => [
+                            it.skuId,
+                            it.skuCode || it.skuId,
+                          ]),
+                        ).entries(),
+                      ).map(([id, code]) => (
+                        <option key={id} value={id}>
+                          {code}
+                        </option>
+                      ))
+                    : uniqueSkus.map((sku) => (
+                        <option key={sku.skuId} value={sku.skuId}>
+                          {sku.skuCode}
+                        </option>
+                      ))}
+                </select>
+                <input
+                  type="date"
+                  aria-label="Từ ngày thẻ kho"
+                  value={stockCardDateFrom}
+                  onChange={(e) => setStockCardDateFrom(e.target.value)}
+                  className="rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-1.5 font-mono text-[11px]"
+                />
+                <input
+                  type="date"
+                  aria-label="Đến ngày thẻ kho"
+                  value={stockCardDateTo}
+                  onChange={(e) => setStockCardDateTo(e.target.value)}
+                  className="rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-1.5 font-mono text-[11px]"
+                />
+                <button
+                  type="button"
+                  disabled={stockCardLoading || !selectedStockCardSku}
+                  onClick={() =>
+                    void loadStockCard(
+                      selectedStockCardSku,
+                      selectedWarehouseCode,
+                      stockCardDateFrom,
+                      stockCardDateTo,
+                    )
+                  }
+                  className="rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-3.5 py-1.5 text-xs font-medium text-[#1C1410] hover:bg-[#F4EBDA] disabled:opacity-50"
+                >
+                  {stockCardLoading ? 'Đang tải...' : 'Tải Thẻ kho'}
+                </button>
+              </div>
+            </div>
+
+            {stockCardError ? (
+              <p className="mt-4 rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-4 py-3 text-xs text-[#8B2E2E]">
+                {stockCardError}
+              </p>
+            ) : null}
+
+            {/* Opening -> In/Out -> Closing KPI Cards */}
+            {stockCardData ? (
+              <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF] p-3.5">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
+                    Tồn đầu kỳ (Opening)
+                  </p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-[#1C1410]">
+                    {stockCardData.openingQty} sp
+                  </p>
+                  {showCostData &&
+                  typeof stockCardData.openingValueVnd === 'number' ? (
+                    <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#8A672C]">
+                      {formatVnd(stockCardData.openingValueVnd)}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className="rounded-2xl border border-[#2E6B47]/25 bg-[#F2FBF6] p-3.5">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#1E4B32]">
+                    Tổng Nhập trong kỳ
+                  </p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-[#1E4B32]">
+                    +
+                    {(stockCardData.equation?.grnInboundQty ?? 0) +
+                      (stockCardData.equation?.rmaRestockQty ?? 0) +
+                      (stockCardData.equation?.transferInQty ?? 0) +
+                      (stockCardData.equation?.adjustmentPlusQty ?? 0)}{' '}
+                    sp
+                  </p>
+                  <p className="mt-0.5 font-mono text-[10px] text-[#1E4B32]/85">
+                    GRN {stockCardData.equation?.grnInboundQty ?? 0} · RMA{' '}
+                    {stockCardData.equation?.rmaRestockQty ?? 0}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-[#8B2E2E]/25 bg-[#FFF5F4] p-3.5">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#8B2E2E]">
+                    Tổng Xuất / Hao hụt
+                  </p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-[#8B2E2E]">
+                    −
+                    {(stockCardData.equation?.outboundShipQty ?? 0) +
+                      (stockCardData.equation?.outboundRtvQty ?? 0) +
+                      (stockCardData.equation?.shrinkageQty ?? 0) +
+                      (stockCardData.equation?.transferOutQty ?? 0) +
+                      (stockCardData.equation?.adjustmentMinusQty ?? 0)}{' '}
+                    sp
+                  </p>
+                  <p className="mt-0.5 font-mono text-[10px] text-[#8B2E2E]/85">
+                    Ship {stockCardData.equation?.outboundShipQty ?? 0} · RTV{' '}
+                    {stockCardData.equation?.outboundRtvQty ?? 0} · Shrink{' '}
+                    {stockCardData.equation?.shrinkageQty ?? 0}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-[#1C1410]/30 bg-[#1C1410] p-3.5 text-[#FBF7EF]">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]">
+                    Tồn cuối kỳ (Closing)
+                  </p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-[#FBF7EF]">
+                    {stockCardData.closingQty} sp
+                  </p>
+                  {showCostData ? (
+                    <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#EBCF8F]">
+                      {typeof stockCardData.closingValueVnd === 'number'
+                        ? formatVnd(stockCardData.closingValueVnd)
+                        : '—'}
+                      {typeof stockCardData.weightedAvgCostVnd === 'number'
+                        ? ` · WAC ${formatVnd(stockCardData.weightedAvgCostVnd)}`
+                        : ''}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Stock Card Movements Table */}
+            <div className="mt-5 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
+                  <tr>
+                    <th className="px-3 py-3">Thời gian</th>
+                    <th className="px-3 py-3">Nghiệp vụ</th>
+                    <th className="px-3 py-3">Kho &amp; Lô</th>
+                    <th className="px-3 py-3">Tham chiếu</th>
+                    <th className="px-3 py-3 text-right">Biến động SL</th>
+                    <th className="px-3 py-3 text-right">Tồn sau</th>
+                    {showCostData ? (
+                      <>
+                        <th className="px-3 py-3 text-right">Đơn giá vốn</th>
+                        <th className="px-3 py-3 text-right">Giá trị bút toán</th>
+                        <th className="px-3 py-3 text-right">WAC sau bút toán</th>
+                      </>
+                    ) : null}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {!stockCardData || stockCardData.movements.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={showCostData ? 9 : 6}
+                        className="px-4 py-8 text-center text-xs text-[#7A6A5B]"
+                      >
+                        {stockCardLoading
+                          ? 'Đang tải nhật ký thẻ kho...'
+                          : 'Chưa có phát sinh nhập – xuất nào cho SKU trong kỳ chọn.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    stockCardPag.paginatedItems.map((mv) => {
+                      const netDelta =
+                        mv.netQtyDelta ??
+                        mv.deltaAvailable +
+                          mv.deltaReserved +
+                          mv.deltaCommitted +
+                          (mv.deltaInTransit ?? 0);
+                      return (
+                        <tr key={mv.id} className="hover:bg-[#FBF7EF]/75">
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[#5C4B41]">
+                            {formatDateTime(mv.createdAt)}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            <span className="whitespace-nowrap rounded-full bg-[#1C1410] px-2.5 py-0.5 font-mono text-[10px] text-[#EBCF8F]">
+                              {LEDGER_REASON_LABELS[mv.reasonCode] ??
+                                mv.reasonCode}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                            <p className="font-semibold text-[#1C1410]">
+                              {mv.warehouseCode ?? mv.warehouseId.slice(0, 10)}
+                            </p>
+                            {mv.batchCode ? (
+                              <p className="text-[10px] text-[#8A672C]">
+                                Lô: {mv.batchCode}
+                              </p>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-[#5C4B41]">
+                            <p
+                              className="max-w-[180px] truncate"
+                              title={mv.referenceId ?? undefined}
+                            >
+                              {mv.referenceId ?? '—'}
+                            </p>
+                            {mv.note ? (
+                              <p
+                                className="max-w-[200px] truncate text-[10px] text-[#7A6A5B]"
+                                title={mv.note}
+                              >
+                                {mv.note}
+                              </p>
+                            ) : null}
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[11px]">
+                            <span
+                              className={
+                                netDelta > 0
+                                  ? 'font-semibold text-[#1E4B32]'
+                                  : netDelta < 0
+                                    ? 'font-semibold text-[#8B2E2E]'
+                                    : 'text-[#5C4B41]'
+                              }
+                            >
+                              {formatSignedDelta(netDelta)}
+                            </span>
+                            <p className="text-[10px] text-[#7A6A5B]">
+                              A:{formatSignedDelta(mv.deltaAvailable)} · R:
+                              {formatSignedDelta(mv.deltaReserved)} · C:
+                              {formatSignedDelta(mv.deltaCommitted)}
+                              {mv.deltaDamaged
+                                ? ` · D:${formatSignedDelta(mv.deltaDamaged)}`
+                                : ''}
+                            </p>
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
+                            {mv.runningQtyAfter ?? mv.balanceAvailableAfter ?? '—'}
+                          </td>
+                          {showCostData ? (
+                            <>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono text-[#5C4B41]">
+                                {typeof mv.unitCostVnd === 'number'
+                                  ? formatVnd(mv.unitCostVnd)
+                                  : '—'}
+                              </td>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#1C1410]">
+                                {typeof mv.totalValueVnd === 'number'
+                                  ? formatVnd(mv.totalValueVnd)
+                                  : '—'}
+                              </td>
+                              <td className="adm-tabular whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#8A672C]">
+                                {typeof mv.wacAfterVnd === 'number'
+                                  ? formatVnd(mv.wacAfterVnd)
+                                  : '—'}
+                              </td>
+                            </>
+                          ) : null}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={stockCardPag.page}
+              pageSize={stockCardPag.pageSize}
+              totalItems={stockCardPag.totalItems}
+              onPageChange={stockCardPag.setPage}
+              onPageSizeChange={stockCardPag.setPageSize}
+              pageSizeOptions={stockCardPag.pageSizeOptions}
+              itemLabel="bút toán thẻ kho"
+              className="mt-2 rounded-b-2xl"
+            />
+          </section>
+
+          {/* FIFO Cost Lots & Inventory Aging (0-30, 31-60, 61-90, 90+ days) */}
+          <section
+            data-testid="fifo-aging-section"
+            className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="ledger-eyebrow text-[#8A672C]">
+                  FIFO Cost Lots &amp; Inventory Aging Matrix (0–30 · 31–60 · 61–90 · 90+ Ngày)
+                </p>
+                <h3 className="font-editorial mt-0.5 text-2xl text-[#1C1410]">
+                  Phân tích Tuổi tồn kho &amp; Lô nhập FIFO ({valuationsData?.fifoLots.length ?? 0} lô hoạt động)
+                </h3>
+              </div>
+            </div>
+
+            {/* 4 Aging Bucket Cards */}
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                [
+                  InventoryAgingBucketKey.DAYS_0_30,
+                  InventoryAgingBucketKey.DAYS_31_60,
+                  InventoryAgingBucketKey.DAYS_61_90,
+                  InventoryAgingBucketKey.DAYS_90_PLUS,
+                ] as const
+              ).map((bucketKey) => {
+                const meta = AGING_BUCKET_META[bucketKey];
+                const bucket: InventoryAgingBucketSummary | undefined =
+                  valuationsData?.agingBuckets.find((b) => b.bucket === bucketKey);
+                const totalLotQty = Math.max(
+                  1,
+                  (valuationsData?.agingBuckets ?? []).reduce(
+                    (sum, b) => sum + b.qty,
+                    0,
+                  ),
+                );
+                const qty = bucket?.qty ?? 0;
+                const pct =
+                  typeof bucket?.sharePct === 'number'
+                    ? bucket.sharePct
+                    : Math.round((qty / totalLotQty) * 100);
+                const valVnd =
+                  bucket?.totalInventoryValueVnd ?? bucket?.agingValueVnd;
+
+                return (
+                  <div
+                    key={bucketKey}
+                    className="rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF] p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${meta.badgeCls}`}
+                      >
+                        {bucketKey} ngày
+                      </span>
+                      <span className="font-mono text-[10px] text-[#7A6A5B]">
+                        {bucket?.lotCount ?? 0} lô
+                      </span>
+                    </div>
+                    <p className="mt-2 font-mono text-2xl font-bold text-[#1C1410]">
+                      <AnimatedTelemetryNumber value={qty} /> sp
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#5C4B41]">
+                      {meta.label}
+                    </p>
+                    {showCostData && typeof valVnd === 'number' ? (
+                      <p className="mt-1 font-mono text-xs font-semibold text-[#8A672C]">
+                        Giá trị: {formatVnd(valVnd)}
+                      </p>
+                    ) : null}
+                    <div className="mt-2.5">
+                      <LiveStreamProgressBar
+                        percent={Math.min(100, pct)}
+                        tone={meta.tone}
+                        height="xs"
+                        rightText={`${pct}%`}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Active FIFO Cost Lots Detail Table */}
+            <div className="mt-5 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
+                  <tr>
+                    <th className="px-3.5 py-3">Mã lô (Batch Code)</th>
+                    <th className="px-3.5 py-3">SKU &amp; Kho</th>
+                    <th className="px-3.5 py-3">Ngày nhập kho</th>
+                    <th className="px-3.5 py-3">Nhóm tuổi</th>
+                    <th className="px-3.5 py-3 text-right">Còn lại / Ban đầu</th>
+                    {showCostData ? (
+                      <>
+                        <th className="px-3.5 py-3 text-right">Landed Unit Cost</th>
+                        <th className="px-3.5 py-3 text-right">Giá trị còn lại</th>
+                      </>
+                    ) : null}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {!valuationsData || valuationsData.fifoLots.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={showCostData ? 7 : 5}
+                        className="px-4 py-8 text-center text-xs text-[#7A6A5B]"
+                      >
+                        {valuationsLoading
+                          ? 'Đang tải danh sách lô FIFO...'
+                          : 'Chưa có lô nhập FIFO nào còn tồn.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    fifoLotsPag.paginatedItems.map((lot) => {
+                      const bucketKey =
+                        lot.agingBucket ?? InventoryAgingBucketKey.DAYS_0_30;
+                      const meta = AGING_BUCKET_META[bucketKey];
+                      const remValue =
+                        lot.remainingValueVnd ?? lot.totalValueVnd;
+                      return (
+                        <tr key={lot.lotId} className="hover:bg-[#FBF7EF]/75">
+                          <td className="whitespace-nowrap px-3.5 py-2.5 font-mono font-semibold text-[#1C1410]">
+                            {lot.batchCode}
+                          </td>
+                          <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px]">
+                            <p
+                              className="max-w-[200px] truncate font-semibold text-[#1C1410]"
+                              title={lot.skuCode ?? lot.skuId}
+                            >
+                              {lot.skuCode ?? lot.skuId.slice(0, 14)}
+                            </p>
+                            <p className="text-[10px] text-[#7A6A5B]">
+                              {lot.warehouseCode ?? lot.warehouseId.slice(0, 10)}
+                            </p>
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-[#5C4B41]">
+                            {formatDateTime(lot.receivedAt)}
+                            {typeof lot.ageDays === 'number'
+                              ? ` (${lot.ageDays} ngày)`
+                              : ''}
+                          </td>
+                          <td className="whitespace-nowrap px-3.5 py-2.5">
+                            <span
+                              className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${meta.badgeCls}`}
+                            >
+                              {bucketKey} ngày
+                            </span>
+                          </td>
+                          <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono">
+                            <strong className="text-[#1C1410]">
+                              {lot.remainingQty}
+                            </strong>{' '}
+                            <span className="text-[#7A6A5B]">
+                              / {lot.initialQty}
+                            </span>
+                          </td>
+                          {showCostData ? (
+                            <>
+                              <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono font-semibold text-[#8A672C]">
+                                {typeof lot.landedUnitCostVnd === 'number'
+                                  ? formatVnd(lot.landedUnitCostVnd)
+                                  : '—'}
+                              </td>
+                              <td className="adm-tabular whitespace-nowrap px-3.5 py-2.5 text-right font-mono font-bold text-[#1C1410]">
+                                {typeof remValue === 'number'
+                                  ? formatVnd(remValue)
+                                  : '—'}
+                              </td>
+                            </>
+                          ) : null}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={fifoLotsPag.page}
+              pageSize={fifoLotsPag.pageSize}
+              totalItems={fifoLotsPag.totalItems}
+              onPageChange={fifoLotsPag.setPage}
+              onPageSizeChange={fifoLotsPag.setPageSize}
+              pageSizeOptions={fifoLotsPag.pageSizeOptions}
+              itemLabel="lô FIFO"
+              className="mt-2 rounded-b-2xl"
+            />
+          </section>
+        </div>
+      ) : null}
 
       {/* MODAL 1: Kiểm kê / Điều chỉnh tồn */}
       {showAdjustModal && canWriteInventory ? (

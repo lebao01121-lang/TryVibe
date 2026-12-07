@@ -128,8 +128,6 @@ jobs:
             dockerfile: apps/storefront/Dockerfile
           - name: admin-portal
             dockerfile: apps/admin-portal/Dockerfile
-          - name: partner-portal
-            dockerfile: apps/partner-portal/Dockerfile
           - name: bff
             dockerfile: apps/bff/Dockerfile
           - name: mcp-copilot
@@ -276,12 +274,11 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "Waiting for BFF (:4000/health) and 3 Next.js portals (:3000/:3001/:3002)..."
+          echo "Waiting for BFF (:4000/health) and 2 Next.js portals (:3000/:3001)..."
           for i in $(seq 1 90); do
             if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1 \
               && curl -fsS http://127.0.0.1:3000/ >/dev/null 2>&1 \
-              && curl -fsS http://127.0.0.1:3001/ >/dev/null 2>&1 \
-              && curl -fsS http://127.0.0.1:3002/ >/dev/null 2>&1; then
+              && curl -fsS http://127.0.0.1:3001/ >/dev/null 2>&1; then
               echo "All core endpoints ready after ${i}s"
               break
             fi
@@ -295,7 +292,6 @@ jobs:
 
           node scripts/verify-all.mjs
           node scripts/verify-admin-e2e.mjs
-          node scripts/verify-partner-e2e.mjs
           node scripts/canary-deploy.mjs --dry-run --image-tag "${GITHUB_SHA}" --output artifacts/canary-ci-dry-run.json
 
       - name: Upload verification & E2E artifacts
@@ -329,8 +325,6 @@ jobs:
             dockerfile: apps/storefront/Dockerfile
           - name: admin-portal
             dockerfile: apps/admin-portal/Dockerfile
-          - name: partner-portal
-            dockerfile: apps/partner-portal/Dockerfile
           - name: bff
             dockerfile: apps/bff/Dockerfile
           - name: mcp-copilot

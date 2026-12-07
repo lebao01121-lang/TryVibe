@@ -12,9 +12,9 @@ import {
   type CSSProperties,
 } from 'react';
 import {
-  HTTP_HEADERS,
   TryOnMode,
   type CartDto,
+  type LookbookHotspotDto,
   type ProductSpuDto,
   type SeasonAiRestyleResponse,
   type SeasonalCollectionDto,
@@ -22,10 +22,17 @@ import {
   type SeasonWearableVariant,
 } from '@atelier/contracts';
 import { usePrefersReducedMotion } from '@atelier/motion-kit';
-import { apiFetch } from '@/lib/api-client';
+import { apiFetch, getStoredSession } from '@/lib/api-client';
+import {
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import {
+  attachTryVibeGarmentDragData,
+  pipMirrorStore,
+} from '@/features/virtual-tryon/vton/pipMirrorStore';
 import { FORMAT_VND } from '@/lib/catalog-data';
 import { ensureGsapRegistered, gsap, ScrollTrigger } from '@/lib/gsap-setup';
-import { getOrCreateGuestSessionId } from '@/lib/guest-session';
 import {
   emitCartUpdated,
   openQuickBagDrawer,
@@ -37,17 +44,11 @@ import {
   type TryOnGarmentRef,
 } from '@/lib/storefront-actions';
 import {
-  getMacroFallbackUrl,
-  getOccasionMacroFallbackUrl,
-  getSeasonLookbookFallbackUrl,
-  getSeasonMaskFallbackUrl,
-  getVariantDefaultFallbackUrl,
   hasSlotPhotometricCoverage,
   InteractiveAiLookbookStage,
-  resolveSeasonsVitrineUrl,
+  sanitizeSeasonMediaUrl,
   type ScanBeamTrigger,
   type SeasonChapterView,
-  type SeasonOutfitFormula,
   type SeasonWearableSlotView,
   type SeasonWearableVariantView,
   type WearableSlotKey,
@@ -68,1011 +69,6 @@ const ACCESSORY_SLOT_LABELS: Record<WearableSlotKey, string> = {
   OUTERWEAR: 'Áo khoác đồng bộ',
   ACCESSORY: 'Phụ kiện hoàn thiện',
 };
-
-interface CanonicalSeasonPreset {
-  slug: string;
-  order: number;
-  months: string;
-  name: string;
-  shortName: string;
-  materialHeadline: string;
-  note: string;
-  isCurrent: boolean;
-  totalDesigns: number;
-  outfitFormula: SeasonOutfitFormula;
-  defaultMacroSlotKey: WearableSlotKey;
-  baseEditorialImageUrl: string;
-  wearableSlots: SeasonWearableSlotView[];
-}
-
-const CANONICAL_SEASON_PRESETS: CanonicalSeasonPreset[] = [
-  {
-    slug: 'xuan-tam-xuan',
-    order: 1,
-    months: 'T1–T2',
-    name: 'Xuân Lụa Bảo Lộc',
-    shortName: 'XUÂN LỤA',
-    materialHeadline: 'Lụa Tơ Tằm Bảo Lộc 22 Momme',
-    note: 'Áo sơ mi lụa kem ngà phối chân váy xếp ly kem sữa và ví clutch champagne.',
-    isCurrent: true,
-    totalDesigns: 12,
-    outfitFormula: 'TOP_BOTTOM_ACCESSORY',
-    defaultMacroSlotKey: 'TOP',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/xuan-tam-xuan-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'TOP',
-        productId: 'prod-ao-so-mi-lua-tam-xuan',
-        productSlug: 'ao-so-mi-lua-to-tam-tam-xuan',
-        productName: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
-        shortPinLabel: 'Áo Sơ Mi Lụa',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 1_850_000,
-        pinPosition: { xPercent: 52, yPercent: 34 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/xuan-tam-xuan-mask-top.png',
-        maskBbox: { x: 0.3479, y: 0.2133, w: 0.3083, h: 0.3442 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.45, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s01-top-ivory',
-            skuDefaultId: 'sku-s01-top-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Kem Ngà',
-            colorHex: '#F4EFE6',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-tam-xuan-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-ivory.webp',
-            fabricSpecText: 'Lụa Tơ Tằm Bảo Lộc · Kem Ngà 22 Momme · Thoáng khí 100%',
-          },
-          {
-            variantId: 'var-s01-top-jet-black',
-            skuDefaultId: 'sku-s01-top-jet-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-tam-xuan-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-jet-black.webp',
-            fabricSpecText: 'Lụa Tơ Tằm Bảo Lộc · Đen Tuyền 22 Momme · Ánh gương dịu',
-          },
-          {
-            variantId: 'var-s01-top-wine-red',
-            skuDefaultId: 'sku-s01-top-wine-red-m',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-tam-xuan-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-wine-red.webp',
-            fabricSpecText: 'Lụa Tơ Tằm Bảo Lộc · Đỏ Rượu Vang 22 Momme · Sắc sâu sang trọng',
-          },
-          {
-            variantId: 'var-s01-top-sage-green',
-            skuDefaultId: 'sku-s01-top-sage-green-m',
-            colorKey: 'sage-green',
-            colorName: 'Xanh Rêu',
-            colorHex: '#4A5546',
-            inStockSizes: ['S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-tam-xuan-sage-green.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-sage-green.webp',
-            fabricSpecText: 'Lụa Tơ Tằm Bảo Lộc · Xanh Rêu 22 Momme · Mát dịu tự nhiên',
-          },
-        ],
-      },
-      {
-        slotKey: 'BOTTOM',
-        productId: 'prod-chan-vay-xep-ly-midi',
-        productSlug: 'chan-vay-xep-ly-midi-cap-cao',
-        productName: 'Chân Váy Xếp Ly Midi Cạp Cao',
-        shortPinLabel: 'Chân Váy Xếp Ly',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 1_590_000,
-        pinPosition: { xPercent: 56, yPercent: 72 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/xuan-tam-xuan-mask-bottom.png',
-        maskBbox: { x: 0.3417, y: 0.4392, w: 0.3333, h: 0.4175 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.36, shadowDepth: 0.38 },
-        variants: [
-          {
-            variantId: 'var-s01-bot-ivory',
-            skuDefaultId: 'sku-s01-bot-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Kem Sữa',
-            colorHex: '#EDE3D1',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/chan-vay-xep-ly-midi-cap-cao-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/pleated-silk-ivory.webp',
-            fabricSpecText: 'Lụa Xếp Ly Tencel · Kem Sữa · Sóng ly giữ phom bền bỉ',
-          },
-          {
-            variantId: 'var-s01-bot-espresso',
-            skuDefaultId: 'sku-s01-bot-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Nâu Cacao',
-            colorHex: '#3D2B22',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/chan-vay-xep-ly-midi-cap-cao-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/pleated-silk-espresso.webp',
-            fabricSpecText: 'Lụa Xếp Ly Tencel · Nâu Cacao · Chiều sâu Quiet Luxury',
-          },
-          {
-            variantId: 'var-s01-bot-wine-red',
-            skuDefaultId: 'sku-s01-bot-wine-red-m',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/chan-vay-xep-ly-midi-cap-cao-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/pleated-silk-wine-red.webp',
-            fabricSpecText: 'Lụa Xếp Ly Tencel · Đỏ Rượu Vang · Tôn chuyển động nhẹ nhàng',
-          },
-          {
-            variantId: 'var-s01-bot-sage-green',
-            skuDefaultId: 'sku-s01-bot-sage-green-m',
-            colorKey: 'sage-green',
-            colorName: 'Xanh Khói',
-            colorHex: '#4A5546',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/chan-vay-xep-ly-midi-cap-cao-sage-green.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/pleated-silk-sage-green.webp',
-            fabricSpecText: 'Lụa Xếp Ly Tencel · Xanh Khói · Thanh lịch tinh giản',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-vi-cam-tay-clutch',
-        productSlug: 'vi-cam-tay-clutch-champagne',
-        productName: 'Ví Cầm Tay Clutch Champagne',
-        shortPinLabel: 'Ví Clutch',
-        defaultColorKey: 'champagne',
-        basePriceVnd: 1_290_000,
-        pinPosition: { xPercent: 44, yPercent: 56 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/xuan-tam-xuan-mask-accessory.png',
-        maskBbox: { x: 0.3854, y: 0.5117, w: 0.1365, h: 0.0717 },
-        materialOpticalProfile: { sheen: 'leather', specularIntensity: 0.52, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s01-acc-champagne',
-            skuDefaultId: 'sku-s01-acc-champagne-f',
-            colorKey: 'champagne',
-            colorName: 'Champagne Ánh Kim',
-            colorHex: '#DFC9A6',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-champagne.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Champagne Ánh Kim · Chế tác thủ công',
-          },
-          {
-            variantId: 'var-s01-acc-jet-black',
-            skuDefaultId: 'sku-s01-acc-jet-black-f',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-jet-black.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đen Tuyền · Khóa đồng thau mài mờ',
-          },
-          {
-            variantId: 'var-s01-acc-wine-red',
-            skuDefaultId: 'sku-s01-acc-wine-red-f',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-wine-red.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đỏ Rượu Vang · Điểm nhấn dạ tiệc',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    slug: 'ha-pho-co',
-    order: 2,
-    months: 'T3–T4',
-    name: 'Hạ Linen Hữu Cơ',
-    shortName: 'HẠ LINEN',
-    materialHeadline: '100% Organic French Linen Thoáng Khí',
-    note: 'Áo sơ mi ngà sữa phối quần culottes linen cát biển và khăn lụa hoa mai.',
-    isCurrent: false,
-    totalDesigns: 10,
-    outfitFormula: 'TOP_BOTTOM_ACCESSORY',
-    defaultMacroSlotKey: 'TOP',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/ha-pho-co-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'TOP',
-        productId: 'prod-ao-so-mi-bao-loc',
-        productSlug: 'ao-so-mi-lua-to-tam-bao-loc',
-        productName: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc',
-        shortPinLabel: 'Áo Sơ Mi Bảo Lộc',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 1_650_000,
-        pinPosition: { xPercent: 39, yPercent: 49 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/ha-pho-co-mask-top.png',
-        maskBbox: { x: 0.224, y: 0.28, w: 0.575, h: 0.3383 },
-        materialOpticalProfile: { sheen: 'linen', specularIntensity: 0.16, shadowDepth: 0.28 },
-        variants: [
-          {
-            variantId: 'var-s02-top-ivory',
-            skuDefaultId: 'sku-s02-top-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Ngà Sữa',
-            colorHex: '#F5EFE4',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-bao-loc-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-ivory.webp',
-            fabricSpecText: 'Linen & Lụa Bảo Lộc · Ngà Sữa · Thoáng khí vượt trội',
-          },
-          {
-            variantId: 'var-s02-top-sage-green',
-            skuDefaultId: 'sku-s02-top-sage-green-m',
-            colorKey: 'sage-green',
-            colorName: 'Xanh Rêu',
-            colorHex: '#4A5546',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-bao-loc-sage-green.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sage-green.webp',
-            fabricSpecText: 'Linen & Lụa Bảo Lộc · Xanh Rêu · Dịu mát ngày nắng',
-          },
-          {
-            variantId: 'var-s02-top-espresso',
-            skuDefaultId: 'sku-s02-top-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Nâu Cacao',
-            colorHex: '#3D2B22',
-            inStockSizes: ['S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-so-mi-lua-to-tam-bao-loc-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-espresso.webp',
-            fabricSpecText: 'Linen & Lụa Bảo Lộc · Nâu Cacao · Sắc trầm tự nhiên',
-          },
-        ],
-      },
-      {
-        slotKey: 'BOTTOM',
-        productId: 'prod-quan-culottes-linen',
-        productSlug: 'quan-culottes-linen-huu-co',
-        productName: 'Quần Culottes Linen Hữu Cơ',
-        shortPinLabel: 'Quần Culottes Linen',
-        defaultColorKey: 'sand',
-        basePriceVnd: 1_550_000,
-        pinPosition: { xPercent: 50, yPercent: 76 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/ha-pho-co-mask-bottom.png',
-        maskBbox: { x: 0.3083, y: 0.6083, w: 0.4062, h: 0.3892 },
-        materialOpticalProfile: { sheen: 'linen', specularIntensity: 0.14, shadowDepth: 0.30 },
-        variants: [
-          {
-            variantId: 'var-s02-bot-sand',
-            skuDefaultId: 'sku-s02-bot-sand-m',
-            colorKey: 'sand',
-            colorName: 'Cát Biển',
-            colorHex: '#D7C7B2',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-culottes-linen-huu-co-sand.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sand.webp',
-            fabricSpecText: '100% Organic French Linen · Cát Biển · Stone-washed mềm mịn',
-          },
-          {
-            variantId: 'var-s02-bot-jet-black',
-            skuDefaultId: 'sku-s02-bot-jet-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-culottes-linen-huu-co-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-jet-black.webp',
-            fabricSpecText: '100% Organic French Linen · Đen Tuyền · Đứng dáng nhẹ mát',
-          },
-          {
-            variantId: 'var-s02-bot-sage-green',
-            skuDefaultId: 'sku-s02-bot-sage-green-m',
-            colorKey: 'sage-green',
-            colorName: 'Xanh Rêu',
-            colorHex: '#4A5546',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-culottes-linen-huu-co-sage-green.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sage-green.webp',
-            fabricSpecText: '100% Organic French Linen · Xanh Rêu · Sợi dệt thoáng tự nhiên',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-khan-lua-tam-xuan',
-        productSlug: 'khan-lua-hoa-tiet-tam-xuan',
-        productName: 'Khăn Lụa Họa Tiết TryVibe',
-        shortPinLabel: 'Khăn Lụa Họa Tiết',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 690_000,
-        pinPosition: { xPercent: 60, yPercent: 34 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/ha-pho-co-mask-accessory.png',
-        maskBbox: { x: 0.4594, y: 0.2392, w: 0.2323, h: 0.3775 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.42, shadowDepth: 0.26 },
-        variants: [
-          {
-            variantId: 'var-s02-acc-ivory',
-            skuDefaultId: 'sku-s02-acc-ivory-f',
-            colorKey: 'ivory',
-            colorName: 'Kem Hoa Mai',
-            colorHex: '#EFE5D2',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-ivory.webp',
-            fabricSpecText: 'Lụa Tơ Tằm 16 Momme · Kem Hoa Mai · Cuốn biên khâu tay',
-          },
-          {
-            variantId: 'var-s02-acc-wine-red',
-            skuDefaultId: 'sku-s02-acc-wine-red-f',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Son Trầm',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-wine-red.webp',
-            fabricSpecText: 'Lụa Tơ Tằm 16 Momme · Đỏ Son Trầm · Điểm nhấn cổ áo tinh tế',
-          },
-          {
-            variantId: 'var-s02-acc-jet-black',
-            skuDefaultId: 'sku-s02-acc-jet-black-f',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-jet-black.webp',
-            fabricSpecText: 'Lụa Tơ Tằm 16 Momme · Đen Tuyền · In lụa thủ công',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    slug: 'resort-ban-mai',
-    order: 3,
-    months: 'T5–T6',
-    name: 'Resort Biển & Lụa Bay',
-    shortName: 'RESORT BIỂN',
-    materialHeadline: 'Linen Tự Nhiên & Len Merino Mỏng Nhẹ',
-    note: 'Đầm midi linen phối đai eo khoác hờ cardigan yến mạch và khăn lụa cổ đón gió biển.',
-    isCurrent: false,
-    totalDesigns: 9,
-    outfitFormula: 'ONE_PIECE_OUTERWEAR_ACCESSORY',
-    defaultMacroSlotKey: 'ONE_PIECE',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/resort-ban-mai-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'ONE_PIECE',
-        productId: 'prod-dam-midi-linen-dai',
-        productSlug: 'dam-midi-linen-phoi-dai',
-        productName: 'Đầm Midi Linen Phối Đai Eo',
-        shortPinLabel: 'Đầm Midi Linen',
-        defaultColorKey: 'sand',
-        basePriceVnd: 2_290_000,
-        pinPosition: { xPercent: 54, yPercent: 64 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/resort-ban-mai-mask-one_piece.png',
-        maskBbox: { x: 0.1292, y: 0.2242, w: 0.7208, h: 0.7633 },
-        materialOpticalProfile: { sheen: 'linen', specularIntensity: 0.2, shadowDepth: 0.3 },
-        variants: [
-          {
-            variantId: 'var-s03-one-sand',
-            skuDefaultId: 'sku-s03-one-sand-m',
-            colorKey: 'sand',
-            colorName: 'Lanh Tự Nhiên',
-            colorHex: '#DDD1BD',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-linen-phoi-dai-sand.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sand.webp',
-            fabricSpecText: 'Linen & Tơ Sống · Lanh Tự Nhiên · Nhẹ hành lý ít nhăn',
-          },
-          {
-            variantId: 'var-s03-one-ivory',
-            skuDefaultId: 'sku-s03-one-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Kem Ngà',
-            colorHex: '#F4EFE6',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-linen-phoi-dai-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-ivory.webp',
-            fabricSpecText: 'Linen & Tơ Sống · Kem Ngà · Tươi sáng dưới nắng biển',
-          },
-          {
-            variantId: 'var-s03-one-sage',
-            skuDefaultId: 'sku-s03-one-sage-m',
-            colorKey: 'sage-green',
-            colorName: 'Xanh Rêu',
-            colorHex: '#4A5546',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-linen-phoi-dai-sage-green.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sage-green.webp',
-            fabricSpecText: 'Linen & Tơ Sống · Xanh Rêu · Hòa cùng sắc thiên nhiên',
-          },
-        ],
-      },
-      {
-        slotKey: 'OUTERWEAR',
-        productId: 'prod-cardigan-merino',
-        productSlug: 'ao-cardigan-len-merino-khuy-sung',
-        productName: 'Áo Cardigan Len Merino Khuy Sừng',
-        shortPinLabel: 'Cardigan Merino',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 2_450_000,
-        pinPosition: { xPercent: 31, yPercent: 46 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/resort-ban-mai-mask-outerwear.png',
-        maskBbox: { x: 0.1531, y: 0.2483, w: 0.6208, h: 0.6042 },
-        materialOpticalProfile: { sheen: 'tweed', specularIntensity: 0.16, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s03-out-ivory',
-            skuDefaultId: 'sku-s03-out-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Yến Mạch',
-            colorHex: '#DFD4C2',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-cardigan-len-merino-khuy-sung-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-ivory.webp',
-            fabricSpecText: 'Len Merino 16 Gauge · Yến Mạch · Khoác nhẹ chiều biển',
-          },
-          {
-            variantId: 'var-s03-out-espresso',
-            skuDefaultId: 'sku-s03-out-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Nâu Cacao',
-            colorHex: '#3D2B22',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-cardigan-len-merino-khuy-sung-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-espresso.webp',
-            fabricSpecText: 'Len Merino 16 Gauge · Nâu Cacao · Mềm mịn không xù lông',
-          },
-          {
-            variantId: 'var-s03-out-black',
-            skuDefaultId: 'sku-s03-out-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-cardigan-len-merino-khuy-sung-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-jet-black.webp',
-            fabricSpecText: 'Len Merino 16 Gauge · Đen Tuyền · Khuy sừng mài thủ công',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-khan-lua-tam-xuan',
-        productSlug: 'khan-lua-hoa-tiet-tam-xuan',
-        productName: 'Khăn Lụa Họa Tiết TryVibe',
-        shortPinLabel: 'Khăn Lụa Họa Tiết',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 690_000,
-        pinPosition: { xPercent: 56, yPercent: 27 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/resort-ban-mai-mask-accessory.png',
-        maskBbox: { x: 0.4396, y: 0.1992, w: 0.2698, h: 0.1625 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.42, shadowDepth: 0.26 },
-        variants: [
-          {
-            variantId: 'var-s03-acc-ivory',
-            skuDefaultId: 'sku-s03-acc-ivory-f',
-            colorKey: 'ivory',
-            colorName: 'Kem Hoa Mai',
-            colorHex: '#EFE5D2',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-ivory.webp',
-            fabricSpecText: 'Lụa Organza & Tơ Tằm · Kem Hoa Mai · Bay nhẹ theo gió',
-          },
-          {
-            variantId: 'var-s03-acc-wine',
-            skuDefaultId: 'sku-s03-acc-wine-f',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Son Trầm',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-wine-red.webp',
-            fabricSpecText: 'Lụa Organza & Tơ Tằm · Đỏ Son Trầm · Nổi bật ánh hoàng hôn',
-          },
-          {
-            variantId: 'var-s03-acc-champagne',
-            skuDefaultId: 'sku-s03-acc-champagne-f',
-            colorKey: 'champagne',
-            colorName: 'Champagne',
-            colorHex: '#DFC9A6',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/khan-lua-hoa-tiet-tam-xuan-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-champagne.webp',
-            fabricSpecText: 'Lụa Organza & Tơ Tằm · Champagne · Sang trọng thanh thoát',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    slug: 'thu-hoang-hon',
-    order: 4,
-    months: 'T7–T8',
-    name: 'Thu Công Sở Thanh Lịch',
-    shortName: 'THU CÔNG SỞ',
-    materialHeadline: 'Lụa Organza & Wool Silk Blend Đứng Phom',
-    note: 'Áo lụa Organza kem ngà phối quần tây xếp ly đôi xám than và thắt lưng da khóa đồng.',
-    isCurrent: false,
-    totalDesigns: 11,
-    outfitFormula: 'TOP_BOTTOM_ACCESSORY',
-    defaultMacroSlotKey: 'TOP',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/thu-hoang-hon-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'TOP',
-        productId: 'prod-ao-kieu-organza',
-        productSlug: 'ao-kieu-lua-organza-phoi-no',
-        productName: 'Áo Kiểu Lụa Organza Phối Nơ',
-        shortPinLabel: 'Áo Lụa Organza',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 2_150_000,
-        pinPosition: { xPercent: 47, yPercent: 29 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/thu-hoang-hon-mask-top.png',
-        maskBbox: { x: 0.3792, y: 0.19, w: 0.3135, h: 0.2208 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.44, shadowDepth: 0.28 },
-        variants: [
-          {
-            variantId: 'var-s04-top-ivory',
-            skuDefaultId: 'sku-s04-top-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Kem Ngà',
-            colorHex: '#F4EFE6',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-kieu-lua-organza-phoi-no-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-ivory.webp',
-            fabricSpecText: 'Lụa Organza Tơ Tằm · Kem Ngà · Nẹp cổ thanh lịch công sở',
-          },
-          {
-            variantId: 'var-s04-top-champagne',
-            skuDefaultId: 'sku-s04-top-champagne-m',
-            colorKey: 'champagne',
-            colorName: 'Hồng Phấn Đất',
-            colorHex: '#DFC5BE',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-kieu-lua-organza-phoi-no-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-champagne.webp',
-            fabricSpecText: 'Lụa Organza Tơ Tằm · Hồng Phấn Đất · Xuyên thấu tinh tế',
-          },
-          {
-            variantId: 'var-s04-top-black',
-            skuDefaultId: 'sku-s04-top-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-kieu-lua-organza-phoi-no-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-jet-black.webp',
-            fabricSpecText: 'Lụa Organza Tơ Tằm · Đen Tuyền · Sắc nét chuẩn mực',
-          },
-        ],
-      },
-      {
-        slotKey: 'BOTTOM',
-        productId: 'prod-quan-tay-xep-ly-doi',
-        productSlug: 'quan-tay-ong-suong-xep-ly-doi',
-        productName: 'Quần Tây Ống Suông Xếp Ly Đôi',
-        shortPinLabel: 'Quần Tây Xếp Ly',
-        defaultColorKey: 'charcoal',
-        basePriceVnd: 1_890_000,
-        pinPosition: { xPercent: 48, yPercent: 68 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/thu-hoang-hon-mask-bottom.png',
-        maskBbox: { x: 0.3521, y: 0.4525, w: 0.3042, h: 0.5442 },
-        materialOpticalProfile: { sheen: 'tweed', specularIntensity: 0.18, shadowDepth: 0.36 },
-        variants: [
-          {
-            variantId: 'var-s04-bot-charcoal',
-            skuDefaultId: 'sku-s04-bot-charcoal-m',
-            colorKey: 'charcoal',
-            colorName: 'Xám Than',
-            colorHex: '#3B3D40',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-tay-ong-suong-xep-ly-doi-charcoal.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-charcoal.webp',
-            fabricSpecText: 'Wool Silk Blend · Xám Than · Đường ép ly đôi sắc nét',
-          },
-          {
-            variantId: 'var-s04-bot-sand',
-            skuDefaultId: 'sku-s04-bot-sand-m',
-            colorKey: 'sand',
-            colorName: 'Be Đá',
-            colorHex: '#C9BEA9',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-tay-ong-suong-xep-ly-doi-sand.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sand.webp',
-            fabricSpecText: 'Wool Silk Blend · Be Đá · Cạp cao kéo dài tỷ lệ',
-          },
-          {
-            variantId: 'var-s04-bot-black',
-            skuDefaultId: 'sku-s04-bot-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/quan-tay-ong-suong-xep-ly-doi-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-jet-black.webp',
-            fabricSpecText: 'Wool Silk Blend · Đen Tuyền · Co giãn nhẹ 2% thoải mái',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-that-lung-da',
-        productSlug: 'that-lung-da-khoa-dong',
-        productName: 'Thắt Lưng Da Khóa Đồng',
-        shortPinLabel: 'Thắt Lưng Da',
-        defaultColorKey: 'espresso',
-        basePriceVnd: 890_000,
-        pinPosition: { xPercent: 52, yPercent: 44 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/thu-hoang-hon-mask-accessory.png',
-        maskBbox: { x: 0.3698, y: 0.3792, w: 0.2344, h: 0.0775 },
-        materialOpticalProfile: { sheen: 'leather', specularIntensity: 0.5, shadowDepth: 0.36 },
-        variants: [
-          {
-            variantId: 'var-s04-acc-espresso',
-            skuDefaultId: 'sku-s04-acc-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Cacao Cổ Điển',
-            colorHex: '#3B281E',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/that-lung-da-khoa-dong-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-espresso.webp',
-            fabricSpecText: 'Da Bê Thuộc Thảo Mộc · Cacao Cổ Điển · Khóa đồng mài mờ',
-          },
-          {
-            variantId: 'var-s04-acc-black',
-            skuDefaultId: 'sku-s04-acc-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/that-lung-da-khoa-dong-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-jet-black.webp',
-            fabricSpecText: 'Da Bê Thuộc Thảo Mộc · Đen Tuyền · Đan thủ công tinh xảo',
-          },
-          {
-            variantId: 'var-s04-acc-sand',
-            skuDefaultId: 'sku-s04-acc-sand-m',
-            colorKey: 'sand',
-            colorName: 'Be Cát',
-            colorHex: '#C9B596',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/that-lung-da-khoa-dong-sand.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-champagne.webp',
-            fabricSpecText: 'Da Bê Thuộc Thảo Mộc · Be Cát · Bản rộng 2.8cm thanh thoát',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    slug: 'dong-cashmere',
-    order: 5,
-    months: 'T9–T10',
-    name: 'Dạ Tweed & Cashmere',
-    shortName: 'DẠ TWEED',
-    materialHeadline: 'Dạ Tweed Dệt Nổi Thủ Công & Đầm Midi Chiết Eo',
-    note: 'Áo khoác Dạ Tweed dệt thủ công khoác ngoài đầm midi cổ vuông trắng ngọc đầy khí chất.',
-    isCurrent: false,
-    totalDesigns: 10,
-    outfitFormula: 'ONE_PIECE_OUTERWEAR_ACCESSORY',
-    defaultMacroSlotKey: 'OUTERWEAR',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/dong-cashmere-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'ONE_PIECE',
-        productId: 'prod-dam-midi-co-vuong',
-        productSlug: 'dam-midi-co-vuong-chiet-eo',
-        productName: 'Đầm Midi Cổ Vuông Chiết Eo',
-        shortPinLabel: 'Đầm Midi Cổ Vuông',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 2_690_000,
-        pinPosition: { xPercent: 52, yPercent: 51 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/dong-cashmere-mask-one_piece.png',
-        maskBbox: { x: 0.3438, y: 0.265, w: 0.3521, h: 0.725 },
-        materialOpticalProfile: { sheen: 'linen', specularIntensity: 0.24, shadowDepth: 0.32 },
-        variants: [
-          {
-            variantId: 'var-s05-one-ivory',
-            skuDefaultId: 'sku-s05-one-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Trắng Ngọc',
-            colorHex: '#F3ECE0',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-co-vuong-chiet-eo-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-ivory.webp',
-            fabricSpecText: 'Tơ Linen Ép Phom · Trắng Ngọc · Cổ vuông hàng khuy bất đối xứng',
-          },
-          {
-            variantId: 'var-s05-one-espresso',
-            skuDefaultId: 'sku-s05-one-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Nâu Espresso',
-            colorHex: '#46332A',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-co-vuong-chiet-eo-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-espresso.webp',
-            fabricSpecText: 'Tơ Linen Ép Phom · Nâu Espresso · Chiết eo chuẩn couture',
-          },
-          {
-            variantId: 'var-s05-one-black',
-            skuDefaultId: 'sku-s05-one-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-midi-co-vuong-chiet-eo-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-jet-black.webp',
-            fabricSpecText: 'Tơ Linen Ép Phom · Đen Tuyền · Thanh mảnh sang trọng',
-          },
-        ],
-      },
-      {
-        slotKey: 'OUTERWEAR',
-        productId: 'prod-ao-khoac-tweed',
-        productSlug: 'ao-khoac-tweed-det-thu-cong',
-        productName: 'Áo Khoác Tweed Dệt Thủ Công',
-        shortPinLabel: 'Áo Khoác Tweed',
-        defaultColorKey: 'ivory',
-        basePriceVnd: 4_490_000,
-        pinPosition: { xPercent: 65, yPercent: 35 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/dong-cashmere-mask-outerwear.png',
-        maskBbox: { x: 0.2583, y: 0.1958, w: 0.5042, h: 0.4217 },
-        materialOpticalProfile: { sheen: 'tweed', specularIntensity: 0.2, shadowDepth: 0.4 },
-        variants: [
-          {
-            variantId: 'var-s05-out-ivory',
-            skuDefaultId: 'sku-s05-out-ivory-m',
-            colorKey: 'ivory',
-            colorName: 'Ngà Ánh Đồng',
-            colorHex: '#E6DCC8',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-khoac-tweed-det-thu-cong-ivory.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-ivory.webp',
-            fabricSpecText: 'Dạ Tweed Dệt Nổi · Ngà Ánh Đồng · Viền tết tay couture',
-          },
-          {
-            variantId: 'var-s05-out-black',
-            skuDefaultId: 'sku-s05-out-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-khoac-tweed-det-thu-cong-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-jet-black.webp',
-            fabricSpecText: 'Dạ Tweed Dệt Nổi · Đen Tuyền · Cúc đồng chạm khắc',
-          },
-          {
-            variantId: 'var-s05-out-espresso',
-            skuDefaultId: 'sku-s05-out-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Cacao Đêm',
-            colorHex: '#2C211C',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-khoac-tweed-det-thu-cong-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/tweed-espresso.webp',
-            fabricSpecText: 'Dạ Tweed Dệt Nổi · Cacao Đêm · Sợi len pha lụa tơ tằm',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-vi-cam-tay-clutch',
-        productSlug: 'vi-cam-tay-clutch-champagne',
-        productName: 'Ví Cầm Tay Clutch Champagne',
-        shortPinLabel: 'Ví Clutch',
-        defaultColorKey: 'jet-black',
-        basePriceVnd: 1_290_000,
-        pinPosition: { xPercent: 41, yPercent: 69 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/dong-cashmere-mask-accessory.png',
-        maskBbox: { x: 0.3052, y: 0.63, w: 0.1875, h: 0.1317 },
-        materialOpticalProfile: { sheen: 'leather', specularIntensity: 0.52, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s05-acc-black',
-            skuDefaultId: 'sku-s05-acc-black-f',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-jet-black.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đen Tuyền · Hoàn thiện set Dạ Tweed',
-          },
-          {
-            variantId: 'var-s05-acc-champagne',
-            skuDefaultId: 'sku-s05-acc-champagne-f',
-            colorKey: 'champagne',
-            colorName: 'Champagne Ánh Kim',
-            colorHex: '#DFC9A6',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-champagne.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Champagne Ánh Kim · Sang trọng mùa thu đông',
-          },
-          {
-            variantId: 'var-s05-acc-wine',
-            skuDefaultId: 'sku-s05-acc-wine-f',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-wine-red.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đỏ Rượu Vang · Ấm áp tiệc tối',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    slug: 'atelier-di-san',
-    order: 6,
-    months: 'T11–T12',
-    name: 'Dạ Tiệc Cuối Năm',
-    shortName: 'DẠ TIỆC',
-    materialHeadline: 'Lụa Satin Ánh Ngọc & Nhung Couture',
-    note: 'Đầm dự tiệc lụa satin đỏ rượu vang khoác hờ blazer cát ngà và ví clutch champagne.',
-    isCurrent: false,
-    totalDesigns: 14,
-    outfitFormula: 'ONE_PIECE_OUTERWEAR_ACCESSORY',
-    defaultMacroSlotKey: 'ONE_PIECE',
-    baseEditorialImageUrl: '/images/seasons-vitrine/lookbooks/atelier-di-san-base.webp',
-    wearableSlots: [
-      {
-        slotKey: 'ONE_PIECE',
-        productId: 'prod-dam-satin-co-do',
-        productSlug: 'dam-du-tiec-lua-satin-co-do',
-        productName: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-        shortPinLabel: 'Đầm Satin Cổ Đổ',
-        defaultColorKey: 'wine-red',
-        basePriceVnd: 3_490_000,
-        pinPosition: { xPercent: 47, yPercent: 71 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/atelier-di-san-mask-one_piece.png',
-        maskBbox: { x: 0.3187, y: 0.2133, w: 0.3427, h: 0.7492 },
-        materialOpticalProfile: { sheen: 'silk', specularIntensity: 0.5, shadowDepth: 0.36 },
-        variants: [
-          {
-            variantId: 'var-s06-one-wine',
-            skuDefaultId: 'sku-s06-one-wine-m',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-du-tiec-lua-satin-co-do-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-wine-red.webp',
-            fabricSpecText: 'Lụa Satin 22 Momme · Đỏ Rượu Vang · Cắt thiên bias-cut',
-          },
-          {
-            variantId: 'var-s06-one-black',
-            skuDefaultId: 'sku-s06-one-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Huyền',
-            colorHex: '#171615',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-du-tiec-lua-satin-co-do-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-jet-black.webp',
-            fabricSpecText: 'Lụa Satin 22 Momme · Đen Huyền · Ánh ngọc dưới đèn tiệc',
-          },
-          {
-            variantId: 'var-s06-one-champagne',
-            skuDefaultId: 'sku-s06-one-champagne-m',
-            colorKey: 'champagne',
-            colorName: 'Champagne Ánh Ngọc',
-            colorHex: '#DFC9A6',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/dam-du-tiec-lua-satin-co-do-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/silk-champagne.webp',
-            fabricSpecText: 'Lụa Satin 22 Momme · Champagne Ánh Ngọc · Mềm rủ couture',
-          },
-        ],
-      },
-      {
-        slotKey: 'OUTERWEAR',
-        productId: 'prod-ao-blazer-linen',
-        productSlug: 'ao-blazer-linen-dang-suong',
-        productName: 'Áo Blazer Linen Dáng Suông',
-        shortPinLabel: 'Blazer Kem Ngà',
-        defaultColorKey: 'sand',
-        basePriceVnd: 2_890_000,
-        pinPosition: { xPercent: 36, yPercent: 34 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/atelier-di-san-mask-outerwear.png',
-        maskBbox: { x: 0.3073, y: 0.2033, w: 0.4156, h: 0.3492 },
-        materialOpticalProfile: { sheen: 'linen', specularIntensity: 0.22, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s06-out-sand',
-            skuDefaultId: 'sku-s06-out-sand-m',
-            colorKey: 'sand',
-            colorName: 'Cát Ngà',
-            colorHex: '#D8C9B4',
-            inStockSizes: ['XS', 'S', 'M', 'L', 'XL'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-blazer-linen-dang-suong-sand.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-sand.webp',
-            fabricSpecText: 'Linen Bỉ & Lót Lụa Habotai · Cát Ngà · Khoác hờ dạ tiệc thanh lịch',
-          },
-          {
-            variantId: 'var-s06-out-espresso',
-            skuDefaultId: 'sku-s06-out-espresso-m',
-            colorKey: 'espresso',
-            colorName: 'Cacao Đậm',
-            colorHex: '#3A2A22',
-            inStockSizes: ['XS', 'S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-blazer-linen-dang-suong-espresso.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-espresso.webp',
-            fabricSpecText: 'Linen Bỉ & Lót Lụa Habotai · Cacao Đậm · Phom dựng vai mềm',
-          },
-          {
-            variantId: 'var-s06-out-black',
-            skuDefaultId: 'sku-s06-out-black-m',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/ao-blazer-linen-dang-suong-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/linen-jet-black.webp',
-            fabricSpecText: 'Linen Bỉ & Lót Lụa Habotai · Đen Tuyền · Khí chất dạ hội',
-          },
-        ],
-      },
-      {
-        slotKey: 'ACCESSORY',
-        productId: 'prod-vi-cam-tay-clutch',
-        productSlug: 'vi-cam-tay-clutch-champagne',
-        productName: 'Ví Cầm Tay Clutch Champagne',
-        shortPinLabel: 'Ví Clutch',
-        defaultColorKey: 'champagne',
-        basePriceVnd: 1_290_000,
-        pinPosition: { xPercent: 59, yPercent: 54 },
-        garmentRegionMask: '/images/seasons-vitrine/masks/atelier-di-san-mask-accessory.png',
-        maskBbox: { x: 0.5521, y: 0.4925, w: 0.0625, h: 0.0675 },
-        materialOpticalProfile: { sheen: 'leather', specularIntensity: 0.52, shadowDepth: 0.34 },
-        variants: [
-          {
-            variantId: 'var-s06-acc-champagne',
-            skuDefaultId: 'sku-s06-acc-champagne-f',
-            colorKey: 'champagne',
-            colorName: 'Champagne Ánh Kim',
-            colorHex: '#DFC9A6',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-champagne.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-champagne.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Champagne Ánh Kim · Chế tác thủ công',
-          },
-          {
-            variantId: 'var-s06-acc-black',
-            skuDefaultId: 'sku-s06-acc-black-f',
-            colorKey: 'jet-black',
-            colorName: 'Đen Tuyền',
-            colorHex: '#171615',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-jet-black.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-jet-black.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đen Tuyền · Tối giản dạ hội',
-          },
-          {
-            variantId: 'var-s06-acc-wine',
-            skuDefaultId: 'sku-s06-acc-wine-f',
-            colorKey: 'wine-red',
-            colorName: 'Đỏ Rượu Vang',
-            colorHex: '#5E1924',
-            inStockSizes: ['S', 'M', 'L'],
-            studioCutoutUrl: '/images/seasons-vitrine/variants/vi-cam-tay-clutch-champagne-wine-red.webp',
-            macroSwatchUrl: '/images/seasons-vitrine/macros/leather-wine-red.webp',
-            fabricSpecText: 'Lụa Satin Khung Đồng · Đỏ Rượu Vang · Đồng điệu satin couture',
-          },
-        ],
-      },
-    ],
-  },
-];
-
-const PRESET_BY_SLUG = new Map<string, CanonicalSeasonPreset>(
-  CANONICAL_SEASON_PRESETS.map((p) => [p.slug, p]),
-);
 
 function buildSkuMapForVariant(
   heroProducts: ProductSpuDto[] | undefined,
@@ -1139,48 +135,40 @@ function extractHeroProductFallbackImage(
   return undefined;
 }
 
+function isDeletedStaticSeasonUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  const isValidMinioSeedUrl =
+    (lower.startsWith('http://') || lower.startsWith('https://')) &&
+    lower.includes('/atelier-public/seed/');
+  return (
+    lower.includes('/images/seasons-vitrine/') ||
+    lower.includes('/seasons-vitrine/') ||
+    lower.includes('/seasons/season-') ||
+    (lower.includes('/seed/') && !isValidMinioSeedUrl)
+  );
+}
+
 function normalizeSeasonChapters(
   seasons: SeasonalCollectionDto[],
 ): SeasonChapterView[] {
-  const sourceList: SeasonalCollectionDto[] =
-    seasons && seasons.length > 0
-      ? seasons
-      : CANONICAL_SEASON_PRESETS.map((p) => ({
-          id: `season-${p.slug}`,
-          slug: p.slug,
-          months: p.months,
-          name: p.name,
-          shortName: p.shortName,
-          materialHeadline: p.materialHeadline,
-          note: p.note,
-          coverAssetUrl: p.baseEditorialImageUrl,
-          isCurrent: p.isCurrent,
-          isCurrentSeason: p.isCurrent,
-          isNow: p.isCurrent,
-          sortOrder: p.order,
-          productSlugs: p.wearableSlots.map((s) => s.productSlug),
-          productCount: p.totalDesigns,
-        }));
+  if (!seasons || seasons.length === 0) {
+    return [];
+  }
 
-  return sourceList.slice(0, 6).map((raw, idx) => {
-    const preset = PRESET_BY_SLUG.get(raw.slug) ?? CANONICAL_SEASON_PRESETS[idx];
-    const order = raw.sortOrder || preset?.order || idx + 1;
+  return seasons.slice(0, 6).map((raw, idx) => {
+    const order = raw.sortOrder || idx + 1;
     const orderLabel = String(order).padStart(2, '0');
     const lookbook = raw.interactiveLookbook ?? null;
     const heroProducts = raw.heroProducts ?? [];
-    const localSeasonLookbookUrl = getSeasonLookbookFallbackUrl(raw.slug);
 
     const rawSlots: Array<SeasonWearableSlot | SeasonWearableSlotView> =
       lookbook?.wearableSlots && lookbook.wearableSlots.length > 0
         ? lookbook.wearableSlots
-        : preset?.wearableSlots ?? [];
+        : [];
 
     const wearableSlots: SeasonWearableSlotView[] = rawSlots.map((slot) => {
       const firstHero = heroProducts.find((p) => p.slug === slot.productSlug);
       const heroFallbackImageUrl = extractHeroProductFallbackImage(firstHero);
-      const defaultVariantFallbackUrl = getVariantDefaultFallbackUrl(
-        slot.productSlug,
-      );
 
       const normalizedVariants: SeasonWearableVariantView[] = slot.variants.map(
         (v: SeasonWearableVariant | SeasonWearableVariantView) => {
@@ -1209,16 +197,13 @@ function normalizeSeasonChapters(
                 ? Object.keys(mergedSkuBySize)
                 : ['XS', 'S', 'M', 'L', 'XL'];
 
-          const resolvedStudioUrl = resolveSeasonsVitrineUrl(
+          const resolvedStudioUrl = sanitizeSeasonMediaUrl(
             v.studioCutoutUrl,
-            heroFallbackImageUrl || defaultVariantFallbackUrl,
+            heroFallbackImageUrl || '',
           );
-          const resolvedMacroUrl = resolveSeasonsVitrineUrl(
-            v.macroSwatchUrl,
-            getMacroFallbackUrl(slot.materialOpticalProfile?.sheen, v.colorKey),
-          );
+          const resolvedMacroUrl = sanitizeSeasonMediaUrl(v.macroSwatchUrl, '');
           const resolvedPrebaked = v.prebakedSceneUrl
-            ? resolveSeasonsVitrineUrl(v.prebakedSceneUrl, '') || null
+            ? sanitizeSeasonMediaUrl(v.prebakedSceneUrl, '') || null
             : null;
 
           return {
@@ -1244,9 +229,6 @@ function normalizeSeasonChapters(
         },
       );
 
-      const presetSlot = preset?.wearableSlots.find(
-        (ps) => ps.slotKey === slot.slotKey || ps.productSlug === slot.productSlug,
-      );
       const rawShortPinLabel =
         'shortPinLabel' in slot && typeof slot.shortPinLabel === 'string'
           ? slot.shortPinLabel.trim()
@@ -1261,17 +243,11 @@ function normalizeSeasonChapters(
         productId: slot.productId || firstHero?.id || `prod-${slot.productSlug}`,
         productSlug: slot.productSlug,
         productName: slot.productName || firstHero?.name || slot.productSlug,
-        shortPinLabel: rawShortPinLabel || presetSlot?.shortPinLabel,
-        defaultColorKey:
-          rawDefaultColorKey ||
-          presetSlot?.defaultColorKey ||
-          normalizedVariants[0]?.colorKey,
-        basePriceVnd: slot.basePriceVnd || firstHero?.minPriceVnd || 1_850_000,
+        shortPinLabel: rawShortPinLabel || undefined,
+        defaultColorKey: rawDefaultColorKey || normalizedVariants[0]?.colorKey,
+        basePriceVnd: slot.basePriceVnd || firstHero?.minPriceVnd || 0,
         pinPosition: slot.pinPosition,
-        garmentRegionMask: resolveSeasonsVitrineUrl(
-          slot.garmentRegionMask,
-          getSeasonMaskFallbackUrl(raw.slug, slot.slotKey),
-        ),
+        garmentRegionMask: sanitizeSeasonMediaUrl(slot.garmentRegionMask, ''),
         maskBbox: slot.maskBbox,
         materialOpticalProfile: slot.materialOpticalProfile,
         fallbackImageUrl: heroFallbackImageUrl,
@@ -1280,13 +256,13 @@ function normalizeSeasonChapters(
     });
 
     const isCurrent = Boolean(
-      raw.isCurrentSeason ?? raw.isCurrent ?? raw.isNow ?? preset?.isCurrent,
+      raw.isCurrentSeason ?? raw.isCurrent ?? raw.isNow,
     );
 
     const normalizedRestyleCacheMap: Record<string, string> = {};
     if (lookbook?.restyleCacheMap) {
       for (const [k, url] of Object.entries(lookbook.restyleCacheMap)) {
-        const resolved = resolveSeasonsVitrineUrl(url, '');
+        const resolved = sanitizeSeasonMediaUrl(url, '');
         if (resolved) {
           normalizedRestyleCacheMap[k] = resolved;
         }
@@ -1294,50 +270,51 @@ function normalizeSeasonChapters(
     }
 
     const rawLookbookUrl = lookbook?.baseEditorialImageUrl?.trim() ?? '';
-    const isLegacySeedUrl =
-      rawLookbookUrl.includes(`/seed/season-${raw.slug}.webp`) ||
-      rawLookbookUrl.includes(`/seasons/season-${raw.slug}.webp`);
-    const resolvedBaseUrl = resolveSeasonsVitrineUrl(
-      (!isLegacySeedUrl && rawLookbookUrl) ||
-        preset?.baseEditorialImageUrl ||
-        localSeasonLookbookUrl,
-      localSeasonLookbookUrl,
+    const validLookbookUrl =
+      rawLookbookUrl && !isDeletedStaticSeasonUrl(rawLookbookUrl)
+        ? rawLookbookUrl
+        : '';
+    const rawCoverUrl = raw.coverAssetUrl?.trim() ?? '';
+    const validCoverUrl =
+      rawCoverUrl && !isDeletedStaticSeasonUrl(rawCoverUrl) ? rawCoverUrl : '';
+    const firstHeroImg = extractHeroProductFallbackImage(heroProducts[0]) ?? '';
+    const resolvedBaseUrl = sanitizeSeasonMediaUrl(
+      validLookbookUrl || validCoverUrl || firstHeroImg,
+      '',
     );
 
     const lookbookFormula =
       lookbook && 'outfitFormula' in lookbook && lookbook.outfitFormula
         ? lookbook.outfitFormula
-        : preset?.outfitFormula;
+        : undefined;
     const lookbookDefaultMacroSlot =
       lookbook && 'defaultMacroSlotKey' in lookbook && lookbook.defaultMacroSlotKey
         ? lookbook.defaultMacroSlotKey
-        : preset?.defaultMacroSlotKey;
+        : undefined;
 
     return {
       id: raw.id,
       slug: raw.slug,
       order,
       orderLabel,
-      months: normalizeMonthsCompact(raw.months, preset?.months ?? `T${idx * 2 + 1}–T${idx * 2 + 2}`),
-      name: raw.name || preset?.name || `Mùa ${orderLabel}`,
+      months: normalizeMonthsCompact(raw.months, `T${idx * 2 + 1}–T${idx * 2 + 2}`),
+      name: raw.name || `Mùa ${orderLabel}`,
       shortName: (
         raw.shortName ||
         lookbook?.shortName ||
-        preset?.shortName ||
         raw.name
       ).toUpperCase(),
       materialHeadline:
         raw.materialHeadline ||
         lookbook?.materialHeadline ||
-        preset?.materialHeadline ||
         raw.note,
-      note: raw.note || preset?.note || '',
+      note: raw.note || '',
       isCurrent,
       totalDesigns:
         lookbook?.totalDesigns ||
         raw.productCount ||
-        preset?.totalDesigns ||
-        12,
+        wearableSlots.length ||
+        heroProducts.length,
       outfitFormula: lookbookFormula,
       defaultMacroSlotKey: lookbookDefaultMacroSlot,
       baseEditorialImageUrl: resolvedBaseUrl,
@@ -1646,12 +623,175 @@ export function SeasonalFlagshipVitrine({
     prevUrl: string | null;
   }>({ currentUrl: '', prevUrl: null });
   const [macroUsingFallback, setMacroUsingFallback] = useState<boolean>(false);
+  const [dynamicHotspotsBySeason, setDynamicHotspotsBySeason] = useState<
+    Record<string, LookbookHotspotDto[]>
+  >({});
 
   const safeIdx =
     chapters.length > 0
       ? Math.max(0, Math.min(activeSeasonIdx, chapters.length - 1))
       : 0;
-  const activeSeason = chapters[safeIdx] ?? chapters[0];
+  const rawActiveSeason = chapters[safeIdx] ?? chapters[0];
+
+  // Fetch live dynamic Lookbook Hotspots from GET /bff/v1/storefront/lookbooks/:id/hotspots
+  useEffect(() => {
+    if (!rawActiveSeason) return undefined;
+    const seasonKey = rawActiveSeason.slug;
+    if (seasonKey in dynamicHotspotsBySeason) return undefined;
+
+    let cancelled = false;
+    const extractHotspots = (payload: unknown): LookbookHotspotDto[] => {
+      const list = Array.isArray(payload)
+        ? payload
+        : payload && typeof payload === 'object'
+          ? ((payload as { items?: unknown[]; hotspots?: unknown[] }).items ??
+            (payload as { hotspots?: unknown[] }).hotspots ??
+            [])
+          : [];
+      return Array.isArray(list) ? (list as LookbookHotspotDto[]) : [];
+    };
+
+    void (async () => {
+      const candidates = Array.from(
+        new Set([rawActiveSeason.id, rawActiveSeason.slug].filter(Boolean)),
+      );
+      let loaded: LookbookHotspotDto[] = [];
+      for (const lookupId of candidates) {
+        const res = await apiFetch<unknown>(
+          `/bff/v1/storefront/lookbooks/${encodeURIComponent(lookupId)}/hotspots`,
+          { skipAuthRefresh: true, timeoutMs: 3500 },
+        );
+        if (res.ok && res.data) {
+          const parsed = extractHotspots(res.data);
+          if (parsed.length > 0) {
+            loaded = parsed;
+            break;
+          }
+        }
+      }
+      if (!cancelled) {
+        setDynamicHotspotsBySeason((prev) => ({
+          ...prev,
+          [seasonKey]: loaded,
+        }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dynamicHotspotsBySeason, rawActiveSeason]);
+
+  // Apply dynamic Lookbook Hotspot coordinates & live metadata (graceful fallback if empty)
+  const activeSeason = useMemo<SeasonChapterView | undefined>(() => {
+    if (!rawActiveSeason) return undefined;
+    const liveHotspots = dynamicHotspotsBySeason[rawActiveSeason.slug];
+    if (!liveHotspots || liveHotspots.length === 0) {
+      return rawActiveSeason;
+    }
+
+    const existingByProductId = new Map(
+      rawActiveSeason.wearableSlots.map((s) => [s.productId, s]),
+    );
+    const existingBySlug = new Map(
+      rawActiveSeason.wearableSlots.map((s) => [s.productSlug, s]),
+    );
+    const existingBySlot = new Map(
+      rawActiveSeason.wearableSlots.map((s) => [s.slotKey, s]),
+    );
+    const fallbackSlotOrder: WearableSlotKey[] = [
+      'TOP',
+      'BOTTOM',
+      'ACCESSORY',
+      'OUTERWEAR',
+      'ONE_PIECE',
+    ];
+    const usedSlotKeys = new Set<WearableSlotKey>();
+
+    const mergedSlots: SeasonWearableSlotView[] = liveHotspots.map((hs, idx) => {
+      const slotHint = (hs.slotLabel ?? '').toUpperCase() as WearableSlotKey;
+      const matched =
+        existingByProductId.get(hs.productId) ??
+        (hs.productSlug ? existingBySlug.get(hs.productSlug) : undefined) ??
+        (existingBySlot.has(slotHint) ? existingBySlot.get(slotHint) : undefined);
+
+      let slotKey: WearableSlotKey =
+        matched?.slotKey ??
+        (fallbackSlotOrder.includes(slotHint)
+          ? slotHint
+          : fallbackSlotOrder.find((k) => !usedSlotKeys.has(k)) ?? 'ACCESSORY');
+      if (usedSlotKeys.has(slotKey)) {
+        slotKey =
+          fallbackSlotOrder.find((k) => !usedSlotKeys.has(k)) ?? slotKey;
+      }
+      usedSlotKeys.add(slotKey);
+
+      if (matched) {
+        return {
+          ...matched,
+          slotKey,
+          productId: hs.productId || matched.productId,
+          productSlug: hs.productSlug || matched.productSlug,
+          productName: hs.productName || matched.productName,
+          shortPinLabel: hs.label || matched.shortPinLabel,
+          basePriceVnd:
+            typeof hs.minPriceVnd === 'number' && hs.minPriceVnd > 0
+              ? hs.minPriceVnd
+              : matched.basePriceVnd,
+          pinPosition: {
+            xPercent: hs.pinXPct,
+            yPercent: hs.pinYPct,
+          },
+          fallbackImageUrl: hs.imageUrl || matched.fallbackImageUrl,
+        };
+      }
+
+      const fallbackSlug = hs.productSlug || `san-pham-${idx + 1}`;
+      const fallbackImg = sanitizeSeasonMediaUrl(hs.imageUrl, '');
+      return {
+        slotKey,
+        productId: hs.productId,
+        productSlug: fallbackSlug,
+        productName: hs.productName || hs.label || 'Thiết kế TryVibe',
+        shortPinLabel: hs.label || hs.productName || undefined,
+        defaultColorKey: 'default',
+        basePriceVnd:
+          typeof hs.minPriceVnd === 'number' && hs.minPriceVnd > 0
+            ? hs.minPriceVnd
+            : 0,
+        pinPosition: {
+          xPercent: hs.pinXPct,
+          yPercent: hs.pinYPct,
+        },
+        garmentRegionMask: '',
+        materialOpticalProfile: {
+          sheen: 'silk',
+          specularIntensity: 0.35,
+          shadowDepth: 0.3,
+        },
+        fallbackImageUrl: fallbackImg || undefined,
+        variants: [
+          {
+            variantId: `var-hs-${hs.id}`,
+            skuDefaultId: hs.skuId || `sku-hs-${hs.productId}`,
+            colorKey: 'default',
+            colorName: 'Màu nguyên bản',
+            colorHex: '#EFE7DA',
+            inStockSizes: ['S', 'M', 'L'],
+            studioCutoutUrl: fallbackImg,
+            macroSwatchUrl: '',
+            fabricSpecText: `${rawActiveSeason.materialHeadline}`,
+          },
+        ],
+      };
+    });
+
+    return {
+      ...rawActiveSeason,
+      wearableSlots: mergedSlots,
+    };
+  }, [dynamicHotspotsBySeason, rawActiveSeason]);
+
   const nextSeasonIdx = chapters.length > 0 ? (safeIdx + 1) % chapters.length : 0;
   const nextSeason = chapters[nextSeasonIdx];
 
@@ -1676,11 +816,14 @@ export function SeasonalFlagshipVitrine({
     );
     for (const i of windowIndices) {
       const ch = chapters[i]!;
-      const maskInputs = ch.wearableSlots.map((slot) => ({
-        slotKey: slot.slotKey,
-        garmentRegionMask: slot.garmentRegionMask,
-        materialOpticalProfile: slot.materialOpticalProfile,
-      }));
+      if (!ch.baseEditorialImageUrl) continue;
+      const maskInputs = ch.wearableSlots
+        .filter((slot) => Boolean(slot.garmentRegionMask))
+        .map((slot) => ({
+          slotKey: slot.slotKey,
+          garmentRegionMask: slot.garmentRegionMask,
+          materialOpticalProfile: slot.materialOpticalProfile,
+        }));
       void cache.hydrateSeason(ch.slug, ch.baseEditorialImageUrl, maskInputs);
     }
   }, [chapters, safeIdx]);
@@ -1724,6 +867,7 @@ export function SeasonalFlagshipVitrine({
           pin: true,
           anticipatePin: 1,
           invalidateOnRefresh: true,
+          refreshPriority: 1,
           snap: {
             snapTo: (value: number) => {
               if (count <= 1) return 0;
@@ -1760,6 +904,7 @@ export function SeasonalFlagshipVitrine({
         scrollTriggerRef.current = st;
 
         return () => {
+          st.kill(true);
           scrollTriggerRef.current = null;
         };
       });
@@ -1772,6 +917,7 @@ export function SeasonalFlagshipVitrine({
     {
       scope: sectionRef,
       dependencies: [chapters.length, reducedMotion],
+      revertOnUpdate: true,
     },
   );
 
@@ -1828,9 +974,7 @@ export function SeasonalFlagshipVitrine({
     const colorKey = targetVariant?.colorKey ?? '';
 
     return {
-      imageUrl:
-        targetVariant?.macroSwatchUrl ||
-        getMacroFallbackUrl(sheen, colorKey),
+      imageUrl: targetVariant?.macroSwatchUrl || '',
       colorKey,
       colorName: targetVariant?.colorName ?? '',
       colorHex: targetVariant?.colorHex ?? '#F4EFE6',
@@ -2007,7 +1151,7 @@ export function SeasonalFlagshipVitrine({
       ).then((res) => {
         if (reqSeq !== restyleSeqRef.current) return;
         if (res.ok && res.data?.status === 'COMPLETED' && res.data.sceneImageUrl) {
-          const resolvedSceneUrl = resolveSeasonsVitrineUrl(
+          const resolvedSceneUrl = sanitizeSeasonMediaUrl(
             res.data.sceneImageUrl,
             '',
           );
@@ -2044,17 +1188,34 @@ export function SeasonalFlagshipVitrine({
       variant: SeasonWearableVariantView,
       sizeCode: string,
     ) => {
-      setAddingSlotKey(slot.slotKey);
-      setCartFeedback(null);
-
       const resolvedSkuId =
         variant.skuBySize?.[sizeCode.toUpperCase()] ?? variant.skuDefaultId;
 
+      if (!getStoredSession()?.accessToken) {
+        setOpenSizePickerSlotKey(null);
+        requireStorefrontAuthForService({
+          type: 'ADD_TO_CART',
+          productId: slot.productId,
+          variantId: variant.variantId,
+          skuId: resolvedSkuId,
+          sizeCode: sizeCode.toUpperCase(),
+          colorName: variant.colorName,
+          quantity: 1,
+          unitPriceVnd: slot.basePriceVnd,
+          productTitle: slot.productName,
+          thumbnailUrl: variant.studioCutoutUrl || undefined,
+          openCartDrawer: true,
+          returnPath: getCurrentReturnPath(),
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      setAddingSlotKey(slot.slotKey);
+      setCartFeedback(null);
+
       const res = await apiFetch<CartDto>('/bff/v1/storefront/cart/items', {
         method: 'POST',
-        headers: {
-          [HTTP_HEADERS.GUEST_SESSION_ID]: getOrCreateGuestSessionId(),
-        },
         body: JSON.stringify({
           skuId: resolvedSkuId,
           productId: slot.productId,
@@ -2124,13 +1285,14 @@ export function SeasonalFlagshipVitrine({
       };
 
   return (
-    <section
-      ref={sectionRef}
-      id="seasons"
-      data-nav-theme="light"
-      className={styles.section}
-      aria-label="Lịch Bộ Sưu Tập 6 Mùa Atelier Tương Tác AI"
-    >
+    <div className="relative w-full" data-pin-host="seasons">
+      <section
+        ref={sectionRef}
+        id="seasons"
+        data-nav-theme="light"
+        className={styles.section}
+        aria-label="Lịch Bộ Sưu Tập 6 Mùa Atelier Tương Tác AI"
+      >
       <div className={styles.stage}>
         {/* Signal 1: Top 6-Season Interactive Timeline Bar */}
         <div
@@ -2262,16 +1424,13 @@ export function SeasonalFlagshipVitrine({
                       />
                     ) : null}
                     <VitrineSafeImage
-                      key={activeMacroData.imageUrl}
+                      key={activeMacroData.imageUrl || activeSeason.slug}
                       src={activeMacroData.imageUrl}
-                      fallbackUrls={[
-                        getMacroFallbackUrl(
-                          activeMacroData.sheen,
-                          activeMacroData.colorKey,
-                        ),
-                        getOccasionMacroFallbackUrl(activeMacroData.sheen),
-                        getSeasonLookbookFallbackUrl(activeSeason.slug),
-                      ]}
+                      fallbackUrls={
+                        activeSeason.baseEditorialImageUrl
+                          ? [activeSeason.baseEditorialImageUrl]
+                          : []
+                      }
                       alt={`Cận cảnh sợi vải ${activeMacroData.specText}`}
                       className={`${styles.macroImg} ${styles.macroImgActive}`}
                       onFallbackActiveChange={setMacroUsingFallback}
@@ -2350,6 +1509,18 @@ export function SeasonalFlagshipVitrine({
                 onHoverSlot={setHoveredSlotKey}
                 onTogglePopover={setOpenPopoverSlotKey}
                 onSelectSlotVariant={handleSelectSlotVariant}
+                onAddSlotToCart={(slot, variant) => {
+                  const defaultSize =
+                    variant.inStockSizes.includes('M')
+                      ? 'M'
+                      : variant.inStockSizes[0] ?? 'M';
+                  void handleAddSlotSizeToCart(slot, variant, defaultSize);
+                }}
+                onTryOnSlot={(slot, variant) => {
+                  setOpenPopoverSlotKey(null);
+                  handleOpenSlotTryOn(slot, variant);
+                }}
+                addingSlotKey={addingSlotKey}
                 onOpenSetTryOn={handleOpenSetTryOn}
               />
             </div>
@@ -2381,10 +1552,41 @@ export function SeasonalFlagshipVitrine({
                     const isHighlighted = hoveredSlotKey === slot.slotKey;
                     const isSizeOpen = openSizePickerSlotKey === slot.slotKey;
                     const isAdding = addingSlotKey === slot.slotKey;
+                    const cardImageUrl =
+                      activeVariant.studioCutoutUrl ||
+                      slot.fallbackImageUrl ||
+                      '';
+                    const pipDragPayload = {
+                      productId: slot.productId,
+                      variantId: activeVariant.variantId,
+                      skuId: activeVariant.skuDefaultId,
+                      slug: slot.productSlug,
+                      name: slot.productName,
+                      imageUrl: cardImageUrl,
+                      colorName: activeVariant.colorName,
+                      colorHex: activeVariant.colorHex,
+                      priceVnd: slot.basePriceVnd,
+                      slot:
+                        slot.slotKey === 'ONE_PIECE'
+                          ? ('onePiece' as const)
+                          : slot.slotKey === 'BOTTOM'
+                            ? ('lower' as const)
+                            : slot.slotKey === 'OUTERWEAR'
+                              ? ('outerwear' as const)
+                              : ('upper' as const),
+                    };
 
                     return (
                       <article
                         key={`${activeSeason.slug}-${slot.slotKey}`}
+                        draggable={slot.slotKey !== 'ACCESSORY'}
+                        onDragStart={(event) => {
+                          if (slot.slotKey === 'ACCESSORY') return;
+                          attachTryVibeGarmentDragData(
+                            event.dataTransfer,
+                            pipDragPayload,
+                          );
+                        }}
                         data-testid={`season-product-card-${cardIndex}`}
                         data-slot-key={slot.slotKey}
                         data-product-id={slot.productId}
@@ -2398,21 +1600,31 @@ export function SeasonalFlagshipVitrine({
                       >
                         <div className={styles.productThumbBox}>
                           <VitrineSafeImage
-                            src={
-                              activeVariant.studioCutoutUrl ||
-                              slot.fallbackImageUrl ||
-                              getVariantDefaultFallbackUrl(slot.productSlug)
-                            }
+                            src={cardImageUrl}
                             fallbackUrls={[
-                              getVariantDefaultFallbackUrl(slot.productSlug),
                               ...(slot.fallbackImageUrl
                                 ? [slot.fallbackImageUrl]
                                 : []),
-                              getSeasonLookbookFallbackUrl(activeSeason.slug),
+                              ...(activeSeason.baseEditorialImageUrl
+                                ? [activeSeason.baseEditorialImageUrl]
+                                : []),
                             ]}
                             alt={`${slot.productName} — ${activeVariant.colorName}`}
                             className={styles.productThumbImg}
                           />
+                          {slot.slotKey !== 'ACCESSORY' ? (
+                            <button
+                              type="button"
+                              data-testid={`season-card-pip-tryon-${cardIndex}`}
+                              title="Thử nhanh trên Gương Nổi PiP hoặc kéo thẻ thả vào gương"
+                              onClick={() =>
+                                pipMirrorStore.openOrSwapInPip(pipDragPayload)
+                              }
+                              className="absolute top-2 left-2 z-10 cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/84 px-2 py-0.5 text-[9.5px] font-medium tracking-[0.06em] text-[#EBCF8F] backdrop-blur-sm transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                            >
+                              + Thử Ngay
+                            </button>
+                          ) : null}
                           {isCustomColor ? (
                             <button
                               type="button"
@@ -2599,18 +1811,15 @@ export function SeasonalFlagshipVitrine({
                               src={
                                 activeVariant.studioCutoutUrl ||
                                 highlightSlot.fallbackImageUrl ||
-                                getVariantDefaultFallbackUrl(
-                                  highlightSlot.productSlug,
-                                )
+                                ''
                               }
                               fallbackUrls={[
-                                getVariantDefaultFallbackUrl(
-                                  highlightSlot.productSlug,
-                                ),
                                 ...(highlightSlot.fallbackImageUrl
                                   ? [highlightSlot.fallbackImageUrl]
                                   : []),
-                                getSeasonLookbookFallbackUrl(activeSeason.slug),
+                                ...(activeSeason.baseEditorialImageUrl
+                                  ? [activeSeason.baseEditorialImageUrl]
+                                  : []),
                               ]}
                               alt={`${highlightSlot.productName} — ${activeVariant.colorName}`}
                               className={styles.accessoryThumbImg}
@@ -2798,6 +2007,7 @@ export function SeasonalFlagshipVitrine({
           </button>
         ) : null}
       </div>
-    </section>
+      </section>
+    </div>
   );
 }

@@ -261,6 +261,11 @@ export interface PgVectorRagStoreOptions {
   forcePglite?: boolean;
   rrfK?: number;
   embeddingClient?: OllamaEmbeddingClient;
+  /**
+   * Whether to auto-seed built-in knowledge fixture documents during `initializeInternal()`.
+   * Defaults to `false` so production/clean-slate `rag_vector_db` starts with 0 demo documents.
+   */
+  autoSeed?: boolean;
 }
 
 export interface HybridRagQueryOutput {
@@ -600,7 +605,7 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     category: 'policy_rma',
     title: 'Chính sách Đổi Size RMA 2 chiều miễn phí trong 7–14 ngày',
     content:
-      'Fashion Atelier hỗ trợ khách hàng đổi size RMA 2 chiều hoàn toàn miễn phí trong vòng 7–14 ngày kể từ ngày nhận hàng (7 ngày đối với đơn giao tiêu chuẩn và tối đa 14 ngày cho hội viên Silver trở lên hoặc đơn đổi kích cỡ). Điều kiện áp dụng: sản phẩm còn nguyên tem mác Atelier, chưa qua giặt là và không có mùi hương lạ. Khi gửi yêu cầu đổi size, bưu tá sẽ giao size mới đồng thời thu hồi size cũ tại cửa; trường hợp trả hàng hoàn tiền được xử lý trong 3–5 ngày làm việc sau khi bộ phận QC kho xác nhận đạt chuẩn.',
+      'TryVibe Fashion Store hỗ trợ khách hàng đổi size RMA 2 chiều hoàn toàn miễn phí trong vòng 7–14 ngày kể từ ngày nhận hàng (7 ngày đối với đơn giao tiêu chuẩn và tối đa 14 ngày cho hội viên Silver trở lên hoặc đơn đổi kích cỡ). Điều kiện áp dụng: sản phẩm còn nguyên tem mác TryVibe, chưa qua giặt là và không có mùi hương lạ. Khi gửi yêu cầu đổi size, bưu tá sẽ giao size mới đồng thời thu hồi size cũ tại cửa; trường hợp trả hàng hoàn tiền được xử lý trong 3–5 ngày làm việc sau khi bộ phận QC kho xác nhận đạt chuẩn.',
     sourceUri: 'atelier://policies/rma-size-exchange-v1',
     metadata: {
       keywords: [
@@ -640,9 +645,9 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     id: 'rag_doc_03_size_chart_tops_blazers',
     domain: 'sizing',
     category: 'sizing',
-    title: 'Quy chuẩn bảng size Áo Sơ Mi, Áo Kiểu & Blazer Atelier (XS–XL)',
+    title: 'Quy chuẩn bảng size Áo Sơ Mi, Áo Kiểu & Blazer TryVibe (XS–XL)',
     content:
-      'Bảng size Áo & Blazer chuẩn phom Việt: XS (150–158cm, 40–46kg, ngực 80cm, eo 62cm, vai 36cm), S (155–163cm, 46–52kg, ngực 84cm, eo 66cm, vai 37.5cm), M (160–168cm, 52–58kg, ngực 88cm, eo 70cm, vai 39cm), L (163–172cm, 58–65kg, ngực 93cm, eo 75cm, vai 40.5cm), XL (166–176cm, 65–74kg, ngực 98cm, eo 80cm, vai 42cm). Với dòng Blazer dựng vai thủ công dáng suông, chọn đúng cỡ theo rộng vai để ve áo đứng phom thanh lịch.',
+      'Bảng size Áo & Blazer chuẩn phom Việt: XS (150–158cm, 40–46kg, ngực 80cm, eo 62cm, vai 36cm), S (155–163cm, 46–52kg, ngực 84cm, eo 66cm, vai 37.5cm), M (160–168cm, 52–58kg, ngực 88cm, eo 70cm, vai 39cm), L (163–172cm, 58–65kg, ngực 93cm, eo 75cm, vai 40.5cm), XL (166–176cm, 65–74kg, ngực 98cm, eo 80cm, vai 42cm). Với dòng Blazer dựng phom chuẩn dáng suông, chọn đúng cỡ theo rộng vai để ve áo đứng phom thanh lịch.',
     sourceUri: 'atelier://sizing/tops-blazers-v1',
     metadata: {
       keywords: [
@@ -687,7 +692,7 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     category: 'sizing',
     title: 'Quy chuẩn bảng size Đầm Dự Tiệc & Đầm Midi Chiết Eo (XS–XL)',
     content:
-      'Đầm Dự Tiệc Lụa Satin và Đầm Midi Cổ Vuông Atelier sử dụng hệ rập 3D chuẩn số đo Việt: XS (ngực 80cm, eo 62cm, hông 86cm), S (ngực 84cm, eo 66cm, hông 90cm), M (ngực 88cm, eo 70cm, hông 94cm), L (ngực 93cm, eo 75cm, hông 99cm), XL (ngực 98cm, eo 80cm, hông 104cm). Dòng đầm chiết eo lụa không co giãn nên ưu tiên khoảng thở 1.5–2cm tại vòng eo.',
+      'Đầm Dự Tiệc Lụa Satin và Đầm Midi Cổ Vuông TryVibe chuẩn phom dáng Việt theo bảng thông số sản phẩm: XS (ngực 80cm, eo 62cm, hông 86cm), S (ngực 84cm, eo 66cm, hông 90cm), M (ngực 88cm, eo 70cm, hông 94cm), L (ngực 93cm, eo 75cm, hông 99cm), XL (ngực 98cm, eo 80cm, hông 104cm). Dòng đầm chiết eo lụa không co giãn nên ưu tiên khoảng thở 1.5–2cm tại vòng eo.',
     sourceUri: 'atelier://sizing/dresses-v1',
     metadata: {
       keywords: [
@@ -765,9 +770,9 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     id: 'rag_doc_09_care_merino_tweed_denim',
     domain: 'fabric_care',
     category: 'fabric_care',
-    title: 'Hướng dẫn bảo quản Len Merino, Tweed Dệt Thủ Công & Denim Cao Cấp',
+    title: 'Hướng dẫn bảo quản Len Merino, Tweed Dệt Nổi & Denim Cao Cấp',
     content:
-      'Áo Khoác Tweed Dệt Thủ Công và Blazer dựng cầu vai bắt buộc giặt khô (dry clean) tại xưởng uy tín để bảo vệ cấu trúc dựng canh và sợi dệt nổi. Áo Cardigan Len Merino giặt tay nước lạnh, ép ráo nước bằng khăn và phơi ngang trên mặt phẳng để không bị giãn vai. Trang phục Denim cao cấp nên lộn trái trước khi giặt nước lạnh và hạn chế sấy nhiệt cao.',
+      'Áo Khoác Tweed Dệt Nổi và Blazer dựng cầu vai bắt buộc giặt khô (dry clean) tại tiệm giặt là uy tín để bảo vệ cấu trúc phom áo và sợi dệt nổi. Áo Cardigan Len Merino giặt tay nước lạnh, ép ráo nước bằng khăn và phơi ngang trên mặt phẳng để không bị giãn vai. Trang phục Denim cao cấp nên lộn trái trước khi giặt nước lạnh và hạn chế sấy nhiệt cao.',
     sourceUri: 'atelier://care/merino-tweed-denim-v1',
     metadata: {
       keywords: [
@@ -810,7 +815,7 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     category: 'operations_sop',
     title: 'Quy trình duyệt mẫu Đối tác (Partner Portal) & Đơn nhập hàng NHAP_AI',
     content:
-      'Đối tác Nhà cung cấp (SUPPLIER) đăng nhập Partner Portal bắt buộc xác thực 2FA và bị cô lập chặt theo supplier_id từ JWT. Mẫu mới gửi lên ở trạng thái PENDING_REVIEW để bộ phận Danh mục/Quản trị thẩm định giá vốn (costPriceVnd bị che giấu với nhân sự không có quyền tài chính/thu mua) và thông số rập. Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn bị khóa ở trạng thái NHAP_AI, bắt buộc quản lý kho phê duyệt thủ công.',
+      'Đối tác Nhà cung cấp (SUPPLIER) đăng nhập Partner Portal bắt buộc xác thực 2FA và bị cô lập chặt theo supplier_id từ JWT. Mẫu mới gửi lên ở trạng thái PENDING_REVIEW để bộ phận Danh mục/Quản trị thẩm định giá vốn (costPriceVnd bị che giấu với nhân sự không có quyền tài chính/thu mua) và bảng thông số sản phẩm. Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn bị khóa ở trạng thái NHAP_AI, bắt buộc quản lý kho phê duyệt thủ công.',
     sourceUri: 'atelier://sop/supplier-nhap-ai-v1',
     metadata: {
       keywords: [
@@ -831,7 +836,7 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     category: 'storefront_service',
     title: 'Ưu đãi Phối đồ Combo Set, Thanh toán VietQR & Giao hàng Hỏa tốc',
     content:
-      'Khi phối đồ tại Mix & Match Outfit Studio, khách hàng nhận ưu đãi Combo Set giảm 5% từ 2 sản phẩm và giảm 10% từ 3 sản phẩm trở lên. Thanh toán qua VietQR tự động đối soát với thời gian giữ tồn kho 15 phút chống bán quá tồn. Atelier cung cấp 3 hình thức đóng gói (Túi vải Linen mộc miễn phí, Hộp lụa cổ điển và Hộp quà khắc tên ánh kim) cùng giao hỏa tốc nội thành 2 giờ.',
+      'Khi phối đồ tại Mix & Match Outfit Studio, khách hàng nhận ưu đãi Combo Set giảm 5% từ 2 sản phẩm và giảm 10% từ 3 sản phẩm trở lên. Thanh toán qua VietQR tự động đối soát với thời gian giữ tồn kho 15 phút chống bán quá tồn. TryVibe cung cấp 3 hình thức đóng gói (Túi vải Linen mộc miễn phí, Hộp lụa cổ điển và Hộp quà khắc tên ánh kim) cùng giao hỏa tốc nội thành 2 giờ.',
     sourceUri: 'atelier://service/combo-vietqr-delivery-v1',
     metadata: {
       keywords: [
@@ -1016,6 +1021,7 @@ export class PgVectorRagStore {
   private readonly forcePglite?: boolean;
   private readonly rrfK: number;
   private readonly embeddingClient: OllamaEmbeddingClient;
+  private readonly autoSeed: boolean;
 
   private db: AtelierDbClient | null = null;
   private initPromise: Promise<void> | null = null;
@@ -1035,6 +1041,7 @@ export class PgVectorRagStore {
     this.embeddingClient =
       options.embeddingClient ??
       new OllamaEmbeddingClient({ dimension: EMBEDDING_DIM });
+    this.autoSeed = options.autoSeed === true;
   }
 
   public get hnswIndexActive(): boolean {
@@ -1154,8 +1161,10 @@ export class PgVectorRagStore {
     });
     await this.ensureSchema(client);
     this.db = client;
-    // Seed any missing default Atelier docs without clobbering admin edits/deactivations
-    await this.seedDocuments(ATELIER_RAG_KNOWLEDGE_DOCS, { overwrite: false });
+    if (this.autoSeed) {
+      // Seed built-in fixture docs only when explicitly opted in (e.g. unit tests / AI evals)
+      await this.seedDocuments(ATELIER_RAG_KNOWLEDGE_DOCS, { overwrite: false });
+    }
   }
 
   public getMode(): AtelierDbMode {

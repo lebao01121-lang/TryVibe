@@ -12,15 +12,12 @@ export const DEFAULT_INVENTORY_DATABASE_URL =
 export const DEFAULT_ALLOWED_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:3001',
-  'http://localhost:3002',
   'http://localhost:4000',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
-  'http://127.0.0.1:3002',
   'http://127.0.0.1:4000',
   'https://localhost',
   'https://admin.localhost',
-  'https://partner.localhost',
 ] as const;
 
 export interface InventoryConfig {
@@ -50,6 +47,7 @@ export interface InventoryConfig {
   authCustomerServiceUrl: string;
   notifyReviewServiceUrl: string;
   catalogServiceUrl: string;
+  orderRmaServiceUrl?: string;
   allowedOrigins: string[];
   expireSweepIntervalMs: number;
   infra: {
@@ -121,18 +119,47 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
 export function loadInventoryConfig(): InventoryConfig {
   loadRootEnv();
   const repoRoot = findRepoRoot(__dirname);
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const database = parseIsolatedDatabaseTarget(process.env.INVENTORY_DATABASE_URL);
   const redisUrl = process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
   const redisPassword = process.env.REDIS_PASSWORD?.trim() || undefined;
   const rabbitmqUrl =
     process.env.RABBITMQ_URL?.trim() || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
+  const internalServiceSecret =
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
+
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === 'Atelier_Internal_Svc_2026!' ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (!database.configured || database.url.includes('Atelier_Inv2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (redisUrl.includes('Atelier_Redis2026!')) {
+      violations.push('REDIS_URL');
+    }
+    if (rabbitmqUrl.includes('Atelier_Mq2026!')) {
+      violations.push('RABBITMQ_URL');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
 
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
     port: parsePort(process.env.INVENTORY_PORT ?? process.env.PORT, DEFAULT_PORT),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    nodeEnv,
     repoRoot,
-    database: parseIsolatedDatabaseTarget(process.env.INVENTORY_DATABASE_URL),
+    database,
     redis: {
       url: redisUrl,
       ...(redisPassword ? { password: redisPassword } : {}),
@@ -142,8 +169,7 @@ export function loadInventoryConfig(): InventoryConfig {
       url: rabbitmqUrl,
       configured: Boolean(process.env.RABBITMQ_URL?.trim()),
     },
-    internalServiceSecret:
-      process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!',
+    internalServiceSecret,
     authCustomerServiceUrl:
       process.env.AUTH_CUSTOMER_SERVICE_URL?.trim() ||
       process.env.AUTH_SERVICE_URL?.trim() ||
@@ -154,6 +180,8 @@ export function loadInventoryConfig(): InventoryConfig {
       process.env.CATALOG_LOOKBOOK_SERVICE_URL?.trim() ||
       process.env.CATALOG_SERVICE_URL?.trim() ||
       'http://127.0.0.1:4002',
+    orderRmaServiceUrl:
+      process.env.ORDER_RMA_SERVICE_URL?.trim() || 'http://127.0.0.1:4006',
     allowedOrigins: parseAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS),
     expireSweepIntervalMs: 15_000,
     infra: {

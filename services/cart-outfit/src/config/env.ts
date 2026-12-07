@@ -11,11 +11,9 @@ export const FREE_SHIP_THRESHOLD_VND = 2_000_000;
 const DEFAULT_CORS_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:3001',
-  'http://localhost:3002',
   'http://localhost:4000',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
-  'http://127.0.0.1:3002',
   'http://127.0.0.1:4000',
   'https://localhost',
   'https://admin.localhost',
@@ -85,7 +83,7 @@ export function isAllowedCorsOrigin(
   if (allowedOrigins.includes(normalized)) {
     return true;
   }
-  if (/^https?:\/\/(localhost|127\.0\.0\.1):(3000|3001|3002|4000|4005)$/i.test(normalized)) {
+  if (/^https?:\/\/(localhost|127\.0\.0\.1):(3000|3001|4000|4005)$/i.test(normalized)) {
     return true;
   }
   if (/^https:\/\/([a-z0-9-]+\.)*localhost(:\d+)?$/i.test(normalized)) {
@@ -122,6 +120,10 @@ function parseIsolatedDatabaseTarget(rawUrl: string | undefined): CartOutfitConf
 export function loadCartOutfitConfig(): CartOutfitConfig {
   loadRootEnv();
 
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const database = parseIsolatedDatabaseTarget(process.env.CART_DATABASE_URL);
+  const internalServiceSecret =
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
   const redisUrl =
     process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
   const catalogServiceUrl = (
@@ -131,17 +133,38 @@ export function loadCartOutfitConfig(): CartOutfitConfig {
     process.env.INVENTORY_SERVICE_URL?.trim() || 'http://127.0.0.1:4004'
   ).replace(/\/+$/, '');
 
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === 'Atelier_Internal_Svc_2026!' ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (!database.configured || database.url.includes('Atelier_Cart2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (redisUrl.includes('Atelier_Redis2026!')) {
+      violations.push('REDIS_URL');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
+
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
     port: parsePort(process.env.CART_OUTFIT_PORT ?? process.env.PORT, DEFAULT_PORT),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    nodeEnv,
     cartRedisTtlSeconds: CART_REDIS_TTL_SECONDS,
     freeShipThresholdVnd: FREE_SHIP_THRESHOLD_VND,
-    internalServiceSecret:
-      process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!',
+    internalServiceSecret,
     corsAllowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS),
-    database: parseIsolatedDatabaseTarget(process.env.CART_DATABASE_URL),
+    database,
     infra: {
       redisUrl,
       redisConfigured: Boolean(process.env.REDIS_URL?.trim()),

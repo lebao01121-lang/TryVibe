@@ -7,6 +7,8 @@ import {
 import type { ReactNode } from 'react';
 import { LiveMotionProvider } from '@atelier/motion-kit';
 import { AtelierToastProvider } from '@/components/AtelierToastProvider';
+import { AttributionTracker } from '@/components/AttributionTracker';
+import { StorefrontAuthGateProvider } from '@/components/auth/StorefrontAuthGateProvider';
 import { SiteHeader } from '@/components/layout/SiteHeader';
 import { StorefrontShellOverlays } from '@/components/layout/StorefrontShellOverlays';
 import { CustomCursor } from '@/components/motion/CustomCursor';
@@ -15,6 +17,7 @@ import { GlintsCanvas } from '@/components/motion/GlintsCanvas';
 import { LookbookAutoTour } from '@/components/motion/LookbookAutoTour';
 import { SmoothScrollProvider } from '@/components/motion/SmoothScrollProvider';
 import { AdaptivePerformanceProvider } from '@/lib/performance/AdaptivePerformanceProvider';
+import { getSiteBaseUrl } from '@/lib/bootstrap';
 import './globals.css';
 
 const cormorant = Cormorant_Garamond({
@@ -43,11 +46,19 @@ const dancingScript = Dancing_Script({
 });
 
 export const metadata: Metadata = {
-  title: 'TryVibe · Fashion Atelier — Thời Trang May Đo Thủ Công',
+  metadataBase: new URL(getSiteBaseUrl()),
+  title: 'TryVibe · Fashion Store — Thời Trang May Sẵn Cao Cấp & Thử Đồ AI',
   description:
-    'Nhà mốt thời trang Editorial Quiet Luxury: giá treo 3D, phối đồ Mix & Match Studio, sợi chỉ vàng xưởng may và phòng thử đồ AI riêng tư.',
+    'Cửa hàng thời trang Quiet Luxury sẵn kho XS–XL: giá treo 3D, phối đồ Mix & Match Studio, ưu đãi Flash Sale và phòng thử đồ AI riêng tư.',
+  icons: {
+    icon: [
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/favicon.ico', sizes: '32x32' },
+    ],
+    shortcut: '/favicon.ico',
+  },
   openGraph: {
-    siteName: 'TryVibe Fashion Atelier',
+    siteName: 'TryVibe Fashion Store',
   },
 };
 
@@ -65,14 +76,17 @@ export default function RootLayout({ children }: RootLayoutProps) {
         <LiveMotionProvider>
           <AdaptivePerformanceProvider>
             <SmoothScrollProvider>
-              <CustomCursor />
-              <GlintsCanvas />
-              <FabricParticleCanvas />
-              <SiteHeader />
-              <LookbookAutoTour />
-              <main>{children}</main>
-              <StorefrontShellOverlays />
-              <AtelierToastProvider />
+              <StorefrontAuthGateProvider>
+                <CustomCursor />
+                <GlintsCanvas />
+                <FabricParticleCanvas />
+                <AttributionTracker />
+                <SiteHeader />
+                <LookbookAutoTour />
+                <main>{children}</main>
+                <StorefrontShellOverlays />
+                <AtelierToastProvider />
+              </StorefrontAuthGateProvider>
             </SmoothScrollProvider>
           </AdaptivePerformanceProvider>
         </LiveMotionProvider>

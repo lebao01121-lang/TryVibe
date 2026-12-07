@@ -7,16 +7,20 @@ import {
   Gender,
   Permission,
   ProductStatus,
+  Role,
   SizeCode,
   StretchLevel,
   SubmissionStatus,
   TryOnGarmentCategory,
   canReadCostPrice,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
   hasPermission,
+  type BrandDto,
+  type BrandProductLineDto,
   type CategoryDto,
   type ProductFitStatsDto,
   type ProductSpuDto,
-  type Role,
   type SkuDto,
   type SupplierProductSubmissionDto,
   type VerifiedReviewDto,
@@ -30,7 +34,10 @@ import {
   getAdminSession,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import { BrandProductLineManagerPanel } from './catalog/BrandProductLineManagerPanel';
 
 export interface CatalogMatrixNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -86,6 +93,8 @@ interface ProductEditFormState {
   name: string;
   subtitle: string;
   categorySlug: string;
+  brandId: string;
+  productLineId: string;
   description: string;
   fabricComposition: string;
   fabricWeight: string;
@@ -285,6 +294,13 @@ export function CatalogMatrixTab({
     [onNotify],
   );
 
+  const [catalogSubTab, setCatalogSubTab] = useState<'PRODUCTS' | 'BRAND_LINES'>(
+    'PRODUCTS',
+  );
+  const [brands, setBrands] = useState<BrandDto[]>([]);
+  const [productLines, setProductLines] = useState<BrandProductLineDto[]>([]);
+  const [brandsLinesLoading, setBrandsLinesLoading] = useState(false);
+
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
   const [pagination, setPagination] = useState<PaginationState>({
     page: 1,
@@ -300,9 +316,16 @@ export function CatalogMatrixTab({
   // Search & Pagination filters
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [productLineFilter, setProductLineFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | ProductStatus>('ALL');
   const [includeArchived, setIncludeArchived] = useState(false);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(12);
+
+  const submissionsPag = usePagination(submissions, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+  });
 
   const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
   const [reviewsOpenProductId, setReviewsOpenProductId] = useState<string | null>(
@@ -314,12 +337,15 @@ export function CatalogMatrixTab({
   const [reviewFilterByProduct, setReviewFilterByProduct] = useState<
     Record<string, ReviewSentimentFilter>
   >({});
+  const [reviewPage, setReviewPage] = useState(1);
+  const [reviewPageSize, setReviewPageSize] = useState(5);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   // Create Product quick form
   const [newName, setNewName] = useState('');
   const [newCategorySlug, setNewCategorySlug] = useState('ao-blazer');
+  const [newProductLineId, setNewProductLineId] = useState('');
   const [newFabric, setNewFabric] = useState('100% Lụa Tơ Tằm 19 momme');
   const [newPrice, setNewPrice] = useState('2450000');
   const [newCostPrice, setNewCostPrice] = useState('1150000');
@@ -352,14 +378,57 @@ export function CatalogMatrixTab({
     string | null
   >(null);
 
+  const productLineById = useMemo(() => {
+    const map = new Map<string, BrandProductLineDto>();
+    for (const line of productLines) map.set(line.id, line);
+    return map;
+  }, [productLines]);
+
+  const loadBrandsAndLines = useCallback(async () => {
+    setBrandsLinesLoading(true);
+    const [brandsRes, linesRes] = await Promise.all([
+      adminFetch<BrandDto[] | { items?: BrandDto[]; brands?: BrandDto[] }>(
+        '/api/v1/admin/brands',
+      ),
+      adminFetch<
+        | BrandProductLineDto[]
+        | {
+            items?: BrandProductLineDto[];
+            productLines?: BrandProductLineDto[];
+            lines?: BrandProductLineDto[];
+          }
+      >('/api/v1/admin/product-lines'),
+    ]);
+
+    if (brandsRes.ok && brandsRes.data) {
+      const bList = Array.isArray(brandsRes.data)
+        ? brandsRes.data
+        : (brandsRes.data.items ?? brandsRes.data.brands ?? []);
+      setBrands(bList);
+    }
+    if (linesRes.ok && linesRes.data) {
+      const lList = Array.isArray(linesRes.data)
+        ? linesRes.data
+        : (linesRes.data.items ??
+            linesRes.data.productLines ??
+            linesRes.data.lines ??
+            []);
+      setProductLines(lList);
+    }
+    setBrandsLinesLoading(false);
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     const params = new URLSearchParams();
     params.set('page', String(page));
-    params.set('limit', '12');
-    params.set('pageSize', '12');
+    params.set('limit', String(pageSize));
+    params.set('pageSize', String(pageSize));
     if (searchQuery.trim()) params.set('q', searchQuery.trim());
     if (categoryFilter !== 'ALL') params.set('categorySlug', categoryFilter);
+    if (productLineFilter !== 'ALL') {
+      params.set('productLineId', productLineFilter);
+    }
     if (statusFilter !== 'ALL') params.set('status', statusFilter);
     if (includeArchived || statusFilter === ProductStatus.ARCHIVED) {
       params.set('includeArchived', 'true');
@@ -387,16 +456,20 @@ export function CatalogMatrixTab({
     if (prodRes.ok && prodRes.data) {
       const dataObj = prodRes.data;
       const list = Array.isArray(dataObj) ? dataObj : (dataObj.items ?? []);
-      setProducts(list);
 
       if (Array.isArray(dataObj)) {
+        const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+        const safePage = Math.min(page, totalPages);
+        const start = (safePage - 1) * pageSize;
+        setProducts(list.slice(start, start + pageSize));
         setPagination({
-          page,
-          limit: 12,
+          page: safePage,
+          limit: pageSize,
           total: list.length,
-          totalPages: Math.max(1, Math.ceil(list.length / 12)),
+          totalPages,
         });
       } else {
+        setProducts(list);
         const pag = dataObj.pagination;
         const total =
           typeof pag?.total === 'number'
@@ -409,7 +482,7 @@ export function CatalogMatrixTab({
             ? pag.limit
             : typeof dataObj.pageSize === 'number'
               ? dataObj.pageSize
-              : 12;
+              : pageSize;
         const curPage =
           typeof pag?.page === 'number'
             ? pag.page
@@ -441,11 +514,24 @@ export function CatalogMatrixTab({
       setSubmissions(list);
     }
     setLoading(false);
-  }, [page, searchQuery, categoryFilter, statusFilter, includeArchived, newCategorySlug]);
+  }, [
+    page,
+    pageSize,
+    searchQuery,
+    categoryFilter,
+    productLineFilter,
+    statusFilter,
+    includeArchived,
+    newCategorySlug,
+  ]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    void loadBrandsAndLines();
+  }, [loadBrandsAndLines]);
 
   const loadProductReviews = useCallback(async (productId: string) => {
     setReviewsByProduct((prev) => ({
@@ -507,6 +593,7 @@ export function CatalogMatrixTab({
       return;
     }
     setReviewsOpenProductId(productId);
+    setReviewPage(1);
     if (!reviewsByProduct[productId]?.data && !reviewsByProduct[productId]?.loading) {
       void loadProductReviews(productId);
     }
@@ -517,6 +604,10 @@ export function CatalogMatrixTab({
     if (!canWriteCatalog) return;
     setFeedback(null);
 
+    const selectedNewLine = newProductLineId
+      ? productLineById.get(newProductLineId) ?? null
+      : null;
+
     const payload: Record<string, unknown> = {
       name: newName.trim(),
       categorySlug: newCategorySlug,
@@ -525,6 +616,10 @@ export function CatalogMatrixTab({
       salePriceVnd: Number(newPrice),
       isTryonEnabled: true,
     };
+    if (selectedNewLine) {
+      payload.productLineId = selectedNewLine.id;
+      payload.brandId = selectedNewLine.brandId;
+    }
     if (showCostPrice && newCostPrice.trim()) {
       payload.costPriceVnd = Number(newCostPrice);
     }
@@ -549,11 +644,16 @@ export function CatalogMatrixTab({
   };
 
   const openEditProductModal = (product: ProductSpuDto) => {
+    const matchedLine = product.productLineId
+      ? productLineById.get(product.productLineId) ?? null
+      : null;
     setEditingProduct({
       id: product.id,
       name: product.name,
       subtitle: product.subtitle ?? '',
       categorySlug: product.categorySlug,
+      brandId: product.brandId ?? matchedLine?.brandId ?? '',
+      productLineId: product.productLineId ?? '',
       description: product.description ?? '',
       fabricComposition: product.fabricComposition ?? '',
       fabricWeight: String(product.fabricWeight ?? ''),
@@ -572,6 +672,10 @@ export function CatalogMatrixTab({
     event.preventDefault();
     if (!editingProduct || !canWriteCatalog) return;
 
+    const matchedLine = editingProduct.productLineId
+      ? productLineById.get(editingProduct.productLineId) ?? null
+      : null;
+
     setSavingProductEdit(true);
     const res = await adminFetch<ProductSpuDto>(
       `/api/v1/admin/products/${encodeURIComponent(editingProduct.id)}`,
@@ -581,6 +685,8 @@ export function CatalogMatrixTab({
           name: editingProduct.name.trim(),
           subtitle: editingProduct.subtitle.trim() || null,
           categorySlug: editingProduct.categorySlug,
+          brandId: editingProduct.brandId || matchedLine?.brandId || null,
+          productLineId: editingProduct.productLineId || null,
           description: editingProduct.description.trim(),
           fabricComposition: editingProduct.fabricComposition.trim(),
           fabricWeight: editingProduct.fabricWeight.trim() || '190gsm',
@@ -812,7 +918,65 @@ export function CatalogMatrixTab({
     : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[#8A672C]';
 
   return (
-    <div data-testid="catalog-matrix-tab" className="space-y-8">
+    <div data-testid="catalog-matrix-tab" className="space-y-6">
+      {/* Sub-tab Switcher: Products Matrix vs Brands & Product Lines */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3.5 ${cardCls}`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="catalog-subtab-products"
+            onClick={() => setCatalogSubTab('PRODUCTS')}
+            className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+              catalogSubTab === 'PRODUCTS'
+                ? darkMode
+                  ? 'bg-[#EBCF8F] text-[#1C1410]'
+                  : 'bg-[#1C1410] text-[#EBCF8F]'
+                : darkMode
+                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
+                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
+            }`}
+          >
+            1. Danh mục Sản phẩm SPU / SKU ({pagination.total})
+          </button>
+          <button
+            type="button"
+            data-testid="catalog-subtab-brand-lines"
+            onClick={() => setCatalogSubTab('BRAND_LINES')}
+            className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+              catalogSubTab === 'BRAND_LINES'
+                ? darkMode
+                  ? 'bg-[#EBCF8F] text-[#1C1410]'
+                  : 'bg-[#1C1410] text-[#EBCF8F]'
+                : darkMode
+                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
+                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
+            }`}
+          >
+            2. Thương hiệu &amp; Dòng sản phẩm ({brands.length} TH ·{' '}
+            {productLines.length} dòng)
+          </button>
+        </div>
+
+        <span
+          title={
+            showCostPrice
+              ? `${getRoleDescriptionVi(Role.SUPER_ADMIN)} / ${getRoleDescriptionVi(Role.WAREHOUSE_MANAGER)}`
+              : `${getRoleDescriptionVi(Role.CATALOG_AI_OPERATOR)} / ${getRoleDescriptionVi(Role.ORDER_STAFF)}`
+          }
+          className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+            showCostPrice
+              ? 'bg-[#2E6B47]/15 text-[#2E6B47] dark:text-emerald-300'
+              : 'bg-[#8A672C]/15 text-[#8A672C] dark:text-[#EBCF8F]'
+          }`}
+        >
+          {showCostPrice
+            ? `Hiển thị giá vốn (${formatRoleLabelVi(Role.SUPER_ADMIN)} / ${formatRoleLabelVi(Role.WAREHOUSE_MANAGER)})`
+            : `Ẩn giá vốn (${formatRoleLabelVi(Role.CATALOG_AI_OPERATOR)} / ${formatRoleLabelVi(Role.ORDER_STAFF)})`}
+        </span>
+      </div>
+
       {feedback ? (
         <div
           role="status"
@@ -826,25 +990,23 @@ export function CatalogMatrixTab({
         </div>
       ) : null}
 
-      {/* RBAC Cost-Price Indicator */}
-      <div
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3 text-xs ${cardCls}`}
-      >
-        <span className={secondaryCls}>
-          Chính sách ẩn giá vốn (Layer 5 RBAC Field Redaction):
-        </span>
-        <span
-          className={`rounded-full px-3 py-1 font-mono text-[11px] ${
-            showCostPrice
-              ? 'bg-[#2E6B47]/15 text-[#2E6B47] dark:text-emerald-300'
-              : 'bg-[#8A672C]/15 text-[#8A672C] dark:text-[#EBCF8F]'
-          }`}
-        >
-          {showCostPrice
-            ? 'COST_PRICE VISIBLE (SUPER_ADMIN / WAREHOUSE_MANAGER)'
-            : 'COST_PRICE HIDDEN & REDACTED (CATALOG_AI_OPERATOR / ORDER_STAFF)'}
-        </span>
-      </div>
+      {catalogSubTab === 'BRAND_LINES' ? (
+        <BrandProductLineManagerPanel
+          brands={brands}
+          productLines={productLines}
+          loading={brandsLinesLoading}
+          canWrite={canWriteCatalog}
+          darkMode={darkMode}
+          onReload={async () => {
+            await Promise.all([loadBrandsAndLines(), loadAll()]);
+            onRefreshOverview?.();
+          }}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {catalogSubTab === 'PRODUCTS' ? (
+        <>
 
       {/* Create New Product Form */}
       {canWriteCatalog ? (
@@ -898,13 +1060,27 @@ export function CatalogMatrixTab({
             ) : null}
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-3">
+            <select
+              value={newProductLineId}
+              onChange={(e) => setNewProductLineId(e.target.value)}
+              aria-label="Chọn Dòng sản phẩm khi tạo SPU"
+              className={`rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              <option value="">-- Gắn Dòng sản phẩm (tùy chọn) --</option>
+              {productLines.map((line) => (
+                <option key={line.id} value={line.id}>
+                  {line.brandName ? `${line.brandName} · ` : ''}
+                  {line.nameVi}
+                </option>
+              ))}
+            </select>
             <input
               type="text"
               required
               value={newFabric}
               onChange={(e) => setNewFabric(e.target.value)}
               placeholder="Thành phần chất liệu vải"
-              className={`min-w-[240px] flex-1 rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+              className={`min-w-[220px] flex-1 rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
             />
             <button
               type="submit"
@@ -995,6 +1171,22 @@ export function CatalogMatrixTab({
               ))}
             </select>
             <select
+              value={productLineFilter}
+              onChange={(e) => {
+                setProductLineFilter(e.target.value);
+                setPage(1);
+              }}
+              aria-label="Lọc theo Dòng sản phẩm"
+              className={`max-w-[210px] rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+            >
+              <option value="ALL">Mọi dòng sản phẩm</option>
+              {productLines.map((line) => (
+                <option key={line.id} value={line.id}>
+                  {line.nameVi}
+                </option>
+              ))}
+            </select>
+            <select
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value as 'ALL' | ProductStatus);
@@ -1064,6 +1256,25 @@ export function CatalogMatrixTab({
                         <span className="rounded-full bg-[#F4EBDA] px-2.5 py-0.5 font-mono text-[10px] text-[#8A672C]">
                           {product.categorySlug}
                         </span>
+                        {(() => {
+                          const matchedLine = product.productLineId
+                            ? productLineById.get(product.productLineId)
+                            : null;
+                          const lineLabel =
+                            product.productLineName || matchedLine?.nameVi;
+                          const brandLabel =
+                            product.brandName || matchedLine?.brandName;
+                          if (!lineLabel) return null;
+                          return (
+                            <span
+                              title={`Thương hiệu: ${brandLabel ?? 'TryVibe Atelier'} · Dòng SP: ${lineLabel}`}
+                              className={`max-w-[240px] truncate rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[10px] font-medium ${goldTextCls}`}
+                            >
+                              {brandLabel ? `${brandLabel} · ` : ''}
+                              {lineLabel}
+                            </span>
+                          );
+                        })()}
                         <span
                           className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
                             isArchived
@@ -1313,12 +1524,13 @@ export function CatalogMatrixTab({
                                     <button
                                       key={key}
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
                                         setReviewFilterByProduct((prev) => ({
                                           ...prev,
                                           [product.id]: key,
-                                        }))
-                                      }
+                                        }));
+                                        setReviewPage(1);
+                                      }}
                                       className={`rounded-full px-3 py-1 text-[11px] ${
                                         activeFilter === key
                                           ? 'bg-[#1C1410] text-[#EBCF8F]'
@@ -1335,59 +1547,110 @@ export function CatalogMatrixTab({
                                     Không có đánh giá nào khớp bộ lọc.
                                   </p>
                                 ) : (
-                                  <div className="space-y-2.5">
-                                    {filteredReviews.map((review) => {
-                                      const sentiment =
-                                        resolveReviewSentiment(review);
-                                      const badgeMeta =
-                                        SENTIMENT_BADGE_META[sentiment.label];
-                                      const fitBadge =
-                                        formatFitFeedbackBadge(review);
-                                      return (
-                                        <article
-                                          key={review.id}
-                                          data-testid="admin-review-sentiment-card"
-                                          className={`rounded-xl border p-3.5 ${cardCls}`}
-                                        >
-                                          <div className="flex flex-wrap items-center justify-between gap-2">
-                                            <div className="flex flex-wrap items-center gap-1.5">
-                                              <strong>{review.reviewerName}</strong>
-                                              <span className={`font-mono text-[11px] ${goldTextCls}`}>
-                                                ★ {review.rating}/5
-                                              </span>
-                                              <span className="rounded-full bg-[#F4EBDA] px-2 py-0.5 font-mono text-[10px] text-[#5C4B41]">
-                                                Size {review.sizePurchased}
-                                              </span>
-                                              <span
-                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${fitBadge.cls}`}
+                                  <>
+                                    <div className="space-y-2.5">
+                                      {(() => {
+                                        const totalReviewPages = Math.max(
+                                          1,
+                                          Math.ceil(
+                                            filteredReviews.length /
+                                              reviewPageSize,
+                                          ),
+                                        );
+                                        const safeReviewPage = Math.min(
+                                          reviewPage,
+                                          totalReviewPages,
+                                        );
+                                        const start =
+                                          (safeReviewPage - 1) * reviewPageSize;
+                                        return filteredReviews
+                                          .slice(start, start + reviewPageSize)
+                                          .map((review) => {
+                                            const sentiment =
+                                              resolveReviewSentiment(review);
+                                            const badgeMeta =
+                                              SENTIMENT_BADGE_META[
+                                                sentiment.label
+                                              ];
+                                            const fitBadge =
+                                              formatFitFeedbackBadge(review);
+                                            return (
+                                              <article
+                                                key={review.id}
+                                                data-testid="admin-review-sentiment-card"
+                                                className={`rounded-xl border p-3.5 ${cardCls}`}
                                               >
-                                                {fitBadge.label}
-                                              </span>
-                                            </div>
-                                            <div className="flex items-center gap-1.5">
-                                              <span
-                                                data-testid="review-sentiment-badge"
-                                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${badgeMeta.badgeCls}`}
-                                              >
-                                                <span
-                                                  className={`h-1.5 w-1.5 rounded-full ${badgeMeta.dotCls}`}
-                                                />
-                                                {sentiment.label} · {badgeMeta.labelVi} (
-                                                {sentiment.score >= 0 ? '+' : ''}
-                                                {sentiment.score.toFixed(2)})
-                                              </span>
-                                              <span className={`font-mono text-[10px] ${mutedCls}`}>
-                                                {formatReviewDate(review.createdAt)}
-                                              </span>
-                                            </div>
-                                          </div>
-                                          <p className={`mt-2 leading-relaxed ${secondaryCls}`}>
-                                            {review.comment}
-                                          </p>
-                                        </article>
-                                      );
-                                    })}
-                                  </div>
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                  <div className="flex flex-wrap items-center gap-1.5">
+                                                    <strong>
+                                                      {review.reviewerName}
+                                                    </strong>
+                                                    <span
+                                                      className={`font-mono text-[11px] ${goldTextCls}`}
+                                                    >
+                                                      ★ {review.rating}/5
+                                                    </span>
+                                                    <span className="rounded-full bg-[#F4EBDA] px-2 py-0.5 font-mono text-[10px] text-[#5C4B41]">
+                                                      Size {review.sizePurchased}
+                                                    </span>
+                                                    <span
+                                                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${fitBadge.cls}`}
+                                                    >
+                                                      {fitBadge.label}
+                                                    </span>
+                                                  </div>
+                                                  <div className="flex items-center gap-1.5">
+                                                    <span
+                                                      data-testid="review-sentiment-badge"
+                                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${badgeMeta.badgeCls}`}
+                                                    >
+                                                      <span
+                                                        className={`h-1.5 w-1.5 rounded-full ${badgeMeta.dotCls}`}
+                                                      />
+                                                      {sentiment.label} ·{' '}
+                                                      {badgeMeta.labelVi} (
+                                                      {sentiment.score >= 0
+                                                        ? '+'
+                                                        : ''}
+                                                      {sentiment.score.toFixed(
+                                                        2,
+                                                      )}
+                                                      )
+                                                    </span>
+                                                    <span
+                                                      className={`font-mono text-[10px] ${mutedCls}`}
+                                                    >
+                                                      {formatReviewDate(
+                                                        review.createdAt,
+                                                      )}
+                                                    </span>
+                                                  </div>
+                                                </div>
+                                                <p
+                                                  className={`mt-2 leading-relaxed ${secondaryCls}`}
+                                                >
+                                                  {review.comment}
+                                                </p>
+                                              </article>
+                                            );
+                                          });
+                                      })()}
+                                    </div>
+                                    <PaginationBar
+                                      compact
+                                      page={reviewPage}
+                                      pageSize={reviewPageSize}
+                                      totalItems={filteredReviews.length}
+                                      onPageChange={setReviewPage}
+                                      onPageSizeChange={(sz) => {
+                                        setReviewPageSize(sz);
+                                        setReviewPage(1);
+                                      }}
+                                      pageSizeOptions={[5, 10, 20]}
+                                      itemLabel="đánh giá"
+                                      className="rounded-xl"
+                                    />
+                                  </>
                                 )}
                               </div>
                             ) : null}
@@ -1398,21 +1661,21 @@ export function CatalogMatrixTab({
 
                   {/* Expanded SKU Matrix */}
                   {expanded ? (
-                    <div className="mt-4 overflow-x-auto rounded-2xl border border-[#B08A4A]/20">
+                    <div className="mt-4 w-full overflow-x-auto rounded-2xl border border-[#B08A4A]/20">
                       <table className="w-full text-left text-xs">
                         <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                           <tr>
-                            <th className="px-4 py-2.5">Mã SKU</th>
-                            <th className="px-4 py-2.5">Màu / Size</th>
-                            <th className="px-4 py-2.5">Giá bán (VND)</th>
+                            <th className="whitespace-nowrap px-4 py-2.5">Mã SKU</th>
+                            <th className="whitespace-nowrap px-4 py-2.5">Màu / Size</th>
+                            <th className="whitespace-nowrap px-4 py-2.5">Giá bán (VND)</th>
                             {showCostPrice ? (
-                              <th className="px-4 py-2.5">
+                              <th className="whitespace-nowrap px-4 py-2.5">
                                 Giá vốn (costPriceVnd)
                               </th>
                             ) : null}
-                            <th className="px-4 py-2.5">Tồn</th>
+                            <th className="whitespace-nowrap px-4 py-2.5">Tồn</th>
                             {canWriteCatalog ? (
-                              <th className="px-4 py-2.5 text-right">Lưu</th>
+                              <th className="whitespace-nowrap px-4 py-2.5 text-right">Lưu</th>
                             ) : null}
                           </tr>
                         </thead>
@@ -1425,14 +1688,14 @@ export function CatalogMatrixTab({
                                 : '';
                             return (
                               <tr key={sku.id}>
-                                <td className="px-4 py-2.5 font-semibold">
+                                <td className="whitespace-nowrap px-4 py-2.5 font-semibold tabular-nums">
                                   {sku.skuCode}
                                 </td>
-                                <td className="px-4 py-2.5 font-sans">
+                                <td className="whitespace-nowrap px-4 py-2.5 font-sans">
                                   {sku.colorName} ·{' '}
                                   <strong>{sku.sizeCode}</strong>
                                 </td>
-                                <td className="px-4 py-2.5">
+                                <td className="whitespace-nowrap px-4 py-2.5 tabular-nums">
                                   {canWriteCatalog ? (
                                     <input
                                       type="number"
@@ -1521,30 +1784,19 @@ export function CatalogMatrixTab({
         )}
 
         {/* Pagination Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/20 px-6 py-3 text-xs">
-          <span className={`font-mono text-[11px] ${mutedCls}`}>
-            Trang {pagination.page} / {pagination.totalPages} · Tổng{' '}
-            {pagination.total} SPU
-          </span>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              disabled={page <= 1 || loading}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-            >
-              ← Trước
-            </button>
-            <button
-              type="button"
-              disabled={page >= pagination.totalPages || loading}
-              onClick={() => setPage((p) => p + 1)}
-              className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-            >
-              Sau →
-            </button>
-          </div>
-        </div>
+        <PaginationBar
+          page={pagination.page}
+          pageSize={pageSize}
+          totalItems={pagination.total}
+          onPageChange={(nextPage) => setPage(nextPage)}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+          pageSizeOptions={[10, 12, 20, 50, 100]}
+          loading={loading}
+          itemLabel="SPU"
+        />
       </section>
 
       {/* Supplier Product Submissions Review Queue (Real Admin Review Comment Input!) */}
@@ -1559,7 +1811,7 @@ export function CatalogMatrixTab({
         </div>
 
         <div className="divide-y divide-[#B08A4A]/15">
-          {submissions.map((sub) => {
+          {submissionsPag.paginatedItems.map((sub) => {
             const isPending = sub.status === SubmissionStatus.PENDING_REVIEW;
             const currentComment = submissionComments[sub.id] ?? '';
             return (
@@ -1657,7 +1909,19 @@ export function CatalogMatrixTab({
             </p>
           ) : null}
         </div>
+        <PaginationBar
+          compact
+          page={submissionsPag.page}
+          pageSize={submissionsPag.pageSize}
+          totalItems={submissionsPag.totalItems}
+          onPageChange={submissionsPag.setPage}
+          onPageSizeChange={submissionsPag.setPageSize}
+          pageSizeOptions={submissionsPag.pageSizeOptions}
+          itemLabel="mẫu duyệt"
+        />
       </section>
+        </>
+      ) : null}
 
       {/* Full SPU Edit Modal */}
       {editingProduct ? (
@@ -1756,6 +2020,72 @@ export function CatalogMatrixTab({
                   <option value={ProductStatus.PUBLISHED}>PUBLISHED</option>
                   <option value={ProductStatus.DRAFT}>DRAFT</option>
                   <option value={ProductStatus.ARCHIVED}>ARCHIVED</option>
+                </select>
+              </label>
+
+              <label>
+                <span className={secondaryCls}>Thương hiệu (brandId)</span>
+                <select
+                  value={editingProduct.brandId}
+                  onChange={(e) => {
+                    const nextBrandId = e.target.value;
+                    const currentLine = editingProduct.productLineId
+                      ? productLineById.get(editingProduct.productLineId)
+                      : null;
+                    const keepLine =
+                      currentLine &&
+                      (!nextBrandId || currentLine.brandId === nextBrandId);
+                    setEditingProduct({
+                      ...editingProduct,
+                      brandId: nextBrandId,
+                      productLineId: keepLine
+                        ? editingProduct.productLineId
+                        : '',
+                    });
+                  }}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                >
+                  <option value="">-- Theo mặc định / chưa gắn --</option>
+                  {brands.map((brand) => (
+                    <option key={brand.id} value={brand.id}>
+                      {brand.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span className={secondaryCls}>
+                  Dòng sản phẩm (productLineId)
+                </span>
+                <select
+                  data-testid="catalog-edit-spu-product-line-select"
+                  value={editingProduct.productLineId}
+                  onChange={(e) => {
+                    const nextLineId = e.target.value;
+                    const matched = nextLineId
+                      ? productLineById.get(nextLineId)
+                      : null;
+                    setEditingProduct({
+                      ...editingProduct,
+                      productLineId: nextLineId,
+                      brandId: matched?.brandId ?? editingProduct.brandId,
+                    });
+                  }}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                >
+                  <option value="">-- Chưa gắn Dòng sản phẩm --</option>
+                  {productLines
+                    .filter(
+                      (line) =>
+                        !editingProduct.brandId ||
+                        line.brandId === editingProduct.brandId,
+                    )
+                    .map((line) => (
+                      <option key={line.id} value={line.id}>
+                        {line.nameVi} ({line.code})
+                      </option>
+                    ))}
                 </select>
               </label>
 

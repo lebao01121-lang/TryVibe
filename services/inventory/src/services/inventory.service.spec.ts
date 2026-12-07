@@ -433,6 +433,18 @@ class InMemoryInventoryDb {
       row.updated_at = now;
       return { rows: [{ available_qty: row.available_qty }] as unknown as T[], rowCount: 1 };
     }
+    if (norm.startsWith('UPDATE stock_levels SET available_qty = available_qty + $1, committed_qty = committed_qty - $1')) {
+      const qty = Number(params[0]);
+      const row = state.stockLevels.find(
+        (r) => r.sku_id === params[1] && r.warehouse_id === params[2] && r.committed_qty >= qty,
+      );
+      if (!row) return { rows: [], rowCount: 0 };
+      row.available_qty += qty;
+      row.committed_qty -= qty;
+      row.version += 1;
+      row.updated_at = now;
+      return { rows: [{ available_qty: row.available_qty }] as unknown as T[], rowCount: 1 };
+    }
     if (norm.startsWith('UPDATE stock_levels SET available_qty = available_qty + $1, reserved_qty = GREATEST(0, reserved_qty - $1)')) {
       const qty = Number(params[0]);
       const row = state.stockLevels.find((r) => r.sku_id === params[1] && r.warehouse_id === params[2]);
@@ -721,7 +733,7 @@ class InMemoryInventoryDb {
     // inventory_ledger
     if (norm.startsWith('INSERT INTO inventory_ledger')) {
       const hasTransferRef = norm.includes('transfer_ref');
-      const hasReasonCode = norm.includes('reason_code');
+      const hasReasonCode = norm.includes('reason_code') && norm.includes('actor_email');
       const entry: MockLedger = hasTransferRef
         ? {
             id: String(params[0]),
@@ -1054,10 +1066,30 @@ describe('InventoryService — Anti-Oversell, Expiry Reclamation, Adjustment & T
     const committedReplay = await service.commitReservation('order-split-1');
     expect(committedReplay.idempotentReplay).toBe(true);
 
-    // Cannot release already COMMITTED reservation
-    await expect(service.releaseReservation('order-split-1')).rejects.toMatchObject({
+    // Cannot auto-expire (RELEASE_EXPIRED) an already COMMITTED reservation
+    await expect(
+      service.releaseReservation('order-split-1', {
+        reason: InventoryLedgerReason.RELEASE_EXPIRED,
+      }),
+    ).rejects.toMatchObject({
       code: ErrorCode.CONFLICT,
     });
+
+    // B1 fix: pre-ship CANCEL_RELEASE on COMMITTED releases committed_qty -> available_qty (zero leak!)
+    const cancelledCommitted = await service.releaseReservation('order-split-1', {
+      reason: InventoryLedgerReason.CANCEL_RELEASE,
+    });
+    expect(cancelledCommitted.status).toBe(ReservationStatus.RELEASED);
+    expect(
+      db.state.stockLevels
+        .filter((s) => s.sku_id === SKU_A)
+        .reduce((sum, s) => sum + s.committed_qty, 0),
+    ).toBe(0);
+    expect(
+      db.state.stockLevels
+        .filter((s) => s.sku_id === SKU_A)
+        .reduce((sum, s) => sum + s.available_qty, 0),
+    ).toBe(14);
 
     // Reserve SKU_B and release it cleanly
     const resB = await service.reserveStock(

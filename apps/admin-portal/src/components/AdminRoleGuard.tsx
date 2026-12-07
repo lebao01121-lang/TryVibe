@@ -6,6 +6,8 @@ import {
   Portal,
   Role,
   canAccessPortal,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
 } from '@atelier/contracts';
 
 export interface AdminRoleGuardProps {
@@ -52,14 +54,34 @@ export function AdminRoleGuard({
 
         <h2 className="font-editorial mt-4 text-4xl font-normal text-[#1C1410]">
           Vai trò{' '}
-          <code className="font-mono text-2xl">{roles.join(', ') || 'NONE'}</code>{' '}
+          <span
+            title={
+              roles.length > 0
+                ? roles
+                    .map((r) => `${getRoleDescriptionVi(r)} (${r})`)
+                    .join(' · ')
+                : undefined
+            }
+            className="font-semibold text-[#8B2E2E]"
+          >
+            {roles.length > 0
+              ? roles.map(formatRoleLabelVi).join(', ')
+              : 'Chưa có vai trò'}
+          </span>{' '}
           không được phép vào Cổng Điều Hành Nội Bộ
         </h2>
 
         <p className="mt-3 text-sm leading-relaxed text-[#5C4B41]">
           Theo chính sách cách ly vật lý cổng (<code>ADMIN_PORTAL · :3001</code>
-          ), tài khoản <strong>CUSTOMER</strong> và <strong>SUPPLIER</strong> bị
-          chặn cứng ở cả trình duyệt lẫn Zero-Trust API Gateway. Chỉ 4 vai trò
+          ), tài khoản{' '}
+          <strong title={`${getRoleDescriptionVi(Role.CUSTOMER)} (${Role.CUSTOMER})`}>
+            {formatRoleLabelVi(Role.CUSTOMER)}
+          </strong>{' '}
+          và{' '}
+          <strong title={`${getRoleDescriptionVi(Role.SUPPLIER)} (${Role.SUPPLIER})`}>
+            {formatRoleLabelVi(Role.SUPPLIER)}
+          </strong>{' '}
+          bị chặn cứng ở cả trình duyệt lẫn Zero-Trust API Gateway. Chỉ 4 vai trò
           nhân sự nội bộ được phép truy cập:
         </p>
 
@@ -67,9 +89,10 @@ export function AdminRoleGuard({
           {ADMIN_PORTAL_ROLES.map((allowedRole) => (
             <span
               key={allowedRole}
-              className="rounded-full border border-[#B08A4A]/45 bg-[#F4EBDA] px-3.5 py-1 font-mono text-xs text-[#2B2019]"
+              title={`${getRoleDescriptionVi(allowedRole)} (${allowedRole})`}
+              className="rounded-full border border-[#B08A4A]/45 bg-[#F4EBDA] px-3.5 py-1 text-xs font-medium text-[#2B2019]"
             >
-              {allowedRole}
+              {formatRoleLabelVi(allowedRole)}
             </span>
           ))}
         </div>

@@ -8,12 +8,14 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import { Role } from '@atelier/contracts';
+import { Role, formatRoleLabelVi } from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
   LiveStreamProgressBar,
 } from '@atelier/motion-kit';
 import { adminFetch, buildQueryString } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 
 export interface RagTabNotifyPayload {
@@ -665,6 +667,19 @@ export function RagKnowledgeBaseTab({
     [form.title, form.content],
   );
 
+  const docsPag = usePagination(filteredDocuments, {
+    defaultPageSize: 15,
+    resetDeps: [categoryFilter, includeInactive, searchQuery],
+  });
+  const retrievalPassages = useMemo(
+    () => retrievalResult?.passages ?? [],
+    [retrievalResult],
+  );
+  const retrievalPag = usePagination(retrievalPassages, {
+    defaultPageSize: 10,
+    resetDeps: [retrievalResult?.query, testCategory, testLimit],
+  });
+
   const openCreateModal = () => {
     setFormError(null);
     setForm({
@@ -989,7 +1004,7 @@ export function RagKnowledgeBaseTab({
                 disabled={reindexing || !canTriggerReindex}
                 title={
                   !canTriggerReindex
-                    ? 'SUPER_ADMIN cần xác thực 2FA trước khi Re-index Vector'
+                    ? `${formatRoleLabelVi(Role.SUPER_ADMIN)} cần xác thực 2FA trước khi Re-index Vector`
                     : 'Nhúng lại toàn bộ tài liệu đang hoạt động và xóa cache Copilot'
                 }
                 className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
@@ -1265,187 +1280,201 @@ export function RagKnowledgeBaseTab({
             </p>
           </div>
         ) : (
-          <div className="mt-4 overflow-x-auto rounded-2xl border border-[#B08A4A]/22">
-            <table className="w-full min-w-[780px] border-collapse text-left text-xs">
-              <thead>
-                <tr className={tableHeadCls}>
-                  <th className="px-4 py-3 font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Tài liệu &amp; Nguồn URI
-                  </th>
-                  <th className="px-3.5 py-3 font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Danh mục
-                  </th>
-                  <th className="px-3 py-3 font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Phiên bản
-                  </th>
-                  <th className="px-3 py-3 text-center font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Chunks
-                  </th>
-                  <th className="px-3.5 py-3 font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Trạng thái Embedding
-                  </th>
-                  <th className="px-3.5 py-3 font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Cập nhật
-                  </th>
-                  <th className="px-4 py-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px]">
-                    Thao tác
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
-                {filteredDocuments.map((doc) => (
-                  <tr
-                    key={doc.id}
-                    data-testid={`rag-doc-row-${doc.id}`}
-                    className={`transition-colors ${rowHoverCls} ${
-                      !doc.isActive ? 'opacity-65' : ''
-                    }`}
-                  >
-                    <td className="max-w-[320px] px-4 py-3.5 align-top">
-                      <p className="font-medium leading-snug">{doc.title}</p>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`max-w-[240px] truncate rounded bg-[#B08A4A]/12 px-1.5 py-0.5 font-mono text-[10px] ${goldTextCls}`}
-                          title={doc.sourceUri || doc.id}
-                        >
-                          {doc.sourceUri || doc.id}
-                        </span>
-                        <span className={`font-mono text-[10px] ${mutedCls}`}>
-                          · {doc.domain}
-                        </span>
-                      </div>
-                    </td>
+          <div className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/22">
+            <div className="overflow-x-auto w-full">
+              <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className={tableHeadCls}>
+                    <th className="px-4 py-3 text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Tài liệu &amp; Nguồn URI
+                    </th>
+                    <th className="whitespace-nowrap px-3.5 py-3 text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Danh mục
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-3 text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Phiên bản
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-3 text-center text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Chunks
+                    </th>
+                    <th className="whitespace-nowrap px-3.5 py-3 text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Trạng thái Embedding
+                    </th>
+                    <th className="whitespace-nowrap px-3.5 py-3 text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Cập nhật
+                    </th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right text-[10px] font-semibold uppercase tracking-[0.12em]">
+                      Thao tác
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#B08A4A]/15">
+                  {docsPag.paginatedItems.map((doc) => (
+                    <tr
+                      key={doc.id}
+                      data-testid={`rag-doc-row-${doc.id}`}
+                      className={`transition-colors ${rowHoverCls} ${
+                        !doc.isActive ? 'opacity-65' : ''
+                      }`}
+                    >
+                      <td className="max-w-[320px] px-4 py-3.5 align-top">
+                        <p className="max-w-[280px] truncate font-medium leading-snug" title={doc.title}>
+                          {doc.title}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`max-w-[240px] truncate rounded bg-[#B08A4A]/12 px-1.5 py-0.5 font-mono text-[10px] ${goldTextCls}`}
+                            title={doc.sourceUri || doc.id}
+                          >
+                            {doc.sourceUri || doc.id}
+                          </span>
+                          <span className={`font-mono text-[10px] ${mutedCls}`}>
+                            · {doc.domain}
+                          </span>
+                        </div>
+                      </td>
 
-                    <td className="px-3.5 py-3.5 align-top whitespace-nowrap">
-                      <span
-                        className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
-                          darkMode
-                            ? 'border-[#B08A4A]/35 bg-[#231912] text-[#EBCF8F]'
-                            : 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-                        }`}
-                      >
-                        {getCategoryLabel(doc.category)}
-                      </span>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top whitespace-nowrap">
-                      <div className="flex flex-col items-start gap-1">
-                        <span className="adm-tabular rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#EBCF8F]">
-                          v{doc.version}
-                        </span>
+                      <td className="whitespace-nowrap px-3.5 py-3.5 align-top">
                         <span
-                          className={`text-[10px] font-medium ${
-                            doc.isActive
-                              ? darkMode
-                                ? 'text-emerald-300'
-                                : 'text-[#1E4B32]'
-                              : mutedCls
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                            darkMode
+                              ? 'border-[#B08A4A]/35 bg-[#231912] text-[#EBCF8F]'
+                              : 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
                           }`}
                         >
-                          {doc.isActive ? '● Hoạt động' : '○ Đã vô hiệu hóa'}
+                          {getCategoryLabel(doc.category)}
                         </span>
-                      </div>
-                    </td>
+                      </td>
 
-                    <td className="px-3 py-3.5 text-center align-top whitespace-nowrap">
-                      <span className="adm-tabular font-mono text-xs font-semibold">
-                        {doc.chunkCount}
-                      </span>
-                    </td>
-
-                    <td className="px-3.5 py-3.5 align-top whitespace-nowrap">
-                      <span
-                        className={`inline-flex rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getEmbeddingBadgeCls(doc.embeddingStatus)}`}
-                      >
-                        {doc.embeddingStatus}
-                      </span>
-                      <p className={`mt-1 font-mono text-[10px] ${mutedCls}`}>
-                        {doc.embeddingModel}
-                      </p>
-                    </td>
-
-                    <td className="px-3.5 py-3.5 align-top whitespace-nowrap">
-                      <p className="max-w-[140px] truncate text-[11px] font-medium">
-                        {doc.updatedBy}
-                      </p>
-                      <p className={`mt-0.5 font-mono text-[10px] ${mutedCls}`}>
-                        {formatDateTimeVi(doc.updatedAt)}
-                      </p>
-                    </td>
-
-                    <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                      {canManageRag ? (
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            disabled={loadingEditId === doc.id || busyDocId === doc.id}
-                            onClick={() => void openEditModal(doc)}
-                            className={`rounded-full border px-3 py-1 text-[10.5px] transition-colors disabled:opacity-50 ${
-                              darkMode
-                                ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:border-[#EBCF8F] hover:bg-[#2A1E17]'
-                                : 'border-[#B08A4A]/40 text-[#1C1410] hover:border-[#1C1410] hover:bg-[#F4EBDA]'
+                      <td className="whitespace-nowrap px-3 py-3.5 align-top tabular-nums">
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="adm-tabular rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#EBCF8F]">
+                            v{doc.version}
+                          </span>
+                          <span
+                            className={`text-[10px] font-medium ${
+                              doc.isActive
+                                ? darkMode
+                                  ? 'text-emerald-300'
+                                  : 'text-[#1E4B32]'
+                                : mutedCls
                             }`}
                           >
-                            {loadingEditId === doc.id ? 'Đang mở...' : 'Chỉnh sửa'}
-                          </button>
+                            {doc.isActive ? '● Hoạt động' : '○ Đã vô hiệu hóa'}
+                          </span>
+                        </div>
+                      </td>
 
-                          {doc.isActive ? (
-                            confirmDeactivateId === doc.id ? (
-                              <div className="flex items-center gap-1">
+                      <td className="whitespace-nowrap px-3 py-3.5 text-center align-top tabular-nums">
+                        <span className="adm-tabular font-mono text-xs font-semibold">
+                          {doc.chunkCount}
+                        </span>
+                      </td>
+
+                      <td className="whitespace-nowrap px-3.5 py-3.5 align-top">
+                        <span
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getEmbeddingBadgeCls(doc.embeddingStatus)}`}
+                        >
+                          {doc.embeddingStatus}
+                        </span>
+                        <p className={`mt-1 font-mono text-[10px] ${mutedCls}`}>
+                          {doc.embeddingModel}
+                        </p>
+                      </td>
+
+                      <td className="whitespace-nowrap px-3.5 py-3.5 align-top tabular-nums">
+                        <p className="max-w-[140px] truncate text-[11px] font-medium" title={doc.updatedBy}>
+                          {doc.updatedBy}
+                        </p>
+                        <p className={`mt-0.5 font-mono text-[10px] ${mutedCls}`}>
+                          {formatDateTimeVi(doc.updatedAt)}
+                        </p>
+                      </td>
+
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
+                        {canManageRag ? (
+                          <div className="flex shrink-0 items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={loadingEditId === doc.id || busyDocId === doc.id}
+                              onClick={() => void openEditModal(doc)}
+                              className={`whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] transition-colors disabled:opacity-50 ${
+                                darkMode
+                                  ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:border-[#EBCF8F] hover:bg-[#2A1E17]'
+                                  : 'border-[#B08A4A]/40 text-[#1C1410] hover:border-[#1C1410] hover:bg-[#F4EBDA]'
+                              }`}
+                            >
+                              {loadingEditId === doc.id ? 'Đang mở...' : 'Chỉnh sửa'}
+                            </button>
+
+                            {doc.isActive ? (
+                              confirmDeactivateId === doc.id ? (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={busyDocId === doc.id}
+                                    onClick={() => void handleDeactivateDocument(doc)}
+                                    className="whitespace-nowrap rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10px] font-semibold text-white"
+                                  >
+                                    {busyDocId === doc.id ? '...' : 'Xác nhận'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeactivateId(null)}
+                                    className="whitespace-nowrap rounded-full border border-[#B08A4A]/35 px-2 py-1 text-[10px]"
+                                  >
+                                    Hủy
+                                  </button>
+                                </div>
+                              ) : (
                                 <button
                                   type="button"
-                                  disabled={busyDocId === doc.id}
-                                  onClick={() => void handleDeactivateDocument(doc)}
-                                  className="rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10px] font-semibold text-white"
+                                  onClick={() => setConfirmDeactivateId(doc.id)}
+                                  className={`whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] transition-colors ${
+                                    darkMode
+                                      ? 'border-rose-400/45 text-rose-300 hover:bg-rose-950/40'
+                                      : 'border-[#8B2E2E]/45 text-[#8B2E2E] hover:bg-[#8B2E2E]/10'
+                                  }`}
                                 >
-                                  {busyDocId === doc.id ? '...' : 'Xác nhận'}
+                                  Vô hiệu hóa
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeactivateId(null)}
-                                  className="rounded-full border border-[#B08A4A]/35 px-2 py-1 text-[10px]"
-                                >
-                                  Hủy
-                                </button>
-                              </div>
+                              )
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeactivateId(doc.id)}
-                                className={`rounded-full border px-3 py-1 text-[10.5px] transition-colors ${
+                                disabled={busyDocId === doc.id}
+                                onClick={() => void handleReactivateDocument(doc)}
+                                className={`whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] transition-colors disabled:opacity-50 ${
                                   darkMode
-                                    ? 'border-rose-400/45 text-rose-300 hover:bg-rose-950/40'
-                                    : 'border-[#8B2E2E]/45 text-[#8B2E2E] hover:bg-[#8B2E2E]/10'
+                                    ? 'border-emerald-400/45 text-emerald-300 hover:bg-emerald-950/40'
+                                    : 'border-[#2E6B47]/45 text-[#1E4B32] hover:bg-[#EBF9F1]'
                                 }`}
                               >
-                                Vô hiệu hóa
+                                {busyDocId === doc.id ? '...' : 'Kích hoạt lại'}
                               </button>
-                            )
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={busyDocId === doc.id}
-                              onClick={() => void handleReactivateDocument(doc)}
-                              className={`rounded-full border px-3 py-1 text-[10.5px] transition-colors disabled:opacity-50 ${
-                                darkMode
-                                  ? 'border-emerald-400/45 text-emerald-300 hover:bg-emerald-950/40'
-                                  : 'border-[#2E6B47]/45 text-[#1E4B32] hover:bg-[#EBF9F1]'
-                              }`}
-                            >
-                              {busyDocId === doc.id ? '...' : 'Kích hoạt lại'}
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        <span className={`font-mono text-[10px] ${mutedCls}`}>
-                          Chỉ đọc
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                            )}
+                          </div>
+                        ) : (
+                          <span className={`font-mono text-[10px] ${mutedCls}`}>
+                            Chỉ đọc
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              page={docsPag.page}
+              pageSize={docsPag.pageSize}
+              totalItems={docsPag.totalItems}
+              onPageChange={docsPag.setPage}
+              onPageSizeChange={docsPag.setPageSize}
+              pageSizeOptions={docsPag.pageSizeOptions}
+              itemLabel="tài liệu RAG"
+              loading={loading}
+            />
           </div>
         )}
       </section>
@@ -1601,16 +1630,19 @@ export function RagKnowledgeBaseTab({
                 <code>NO_GROUNDED_EVIDENCE</code>).
               </div>
             ) : (
-              retrievalResult.passages.map((passage, idx) => (
+              <>
+              {retrievalPag.paginatedItems.map((passage, idx) => {
+                const rankNumber = retrievalPag.startIndex + idx + 1;
+                return (
                 <article
-                  key={`${passage.id}-${idx}`}
-                  data-testid={`rag-retrieval-hit-${idx + 1}`}
+                  key={`${passage.id}-${rankNumber}`}
+                  data-testid={`rag-retrieval-hit-${rankNumber}`}
                   className={`rounded-2xl border p-4 ${subCardCls}`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2.5">
                     <div className="flex min-w-0 items-start gap-2.5">
                       <span className="adm-tabular flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#1C1410] font-mono text-[11px] font-bold text-[#EBCF8F]">
-                        #{idx + 1}
+                        #{rankNumber}
                       </span>
                       <div className="min-w-0">
                         <h4 className="text-xs font-semibold leading-snug">
@@ -1691,7 +1723,21 @@ export function RagKnowledgeBaseTab({
                     )}
                   </p>
                 </article>
-              ))
+                );
+              })}
+              <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+                <PaginationBar
+                  page={retrievalPag.page}
+                  pageSize={retrievalPag.pageSize}
+                  totalItems={retrievalPag.totalItems}
+                  onPageChange={retrievalPag.setPage}
+                  onPageSizeChange={retrievalPag.setPageSize}
+                  pageSizeOptions={retrievalPag.pageSizeOptions}
+                  itemLabel="đoạn tri thức"
+                  compact
+                />
+              </div>
+              </>
             )}
           </div>
         ) : (

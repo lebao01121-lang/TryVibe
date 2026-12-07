@@ -1,13 +1,20 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ProductSpuDto, StockLevelAdminDto } from '@atelier/contracts';
+import type {
+  ProductSpuDto,
+  StockLevelAdminDto,
+  TryOnDemandSignalItem,
+  TryOnDemandSignalsResponse,
+} from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
   LiveFunnelStageBar,
   LiveStreamProgressBar,
 } from '@atelier/motion-kit';
 import { adminFetch } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 
 export interface AiTryOnAnalyticsTabProps {
@@ -58,6 +65,8 @@ interface AiFunnelHealthPayload {
     addToCartAfterTryonCount?: number;
     addToCartAfterTryOnSignals?: number;
     demandEventsCount?: number;
+    liveVideoHotSwapCount?: number;
+    liveVideoSnapshotCount?: number;
     activeUnpurgedImagesCount?: number;
   };
   orders?: {
@@ -81,6 +90,8 @@ interface DemandSummaryRawItem {
   skuCode?: string | null;
   size?: string | null;
   tryOnSessions?: number;
+  liveVideoHotSwaps?: number;
+  liveVideoSnapshots?: number;
   addToCartCount?: number;
   purchaseCount?: number;
   tryOnToCartRatePct?: number;
@@ -96,6 +107,13 @@ interface DemandSummaryPayload {
     THU_THANH_CONG?: number;
     THEM_GIO_SAU_THU?: number;
     MUA_SAU_THU?: number;
+    LIVE_VIDEO_HOTSWAP?: number;
+    LIVE_VIDEO_SNAPSHOT?: number;
+  };
+  liveVideoTelemetry?: {
+    liveVideoHotSwaps?: number;
+    liveVideoSnapshots?: number;
+    snapshotRatePct?: number;
   };
   tryOnToCartRatePct?: number;
 }
@@ -110,6 +128,8 @@ interface EnrichedDemandRow {
   skuCode: string;
   size: string;
   tryOnSessions: number;
+  liveVideoHotSwaps: number;
+  liveVideoSnapshots: number;
   addToCartCount: number;
   purchaseCount: number;
   addToCartRatePct: number;
@@ -160,6 +180,30 @@ export function AiTryOnAnalyticsTab({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [onlyLowStock, setOnlyLowStock] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Stage 4: Live NHAP_AI high-tryon / low-stock signal queue (/bff/v1/admin/tryon/demand-signals)
+  const [nhapAiSignals, setNhapAiSignals] =
+    useState<TryOnDemandSignalsResponse | null>(null);
+  const [nhapAiLoading, setNhapAiLoading] = useState(false);
+  const [nhapAiError, setNhapAiError] = useState<string | null>(null);
+
+  const loadNhapAiDemandSignals = useCallback(async () => {
+    setNhapAiLoading(true);
+    setNhapAiError(null);
+    const res = await adminFetch<TryOnDemandSignalsResponse>(
+      '/bff/v1/admin/tryon/demand-signals',
+      { timeoutMs: 10_000 },
+    );
+    if (res.ok && res.data && Array.isArray(res.data.signals)) {
+      setNhapAiSignals(res.data);
+    } else {
+      setNhapAiError(
+        res.error?.message ||
+          'Chưa thể tải hàng chờ NHAP_AI từ /bff/v1/admin/tryon/demand-signals.',
+      );
+    }
+    setNhapAiLoading(false);
+  }, []);
 
   const loadAnalytics = useCallback(
     async (notify = false) => {
@@ -220,7 +264,8 @@ export function AiTryOnAnalyticsTab({
 
   useEffect(() => {
     void loadAnalytics(false);
-  }, [loadAnalytics]);
+    void loadNhapAiDemandSignals();
+  }, [loadAnalytics, loadNhapAiDemandSignals]);
 
   // Merge ai-funnel + ai-health snapshot safely
   const snapshot = useMemo<AiFunnelHealthPayload>(() => {
@@ -510,6 +555,8 @@ export function AiTryOnAnalyticsTab({
         skuCode: matchedSku?.skuCode ?? item.skuCode ?? item.productId.slice(0, 12),
         size: item.size ?? matchedSku?.sizeCode ?? 'M',
         tryOnSessions: sessions,
+        liveVideoHotSwaps: Number(item.liveVideoHotSwaps ?? 0),
+        liveVideoSnapshots: Number(item.liveVideoSnapshots ?? 0),
         addToCartCount: atc,
         purchaseCount: Number(item.purchaseCount ?? 0),
         addToCartRatePct: ratePct,
@@ -520,7 +567,7 @@ export function AiTryOnAnalyticsTab({
 
     // If demand-summary is empty on a fresh DB, still list Try-On enabled SKUs with live stock risk
     if (mapped.length === 0 && products.length > 0) {
-      for (const prod of products.filter((p) => p.isTryonEnabled).slice(0, 10)) {
+      for (const prod of products.filter((p) => p.isTryonEnabled)) {
         const variant = prod.variants?.[0];
         const sku = variant?.skus?.[0];
         const stockInfo =
@@ -543,6 +590,8 @@ export function AiTryOnAnalyticsTab({
           skuCode: sku?.skuCode ?? prod.slug.toUpperCase().slice(0, 14),
           size: sku?.sizeCode ?? 'M',
           tryOnSessions: 0,
+          liveVideoHotSwaps: 0,
+          liveVideoSnapshots: 0,
           addToCartCount: 0,
           purchaseCount: 0,
           addToCartRatePct: 0,
@@ -554,6 +603,65 @@ export function AiTryOnAnalyticsTab({
 
     return mapped;
   }, [demandData?.items, products, stockLevels]);
+
+  // Stage 4 Live Video Mirror Telemetry (LIVE_VIDEO_HOTSWAP & LIVE_VIDEO_SNAPSHOT)
+  const liveVideoTelemetry = useMemo(() => {
+    const queueSignals = nhapAiSignals?.signals ?? [];
+    const queueHotSwaps = queueSignals.reduce(
+      (sum, item) => sum + Number(item.liveVideoHotSwaps ?? 0),
+      0,
+    );
+    const queueSnapshots = queueSignals.reduce(
+      (sum, item) => sum + Number(item.liveVideoSnapshots ?? 0),
+      0,
+    );
+    const rowHotSwaps = enrichedDemandRows.reduce(
+      (sum, row) => sum + row.liveVideoHotSwaps,
+      0,
+    );
+    const rowSnapshots = enrichedDemandRows.reduce(
+      (sum, row) => sum + row.liveVideoSnapshots,
+      0,
+    );
+
+    const liveVideoHotSwaps = Math.max(
+      Number(nhapAiSignals?.liveVideoTelemetry?.liveVideoHotSwaps ?? 0),
+      Number(demandData?.liveVideoTelemetry?.liveVideoHotSwaps ?? 0),
+      Number(demandData?.signalCounts?.LIVE_VIDEO_HOTSWAP ?? 0),
+      Number(snapshot.tryon?.liveVideoHotSwapCount ?? 0),
+      queueHotSwaps,
+      rowHotSwaps,
+    );
+    const liveVideoSnapshots = Math.max(
+      Number(nhapAiSignals?.liveVideoTelemetry?.liveVideoSnapshots ?? 0),
+      Number(demandData?.liveVideoTelemetry?.liveVideoSnapshots ?? 0),
+      Number(demandData?.signalCounts?.LIVE_VIDEO_SNAPSHOT ?? 0),
+      Number(snapshot.tryon?.liveVideoSnapshotCount ?? 0),
+      queueSnapshots,
+      rowSnapshots,
+    );
+    const snapshotRatePct =
+      liveVideoHotSwaps > 0
+        ? Math.min(100, Number(((liveVideoSnapshots / liveVideoHotSwaps) * 100).toFixed(1)))
+        : liveVideoSnapshots > 0
+          ? 100
+          : 0;
+
+    return {
+      liveVideoHotSwaps,
+      liveVideoSnapshots,
+      snapshotRatePct,
+      totalLiveEvents: liveVideoHotSwaps + liveVideoSnapshots,
+    };
+  }, [
+    demandData?.liveVideoTelemetry,
+    demandData?.signalCounts,
+    enrichedDemandRows,
+    nhapAiSignals?.liveVideoTelemetry,
+    nhapAiSignals?.signals,
+    snapshot.tryon?.liveVideoHotSwapCount,
+    snapshot.tryon?.liveVideoSnapshotCount,
+  ]);
 
   const filteredDemandRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -574,6 +682,18 @@ export function AiTryOnAnalyticsTab({
     [enrichedDemandRows],
   );
 
+  const demandPag = usePagination(filteredDemandRows, {
+    defaultPageSize: 15,
+    resetDeps: [searchQuery, onlyLowStock, periodDays],
+  });
+  const nhapAiSignalList = useMemo(
+    () => nhapAiSignals?.signals ?? [],
+    [nhapAiSignals?.signals],
+  );
+  const nhapAiPag = usePagination(nhapAiSignalList, {
+    defaultPageSize: 15,
+  });
+
   const handleDraftPoWithCopilot = (row: EnrichedDemandRow) => {
     const qtyHint = row.availableQty !== null && row.availableQty <= 2 ? 25 : 15;
     const prompt = `Lập nháp PO NHAP_AI bổ sung khoảng ${qtyHint} chiếc cho sản phẩm "${row.productName}" (SKU ${row.skuCode}, màu ${row.colorName}, size ${row.size}) dựa trên tín hiệu Phòng Thử Đồ AI (${row.tryOnSessions} lượt ướm, tỷ lệ thêm giỏ ${row.addToCartRatePct}%, tồn kho khả dụng hiện tại: ${row.availableQty ?? 'chưa rõ'}).`;
@@ -584,6 +704,47 @@ export function AiTryOnAnalyticsTab({
       kind: 'info',
       title: 'TRỢ LÝ AI · NHAP_AI PO',
       message: `Đã gửi lệnh lập nháp PO NHAP_AI cho ${row.skuCode} (${row.productName}) sang MCP Copilot.`,
+    });
+  };
+
+  const handleSendNhapAiSignalToCopilot = (signal: TryOnDemandSignalItem) => {
+    const liveParts: string[] = [];
+    if ((signal.liveVideoHotSwaps ?? 0) > 0) {
+      liveParts.push(`${signal.liveVideoHotSwaps} lượt LIVE_VIDEO_HOTSWAP`);
+    }
+    if ((signal.liveVideoSnapshots ?? 0) > 0) {
+      liveParts.push(`${signal.liveVideoSnapshots} lượt LIVE_VIDEO_SNAPSHOT`);
+    }
+    const liveSuffix = liveParts.length > 0 ? ` (gồm ${liveParts.join(', ')})` : '';
+    const prompt = `Chạy công cụ suggest_nhap_ai_from_tryon_demand và lập đề xuất nhập hàng ${signal.draftCode} (trạng thái NHAP_AI chờ duyệt HITL) cho mẫu "${signal.title}" (${signal.colorName} · Size ${signal.size}, SKU ${signal.skuCode}): ${signal.tryonCount} lượt thử đồ AI${liveSuffix} nhưng tồn kho còn ${signal.stockQty} (cầu/tồn ${signal.demandRatio}x). Đề xuất nhập ${signal.recommendedQty} chiếc.`;
+    if (onOpenCopilotWithPrompt) {
+      onOpenCopilotWithPrompt(prompt);
+    }
+    emitPortalToast({
+      kind: 'info',
+      title: 'MCP COPILOT · NHAP_AI HITL',
+      message: `Đã gửi mã ${signal.draftCode} (${signal.skuCode} · đề xuất +${signal.recommendedQty}) sang MCP Copilot duyệt.`,
+    });
+  };
+
+  const handleSendAllNhapAiSignalsToCopilot = () => {
+    const queue = nhapAiSignals?.signals ?? [];
+    if (queue.length === 0) return;
+    const summaryLines = queue
+      .slice(0, 5)
+      .map(
+        (s) =>
+          `${s.draftCode} (${s.skuCode} · ${s.colorName} Size ${s.size}: ${s.tryonCount} lượt thử / tồn ${s.stockQty} -> đề xuất +${s.recommendedQty})`,
+      )
+      .join('; ');
+    const prompt = `Tổng hợp toàn bộ hàng chờ tín hiệu thử đồ cao / tồn kho thấp bằng suggest_nhap_ai_from_tryon_demand và lập phiếu nhập hàng NHAP_AI chờ Quản trị viên phê duyệt (HITL): ${summaryLines}.`;
+    if (onOpenCopilotWithPrompt) {
+      onOpenCopilotWithPrompt(prompt);
+    }
+    emitPortalToast({
+      kind: 'info',
+      title: 'MCP COPILOT · NHAP_AI QUEUE',
+      message: `Đã gửi ${queue.length} tín hiệu NHAP_AI sang MCP Copilot để lập phiếu nhập chờ duyệt.`,
     });
   };
 
@@ -1007,16 +1168,16 @@ export function AiTryOnAnalyticsTab({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto w-full">
           <table className="w-full text-left text-xs">
             <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
               <tr>
                 <th className="px-5 py-3">Thiết kế &amp; Màu / Size</th>
-                <th className="px-4 py-3 text-right">Lượt ướm AI</th>
-                <th className="px-4 py-3 text-right">Tỷ lệ Thêm giỏ</th>
-                <th className="px-4 py-3 text-right">Tồn khả dụng</th>
-                <th className="px-4 py-3">Rủi ro tồn kho</th>
-                <th className="px-5 py-3 text-right">Hành động B2B AI</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Lượt ướm AI</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Tỷ lệ Thêm giỏ</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Tồn khả dụng</th>
+                <th className="whitespace-nowrap px-4 py-3">Rủi ro tồn kho</th>
+                <th className="whitespace-nowrap px-5 py-3 text-right">Hành động B2B AI</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#B08A4A]/15">
@@ -1029,11 +1190,12 @@ export function AiTryOnAnalyticsTab({
                   </td>
                 </tr>
               ) : (
-                filteredDemandRows.map((row) => {
+                demandPag.paginatedItems.map((row) => {
                   const riskBadge = getStockRiskBadge(row.lowStockRisk);
                   const sessionFillPct = Math.round(
                     (row.tryOnSessions / maxTryOnCount) * 100,
                   );
+                  const metaLine = `${row.colorName} · Size ${row.size} · ${row.skuCode}`;
 
                   return (
                     <tr key={row.rowKey} className={`transition-colors ${rowHoverCls}`}>
@@ -1045,17 +1207,24 @@ export function AiTryOnAnalyticsTab({
                             title={row.colorName}
                           />
                           <div className="min-w-0">
-                            <p className="truncate font-semibold">{row.productName}</p>
-                            <p className={`font-mono text-[10px] ${mutedCls}`}>
-                              {row.colorName} · Size {row.size} · {row.skuCode}
+                            <p className="max-w-[240px] truncate font-semibold" title={row.productName}>
+                              {row.productName}
+                            </p>
+                            <p className={`max-w-[240px] truncate font-mono text-[10px] ${mutedCls}`} title={metaLine}>
+                              {metaLine}
                             </p>
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums">
                         <p className="font-mono font-semibold tabular-nums">
                           <AnimatedTelemetryNumber value={row.tryOnSessions} />
                         </p>
+                        {row.liveVideoHotSwaps > 0 || row.liveVideoSnapshots > 0 ? (
+                          <p className={`mt-0.5 font-mono text-[9.5px] ${goldTextCls}`}>
+                            ⚡ {row.liveVideoHotSwaps} swap · ♡ {row.liveVideoSnapshots} look
+                          </p>
+                        ) : null}
                         <div className="ml-auto mt-1 w-20">
                           <LiveStreamProgressBar
                             percent={sessionFillPct}
@@ -1065,28 +1234,28 @@ export function AiTryOnAnalyticsTab({
                           />
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums">
                         <span className="font-semibold">{row.addToCartRatePct}%</span>
                         <p className={`text-[10px] ${mutedCls}`}>
                           {row.addToCartCount} thêm giỏ
                         </p>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono font-semibold tabular-nums">
                         {row.availableQty !== null ? row.availableQty : '—'}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="whitespace-nowrap px-4 py-3">
                         <span
-                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${riskBadge.cls}`}
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${riskBadge.cls}`}
                         >
                           {riskBadge.label}
                         </span>
                       </td>
-                      <td className="px-5 py-3 text-right">
+                      <td className="whitespace-nowrap px-5 py-3 text-right">
                         <button
                           type="button"
                           data-testid={`draft-po-${row.skuCode}`}
                           onClick={() => handleDraftPoWithCopilot(row)}
-                          className={`inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
                             row.lowStockRisk === 'OUT' || row.lowStockRisk === 'LOW'
                               ? darkMode
                                 ? 'bg-[#EBCF8F] text-[#1C1410]'
@@ -1106,6 +1275,266 @@ export function AiTryOnAnalyticsTab({
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          page={demandPag.page}
+          pageSize={demandPag.pageSize}
+          totalItems={demandPag.totalItems}
+          onPageChange={demandPag.setPage}
+          onPageSizeChange={demandPag.setPageSize}
+          pageSizeOptions={demandPag.pageSizeOptions}
+          itemLabel="thiết kế"
+          loading={loading}
+        />
+      </section>
+
+      {/* Section 4: Stage 4 NHAP_AI High-TryOn / Low-Stock Queue -> 1-Click MCP Copilot HITL */}
+      <section
+        data-testid="nhap-ai-demand-signals-panel"
+        className={`overflow-hidden rounded-3xl border ${cardCls}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className={`ledger-eyebrow ${goldTextCls}`}>
+                Stage 4 · Phễu Tín Hiệu Try-On → Admin MCP Copilot (HITL)
+              </p>
+              <span className="rounded-full border border-[#B08A4A]/45 bg-[#1C1410] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#EBCF8F]">
+                {nhapAiSignals?.draftPrefix ?? 'NHAP_AI'}
+              </span>
+            </div>
+            <h3 className="font-editorial mt-0.5 text-2xl">
+              Hàng Chờ Đề Xuất Nhập Hàng NHAP_AI ({nhapAiSignals?.signals.length ?? 0})
+            </h3>
+            <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
+              Đồng bộ trực tiếp từ <code>/bff/v1/admin/tryon/demand-signals</code> ·
+              Cập nhật {formatDateTime(nhapAiSignals?.generatedAt)}. Mọi đề xuất khóa{' '}
+              <code>NHAP_AI</code> chờ Quản trị viên phê duyệt.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={nhapAiLoading}
+              onClick={() => void loadNhapAiDemandSignals()}
+              className={`rounded-full border px-3.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                darkMode
+                  ? 'border-[#B08A4A]/35 bg-[#231912] text-[#EBCF8F]'
+                  : 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#8A672C]'
+              }`}
+            >
+              {nhapAiLoading ? 'Đang tải...' : 'Làm mới tín hiệu'}
+            </button>
+            <button
+              type="button"
+              data-testid="nhap-ai-send-all-copilot-btn"
+              disabled={!nhapAiSignals || nhapAiSignals.signals.length === 0}
+              onClick={handleSendAllNhapAiSignalsToCopilot}
+              className="rounded-full bg-[#1C1410] px-4 py-1.5 text-[11px] font-semibold text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:opacity-45"
+            >
+              ✦ Gửi duyệt MCP Copilot ({nhapAiSignals?.signals.length ?? 0})
+            </button>
+          </div>
+        </div>
+
+        {/* Stage 4 Live Video Mirror Telemetry Strip (LIVE_VIDEO_HOTSWAP & LIVE_VIDEO_SNAPSHOT) */}
+        <div
+          data-testid="nhap-ai-live-video-telemetry"
+          className="grid grid-cols-1 gap-3 border-b border-[#B08A4A]/20 px-6 py-4 md:grid-cols-3"
+        >
+          <div className={`rounded-2xl border p-3.5 ${subCardCls}`}>
+            <div className="flex items-center justify-between gap-2">
+              <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                Live Video Hot-Swap (PiP &amp; Gương)
+              </p>
+              <span className={`font-mono text-[9.5px] font-semibold ${goldTextCls}`}>
+                LIVE_VIDEO_HOTSWAP
+              </span>
+            </div>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">
+              <AnimatedTelemetryNumber
+                value={liveVideoTelemetry.liveVideoHotSwaps}
+                format="integer"
+              />
+            </p>
+            <p className={`mt-0.5 text-[10.5px] ${secondaryCls}`}>
+              Lượt kéo-thả / đổi trang phục trực tiếp trên luồng Video Động
+            </p>
+          </div>
+
+          <div className={`rounded-2xl border p-3.5 ${subCardCls}`}>
+            <div className="flex items-center justify-between gap-2">
+              <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                Chụp Lưu Look Từ Video (0/3)
+              </p>
+              <span className={`font-mono text-[9.5px] font-semibold ${goldTextCls}`}>
+                LIVE_VIDEO_SNAPSHOT
+              </span>
+            </div>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">
+              <AnimatedTelemetryNumber
+                value={liveVideoTelemetry.liveVideoSnapshots}
+                format="integer"
+              />
+            </p>
+            <p className={`mt-0.5 text-[10.5px] ${secondaryCls}`}>
+              Khung hình 768×1024 sắc nét lưu vào khay đối chiếu (trọng số cao NHAP_AI)
+            </p>
+          </div>
+
+          <div className={`flex flex-col justify-between rounded-2xl border p-3.5 ${subCardCls}`}>
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                  Tỷ lệ Lưu Look / Hot-Swap
+                </p>
+                <span className={`font-mono text-xs font-bold ${goldTextCls}`}>
+                  <AnimatedTelemetryNumber
+                    value={liveVideoTelemetry.snapshotRatePct}
+                    format="percent"
+                  />
+                </span>
+              </div>
+              <p className={`mt-0.5 text-[10.5px] ${secondaryCls}`}>
+                Tổng tín hiệu Video Động: <strong>{liveVideoTelemetry.totalLiveEvents}</strong> lượt
+              </p>
+            </div>
+            <div className="mt-2.5">
+              <LiveStreamProgressBar
+                percent={Math.max(
+                  liveVideoTelemetry.totalLiveEvents > 0 ? 6 : 0,
+                  liveVideoTelemetry.snapshotRatePct,
+                )}
+                tone="gold"
+                height="xs"
+                isDark={darkMode}
+                ariaLabel={`Tỷ lệ Lưu Look từ Live Video: ${liveVideoTelemetry.snapshotRatePct}%`}
+              />
+            </div>
+          </div>
+        </div>
+
+        {nhapAiError ? (
+          <div className="px-6 py-4 text-xs text-[#8B2E2E]">
+            <div className="rounded-2xl border border-[#8B2E2E]/30 bg-[#FFF5F4] px-4 py-3">
+              {nhapAiError}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="overflow-x-auto w-full">
+          <table className="w-full text-left text-xs">
+            <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
+              <tr>
+                <th className="whitespace-nowrap px-5 py-3">Mã nháp NHAP_AI</th>
+                <th className="px-4 py-3">Thiết kế &amp; Biến thể</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Lượt thử AI</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Tồn kho</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right">Đề xuất nhập</th>
+                <th className="whitespace-nowrap px-4 py-3">Ưu tiên</th>
+                <th className="whitespace-nowrap px-5 py-3 text-right">Duyệt HITL</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#B08A4A]/15">
+              {nhapAiLoading && !nhapAiSignals ? (
+                <tr>
+                  <td colSpan={7} className={`px-6 py-6 text-center ${mutedCls}`}>
+                    Đang tải tín hiệu cầu thử đồ cao / tồn kho thấp...
+                  </td>
+                </tr>
+              ) : nhapAiSignalList.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className={`px-6 py-6 text-center ${mutedCls}`}>
+                    Chưa có mã SKU nào vượt ngưỡng cảnh báo cầu thử đồ cao / tồn kho thấp.
+                  </td>
+                </tr>
+              ) : (
+                nhapAiPag.paginatedItems.map((sig) => {
+                  const isCritical =
+                    String(sig.priority).toUpperCase() === 'CRITICAL' ||
+                    String(sig.priority).toUpperCase() === 'HIGH';
+                  const sigSub = `${sig.skuCode} · ${sig.colorName} · Size ${sig.size}`;
+                  return (
+                    <tr
+                      key={`${sig.draftCode}-${sig.skuCode}`}
+                      className={`transition-colors ${rowHoverCls}`}
+                    >
+                      <td className="whitespace-nowrap px-5 py-3 font-mono text-[11px] font-semibold tabular-nums">
+                        <span className={goldTextCls}>{sig.draftCode}</span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <p className="max-w-[240px] truncate font-semibold" title={sig.title}>
+                          {sig.title}
+                        </p>
+                        <p className={`max-w-[240px] truncate font-mono text-[10px] ${mutedCls}`} title={sigSub}>
+                          {sigSub}
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                        {sig.tryonCount}
+                        {(sig.liveVideoHotSwaps ?? 0) > 0 ||
+                        (sig.liveVideoSnapshots ?? 0) > 0 ? (
+                          <p className={`mt-0.5 text-[9.5px] font-normal ${goldTextCls}`}>
+                            ⚡ {sig.liveVideoHotSwaps ?? 0} swap · ♡{' '}
+                            {sig.liveVideoSnapshots ?? 0} look
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums">
+                        {sig.stockQty}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                        +{sig.recommendedQty}
+                        <p className={`text-[10px] font-normal ${mutedCls}`}>
+                          {sig.demandRatio}x cầu/tồn
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3">
+                        <span
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            isCritical
+                              ? darkMode
+                                ? 'border-rose-500/50 bg-rose-950/60 text-rose-300'
+                                : 'border-[#8B2E2E]/45 bg-[#FFF5F4] text-[#8B2E2E]'
+                              : darkMode
+                                ? 'border-amber-500/45 bg-amber-950/55 text-amber-300'
+                                : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]'
+                          }`}
+                        >
+                          {sig.priority}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-3 text-right">
+                        <button
+                          type="button"
+                          data-testid={`nhap-ai-copilot-btn-${sig.skuCode}`}
+                          onClick={() => handleSendNhapAiSignalToCopilot(sig)}
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
+                            darkMode
+                              ? 'bg-[#EBCF8F] text-[#1C1410]'
+                              : 'bg-[#1C1410] text-[#EBCF8F]'
+                          }`}
+                        >
+                          ✦ Gửi duyệt MCP Copilot
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+        <PaginationBar
+          page={nhapAiPag.page}
+          pageSize={nhapAiPag.pageSize}
+          totalItems={nhapAiPag.totalItems}
+          onPageChange={nhapAiPag.setPage}
+          onPageSizeChange={nhapAiPag.setPageSize}
+          pageSizeOptions={nhapAiPag.pageSizeOptions}
+          itemLabel="tín hiệu NHAP_AI"
+          loading={nhapAiLoading}
+        />
       </section>
     </div>
   );

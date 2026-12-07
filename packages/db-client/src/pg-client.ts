@@ -34,6 +34,8 @@ export interface CreateIsolatedPgClientOptions {
   dataDirRoot?: string;
   connectTimeoutMs?: number;
   forcePglite?: boolean;
+  statementTimeoutMs?: number;
+  idleInTransactionSessionTimeoutMs?: number;
 }
 
 interface PgliteQueryResult<T = Record<string, unknown>> {
@@ -69,10 +71,19 @@ interface PgliteVectorModuleLike {
   vector: unknown;
 }
 
-// Preserve native ESM import() even when compiled to CommonJS by tsc
+// Preserve native ESM import() even when compiled to CommonJS by tsc,
+// while falling back cleanly inside Vitest's VM module runner.
 const dynamicImport = new Function('specifier', 'return import(specifier);') as <T>(
   specifier: string,
 ) => Promise<T>;
+
+async function loadEsmModule<T>(specifier: string): Promise<T> {
+  try {
+    return await dynamicImport<T>(specifier);
+  } catch {
+    return (await import(/* @vite-ignore */ specifier)) as T;
+  }
+}
 
 function parsePgHostPort(databaseUrl: string): { host: string; port: number } {
   try {
@@ -150,6 +161,7 @@ function wrapPgPool(pool: Pool, dbName: string): AtelierDbClient {
     },
     async transaction<T>(fn: (tx: AtelierDbExecutor) => Promise<T>): Promise<T> {
       const client: PoolClient = await pool.connect();
+      let releaseError: Error | undefined;
       try {
         await client.query('BEGIN');
         const tx: AtelierDbExecutor = {
@@ -172,10 +184,15 @@ function wrapPgPool(pool: Pool, dbName: string): AtelierDbClient {
         await client.query('COMMIT');
         return result;
       } catch (error) {
-        await client.query('ROLLBACK').catch(() => undefined);
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackErr) {
+          releaseError =
+            rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+        }
         throw error;
       } finally {
-        client.release();
+        client.release(releaseError);
       }
     },
     async close(): Promise<void> {
@@ -265,9 +282,13 @@ export async function createIsolatedPgClient(
   const reachable = opts.forcePglite ? false : await isTcpReachable(host, port, timeoutMs);
 
   if (reachable) {
+    const statementTimeoutMs = Math.max(1000, opts.statementTimeoutMs ?? 30_000);
+    const idleInTxTimeoutMs = Math.max(1000, opts.idleInTransactionSessionTimeoutMs ?? 15_000);
     const pool = new Pool({
       connectionString: opts.databaseUrl,
       connectionTimeoutMillis: Math.max(timeoutMs, 3000),
+      statement_timeout: statementTimeoutMs,
+      idle_in_transaction_session_timeout: idleInTxTimeoutMs,
       max: 10,
     });
     pool.on('error', () => {
@@ -281,22 +302,55 @@ export async function createIsolatedPgClient(
   const dataDir = path.join(baseRoot, safeDbName);
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const { PGlite } = await dynamicImport<PgliteModuleLike>('@electric-sql/pglite');
+  const { PGlite } = await loadEsmModule<PgliteModuleLike>('@electric-sql/pglite');
   const extensions: Record<string, unknown> = {};
 
   if (opts.enableVector) {
-    const { vector } = await dynamicImport<PgliteVectorModuleLike>('@electric-sql/pglite/vector');
+    const { vector } = await loadEsmModule<PgliteVectorModuleLike>('@electric-sql/pglite/vector');
     extensions.vector = vector;
   }
 
   const pgliteOptions = Object.keys(extensions).length > 0 ? { extensions } : undefined;
-  let db: PgliteInstanceLike;
+  const openPglite = async (): Promise<PgliteInstanceLike> => {
+    if (typeof PGlite.create === 'function') {
+      return PGlite.create(dataDir, pgliteOptions);
+    }
+    const instance = new PGlite(dataDir, pgliteOptions);
+    await instance.waitReady;
+    return instance;
+  };
 
-  if (typeof PGlite.create === 'function') {
-    db = await PGlite.create(dataDir, pgliteOptions);
-  } else {
-    db = new PGlite(dataDir, pgliteOptions);
-    await db.waitReady;
+  let db: PgliteInstanceLike;
+  try {
+    db = await openPglite();
+  } catch (err) {
+    const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    const isWalInitCrash =
+      /Aborted\(\)|_pg_initdb|checkpoint|PANIC|RuntimeError/i.test(msg);
+    const hasExistingFiles =
+      fs.existsSync(dataDir) && fs.readdirSync(dataDir).length > 0;
+
+    if (!isWalInitCrash || !hasExistingFiles) {
+      throw err;
+    }
+
+    const recoveryRoot = path.join(findRepoRoot(), '.project-data', 'pgdata-auto-recovery');
+    fs.mkdirSync(recoveryRoot, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupDir = path.join(recoveryRoot, `${safeDbName}-${stamp}`);
+    try {
+      fs.renameSync(dataDir, backupDir);
+    } catch {
+      await new Promise((r) => setTimeout(r, 150));
+      fs.cpSync(dataDir, backupDir, { recursive: true });
+      fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+    }
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    console.warn(
+      `[@atelier/db-client] PGlite WAL recovery for "${safeDbName}": moved corrupted dir to "${backupDir}" and re-initializing cleanly.`,
+    );
+    db = await openPglite();
   }
 
   return wrapPglite(db, opts.dbName, dataDir);

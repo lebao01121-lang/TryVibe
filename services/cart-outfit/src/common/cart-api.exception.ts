@@ -64,13 +64,19 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const correlationId = getOrCreateCorrelationId(request.headers as HeaderBag);
 
     if (exception instanceof CartApiException) {
+      const status = exception.getStatus();
       const body = createApiErrorResponse(
         exception.errorCode,
         exception.message,
         exception.details,
         { correlationId, service: SERVICE_NAME },
       );
-      response.status(exception.getStatus()).json(body);
+      response.status(status).json({
+        statusCode: status,
+        code: exception.errorCode,
+        message: exception.message,
+        ...body,
+      });
       return;
     }
 

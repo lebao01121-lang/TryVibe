@@ -3,6 +3,7 @@ import {
   ADMIN_PORTAL_ROLES,
   ErrorCode,
   HTTP_HEADERS,
+  LAYER5_RESTRICTED_FIELD_KEYS,
   McpToolName,
   McpToolSchemas,
   Permission,
@@ -10,6 +11,7 @@ import {
   Role,
   canReadCostPrice,
   hasPermission,
+  isLayer5RestrictedFieldKey,
 } from '@atelier/contracts';
 import {
   TRACEPARENT_HEADER,
@@ -345,78 +347,25 @@ export function assertAuthorizedToolCall(
 }
 
 const RESTRICTED_FIELD_SET: ReadonlySet<string> = new Set([
+  ...LAYER5_RESTRICTED_FIELD_KEYS,
   ...RESTRICTED_COST_FIELDS,
-  'cost_price',
-  'costPrice',
-  'costPriceVnd',
-  'cost_price_vnd',
-  'giaNhap',
-  'gia_nhap',
-  'cogs',
-  'cogsVnd',
-  'cogs_vnd',
-  'totalCogsVnd',
-  'total_cogs_vnd',
-  'grossMarginVnd',
-  'gross_margin_vnd',
-  'grossMarginPct',
-  'gross_margin_pct',
-  'marginPct',
-  'margin_pct',
-  'grossProfitVnd',
-  'gross_profit_vnd',
-  'avgCostVnd',
-  'avg_cost_vnd',
-  'averageCostVnd',
-  'average_cost_vnd',
-  'unitCostVnd',
-  'unit_cost_vnd',
-  'estimatedCostVnd',
-  'estimated_cost_vnd',
-  'totalCostVnd',
-  'total_cost_vnd',
-  'lineCostVnd',
-  'line_cost_vnd',
 ]);
 
+const RESTRICTED_FIELD_LOWER_SET: ReadonlySet<string> = new Set(
+  Array.from(RESTRICTED_FIELD_SET).map((key) => key.toLowerCase()),
+);
+
 function isRestrictedFieldKey(key: string): boolean {
-  if (RESTRICTED_FIELD_SET.has(key)) {
+  if (!key) {
+    return false;
+  }
+  if (
+    RESTRICTED_FIELD_SET.has(key) ||
+    isLayer5RestrictedFieldKey(key)
+  ) {
     return true;
   }
-  const lower = key.toLowerCase();
-  return (
-    lower === 'cost_price' ||
-    lower === 'costprice' ||
-    lower === 'costpricevnd' ||
-    lower === 'cost_price_vnd' ||
-    lower === 'unitcostvnd' ||
-    lower === 'unit_cost_vnd' ||
-    lower === 'totalcostvnd' ||
-    lower === 'total_cost_vnd' ||
-    lower === 'linecostvnd' ||
-    lower === 'line_cost_vnd' ||
-    lower === 'estimatedcostvnd' ||
-    lower === 'estimated_cost_vnd' ||
-    lower === 'avgcostvnd' ||
-    lower === 'avg_cost_vnd' ||
-    lower === 'averagecostvnd' ||
-    lower === 'average_cost_vnd' ||
-    lower === 'gianhap' ||
-    lower === 'gia_nhap' ||
-    lower === 'cogs' ||
-    lower === 'cogsvnd' ||
-    lower === 'cogs_vnd' ||
-    lower === 'totalcogsvnd' ||
-    lower === 'total_cogs_vnd' ||
-    lower === 'grossmarginvnd' ||
-    lower === 'gross_margin_vnd' ||
-    lower === 'grossmarginpct' ||
-    lower === 'gross_margin_pct' ||
-    lower === 'marginpct' ||
-    lower === 'margin_pct' ||
-    lower === 'grossprofitvnd' ||
-    lower === 'gross_profit_vnd'
-  );
+  return RESTRICTED_FIELD_LOWER_SET.has(key.toLowerCase());
 }
 
 function stripRestrictedRecursive(

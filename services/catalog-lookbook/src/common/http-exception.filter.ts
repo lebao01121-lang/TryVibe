@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { createApiErrorResponse, ErrorCode } from '@atelier/contracts';
 import {
+  createLogger,
   getOrCreateCorrelationId,
   type HeaderBag,
 } from '@atelier/observability';
@@ -32,6 +33,8 @@ function mapStatusToErrorCode(status: number): ErrorCode {
 
 @Catch()
 export class CatalogHttpExceptionFilter implements ExceptionFilter {
+  private readonly logger = createLogger(SERVICE_NAME);
+
   catch(exception: unknown, host: ArgumentsHost): void {
     const ctx = host.switchToHttp();
     const req = ctx.getRequest<Request>();
@@ -67,7 +70,29 @@ export class CatalogHttpExceptionFilter implements ExceptionFilter {
         }
       }
     } else if (exception instanceof Error) {
-      message = exception.message;
+      // Never leak raw database/SQL/internal exception messages to HTTP clients on 500
+      this.logger.error(
+        {
+          correlationId,
+          method: req.method,
+          path: req.originalUrl ?? req.url,
+          errName: exception.name,
+          errMessage: exception.message,
+        },
+        'Unhandled exception in catalog-lookbook service',
+      );
+      message = 'Internal catalog service error';
+    } else {
+      this.logger.error(
+        {
+          correlationId,
+          method: req.method,
+          path: req.originalUrl ?? req.url,
+          err: String(exception),
+        },
+        'Unhandled non-Error exception in catalog-lookbook service',
+      );
+      message = 'Internal catalog service error';
     }
 
     res.status(status).json(

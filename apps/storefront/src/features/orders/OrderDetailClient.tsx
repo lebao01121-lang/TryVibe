@@ -27,10 +27,26 @@ import {
   type VerifiedReviewDto,
 } from '@atelier/contracts';
 import { useScrollLock } from '@atelier/motion-kit';
+import { PaginationBar } from '@/components/PaginationBar';
 import { GiftCardPreview } from '@/features/drawer-bag/GiftCardPreview';
-import { apiFetch, getBffBaseUrl, getStoredSession } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import {
+  apiFetch,
+  getBffBaseUrl,
+  getStoredSession,
+  subscribeSession,
+} from '@/lib/api-client';
 import { FORMAT_VND } from '@/lib/catalog-data';
 import { getOrCreateGuestSessionId } from '@/lib/guest-session';
+import { executeOneClickReorder } from '@/lib/reorder-helper';
+import {
+  formatCarrierBadge,
+  formatPaymentMethodVi,
+  formatShipmentStatusVi,
+  formatWarehouseLabel,
+  ORDER_CHANNEL_LABELS_VI,
+} from './shipment-helpers';
+import { OrderTaxDocumentsSection } from './OrderTaxDocumentsSection';
 
 export interface OrderDetailClientProps {
   orderCode: string;
@@ -185,9 +201,10 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
   const [rmaList, setRmaList] = useState<RmaRequestDTO[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [realtimeBanner, setRealtimeBanner] = useState<string | null>(null);
-  const [packPhotoFallbackStage, setPackPhotoFallbackStage] = useState<0 | 1 | 2>(0);
+  const [packPhotoFailed, setPackPhotoFailed] = useState(false);
   const [sepayQrStage, setSepayQrStage] = useState<0 | 1 | 2>(0);
   const [sepayCopiedKey, setSepayCopiedKey] = useState<string | null>(null);
+  const [copiedTrackingCode, setCopiedTrackingCode] = useState<string | null>(null);
   const [checkingSePay, setCheckingSePay] = useState(false);
   const [simulatingSePay, setSimulatingSePay] = useState(false);
   const [sepayNotice, setSepayNotice] = useState<{
@@ -227,21 +244,34 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
   const [reviewerHeightCm, setReviewerHeightCm] = useState('163');
   const [reviewerWeightKg, setReviewerWeightKg] = useState('53');
   const [reviewComment, setReviewComment] = useState('');
+  const [reviewPhotos, setReviewPhotos] = useState<UploadedRmaEvidence[]>([]);
+  const [reviewPhotoUrlInput, setReviewPhotoUrlInput] = useState('');
+  const [uploadingReviewPhoto, setUploadingReviewPhoto] = useState(false);
+  const [reviewPhotoError, setReviewPhotoError] = useState<string | null>(null);
+  const reviewPhotoFileInputRef = useRef<HTMLInputElement | null>(null);
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
 
+  // 1-Click Reorder state
+  const [reordering, setReordering] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const fetchingOrderRef = useRef(false);
+  const lastFetchedTokenRef = useRef<string | null>(null);
+
   useScrollLock(rmaModalOpen);
 
   const fetchOrderAndRma = useCallback(async () => {
+    fetchingOrderRef.current = true;
     const orderRes = await apiFetch<OrderDTO>(
       `/bff/v1/storefront/orders/${encodeURIComponent(orderCode)}`,
-      { skipAuthRefresh: true },
     );
 
     if (orderRes.ok && orderRes.data) {
+      lastFetchedTokenRef.current = getStoredSession()?.accessToken ?? null;
+      setAuthRequired(false);
       setOrder(orderRes.data);
-      setPackPhotoFallbackStage(0);
+      setPackPhotoFailed(false);
       setSepayQrStage(0);
       setErrorMsg(null);
       const firstReturnable =
@@ -253,7 +283,6 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
 
       const rmaRes = await apiFetch<RmaRequestDTO[]>(
         `/bff/v1/storefront/orders/${encodeURIComponent(orderCode)}/rma`,
-        { skipAuthRefresh: true },
       );
       if (rmaRes.ok && Array.isArray(rmaRes.data)) {
         setRmaList(rmaRes.data);
@@ -261,16 +290,32 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
     } else {
       setOrder(null);
       setRmaList([]);
+      const isUnauthorized = orderRes.status === 401;
+      setAuthRequired(isUnauthorized);
       setErrorMsg(
-        orderRes.error?.message || `Không tìm thấy đơn hàng #${orderCode}.`,
+        isUnauthorized
+          ? 'Vui lòng đăng nhập đúng tài khoản đặt hàng để xem chi tiết đơn hàng đầy đủ.'
+          : orderRes.error?.message || `Không tìm thấy đơn hàng #${orderCode}.`,
       );
     }
 
+    fetchingOrderRef.current = false;
     setLoading(false);
   }, [orderCode]);
 
   useEffect(() => {
     void fetchOrderAndRma();
+    return subscribeSession(() => {
+      const nextToken = getStoredSession()?.accessToken ?? null;
+      if (
+        nextToken &&
+        !fetchingOrderRef.current &&
+        nextToken !== lastFetchedTokenRef.current
+      ) {
+        setLoading(true);
+        void fetchOrderAndRma();
+      }
+    });
   }, [fetchOrderAndRma]);
 
   const handleCopySePayField = useCallback(async (key: string, value: string) => {
@@ -293,7 +338,7 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
 
     const res = await apiFetch<SePayOrderStatusDTO>(
       `/bff/v1/storefront/payments/sepay/status/${encodeURIComponent(order.orderCode)}`,
-      { skipAuthRefresh: true, timeoutMs: 12_000 },
+      { timeoutMs: 12_000 },
     );
 
     setCheckingSePay(false);
@@ -335,7 +380,6 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
       '/bff/v1/storefront/payments/sepay/simulate',
       {
         method: 'POST',
-        skipAuthRefresh: true,
         body: JSON.stringify({
           orderId: order.id,
           orderCode: order.orderCode,
@@ -558,12 +602,10 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
     setCancelError(null);
     setCancelFeedback(null);
 
-    const hasSession = Boolean(getStoredSession()?.accessToken);
     const res = await apiFetch<OrderDTO>(
       `/bff/v1/storefront/orders/${encodeURIComponent(order.orderCode)}/cancel`,
       {
         method: 'POST',
-        skipAuthRefresh: !hasSession,
         body: JSON.stringify({
           reason: cancelReason.trim() || 'Khách hàng chủ động hủy đơn hàng',
         }),
@@ -631,14 +673,120 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
     }
   };
 
+  const handleSelectReviewPhotoFiles = async (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(event.target.files ?? []);
+    event.target.value = '';
+    if (selectedFiles.length === 0) return;
+
+    setReviewPhotoError(null);
+    const remainingSlots = MAX_RMA_EVIDENCE_PHOTOS - reviewPhotos.length;
+    if (remainingSlots <= 0) {
+      setReviewPhotoError(`Tối đa ${MAX_RMA_EVIDENCE_PHOTOS} ảnh thực tế cho mỗi đánh giá.`);
+      return;
+    }
+
+    const filesToProcess = selectedFiles.slice(0, remainingSlots);
+    setUploadingReviewPhoto(true);
+    const uploaded: UploadedRmaEvidence[] = [];
+
+    for (const file of filesToProcess) {
+      if (!ALLOWED_RMA_IMAGE_MIMES.has(file.type)) {
+        setReviewPhotoError(`Tệp "${file.name}" chỉ hỗ trợ JPEG, PNG hoặc WebP.`);
+        continue;
+      }
+      if (file.size > MAX_RMA_EVIDENCE_BYTES) {
+        setReviewPhotoError(`Tệp "${file.name}" vượt quá giới hạn 5MB.`);
+        continue;
+      }
+      const validMagic = await hasValidClientImageMagicBytes(file);
+      if (!validMagic) {
+        setReviewPhotoError(`Tệp "${file.name}" không đúng định dạng ảnh thực.`);
+        continue;
+      }
+
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('fileName', file.name);
+      formData.append('mimeType', file.type);
+
+      const uploadRes = await apiFetch<RmaEvidenceUploadResponse>(
+        '/bff/v1/storefront/rma/evidence-upload',
+        {
+          method: 'POST',
+          body: formData,
+          timeoutMs: 25_000,
+        },
+      );
+
+      const uploadedUrl =
+        uploadRes.data?.url ||
+        uploadRes.data?.publicUrl ||
+        uploadRes.data?.processedUrl ||
+        uploadRes.data?.originalUrl ||
+        null;
+
+      if (!uploadRes.ok || !uploadedUrl) {
+        setReviewPhotoError(
+          uploadRes.error?.message || `Không thể tải ảnh "${file.name}".`,
+        );
+        continue;
+      }
+
+      uploaded.push({
+        url: uploadedUrl,
+        objectKey: uploadRes.data?.objectKey,
+        fileName: file.name,
+      });
+    }
+
+    if (uploaded.length > 0) {
+      setReviewPhotos((prev) =>
+        [...prev, ...uploaded].slice(0, MAX_RMA_EVIDENCE_PHOTOS),
+      );
+    }
+    setUploadingReviewPhoto(false);
+  };
+
+  const handleAddReviewPhotoUrl = () => {
+    const trimmed = reviewPhotoUrlInput.trim();
+    if (!trimmed) return;
+    const isSafeReviewPhotoUrl =
+      (/^https?:\/\/.+/i.test(trimmed) || trimmed.startsWith('/media/')) &&
+      trimmed.length <= 1000;
+    if (!isSafeReviewPhotoUrl) {
+      setReviewPhotoError(
+        'Ảnh đánh giá chỉ chấp nhận URL ảnh hợp lệ (https://, http:// hoặc /media/).',
+      );
+      return;
+    }
+    if (reviewPhotos.length >= MAX_RMA_EVIDENCE_PHOTOS) {
+      setReviewPhotoError(`Tối đa ${MAX_RMA_EVIDENCE_PHOTOS} ảnh cho mỗi đánh giá.`);
+      return;
+    }
+    setReviewPhotoError(null);
+    setReviewPhotos((prev) => [
+      ...prev,
+      { url: trimmed, fileName: `photo-${prev.length + 1}` },
+    ]);
+    setReviewPhotoUrlInput('');
+  };
+
+  const handleReorderClick = async () => {
+    if (!order || reordering) return;
+    setReordering(true);
+    await executeOneClickReorder(order.orderCode, order.items);
+    setReordering(false);
+  };
+
   const handleSubmitVerifiedReview = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!order || !selectedReviewItem) return;
+    if (!order || !selectedReviewItem || uploadingReviewPhoto) return;
 
     setSubmittingReview(true);
     setReviewSuccess(null);
     setReviewError(null);
 
+    const photoUrls = reviewPhotos.map((p) => p.url);
     const res = await apiFetch<VerifiedReviewDto>('/bff/v1/storefront/reviews', {
       method: 'POST',
       body: JSON.stringify({
@@ -652,14 +800,24 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
         reviewerWeightKg: Number(reviewerWeightKg),
         sizePurchased: selectedReviewItem.sizeCode,
         comment: reviewComment.trim(),
+        ...(photoUrls.length > 0 ? { photoUrls } : {}),
       }),
     });
 
     setSubmittingReview(false);
     if (res.ok) {
+      const awarded = res.data?.loyaltyBonusAwardedPoints;
       setReviewComment('');
+      setReviewPhotos([]);
+      setReviewPhotoUrlInput('');
       setReviewSuccess(
-        `Cảm ơn bạn đã gửi Đánh giá độ vừa cho ${selectedReviewItem.productName} (Size ${selectedReviewItem.sizeCode}). Dữ liệu thực tế này giúp hệ thống tư vấn size chuẩn xác hơn!`,
+        `Cảm ơn bạn đã gửi Đánh giá độ vừa cho ${selectedReviewItem.productName} (Size ${selectedReviewItem.sizeCode})${
+          awarded && awarded > 0
+            ? ` · Bạn vừa nhận +${awarded} điểm thưởng Loyalty!`
+            : photoUrls.length > 0
+              ? ' · Điểm thưởng Loyalty cho đánh giá kèm ảnh thực tế đang được cộng vào ví!'
+              : '.'
+        }`,
       );
     } else {
       setReviewError(
@@ -668,6 +826,33 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
       );
     }
   };
+
+  const shipmentsSectionRef = useRef<HTMLDivElement | null>(null);
+  const orderItemsSectionRef = useRef<HTMLElement | null>(null);
+  const rmaSectionRef = useRef<HTMLElement | null>(null);
+
+  const allShipments = useMemo(() => {
+    if (!order) return [];
+    if (Array.isArray(order.shipments) && order.shipments.length > 0) {
+      return order.shipments;
+    }
+    return order.shipment ? [order.shipment] : [];
+  }, [order]);
+
+  const orderItems = useMemo(() => order?.items ?? [], [order]);
+
+  const shipmentsPagination = usePagination(allShipments, {
+    initialPageSize: 5,
+    resetDeps: [orderCode],
+  });
+  const orderItemsPagination = usePagination(orderItems, {
+    initialPageSize: 10,
+    resetDeps: [orderCode],
+  });
+  const rmaPagination = usePagination(rmaList, {
+    initialPageSize: 5,
+    resetDeps: [orderCode],
+  });
 
   if (loading) {
     return (
@@ -689,7 +874,21 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
             {errorMsg || 'Mã đơn hàng chưa tồn tại hoặc bạn cần đăng nhập đúng tài khoản.'}
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3">
-            <Link href="/tai-khoan" className="btn btn--gold !py-3">
+            {authRequired ? (
+              <Link
+                href={`/dang-nhap?returnTo=${encodeURIComponent(`/don-hang/${encodeURIComponent(orderCode)}`)}&reason=auth_required`}
+                className="btn btn--gold !py-3"
+              >
+                Đăng nhập để xem đơn hàng
+              </Link>
+            ) : null}
+            <Link
+              href="/tra-cuu-don-hang"
+              className={authRequired ? 'btn btn--line !py-3' : 'btn btn--gold !py-3'}
+            >
+              Tra cứu đơn không cần đăng nhập
+            </Link>
+            <Link href="/tai-khoan" className="btn btn--line !py-3">
               Về tài khoản của tôi
             </Link>
             <Link href="/bo-suu-tap" className="btn btn--line !py-3">
@@ -702,20 +901,45 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
   }
 
   const activeTimelineIdx = getTimelineIndex(order.status);
+  const linkedReplacementCode =
+    order.replacementOrderCode ||
+    rmaList.find((r) => Boolean(r.replacementOrderCode))?.replacementOrderCode ||
+    null;
+  const orderItemById = new Map(order.items.map((it) => [it.id, it]));
+  const orderItemBySkuId = new Map(order.items.map((it) => [it.skuId, it]));
+
+  const handleCopyTrackingCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedTrackingCode(code);
+      window.setTimeout(() => {
+        setCopiedTrackingCode((prev) => (prev === code ? null : prev));
+      }, 2000);
+    } catch {
+      // Ignore clipboard restrictions
+    }
+  };
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-10 lg:py-14">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#B08A4A]/25 pb-7">
         <div>
-          <p className="eyebrow text-[#8A672C]">Theo dõi Đơn hàng Trực tuyến · Atelier</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="eyebrow text-[#8A672C]">Theo dõi Đơn hàng Trực tuyến · Atelier</p>
+            {order.orderChannel ? (
+              <span className="rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] px-2.5 py-0.5 text-[10px] font-medium text-[#5C431C]">
+                {ORDER_CHANNEL_LABELS_VI[order.orderChannel] ?? order.orderChannel}
+              </span>
+            ) : null}
+          </div>
           <h1 className="mt-1 font-editorial text-4xl font-light text-[#1C1410] sm:text-5xl">
             Đơn hàng #{order.orderCode}
           </h1>
           <p className="mt-1.5 text-xs text-[#7A6A5B]">
             Đặt lúc {new Date(order.createdAt).toLocaleString('vi-VN')} · Phương thức{' '}
-            <strong>{order.paymentMethod}</strong> · Giao vận{' '}
-            <strong>{order.shippingMethod}</strong>
+            <strong>{formatPaymentMethodVi(order.paymentMethod)}</strong> · Giao vận{' '}
+            <strong>{formatCarrierBadge(order.shippingMethod).label}</strong>
           </p>
         </div>
 
@@ -733,6 +957,16 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
           >
             {ORDER_STATUS_LABELS[order.status] ?? order.status}
           </span>
+
+          <button
+            type="button"
+            data-testid="order-detail-reorder-btn"
+            disabled={reordering}
+            onClick={() => void handleReorderClick()}
+            className="rounded-full border border-[#8A672C] bg-[#F4EBDA] px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F] disabled:opacity-50"
+          >
+            {reordering ? 'Đang thêm vào giỏ...' : '↻ Mua lại 1 chạm'}
+          </button>
 
           {canCustomerCancel ? (
             <button
@@ -763,6 +997,57 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
           ) : null}
         </div>
       </div>
+
+      {/* Linked Replacement Order (ORD-EX-...) or Parent Order Card */}
+      {linkedReplacementCode || order.parentOrderCode ? (
+        <section
+          data-testid="linked-replacement-order-card"
+          className="mt-6 grid gap-3 sm:grid-cols-2"
+        >
+          {linkedReplacementCode ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#B08A4A]/55 bg-[#F4EBDA]/80 px-5 py-4 text-xs shadow-xs">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8A672C]">
+                  Đơn đổi thay thế liên kết (RMA)
+                </p>
+                <p className="mt-0.5 font-mono text-sm font-semibold text-[#1C1410]">
+                  #{linkedReplacementCode}
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#5C4B41]">
+                  Atelier đã khởi tạo đơn hàng đổi thay thế riêng để bạn theo dõi giao nhận.
+                </p>
+              </div>
+              <Link
+                href={`/don-hang/${encodeURIComponent(linkedReplacementCode)}`}
+                data-testid="linked-replacement-order-link"
+                className="rounded-full bg-[#1C1410] px-4 py-2 text-[11px] font-medium uppercase tracking-[0.14em] text-[#EBCF8F] transition-opacity hover:opacity-90"
+              >
+                Xem đơn đổi #{linkedReplacementCode}
+              </Link>
+            </div>
+          ) : null}
+
+          {order.parentOrderCode ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#B08A4A]/35 bg-white px-5 py-4 text-xs shadow-xs">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#7A6A5B]">
+                  Đơn đổi size / màu từ đơn hàng gốc
+                </p>
+                <p className="mt-0.5 font-mono text-sm font-semibold text-[#1C1410]">
+                  #{order.parentOrderCode}
+                </p>
+              </div>
+              <Link
+                href={`/don-hang/${encodeURIComponent(order.parentOrderCode)}`}
+                data-testid="linked-parent-order-link"
+                className="rounded-full border border-[#8A672C]/50 bg-[#FBF7EF] px-4 py-2 text-[11px] font-medium uppercase tracking-[0.14em] text-[#5C431C] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+              >
+                Về đơn gốc #{order.parentOrderCode}
+              </Link>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       {/* Inline Customer Self-Cancel Confirmation Panel */}
       {canCustomerCancel && cancelConfirmOpen ? (
@@ -1103,8 +1388,186 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
       </section>
 
       <div className="mt-8 grid items-start gap-8 lg:grid-cols-[1.35fr_0.9fr]">
-        {/* LEFT: ITEMIZED SNAPSHOT + PACK PHOTO + LIVE RMA LIST + VERIFIED FIT REVIEW */}
+        {/* LEFT: MULTI-WAREHOUSE SHIPMENTS + PACK PHOTO + ITEMIZED SNAPSHOT + RMA + FIT REVIEW */}
         <div className="space-y-8">
+          {/* Multi-Warehouse Split Shipments Section */}
+          {allShipments.length > 0 ? (
+            <section
+              data-testid="order-shipments-section"
+              className="rounded-[28px] border border-[#B08A4A]/32 bg-white/95 p-6 shadow-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="eyebrow text-[#8A672C]">
+                    Vận đơn &amp; Hành trình Giao vận
+                  </p>
+                  <h2 className="mt-1 font-editorial text-3xl font-light text-[#1C1410]">
+                    {allShipments.length > 1
+                      ? `Giao tách ${allShipments.length} kiện từ đa kho Atelier`
+                      : 'Thông tin Kiện hàng & Lịch sử Vận chuyển'}
+                  </h2>
+                </div>
+                <span className="rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-3 py-1 font-mono text-[11px] text-[#5C431C]">
+                  {allShipments.length} vận đơn
+                </span>
+              </div>
+
+              <div ref={shipmentsSectionRef} className="mt-5 scroll-mt-28 space-y-4">
+                {shipmentsPagination.pageItems.map((shipment, sIdx) => {
+                  const globalIdx = shipmentsPagination.startItem - 1 + sIdx;
+                  const carrierInfo = formatCarrierBadge(shipment.carrier);
+                  const cartonItems = Array.isArray(shipment.items) ? shipment.items : [];
+                  const trackingEvents = Array.isArray(shipment.trackingEvents)
+                    ? shipment.trackingEvents
+                    : [];
+
+                  return (
+                    <article
+                      key={shipment.id}
+                      data-testid="order-shipment-card"
+                      className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF]/60 p-5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#B08A4A]/20 pb-3.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-full bg-[#1C1410] px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#EBCF8F]">
+                            Kiện {globalIdx + 1}/{allShipments.length}
+                          </span>
+                          <span className="rounded-full border border-[#B08A4A]/45 bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#2B2019]">
+                            {formatWarehouseLabel(shipment.warehouseCode)}
+                            <span className="ml-1 font-mono text-[10px] text-[#8A672C]">
+                              ({shipment.warehouseCode})
+                            </span>
+                          </span>
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${carrierInfo.badgeClass}`}
+                          >
+                            {carrierInfo.label}
+                          </span>
+                        </div>
+
+                        <span className="rounded-full border border-[#1C1410]/20 bg-white px-3 py-1 text-[11px] font-medium text-[#1C1410]">
+                          {formatShipmentStatusVi(shipment.status)}
+                        </span>
+                      </div>
+
+                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[#6B5B4C]">Mã vận đơn:</span>
+                          <code className="rounded-lg border border-[#B08A4A]/35 bg-white px-2.5 py-1 font-mono font-semibold text-[#1C1410]">
+                            {shipment.trackingCode}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyTrackingCode(shipment.trackingCode)}
+                            className="text-[11px] font-medium text-[#8A672C] underline underline-offset-4"
+                          >
+                            {copiedTrackingCode === shipment.trackingCode
+                              ? 'Đã sao chép'
+                              : 'Sao chép'}
+                          </button>
+                        </div>
+                        <span className="text-[11px] text-[#7A6A5B]">
+                          Cập nhật: {new Date(shipment.updatedAt).toLocaleString('vi-VN')}
+                        </span>
+                      </div>
+
+                      {/* Item List Per Carton */}
+                      {cartonItems.length > 0 ? (
+                        <div className="mt-3.5 rounded-xl border border-[#B08A4A]/20 bg-white p-3.5">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
+                            Thiết kế đóng trong kiện này ({cartonItems.length} dòng)
+                          </p>
+                          <ul className="mt-2 space-y-1.5 text-xs text-[#2B2019]">
+                            {cartonItems.map((cItem) => {
+                              const matched =
+                                orderItemById.get(cItem.orderItemId) ??
+                                orderItemBySkuId.get(cItem.skuId);
+                              const displayName =
+                                cItem.productName ?? matched?.productName ?? cItem.skuCode ?? cItem.skuId;
+                              const displayColor = cItem.colorName ?? matched?.colorName;
+                              const displaySize = cItem.sizeCode ?? matched?.sizeCode;
+                              const displaySku = cItem.skuCode ?? matched?.skuCode;
+                              return (
+                                <li
+                                  key={cItem.id}
+                                  className="flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <span>
+                                    <strong>{displayName}</strong>
+                                    {displayColor ? ` · ${displayColor}` : ''}
+                                    {displaySize ? ` · Size ${displaySize}` : ''}
+                                    {displaySku ? (
+                                      <code className="ml-1.5 font-mono text-[10px] text-[#7A6A5B]">
+                                        {displaySku}
+                                      </code>
+                                    ) : null}
+                                  </span>
+                                  <span className="font-mono text-[11px] font-semibold text-[#5C431C]">
+                                    ×{cItem.qty}
+                                  </span>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {/* Shipment Tracking Events Timeline */}
+                      {trackingEvents.length > 0 ? (
+                        <div className="mt-4">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
+                            Hành trình quét vận chuyển ({trackingEvents.length} mốc)
+                          </p>
+                          <ol className="mt-2.5 space-y-2.5 border-l-2 border-[#B08A4A]/40 pl-4">
+                            {trackingEvents.map((ev, evIdx) => (
+                              <li
+                                key={ev.id ?? `${shipment.id}-ev-${evIdx}`}
+                                className="relative text-xs"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className={`absolute -left-[21px] top-1 h-2.5 w-2.5 rounded-full border-2 border-white ${
+                                    evIdx === 0 ? 'bg-[#1C1410]' : 'bg-[#B08A4A]'
+                                  }`}
+                                />
+                                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                  <p className="font-medium text-[#1C1410]">
+                                    {ev.description || formatShipmentStatusVi(String(ev.status))}
+                                  </p>
+                                  <span className="font-mono text-[10px] text-[#7A6A5B]">
+                                    {new Date(ev.occurredAt).toLocaleString('vi-VN')}
+                                  </span>
+                                </div>
+                                {ev.location ? (
+                                  <p className="mt-0.5 text-[11px] text-[#6B5B4C]">
+                                    Vị trí: {ev.location}
+                                  </p>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </div>
+              <PaginationBar
+                page={shipmentsPagination.page}
+                totalPages={shipmentsPagination.totalPages}
+                totalItems={shipmentsPagination.totalItems}
+                pageSize={shipmentsPagination.pageSize}
+                pageSizeOptions={[5, 10]}
+                itemLabel="kiện vận đơn"
+                compact
+                scrollTargetRef={shipmentsSectionRef}
+                ariaLabel="Phân trang danh sách vận đơn"
+                onPageChange={shipmentsPagination.setPage}
+                onPageSizeChange={shipmentsPagination.setPageSize}
+              />
+            </section>
+          ) : null}
+
           {/* Pack Photo Showcase (when shipment.packPhotoUrl exists) */}
           {order.shipment?.packPhotoUrl ? (
             <section className="rounded-[28px] border border-[#B08A4A]/40 bg-gradient-to-br from-[#1C1410] to-[#2B1F18] p-6 text-[#FBF7EF] shadow-xl">
@@ -1124,19 +1587,11 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
 
               <div className="mt-5 grid items-center gap-5 sm:grid-cols-[220px_1fr]">
                 <div className="overflow-hidden rounded-2xl border border-[#EBCF8F]/35 bg-[#120C09]">
-                  {packPhotoFallbackStage < 2 ? (
+                  {order.shipment.packPhotoUrl && !packPhotoFailed ? (
                     <img
-                      src={
-                        packPhotoFallbackStage === 0
-                          ? order.shipment.packPhotoUrl
-                          : '/packaging/hop-lua-co-dien.webp'
-                      }
+                      src={order.shipment.packPhotoUrl}
                       alt={`Ảnh chụp hộp trang phục đơn #${order.orderCode} trước khi niêm phong`}
-                      onError={() => {
-                        setPackPhotoFallbackStage((prev) =>
-                          prev === 0 ? 1 : 2,
-                        );
-                      }}
+                      onError={() => setPackPhotoFailed(true)}
                       className="aspect-[4/3] w-full object-cover"
                     />
                   ) : (
@@ -1145,7 +1600,7 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                         T&amp;V
                       </span>
                       <span className="text-[10px] uppercase tracking-[0.16em] text-[#FBF7EF]/60">
-                        Hộp niêm phong Atelier
+                        Hộp niêm phong TryVibe
                       </span>
                     </div>
                   )}
@@ -1172,12 +1627,15 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
           ) : null}
 
           {/* Itemized Snapshot with Prorated `allocatedDiscountVnd` */}
-          <section className="rounded-[28px] border border-[#B08A4A]/28 bg-white/95 p-6 shadow-sm">
+          <section
+            ref={orderItemsSectionRef}
+            className="scroll-mt-28 rounded-[28px] border border-[#B08A4A]/28 bg-white/95 p-6 shadow-sm"
+          >
             <p className="eyebrow text-[#8A672C]">
               Chi tiết thiết kế · {order.items.length} dòng sản phẩm
             </p>
             <ul className="mt-4 divide-y divide-[#B08A4A]/20">
-              {order.items.map((item) => (
+              {orderItemsPagination.pageItems.map((item) => (
                 <li key={item.id} className="flex items-start gap-4 py-4 first:pt-0 last:pb-0">
                   <div className="h-24 w-16 shrink-0 overflow-hidden rounded-xl border border-[#B08A4A]/25 bg-[#F8F4EC] p-1">
                     {item.imageUrl ? (
@@ -1221,6 +1679,11 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                       <span className="rounded-full border border-[#B08A4A]/35 bg-[#FBF7EF] px-2.5 py-0.5 text-[#5C431C]">
                         Giá trị hoàn trả thực: {FORMAT_VND(item.netRefundableUnitVnd)}/chiếc
                       </span>
+                      {item.cancelledQty && item.cancelledQty > 0 ? (
+                        <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-medium text-amber-950">
+                          Đã hủy một phần: {item.cancelledQty}/{item.qty}
+                        </span>
+                      ) : null}
                       {!item.isReturnable ? (
                         <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-amber-900">
                           Không áp dụng đổi/trả
@@ -1231,16 +1694,55 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                 </li>
               ))}
             </ul>
+            <PaginationBar
+              page={orderItemsPagination.page}
+              totalPages={orderItemsPagination.totalPages}
+              totalItems={orderItemsPagination.totalItems}
+              pageSize={orderItemsPagination.pageSize}
+              pageSizeOptions={[10, 20]}
+              itemLabel="dòng sản phẩm"
+              compact
+              scrollTargetRef={orderItemsSectionRef}
+              ariaLabel="Phân trang sản phẩm trong đơn hàng"
+              onPageChange={orderItemsPagination.setPage}
+              onPageSizeChange={orderItemsPagination.setPageSize}
+            />
           </section>
+
+          {/* Stage 7: Purchase Receipt PDF (QR) & E-Invoice (VAT) Documents */}
+          <OrderTaxDocumentsSection
+            mode="detail"
+            orderCode={order.orderCode}
+            orderStatus={order.status}
+            createdAt={order.createdAt}
+            paidAt={order.paidAt}
+            vatInvoiceRequested={order.vatInvoiceRequested}
+            buyerVatInfo={order.buyerVatInfo ?? null}
+            vatRequestDeadlineAt={order.vatRequestDeadlineAt ?? null}
+            defaultBuyerName={order.shippingAddress.recipientName}
+            defaultBuyerEmail={order.customerEmail}
+            defaultBuyerAddress={[
+              order.shippingAddress.streetLine,
+              order.shippingAddress.wardName,
+              order.shippingAddress.districtName,
+              order.shippingAddress.provinceName,
+            ]
+              .filter(Boolean)
+              .join(', ')}
+            onVatRequested={fetchOrderAndRma}
+          />
 
           {/* Live RMA Statuses Section */}
           {rmaList.length > 0 ? (
-            <section className="rounded-[28px] border border-[#B08A4A]/35 bg-[#F4EBDA]/55 p-6">
+            <section
+              ref={rmaSectionRef}
+              className="scroll-mt-28 rounded-[28px] border border-[#B08A4A]/35 bg-[#F4EBDA]/55 p-6"
+            >
               <p className="eyebrow text-[#8A672C]">
                 Yêu cầu Đổi size / Hoàn trả ({rmaList.length})
               </p>
               <ul className="mt-4 space-y-3">
-                {rmaList.map((rma) => (
+                {rmaPagination.pageItems.map((rma) => (
                   <li
                     key={rma.id}
                     className="rounded-2xl border border-[#B08A4A]/30 bg-white p-4 text-xs"
@@ -1292,18 +1794,55 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                         Số tiền hoàn theo phân bổ thực tế: {FORMAT_VND(rma.refundAmountVnd)}
                       </p>
                     ) : null}
+                    {rma.replacementOrderCode ? (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#B08A4A]/45 bg-[#F4EBDA]/75 px-3 py-2">
+                        <span className="text-[11px] font-medium text-[#2B2019]">
+                          Đơn đổi thay thế:{' '}
+                          <code className="font-mono font-semibold text-[#1C1410]">
+                            #{rma.replacementOrderCode}
+                          </code>
+                        </span>
+                        <Link
+                          href={`/don-hang/${encodeURIComponent(rma.replacementOrderCode)}`}
+                          className="text-[11px] font-medium text-[#8A672C] underline underline-offset-4 hover:text-[#1C1410]"
+                        >
+                          Theo dõi đơn đổi →
+                        </Link>
+                      </div>
+                    ) : null}
                   </li>
                 ))}
               </ul>
+              <PaginationBar
+                page={rmaPagination.page}
+                totalPages={rmaPagination.totalPages}
+                totalItems={rmaPagination.totalItems}
+                pageSize={rmaPagination.pageSize}
+                pageSizeOptions={[5, 10]}
+                itemLabel="yêu cầu RMA"
+                compact
+                scrollTargetRef={rmaSectionRef}
+                ariaLabel="Phân trang yêu cầu đổi trả"
+                onPageChange={rmaPagination.setPage}
+                onPageSizeChange={rmaPagination.setPageSize}
+              />
             </section>
           ) : null}
 
           {/* Verified Fit Review Form (Unlocked ONLY when DELIVERED / COMPLETED) */}
           {isDelivered ? (
             <section className="rounded-[28px] border border-[#B08A4A]/35 bg-[#FBF7EF] p-6 shadow-sm">
-              <p className="eyebrow text-[#8A672C]">
-                Đánh giá Độ vừa Xác thực · Verified Fit Review
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="eyebrow text-[#8A672C]">
+                  Đánh giá Độ vừa Xác thực · Verified Fit Review
+                </p>
+                <span
+                  data-testid="review-loyalty-bonus-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#B08A4A]/50 bg-[#1C1410] px-3 py-1 text-[10.5px] font-medium text-[#EBCF8F]"
+                >
+                  ✦ Tặng +50 điểm Loyalty (50.000₫) khi đính kèm ảnh mặc thật
+                </span>
+              </div>
               <h2 className="mt-1 font-editorial text-3xl font-light text-[#1C1410]">
                 Chia sẻ trải nghiệm phom dáng của bạn
               </h2>
@@ -1413,6 +1952,110 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                   />
                 </label>
 
+                {/* Photo Review Uploader (up to 3 images + optional URL attach) */}
+                <div
+                  data-testid="review-photo-uploader"
+                  className="space-y-2.5 rounded-2xl border border-[#B08A4A]/30 bg-white/85 p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-medium text-[#1C1410]">
+                        Đính kèm ảnh mặc thực tế (+50 điểm Loyalty)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#7A6A5B]">
+                        Tối đa {MAX_RMA_EVIDENCE_PHOTOS} ảnh JPEG/PNG/WebP (≤ 5MB) hoặc dán đường dẫn ảnh.
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-[#F4EBDA] px-2.5 py-0.5 font-mono text-[11px] text-[#8A672C]">
+                      {reviewPhotos.length}/{MAX_RMA_EVIDENCE_PHOTOS}
+                    </span>
+                  </div>
+
+                  <input
+                    ref={reviewPhotoFileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    onChange={(e) => void handleSelectReviewPhotoFiles(e)}
+                    data-testid="review-photo-file-input"
+                    className="sr-only"
+                  />
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        uploadingReviewPhoto ||
+                        reviewPhotos.length >= MAX_RMA_EVIDENCE_PHOTOS
+                      }
+                      onClick={() => reviewPhotoFileInputRef.current?.click()}
+                      data-testid="review-photo-upload-btn"
+                      className="rounded-xl border border-dashed border-[#8A672C]/55 bg-[#FBF7EF] px-4 py-2 text-xs font-medium text-[#5C431C] transition-colors hover:bg-[#F4EBDA] disabled:opacity-50"
+                    >
+                      {uploadingReviewPhoto
+                        ? 'Đang tải ảnh...'
+                        : '+ Tải ảnh từ thiết bị'}
+                    </button>
+
+                    <div className="flex min-w-[200px] flex-1 gap-1.5">
+                      <input
+                        type="url"
+                        value={reviewPhotoUrlInput}
+                        onChange={(e) => setReviewPhotoUrlInput(e.target.value)}
+                        placeholder="Hoặc dán URL ảnh (https://...)"
+                        data-testid="review-photo-url-input"
+                        className="min-w-0 flex-1 rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/60 px-3 py-1.5 text-xs text-[#1C1410] outline-none focus:border-[#8A672C]"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          !reviewPhotoUrlInput.trim() ||
+                          reviewPhotos.length >= MAX_RMA_EVIDENCE_PHOTOS
+                        }
+                        onClick={handleAddReviewPhotoUrl}
+                        className="rounded-xl bg-[#1C1410] px-3 py-1.5 text-[11px] text-[#EBCF8F] disabled:opacity-40"
+                      >
+                        Thêm
+                      </button>
+                    </div>
+                  </div>
+
+                  {reviewPhotoError ? (
+                    <p role="alert" className="text-[11px] text-[#8B2E2E]">
+                      {reviewPhotoError}
+                    </p>
+                  ) : null}
+
+                  {reviewPhotos.length > 0 ? (
+                    <div className="grid grid-cols-3 gap-2.5 pt-1">
+                      {reviewPhotos.map((photo, idx) => (
+                        <div
+                          key={`${photo.url}-${idx}`}
+                          className="relative overflow-hidden rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]"
+                        >
+                          <img
+                            src={photo.url}
+                            alt={`Ảnh đánh giá ${idx + 1}`}
+                            className="aspect-square w-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReviewPhotos((prev) =>
+                                prev.filter((_, i) => i !== idx),
+                              )
+                            }
+                            aria-label={`Xóa ảnh đánh giá ${idx + 1}`}
+                            className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#1C1410]/85 text-xs text-[#EBCF8F] hover:bg-[#8B2E2E] hover:text-white"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
                 {reviewSuccess ? (
                   <p className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
                     {reviewSuccess}
@@ -1455,6 +2098,24 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                 <div className="flex justify-between font-medium text-emerald-800">
                   <span>Mã ưu đãi ({order.voucherCode})</span>
                   <span>−{FORMAT_VND(order.voucherDiscountVnd)}</span>
+                </div>
+              ) : null}
+              {order.loyaltyDiscountVnd && order.loyaltyDiscountVnd > 0 ? (
+                <div className="flex justify-between font-medium text-[#8A672C]">
+                  <span>
+                    Đổi điểm Loyalty
+                    {order.loyaltyPointsUsed ? ` (${order.loyaltyPointsUsed} điểm)` : ''}
+                  </span>
+                  <span>−{FORMAT_VND(order.loyaltyDiscountVnd)}</span>
+                </div>
+              ) : null}
+              {order.shippingDiscountVnd && order.shippingDiscountVnd > 0 ? (
+                <div className="flex justify-between font-medium text-emerald-800">
+                  <span>
+                    Ưu đãi vận chuyển
+                    {order.shippingPromoCode ? ` (${order.shippingPromoCode})` : ''}
+                  </span>
+                  <span>−{FORMAT_VND(order.shippingDiscountVnd)}</span>
                 </div>
               ) : null}
               <div className="flex justify-between">

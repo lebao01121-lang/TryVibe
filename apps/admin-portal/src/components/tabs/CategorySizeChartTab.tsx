@@ -19,6 +19,8 @@ import {
   getAdminSession,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 
 export interface CategorySizeChartNotifyPayload {
@@ -439,6 +441,17 @@ export function CategorySizeChartTab({
     }
     return ordered;
   }, [categories, categoryById]);
+
+  const categoriesPag = usePagination(categoryTreeRows, {
+    defaultPageSize: 15,
+    pageSizeOptions: [10, 15, 20, 50],
+    resetDeps: [subTab],
+  });
+
+  const sizeChartsPag = usePagination(sizeCharts, {
+    defaultPageSize: 10,
+    resetDeps: [subTab],
+  });
 
   // Category CRUD Handlers
   const openCreateCategory = () => {
@@ -899,20 +912,21 @@ export function CategorySizeChartTab({
               Chưa có danh mục nào trong cơ sở dữ liệu.
             </p>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+              <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
-                    <th className="px-5 py-3">Tên Danh mục (Phân cấp)</th>
-                    <th className="px-4 py-3">Slug</th>
-                    <th className="px-4 py-3">Danh mục cha</th>
-                    <th className="px-4 py-3 text-center">Thứ tự</th>
-                    <th className="px-4 py-3">Trạng thái</th>
-                    <th className="px-5 py-3 text-right">Thao tác</th>
+                    <th className="whitespace-nowrap px-5 py-3">Tên Danh mục (Phân cấp)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Slug</th>
+                    <th className="whitespace-nowrap px-4 py-3">Danh mục cha</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-center">Thứ tự</th>
+                    <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
+                    <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#B08A4A]/15">
-                  {categoryTreeRows.map(({ category, depth }) => {
+                  {categoriesPag.paginatedItems.map(({ category, depth }) => {
                     const parent = category.parentId
                       ? categoryById.get(category.parentId)
                       : null;
@@ -1020,6 +1034,16 @@ export function CategorySizeChartTab({
                 </tbody>
               </table>
             </div>
+            <PaginationBar
+              page={categoriesPag.page}
+              pageSize={categoriesPag.pageSize}
+              totalItems={categoriesPag.totalItems}
+              onPageChange={categoriesPag.setPage}
+              onPageSizeChange={categoriesPag.setPageSize}
+              pageSizeOptions={categoriesPag.pageSizeOptions}
+              itemLabel="danh mục"
+            />
+            </>
           )}
         </section>
       ) : null}
@@ -1061,8 +1085,9 @@ export function CategorySizeChartTab({
               Chưa có bảng thông số size nào.
             </p>
           ) : (
-            <div className="mt-5 space-y-5">
-              {sizeCharts.map((chart) => {
+            <>
+              <div className="mt-5 space-y-5">
+              {sizeChartsPag.paginatedItems.map((chart) => {
                 const stretchMeta = STRETCH_META[chart.stretchLevel];
                 return (
                   <article
@@ -1191,6 +1216,17 @@ export function CategorySizeChartTab({
                 );
               })}
             </div>
+            <PaginationBar
+              page={sizeChartsPag.page}
+              pageSize={sizeChartsPag.pageSize}
+              totalItems={sizeChartsPag.totalItems}
+              onPageChange={sizeChartsPag.setPage}
+              onPageSizeChange={sizeChartsPag.setPageSize}
+              pageSizeOptions={sizeChartsPag.pageSizeOptions}
+              itemLabel="bảng size"
+              className="mt-4 rounded-2xl"
+            />
+            </>
           )}
         </section>
       ) : null}

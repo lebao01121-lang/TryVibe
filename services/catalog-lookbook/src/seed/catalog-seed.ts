@@ -1,6 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { AtelierDbClient } from '@atelier/db-client';
 import {
+  BrandProductLineStatus,
+  BrandType,
+  DEFAULT_ATELIER_BRAND_ID,
+  DEFAULT_ATELIER_BRAND_SLUG,
+  DEFAULT_EVENING_SATIN_LINE_ID,
+  DEFAULT_EVENING_SATIN_LINE_SLUG,
+  DEFAULT_SILK_LINEN_LINE_ID,
+  DEFAULT_SILK_LINEN_LINE_SLUG,
+  DEFAULT_TAILORED_OFFICE_LINE_ID,
+  DEFAULT_TAILORED_OFFICE_LINE_SLUG,
   FitType,
   Gender,
   ProductStatus,
@@ -86,7 +96,7 @@ const CATEGORIES_SEED = [
   {
     slug: 'ao-blazer',
     name: 'Áo Blazer',
-    description: 'Blazer may đo dựng vai thủ công phom dáng chuẩn mực.',
+    description: 'Blazer dựng phom chuẩn mực, thoáng nhẹ, sẵn size XS–XL.',
     sortOrder: 1,
   },
   {
@@ -109,14 +119,14 @@ const CATEGORIES_SEED = [
   },
   {
     slug: 'ao-khoac',
-    name: 'Áo Khoác Atelier',
-    description: 'Trench coat gabardine, tweed dệt thủ công và cardigan merino.',
+    name: 'Áo Khoác Cao Cấp',
+    description: 'Trench coat gabardine, tweed dệt nổi tinh xảo và cardigan merino.',
     sortOrder: 5,
   },
   {
     slug: 'phu-kien',
-    name: 'Phụ Kiện Thủ Công',
-    description: 'Khăn lụa cổ, ghim cài đồng thau và túi đóng gói Atelier.',
+    name: 'Phụ Kiện Cao Cấp',
+    description: 'Khăn lụa cổ, ghim cài đồng thau và túi đóng gói TryVibe.',
     sortOrder: 6,
   },
 ] as const;
@@ -131,7 +141,7 @@ const SIZE_CHARTS_SEED: ReadonlyArray<{
 }> = [
   {
     code: 'CHART_TOPS_BLAZER',
-    name: 'Bảng Size Áo & Blazer Chuẩn Atelier',
+    name: 'Bảng Size Áo & Blazer Chuẩn TryVibe',
     gender: Gender.WOMEN,
     garmentGroup: 'TOPS_BLAZER',
     fitNote:
@@ -165,7 +175,7 @@ const SIZE_CHARTS_SEED: ReadonlyArray<{
     gender: Gender.WOMEN,
     garmentGroup: 'DRESSES',
     fitNote:
-      'Thiết kế chiết eo chuẩn rập 3D. Đầm lụa satin không co giãn cần khoảng thở tối thiểu 1.5cm tại vòng eo.',
+      'Thiết kế chiết eo chuẩn phom dáng Việt. Đầm lụa satin không co giãn cần khoảng thở tối thiểu 1.5cm tại vòng eo.',
     rows: [
       { sizeCode: SizeCode.XS, heightMinCm: 150, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 46, bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 35.5, lengthCm: 112 },
       { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 163, weightMinKg: 46, weightMaxKg: 52, bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37, lengthCm: 115 },
@@ -184,7 +194,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     name: 'Áo Blazer Linen Dáng Suông',
     subtitle: 'Linen Bỉ 240gsm dựng vai mảnh · Lót lụa habotai',
     description:
-      'Áo blazer dáng suông cổ điển cắt tay theo tỷ lệ vai chuẩn Việt, sử dụng sợi linen Bỉ thoáng khí kết hợp khuy sừng tự nhiên.',
+      'Áo blazer dáng suông cổ điển dựng phom chuẩn tỷ lệ vai vóc dáng Việt, sử dụng sợi linen Bỉ thoáng khí kết hợp khuy sừng tự nhiên.',
     fabricComposition: '100% Linen hữu cơ Bỉ 240gsm · Lót lụa Habotai',
     fitType: FitType.RELAXED,
     stretchLevel: StretchLevel.NONE,
@@ -214,7 +224,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     name: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
     subtitle: 'Lụa tơ tằm Bảo Lộc 19 momme · Nẹp giấu khuy ngọc trai',
     description:
-      'Thiết kế biểu tượng của nhà mốt với độ rủ mềm mại từ lụa tơ tằm Bảo Lộc dệt mật độ cao, bề mặt óng nhẹ tự nhiên.',
+      'Thiết kế biểu tượng của TryVibe với độ rủ mềm mại từ lụa tơ tằm Bảo Lộc dệt mật độ cao, bề mặt óng nhẹ tự nhiên.',
     fabricComposition: '100% Lụa tơ tằm Bảo Lộc 19 momme',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
@@ -244,7 +254,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
     subtitle: 'Cắt thiên bias-cut ôm đường cong · Lụa satin 22 momme',
     description:
-      'Đầm dạ tiệc cắt thiên thủ công tạo sóng lụa cổ đổ tinh tế, tôn dáng mềm mại dưới ánh đèn tiệc tối.',
+      'Đầm dạ tiệc cắt thiên bias-cut tạo sóng lụa cổ đổ tinh tế, tôn dáng mềm mại dưới ánh đèn tiệc tối.',
     fabricComposition: '100% Lụa Satin tơ tằm 22 momme',
     fitType: FitType.SLIM,
     stretchLevel: StretchLevel.NONE,
@@ -364,7 +374,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     name: 'Áo Kiểu Lụa Organza Phối Nơ',
     subtitle: 'Organza tơ xuyên thấu tinh tế · Kèm áo hai dây lụa bên trong',
     description:
-      'Thiết kế nữ tính với dải nơ cổ thắt thủ công trên nền lụa organza nhẹ tênh, lý tưởng cho buổi tiệc chiều và lễ cưới thanh lịch.',
+      'Thiết kế nữ tính với dải nơ cổ thắt tinh tế trên nền lụa organza nhẹ tênh, lý tưởng cho buổi tiệc chiều và lễ cưới thanh lịch.',
     fabricComposition: '100% Lụa Organza tơ tằm kèm lớp lót lụa',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
@@ -423,7 +433,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     name: 'Áo Cardigan Len Merino Khuy Sừng',
     subtitle: '100% Len Merino Úc siêu mịn 16 gauge · Không xù lông',
     description:
-      'Cardigan dệt kim tinh xảo từ sợi len Merino tự nhiên giữ ấm nhẹ mà vẫn thoáng khí, điểm nhấn hàng khuy sừng mài thủ công.',
+      'Cardigan dệt kim tinh xảo từ sợi len Merino tự nhiên giữ ấm nhẹ mà vẫn thoáng khí, điểm nhấn hàng khuy sừng mài bóng tinh tế.',
     fabricComposition: '100% Len Merino Úc siêu mịn',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.HIGH,
@@ -478,10 +488,10 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     slug: 'ao-khoac-tweed-det-thu-cong',
     categorySlug: 'ao-khoac',
     sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Khoác Tweed Dệt Thủ Công',
-    subtitle: 'Tweed sợi lụa pha len · Viền tết tay ánh vàng đồng',
+    name: 'Áo Khoác Tweed Dệt Nổi Tinh Xảo',
+    subtitle: 'Tweed sợi lụa pha len · Viền tết nổi ánh vàng đồng',
     description:
-      'Tuyệt tác áo khoác tweed cổ tròn lấy cảm hứng từ xưởng couture Paris, dệt nổi ánh tơ nhẹ cùng hàng cúc kim loại khắc nổi.',
+      'Thiết kế áo khoác tweed cổ tròn lấy cảm hứng từ phong cách Paris thanh lịch, dệt nổi ánh tơ nhẹ cùng hàng cúc kim loại khắc nổi.',
     fabricComposition: '55% Wool · 25% Lụa tơ · 20% Cotton dệt Tweed',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
@@ -542,9 +552,9 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'ao-so-mi',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc',
-    subtitle: 'Lụa Bảo Lộc dệt thủ công 18 momme · Cổ tàu thanh thoát',
+    subtitle: 'Lụa Bảo Lộc 18 momme cao cấp · Cổ tàu thanh thoát',
     description:
-      'Áo sơ mi lụa tơ tằm Bảo Lộc nguyên chất với độ rủ mềm mại tự nhiên, nẹp giấu khuy thủ công phù hợp từ phòng họp tới tiệc chiều.',
+      'Áo sơ mi lụa tơ tằm Bảo Lộc nguyên chất với độ rủ mềm mại tự nhiên, nẹp giấu khuy tinh tế phù hợp từ phòng họp tới tiệc chiều.',
     fabricComposition: '100% Lụa tơ tằm Bảo Lộc 18 momme',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
@@ -553,7 +563,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.UPPER,
     fitCalibrationNote: 'Lụa không co giãn, ưu tiên chọn thoải mái ở vòng ngực và vai.',
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
+    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai', 'nghi-duong-bien'],
     seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co'],
     silhouette: 'shirt',
     supplierId: SUPPLIER_A_ID,
@@ -604,7 +614,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'ao-khoac',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Trench Coat Kaki Cổ Điển',
-    subtitle: 'Kaki cotton chải kỹ chống thấm nhẹ · Dựng ve vai chuẩn couture',
+    subtitle: 'Kaki cotton chải kỹ chống thấm nhẹ · Dựng ve vai chuẩn phom',
     description:
       'Chiếc trench coat kaki cổ điển hai hàng khuy với thắt lưng đồng thau và lớp lót lụa mịn, đồng hành bền bỉ qua nhiều mùa thu đông.',
     fabricComposition: '100% Cotton Kaki chải kỹ 295gsm · Lót lụa tổng hợp cao cấp',
@@ -695,7 +705,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'ao-khoac',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Áo Khoác Tweed Nút Đồng',
-    subtitle: 'Dệt tweed phối sợi ánh kim · Hàng nút đồng chạm khắc thủ công',
+    subtitle: 'Dệt tweed phối sợi ánh kim · Hàng nút đồng chạm khắc tinh xảo',
     description:
       'Áo khoác tweed dáng cropped cổ tròn sắc nét với hàng nút đồng thau đúc riêng của TryVibe, tôn vẻ sang trọng tĩnh lặng.',
     fabricComposition: '60% Wool · 25% Cotton · 15% Tơ tổng hợp ánh kim',
@@ -789,7 +799,7 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'phu-kien',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Ví Cầm Tay Clutch Champagne',
-    subtitle: 'Clutch dạ tiệc đính kết ánh champagne · Khóa cài đồng thau chế tác tay',
+    subtitle: 'Clutch dạ tiệc đính kết ánh champagne · Khóa cài đồng thau tinh xảo',
     description:
       'Ví cầm tay dáng hộp cổ điển phủ hoa văn ánh champagne tinh xảo cùng khóa cài tròn đính đá nhẹ, hoàn thiện trọn vẹn set đầm dạ tiệc tối.',
     fabricComposition: 'Lụa satin ánh kim bọc khung đồng thau · Lót nhung mềm',
@@ -820,17 +830,17 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'phu-kien',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Khăn Lụa Họa Tiết TryVibe',
-    subtitle: 'Lụa tơ tằm Bảo Lộc 16 momme · Cuốn biên khâu tay thủ công',
+    subtitle: 'Lụa tơ tằm Bảo Lộc 16 momme · Viền cuốn biên tinh tế',
     description:
-      'Khăn lụa vuông họa tiết vân mây hoa mai đặc trưng của nhà mốt TryVibe, linh hoạt thắt cổ áo sơ mi, buộc quai túi hoặc điểm xuyết mái tóc.',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 16 momme in lụa thủ công',
+      'Khăn lụa vuông họa tiết vân mây hoa mai đặc trưng của TryVibe, linh hoạt thắt cổ áo sơ mi, buộc quai túi hoặc điểm xuyết mái tóc.',
+    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 16 momme in họa tiết sắc nét',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
     fabricWeight: 95,
     gender: Gender.WOMEN,
     isTryonEnabled: false,
     tryonGarmentCategory: TryOnGarmentCategory.NONE,
-    fitCalibrationNote: 'Khăn vuông 70 × 70 cm viền cuốn tay mềm nhẹ, phù hợp mọi dáng cổ.',
+    fitCalibrationNote: 'Khăn vuông 70 × 70 cm viền cuốn biên mềm nhẹ, phù hợp mọi dáng cổ.',
     occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
     seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co', 'resort-ban-mai'],
     silhouette: 'scarf',
@@ -851,9 +861,9 @@ const PRODUCTS_SEED: readonly SeedProductDef[] = [
     categorySlug: 'phu-kien',
     sizeChartCode: 'CHART_TOPS_BLAZER',
     name: 'Thắt Lưng Da Khóa Đồng',
-    subtitle: 'Da bê thuộc thảo mộc Ý · Đan thủ công kèm khóa đồng mài mờ',
+    subtitle: 'Da bê thuộc thảo mộc Ý · Đan sợi tinh tế kèm khóa đồng mài mờ',
     description:
-      'Thắt lưng da bê nguyên tấm mềm dẻo với kỹ thuật đan thủ công tinh tế, tạo điểm nhấn gọn eo cho áo sơ mi lụa, quần tây cạp cao và blazer.',
+      'Thắt lưng da bê nguyên tấm mềm dẻo với kỹ thuật đan sợi tinh tế, tạo điểm nhấn gọn eo cho áo sơ mi lụa, quần tây cạp cao và blazer.',
     fabricComposition: '100% Da bê thuộc thảo mộc · Khóa hợp kim đồng thau',
     fitType: FitType.REGULAR,
     stretchLevel: StretchLevel.NONE,
@@ -887,18 +897,18 @@ const OCCASIONS_SEED = [
     paletteInk: '#FBF7EF',
     paletteAccent: '#EBCF8F',
     isDark: true,
-    badgeTag: 'Evening Couture',
+    badgeTag: 'Evening Edit',
     sortOrder: 1,
   },
   {
     slug: 'cong-so-hien-dai',
     title: 'Công Sở Hiện Đại',
-    subtitle: 'Đường cắt may sắc sảo từ blazer linen, sơ mi lụa và quần tây xếp ly đôi.',
+    subtitle: 'Phom dáng sắc sảo từ blazer linen, sơ mi lụa và quần tây xếp ly đôi.',
     paletteBg: '#F4EBDA',
     paletteInk: '#1C1410',
     paletteAccent: '#B08A4A',
     isDark: false,
-    badgeTag: 'Modern Tailoring',
+    badgeTag: 'Modern Office',
     sortOrder: 2,
   },
   {
@@ -993,7 +1003,7 @@ const SEASONS_SEED = [
     months: 'T9–T10',
     title: 'Dạ Tweed & Cashmere',
     seasonTag: 'WINTER',
-    subtitle: 'Dạ Tweed Dệt Nổi Thủ Công — áo khoác tweed ngà ánh đồng khoác ngoài đầm midi cổ vuông trắng ngọc và clutch đen tuyền.',
+    subtitle: 'Dạ Tweed Dệt Nổi Tinh Xảo — áo khoác tweed ngà ánh đồng khoác ngoài đầm midi cổ vuông trắng ngọc và clutch đen tuyền.',
     paletteHex: '#4A382E',
     isCurrent: false,
     sortOrder: 5,
@@ -1003,7 +1013,7 @@ const SEASONS_SEED = [
     months: 'T11–T12',
     title: 'Dạ Tiệc Cuối Năm',
     seasonTag: 'HERITAGE',
-    subtitle: 'Lụa Satin Ánh Ngọc & Nhung Couture — đầm dự tiệc lụa satin đỏ rượu vang khoác hờ blazer cát ngà và ví clutch champagne.',
+    subtitle: 'Lụa Satin Ánh Ngọc & Nhung Cao Cấp — đầm dự tiệc lụa satin đỏ rượu vang khoác hờ blazer cát ngà và ví clutch champagne.',
     paletteHex: '#5E1924',
     isCurrent: false,
     sortOrder: 6,
@@ -1057,7 +1067,7 @@ export interface DefaultCampaignSections {
 }
 
 export const HERO_EYEBROW_CANONICAL =
-  'FASHION ATELIER · EST. 2019 · MAY ĐO THỦ CÔNG TẠI HÀ NỘI';
+  'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
 export const STANDARD_HANGER_ANCHOR_X = 0.5;
 export const STANDARD_HANGER_ANCHOR_Y = 0.14;
 
@@ -1068,17 +1078,17 @@ export function buildDefaultCampaignSections(
     monogramLeft: 'T',
     monogramAmp: '&',
     monogramRight: 'V',
-    tagline: 'May đo thủ công · Hà Nội',
+    tagline: 'Thời trang may sẵn cao cấp · Hà Nội',
     brandName: 'TryVibe',
-    brandSub: 'Fashion Atelier',
+    brandSub: 'Fashion Store',
   };
 
   const hero: CampaignHero = {
     eyebrow: HERO_EYEBROW_CANONICAL,
     title: 'TryVibe',
-    lead: 'Thiết kế may đo thủ công trên lụa tơ tằm và linen hữu cơ — ướm thử dáng thật bằng AI trước khi đặt may.',
-    primaryCtaLabel: 'Khám phá bộ sưu tập',
-    serviceNote: 'May đo theo số đo · Đổi size 7–14 ngày · Xóa ảnh AI sau 15 phút',
+    lead: 'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ may sẵn chuẩn phom dáng Việt — ướm thử dáng thật bằng AI trước khi đặt mua.',
+    primaryCtaLabel: 'Mua sắm ngay',
+    serviceNote: 'Sẵn size XS–XL · Đổi size miễn phí 7–14 ngày · Xóa ảnh AI sau 15 phút',
     posterUrl: urls.heroPosterUrl,
     videoWebmUrl: null,
     videoMp4Url: null,
@@ -1087,48 +1097,48 @@ export function buildDefaultCampaignSections(
   const atelierSteps: AtelierStep[] = [
     {
       stepOrder: 1,
-      timeTarget: '08:00',
-      title: 'Tuyển chọn lụa & linen',
+      timeTarget: '01',
+      title: 'Tuyển chọn sẵn kho XS–XL',
       description:
-        'Kiểm tra mật độ sợi lụa tơ tằm Bảo Lộc 19–22 momme và linen hữu cơ Bỉ dưới ánh sáng tự nhiên trước khi trải bàn cắt.',
+        'Tuyển chọn chất liệu lụa tơ tằm Bảo Lộc 19–22 momme và linen hữu cơ Bỉ, đầy đủ kích cỡ XS–XL sẵn sàng giao ngay tại showroom.',
       imageUrl: urls.step1Url,
-      imageAlt: 'Tuyển chọn lụa tơ tằm và linen hữu cơ tại xưởng may TryVibe',
+      imageAlt: 'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ sẵn kho XS–XL tại TryVibe',
     },
     {
       stepOrder: 2,
-      timeTarget: '11:00',
-      title: 'Dựng rập & cắt thủ công',
+      timeTarget: '02',
+      title: 'Gợi ý chuẩn Size AI',
       description:
-        'Dựng rập 3D chuẩn tỷ lệ vóc dáng Việt, căn chính xác canh sợi dọc và cắt từng mảnh vải bằng kéo thủ công.',
+        'Thuật toán đối chiếu số đo cơ thể, độ co giãn vải và dữ liệu đánh giá thực tế giúp chọn đúng size ngay từ lần mua đầu tiên.',
       imageUrl: urls.step2Url,
-      imageAlt: 'Dựng rập 3D và cắt vải thủ công theo số đo tại xưởng',
+      imageAlt: 'Hệ thống gợi ý chuẩn size AI đối chiếu bảng thông số sản phẩm TryVibe',
     },
     {
       stepOrder: 3,
-      timeTarget: '14:30',
-      title: 'Khâu tay chi tiết',
+      timeTarget: '03',
+      title: 'Thử đồ AI riêng tư 15 phút',
       description:
-        'Đính khuy ngọc trai, khâu lược ve áo blazer và xử lý nẹp giấu chỉ để mặt trong trang phục tinh xảo như mặt ngoài.',
+        'Ướm thử trực tiếp trang phục lên dáng thật qua Phòng Thử Đồ AI — ảnh lưu trong kho kín và tự động xóa cứng sau đúng 15 phút.',
       imageUrl: urls.step3Url,
-      imageAlt: 'Khâu tay chi tiết ve áo blazer và nẹp lụa giấu chỉ',
+      imageAlt: 'Phòng thử đồ AI riêng tư trên dáng thật tại TryVibe',
     },
     {
       stepOrder: 4,
-      timeTarget: '17:00',
-      title: 'Là hơi, kiểm chuẩn & đóng hộp',
+      timeTarget: '04',
+      title: 'Giao nhanh 2H & Đổi size 14 ngày',
       description:
-        'Là hơi hoàn thiện phom dáng, kiểm chuẩn thông số và gửi ảnh thiết kế thực tế cho khách duyệt trước khi đóng hộp giao tận tay.',
+        'Giao hàng hỏa tốc 2 giờ nội thành Hà Nội & TP.HCM, miễn phí đổi size 7–14 ngày tại nhà và chụp ảnh hộp quà trước khi giao.',
       imageUrl: urls.step4Url,
-      imageAlt: 'Là hơi hoàn thiện, kiểm chuẩn chất lượng và đóng hộp quà Atelier',
+      imageAlt: 'Đóng hộp quà cao cấp và giao nhanh 2H tại TryVibe',
     },
   ];
 
   const finale: CampaignFinale = {
-    eyebrow: 'Đặt may & Phòng thử AI',
-    leadMain: 'Ghé xưởng hoặc ướm thử trực tuyến —',
-    leadEmphasis: 'mỗi đường kim đều chuẩn theo dáng bạn.',
-    ctaLabel: 'Khám phá bộ sưu tập',
-    showroomInfo: 'Phố Phan Đình Phùng, Ba Đình · Mở cửa 9:00 – 21:00 mỗi ngày',
+    eyebrow: 'Showroom & Phòng Thử Đồ AI',
+    leadMain: 'Ghé showroom hoặc ướm thử trực tuyến —',
+    leadEmphasis: 'chọn chuẩn phom dáng ngay từ lần đầu.',
+    ctaLabel: 'Mua sắm ngay',
+    showroomInfo: '28 Tràng Tiền, Hoàn Kiếm (HN) & 14 Xuân Thủy, Thảo Điền (TP.HCM) · 9:00 – 21:00',
     wordmark: 'TryVibe',
     featuredVoices: [
       {
@@ -1145,7 +1155,7 @@ export function buildDefaultCampaignSections(
       },
       {
         quote:
-          'Đầm lụa satin cắt thiên ôm eo vừa vặn, đường khâu nẹp giấu chỉ tinh tế đúng chuẩn nhà may thủ công tại Hà Nội.',
+          'Đầm lụa satin cắt thiên ôm eo vừa vặn, đường hoàn thiện nẹp giấu chỉ tinh tế đúng chuẩn thời trang cao cấp tại Hà Nội.',
         author: 'Chị Thu Hà · Hoàn Kiếm',
         fitMeta: '167cm · 56kg · Mặc Size M (Chuẩn eo)',
       },
@@ -1158,7 +1168,7 @@ export function buildDefaultCampaignSections(
     heroTitle: hero.title,
     heroSubtitle: hero.lead,
     atelierManifesto:
-      'Mỗi đường rập tại TryVibe được cân chỉnh cho vóc dáng Việt — tôn vinh chất liệu tự nhiên, đổi size miễn phí 7–14 ngày và cam kết xóa cứng ảnh thử đồ riêng tư sau đúng 15 phút.',
+      'Mỗi thiết kế may sẵn tại TryVibe được chuẩn hóa phom dáng cho vóc dáng Việt — tôn vinh chất liệu tự nhiên, sẵn kho XS–XL, đổi size miễn phí 7–14 ngày và cam kết xóa cứng ảnh thử đồ riêng tư sau đúng 15 phút.',
     ctaLabel: hero.primaryCtaLabel,
     serviceNote: hero.serviceNote,
     privacyGuaranteeMinutes: 15,
@@ -1170,11 +1180,20 @@ export function buildDefaultCampaignSections(
   };
 }
 
+function assertTestOnlyCatalogSeed(callerName: string): void {
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    throw new Error(
+      `[${callerName}] Refusing to seed demo catalog fixtures outside test environments (NODE_ENV=test / VITEST).`,
+    );
+  }
+}
+
 export async function ensureCampaignSeeded(
   db: AtelierDbClient,
   config: CatalogLookbookConfig,
   force = false,
 ): Promise<CampaignEditorialAssetUrls> {
+  assertTestOnlyCatalogSeed('ensureCampaignSeeded');
   const assetGenerator = new SeedAssetGenerator(config);
   const editorialUrls = await assetGenerator.ensureCampaignEditorialAssets(force);
   const defaults = buildDefaultCampaignSections(editorialUrls);
@@ -1183,13 +1202,15 @@ export async function ensureCampaignSeeded(
   const existingRes = await db.query<{
     id: string;
     eyebrow: string | null;
+    service_note: string | null;
+    atelier_manifesto: string | null;
     hero_image_url: string | null;
     intro_jsonb: unknown;
     hero_jsonb: unknown;
     atelier_steps_jsonb: unknown;
     finale_jsonb: unknown;
   }>(
-    'SELECT id, eyebrow, hero_image_url, intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb FROM homepage_campaigns WHERE is_active = TRUE ORDER BY updated_at DESC LIMIT 1',
+    'SELECT id, eyebrow, service_note, atelier_manifesto, hero_image_url, intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb FROM homepage_campaigns WHERE is_active = TRUE ORDER BY updated_at DESC LIMIT 1',
   );
 
   const active = existingRes.rows[0];
@@ -1263,8 +1284,22 @@ export async function ensureCampaignSeeded(
     legacyBrandPattern.test(finaleJsonStr) ||
     /"monogramRight"\s*:\s*"X"/i.test(introJsonStr);
 
+  const staleBespokePattern =
+    /may\s*đo|đặt\s*may|khâu\s*tay|ghé\s*xưởng|phan\s*đình\s*phùng|dựng\s*rập/i;
+  const hasStaleBespokeCopy =
+    staleBespokePattern.test(active.eyebrow ?? '') ||
+    staleBespokePattern.test(active.service_note ?? '') ||
+    staleBespokePattern.test(active.atelier_manifesto ?? '') ||
+    staleBespokePattern.test(introJsonStr) ||
+    staleBespokePattern.test(heroJsonStr) ||
+    staleBespokePattern.test(stepsJsonStr) ||
+    staleBespokePattern.test(finaleJsonStr) ||
+    /"brandSub"\s*:\s*"Fashion Atelier"/i.test(introJsonStr) ||
+    /nhà\s*may\s*thủ\s*công/i.test(finaleJsonStr);
+
   const hasStaleVisuals =
     hasStaleBrand ||
+    hasStaleBespokeCopy ||
     /\/media\/(?!atelier-)/i.test(heroJsonStr) ||
     /hero-atelier-poster/i.test(heroJsonStr) ||
     /hero-atelier-poster/i.test(active.hero_image_url ?? '') ||
@@ -1279,7 +1314,7 @@ export async function ensureCampaignSeeded(
     !active.atelier_steps_jsonb ||
     !active.finale_jsonb;
 
-  if (missingJsonb || hasStaleVisuals || force) {
+  if (missingJsonb || hasStaleVisuals || hasStaleBespokeCopy || force) {
     await db.query(
       `UPDATE homepage_campaigns SET
          eyebrow = $2,
@@ -1304,16 +1339,16 @@ export async function ensureCampaignSeeded(
         defaults.ctaLabel,
         defaults.serviceNote,
         defaults.heroImageUrl,
-        force || !active.intro_jsonb || hasStaleBrand
+        force || !active.intro_jsonb || hasStaleBrand || hasStaleBespokeCopy
           ? JSON.stringify(defaults.intro)
           : null,
-        force || !active.hero_jsonb || hasStaleVisuals
+        force || !active.hero_jsonb || hasStaleVisuals || hasStaleBespokeCopy
           ? JSON.stringify(defaults.hero)
           : null,
-        force || !active.atelier_steps_jsonb || hasStaleVisuals
+        force || !active.atelier_steps_jsonb || hasStaleVisuals || hasStaleBespokeCopy
           ? JSON.stringify(defaults.atelierSteps)
           : null,
-        force || !active.finale_jsonb || hasStaleBrand
+        force || !active.finale_jsonb || hasStaleBrand || hasStaleBespokeCopy
           ? JSON.stringify(defaults.finale)
           : null,
       ],
@@ -1402,9 +1437,78 @@ export function buildSeedMediaRegistrationAssets(
   return assets;
 }
 
+const CURATED_OCCASION_PRODUCT_SLUGS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  // 1. Dạ Tiệc Tối & Sự Kiện — Evening Couture (Hero: Đầm Dự Tiệc Lụa Satin Cổ Đổ)
+  'du-tiec-toi': [
+    'dam-du-tiec-lua-satin-co-do',
+    'chan-vay-lua-vat-cheo',
+    'ao-khoac-tweed-nut-dong',
+    'vi-cam-tay-clutch-champagne',
+  ],
+  // 2. Công Sở Hiện Đại — Modern Tailoring (Hero: Áo Blazer Linen Dáng Suông)
+  'cong-so-hien-dai': [
+    'ao-blazer-linen-dang-suong',
+    'ao-so-mi-lua-to-tam-tam-xuan',
+    'quan-tay-ong-suong-xep-ly-doi',
+    'that-lung-da-khoa-dong',
+  ],
+  // 3. Cuối Tuần Thư Thái — Weekend Ease (Hero: Áo Cardigan Len Merino Khuy Sừng)
+  'cuoi-tuan-thu-thai': [
+    'ao-cardigan-len-merino-khuy-sung',
+    'chan-vay-xep-ly-midi-cap-cao',
+    'ao-len-cashmere-co-lo',
+    'khan-lua-hoa-tiet-tam-xuan',
+  ],
+  // 4. Nghỉ Dưỡng & Resort — Resort Capsule (Hero: Đầm Midi Linen Phối Đai Eo)
+  'nghi-duong-bien': [
+    'dam-midi-linen-phoi-dai',
+    'quan-culottes-linen-huu-co',
+    'ao-polo-det-kim-bong-ai-cap',
+    'ao-so-mi-lua-to-tam-bao-loc',
+  ],
+  // 5. Triển Lãm Nghệ Thuật — Gallery Edit (Hero: Áo Khoác Tweed Dệt Thủ Công)
+  'trien-lam-nghe-thuat': [
+    'ao-khoac-tweed-det-thu-cong',
+    'ao-khoac-trench-gabardine-co-dien',
+    'quan-ong-suong-wool-blend',
+    'trench-coat-kaki-co-dien',
+  ],
+  // 6. Lễ Cưới Thanh Lịch — Bridal Guest (Hero: Đầm Midi Cổ Vuông Chiết Eo)
+  'le-cuoi-thanh-lich': [
+    'dam-midi-co-vuong-chiet-eo',
+    'ao-kieu-lua-organza-phoi-no',
+    'ao-dai-cach-tan-gam-lua',
+    'vi-cam-tay-clutch-champagne',
+  ],
+};
+
 function getCuratedOccasionProducts(occSlug: string): SeedProductDef[] {
-  const primary = PRODUCTS_SEED.filter((p) => p.occasionSlugs.includes(occSlug));
-  const selected = [...primary];
+  const bySlug = new Map(PRODUCTS_SEED.map((p) => [p.slug, p]));
+  const curatedSlugs = CURATED_OCCASION_PRODUCT_SLUGS[occSlug];
+  const selected: SeedProductDef[] = [];
+
+  if (curatedSlugs && curatedSlugs.length > 0) {
+    for (const slug of curatedSlugs) {
+      const matched = bySlug.get(slug);
+      if (matched && !selected.some((p) => p.slug === matched.slug)) {
+        selected.push(matched);
+      }
+    }
+  }
+
+  if (selected.length < 4) {
+    for (const candidate of PRODUCTS_SEED.filter((p) =>
+      p.occasionSlugs.includes(occSlug),
+    )) {
+      if (selected.length >= 4) break;
+      if (!selected.some((p) => p.slug === candidate.slug)) {
+        selected.push(candidate);
+      }
+    }
+  }
+
   if (selected.length < 4) {
     for (const candidate of PRODUCTS_SEED) {
       if (selected.length >= 4) break;
@@ -1457,6 +1561,30 @@ async function ensureVisualOverhaulCatalogSync(
   >,
   campaignEditorialUrls: CampaignEditorialAssetUrls,
 ): Promise<void> {
+  // 0. Auto-heal stale bespoke tailoring copy on existing seeded categories & size charts
+  const staleBespokeRegexSql =
+    '(may\\s*đo|đặt\\s*may|khâu\\s*tay|cắt\\s*tay|chế\\s*tác\\s*tay|tết\\s*tay|cuốn\\s*tay|ghé\\s*xưởng|xưởng\\s*may|xưởng\\s*couture|nhà\\s*mốt|thủ\\s*công|dựng\\s*rập|chuẩn\\s*rập|chuẩn\\s*couture)';
+
+  for (const cat of CATEGORIES_SEED) {
+    await db.query(
+      `UPDATE categories
+       SET name = CASE WHEN name ~* $3 OR name ~* 'Atelier' THEN $2 ELSE name END,
+           description = CASE WHEN COALESCE(description, '') ~* $3 OR COALESCE(description, '') ~* 'Atelier' THEN $4 ELSE description END
+       WHERE slug = $1`,
+      [cat.slug, cat.name, staleBespokeRegexSql, cat.description],
+    );
+  }
+
+  for (const chart of SIZE_CHARTS_SEED) {
+    await db.query(
+      `UPDATE size_charts
+       SET name = CASE WHEN name ~* 'Atelier' THEN $2 ELSE name END,
+           fit_note = CASE WHEN COALESCE(fit_note, '') ~* $3 THEN $4 ELSE fit_note END
+       WHERE code = $1`,
+      [chart.code, chart.name, staleBespokeRegexSql, chart.fitNote],
+    );
+  }
+
   // 1. Sync ALL seeded product_variants with real photography URLs, deterministic asset UUIDs & hangerAnchorY=0.14
   for (const prod of PRODUCTS_SEED) {
     const urls = assetUrlsBySlug.get(prod.slug);
@@ -1467,9 +1595,12 @@ async function ensureVisualOverhaulCatalogSync(
       `UPDATE products
        SET tryon_flat_asset_url = $2,
            season_slugs = $3::jsonb,
-           brand_name = CASE WHEN brand_name ILIKE $6 THEN 'TryVibe Atelier' ELSE brand_name END,
-           name = CASE WHEN name ILIKE $6 THEN $4 ELSE name END,
-           description = CASE WHEN description ILIKE $6 THEN $5 ELSE description END,
+           brand_name = CASE WHEN brand_name ILIKE $6 THEN 'TryVibe' ELSE brand_name END,
+           name = CASE WHEN name ILIKE $6 OR name ~* $10 THEN $4 ELSE name END,
+           subtitle = CASE WHEN COALESCE(subtitle, '') ILIKE $6 OR COALESCE(subtitle, '') ~* $10 THEN $7 ELSE subtitle END,
+           description = CASE WHEN description ILIKE $6 OR description ~* $10 THEN $5 ELSE description END,
+           fabric_composition = CASE WHEN fabric_composition ~* $10 THEN $8 ELSE fabric_composition END,
+           fit_calibration_note = CASE WHEN COALESCE(fit_calibration_note, '') ~* $10 THEN $9 ELSE fit_calibration_note END,
            updated_at = NOW()
        WHERE id = $1`,
       [
@@ -1479,10 +1610,15 @@ async function ensureVisualOverhaulCatalogSync(
         prod.name,
         prod.description,
         `%${legacyBrandToken}%`,
+        prod.subtitle,
+        prod.fabricComposition,
+        prod.fitCalibrationNote,
+        staleBespokeRegexSql,
       ],
     );
 
     for (let vIdx = 0; vIdx < prod.variants.length; vIdx += 1) {
+      const variant = prod.variants[vIdx];
       const variantId = deterministicUuid(`variant:${prod.slug}:${vIdx}`);
       const frontAssetUuid = deterministicUuid(`media-rack-front:${prod.slug}:${vIdx}`);
       const backAssetUuid = deterministicUuid(`media-rack-back:${prod.slug}:${vIdx}`);
@@ -1491,6 +1627,10 @@ async function ensureVisualOverhaulCatalogSync(
         prod.slotCategory,
         vUrls.tryonFlat3x4GarmentKey,
       );
+
+      const studioFlatOrRackUrl = prod.isTryonEnabled
+        ? vUrls.tryonFlatPreviewUrl
+        : vUrls.rackCutout2x3Url;
 
       await db.query(
         `UPDATE product_variants SET
@@ -1501,7 +1641,9 @@ async function ensureVisualOverhaulCatalogSync(
            rack_front_url = $6,
            rack_back_url = $7,
            studio_layer_url = $8,
-           layer_spec_jsonb = $9::jsonb
+           layer_spec_jsonb = $9::jsonb,
+           color_name = $10,
+           color_hex = $11
          WHERE id = $1`,
         [
           variantId,
@@ -1511,8 +1653,10 @@ async function ensureVisualOverhaulCatalogSync(
           prod.isTryonEnabled ? vUrls.tryonFlatPreviewUrl : null,
           vUrls.rackCutout2x3Url,
           vUrls.rackBackCutout2x3Url,
-          vUrls.rackCutout2x3Url,
+          studioFlatOrRackUrl,
           JSON.stringify(layerSpec),
+          variant.colorName,
+          variant.colorHex,
         ],
       );
     }
@@ -1550,14 +1694,26 @@ async function ensureVisualOverhaulCatalogSync(
       ],
     );
 
+    const curatedProductIds = curated.map((prod) =>
+      deterministicUuid(`product:${prod.slug}`),
+    );
+    await db.query(
+      `DELETE FROM occasion_lookbook_items
+       WHERE occasion_id = $1
+         AND NOT (product_id = ANY($2::uuid[]))`,
+      [occId, curatedProductIds],
+    );
+
     for (let idx = 0; idx < curated.length; idx += 1) {
       const prod = curated[idx];
-      const prodId = deterministicUuid(`product:${prod.slug}`);
+      const prodId = curatedProductIds[idx];
       const itemId = deterministicUuid(`occ-item:${occ.slug}:${prod.slug}`);
       await db.query(
         `INSERT INTO occasion_lookbook_items (id, occasion_id, product_id, slot_label, sort_order)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (occasion_id, product_id) DO NOTHING`,
+         ON CONFLICT (occasion_id, product_id) DO UPDATE SET
+           slot_label = EXCLUDED.slot_label,
+           sort_order = EXCLUDED.sort_order`,
         [itemId, occId, prodId, prod.slotCategory, idx + 1],
       );
     }
@@ -1629,11 +1785,236 @@ async function ensureVisualOverhaulCatalogSync(
   }
 }
 
+export interface BrandLinesSeedResult {
+  brandsSeeded: number;
+  linesSeeded: number;
+  productsLinkedToBrand: number;
+  productsLinkedToLines: number;
+}
+
+const DEFAULT_ATELIER_BRAND_SEED = {
+  id: DEFAULT_ATELIER_BRAND_ID,
+  slug: DEFAULT_ATELIER_BRAND_SLUG,
+  name: 'TryVibe Atelier',
+  originCountry: 'Việt Nam',
+  brandType: BrandType.IN_HOUSE_ATELIER,
+  storyVi:
+    'Nhà mốt đương đại tôn vinh tinh thần Quiet Luxury Việt Nam — kết hợp nghệ thuật cắt may chuẩn phom vóc dáng Việt cùng chất liệu lụa tơ tằm Bảo Lộc, linen hữu cơ Bỉ và kỹ thuật hoàn thiện thủ công.',
+  isActive: true,
+  sortOrder: 1,
+} as const;
+
+export const DEFAULT_BRAND_PRODUCT_LINES_SEED = [
+  {
+    id: DEFAULT_SILK_LINEN_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'TVA-SILK-LINEN',
+    slug: DEFAULT_SILK_LINEN_LINE_SLUG,
+    nameVi: 'Dòng Lụa Tơ Tằm & Linen Hữu Cơ',
+    taglineVi: 'Nhẹ tựa sương mai · Thoáng mát chuẩn khí hậu Việt',
+    storyVi:
+      'Tuyển chọn sợi lụa tơ tằm Bảo Lộc 19 momme óng nhẹ và linen hữu cơ Bỉ thoáng khí, tôn vinh chuyển động mềm mại thanh thoát từ sáng công sở tới chiều dạo phố.',
+    signatureMaterial: '100% Lụa Tơ Tằm Bảo Lộc 19 Momme & Linen Hữu Cơ Bỉ',
+    lookbookMoodPreset: 'ATELIER_GOLD',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 1,
+    heroProductSlug: 'ao-so-mi-lua-to-tam-tam-xuan',
+  },
+  {
+    id: DEFAULT_EVENING_SATIN_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'TVA-EVENING-SATIN',
+    slug: DEFAULT_EVENING_SATIN_LINE_SLUG,
+    nameVi: 'Dòng Dạ Tiệc Lụa Satin & Tweed Thủ Công',
+    taglineVi: 'Ánh satin cắt thiên & tweed dệt nổi ánh đồng',
+    storyVi:
+      'Những thiết kế dạ tiệc và sự kiện buổi tối được cắt thiên bias-cut tinh xảo trên nền lụa satin 22 momme kết hợp áo khoác tweed dệt nổi viền thủ công.',
+    signatureMaterial: 'Lụa Satin Tơ Tằm 22 Momme & Tweed Dệt Nổi Thủ Công',
+    lookbookMoodPreset: 'MIDNIGHT_VELVET',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 2,
+    heroProductSlug: 'dam-du-tiec-lua-satin-co-do',
+  },
+  {
+    id: DEFAULT_TAILORED_OFFICE_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'TVA-TAILORED-HERITAGE',
+    slug: DEFAULT_TAILORED_OFFICE_LINE_SLUG,
+    nameVi: 'Dòng Công Sở Di Sản Chuẩn Phom Việt',
+    taglineVi: 'Dựng phom sắc sảo · Bền bỉ qua nhiều mùa',
+    storyVi:
+      'Tủ đồ công sở di sản với quần tây xếp ly đôi, áo khoác trench gabardine và len merino-cashmere tối giản, giữ trọn sự chỉn chu và tự tại mỗi ngày.',
+    signatureMaterial: 'Wool Blend Mịn, Cotton Gabardine & Len Merino Cashmere',
+    lookbookMoodPreset: 'HERITAGE_STONE',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 3,
+    heroProductSlug: 'ao-khoac-trench-gabardine-co-dien',
+  },
+] as const;
+
+const EVENING_SATIN_SLUGS = [
+  'dam-du-tiec-lua-satin-co-do',
+  'ao-khoac-tweed-det-thu-cong',
+  'chan-vay-lua-vat-cheo',
+  'ao-khoac-tweed-nut-dong',
+  'vi-cam-tay-clutch-champagne',
+];
+
+const SILK_LINEN_SLUGS = [
+  'ao-blazer-linen-dang-suong',
+  'ao-so-mi-lua-to-tam-tam-xuan',
+  'chan-vay-xep-ly-midi-cap-cao',
+  'ao-kieu-lua-organza-phoi-no',
+  'dam-midi-co-vuong-chiet-eo',
+  'quan-culottes-linen-huu-co',
+  'ao-so-mi-lua-to-tam-bao-loc',
+  'ao-dai-cach-tan-gam-lua',
+  'dam-midi-linen-phoi-dai',
+  'khan-lua-hoa-tiet-tam-xuan',
+];
+
+export async function ensureBrandsAndProductLinesSeeded(
+  db: AtelierDbClient,
+  options?: {
+    heroBannersByLineId?: Record<string, string | null | undefined>;
+    brandCoverUrl?: string | null;
+  },
+): Promise<BrandLinesSeedResult> {
+  assertTestOnlyCatalogSeed('ensureBrandsAndProductLinesSeeded');
+  // 1. Idempotently upsert default TryVibe Atelier brand
+  await db.query(
+    `INSERT INTO brands (
+       id, slug, name, cover_image_url, origin_country, brand_type, story_vi, is_active, sort_order
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (id) DO UPDATE SET
+       cover_image_url = COALESCE(brands.cover_image_url, EXCLUDED.cover_image_url),
+       story_vi = COALESCE(NULLIF(BTRIM(brands.story_vi), ''), EXCLUDED.story_vi),
+       updated_at = NOW()`,
+    [
+      DEFAULT_ATELIER_BRAND_SEED.id,
+      DEFAULT_ATELIER_BRAND_SEED.slug,
+      DEFAULT_ATELIER_BRAND_SEED.name,
+      options?.brandCoverUrl ?? null,
+      DEFAULT_ATELIER_BRAND_SEED.originCountry,
+      DEFAULT_ATELIER_BRAND_SEED.brandType,
+      DEFAULT_ATELIER_BRAND_SEED.storyVi,
+      DEFAULT_ATELIER_BRAND_SEED.isActive,
+      DEFAULT_ATELIER_BRAND_SEED.sortOrder,
+    ],
+  );
+
+  // 2. Idempotently upsert 3 core TryVibe Atelier product lines
+  for (const line of DEFAULT_BRAND_PRODUCT_LINES_SEED) {
+    const heroBanner = options?.heroBannersByLineId?.[line.id] ?? null;
+    await db.query(
+      `INSERT INTO brand_product_lines (
+         id, brand_id, license_id, code, slug, name_vi, tagline_vi, story_vi,
+         signature_material, hero_banner_url, lookbook_mood_preset, enable_3d_rack,
+         status, sort_order
+       ) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       ON CONFLICT (id) DO UPDATE SET
+         hero_banner_url = COALESCE(brand_product_lines.hero_banner_url, EXCLUDED.hero_banner_url),
+         signature_material = COALESCE(NULLIF(BTRIM(brand_product_lines.signature_material), ''), EXCLUDED.signature_material),
+         updated_at = NOW()`,
+      [
+        line.id,
+        line.brandId,
+        line.code,
+        line.slug,
+        line.nameVi,
+        line.taglineVi,
+        line.storyVi,
+        line.signatureMaterial,
+        heroBanner,
+        line.lookbookMoodPreset,
+        line.enable3dRack,
+        line.status,
+        line.sortOrder,
+      ],
+    );
+  }
+
+  // 3. Auto-link existing PUBLISHED products idempotently (never overwrites non-NULL manual assignments)
+  const brandLinkedRes = await db.query<{ id: string }>(
+    `UPDATE products
+     SET brand_id = $1::uuid
+     WHERE brand_id IS NULL
+       AND status = 'PUBLISHED'
+     RETURNING id`,
+    [DEFAULT_ATELIER_BRAND_ID],
+  );
+
+  // 3a. Evening Satin & Tweed line
+  const eveningLinkedRes = await db.query<{ id: string }>(
+    `UPDATE products
+     SET product_line_id = $1::uuid,
+         brand_id = COALESCE(brand_id, $2::uuid)
+     WHERE product_line_id IS NULL
+       AND status = 'PUBLISHED'
+       AND (
+         slug = ANY($3::text[])
+         OR LOWER(slug) LIKE '%satin%'
+         OR LOWER(slug) LIKE '%tweed%'
+         OR LOWER(slug) LIKE '%du-tiec%'
+         OR LOWER(fabric_composition) LIKE '%satin%'
+         OR LOWER(fabric_composition) LIKE '%tweed%'
+       )
+     RETURNING id`,
+    [DEFAULT_EVENING_SATIN_LINE_ID, DEFAULT_ATELIER_BRAND_ID, EVENING_SATIN_SLUGS],
+  );
+
+  // 3b. Silk & Organic Linen line (ensures >= 6-8 PUBLISHED VTON products)
+  const silkLinenLinkedRes = await db.query<{ id: string }>(
+    `UPDATE products
+     SET product_line_id = $1::uuid,
+         brand_id = COALESCE(brand_id, $2::uuid)
+     WHERE product_line_id IS NULL
+       AND status = 'PUBLISHED'
+       AND (
+         slug = ANY($3::text[])
+         OR LOWER(slug) LIKE '%linen%'
+         OR LOWER(slug) LIKE '%lua%'
+         OR LOWER(slug) LIKE '%silk%'
+         OR LOWER(fabric_composition) LIKE '%linen%'
+         OR LOWER(fabric_composition) LIKE '%lụa%'
+         OR LOWER(fabric_composition) LIKE '%lua%'
+         OR LOWER(fabric_composition) LIKE '%tơ tằm%'
+       )
+     RETURNING id`,
+    [DEFAULT_SILK_LINEN_LINE_ID, DEFAULT_ATELIER_BRAND_ID, SILK_LINEN_SLUGS],
+  );
+
+  // 3c. Tailored Heritage Office line for remaining PUBLISHED products
+  const officeLinkedRes = await db.query<{ id: string }>(
+    `UPDATE products
+     SET product_line_id = $1::uuid,
+         brand_id = COALESCE(brand_id, $2::uuid)
+     WHERE product_line_id IS NULL
+       AND status = 'PUBLISHED'
+     RETURNING id`,
+    [DEFAULT_TAILORED_OFFICE_LINE_ID, DEFAULT_ATELIER_BRAND_ID],
+  );
+
+  return {
+    brandsSeeded: 1,
+    linesSeeded: DEFAULT_BRAND_PRODUCT_LINES_SEED.length,
+    productsLinkedToBrand: brandLinkedRes.rows.length,
+    productsLinkedToLines:
+      eveningLinkedRes.rows.length +
+      silkLinenLinkedRes.rows.length +
+      officeLinkedRes.rows.length,
+  };
+}
+
 export async function runCatalogSeed(
   db: AtelierDbClient,
   config: CatalogLookbookConfig,
   options: { force?: boolean } = {},
 ): Promise<SeedSummary> {
+  assertTestOnlyCatalogSeed('runCatalogSeed');
   const existing = await db.query<{ count: string | number }>(
     'SELECT COUNT(*)::int AS count FROM products',
   );
@@ -1658,12 +2039,24 @@ export async function runCatalogSeed(
     (u) => u.uploadedToMinio,
   ).length;
 
+  const lineHeroBanners: Record<string, string | null> = {};
+  for (const line of DEFAULT_BRAND_PRODUCT_LINES_SEED) {
+    lineHeroBanners[line.id] =
+      assetUrlsBySlug.get(line.heroProductSlug)?.lookbookMainUrl ?? null;
+  }
+  const brandCoverUrl =
+    assetUrlsBySlug.get('ao-so-mi-lua-to-tam-tam-xuan')?.lookbookMainUrl ?? null;
+
   if (existingCount >= PRODUCTS_SEED.length && !options.force) {
     await ensureVisualOverhaulCatalogSync(
       db,
       assetUrlsBySlug,
       campaignEditorialUrls,
     );
+    await ensureBrandsAndProductLinesSeeded(db, {
+      heroBannersByLineId: lineHeroBanners,
+      brandCoverUrl,
+    });
     const totalSeedVariants = PRODUCTS_SEED.reduce(
       (sum, prod) => sum + prod.variants.length,
       0,
@@ -1844,7 +2237,7 @@ export async function runCatalogSeed(
           prod.isTryonEnabled ? vUrls.tryonFlatPreviewUrl : null,
           vUrls.rackCutout2x3Url,
           vUrls.rackBackCutout2x3Url,
-          vUrls.rackCutout2x3Url,
+          prod.isTryonEnabled ? vUrls.tryonFlatPreviewUrl : vUrls.rackCutout2x3Url,
           JSON.stringify(layerSpec),
         ],
       );
@@ -1917,13 +2310,27 @@ export async function runCatalogSeed(
       ],
     );
 
+    const matchedProductIds = matchingProducts
+      .map((prod) => productIds.get(prod.slug))
+      .filter((id): id is string => Boolean(id));
+    if (matchedProductIds.length > 0) {
+      await db.query(
+        `DELETE FROM occasion_lookbook_items
+         WHERE occasion_id = $1
+           AND NOT (product_id = ANY($2::uuid[]))`,
+        [occId, matchedProductIds],
+      );
+    }
+
     for (let idx = 0; idx < matchingProducts.length; idx += 1) {
       const prod = matchingProducts[idx];
       const itemId = deterministicUuid(`occ-item:${occ.slug}:${prod.slug}`);
       await db.query(
         `INSERT INTO occasion_lookbook_items (id, occasion_id, product_id, slot_label, sort_order)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (occasion_id, product_id) DO NOTHING`,
+         ON CONFLICT (occasion_id, product_id) DO UPDATE SET
+           slot_label = EXCLUDED.slot_label,
+           sort_order = EXCLUDED.sort_order`,
         [itemId, occId, productIds.get(prod.slug)!, prod.slotCategory, idx + 1],
       );
     }
@@ -1996,7 +2403,13 @@ export async function runCatalogSeed(
 
   // 7. Active homepage campaign already guaranteed by ensureCampaignSeeded above
 
-  // 8. Pre-seed 2 Supplier Product Submissions (1 Supplier A, 1 Supplier B)
+  // 8. Ensure default TryVibe Atelier brand, 3 core product lines, and idempotent product linkage
+  await ensureBrandsAndProductLinesSeeded(db, {
+    heroBannersByLineId: lineHeroBanners,
+    brandCoverUrl,
+  });
+
+  // 9. Pre-seed 2 Supplier Product Submissions (1 Supplier A, 1 Supplier B)
   const subAUrl = assetUrlsBySlug.get('ao-so-mi-lua-to-tam-tam-xuan');
   const subBUrl = assetUrlsBySlug.get('ao-khoac-trench-gabardine-co-dien');
 
@@ -2028,7 +2441,7 @@ export async function runCatalogSeed(
       JSON.stringify({ S: { bustCm: 84, waistCm: 66 }, M: { bustCm: 88, waistCm: 70 } }),
       subAUrl?.tryonFlatPreviewUrl ?? null,
       subAUrl?.rackCutout2x3Url ?? null,
-      'Đề xuất lô đầu 60 sản phẩm, giao xưởng Hà Nội trong 7 ngày.',
+      'Đề xuất lô đầu 60 sản phẩm, giao kho Hà Nội trong 7 ngày.',
       SubmissionStatus.PENDING_REVIEW,
     ],
   );
@@ -2061,7 +2474,7 @@ export async function runCatalogSeed(
       JSON.stringify({ M: { bustCm: 92, shoulderCm: 40 }, L: { bustCm: 97, shoulderCm: 41.5 } }),
       subBUrl?.tryonFlatPreviewUrl ?? null,
       subBUrl?.rackCutout2x3Url ?? null,
-      'Đề xuất BST Đông Cashmere từ xưởng may đối tác B.',
+      'Đề xuất BST Đông Cashmere từ nhà cung cấp đối tác B.',
       SubmissionStatus.PENDING_REVIEW,
     ],
   );

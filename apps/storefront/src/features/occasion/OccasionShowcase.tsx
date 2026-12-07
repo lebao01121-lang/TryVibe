@@ -96,23 +96,23 @@ function resolveOccasionSets(occ: OccasionLookbookDto): NormalizedOccasionSet[] 
     return occ.items.slice(0, 4).map((item, idx) => {
       const matchedProd = featuredBySlug.get(item.slug);
       const itemMacro = item.macroImageUrl ?? occasionMacro;
-      const heroCutoutUrl =
-        item.heroCutoutUrl || `/occasion-cutouts/${item.slug}-cutout-3x4.webp`;
+      const imageUrl =
+        item.lookbookMainUrl ||
+        item.tryonFlatPreviewUrl ||
+        createOccasionFallbackSvg(
+          item.name,
+          occ.themeBg,
+          occ.themeAccent,
+          occ.themeInk,
+        );
+      const heroCutoutUrl = item.heroCutoutUrl || imageUrl;
 
       return {
         id: item.productId || `${occ.id}-item-${idx}`,
         slug: item.slug,
         name: item.name,
         priceVnd: item.minPriceVnd,
-        imageUrl:
-          item.lookbookMainUrl ||
-          item.tryonFlatPreviewUrl ||
-          createOccasionFallbackSvg(
-            item.name,
-            occ.themeBg,
-            occ.themeAccent,
-            occ.themeInk,
-          ),
+        imageUrl,
         heroCutoutUrl,
         macroImageUrl: itemMacro,
         slotLabel: item.slotLabel,
@@ -127,26 +127,25 @@ function resolveOccasionSets(occ: OccasionLookbookDto): NormalizedOccasionSet[] 
       const firstVariant = prod.variants[0];
       const prodMedia = prod as typeof prod & OptionalOccasionMediaFields;
       const prodMacro = prodMedia.macroImageUrl ?? occasionMacro;
-      const heroCutoutUrl =
-        prodMedia.heroCutoutUrl ||
-        `/occasion-cutouts/${prod.slug}-cutout-3x4.webp`;
+      const imageUrl =
+        firstVariant?.lookbookMainUrl ||
+        firstVariant?.rackFrontUrl ||
+        firstVariant?.tryonFlatPreviewUrl ||
+        prod.tryonFlatAssetUrl ||
+        createOccasionFallbackSvg(
+          prod.name,
+          occ.themeBg,
+          occ.themeAccent,
+          occ.themeInk,
+        );
+      const heroCutoutUrl = prodMedia.heroCutoutUrl || imageUrl;
 
       return {
         id: prod.id || `${occ.id}-prod-${idx}`,
         slug: prod.slug,
         name: prod.name,
         priceVnd: prod.minPriceVnd,
-        imageUrl:
-          firstVariant?.lookbookMainUrl ||
-          firstVariant?.rackFrontUrl ||
-          firstVariant?.tryonFlatPreviewUrl ||
-          prod.tryonFlatAssetUrl ||
-          createOccasionFallbackSvg(
-            prod.name,
-            occ.themeBg,
-            occ.themeAccent,
-            occ.themeInk,
-          ),
+        imageUrl,
         heroCutoutUrl,
         macroImageUrl: prodMacro,
         slotLabel: prod.categoryName || `Thiết kế 0${idx + 1}`,
@@ -156,24 +155,7 @@ function resolveOccasionSets(occ: OccasionLookbookDto): NormalizedOccasionSet[] 
     });
   }
 
-  const slugs =
-    occ.productSlugs.length > 0 ? occ.productSlugs.slice(0, 4) : [occ.slug];
-  return slugs.map((slug, idx) => ({
-    id: `${occ.id}-slug-${idx}`,
-    slug,
-    name: `${occ.name} · Look 0${idx + 1}`,
-    priceVnd: 2450000 + idx * 350000,
-    imageUrl: createOccasionFallbackSvg(
-      `${occ.name} 0${idx + 1}`,
-      occ.themeBg,
-      occ.themeAccent,
-      occ.themeInk,
-    ),
-    heroCutoutUrl: `/occasion-cutouts/${slug}-cutout-3x4.webp`,
-    macroImageUrl: occasionMacro,
-    slotLabel: `Gợi ý 0${idx + 1}`,
-    isTryonEnabled: true,
-  }));
+  return [];
 }
 
 function buildTryOnOptionsForItem(
@@ -492,6 +474,7 @@ export function OccasionShowcase({ occasions }: OccasionShowcaseProps) {
           pin: true,
           anticipatePin: 1,
           invalidateOnRefresh: true,
+          refreshPriority: 2,
           onUpdate: (self) => {
             const next = Math.min(
               count - 1,
@@ -507,6 +490,7 @@ export function OccasionShowcase({ occasions }: OccasionShowcaseProps) {
         scrollTriggerRef.current = st;
 
         return () => {
+          st.kill(true);
           scrollTriggerRef.current = null;
         };
       });
@@ -519,6 +503,7 @@ export function OccasionShowcase({ occasions }: OccasionShowcaseProps) {
     {
       scope: sectionRef,
       dependencies: [normalizedOccasions.length, reducedMotion],
+      revertOnUpdate: true,
     },
   );
 
@@ -760,12 +745,13 @@ export function OccasionShowcase({ occasions }: OccasionShowcaseProps) {
   } as CSSProperties;
 
   return (
-    <section
-      ref={sectionRef}
-      className="occ relative min-h-[100svh] overflow-hidden"
-      id="occasion"
-      data-nav-theme={activeOcc.isDark ? 'dark' : 'light'}
-    >
+    <div className="relative w-full" data-pin-host="occasion">
+      <section
+        ref={sectionRef}
+        className="occ relative min-h-[100svh] overflow-hidden"
+        id="occasion"
+        data-nav-theme={activeOcc.isDark ? 'dark' : 'light'}
+      >
       <div
         ref={stageRef}
         className={`occ__stage ${styles.stage}`}
@@ -1007,6 +993,7 @@ export function OccasionShowcase({ occasions }: OccasionShowcaseProps) {
           </div>
         </div>
       </div>
-    </section>
+      </section>
+    </div>
   );
 }

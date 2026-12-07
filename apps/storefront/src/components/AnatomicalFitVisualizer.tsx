@@ -70,7 +70,7 @@ export const BODY_FIT_PREFERENCE_OPTIONS: ReadonlyArray<{
   shortHint: string;
 }> = [
   { value: 'SNUG', label: 'Ôm vừa', shortHint: 'Gọn vai eo' },
-  { value: 'TRUE_TO_SIZE', label: 'Chuẩn phom', shortHint: 'Độ rủ chuẩn xưởng' },
+  { value: 'TRUE_TO_SIZE', label: 'Chuẩn phom', shortHint: 'Độ rủ chuẩn phom' },
   { value: 'RELAXED', label: 'Thoải mái', shortHint: 'Rộng nhẹ dễ phối' },
 ];
 
@@ -297,7 +297,7 @@ export function AnatomicalFitVisualizer({
   const activeRationale =
     selectedSize === recommendedSize
       ? crowdAdjustmentReason || rationaleVi
-      : `Đang mô phỏng độ vừa khi mặc Size ${selectedSize} (xưởng đề xuất Size ${recommendedSize} cho vóc dáng của bạn).`;
+      : `Đang mô phỏng độ vừa khi mặc Size ${selectedSize} (TryVibe đề xuất Size ${recommendedSize} cho vóc dáng của bạn).`;
 
   return (
     <div
@@ -616,7 +616,7 @@ export function AnatomicalFitVisualizer({
                   }`}
                 >
                   <span>Cơ thể {zone.bodyCm}cm</span>
-                  <span>Rập áo {zone.garmentCm}cm</span>
+                  <span>Thông số áo {zone.garmentCm}cm</span>
                 </div>
               </div>
             );

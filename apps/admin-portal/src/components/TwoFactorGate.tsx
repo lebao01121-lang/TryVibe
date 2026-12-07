@@ -3,6 +3,8 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import {
   TwoFactorMethod,
+  formatRoleLabelVi,
+  getRoleDescriptionVi,
   type LoginResponse,
   type Role,
   type TotpSetupResponse,
@@ -116,8 +118,13 @@ export function TwoFactorGate({
         <span className="ledger-eyebrow text-[#8A672C]">
           TwoFactorGate · Bắt buộc 2FA (MFA_REQUIRED)
         </span>
-        <span className="rounded-full bg-[#1C1410] px-3 py-1 font-mono text-[11px] text-[#EBCF8F]">
-          {roles.join(', ')}
+        <span
+          title={roles
+            .map((r) => `${getRoleDescriptionVi(r)} (${r})`)
+            .join(' · ')}
+          className="rounded-full bg-[#1C1410] px-3 py-1 text-[11px] font-medium text-[#EBCF8F]"
+        >
+          {roles.map(formatRoleLabelVi).join(', ')}
         </span>
       </div>
 

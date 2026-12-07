@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
   createIsolatedPgClient,
+  ensureOutboxAndProcessedEventsSchema,
   type AtelierDbClient,
   type AtelierDbExecutor,
   type AtelierDbMode,
@@ -15,7 +16,6 @@ import {
   SERVICE_NAME,
   type PaymentPromoConfig,
 } from '../config/env';
-import { seedPromotionsIdempotently } from './seed';
 
 @Injectable()
 export class PaymentDbService implements OnModuleInit, OnModuleDestroy {
@@ -33,16 +33,15 @@ export class PaymentDbService implements OnModuleInit, OnModuleDestroy {
 
     const schemaSql = this.loadSchemaSql();
     await this.client.exec(schemaSql);
-    const seededCount = await seedPromotionsIdempotently(this.client);
+    await ensureOutboxAndProcessedEventsSchema(this.client);
 
     this.logger.info(
       {
         dbName: this.client.dbName,
         mode: this.client.mode,
         dataDir: this.client.dataDir,
-        seededPromotions: seededCount,
       },
-      'Isolated payment_db connected, migrated, and promotions seeded',
+      'Isolated payment_db connected and migrated cleanly (zero auto-seed)',
     );
   }
 
@@ -81,6 +80,10 @@ export class PaymentDbService implements OnModuleInit, OnModuleDestroy {
 
   getMode(): AtelierDbMode | 'uninitialized' {
     return this.client ? this.client.mode : 'uninitialized';
+  }
+
+  isReady(): boolean {
+    return this.client !== null;
   }
 
   async ping(): Promise<{ ok: boolean; latencyMs: number; mode: string; detail: string }> {

@@ -1,6 +1,16 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { NextResponse, type NextRequest } from 'next/server';
 import { invalidateStorefrontMemoryCache } from '@/lib/bootstrap';
+
+const DEV_DEFAULT_REVALIDATE_SECRET = 'Atelier_Isr_Revalidate_2026!';
+
+function isSecretMatchTimingSafe(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const providedDigest = createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
+}
 
 interface RevalidateRequestBody {
   tags?: string[];
@@ -23,11 +33,28 @@ const DEFAULT_REVALIDATE_TAGS = [
 const DEFAULT_REVALIDATE_PATHS = ['/', '/bo-suu-tap'] as const;
 
 export async function POST(request: NextRequest) {
-  const expectedSecret =
-    process.env.REVALIDATE_SECRET || 'Atelier_Isr_Revalidate_2026!';
-  const providedSecret = request.headers.get('x-revalidate-secret');
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.APP_ENV === 'production';
+  const configuredSecret = process.env.REVALIDATE_SECRET?.trim() ?? '';
 
-  if (!providedSecret || providedSecret !== expectedSecret) {
+  if (
+    isProduction &&
+    (!configuredSecret || configuredSecret === DEV_DEFAULT_REVALIDATE_SECRET)
+  ) {
+    return NextResponse.json(
+      {
+        revalidated: false,
+        error: 'REVALIDATE_SECRET_NOT_CONFIGURED',
+      },
+      { status: 503 },
+    );
+  }
+
+  const expectedSecret = configuredSecret || DEV_DEFAULT_REVALIDATE_SECRET;
+  const providedSecret = request.headers.get('x-revalidate-secret') ?? '';
+
+  if (!isSecretMatchTimingSafe(providedSecret, expectedSecret)) {
     return NextResponse.json(
       {
         revalidated: false,

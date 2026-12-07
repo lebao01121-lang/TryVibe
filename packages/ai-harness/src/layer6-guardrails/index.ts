@@ -15,6 +15,7 @@ export {
   wrapUntrustedCustomerNotes,
   type HumanInTheLoopDraft,
   type PiiMaskReport,
+  type PiiMaskType,
   type PromptInjectionResult,
   type PromptInjectionRuleMatch,
   type SanitizedCustomerNoteMeta,

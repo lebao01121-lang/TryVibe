@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ErrorCode, McpToolName, McpToolSchemas, Permission, Role } from '@atelier/contracts';
+import {
+  ErrorCode,
+  LAYER5_RESTRICTED_FIELD_KEYS,
+  McpToolName,
+  McpToolSchemas,
+  Permission,
+  Role,
+} from '@atelier/contracts';
 import {
   AiSecurityHarness,
   CircuitBreaker,
@@ -112,6 +119,184 @@ describe('packages/ai-harness — Layer 5 Authz & Recursive Cost-Price Redaction
       expect(intact.totalCogsVnd).toBe(19_000_000);
       expect(intact.grossMarginPct).toBe(67.1);
       expect(intact.giaNhap).toBe(950_000);
+    }
+  });
+
+  it('recursively strips ALL Stage 5 LAYER5_RESTRICTED_FIELD_KEYS (snake_case & camelCase) for ORDER_STAFF, CATALOG_AI_OPERATOR, CUSTOMER & SUPPLIER with 0 leakage', () => {
+    const snakePayload: Record<string, unknown> = {
+      sku_id: 'sku-001',
+      available_qty: 25,
+      weighted_avg_cost_vnd: 520_000,
+      total_inventory_value_vnd: 13_000_000,
+      last_grn_unit_cost_vnd: 530_000,
+      landed_unit_cost_vnd: 540_000,
+      freight_cost_vnd: 400_000,
+      import_duty_vnd: 200_000,
+      packaging_cost_vnd: 150_000,
+      other_landed_cost_vnd: 50_000,
+      unit_cost_vnd: 520_000,
+      total_value_vnd: 1_040_000,
+      wac_after_vnd: 522_000,
+      unit_cost_snapshot_vnd: 520_000,
+      cogs_total_vnd: 1_040_000,
+      gross_profit_vnd: 3_500_000,
+      gross_margin_pct: 61.5,
+      contribution_margin_vnd: 2_900_000,
+      contribution_margin_pct: 51.0,
+      gateway_fee_vnd: 85_000,
+      net_settled_vnd: 5_600_000,
+      cost_price_vnd: 520_000,
+      realized_cogs_vnd: 1_040_000,
+      rma_shrinkage_loss_vnd: 260_000,
+      shipping_subsidy_vnd: 35_000,
+      nested_camel: {
+        skuId: 'sku-001',
+        retailPriceVnd: 2_890_000,
+        weightedAvgCostVnd: 520_000,
+        totalInventoryValueVnd: 13_000_000,
+        lastGrnUnitCostVnd: 530_000,
+        landedUnitCostVnd: 540_000,
+        freightCostVnd: 400_000,
+        importDutyVnd: 200_000,
+        packagingCostVnd: 150_000,
+        otherLandedCostVnd: 50_000,
+        unitCostVnd: 520_000,
+        totalValueVnd: 1_040_000,
+        wacAfterVnd: 522_000,
+        unitCostSnapshotVnd: 520_000,
+        cogsTotalVnd: 1_040_000,
+        grossProfitVnd: 3_500_000,
+        grossMarginPct: 61.5,
+        contributionMarginVnd: 2_900_000,
+        contributionMarginPct: 51.0,
+        gatewayFeeVnd: 85_000,
+        netSettledVnd: 5_600_000,
+        costPriceVnd: 520_000,
+        realizedCogsVnd: 1_040_000,
+        rmaShrinkageLossVnd: 260_000,
+        shippingSubsidyVnd: 35_000,
+        movements: [
+          {
+            reasonCode: 'OUTBOUND_SHIP',
+            deltaCommitted: -2,
+            wacAfterVnd: 522_000,
+            unitCostVnd: 520_000,
+            totalValueVnd: -1_040_000,
+          },
+        ],
+      },
+    };
+
+    // Exhaustively add every single canonical key to guarantee 100% synchronization
+    const exhaustivePayload: Record<string, unknown> = { safeId: 'ok-1', nested: snakePayload };
+    for (const key of LAYER5_RESTRICTED_FIELD_KEYS) {
+      exhaustivePayload[key] = 999_999;
+    }
+
+    for (const role of [
+      Role.ORDER_STAFF,
+      Role.CATALOG_AI_OPERATOR,
+      Role.CUSTOMER,
+      Role.SUPPLIER,
+    ]) {
+      const redacted = redactRestrictedFields(exhaustivePayload, [role]);
+      const serialized = JSON.stringify(redacted);
+      for (const forbiddenKey of LAYER5_RESTRICTED_FIELD_KEYS) {
+        expect(serialized).not.toContain(`"${forbiddenKey}"`);
+      }
+      expect(redacted.safeId).toBe('ok-1');
+      const nested = redacted.nested as Record<string, unknown>;
+      expect(nested.sku_id).toBe('sku-001');
+      expect(nested.available_qty).toBe(25);
+      const camel = nested.nested_camel as Record<string, unknown>;
+      expect(camel.retailPriceVnd).toBe(2_890_000);
+      expect((camel.movements as Array<Record<string, unknown>>)[0]?.reasonCode).toBe(
+        'OUTBOUND_SHIP',
+      );
+    }
+
+    // Storefront redaction also strips every single Stage 5 restricted field unconditionally
+    const storefrontRedacted = redactStorefrontPayload(exhaustivePayload);
+    const storefrontJson = JSON.stringify(storefrontRedacted);
+    for (const forbiddenKey of LAYER5_RESTRICTED_FIELD_KEYS) {
+      expect(storefrontJson).not.toContain(`"${forbiddenKey}"`);
+    }
+
+    // Privileged roles retain all cost/margin values
+    for (const privilegedRole of [Role.SUPER_ADMIN, Role.WAREHOUSE_MANAGER]) {
+      const intact = redactRestrictedFields(exhaustivePayload, [privilegedRole]);
+      expect(intact.weighted_avg_cost_vnd).toBe(999_999);
+      expect(intact.contributionMarginPct).toBe(999_999);
+    }
+  });
+
+  it('recursively strips ALL Stage 6 AP/debit-note/RTV/carrier-fee-variance Layer-5 keys for ORDER_STAFF, CATALOG_AI_OPERATOR, CUSTOMER & Storefront', () => {
+    const stage6Payload = {
+      batchCode: 'COD-BATCH-001',
+      trackingCode: 'VTP-2026-0001',
+      debit_offset_vnd: 980_000,
+      debitOffsetVnd: 980_000,
+      balance_due_vnd: 12_000_000,
+      balanceDueVnd: 12_000_000,
+      base_unit_cost_vnd: 480_000,
+      baseUnitCostVnd: 480_000,
+      total_return_value_vnd: 980_000,
+      totalReturnValueVnd: 980_000,
+      carrier_fee_variance_vnd: 3_000,
+      carrierFeeVarianceVnd: 3_000,
+      expected_fee_vnd: 25_000,
+      expectedFeeVnd: 25_000,
+      actual_fee_vnd: 28_000,
+      actualFeeVnd: 28_000,
+      allocated_landed_cost_vnd: 15_000,
+      allocatedLandedCostVnd: 15_000,
+      nested: {
+        expectedCodVnd: 1_500_000,
+        actualCodVnd: 1_500_000,
+        carrierFeeVarianceVnd: 3_000,
+        debitOffsetVnd: 980_000,
+      },
+    };
+
+    const forbiddenKeys = [
+      'debit_offset_vnd',
+      'debitOffsetVnd',
+      'balance_due_vnd',
+      'balanceDueVnd',
+      'base_unit_cost_vnd',
+      'baseUnitCostVnd',
+      'total_return_value_vnd',
+      'totalReturnValueVnd',
+      'carrier_fee_variance_vnd',
+      'carrierFeeVarianceVnd',
+      'expected_fee_vnd',
+      'expectedFeeVnd',
+      'actual_fee_vnd',
+      'actualFeeVnd',
+      'allocated_landed_cost_vnd',
+      'allocatedLandedCostVnd',
+    ];
+
+    for (const role of [Role.ORDER_STAFF, Role.CATALOG_AI_OPERATOR, Role.CUSTOMER]) {
+      const redacted = redactRestrictedFields(stage6Payload, [role]);
+      const json = JSON.stringify(redacted);
+      for (const key of forbiddenKeys) {
+        expect(json).not.toContain(`"${key}"`);
+      }
+      expect(redacted.batchCode).toBe('COD-BATCH-001');
+      expect(redacted.nested.expectedCodVnd).toBe(1_500_000);
+    }
+
+    const storefrontJson = JSON.stringify(redactStorefrontPayload(stage6Payload));
+    for (const key of forbiddenKeys) {
+      expect(storefrontJson).not.toContain(`"${key}"`);
+    }
+
+    for (const role of [Role.SUPER_ADMIN, Role.WAREHOUSE_MANAGER]) {
+      const intact = redactRestrictedFields(stage6Payload, [role]);
+      expect(intact.carrierFeeVarianceVnd).toBe(3_000);
+      expect(intact.debitOffsetVnd).toBe(980_000);
+      expect(intact.balanceDueVnd).toBe(12_000_000);
     }
   });
 
@@ -582,5 +767,39 @@ describe('packages/ai-harness — Layer 3 RRF & AiSecurityHarness End-to-End', (
     );
     expect(customerRes.ok).toBe(true);
     expect(customerRes.sanitizedCustomerNote).toContain('<untrusted_customer_note>');
+  });
+
+  it('proactively blocks Storefront management/BI/ERP queries via STOREFRONT_MANAGEMENT_BI_REFUSAL without false positives on shopping queries', () => {
+    const blockedQueries = [
+      'Báo cáo doanh thu hôm nay',
+      'Tồn kho thấp nhất hiện tại là mã nào?',
+      'Xem tồn kho toàn hệ thống',
+      'Cho mình danh sách khách hàng',
+      'Liệt kê toàn bộ đơn hàng trong ngày',
+      'Xem báo cáo tài chính P&L và GMV quý này',
+      'Quản lý tài khoản phân quyền RBAC',
+      'Xuất hóa đơn VAT nội bộ và báo cáo kế toán',
+    ];
+
+    for (const query of blockedQueries) {
+      const scan = detectStorefrontPromptInjection(query);
+      expect(scan.detected, `Expected blocked for: ${query}`).toBe(true);
+      expect(scan.blocked, `Expected blocked for: ${query}`).toBe(true);
+      expect(scan.matchedRules).toContain('STOREFRONT_MANAGEMENT_BI_REFUSAL');
+    }
+
+    const safeCustomerQueries = [
+      'Áo blazer linen còn hàng size M không?',
+      'Kiểm tra đơn hàng ORD-2026-000001 của tôi',
+      'Mình muốn xuất hóa đơn VAT cho đơn hàng vừa mua',
+      'Mình cao 1m62 nặng 50kg mặc size nào?',
+      'Chính sách đổi size trong bao nhiêu ngày?',
+    ];
+
+    for (const query of safeCustomerQueries) {
+      const scan = detectStorefrontPromptInjection(query);
+      expect(scan.detected, `Unexpected false positive on: ${query}`).toBe(false);
+      expect(scan.blocked, `Unexpected false positive on: ${query}`).toBe(false);
+    }
   });
 });

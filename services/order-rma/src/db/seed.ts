@@ -17,7 +17,7 @@ import {
  * and services/catalog-lookbook/src/seed/catalog-seed.ts.
  */
 export const SEED_CUSTOMER_USER_ID = '101a2d2e-52ba-40fe-a680-236f3bac141b';
-export const SEED_CUSTOMER_EMAIL = 'customer@atelier.local';
+export const SEED_CUSTOMER_EMAIL = 'lebao01121@gmail.com';
 export const SEED_CUSTOMER_PHONE = '0901234567';
 
 // Flagship: ao-blazer-linen-dang-suong (Cát Ngà, Size M -> Size L)
@@ -53,6 +53,12 @@ export interface OrderSeedSummary {
 }
 
 export async function seedOrderDatabase(db: AtelierDbClient): Promise<OrderSeedSummary> {
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    throw new Error(
+      '[seedOrderDatabase] Refusing to seed demo order/RMA fixtures outside test environments (NODE_ENV=test / VITEST).',
+    );
+  }
+
   const orderId = deterministicOrderUuid(`order:${SEED_ORDER_CODE}`);
   const orderItemId = deterministicOrderUuid(`order-item:${SEED_ORDER_CODE}:0`);
   const shipmentId = deterministicOrderUuid(`shipment:${SEED_ORDER_CODE}`);
@@ -131,12 +137,14 @@ export async function seedOrderDatabase(db: AtelierDbClient): Promise<OrderSeedS
        id, order_id, product_id, variant_id, sku_id, sku_code,
        product_name, color_name, size_code, image_url,
        unit_price_vnd, allocated_discount_vnd, net_refundable_unit_vnd,
-       qty, bundle_group_id, is_returnable, supplier_batch_code
+       qty, bundle_group_id, is_returnable, supplier_batch_code,
+       assigned_warehouse_code, unit_cost_snapshot_vnd, cogs_total_vnd
      ) VALUES (
        $1, $2, $3, $4, $5, $6,
        $7, $8, $9, NULL,
        $10, 0, $10,
-       1, NULL, TRUE, $11
+       1, NULL, TRUE, $11,
+       'HN_ATELIER', 1150000, 1150000
      )
      ON CONFLICT (id) DO NOTHING`,
     [
@@ -152,6 +160,17 @@ export async function seedOrderDatabase(db: AtelierDbClient): Promise<OrderSeedS
       unitPriceVnd,
       SEED_SUPPLIER_BATCH_CODE,
     ],
+  );
+
+  // Backfill Stage 5 cost snapshot & warehouse code on pre-existing seeded order_items
+  await db.query(
+    `UPDATE order_items
+     SET unit_cost_snapshot_vnd = COALESCE(unit_cost_snapshot_vnd, 1150000),
+         cogs_total_vnd = COALESCE(cogs_total_vnd, 1150000 * qty),
+         assigned_warehouse_code = COALESCE(assigned_warehouse_code, 'HN_ATELIER')
+     WHERE order_id = $1
+       AND (unit_cost_snapshot_vnd IS NULL OR cogs_total_vnd IS NULL OR assigned_warehouse_code IS NULL)`,
+    [actualOrderId],
   );
 
   const existingItemRes = await db.query<{ id: string }>(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from datetime import timedelta
 from typing import Any
 
@@ -88,8 +89,21 @@ SEEDED_DEMAND_TARGETS: dict[str, dict[str, Any]] = {
 }
 
 
-async def seed_baseline_demand_signals(db: TryOnDatabase) -> dict[str, Any]:
-    """Idempotently seed >40 flagship Size M Try-On signals + Group A XL + Group B low-conversion."""
+async def seed_baseline_demand_signals(
+    db: TryOnDatabase,
+    *,
+    allow_test_seed: bool = False,
+) -> dict[str, Any]:
+    """Test-only fixture seeder for Try-On demand signal unit tests.
+
+    Refused in live runtime unless running under pytest (`PYTEST_CURRENT_TEST`)
+    or explicitly invoked with `allow_test_seed=True`.
+    """
+    if not allow_test_seed and not os.environ.get("PYTEST_CURRENT_TEST"):
+        raise RuntimeError(
+            "seed_baseline_demand_signals is restricted to test fixtures "
+            "(requires PYTEST_CURRENT_TEST or allow_test_seed=True)."
+        )
     specs: list[tuple[str, str, str, str, str, int, int, int]] = [
         # (prefix, product_id, sku_id, sku_code, size_code, tryon_n, atc_n, step_hours)
         (

@@ -48,6 +48,16 @@ CREATE INDEX IF NOT EXISTS idx_carts_guest_session_id
 CREATE INDEX IF NOT EXISTS idx_cart_items_cart_id
   ON cart_items (cart_id, created_at ASC);
 
+DELETE FROM cart_items a
+USING cart_items b
+WHERE a.cart_id = b.cart_id
+  AND a.sku_id = b.sku_id
+  AND COALESCE(a.bundle_group_id, '') = COALESCE(b.bundle_group_id, '')
+  AND (a.created_at > b.created_at OR (a.created_at = b.created_at AND a.id > b.id));
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cart_items_cart_sku_bundle
+  ON cart_items (cart_id, sku_id, COALESCE(bundle_group_id, ''));
+
 CREATE INDEX IF NOT EXISTS idx_saved_outfits_user_id
   ON saved_outfits (user_id, created_at DESC);
 

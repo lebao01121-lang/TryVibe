@@ -87,12 +87,12 @@ function createPaymentConfig(overrides?: {
   nodeEnv?: string;
 }): PaymentPromoConfig {
   const sepayApiToken = overrides?.sepayApiToken ?? '';
-  const sepayAccountNo = overrides?.sepayAccountNo ?? '0826055232';
+  const sepayAccountNo = overrides?.sepayAccountNo ?? '0000000000';
   const sepayWebhookApiKey = overrides?.sepayWebhookApiKey ?? 'Atelier_SePay_ApiKey_2026!';
   const sepayIsLive =
     overrides?.sepayLive !== undefined
       ? overrides.sepayLive
-      : Boolean(sepayApiToken || sepayAccountNo !== '0826055232');
+      : Boolean(sepayApiToken || sepayAccountNo !== '0000000000');
 
   return {
     serviceName: '@atelier/payment-promo',
@@ -126,7 +126,7 @@ function createPaymentConfig(overrides?: {
     vietqrProvider: overrides?.vietqrProvider ?? 'sepay',
     vietqr: {
       bankBin: '970422',
-      accountNo: '0826055232',
+      accountNo: '0000000000',
       accountName: 'TRYVIBE ATELIER',
     },
     sepay: {
@@ -181,18 +181,49 @@ describe('VietQR EMVCo NAPAS 247, CRC16-CCITT & ISO/IEC 18004 QR Artifacts', () 
 
     const payload = buildVietQrPayload('TX-2026QR01', 1_850_000, {
       bankBin: '970422',
-      accountNo: '0826055232',
-      accountName: 'TryVibe Atelier',
+      accountNo: '0000000000',
+      accountName: 'TRYVIBE ATELIER',
     });
 
     expect(payload.startsWith('000201010212')).toBe(true);
     expect(payload).toContain('A000000727'); // NAPAS 247 AID
+    expect(payload).toContain('970422'); // MB Bank BIN
+    expect(payload).toContain('0000000000'); // Real MB Bank account
     expect(payload).toContain('QRIBFTTA');
     expect(payload).toContain('5303704'); // VND ISO 4217 currency code
     expect(payload).toContain('54071850000'); // Exact integer amount
     expect(payload).toContain('5802VN');
-    expect(payload).toContain('TRYVIBE ATELIER');
+    expect(payload).toContain('5915TRYVIBE ATELIER');
     expect(verifyVietQrEmvCoCrc16(payload)).toBe(true);
+
+    // Default fallback (without env or explicit opts) must ALSO encode MB Bank 970422 / 0000000000 / TRYVIBE ATELIER
+    const savedBins = {
+      SEPAY_BANK_BIN: process.env.SEPAY_BANK_BIN,
+      VIETQR_BANK_BIN: process.env.VIETQR_BANK_BIN,
+      SEPAY_ACCOUNT_NO: process.env.SEPAY_ACCOUNT_NO,
+      VIETQR_ACCOUNT_NO: process.env.VIETQR_ACCOUNT_NO,
+      SEPAY_ACCOUNT_NAME: process.env.SEPAY_ACCOUNT_NAME,
+      VIETQR_ACCOUNT_NAME: process.env.VIETQR_ACCOUNT_NAME,
+    };
+    delete process.env.SEPAY_BANK_BIN;
+    delete process.env.VIETQR_BANK_BIN;
+    delete process.env.SEPAY_ACCOUNT_NO;
+    delete process.env.VIETQR_ACCOUNT_NO;
+    delete process.env.SEPAY_ACCOUNT_NAME;
+    delete process.env.VIETQR_ACCOUNT_NAME;
+    try {
+      const defaultPayload = buildVietQrPayload('TX-2026DEF', 990_000);
+      expect(defaultPayload).toContain('970422');
+      expect(defaultPayload).toContain('0000000000');
+      expect(defaultPayload).toContain('5915TRYVIBE ATELIER');
+      expect(defaultPayload).not.toContain('088820269999');
+      expect(verifyVietQrEmvCoCrc16(defaultPayload)).toBe(true);
+    } finally {
+      for (const [k, v] of Object.entries(savedBins)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
 
     // Tamper detection: changing a single digit in amount OR CRC fails validation
     const tamperedAmount = payload.replace('1850000', '1850001');
@@ -410,7 +441,7 @@ describe('VNPay v2.1.0, MoMo v2 & PayOS Signature Adapters', () => {
             qrCode: intent.qrPayload,
             paymentLinkId: 'pl_live_001',
             bin: '970422',
-            accountNumber: '0826055232',
+            accountNumber: '0000000000',
             accountName: 'TRYVIBE ATELIER',
           },
         }),
@@ -557,8 +588,12 @@ class InMemoryPaymentPromoDb {
 
     // payment_transactions
     if (norm.startsWith("SELECT * FROM payment_transactions WHERE idempotency_key = $1 AND tx_type = 'REFUND'")) {
+      const onlySucceeded = norm.includes("status = 'SUCCEEDED'");
       const rows = this.txs.filter(
-        (t) => t.idempotency_key === params[0] && t.tx_type === 'REFUND' && t.status === PaymentTransactionStatus.SUCCEEDED,
+        (t) =>
+          t.idempotency_key === params[0] &&
+          t.tx_type === 'REFUND' &&
+          (!onlySucceeded || t.status === PaymentTransactionStatus.SUCCEEDED),
       );
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
@@ -568,6 +603,13 @@ class InMemoryPaymentPromoDb {
     }
     if (norm.startsWith("SELECT * FROM payment_transactions WHERE id = $1::uuid AND tx_type = 'CHARGE'")) {
       const rows = this.txs.filter((t) => t.id === params[0] && t.tx_type === 'CHARGE');
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (
+      norm.startsWith('SELECT * FROM payment_transactions WHERE id = $1') ||
+      norm.startsWith('SELECT id FROM payment_transactions WHERE id = $1')
+    ) {
+      const rows = this.txs.filter((t) => t.id === params[0]);
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith("SELECT * FROM payment_transactions WHERE (order_id = $1::uuid OR order_code = $2) AND tx_type = 'CHARGE'")) {
@@ -623,8 +665,15 @@ class InMemoryPaymentPromoDb {
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith("SELECT COALESCE(SUM(amount_vnd), 0) AS refunded_total FROM payment_transactions")) {
+      const includePending = norm.includes("'PENDING'");
       const refunded_total = this.txs
-        .filter((t) => t.order_id === params[0] && t.tx_type === 'REFUND' && t.status === PaymentTransactionStatus.SUCCEEDED)
+        .filter(
+          (t) =>
+            t.order_id === params[0] &&
+            t.tx_type === 'REFUND' &&
+            (t.status === PaymentTransactionStatus.SUCCEEDED ||
+              (includePending && t.status === PaymentTransactionStatus.PENDING)),
+        )
         .reduce((s, t) => s + t.amount_vnd, 0);
       return { rows: [{ refunded_total }] as unknown as T[], rowCount: 1 };
     }
@@ -669,6 +718,8 @@ class InMemoryPaymentPromoDb {
     }
     if (norm.startsWith('INSERT INTO payment_transactions')) {
       const isRefund = norm.includes("'REFUND'");
+      const isPendingRefund = isRefund && norm.includes("'PENDING'");
+      const isFailedRefund = isRefund && norm.includes("'FAILED'");
       const row: FakeTxRow = isRefund
         ? {
           id: String(params[0]),
@@ -677,16 +728,20 @@ class InMemoryPaymentPromoDb {
           provider: params[3] as PaymentProvider,
           tx_type: 'REFUND',
           amount_vnd: Number(params[4]),
-          status: norm.includes("'FAILED'") ? PaymentTransactionStatus.FAILED : PaymentTransactionStatus.SUCCEEDED,
-          provider_tx_id: norm.includes("'FAILED'") ? null : String(params[5]),
-          idempotency_key: norm.includes("'FAILED'") ? String(params[5]) : String(params[6]),
+          status: isPendingRefund
+            ? PaymentTransactionStatus.PENDING
+            : isFailedRefund
+              ? PaymentTransactionStatus.FAILED
+              : PaymentTransactionStatus.SUCCEEDED,
+          provider_tx_id: isPendingRefund || isFailedRefund ? null : String(params[5]),
+          idempotency_key: isPendingRefund || isFailedRefund ? String(params[5]) : String(params[6]),
           qr_payload: null,
           payment_url: null,
-          signature_verified: !norm.includes("'FAILED'"),
-          raw_payload_jsonb: norm.includes("'FAILED'") ? String(params[6]) : String(params[7]),
+          signature_verified: !isPendingRefund && !isFailedRefund,
+          raw_payload_jsonb: isPendingRefund || isFailedRefund ? String(params[6]) : String(params[7]),
           expires_at: null,
           created_at: now,
-          paid_at: norm.includes("'FAILED'") ? null : String(params[8]),
+          paid_at: isPendingRefund || isFailedRefund ? null : String(params[8]),
         }
         : {
           id: String(params[0]),
@@ -714,17 +769,38 @@ class InMemoryPaymentPromoDb {
     }
     if (norm.startsWith('UPDATE payment_transactions SET')) {
       const tx = this.txs.find((t) => t.id === params[0]);
-      if (tx) {
-        if (norm.includes("status = 'REFUNDED'")) tx.status = PaymentTransactionStatus.REFUNDED;
-        else if (norm.includes("status = 'LATE_SUCCEEDED'")) tx.status = PaymentTransactionStatus.LATE_SUCCEEDED;
-        else {
-          tx.status = params[1] as PaymentTransactionStatus;
-          tx.signature_verified = true;
-          tx.provider_tx_id = (params[2] as string | null) ?? tx.provider_tx_id;
-          tx.paid_at = (params[4] as string | null) ?? tx.paid_at;
-        }
+      if (!tx) {
+        return { rows: [], rowCount: 0 };
       }
-      return { rows: [], rowCount: tx ? 1 : 0 };
+      if (norm.includes("AND status = 'PENDING'") && tx.status !== PaymentTransactionStatus.PENDING) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.includes("AND status = 'SUCCEEDED'") && tx.status !== PaymentTransactionStatus.SUCCEEDED) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.includes("status = 'REFUNDED'")) {
+        tx.status = PaymentTransactionStatus.REFUNDED;
+      } else if (norm.includes("status = 'LATE_SUCCEEDED'")) {
+        tx.status = PaymentTransactionStatus.LATE_SUCCEEDED;
+      } else if (norm.includes("status = 'FAILED'") && norm.includes('idempotency_key = $2')) {
+        tx.status = PaymentTransactionStatus.FAILED;
+        tx.idempotency_key = String(params[1]);
+        tx.signature_verified = false;
+        tx.raw_payload_jsonb = String(params[2]);
+        tx.paid_at = null;
+      } else if (norm.includes("status = 'SUCCEEDED'") && norm.includes('provider_tx_id = $2')) {
+        tx.status = PaymentTransactionStatus.SUCCEEDED;
+        tx.provider_tx_id = (params[1] as string | null) ?? tx.provider_tx_id;
+        tx.signature_verified = true;
+        tx.raw_payload_jsonb = String(params[2]);
+        tx.paid_at = (params[3] as string | null) ?? now;
+      } else {
+        tx.status = params[1] as PaymentTransactionStatus;
+        tx.signature_verified = true;
+        tx.provider_tx_id = (params[2] as string | null) ?? tx.provider_tx_id;
+        tx.paid_at = (params[4] as string | null) ?? tx.paid_at;
+      }
+      return { rows: [{ id: tx.id }] as unknown as T[], rowCount: 1 };
     }
 
     // processed_webhooks
@@ -762,6 +838,11 @@ class InMemoryPaymentPromoDb {
     if (norm.startsWith('SELECT * FROM promotions WHERE UPPER(code) = $1')) {
       const code = String(params[0]).toUpperCase();
       const rows = this.promos.filter((p) => p.code.toUpperCase() === code).slice(0, 1);
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('SELECT id FROM promotions WHERE id = ANY($1::uuid[])')) {
+      const ids = (params[0] as string[]) ?? [];
+      const rows = this.promos.filter((p) => ids.includes(p.id)).map((p) => ({ id: p.id }));
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith('SELECT * FROM promotions WHERE id = $1')) {
@@ -849,7 +930,9 @@ class InMemoryPaymentPromoDb {
       return { rows: [row] as unknown as T[], rowCount: 1 };
     }
     if (norm.startsWith('UPDATE promotions SET used_count = used_count + 1')) {
-      const p = this.promos.find((x) => x.id === params[0] && x.used_count < x.usage_limit);
+      const p = this.promos.find(
+        (x) => x.id === params[0] && (x.usage_limit <= 0 || x.used_count < x.usage_limit),
+      );
       if (!p) return { rows: [], rowCount: 0 };
       p.used_count += 1;
       return { rows: [{ used_count: p.used_count }] as unknown as T[], rowCount: 1 };
@@ -886,7 +969,7 @@ class InMemoryPaymentPromoDb {
     }
 
     // voucher_redemptions
-    if (norm.startsWith('SELECT id, promotion_id, user_id, order_id, status, expires_at FROM voucher_redemptions')) {
+    if (norm.startsWith('SELECT id, promotion_id, user_id, order_id, status, expires_at')) {
       const rows = this.redemptions.filter(
         (r) => r.promotion_id === params[0] && r.order_id === params[1] && ['LOCKED', 'REDEEMED'].includes(r.status),
       );
@@ -1194,26 +1277,65 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     );
     expect(intent.vietqrProvider).toBe('SEPAY');
     expect(intent.transferContent).toBe('TRYVIBE TXSEPAY01');
-    expect(intent.sepayQrImageUrl).toContain('https://qr.sepay.vn/img?');
-    expect(intent.sepayQrImageUrl).toContain('bank=MB');
-    expect(intent.sepayQrImageUrl).toContain('amount=1250000');
-    expect(intent.bankInfo?.bankCode).toBe('MB');
+    expect(intent.sepayQrImageUrl).toBe(
+      'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=1250000&des=TRYVIBE+TXSEPAY01&template=compact',
+    );
+    expect(intent.qrDataUrl).toMatch(/^data:image\/(png|svg\+xml);base64,/);
+    expect(intent.bankCode).toBe('MB');
+    expect(intent.bankBin).toBe('970422');
+    expect(intent.bankName).toContain('MB Bank');
+    expect(intent.accountNo).toBe('0000000000');
+    expect(intent.accountName).toBe('TRYVIBE ATELIER');
+    expect(intent.bankInfo).toMatchObject({
+      bankBin: '970422',
+      bankCode: 'MB',
+      accountNo: '0000000000',
+      accountName: 'TRYVIBE ATELIER',
+    });
     expect(intent.bankInfo?.bankName).toContain('MB Bank');
+    expect(intent.qrPayload).toContain('970422');
+    expect(intent.qrPayload).toContain('0000000000');
+    expect(intent.qrPayload).toContain('5915TRYVIBE ATELIER');
     expect(verifyVietQrEmvCoCrc16(intent.qrPayload!)).toBe(true);
 
-    // 2. Config status reflects pending VIETQR order and masked account
+    // 1b. Accepting 'SEPAY' provider alias normalizes cleanly to canonical VIETQR + SePay MB Bank
+    const aliasIntent = await service.createPaymentIntent(
+      { orderId: ORDER_ID_4, orderCode: 'TX-SEPAY-ALIAS', provider: 'SEPAY', amountVnd: 450_000 },
+      'idem-sepay-alias',
+    );
+    expect(aliasIntent.provider).toBe(PaymentProvider.VIETQR);
+    expect(aliasIntent.vietqrProvider).toBe('SEPAY');
+    expect(aliasIntent.bankCode).toBe('MB');
+    expect(aliasIntent.bankBin).toBe('970422');
+    expect(aliasIntent.accountNo).toBe('0000000000');
+    expect(aliasIntent.accountName).toBe('TRYVIBE ATELIER');
+    expect(aliasIntent.sepayQrImageUrl).toBe(
+      'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=450000&des=TRYVIBE+TXSEPAYALIAS&template=compact',
+    );
+
+    // 2. Config status reflects pending VIETQR orders, exact MB Bank metadata, and readiness flags
     const cfgStatus = await service.getSePayConfigStatus();
     expect(cfgStatus.enabled).toBe(true);
     expect(cfgStatus.activeVietQrProvider).toBe('SEPAY');
     expect(cfgStatus.mode).toBe('SANDBOX_LOCAL');
-    expect(cfgStatus.accountNoMasked).toBe('0888****9999');
-    expect(cfgStatus.pendingVietQrCount).toBe(1);
+    expect(cfgStatus.bankCode).toBe('MB');
+    expect(cfgStatus.bankBin).toBe('970422');
+    expect(cfgStatus.bankName).toContain('MB Bank');
+    expect(cfgStatus.accountNo).toBe('0000000000');
+    expect(cfgStatus.accountNoMasked).toBe('0000****0000');
+    expect(cfgStatus.accountName).toBe('TRYVIBE ATELIER');
+    expect(cfgStatus.webhookConfigured).toBe(true);
+    expect(cfgStatus.webhookApiKeyConfigured).toBe(true);
+    expect(cfgStatus.apiTokenConfigured).toBe(false);
+    expect(cfgStatus.autoPollEnabled).toBe(true);
+    expect(cfgStatus.pendingVietQrCount).toBe(2);
     expect(cfgStatus.webhookUrl).toBe('http://localhost:4000/bff/v1/payments/sepay/webhook');
+    expect(cfgStatus.sampleQrImageUrl).toContain('https://qr.sepay.vn/img?acc=0000000000&bank=MB');
 
     // 3. Invalid API Key -> 401 PAYMENT_SIGNATURE_INVALID + logged in processed_webhooks
     await expect(
       service.handleSePayWebhook(
-        { id: 1001, gateway: 'MBBank', accountNumber: '0826055232', content: 'TRYVIBE TXSEPAY01', transferType: 'in', transferAmount: 1_250_000 },
+        { id: 1001, gateway: 'MBBank', accountNumber: '0000000000', content: 'TRYVIBE TXSEPAY01', transferType: 'in', transferAmount: 1_250_000 },
         { authorization: 'Apikey wrong-key' },
         'c-sp-bad-key',
       ),
@@ -1224,7 +1346,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
 
     // 4. Outgoing transfer ignored cleanly with 200
     const outRes = await service.handleSePayWebhook(
-      { id: 1002, gateway: 'MBBank', accountNumber: '0826055232', content: 'TRYVIBE TXSEPAY01', transferType: 'out', transferAmount: 1_250_000 },
+      { id: 1002, gateway: 'MBBank', accountNumber: '0000000000', content: 'TRYVIBE TXSEPAY01', transferType: 'out', transferAmount: 1_250_000 },
       validHeaders,
       'c-sp-out',
     );
@@ -1232,7 +1354,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
 
     // 5. Unmatched transfer returns 200 ORDER_NOT_FOUND
     const unmatchedRes = await service.handleSePayWebhook(
-      { id: 1003, gateway: 'MBBank', accountNumber: '0826055232', content: 'chuyen tien cafe 50k', transferType: 'in', transferAmount: 50_000 },
+      { id: 1003, gateway: 'MBBank', accountNumber: '0000000000', content: 'chuyen tien cafe 50k', transferType: 'in', transferAmount: 50_000 },
       validHeaders,
       'c-sp-unmatched',
     );
@@ -1240,7 +1362,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
 
     // 6. Underpayment -> logs AMOUNT_MISMATCH (signature_valid = TRUE) & returns 200 without settling
     const underpayRes = await service.handleSePayWebhook(
-      { id: 1004, gateway: 'MBBank', accountNumber: '0826055232', content: 'MBVCB.881.TRYVIBE TXSEPAY01.CT tu 999', transferType: 'in', transferAmount: 1_000_000 },
+      { id: 1004, gateway: 'MBBank', accountNumber: '0000000000', content: 'MBVCB.881.TRYVIBE TXSEPAY01.CT tu 999', transferType: 'in', transferAmount: 1_000_000 },
       validHeaders,
       'c-sp-under',
     );
@@ -1262,7 +1384,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
         id: 1005,
         gateway: 'MBBank',
         transactionDate: '2026-11-26 19:30:00',
-        accountNumber: '0826055232',
+        accountNumber: '0000000000',
         content: 'MBVCB.9999.TRYVIBE TXSEPAY01.CT tu 0123456',
         transferType: 'in',
         transferAmount: 1_260_000,
@@ -1287,7 +1409,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
       {
         id: 1005,
         gateway: 'MBBank',
-        accountNumber: '0826055232',
+        accountNumber: '0000000000',
         content: 'TRYVIBE TXSEPAY01',
         transferType: 'in',
         transferAmount: 1_260_000,
@@ -1305,10 +1427,50 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     expect(sepayRefund.providerRefundId).toMatch(/^SEPAY-REF-/);
     expect(sepayRefund.netRefundableVnd).toBe(1_000_000);
 
-    // 10. Status check on already paid order
+    // 10. Status check on already paid order includes full MB Bank / SePay metadata
     const paidStatus = await service.checkSePayOrderStatus('TX-SEPAY-01', 'c-sp-stat');
     expect(paidStatus.paid).toBe(true);
     expect(paidStatus.vietqrProvider).toBe('SEPAY');
+    expect(paidStatus.bankCode).toBe('MB');
+    expect(paidStatus.bankBin).toBe('970422');
+    expect(paidStatus.bankName).toContain('MB Bank');
+    expect(paidStatus.accountNo).toBe('0000000000');
+    expect(paidStatus.accountName).toBe('TRYVIBE ATELIER');
+    expect(paidStatus.transferContent).toBe('TRYVIBE TXSEPAY01');
+    expect(paidStatus.sepayQrImageUrl).toBe(
+      'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=1250000&des=TRYVIBE+TXSEPAY01&template=compact',
+    );
+    expect(paidStatus.qrDataUrl).toMatch(/^data:image\/(png|svg\+xml);base64,/);
+
+    // 10b. Webhook accepts x-sepay-apikey header and emits fallback realtime order:paid when order-rma returns non-OK
+    const fallbackCalls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const urlStr = String(url);
+      fallbackCalls.push(urlStr);
+      if (urlStr.includes('/internal/events/payment-succeeded')) {
+        return new Response('upstream unavailable', { status: 503 });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    });
+    const xApiKeyPaid = await service.handleSePayWebhook(
+      {
+        id: 1099,
+        gateway: 'MBBank',
+        accountNumber: '0000000000',
+        content: 'TRYVIBE TXSEPAYALIAS',
+        transferType: 'in',
+        transferAmount: 450_000,
+      },
+      { 'x-sepay-apikey': config.sepay.webhookApiKey },
+      'c-sp-xkey-rt',
+    );
+    expect(xApiKeyPaid).toMatchObject({ success: true, matched: true, processed: true, orderCode: 'TX-SEPAY-ALIAS' });
+    expect(fallbackCalls.some((u) => u.includes('/internal/realtime/order-event'))).toBe(true);
+    // Restore order-rma OK mock for simulator step below
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ data: { status: 'CONFIRMED' } }), { status: 200 }),
+    );
 
     // 11. Dev simulator settles a fresh pending order via real handleSePayWebhook
     await service.createPaymentIntent(
@@ -1422,17 +1584,17 @@ describe('SePayAdapter Helpers, Bank Directory & API Normalization', () => {
     expect(buildSePayTransferContent('TRYVIBE-001', 'TRYVIBE')).toBe('TRYVIBE001');
 
     const qrUrl = buildSePayQrImageUrl({
-      accountNo: '0826055232',
+      accountNo: '0000000000',
       bankCode: 'MB',
       amountVnd: 1_850_000,
       transferContent: 'TRYVIBE TX2026ABCD12',
       template: 'compact',
     });
     expect(qrUrl).toBe(
-      'https://qr.sepay.vn/img?acc=0826055232&bank=MB&amount=1850000&des=TRYVIBE+TX2026ABCD12&template=compact',
+      'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=1850000&des=TRYVIBE+TX2026ABCD12&template=compact',
     );
 
-    expect(maskAccountNumber('0826055232')).toBe('0888****9999');
+    expect(maskAccountNumber('0000000000')).toBe('0000****0000');
     expect(maskAccountNumber('123456')).toBe('12***56');
     expect(maskAccountNumber('1234')).toBe('****');
 
@@ -1519,7 +1681,7 @@ describe('SePayAdapter Helpers, Bank Directory & API Normalization', () => {
             {
               id: 777,
               gateway: 'TCB',
-              accountNumber: '0826055232',
+              accountNumber: '0000000000',
               transferAmount: 420_000,
               transferType: 'in',
               content: 'TRYVIBE TXV2FETCH',

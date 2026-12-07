@@ -10,14 +10,16 @@ import {
   type ProductSpuDto,
   type StorefrontBootstrapDto,
 } from '@atelier/contracts';
+import { useMotionState } from '@atelier/motion-kit';
 import { StorefrontChatDrawer } from '@/components/chat/StorefrontChatDrawer';
 import { QuickBagDrawer } from '@/features/drawer-bag/QuickBagDrawer';
-import { apiFetch } from '@/lib/api-client';
+import { apiFetch, getStoredSession, subscribeSession } from '@/lib/api-client';
 import {
-  FALLBACK_PRODUCTS,
-  PACKAGING_TIERS,
-  extractProductArray,
-} from '@/lib/catalog-data';
+  OPEN_STYLIST_CHAT_EVENT,
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import { extractProductArray } from '@/lib/catalog-data';
 import {
   emitCartUpdated,
   onOpenQuickBag,
@@ -37,26 +39,37 @@ const VirtualTryOnModal = dynamic(
   },
 );
 
-const FALLBACK_PACKAGING_OPTIONS: PackagingOptionDto[] = PACKAGING_TIERS.map(
-  (pkg, index) => ({
-    id: pkg.id,
-    code: pkg.id,
-    name: pkg.name,
-    description: pkg.description,
-    swatchHex: pkg.swatchHex,
-    priceVnd: pkg.priceVnd,
-    backAssetUrl: null,
-    frontAssetUrl: null,
-    isDefault: index === 0,
-    sortOrder: index + 1,
-  }),
+const FloatingTryOnPiP = dynamic(
+  () =>
+    import('@/features/virtual-tryon/FloatingTryOnPiP').then(
+      (m) => m.FloatingTryOnPiP,
+    ),
+  {
+    ssr: false,
+    loading: () => null,
+  },
 );
+
+const HIDE_CHAT_FAB_ROUTES = [
+  '/dang-nhap',
+  '/dang-ky',
+  '/quen-mat-khau',
+  '/dat-lai-mat-khau',
+  '/thanh-toan',
+] as const;
 
 export function StorefrontShellOverlays() {
   const pathname = usePathname();
-  const [products, setProducts] = useState<ProductSpuDto[]>(FALLBACK_PRODUCTS);
+  const hideChatFabOnRoute = Boolean(
+    pathname &&
+      HIDE_CHAT_FAB_ROUTES.some(
+        (route) => pathname === route || pathname.startsWith(`${route}/`),
+      ),
+  );
+  const { introActive } = useMotionState();
+  const [products, setProducts] = useState<ProductSpuDto[]>([]);
   const [packagingOptions, setPackagingOptions] = useState<PackagingOptionDto[]>(
-    FALLBACK_PACKAGING_OPTIONS,
+    [],
   );
   const [catalogLoaded, setCatalogLoaded] = useState(false);
 
@@ -104,6 +117,14 @@ export function StorefrontShellOverlays() {
   // Subscribe to global custom events from SiteHeader, PDP, OutfitStudio, etc.
   useEffect(() => {
     const offBag = onOpenQuickBag((detail) => {
+      if (!getStoredSession()?.accessToken) {
+        requireStorefrontAuthForService({
+          type: 'OPEN_CART_DRAWER',
+          returnPath: getCurrentReturnPath(),
+          createdAt: Date.now(),
+        });
+        return;
+      }
       setQuickProduct(detail.quickProduct ?? null);
       setTryOnOpen(false);
       setChatOpen(false);
@@ -111,6 +132,30 @@ export function StorefrontShellOverlays() {
     });
 
     const offTryOn = onOpenVirtualTryOn((opts) => {
+      if (!getStoredSession()?.accessToken) {
+        const primaryGarment =
+          opts.onePiece ?? opts.upper ?? opts.lower ?? opts.outerwear ?? null;
+        const lineCtx = opts.lineContext ?? null;
+        requireStorefrontAuthForService({
+          type: 'OPEN_TRYON',
+          productId: primaryGarment?.productId,
+          variantId: primaryGarment?.variantId,
+          skuId: primaryGarment?.skuId,
+          garmentImageUrl: primaryGarment?.imageUrl ?? undefined,
+          productTitle:
+            lineCtx?.productLineName || primaryGarment?.productName,
+          productLineId: lineCtx?.productLineId,
+          productLineSlug: lineCtx?.productLineSlug,
+          brandSlug: lineCtx?.brandSlug,
+          productLineName: lineCtx?.productLineName,
+          lineProductIds: lineCtx?.lineProductIds,
+          mode: 'MODAL',
+          tryOnOptions: opts as unknown as Record<string, unknown>,
+          returnPath: getCurrentReturnPath(),
+          createdAt: Date.now(),
+        });
+        return;
+      }
       setTryOnOpts({
         mode: opts.mode ?? TryOnMode.SINGLE,
         upper: opts.upper ?? null,
@@ -118,19 +163,46 @@ export function StorefrontShellOverlays() {
         onePiece: opts.onePiece ?? null,
         outerwear: opts.outerwear ?? null,
         accessory: opts.accessory ?? null,
+        lineContext: opts.lineContext ?? null,
       });
       setBagOpen(false);
       setChatOpen(false);
       setTryOnOpen(true);
     });
 
+    const handleOpenStylistChat = () => {
+      if (!getStoredSession()?.accessToken) {
+        requireStorefrontAuthForService({
+          type: 'OPEN_STYLIST_CHAT',
+          returnPath: getCurrentReturnPath(),
+          createdAt: Date.now(),
+        });
+        return;
+      }
+      setBagOpen(false);
+      setTryOnOpen(false);
+      setChatOpen(true);
+    };
+
+    const unsubSession = subscribeSession(() => {
+      if (!getStoredSession()?.accessToken) {
+        setBagOpen(false);
+        setTryOnOpen(false);
+        setChatOpen(false);
+      }
+    });
+
+    window.addEventListener(OPEN_STYLIST_CHAT_EVENT, handleOpenStylistChat);
+
     return () => {
       offBag();
       offTryOn();
+      unsubSession();
+      window.removeEventListener(OPEN_STYLIST_CHAT_EVENT, handleOpenStylistChat);
     };
   }, []);
 
-  // Silently hydrate live BFF products & packaging options without ever blocking FALLBACK_PRODUCTS
+  // Hydrate live BFF products & packaging options on demand when overlays open
   useEffect(() => {
     if (catalogLoaded || (!bagOpen && !tryOnOpen && !chatOpen)) return;
 
@@ -201,6 +273,7 @@ export function StorefrontShellOverlays() {
         }}
         quickProduct={quickProduct}
         packagingOptions={packagingOptions}
+        catalogProducts={products}
         onCartChange={handleCartChange}
       />
 
@@ -208,25 +281,64 @@ export function StorefrontShellOverlays() {
         <VirtualTryOnModal
           open={tryOnOpen}
           onClose={() => setTryOnOpen(false)}
+          onMinimizeToPip={() => setTryOnOpen(false)}
           initialMode={tryOnOpts.mode ?? TryOnMode.SINGLE}
           initialUpper={tryOnOpts.upper ?? null}
           initialLower={tryOnOpts.lower ?? null}
           initialOnePiece={tryOnOpts.onePiece ?? null}
           initialOuterwear={tryOnOpts.outerwear ?? null}
+          lineContext={tryOnOpts.lineContext ?? null}
           products={products}
           onAddedToBag={handleAddedFromTryOn}
         />
       ) : null}
 
+      <FloatingTryOnPiP
+        hidden={tryOnOpen || introActive || Boolean(pathname?.startsWith('/thu-do-ai'))}
+        onExpandToModal={(opts) => {
+          if (!getStoredSession()?.accessToken) {
+            requireStorefrontAuthForService({
+              type: 'OPEN_TRYON',
+              mode: 'MODAL',
+              tryOnOptions: opts as unknown as Record<string, unknown>,
+              returnPath: getCurrentReturnPath(),
+              createdAt: Date.now(),
+            });
+            return;
+          }
+          setTryOnOpts({
+            mode: opts.mode ?? TryOnMode.SINGLE,
+            upper: opts.upper ?? null,
+            lower: opts.lower ?? null,
+            onePiece: opts.onePiece ?? null,
+            outerwear: opts.outerwear ?? null,
+            accessory: opts.accessory ?? null,
+            lineContext: opts.lineContext ?? null,
+          });
+          setBagOpen(false);
+          setChatOpen(false);
+          setTryOnOpen(true);
+        }}
+      />
+
       <StorefrontChatDrawer
         open={chatOpen}
         onOpenChange={(nextOpen) => {
           if (nextOpen) {
+            if (!getStoredSession()?.accessToken) {
+              requireStorefrontAuthForService({
+                type: 'OPEN_STYLIST_CHAT',
+                returnPath: getCurrentReturnPath(),
+                createdAt: Date.now(),
+              });
+              return;
+            }
             setBagOpen(false);
           }
           setChatOpen(nextOpen);
         }}
-        hidden={tryOnOpen || cameraActive}
+        hidden={tryOnOpen || cameraActive || introActive}
+        hideTrigger={hideChatFabOnRoute}
         products={products}
       />
     </>

@@ -5,6 +5,8 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Post,
   Query,
@@ -15,8 +17,7 @@ import type { Request } from 'express';
 import {
   createApiResponse,
   type ApiResponse,
-  type SePayConfigStatusDTO,
-  type SePayOrderStatusDTO,
+  type PnlWaterfallResponse,
   type SePaySyncResultDTO,
 } from '@atelier/contracts';
 import {
@@ -24,17 +25,21 @@ import {
   getOrCreateTraceparent,
   type HeaderBag,
 } from '@atelier/observability';
-import { SERVICE_NAME } from '../config/env';
+import { assertInternalSecret } from '../common/internal-auth.util';
+import { PAYMENT_CONFIG_TOKEN, SERVICE_NAME, type PaymentPromoConfig } from '../config/env';
 import {
   PaymentsService,
   type AdminPaymentTransactionsListResult,
   type AdminPaymentWebhooksListResult,
   type DevSimulateWebhookResult,
   type PaymentOpsMetrics,
+  type PaymentPnlSourceResult,
   type PaymentReturnVerificationDTO,
   type PaymentTransactionView,
   type RichPaymentIntentResponseDTO,
   type RichRefundResponseDTO,
+  type RichSePayConfigStatusDTO,
+  type RichSePayOrderStatusDTO,
   type SePayWebhookResponseDTO,
   type SimulateSePayWebhookResult,
   type VnpayIpnResponseDTO,
@@ -61,9 +66,21 @@ function extractClientIp(headers: HeaderBag, req?: Request): string | null {
   );
 }
 
+const ADMIN_CALLER_ROLES = new Set([
+  'SUPER_ADMIN',
+  'ORDER_STAFF',
+  'WAREHOUSE_MANAGER',
+  'CATALOG_AI_OPERATOR',
+]);
+
 @Controller('v1')
 export class PaymentsController {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    @Optional()
+    @Inject(PAYMENT_CONFIG_TOKEN)
+    private readonly config?: PaymentPromoConfig,
+  ) {}
 
   @Post('payments/intents')
   async createIntent(
@@ -71,6 +88,7 @@ export class PaymentsController {
     @Headers() headers: HeaderBag,
     @Req() req: Request,
   ): Promise<ApiResponse<RichPaymentIntentResponseDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const idempotencyKey = readSingleHeader(headers, 'idempotency-key');
     const clientIp = extractClientIp(headers, req);
@@ -185,13 +203,31 @@ export class PaymentsController {
   async getSePayOrderStatus(
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<SePayOrderStatusDTO>> {
+  ): Promise<ApiResponse<RichSePayOrderStatusDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
+    const callerUserId = readSingleHeader(headers, 'x-user-id');
+    const callerEmail = readSingleHeader(headers, 'x-user-email');
+    const portalScope = readSingleHeader(headers, 'x-portal-scope')?.toUpperCase() ?? null;
+    const rawRoles =
+      readSingleHeader(headers, 'x-actor-roles') ?? readSingleHeader(headers, 'x-user-role') ?? '';
+    const roles = rawRoles
+      .split(',')
+      .map((r) => r.trim().toUpperCase())
+      .filter(Boolean);
+    const isAdmin =
+      portalScope !== 'STOREFRONT' && roles.some((role) => ADMIN_CALLER_ROLES.has(role));
+
     const data = await this.paymentsService.checkSePayOrderStatus(
       orderCode,
       correlationId,
       traceparent,
+      {
+        userId: callerUserId,
+        userEmail: callerEmail,
+        isAdmin,
+      },
     );
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -215,7 +251,8 @@ export class PaymentsController {
   @Get('payments/sepay/config')
   async getSePayConfig(
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<SePayConfigStatusDTO>> {
+  ): Promise<ApiResponse<RichSePayConfigStatusDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.paymentsService.getSePayConfigStatus();
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
@@ -226,6 +263,7 @@ export class PaymentsController {
   async syncSePayTransactions(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<SePaySyncResultDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.paymentsService.syncPendingSePayTransactions(
@@ -381,6 +419,7 @@ export class PaymentsController {
     @Headers() headers: HeaderBag,
     @Req() req: Request,
   ): Promise<ApiResponse<RichRefundResponseDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const idempotencyKey = readSingleHeader(headers, 'idempotency-key');
     const clientIp = extractClientIp(headers, req);
@@ -392,8 +431,36 @@ export class PaymentsController {
   async getOpsMetrics(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PaymentOpsMetrics>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.paymentsService.getOpsMetrics();
+    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Get('payments/reports/pnl-source')
+  async getPnlSource(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<PaymentPnlSourceResult>> {
+    assertInternalSecret(headers, this.config);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.paymentsService.getPaymentPnlSource(query);
+    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  }
+
+  @Get('payments/reports/pnl-waterfall')
+  async getPnlWaterfall(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<PnlWaterfallResponse>> {
+    assertInternalSecret(headers, this.config);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const traceparent = getOrCreateTraceparent(headers);
+    const data = await this.paymentsService.getPnlWaterfallReport(
+      query,
+      correlationId,
+      traceparent,
+    );
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
@@ -402,6 +469,7 @@ export class PaymentsController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AdminPaymentTransactionsListResult>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.paymentsService.listAdminTransactions(query);
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
@@ -412,6 +480,7 @@ export class PaymentsController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AdminPaymentWebhooksListResult>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.paymentsService.listWebhookLogs(query);
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
@@ -422,6 +491,7 @@ export class PaymentsController {
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PaymentTransactionView[]>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.paymentsService.getTransactionsByOrderCode(orderCode);
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });

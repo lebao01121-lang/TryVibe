@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Headers,
   HttpCode,
@@ -36,6 +37,8 @@ import {
 } from '../config/env';
 import {
   MediaService,
+  type DeleteAssetResult,
+  type GeneratePromoPosterResult,
   type ListMediaResult,
   type MediaActorContext,
   type PresignResult,
@@ -66,10 +69,32 @@ function readSingleHeader(headers: HeaderBag, name: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function extractActorContext(headers: HeaderBag): MediaActorContext {
+export function extractActorContext(
+  headers: HeaderBag,
+  expectedInternalSecret?: string,
+): MediaActorContext {
   const correlationId = getOrCreateCorrelationId(headers);
   const rawUserId = readSingleHeader(headers, 'x-user-id');
   const rawSupplierId = readSingleHeader(headers, 'x-supplier-id');
+  const rawRoles =
+    readSingleHeader(headers, 'x-actor-roles') ??
+    readSingleHeader(headers, 'x-user-role') ??
+    '';
+  const roles = rawRoles
+    .split(',')
+    .map((r) => r.trim().toUpperCase())
+    .filter((r) => r.length > 0);
+  const isSuperAdmin = roles.includes('SUPER_ADMIN');
+  const rawMfa = readSingleHeader(headers, 'x-mfa-verified');
+  const mfaHeaderProvided = rawMfa !== null;
+  const mfaVerified =
+    rawMfa !== null && (rawMfa.toLowerCase() === 'true' || rawMfa === '1');
+  const providedSecret = readSingleHeader(headers, 'x-internal-secret');
+  const hasInternalSecret = Boolean(
+    expectedInternalSecret &&
+      providedSecret &&
+      timingSafeSecretEquals(providedSecret, expectedInternalSecret),
+  );
 
   const userId = rawUserId && UUID_REGEX.test(rawUserId) ? rawUserId : null;
 
@@ -89,7 +114,18 @@ function extractActorContext(headers: HeaderBag): MediaActorContext {
     correlationId,
     userId,
     supplierId,
+    roles,
+    isSuperAdmin,
+    mfaVerified,
+    mfaHeaderProvided,
+    hasInternalSecret,
   };
+}
+
+function parseForceFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v === 'true' || v === '1' || v === 'yes';
 }
 
 function parseOptionalNumber(raw: unknown): number | undefined {
@@ -151,13 +187,21 @@ function decodeBase64Upload(rawBase64: string): { buffer: Buffer; dataUriMimeTyp
   };
 }
 
-function timingSafeSecretEquals(provided: string, expected: string): boolean {
-  const bufA = Buffer.from(provided, 'utf8');
-  const bufB = Buffer.from(expected, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
+export function timingSafeSecretEquals(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function assertTimingSafeInternalSecret(headers: HeaderBag, expected: string): void {
+  const provided = readSingleHeader(headers, 'x-internal-secret');
+  if (!provided || !expected || !timingSafeSecretEquals(provided, expected)) {
+    throw new MediaApiException(
+      HttpStatus.FORBIDDEN,
+      ErrorCode.FORBIDDEN,
+      'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret). / Invalid or missing x-internal-secret header.',
+    );
   }
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 @Controller('v1/media')
@@ -168,15 +212,7 @@ export class MediaController {
   ) {}
 
   private assertInternalSecret(headers: HeaderBag): void {
-    const provided = readSingleHeader(headers, 'x-internal-secret');
-    const expected = this.config.internalServiceSecret;
-    if (!provided || !expected || !timingSafeSecretEquals(provided, expected)) {
-      throw new MediaApiException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret). / Invalid or missing x-internal-secret header.',
-      );
-    }
+    assertTimingSafeInternalSecret(headers, this.config.internalServiceSecret);
   }
 
   @Get('internal/spatial-map')
@@ -199,6 +235,14 @@ export class MediaController {
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RegisterSeedAssetsResult>> {
     this.assertInternalSecret(headers);
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    if (!isTestEnv) {
+      throw new ForbiddenException({
+        code: ErrorCode.FORBIDDEN,
+        message:
+          'Internal seed asset registration endpoint is disabled outside test environments.',
+      });
+    }
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.mediaService.registerSeedAssets(body);
     return createApiResponse(data, {
@@ -212,7 +256,8 @@ export class MediaController {
     @Body() body: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PresignResult>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const data = await this.mediaService.presignUpload(body, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
@@ -235,7 +280,8 @@ export class MediaController {
     @Body() body: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<MediaAssetDto>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const payload = body && typeof body === 'object' ? body : {};
 
     const multipartFile =
@@ -446,6 +492,7 @@ export class MediaController {
 
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', stored.contentType);
     res.setHeader('Content-Length', String(stored.buffer.length));
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -497,13 +544,32 @@ export class MediaController {
     });
   }
 
+  @Post('promo-poster')
+  @HttpCode(HttpStatus.CREATED)
+  async generatePromoPoster(
+    @Body() body: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<GeneratePromoPosterResult>> {
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
+    const data = await this.mediaService.generatePromoPoster(body, actor);
+    return createApiResponse(data, {
+      correlationId: actor.correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
   @Delete(':assetId')
   async deleteAsset(
     @Param('assetId') assetId: string,
+    @Query('force') forceRaw: string | undefined,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<{ deleted: true; assetId: string }>> {
-    const actor = extractActorContext(headers);
-    const data = await this.mediaService.deleteAsset(assetId, actor);
+  ): Promise<ApiResponse<DeleteAssetResult>> {
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
+    const data = await this.mediaService.deleteAsset(assetId, actor, {
+      force: parseForceFlag(forceRaw),
+    });
     return createApiResponse(data, {
       correlationId: actor.correlationId,
       service: SERVICE_NAME,
@@ -517,7 +583,8 @@ export class MediaController {
     @Body() body: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<MediaAssetDto>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const data = await this.mediaService.finalizeAsset(assetId, body, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
@@ -531,7 +598,8 @@ export class MediaController {
     @Body() body: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<UpdateSpatialMetadataResult>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const data = await this.mediaService.updateSpatialMetadata(assetId, body, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,

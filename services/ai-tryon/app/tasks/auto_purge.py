@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -11,6 +12,10 @@ from sqlalchemy import or_, select
 from app.cache_quota.quota import TryOnCacheQuota
 from app.db.database import TryOnDatabase
 from app.db.models import TempUserImage, TryOnJob, TryOnResult, TryOnSession, utcnow
+from app.security.vton_security_shield import (
+    DEFAULT_RETENTION_SECONDS,
+    StrictAutoPurge15Min,
+)
 from app.storage.minio_client import MinioStorageClient
 
 logger = logging.getLogger("atelier.ai_tryon.auto_purge")
@@ -81,14 +86,22 @@ class TryOnAutoPurgeTask:
         cache_quota: TryOnCacheQuota | None = None,
         private_bucket: str = "atelier-private-tryon",
         ttl_minutes: int = 15,
+        retention_seconds: int | None = None,
         interval_seconds: int = 60,
+        gradio_temp_dir: str | Path | None = None,
     ) -> None:
         self.db = db
         self.minio = minio
         self.cache_quota = cache_quota
         self.private_bucket = private_bucket
-        self.ttl_minutes = ttl_minutes
+        self.retention_seconds = (
+            max(60, int(retention_seconds))
+            if retention_seconds is not None
+            else max(60, int(ttl_minutes) * 60)
+        )
+        self.ttl_minutes = max(1, self.retention_seconds // 60)
         self.interval_seconds = interval_seconds
+        self.gradio_temp_dir = Path(gradio_temp_dir) if gradio_temp_dir else None
 
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -102,7 +115,7 @@ class TryOnAutoPurgeTask:
     ) -> PurgeReport:
         actual_now = utcnow()
         effective_now = _parse_iso_utc(force_before_iso) or actual_now
-        cutoff_utc = effective_now - timedelta(minutes=self.ttl_minutes)
+        cutoff_utc = effective_now - timedelta(seconds=self.retention_seconds)
         report = PurgeReport(
             cutoff_utc=effective_now,
             ttl_minutes=self.ttl_minutes,
@@ -288,23 +301,31 @@ class TryOnAutoPurgeTask:
                 if deleted:
                     report.deleted_keys.append(obj_key)
 
-            # Sweep orphaned files older than cutoff ONLY when not scoped to a single session_id
+            # Sweep orphaned files older than retention_seconds via Shield 5 (`StrictAutoPurge15Min`)
             if not session_id:
                 try:
-                    all_objects = await self.minio.list_objects()
-                    for obj in all_objects:
-                        obj_key = str(obj.get("key") or "")
-                        last_mod = obj.get("last_modified")
-                        if (
-                            obj_key
-                            and obj_key not in report.deleted_keys
-                            and isinstance(last_mod, datetime)
-                            and last_mod < cutoff_utc
-                        ):
-                            if await self.minio.delete_object(key=obj_key):
-                                report.deleted_keys.append(obj_key)
+                    purged_orphans = await StrictAutoPurge15Min.purge_expired_private_tryon_objects(
+                        self.minio,
+                        self.private_bucket,
+                        retention_seconds=self.retention_seconds,
+                        now=effective_now,
+                    )
+                    for obj_key in purged_orphans:
+                        if obj_key not in report.deleted_keys:
+                            report.deleted_keys.append(obj_key)
                 except Exception as exc:
                     report.errors.append(f"minio: {exc.__class__.__name__}")
+
+        # 3. Sweep stale Gradio temporary files on D: drive (> 5 min old) via Shield 5
+        if not session_id and self.gradio_temp_dir is not None:
+            try:
+                await asyncio.to_thread(
+                    StrictAutoPurge15Min.cleanup_gradio_temp_dir,
+                    self.gradio_temp_dir,
+                    max_age_seconds=300.0,
+                )
+            except Exception as exc:
+                report.errors.append(f"gradio_tmp: {exc.__class__.__name__}")
 
         self.last_report = report
         return report
@@ -433,9 +454,12 @@ class TryOnAutoPurgeTask:
     def status_summary(self) -> dict[str, Any]:
         return {
             "enabled": self._task is not None and not self._task.done(),
+            "shield": "StrictAutoPurge15Min",
             "targetBucket": self.private_bucket,
             "targetDatabase": "tryon_db",
             "ttlMinutes": self.ttl_minutes,
+            "retentionSeconds": self.retention_seconds,
             "intervalSeconds": self.interval_seconds,
+            "gradioTempDir": str(self.gradio_temp_dir) if self.gradio_temp_dir else None,
             "lastRun": self.last_report.as_dict() if self.last_report else None,
         }

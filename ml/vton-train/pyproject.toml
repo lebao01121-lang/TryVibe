@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=69.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tryvibe-vton-train"
+version = "1.0.0"
+description = "100% Self-Hosted, Zero-PII Virtual Try-On training & evaluation suite for TryVibe Fashion Atelier (SegFormer-B0 4GB local trainer + CatVTON Self-Attention LoRA for Colab/Kaggle T4 & RTX 4090)."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+authors = [
+  { name = "TryVibe Fashion Atelier AI Engineering" }
+]
+
+# Isolated GPU training environment.
+# NEVER install heavy CUDA torch into services/ai-tryon/.venv on the laptop backend!
+# Install either inside a dedicated D:\github\TryVibe\.project-data\vton-train\.venv
+# (for local RTX 3050 Ti 4GB SegFormer-B0 training) or on Google Colab / Kaggle T4 16GB.
+dependencies = [
+  "torch>=2.4.0",
+  "torchvision>=0.19.0",
+  "diffusers>=0.30.0",
+  "transformers>=4.44.0",
+  "peft>=0.12.0",
+  "accelerate>=0.33.0",
+  "safetensors>=0.4.5",
+  "pillow>=10.4.0",
+  "opencv-python-headless>=4.10.0",
+  "numpy>=1.26.0,<3.0.0",
+  "scipy>=1.13.0",
+  "onnx>=1.16.0",
+  "onnxruntime>=1.19.0",
+  "lpips>=0.1.4",
+  "scikit-image>=0.24.0",
+  "tqdm>=4.66.0",
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.30.0",
+]
+
+[project.optional-dependencies]
+# Optional 8-bit AdamW optimizer (saves ~2.2 GB VRAM on T4 16GB / RTX 4090 24GB)
+bnb = [
+  "bitsandbytes>=0.43.0",
+]
+cuda-onnx = [
+  "onnxruntime-gpu>=1.19.0",
+]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.7.0",
+]
+
+[project.scripts]
+tryvibe-vton-prepare = "prepare_tryvibe_vton_dataset:main"
+tryvibe-vton-train-segformer = "train_segformer_local_4gb:main"
+tryvibe-vton-train-catvton = "train_catvton_lora:main"
+tryvibe-vton-eval = "evaluate_vton_metrics:main"
+tryvibe-vton-pii-guard = "zero_pii_guard:main"
+
+[tool.setuptools]
+py-modules = [
+  "zero_pii_guard",
+  "prepare_tryvibe_vton_dataset",
+  "train_segformer_local_4gb",
+  "train_catvton_lora",
+  "evaluate_vton_metrics",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

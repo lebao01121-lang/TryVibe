@@ -17,7 +17,10 @@ import {
   getAdminSession,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { usePagination } from '@/hooks/usePagination';
+import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import { EInvoiceFinancePanel } from './finance/EInvoiceFinancePanel';
 
 export interface PaymentLedgerNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -34,7 +37,7 @@ export interface PaymentLedgerTabProps {
   onRefreshOverview?: () => void;
 }
 
-type PaymentSubTab = 'TRANSACTIONS' | 'WEBHOOKS';
+type PaymentSubTab = 'TRANSACTIONS' | 'WEBHOOKS' | 'EINVOICE_RECEIPTS';
 type MethodFilter = 'ALL' | 'VIETQR' | 'VNPAY' | 'MOMO' | 'COD';
 type StatusFilter =
   | 'ALL'
@@ -94,6 +97,153 @@ interface PaginationMeta {
   totalPages: number;
 }
 
+type ExtendedSePayConfigStatus = SePayConfigStatusDTO & {
+  accountNo?: string | null;
+  webhookConfigured?: boolean;
+  sampleQrImageUrl?: string | null;
+};
+
+function formatAdminSePayBankHeader(config: ExtendedSePayConfigStatus): {
+  shortName: string;
+  subtitle: string | null;
+  displayLabel: string;
+  displayAccountNo: string;
+  copyableAccountNo: string | null;
+  sampleQrUrl: string | null;
+} {
+  const rawName = (config.bankName || 'MB Bank').trim();
+  const bankCode = (config.bankCode || 'MB').trim().toUpperCase();
+  const bankBin = (config.bankBin || '970422').trim();
+  const parenMatch = /^([^(]+?)\s*\(([^)]+)\)\s*$/.exec(rawName);
+  const shortName = parenMatch?.[1]?.trim() || rawName;
+  const rawParen = parenMatch?.[2]?.trim() || null;
+  const subtitle =
+    rawParen &&
+    rawParen.toUpperCase() !== bankCode &&
+    !rawParen.includes(bankBin)
+      ? rawParen
+      : null;
+
+  const displayLabel = `${shortName} (${bankCode} · ${bankBin})`;
+  const unmaskedAccountNo =
+    typeof config.accountNo === 'string' && config.accountNo.trim().length > 0
+      ? config.accountNo.trim()
+      : null;
+  const displayAccountNo = unmaskedAccountNo || config.accountNoMasked || '—';
+
+  const explicitSample =
+    typeof config.sampleQrImageUrl === 'string' && config.sampleQrImageUrl.trim().length > 0
+      ? config.sampleQrImageUrl.trim()
+      : null;
+
+  let sampleQrUrl = explicitSample;
+  if (!sampleQrUrl && unmaskedAccountNo && bankCode) {
+    const qs = new URLSearchParams({
+      acc: unmaskedAccountNo,
+      bank: bankCode,
+      amount: '10000',
+      des: `${(config.orderPrefix || 'TRYVIBE').trim()} TEST001`,
+      template: (config.qrTemplate || 'compact').trim(),
+    });
+    sampleQrUrl = `https://qr.sepay.vn/img?${qs.toString()}`;
+  }
+
+  return {
+    shortName,
+    subtitle,
+    displayLabel,
+    displayAccountNo,
+    copyableAccountNo: unmaskedAccountNo,
+    sampleQrUrl,
+  };
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function RefundHistoryMiniList({
+  refunds,
+  subCardCls,
+  mutedCls,
+}: {
+  refunds: readonly RefundRecordItem[];
+  subCardCls: string;
+  mutedCls: string;
+}) {
+  const refundPagination = usePagination(refunds, {
+    defaultPageSize: 10,
+    pageSizeOptions: [5, 10, 20, 50],
+  });
+
+  return (
+    <div className={`mt-2 overflow-hidden rounded-xl border text-[11px] ${subCardCls}`}>
+      <div className="space-y-1.5 p-2.5">
+        {refundPagination.paginatedItems.map((rf) => {
+          const reasonText = rf.reason || 'Hoàn tiền vận hành';
+          return (
+            <div
+              key={rf.id}
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-1 last:border-b-0 last:pb-0"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="whitespace-nowrap font-mono font-semibold tabular-nums">
+                  -{FORMAT_VND(rf.amountVnd)}
+                </span>
+                <span
+                  title={reasonText}
+                  className={`max-w-[220px] truncate ${mutedCls}`}
+                >
+                  · {reasonText}
+                </span>
+              </div>
+              <span className="whitespace-nowrap font-mono text-[10px] tabular-nums">
+                {formatDateTime(rf.createdAt)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {refunds.length > 5 ? (
+        <PaginationBar
+          page={refundPagination.page}
+          pageSize={refundPagination.pageSize}
+          totalItems={refundPagination.totalItems}
+          onPageChange={refundPagination.setPage}
+          onPageSizeChange={refundPagination.setPageSize}
+          pageSizeOptions={refundPagination.pageSizeOptions}
+          itemLabel="lần hoàn tiền"
+          compact
+        />
+      ) : null}
+    </div>
+  );
+}
+
 const FORMAT_VND = (amount: number): string =>
   `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
 
@@ -118,13 +268,16 @@ function extractPaged<T>(
   fallbackLimit: number,
 ): { items: T[]; pagination: PaginationMeta } {
   if (Array.isArray(data)) {
+    const totalPages = Math.max(1, Math.ceil(data.length / fallbackLimit));
+    const safePage = Math.min(Math.max(1, fallbackPage), totalPages);
+    const start = (safePage - 1) * fallbackLimit;
     return {
-      items: data as T[],
+      items: (data as T[]).slice(start, start + fallbackLimit),
       pagination: {
-        page: fallbackPage,
+        page: safePage,
         limit: fallbackLimit,
         total: data.length,
-        totalPages: Math.max(1, Math.ceil(data.length / fallbackLimit)),
+        totalPages,
       },
     };
   }
@@ -313,6 +466,16 @@ export function PaymentLedgerTab({
       hasAnyPermission(roles, [Permission.ORDER_REFUND_APPROVE]),
     [roles],
   );
+  const canReadEInvoice = useMemo(
+    () =>
+      roles.includes(Role.SUPER_ADMIN) ||
+      hasAnyPermission(roles, [
+        Permission.EINVOICE_READ,
+        Permission.EINVOICE_MANAGE,
+      ]),
+    [roles],
+  );
+  const [einvoiceRefreshKey, setEinvoiceRefreshKey] = useState(0);
 
   const notify = useCallback(
     (payload: PaymentLedgerNotifyPayload) => {
@@ -340,6 +503,7 @@ export function PaymentLedgerTab({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [orderSearch, setOrderSearch] = useState('');
   const [txPage, setTxPage] = useState(1);
+  const [txLimit, setTxLimit] = useState(20);
   const [expandedTxId, setExpandedTxId] = useState<string | null>(null);
 
   // Webhooks state
@@ -358,11 +522,14 @@ export function PaymentLedgerTab({
   );
   const [whOrderSearch, setWhOrderSearch] = useState('');
   const [whPage, setWhPage] = useState(1);
+  const [whLimit, setWhLimit] = useState(20);
   const [inspectedWebhook, setInspectedWebhook] =
     useState<WebhookLogRecord | null>(null);
 
   // SePay Auto-Reconciliation state
-  const [sepayConfig, setSepayConfig] = useState<SePayConfigStatusDTO | null>(null);
+  const [sepayConfig, setSepayConfig] = useState<ExtendedSePayConfigStatus | null>(
+    null,
+  );
   const [sepayConfigLoading, setSepayConfigLoading] = useState(true);
   const [sepayConfigError, setSepayConfigError] = useState<string | null>(null);
   const [sepaySyncing, setSepaySyncing] = useState(false);
@@ -370,8 +537,9 @@ export function PaymentLedgerTab({
     null,
   );
   const [sepayCopiedKey, setSepayCopiedKey] = useState<
-    'webhookUrl' | 'authHeader' | null
+    'webhookUrl' | 'authHeader' | 'accountNo' | 'sampleQrUrl' | null
   >(null);
+  const [sepayQrPreviewFailed, setSepayQrPreviewFailed] = useState(false);
 
   // Refund Modal state
   const [refundTarget, setRefundTarget] =
@@ -389,7 +557,7 @@ export function PaymentLedgerTab({
     setTxError(null);
     const params = new URLSearchParams();
     params.set('page', String(txPage));
-    params.set('limit', '20');
+    params.set('limit', String(txLimit));
     if (methodFilter !== 'ALL') {
       params.set('method', methodFilter);
       params.set('provider', methodFilter);
@@ -408,10 +576,13 @@ export function PaymentLedgerTab({
         res.data,
         ['items', 'transactions', 'list'],
         txPage,
-        20,
+        txLimit,
       );
       setTransactions(items.map(normalizeTransaction));
       setTxPagination(pagination);
+      if (txPage > pagination.totalPages && pagination.totalPages >= 1) {
+        setTxPage(pagination.totalPages);
+      }
     } else {
       setTxError(
         res.error?.message ||
@@ -419,14 +590,14 @@ export function PaymentLedgerTab({
       );
     }
     setTxLoading(false);
-  }, [methodFilter, statusFilter, orderSearch, txPage]);
+  }, [methodFilter, statusFilter, orderSearch, txPage, txLimit]);
 
   const loadWebhooks = useCallback(async () => {
     setWhLoading(true);
     setWhError(null);
     const params = new URLSearchParams();
     params.set('page', String(whPage));
-    params.set('limit', '20');
+    params.set('limit', String(whLimit));
     if (whProvider !== 'ALL') params.set('provider', whProvider);
     if (whSigFilter !== 'ALL') params.set('signatureValid', whSigFilter);
     if (whOrderSearch.trim()) params.set('orderCode', whOrderSearch.trim());
@@ -439,10 +610,13 @@ export function PaymentLedgerTab({
         res.data,
         ['items', 'webhooks', 'logs', 'list'],
         whPage,
-        20,
+        whLimit,
       );
       setWebhooks(items.map(normalizeWebhook));
       setWhPagination(pagination);
+      if (whPage > pagination.totalPages && pagination.totalPages >= 1) {
+        setWhPage(pagination.totalPages);
+      }
     } else {
       setWhError(
         res.error?.message ||
@@ -450,16 +624,17 @@ export function PaymentLedgerTab({
       );
     }
     setWhLoading(false);
-  }, [whProvider, whSigFilter, whOrderSearch, whPage]);
+  }, [whProvider, whSigFilter, whOrderSearch, whPage, whLimit]);
 
   const loadSePayConfig = useCallback(async () => {
     setSepayConfigLoading(true);
     setSepayConfigError(null);
-    const res = await adminFetch<SePayConfigStatusDTO>(
+    const res = await adminFetch<ExtendedSePayConfigStatus>(
       '/api/v1/admin/payments/sepay/config',
     );
     if (res.ok && res.data) {
       setSepayConfig(res.data);
+      setSepayQrPreviewFailed(false);
     } else {
       setSepayConfigError(
         res.error?.message ||
@@ -470,19 +645,27 @@ export function PaymentLedgerTab({
   }, []);
 
   const handleCopySePayText = useCallback(
-    async (key: 'webhookUrl' | 'authHeader', text: string) => {
+    async (
+      key: 'webhookUrl' | 'authHeader' | 'accountNo' | 'sampleQrUrl',
+      text: string,
+      label?: string,
+    ) => {
       if (!text) return;
-      try {
-        await navigator.clipboard.writeText(text);
-        setSepayCopiedKey(key);
-        window.setTimeout(() => {
-          setSepayCopiedKey((prev) => (prev === key ? null : prev));
-        }, 2000);
-      } catch {
-        // Ignore clipboard errors
+      const ok = await copyTextWithFallback(text);
+      if (!ok) return;
+      setSepayCopiedKey(key);
+      if (label) {
+        notify({
+          kind: 'info',
+          title: 'ĐÃ SAO CHÉP SEPAY',
+          message: `Đã sao chép ${label}.`,
+        });
       }
+      window.setTimeout(() => {
+        setSepayCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
     },
-    [],
+    [notify],
   );
 
   const handleSyncSePay = useCallback(async () => {
@@ -689,10 +872,10 @@ export function PaymentLedgerTab({
               Sổ Cái Thanh toán, Hoàn tiền &amp; Đối soát Webhook
             </h2>
             <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Theo dõi giao dịch VietQR (SePay / PayOS) / VNPay / MoMo / COD, thực hiện
+              Theo dõi giao dịch SePay Auto-VietQR (MB Bank) / VNPay / MoMo / COD, thực hiện
               hoàn tiền một phần hoặc toàn phần trong hạn mức{' '}
-              <code>netRefundableVnd</code> và kiểm định xác thực Webhook (HMAC-SHA256 &amp;
-              SePay API Key) bảng <code>processed_webhooks</code>.
+              <code>netRefundableVnd</code> và kiểm định xác thực Webhook (SePay API Key &amp;
+              HMAC-SHA256) bảng <code>processed_webhooks</code>.
             </p>
           </div>
 
@@ -703,8 +886,10 @@ export function PaymentLedgerTab({
                 void loadSePayConfig();
                 if (subTab === 'TRANSACTIONS') {
                   void loadTransactions();
-                } else {
+                } else if (subTab === 'WEBHOOKS') {
                   void loadWebhooks();
+                } else {
+                  setEinvoiceRefreshKey((k) => k + 1);
                 }
               }}
               className={`rounded-full px-4 py-2 text-xs font-medium uppercase tracking-[0.14em] ${
@@ -752,6 +937,24 @@ export function PaymentLedgerTab({
           >
             Nhật ký Đối soát Webhook · HMAC &amp; SePay (processed_webhooks)
           </button>
+          {canReadEInvoice ? (
+            <button
+              type="button"
+              data-testid="payment-subtab-einvoice"
+              onClick={() => setSubTab('EINVOICE_RECEIPTS')}
+              className={`rounded-full px-4 py-2 text-xs font-medium transition-colors ${
+                subTab === 'EINVOICE_RECEIPTS'
+                  ? darkMode
+                    ? 'bg-[#EBCF8F] text-[#1C1410]'
+                    : 'bg-[#1C1410] text-[#EBCF8F]'
+                  : darkMode
+                    ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
+                    : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
+              }`}
+            >
+              Biên lai &amp; Hóa đơn Điện tử (TT 78)
+            </button>
+          ) : null}
         </div>
 
         {/* KPI Cards */}
@@ -840,7 +1043,8 @@ export function PaymentLedgerTab({
         </div>
       </section>
 
-      {/* SePay Auto-Reconciliation Panel */}
+      {/* SePay Auto-Reconciliation Panel (visible on Transactions & Webhooks) */}
+      {subTab !== 'EINVOICE_RECEIPTS' ? (
       <section
         data-testid="admin-sepay-panel"
         className={`rounded-3xl border p-6 ${cardCls}`}
@@ -905,13 +1109,15 @@ export function PaymentLedgerTab({
             data-testid="admin-sepay-sync-btn"
             disabled={sepaySyncing || sepayConfigLoading}
             onClick={() => void handleSyncSePay()}
-            className={`rounded-full px-4 py-2 text-xs font-semibold uppercase tracking-[0.14em] transition-opacity disabled:opacity-50 ${
+            className={`shrink-0 whitespace-nowrap rounded-full px-4 py-2 text-xs font-semibold uppercase tracking-[0.14em] transition-opacity disabled:opacity-50 ${
               darkMode
                 ? 'bg-[#EBCF8F] text-[#1C1410] hover:opacity-90'
                 : 'bg-[#1C1410] text-[#EBCF8F] hover:opacity-90'
             }`}
           >
-            {sepaySyncing ? 'Đang đồng bộ SePay...' : 'Đồng bộ giao dịch SePay'}
+            {sepaySyncing
+              ? 'Đang đối soát SePay...'
+              : 'Đối soát giao dịch SePay ngay'}
           </button>
         </div>
 
@@ -923,189 +1129,345 @@ export function PaymentLedgerTab({
           <div className={`mt-4 text-xs ${mutedCls}`}>
             Đang tải trạng thái tích hợp SePay...
           </div>
-        ) : sepayConfig ? (
-          <>
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                  Tài khoản nhận VietQR
-                </p>
-                <p className="mt-1 font-medium">
-                  {sepayConfig.bankName} ({sepayConfig.bankCode})
-                </p>
-                <p className="mt-0.5 font-mono text-[11px] font-semibold">
-                  {sepayConfig.accountNoMasked}
-                </p>
-                <p className={`mt-0.5 truncate text-[11px] uppercase ${secondaryCls}`}>
-                  {sepayConfig.accountName}
-                </p>
-              </div>
+        ) : sepayConfig ? (() => {
+          const bankMeta = formatAdminSePayBankHeader(sepayConfig);
+          const webhookReady = Boolean(
+            sepayConfig.webhookConfigured ?? sepayConfig.webhookApiKeyConfigured,
+          );
+          const apiTokenReady = Boolean(sepayConfig.apiTokenConfigured);
+          const autoPollReady = Boolean(sepayConfig.autoPollEnabled);
+          const readyBadgeCls = (ok: boolean): string =>
+            ok
+              ? darkMode
+                ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
+                : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
+              : darkMode
+                ? 'border-amber-500/40 bg-amber-950/45 text-amber-300'
+                : 'border-[#D9822B]/40 bg-[#FFF6E5] text-[#9A5B13]';
 
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                  Khóa xác thực SePay
-                </p>
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                      sepayConfig.apiTokenConfigured
-                        ? darkMode
-                          ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-                          : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
-                        : darkMode
-                          ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#B4A391]'
-                          : 'border-[#B08A4A]/30 bg-white text-[#7A6A5B]'
-                    }`}
-                  >
-                    API Token: {sepayConfig.apiTokenConfigured ? 'ON' : 'OFF'}
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                      sepayConfig.webhookApiKeyConfigured
-                        ? darkMode
-                          ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-                          : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
-                        : darkMode
-                          ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#B4A391]'
-                          : 'border-[#B08A4A]/30 bg-white text-[#7A6A5B]'
-                    }`}
-                  >
-                    Webhook Key: {sepayConfig.webhookApiKeyConfigured ? 'ON' : 'OFF'}
-                  </span>
-                </div>
-                <p className={`mt-1.5 text-[11px] ${secondaryCls}`}>
-                  Tiền tố nội dung: <code>{sepayConfig.orderPrefix}</code>
-                </p>
-              </div>
-
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                  Auto-Poll &amp; Hàng chờ
-                </p>
-                <p className="mt-1 font-mono text-sm font-semibold">
-                  {sepayConfig.autoPollEnabled
-                    ? `Bật · mỗi ${Math.round(sepayConfig.pollIntervalMs / 1000)}s`
-                    : 'Đang tắt'}
-                </p>
-                <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-                  Đơn VietQR đang chờ:{' '}
-                  <strong className="font-mono">{sepayConfig.pendingVietQrCount}</strong>
-                </p>
-              </div>
-
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                  Đồng bộ gần nhất
-                </p>
-                <p className="mt-1 font-mono text-[11px] font-semibold">
-                  {formatDateTime(sepayConfig.lastPollAt)}
-                </p>
-                {sepayConfig.lastPollError ? (
-                  <p className="mt-1 line-clamp-2 text-[10.5px] text-[#8B2E2E] dark:text-rose-300">
-                    Lỗi: {sepayConfig.lastPollError}
+          return (
+            <>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {/* Active Bank Account Card */}
+                <div
+                  data-testid="admin-sepay-bank-card"
+                  className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                      Tài khoản nhận SePay
+                    </p>
+                    {bankMeta.copyableAccountNo ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopySePayText(
+                            'accountNo',
+                            bankMeta.copyableAccountNo!,
+                            `Số tài khoản (${bankMeta.copyableAccountNo})`,
+                          )
+                        }
+                        className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          darkMode
+                            ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
+                            : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
+                        }`}
+                      >
+                        {sepayCopiedKey === 'accountNo' ? '✓ Đã chép' : 'Sao chép STK'}
+                      </button>
+                    ) : null}
+                  </div>
+                  <p className="mt-1 font-semibold">
+                    {bankMeta.displayLabel}
                   </p>
-                ) : (
-                  <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-                    Sẵn sàng nhận Webhook &amp; Sync API
+                  {bankMeta.subtitle ? (
+                    <p
+                      title={bankMeta.subtitle}
+                      className={`truncate text-[10.5px] ${mutedCls}`}
+                    >
+                      {bankMeta.subtitle}
+                    </p>
+                  ) : null}
+                  <p className="mt-1 whitespace-nowrap font-mono text-sm font-semibold tracking-wide tabular-nums">
+                    {bankMeta.displayAccountNo}
                   </p>
-                )}
-              </div>
-            </div>
-
-            {/* Copyable Webhook URL & Auth Header Format for my.sepay.vn */}
-            <div className="mt-3.5 grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                    SePay Webhook URL (dán vào my.sepay.vn)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopySePayText('webhookUrl', sepayConfig.webhookUrl)
-                    }
-                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
-                      darkMode
-                        ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
-                        : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
-                    }`}
+                  <p
+                    title={sepayConfig.accountName}
+                    className={`mt-0.5 truncate text-[11px] font-medium uppercase ${secondaryCls}`}
                   >
-                    {sepayCopiedKey === 'webhookUrl' ? 'Đã chép' : 'Sao chép'}
-                  </button>
+                    Chủ TK: {sepayConfig.accountName}
+                  </p>
                 </div>
-                <code className="mt-1.5 block break-all font-mono text-[11px]">
-                  {sepayConfig.webhookUrl}
-                </code>
+
+                {/* Readiness Badges Card */}
+                <div
+                  data-testid="admin-sepay-readiness-card"
+                  className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}
+                >
+                  <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                    Trạng thái sẵn sàng kết nối
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <span
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${readyBadgeCls(webhookReady)}`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          webhookReady ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                      />
+                      Webhook API Key: {webhookReady ? 'Sẵn sàng' : 'Chưa cấu hình'}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${readyBadgeCls(apiTokenReady)}`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          apiTokenReady ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                      />
+                      API Token đối soát: {apiTokenReady ? 'Sẵn sàng' : 'Chưa cấu hình'}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${readyBadgeCls(autoPollReady)}`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          autoPollReady ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                      />
+                      Auto-Poll:{' '}
+                      {autoPollReady
+                        ? `Bật (${Math.round(sepayConfig.pollIntervalMs / 1000)}s)`
+                        : 'Đang tắt'}
+                    </span>
+                  </div>
+                  <p className={`mt-2 text-[11px] ${secondaryCls}`}>
+                    Tiền tố nội dung: <code className="font-semibold">{sepayConfig.orderPrefix}</code>
+                  </p>
+                </div>
+
+                {/* Pending Queue & Last Sync */}
+                <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
+                  <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                    Hàng chờ &amp; Đồng bộ gần nhất
+                  </p>
+                  <p className="mt-1 whitespace-nowrap font-mono text-sm font-semibold tabular-nums">
+                    {sepayConfig.pendingVietQrCount} đơn QR đang chờ
+                  </p>
+                  <p className={`mt-1 whitespace-nowrap font-mono text-[11px] tabular-nums ${secondaryCls}`}>
+                    Lần cuối: {formatDateTime(sepayConfig.lastPollAt)}
+                  </p>
+                  {sepayConfig.lastPollError ? (
+                    <p
+                      title={sepayConfig.lastPollError}
+                      className="mt-1 line-clamp-2 text-[10.5px] text-[#8B2E2E] dark:text-rose-300"
+                    >
+                      Lỗi: {sepayConfig.lastPollError}
+                    </p>
+                  ) : (
+                    <p className={`mt-1 text-[11px] ${secondaryCls}`}>
+                      Sẵn sàng nhận Webhook &amp; đối soát API
+                    </p>
+                  )}
+                </div>
+
+                {/* Live QR Preview Test Thumbnail & Link */}
+                <div
+                  data-testid="admin-sepay-qr-preview-card"
+                  className={`flex items-center gap-3 rounded-2xl border p-3.5 text-xs ${subCardCls}`}
+                >
+                  {bankMeta.sampleQrUrl && !sepayQrPreviewFailed ? (
+                    <a
+                      href={bankMeta.sampleQrUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Mở ảnh VietQR SePay kiểm thử (10.000₫)"
+                      className="h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-[#B08A4A]/40 bg-white p-1 shadow-xs transition-transform hover:scale-105"
+                    >
+                      <img
+                        src={bankMeta.sampleQrUrl}
+                        alt={`Mã QR kiểm thử SePay ${bankMeta.shortName}`}
+                        onError={() => setSepayQrPreviewFailed(true)}
+                        className="h-full w-full object-contain"
+                      />
+                    </a>
+                  ) : (
+                    <div className="flex h-20 w-20 shrink-0 flex-col items-center justify-center rounded-xl border border-dashed border-[#B08A4A]/45 bg-white/80 p-1.5 text-center text-[9.5px] text-[#5C431C]">
+                      <span className="font-semibold">QR SePay</span>
+                      <span className="font-mono">{sepayConfig.bankCode}</span>
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                      Xem thử QR Live
+                    </p>
+                    <p className="mt-0.5 text-[11px] font-medium">
+                      Test 10.000₫ · <code>{sepayConfig.orderPrefix} TEST001</code>
+                    </p>
+                    {bankMeta.sampleQrUrl ? (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <a
+                          href={bankMeta.sampleQrUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                            darkMode
+                              ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
+                              : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
+                          }`}
+                        >
+                          Mở QR ↗
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopySePayText(
+                              'sampleQrUrl',
+                              bankMeta.sampleQrUrl!,
+                              'Đường dẫn ảnh QR kiểm thử SePay',
+                            )
+                          }
+                          className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                            darkMode
+                              ? 'border-[#B08A4A]/35 text-[#DFD2C2] hover:bg-[#2E2118]'
+                              : 'border-[#B08A4A]/35 bg-white text-[#5C4B41] hover:bg-[#F4EBDA]'
+                          }`}
+                        >
+                          {sepayCopiedKey === 'sampleQrUrl' ? '✓ Đã chép' : 'Chép link'}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
               </div>
 
-              <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-                    Header Xác thực (Kiểu chứng thực: API Key)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopySePayText(
-                        'authHeader',
-                        sepayConfig.webhookAuthHeaderExample,
-                      )
-                    }
-                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
-                      darkMode
-                        ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
-                        : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
-                    }`}
-                  >
-                    {sepayCopiedKey === 'authHeader' ? 'Đã chép' : 'Sao chép'}
-                  </button>
+              {/* Copyable Webhook URL & Auth Header Format + my.sepay.vn Setup Guide */}
+              <div className="mt-3.5 grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                      SePay Webhook URL (dán vào my.sepay.vn)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopySePayText(
+                          'webhookUrl',
+                          sepayConfig.webhookUrl,
+                          'SePay Webhook URL',
+                        )
+                      }
+                      className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                        darkMode
+                          ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
+                          : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
+                      }`}
+                    >
+                      {sepayCopiedKey === 'webhookUrl' ? '✓ Đã chép' : 'Sao chép'}
+                    </button>
+                  </div>
+                  <code className="mt-1.5 block break-all font-mono text-[11px]">
+                    {sepayConfig.webhookUrl}
+                  </code>
                 </div>
-                <code className="mt-1.5 block break-all font-mono text-[11px]">
-                  {sepayConfig.webhookAuthHeaderExample}
-                </code>
-              </div>
-            </div>
 
-            {sepaySyncResult ? (
+                <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
+                      Header Xác thực (Kiểu chứng thực: API Key)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopySePayText(
+                          'authHeader',
+                          sepayConfig.webhookAuthHeaderExample,
+                          'Header Authorization Apikey',
+                        )
+                      }
+                      className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                        darkMode
+                          ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2E2118]'
+                          : 'border-[#B08A4A]/45 bg-white text-[#5C431C] hover:bg-[#F4EBDA]'
+                      }`}
+                    >
+                      {sepayCopiedKey === 'authHeader' ? '✓ Đã chép' : 'Sao chép'}
+                    </button>
+                  </div>
+                  <code className="mt-1.5 block break-all font-mono text-[11px]">
+                    {sepayConfig.webhookAuthHeaderExample}
+                  </code>
+                </div>
+              </div>
+
               <div
-                role="status"
-                data-testid="admin-sepay-sync-result"
-                className={`mt-3.5 rounded-2xl border px-4 py-3 text-xs ${
-                  sepaySyncResult.settledOrderCodes.length > 0
-                    ? darkMode
-                      ? 'border-emerald-500/45 bg-emerald-950/45 text-emerald-200'
-                      : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
-                    : subCardCls
-                }`}
+                data-testid="admin-sepay-setup-guide"
+                className={`mt-3 rounded-2xl border px-4 py-3 text-[11.5px] leading-relaxed ${subCardCls}`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <strong>
-                    Kết quả đồng bộ SePay ({sepaySyncResult.mode}): kiểm tra{' '}
-                    {sepaySyncResult.checkedPendingCount} đơn chờ · quét{' '}
-                    {sepaySyncResult.fetchedTransactionsCount} giao dịch ngân hàng
-                  </strong>
-                  <span className={`font-mono text-[10.5px] ${mutedCls}`}>
-                    {formatDateTime(sepaySyncResult.syncedAt)}
-                  </span>
-                </div>
-                {sepaySyncResult.settledOrderCodes.length > 0 ? (
-                  <p className="mt-1 font-mono text-[11px]">
-                    Đã chốt thanh toán: {sepaySyncResult.settledOrderCodes.join(', ')}
-                  </p>
-                ) : sepaySyncResult.skippedReason ? (
-                  <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-                    Ghi chú: {sepaySyncResult.skippedReason}
-                  </p>
-                ) : (
-                  <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-                    Chưa có giao dịch chuyển khoản mới khớp với các đơn hàng đang chờ.
-                  </p>
-                )}
+                <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
+                  Hướng dẫn gắn Webhook trên my.sepay.vn
+                </p>
+                <ol className={`mt-1.5 list-decimal space-y-1 pl-4 ${secondaryCls}`}>
+                  <li>
+                    Mở <strong>my.sepay.vn → Tích hợp Webhooks → Thêm Webhook</strong>, chọn tài
+                    khoản <strong>{bankMeta.shortName}</strong> (<code>{bankMeta.displayAccountNo}</code> ·{' '}
+                    <strong>{sepayConfig.accountName}</strong>).
+                  </li>
+                  <li>
+                    Chọn điều kiện kích hoạt <strong>Có tiền vào (<code>transferType = in</code>)</strong> và dán{' '}
+                    <strong>Webhook URL</strong> ở trên.
+                  </li>
+                  <li>
+                    Chọn kiểu chứng thực <strong>API Key</strong>, nhập mã khóa khớp biến môi trường{' '}
+                    <code>SEPAY_WEBHOOK_API_KEY</code> (SePay sẽ gửi kèm{' '}
+                    <code>{sepayConfig.webhookAuthHeaderExample}</code>).
+                  </li>
+                </ol>
               </div>
-            ) : null}
-          </>
-        ) : null}
+
+              {sepaySyncResult ? (
+                <div
+                  role="status"
+                  data-testid="admin-sepay-sync-result"
+                  className={`mt-3.5 rounded-2xl border px-4 py-3 text-xs ${
+                    sepaySyncResult.settledOrderCodes.length > 0
+                      ? darkMode
+                        ? 'border-emerald-500/45 bg-emerald-950/45 text-emerald-200'
+                        : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
+                      : subCardCls
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <strong>
+                      Kết quả đối soát SePay ({sepaySyncResult.mode}): kiểm tra{' '}
+                      {sepaySyncResult.checkedPendingCount} đơn chờ · quét{' '}
+                      {sepaySyncResult.fetchedTransactionsCount} giao dịch ngân hàng
+                    </strong>
+                    <span className={`whitespace-nowrap font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
+                      {formatDateTime(sepaySyncResult.syncedAt)}
+                    </span>
+                  </div>
+                  {sepaySyncResult.settledOrderCodes.length > 0 ? (
+                    <p className="mt-1 font-mono text-[11px]">
+                      Đã chốt thanh toán: {sepaySyncResult.settledOrderCodes.join(', ')}
+                    </p>
+                  ) : sepaySyncResult.skippedReason ? (
+                    <p className={`mt-1 text-[11px] ${secondaryCls}`}>
+                      Ghi chú: {sepaySyncResult.skippedReason}
+                    </p>
+                  ) : (
+                    <p className={`mt-1 text-[11px] ${secondaryCls}`}>
+                      Chưa có giao dịch chuyển khoản mới khớp với các đơn hàng đang chờ.
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </>
+          );
+        })() : null}
       </section>
+      ) : null}
 
       {/* SUB-TAB A: Transactions & Refunds */}
       {subTab === 'TRANSACTIONS' ? (
@@ -1180,18 +1542,18 @@ export function PaymentLedgerTab({
               Chưa có giao dịch thanh toán nào khớp bộ lọc.
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto w-full">
               <table className="w-full text-left text-xs">
                 <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
-                    <th className="px-5 py-3">Đơn hàng &amp; Mã GD</th>
-                    <th className="px-4 py-3">Cổng / Loại</th>
-                    <th className="px-4 py-3 text-right">Số tiền gốc</th>
-                    <th className="px-4 py-3 text-right">Đã hoàn</th>
-                    <th className="px-4 py-3 text-right">Khả hoàn (Net)</th>
-                    <th className="px-4 py-3">Trạng thái</th>
-                    <th className="px-4 py-3">Thời gian</th>
-                    <th className="px-5 py-3 text-right">Thao tác</th>
+                    <th className="whitespace-nowrap px-5 py-3">Đơn hàng &amp; Mã GD</th>
+                    <th className="whitespace-nowrap px-4 py-3">Cổng / Loại</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">Số tiền gốc</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">Đã hoàn</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">Khả hoàn (Net)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
+                    <th className="whitespace-nowrap px-4 py-3">Thời gian</th>
+                    <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#B08A4A]/15">
@@ -1201,14 +1563,18 @@ export function PaymentLedgerTab({
                       canRefund &&
                       tx.txType !== 'REFUND' &&
                       tx.netRefundableVnd > 0;
+                    const txRefDisplay = tx.providerTxId || tx.id;
 
                     return (
                       <tr key={tx.id} className={rowHoverCls}>
                         <td className="px-5 py-3.5 align-top">
-                          <p className="font-mono text-xs font-semibold">
+                          <p className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums">
                             {tx.orderCode}
                           </p>
-                          <p className={`mt-0.5 font-mono text-[10px] ${mutedCls}`}>
+                          <p
+                            title={txRefDisplay}
+                            className={`mt-0.5 max-w-[220px] truncate font-mono text-[10px] ${mutedCls}`}
+                          >
                             {tx.providerTxId || tx.id.slice(0, 14)}
                           </p>
                           {tx.refunds.length > 0 ? (
@@ -1217,7 +1583,7 @@ export function PaymentLedgerTab({
                               onClick={() =>
                                 setExpandedTxId(isExpanded ? null : tx.id)
                               }
-                              className={`mt-1 text-[10.5px] font-medium underline ${goldTextCls}`}
+                              className={`mt-1 whitespace-nowrap text-[10.5px] font-medium underline ${goldTextCls}`}
                             >
                               {isExpanded
                                 ? 'Ẩn lịch sử hoàn tiền'
@@ -1226,52 +1592,35 @@ export function PaymentLedgerTab({
                           ) : null}
 
                           {isExpanded && tx.refunds.length > 0 ? (
-                            <div
-                              className={`mt-2 space-y-1.5 rounded-xl border p-2.5 text-[11px] ${subCardCls}`}
-                            >
-                              {tx.refunds.map((rf) => (
-                                <div
-                                  key={rf.id}
-                                  className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/15 pb-1 last:border-b-0 last:pb-0"
-                                >
-                                  <div>
-                                    <span className="font-mono font-semibold">
-                                      -{FORMAT_VND(rf.amountVnd)}
-                                    </span>{' '}
-                                    <span className={mutedCls}>
-                                      · {rf.reason || 'Hoàn tiền vận hành'}
-                                    </span>
-                                  </div>
-                                  <span className="font-mono text-[10px]">
-                                    {formatDateTime(rf.createdAt)}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
+                            <RefundHistoryMiniList
+                              refunds={tx.refunds}
+                              subCardCls={subCardCls}
+                              mutedCls={mutedCls}
+                            />
                           ) : null}
                         </td>
 
-                        <td className="px-4 py-3.5 align-top">
-                          <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#EBCF8F]">
+                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                          <span className="inline-block whitespace-nowrap rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#EBCF8F]">
                             {tx.provider}
                           </span>
-                          <p className={`mt-1 font-mono text-[10px] ${mutedCls}`}>
+                          <p className={`mt-1 whitespace-nowrap font-mono text-[10px] ${mutedCls}`}>
                             {tx.txType}
                           </p>
                         </td>
 
-                        <td className="adm-tabular px-4 py-3.5 text-right align-top font-mono font-semibold">
+                        <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono font-semibold tabular-nums">
                           {FORMAT_VND(tx.amountVnd)}
                         </td>
 
-                        <td className={`adm-tabular px-4 py-3.5 text-right align-top font-mono ${goldTextCls}`}>
+                        <td className={`adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums ${goldTextCls}`}>
                           {tx.refundedAmountVnd > 0
                             ? FORMAT_VND(tx.refundedAmountVnd)
                             : '0₫'}
                         </td>
 
                         <td
-                          className={`adm-tabular px-4 py-3.5 text-right align-top font-mono font-semibold ${
+                          className={`adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono font-semibold tabular-nums ${
                             tx.netRefundableVnd > 0
                               ? darkMode
                                 ? 'text-emerald-300'
@@ -1282,30 +1631,30 @@ export function PaymentLedgerTab({
                           {FORMAT_VND(tx.netRefundableVnd)}
                         </td>
 
-                        <td className="px-4 py-3.5 align-top">
+                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
                           <span
-                            className={`inline-flex rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getStatusCls(tx.status)}`}
+                            className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getStatusCls(tx.status)}`}
                           >
                             {TX_STATUS_LABEL[tx.status] ?? tx.status}
                           </span>
                         </td>
 
-                        <td className={`px-4 py-3.5 align-top font-mono text-[10.5px] ${mutedCls}`}>
+                        <td className={`whitespace-nowrap px-4 py-3.5 align-top font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
                           <p>{formatDateTime(tx.paidAt || tx.createdAt)}</p>
                         </td>
 
-                        <td className="px-5 py-3.5 text-right align-top">
+                        <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
                           {canInitiateRefund ? (
                             <button
                               type="button"
                               data-testid={`payment-refund-btn-${tx.orderCode}`}
                               onClick={() => openRefundModal(tx)}
-                              className="rounded-full border border-[#8B2E2E]/55 bg-[#FFF5F4] px-3.5 py-1.5 text-[11px] font-medium text-[#8B2E2E] transition-colors hover:bg-[#8B2E2E] hover:text-white dark:bg-rose-950/60 dark:text-rose-200"
+                              className="shrink-0 whitespace-nowrap rounded-full border border-[#8B2E2E]/55 bg-[#FFF5F4] px-3.5 py-1.5 text-[11px] font-medium text-[#8B2E2E] transition-colors hover:bg-[#8B2E2E] hover:text-white dark:bg-rose-950/60 dark:text-rose-200"
                             >
                               Hoàn tiền
                             </button>
                           ) : (
-                            <span className={`font-mono text-[10px] ${mutedCls}`}>
+                            <span className={`whitespace-nowrap font-mono text-[10px] ${mutedCls}`}>
                               {tx.netRefundableVnd <= 0 ? 'Hết hạn mức' : 'Chỉ đọc'}
                             </span>
                           )}
@@ -1319,30 +1668,19 @@ export function PaymentLedgerTab({
           )}
 
           {/* Pagination Footer */}
-          <div className="flex items-center justify-between border-t border-[#B08A4A]/20 px-6 py-3 text-xs">
-            <span className={`font-mono text-[11px] ${mutedCls}`}>
-              Trang {txPagination.page} / {txPagination.totalPages} · Tổng{' '}
-              {txPagination.total} giao dịch
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={txPage <= 1 || txLoading}
-                onClick={() => setTxPage((p) => Math.max(1, p - 1))}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-              >
-                ← Trước
-              </button>
-              <button
-                type="button"
-                disabled={txPage >= txPagination.totalPages || txLoading}
-                onClick={() => setTxPage((p) => p + 1)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-              >
-                Sau →
-              </button>
-            </div>
-          </div>
+          <PaginationBar
+            page={txPagination.page}
+            pageSize={txLimit}
+            totalItems={txPagination.total}
+            onPageChange={(nextPage) => setTxPage(nextPage)}
+            onPageSizeChange={(nextLimit) => {
+              setTxLimit(nextLimit);
+              setTxPage(1);
+            }}
+            pageSizeOptions={[10, 15, 20, 50, 100]}
+            loading={txLoading}
+            itemLabel="giao dịch"
+          />
         </section>
       ) : null}
 
@@ -1361,7 +1699,7 @@ export function PaymentLedgerTab({
                 className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
               >
                 <option value="ALL">Mọi cổng Webhook</option>
-                <option value="VIETQR">VIETQR</option>
+                <option value="VIETQR">VIETQR · SePay</option>
                 <option value="VNPAY">VNPAY</option>
                 <option value="MOMO">MOMO</option>
               </select>
@@ -1406,35 +1744,38 @@ export function PaymentLedgerTab({
               Chưa ghi nhận nhật ký Webhook HMAC nào khớp bộ lọc.
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto w-full">
               <table className="w-full text-left text-xs">
                 <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
-                    <th className="px-5 py-3">Cổng &amp; Event ID</th>
-                    <th className="px-4 py-3">Mã đơn</th>
-                    <th className="px-4 py-3">Xác thực Webhook</th>
-                    <th className="px-4 py-3">Trạng thái xử lý</th>
-                    <th className="px-4 py-3">Thời gian nhận</th>
-                    <th className="px-5 py-3 text-right">Payload</th>
+                    <th className="whitespace-nowrap px-5 py-3">Cổng &amp; Event ID</th>
+                    <th className="whitespace-nowrap px-4 py-3">Mã đơn</th>
+                    <th className="whitespace-nowrap px-4 py-3">Xác thực Webhook</th>
+                    <th className="whitespace-nowrap px-4 py-3">Trạng thái xử lý</th>
+                    <th className="whitespace-nowrap px-4 py-3">Thời gian nhận</th>
+                    <th className="whitespace-nowrap px-5 py-3 text-right">Payload</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#B08A4A]/15">
                   {webhooks.map((wh) => (
                     <tr key={`${wh.id}-${wh.eventId}`} className={rowHoverCls}>
                       <td className="px-5 py-3.5">
-                        <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#EBCF8F]">
+                        <span className="inline-block whitespace-nowrap rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#EBCF8F]">
                           {wh.provider}
                         </span>
-                        <p className="mt-1 font-mono text-[11px] font-medium">
+                        <p
+                          title={wh.eventId}
+                          className="mt-1 max-w-[240px] truncate font-mono text-[11px] font-medium"
+                        >
                           {wh.eventId}
                         </p>
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-xs">
+                      <td className="whitespace-nowrap px-4 py-3.5 font-mono text-xs tabular-nums">
                         {wh.orderCode || '—'}
                       </td>
-                      <td className="px-4 py-3.5">
+                      <td className="whitespace-nowrap px-4 py-3.5">
                         <span
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
                             wh.signatureValid
                               ? darkMode
                                 ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
@@ -1454,18 +1795,18 @@ export function PaymentLedgerTab({
                             : 'Từ chối (Invalid)'}
                         </span>
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-[11px]">
+                      <td className="whitespace-nowrap px-4 py-3.5 font-mono text-[11px] tabular-nums">
                         {wh.status}
                         {wh.httpStatus ? ` (HTTP ${wh.httpStatus})` : ''}
                       </td>
-                      <td className={`px-4 py-3.5 font-mono text-[10.5px] ${mutedCls}`}>
+                      <td className={`whitespace-nowrap px-4 py-3.5 font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
                         {formatDateTime(wh.processedAt || wh.createdAt)}
                       </td>
-                      <td className="px-5 py-3.5 text-right">
+                      <td className="whitespace-nowrap px-5 py-3.5 text-right">
                         <button
                           type="button"
                           onClick={() => setInspectedWebhook(wh)}
-                          className={`rounded-full border px-3 py-1 text-[11px] ${
+                          className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-[11px] ${
                             darkMode
                               ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:bg-[#2A1E17]'
                               : 'border-[#B08A4A]/45 text-[#5C4B41] hover:bg-[#F4EBDA]'
@@ -1481,31 +1822,31 @@ export function PaymentLedgerTab({
             </div>
           )}
 
-          <div className="flex items-center justify-between border-t border-[#B08A4A]/20 px-6 py-3 text-xs">
-            <span className={`font-mono text-[11px] ${mutedCls}`}>
-              Trang {whPagination.page} / {whPagination.totalPages} · Tổng{' '}
-              {whPagination.total} sự kiện webhook
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={whPage <= 1 || whLoading}
-                onClick={() => setWhPage((p) => Math.max(1, p - 1))}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-              >
-                ← Trước
-              </button>
-              <button
-                type="button"
-                disabled={whPage >= whPagination.totalPages || whLoading}
-                onClick={() => setWhPage((p) => p + 1)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-40"
-              >
-                Sau →
-              </button>
-            </div>
-          </div>
+          <PaginationBar
+            page={whPagination.page}
+            pageSize={whLimit}
+            totalItems={whPagination.total}
+            onPageChange={(nextPage) => setWhPage(nextPage)}
+            onPageSizeChange={(nextLimit) => {
+              setWhLimit(nextLimit);
+              setWhPage(1);
+            }}
+            pageSizeOptions={[10, 15, 20, 50, 100]}
+            loading={whLoading}
+            itemLabel="sự kiện webhook"
+          />
         </section>
+      ) : null}
+
+      {/* SUB-TAB C: Biên lai & Hóa đơn Điện tử (Stage 7) */}
+      {subTab === 'EINVOICE_RECEIPTS' && canReadEInvoice ? (
+        <EInvoiceFinancePanel
+          key={`einvoice-panel-${einvoiceRefreshKey}`}
+          roles={roles}
+          darkMode={darkMode}
+          onNotify={notify}
+          onRefreshOverview={onRefreshOverview}
+        />
       ) : null}
 
       {/* Partial / Full Refund Modal */}

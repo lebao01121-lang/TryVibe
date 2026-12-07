@@ -2,13 +2,13 @@
 
 import { useGSAP } from '@gsap/react';
 import Link from 'next/link';
-import { useRef, type ReactNode } from 'react';
+import { useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useMotionState } from '@atelier/motion-kit';
 import { ensureGsapRegistered, gsap } from '@/lib/gsap-setup';
 
 export interface MagneticButtonProps {
   href?: string;
-  onClick?: () => void;
+  onClick?: (event: ReactMouseEvent<HTMLAnchorElement | HTMLButtonElement>) => void;
   type?: 'button' | 'submit' | 'reset';
   disabled?: boolean;
   className?: string;
@@ -65,7 +65,11 @@ export function MagneticButton({
         gsap.set(el, { x: 0, y: 0 });
       };
     },
-    { scope: wrapperRef, dependencies: [cameraActive, reducedMotion] },
+    {
+      scope: wrapperRef,
+      dependencies: [cameraActive, reducedMotion],
+      revertOnUpdate: true,
+    },
   );
 
   const cursorAttrs = cursorLabel
@@ -77,6 +81,7 @@ export function MagneticButton({
       {href ? (
         <Link
           href={href}
+          onClick={onClick}
           className={className}
           aria-label={ariaLabel}
           {...cursorAttrs}

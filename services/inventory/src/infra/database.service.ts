@@ -10,7 +10,6 @@ import {
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import { INVENTORY_CONFIG_TOKEN, type InventoryConfig } from '../config/env';
-import { seedInventoryDatabase } from '../db/seed';
 import { InventoryRedisService } from './redis.service';
 
 @Injectable()
@@ -33,7 +32,6 @@ export class InventoryDatabaseService implements OnModuleInit, OnModuleDestroy {
     const schemaSql = this.loadSchemaSql();
     await this.client.exec(schemaSql);
 
-    const seedSummary = await seedInventoryDatabase(this.client);
     await this.warmAllRedisStockCounters();
 
     this.ready = true;
@@ -42,9 +40,8 @@ export class InventoryDatabaseService implements OnModuleInit, OnModuleDestroy {
         mode: this.client.mode,
         dbName: this.client.dbName,
         ...(this.client.dataDir ? { dataDir: this.client.dataDir } : {}),
-        ...seedSummary,
       },
-      'Isolated inventory_db migrated, seeded (100 SKUs), and Redis counters warmed',
+      'Isolated inventory_db migrated and Redis counters warmed (zero auto-seed)',
     );
   }
 

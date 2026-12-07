@@ -14,13 +14,22 @@ import { createIsolatedPgClient, type AtelierDbClient } from '@atelier/db-client
 import { ApiDomainException } from '../src/common/api-exception';
 import { loadAuthCustomerConfig, type AuthCustomerConfig } from '../src/config/env';
 import { JwksService } from '../src/crypto/jwks.service';
-import { seedAuthDatabase, SEED_PASSWORD_PLAIN, SUPER_ADMIN_EMAIL } from '../src/db/seed';
+import {
+  PARTNER_EMAIL,
+  seedAuthDatabase,
+  SEED_PASSWORD_PLAIN,
+  SUPER_ADMIN_EMAIL,
+} from '../src/db/seed';
 import type { DatabaseService } from '../src/infra/database.service';
 import type { MailService } from '../src/infra/mail.service';
 import type { AuthRedisService } from '../src/infra/redis.service';
 import { AuditService } from '../src/services/audit.service';
 import { AuthService, CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME } from '../src/services/auth.service';
-import { OAuthService, sanitizeOAuthReturnTo } from '../src/services/oauth.service';
+import {
+  OAUTH_STATE_COOKIE_NAME,
+  OAuthService,
+  sanitizeOAuthReturnTo,
+} from '../src/services/oauth.service';
 
 class InMemoryRedisStub {
   private readonly permVersions = new Map<string, number>();
@@ -30,6 +39,9 @@ class InMemoryRedisStub {
   private readonly states = new Map<string, string>();
   private readonly tickets = new Map<string, string>();
   private readonly passwordResets = new Map<string, string>();
+  private readonly passwordResetAttempts = new Map<string, number>();
+  private readonly emailOtps = new Map<string, string>();
+  private readonly emailOtpAttempts = new Map<string, number>();
 
   async ping(): Promise<boolean> {
     return true;
@@ -83,6 +95,38 @@ class InMemoryRedisStub {
   }
   async deletePasswordResetKey(k: string): Promise<void> {
     this.passwordResets.delete(k);
+  }
+  async incrementPasswordResetAttempts(emailHash: string): Promise<number> {
+    const next = (this.passwordResetAttempts.get(emailHash) ?? 0) + 1;
+    this.passwordResetAttempts.set(emailHash, next);
+    return next;
+  }
+  async getPasswordResetAttempts(emailHash: string): Promise<number> {
+    return this.passwordResetAttempts.get(emailHash) ?? 0;
+  }
+  async resetPasswordResetAttempts(emailHash: string): Promise<void> {
+    this.passwordResetAttempts.delete(emailHash);
+  }
+  async setEmailOtp(userId: string, code: string): Promise<void> {
+    this.emailOtps.set(userId, code);
+    this.emailOtpAttempts.delete(userId);
+  }
+  async getEmailOtp(userId: string): Promise<string | null> {
+    return this.emailOtps.get(userId) ?? null;
+  }
+  async deleteEmailOtp(userId: string): Promise<void> {
+    this.emailOtps.delete(userId);
+  }
+  async incrementEmailOtpAttempts(userId: string): Promise<number> {
+    const next = (this.emailOtpAttempts.get(userId) ?? 0) + 1;
+    this.emailOtpAttempts.set(userId, next);
+    return next;
+  }
+  async getEmailOtpAttempts(userId: string): Promise<number> {
+    return this.emailOtpAttempts.get(userId) ?? 0;
+  }
+  async resetEmailOtpAttempts(userId: string): Promise<void> {
+    this.emailOtpAttempts.delete(userId);
   }
 }
 
@@ -148,6 +192,7 @@ async function expectApiError(
 }
 
 async function run(): Promise<void> {
+  process.env.NODE_ENV = 'test';
   const repoRoot = path.resolve(__dirname, '../../..');
   const tempRoot = path.join(repoRoot, '.project-data', `oauth-policy-test-${Date.now()}`);
   fs.mkdirSync(tempRoot, { recursive: true });
@@ -176,8 +221,10 @@ async function run(): Promise<void> {
           enabled: false,
         },
         adminExceptionEmails: [SUPER_ADMIN_EMAIL.toLowerCase()],
+        partnerExceptionEmails: [],
         storefrontRedirectBase: 'http://localhost:3000',
         adminRedirectBase: 'http://localhost:3001',
+        partnerRedirectBase: 'http://localhost:3000',
       },
     };
 
@@ -196,7 +243,7 @@ async function run(): Promise<void> {
     await pgClient.exec(schemaSql);
     await pgClient.exec(schemaSql);
     const seedSummary = await seedAuthDatabase(pgClient);
-    assert.ok(seedSummary.seededUsersCount >= 9, 'Expected seeded users to be created');
+    assert.ok(seedSummary.seededUsersCount >= 2, 'Expected real admin & partner users to be seeded');
 
     const dbShim = {
       query: pgClient.query.bind(pgClient),
@@ -251,11 +298,14 @@ async function run(): Promise<void> {
     assert.equal(sanitizeOAuthReturnTo('https://evil.com', OAuthPortal.STOREFRONT), '/tai-khoan');
     assert.equal(sanitizeOAuthReturnTo('/gio-hang', OAuthPortal.STOREFRONT), '/gio-hang');
 
-    // Start Google OAuth
+    // Start Google OAuth (verifies PKCE S256 + HttpOnly browser-bound state cookie)
+    const oauthStartMock = createMockRes();
     const googleStart = await oauthService.startOAuth({
       providerRaw: 'google',
       portalRaw: 'storefront',
       returnToRaw: '/tai-khoan',
+      req: createMockReq(),
+      res: oauthStartMock.res,
     });
     const googleUrl = new URL(googleStart.redirectUrl);
     assert.equal(googleUrl.origin, 'https://accounts.google.com');
@@ -264,6 +314,16 @@ async function run(): Promise<void> {
     assert.equal(googleUrl.searchParams.get('redirect_uri'), testConfig.oauth.google.callbackUrl);
     assert.equal(googleUrl.searchParams.get('scope'), 'openid email profile');
     assert.equal(googleUrl.searchParams.get('prompt'), 'select_account');
+    assert.equal(googleUrl.searchParams.get('code_challenge_method'), 'S256');
+    assert.ok(
+      (googleUrl.searchParams.get('code_challenge')?.length ?? 0) >= 43,
+      'Expected PKCE S256 code_challenge',
+    );
+    const stateCookie = oauthStartMock.cookies.find((c) => c.name === OAUTH_STATE_COOKIE_NAME);
+    assert.ok(
+      stateCookie && stateCookie.options.httpOnly === true && stateCookie.options.sameSite === 'lax',
+      'Expected HttpOnly SameSite=Lax browser-bound OAuth state cookie',
+    );
     const generatedState = googleUrl.searchParams.get('state');
     assert.ok(generatedState && generatedState.length >= 32, 'Expected random CSRF state');
 
@@ -272,7 +332,7 @@ async function run(): Promise<void> {
       providerRaw: 'google',
       state: generatedState,
       error: 'access_denied',
-      req: createMockReq(),
+      req: createMockReq({ cookies: { [OAUTH_STATE_COOKIE_NAME]: stateCookie.value } }),
     });
     const cancelUrl = new URL(cancelRes.redirectUrl);
     assert.equal(cancelUrl.pathname, '/dang-nhap');
@@ -282,10 +342,30 @@ async function run(): Promise<void> {
       providerRaw: 'google',
       state: generatedState,
       code: 'fake-code',
-      req: createMockReq(),
+      req: createMockReq({ cookies: { [OAUTH_STATE_COOKIE_NAME]: stateCookie.value } }),
     });
     const replayStateUrl = new URL(replayStateRes.redirectUrl);
     assert.equal(replayStateUrl.searchParams.get('oauthErrorCode'), ErrorCode.OAUTH_STATE_INVALID);
+
+    // Missing browser-bound OAuth state cookie fails with OAUTH_STATE_INVALID (Login CSRF blocked)
+    const csrfStartMock = createMockRes();
+    const csrfStart = await oauthService.startOAuth({
+      providerRaw: 'google',
+      portalRaw: 'storefront',
+      req: createMockReq(),
+      res: csrfStartMock.res,
+    });
+    const csrfState = new URL(csrfStart.redirectUrl).searchParams.get('state')!;
+    const missingCookieRes = await oauthService.handleOAuthCallback({
+      providerRaw: 'google',
+      state: csrfState,
+      code: 'fake-code',
+      req: createMockReq({ cookies: {} }),
+    });
+    assert.equal(
+      new URL(missingCookieRes.redirectUrl).searchParams.get('oauthErrorCode'),
+      ErrorCode.OAUTH_STATE_INVALID,
+    );
 
     // Unconfigured GitHub redirects cleanly with OAUTH_NOT_CONFIGURED
     const githubStart = await oauthService.startOAuth({
@@ -423,9 +503,9 @@ async function run(): Promise<void> {
         oauthService.resolveOAuthProfileLogin({
           provider: OAuthProvider.GOOGLE,
           providerAccountId: 'google-sub-local-conflict',
-          email: 'customer@atelier.local',
+          email: PARTNER_EMAIL,
           emailVerified: true,
-          fullName: 'Local Customer',
+          fullName: 'Local Partner',
           portal: OAuthPortal.STOREFRONT,
         }),
       409,
@@ -437,10 +517,10 @@ async function run(): Promise<void> {
       () =>
         oauthService.resolveOAuthProfileLogin({
           provider: OAuthProvider.GITHUB,
-          providerAccountId: 'gh-local-operator',
-          email: 'operator@atelier.local',
+          providerAccountId: 'gh-local-partner',
+          email: PARTNER_EMAIL,
           emailVerified: true,
-          fullName: 'Local Operator',
+          fullName: 'Local Partner',
           portal: OAuthPortal.ADMIN,
         }),
       409,
@@ -625,7 +705,106 @@ async function run(): Promise<void> {
     );
 
     console.log('PASS [7] Single-use oauthTicket exchange sets HttpOnly cookie, zero JWT in URL, replay blocked');
-    console.log('\nALL 8 OAUTH2 POLICY & SECURITY TEST SUITES PASSED 100%!');
+
+    // -------------------------------------------------------------------------
+    // TEST 8: Architecture v9.0 (2 Portals :3000 & :3001) — SUPPLIER Hard-Blocked
+    // -------------------------------------------------------------------------
+    // SUPPLIER account is hard-blocked on local password login (403 FORBIDDEN)
+    await expectApiError(
+      () =>
+        authService.login(
+          { email: PARTNER_EMAIL, password: SEED_PASSWORD_PLAIN },
+          createMockReq(),
+          createMockRes().res,
+        ),
+      403,
+      ErrorCode.FORBIDDEN,
+    );
+
+    // SUPPLIER account is hard-blocked on Google & GitHub OAuth2 for portal=partner (403 PARTNER_OAUTH_FORBIDDEN)
+    await expectApiError(
+      () =>
+        oauthService.resolveOAuthProfileLogin({
+          provider: OAuthProvider.GOOGLE,
+          providerAccountId: 'google-sub-partner-001',
+          email: PARTNER_EMAIL,
+          emailVerified: true,
+          fullName: 'Atelier Silk Partner',
+          avatarUrl: 'https://lh3.googleusercontent.com/partner-avatar.png',
+          portal: OAuthPortal.PARTNER,
+        }),
+      403,
+      ErrorCode.PARTNER_OAUTH_FORBIDDEN,
+    );
+
+    await expectApiError(
+      () =>
+        oauthService.resolveOAuthProfileLogin({
+          provider: OAuthProvider.GITHUB,
+          providerAccountId: 'github-partner-001',
+          email: PARTNER_EMAIL,
+          emailVerified: true,
+          fullName: 'Atelier Silk Partner GitHub',
+          portal: OAuthPortal.PARTNER,
+        }),
+      403,
+      ErrorCode.PARTNER_OAUTH_FORBIDDEN,
+    );
+
+    // SUPER_ADMIN (lebao01121@gmail.com) is BLOCKED on portal=partner (403 PARTNER_OAUTH_FORBIDDEN)
+    await expectApiError(
+      () =>
+        oauthService.resolveOAuthProfileLogin({
+          provider: OAuthProvider.GOOGLE,
+          providerAccountId: 'google-sub-admin-try-partner',
+          email: SUPER_ADMIN_EMAIL,
+          emailVerified: true,
+          fullName: 'Admin Trying Partner',
+          portal: OAuthPortal.PARTNER,
+        }),
+      403,
+      ErrorCode.PARTNER_OAUTH_FORBIDDEN,
+    );
+
+    // Brand-new stranger email is BLOCKED on portal=partner and NEVER creates a rogue supplier
+    const roguePartnerEmail = 'rogue-supplier-attempt@example.com';
+    await expectApiError(
+      () =>
+        oauthService.resolveOAuthProfileLogin({
+          provider: OAuthProvider.GOOGLE,
+          providerAccountId: 'google-sub-rogue-partner',
+          email: roguePartnerEmail,
+          emailVerified: true,
+          fullName: 'Rogue Supplier',
+          portal: OAuthPortal.PARTNER,
+        }),
+      403,
+      ErrorCode.PARTNER_OAUTH_FORBIDDEN,
+    );
+    const rogueCheck = await pgClient.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [
+      roguePartnerEmail,
+    ]);
+    assert.equal(rogueCheck.rows.length, 0, 'Partner OAuth MUST NEVER auto-create rogue supplier accounts');
+
+    // Existing OAuth customer is BLOCKED on portal=partner (403 PARTNER_OAUTH_FORBIDDEN)
+    await expectApiError(
+      () =>
+        oauthService.resolveOAuthProfileLogin({
+          provider: OAuthProvider.GOOGLE,
+          providerAccountId: 'google-sub-10001',
+          email: newGoogleEmail,
+          emailVerified: true,
+          fullName: 'Customer Trying Partner',
+          portal: OAuthPortal.PARTNER,
+        }),
+      403,
+      ErrorCode.PARTNER_OAUTH_FORBIDDEN,
+    );
+
+    console.log(
+      'PASS [8] Architecture v9.0 (2 Portals): SUPPLIER local login + OAuth2 hard-blocked (403); portal=partner disabled for all roles (0 rogue supplier)',
+    );
+    console.log('\nALL 9 OAUTH2 POLICY & SECURITY TEST SUITES PASSED 100%!');
   } finally {
     if (pgClient) {
       await pgClient.close();

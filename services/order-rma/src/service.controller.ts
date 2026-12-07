@@ -103,6 +103,10 @@ export class OrderRmaController {
           'orders',
           'order_items',
           'shipments',
+          'shipment_items',
+          'order_edit_history',
+          'cod_settlement_batches',
+          'cod_settlement_lines',
           'rma_requests',
           'rma_items',
           'outbox_events',
@@ -115,6 +119,7 @@ export class OrderRmaController {
           'POST /v1/shipping/webhooks/ghn',
           'POST /v1/shipping/webhooks/ghtk',
           'POST /v1/shipping/webhooks/ahamove',
+          'POST /v1/shipping/webhooks/viettelpost',
         ],
         sagaPolicy: {
           orchestrator: true,

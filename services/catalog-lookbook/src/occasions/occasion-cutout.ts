@@ -1,9 +1,6 @@
 /**
- * Curated occasion lookbook product slugs that ship dedicated pure-alpha
- * 1080x1440 frameless editorial cutouts under:
- *   - `apps/storefront/public/occasion-cutouts/<slug>-cutout-3x4.webp`
- *   - `infra/seeds/real-assets-cache/processed/occasion-cutouts/<slug>-cutout-3x4.webp`
- *   - MinIO `atelier-public/seed/occasion-cutout-<slug>.webp`
+ * Test-only legacy slug registry retained for backward-compatible test fixture imports.
+ * Runtime APIs MUST use persisted product media URLs from `catalog_db` / `media_db`.
  */
 export const OCCASION_CUTOUT_SLUGS = [
   'dam-du-tiec-lua-satin-co-do',
@@ -23,17 +20,6 @@ export const OCCASION_CUTOUT_SLUGS = [
 
 export type OccasionCutoutSlug = (typeof OCCASION_CUTOUT_SLUGS)[number];
 
-const OCCASION_CUTOUT_SLUG_SET: ReadonlySet<string> = new Set(
-  OCCASION_CUTOUT_SLUGS,
-);
-
-export function resolveOccasionCutoutUrl(slug: string): string | null {
-  const normalized = slug.trim();
-  if (!normalized) {
-    return null;
-  }
-  if (!OCCASION_CUTOUT_SLUG_SET.has(normalized)) {
-    return null;
-  }
-  return `/occasion-cutouts/${normalized}-cutout-3x4.webp`;
+export function resolveOccasionCutoutUrl(_slug: string): string | null {
+  return null;
 }

@@ -616,7 +616,7 @@ export function executeTier0VerifiedSize(
     chosenIndex += 1;
     const bumpedSize = rows[chosenIndex].sizeCode;
     crowdAdjusted = true;
-    crowdAdjustmentReason = `${fitStats.runsSmallPct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi ôm vai và thân trên, xưởng khuyên chọn Size ${bumpedSize} để cử động thoải mái.`;
+    crowdAdjustmentReason = `${fitStats.runsSmallPct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi ôm vai và thân trên, TryVibe gợi ý chọn Size ${bumpedSize} để cử động thoải mái.`;
     rationaleVi = crowdAdjustmentReason;
     fitNotes.unshift(crowdAdjustmentReason);
   } else if (
@@ -629,7 +629,7 @@ export function executeTier0VerifiedSize(
     chosenIndex -= 1;
     const downSize = rows[chosenIndex].sizeCode;
     crowdAdjusted = true;
-    crowdAdjustmentReason = `${fitStats.runsLargePct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi rộng, xưởng khuyên chọn Size ${downSize} để ôm dáng gọn gàng hơn.`;
+    crowdAdjustmentReason = `${fitStats.runsLargePct}% khách có vóc dáng ${bodySummaryVi} đánh giá mẫu này hơi rộng, TryVibe gợi ý chọn Size ${downSize} để ôm dáng gọn gàng hơn.`;
     rationaleVi = crowdAdjustmentReason;
     fitNotes.unshift(crowdAdjustmentReason);
   } else if (
@@ -640,7 +640,7 @@ export function executeTier0VerifiedSize(
   ) {
     chosenIndex += 1;
     const bumpedSize = rows[chosenIndex].sizeCode;
-    rationaleVi = `Chất liệu không co giãn và vùng ${tightZones.map((z) => z.labelVi.toLowerCase()).join(', ')} hơi sát phom, xưởng khuyên chọn Size ${bumpedSize} để cử động thoải mái.`;
+    rationaleVi = `Chất liệu không co giãn và vùng ${tightZones.map((z) => z.labelVi.toLowerCase()).join(', ')} hơi sát phom, TryVibe gợi ý chọn Size ${bumpedSize} để cử động thoải mái.`;
     fitNotes.unshift(rationaleVi);
   } else if (
     normalizedFitPref === FitPreference.RELAXED &&
@@ -679,7 +679,7 @@ export function executeTier0VerifiedSize(
   const citations: GroundedCitation[] = [
     {
       sourceId: 'kb_size_chart_tops_blazers',
-      title: 'Bảng thông số size chuẩn Atelier & hiệu chỉnh theo đánh giá thực tế',
+      title: 'Bảng thông số sản phẩm chuẩn TryVibe & hiệu chỉnh theo đánh giá thực tế',
       snippet: `Cỡ ${chosen.sizeCode}: chiều cao ${chosen.heightMinCm}-${chosen.heightMaxCm}cm, cân nặng ${chosen.weightMinKg}-${chosen.weightMaxKg}kg.`,
       score: 1,
     },
@@ -749,7 +749,7 @@ export function executeTier0SearchInStockOutfits(
   const citations: GroundedCitation[] = [
     {
       sourceId: 'catalog_in_stock_index_tier0',
-      title: 'Tồn kho thực tế theo size tại TryVibe Atelier (Tier-0)',
+      title: 'Tồn kho thực tế theo size tại TryVibe Fashion Store (Tier-0)',
       snippet: `Tìm thấy ${matched.length} thiết kế đang còn hàng khớp bộ lọc khách hàng.`,
       score: 1,
     },

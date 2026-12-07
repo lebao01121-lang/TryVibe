@@ -80,7 +80,7 @@ export default function StorefrontError({
         </div>
 
         <p className="atelier-eyebrow text-[#8A672C]">
-          TryVibe · Fashion Atelier
+          TryVibe · Fashion Store
         </p>
 
         <h1 className="font-editorial mt-3 text-4xl leading-tight font-light text-[#1C1410] sm:text-5xl">
@@ -89,7 +89,7 @@ export default function StorefrontError({
 
         <p className="mx-auto mt-4 max-w-md text-sm leading-relaxed text-[#7A6A5B]">
           Một chi tiết hiển thị vừa gặp sự cố ngoài dự kiến. Bạn có thể tải lại
-          trang ngay lập tức hoặc quay về phòng trưng bày chính của nhà mốt.
+          trang ngay lập tức hoặc quay về trang chủ TryVibe.
         </p>
 
         {error?.digest ? (

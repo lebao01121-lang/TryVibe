@@ -6,7 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { createApiErrorResponse, ErrorCode } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import { createLogger, getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
 import { SERVICE_NAME } from '../config/env';
 
@@ -29,6 +29,8 @@ function mapStatusToErrorCode(status: number): ErrorCode {
 
 @Catch()
 export class NotifyHttpExceptionFilter implements ExceptionFilter {
+  private readonly logger = createLogger(SERVICE_NAME);
+
   catch(exception: unknown, host: ArgumentsHost): void {
     const ctx = host.switchToHttp();
     const req = ctx.getRequest<Request>();
@@ -65,7 +67,29 @@ export class NotifyHttpExceptionFilter implements ExceptionFilter {
         }
       }
     } else if (exception instanceof Error) {
-      message = exception.message;
+      // Never expose raw DB/SQL/internal runtime errors on HTTP 500 responses
+      this.logger.error(
+        {
+          correlationId,
+          method: req.method,
+          path: req.originalUrl ?? req.url,
+          errName: exception.name,
+          errMessage: exception.message,
+        },
+        'Unhandled exception in notify-review service',
+      );
+      message = 'Internal notify-review service error';
+    } else {
+      this.logger.error(
+        {
+          correlationId,
+          method: req.method,
+          path: req.originalUrl ?? req.url,
+          err: String(exception),
+        },
+        'Unhandled non-Error exception in notify-review service',
+      );
+      message = 'Internal notify-review service error';
     }
 
     res.status(status).json(

@@ -9,19 +9,21 @@ export const EXPECTED_DATABASE_NAME = 'auth_db';
 
 export const DEFAULT_AUTH_DATABASE_URL =
   'postgresql://svc_auth:Atelier_Auth2026!@127.0.0.1:5432/auth_db?schema=public';
+export const DEFAULT_REDIS_URL = 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
+export const DEFAULT_SMTP_FROM = 'TryVibe Atelier <noreply@tryvibe.local>';
+export const DEFAULT_MFA_ENCRYPTION_KEY = 'atelier_local_dev_mfa_encryption_key_2026';
+export const DEFAULT_INTERNAL_SERVICE_SECRET = 'Atelier_Internal_Svc_2026!';
+export const DEFAULT_TRUST_PROXY_CIDRS = ['127.0.0.1/32', '::1/128'] as const;
 
 export const DEFAULT_ALLOWED_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:3001',
-  'http://localhost:3002',
   'http://localhost:4000',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
-  'http://127.0.0.1:3002',
   'http://127.0.0.1:4000',
   'https://localhost',
   'https://admin.localhost',
-  'https://partner.localhost',
 ] as const;
 
 export interface AuthCustomerConfig {
@@ -61,6 +63,7 @@ export interface AuthCustomerConfig {
     mfaEncryptionKey: string;
     internalServiceSecret: string;
     allowedOrigins: string[];
+    trustedProxyCidrs: string[];
   };
   oauth: {
     google: {
@@ -76,12 +79,20 @@ export interface AuthCustomerConfig {
       enabled: boolean;
     };
     adminExceptionEmails: string[];
+    partnerExceptionEmails: string[];
     storefrontRedirectBase: string;
     adminRedirectBase: string;
+    partnerRedirectBase: string;
   };
   infra: {
     redisConfigured: boolean;
     rabbitmqConfigured: boolean;
+  };
+  upstreams?: {
+    orderRmaServiceUrl: string;
+  };
+  crm?: {
+    rfmRecomputeIntervalMs: number;
   };
 }
 
@@ -173,57 +184,138 @@ function parseEmailList(raw: string | undefined, fallback: readonly string[]): s
   return [...unique];
 }
 
-export function loadAuthCustomerConfig(): AuthCustomerConfig {
-  loadRootEnv();
+function parseTrustProxyCidrs(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === '') {
+    return [...DEFAULT_TRUST_PROXY_CIDRS];
+  }
+  const parsed = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return parsed.length > 0 ? [...new Set(parsed)] : [...DEFAULT_TRUST_PROXY_CIDRS];
+}
+
+function assertProductionSecretsFailClosed(params: {
+  nodeEnv: string;
+  rawMfaEncryptionKey: string | undefined;
+  rawInternalServiceSecret: string | undefined;
+  rawAuthDatabaseUrl: string | undefined;
+  rawRedisUrl: string | undefined;
+}): void {
+  if (params.nodeEnv.trim().toLowerCase() !== 'production') {
+    return;
+  }
+
+  const violations: string[] = [];
+
+  const mfaKey = params.rawMfaEncryptionKey?.trim() || '';
+  if (
+    !mfaKey ||
+    mfaKey === DEFAULT_MFA_ENCRYPTION_KEY ||
+    /^atelier_local_dev/i.test(mfaKey)
+  ) {
+    violations.push('MFA_ENCRYPTION_KEY must be explicitly configured with a non-default secret in production');
+  }
+
+  const internalSecret = params.rawInternalServiceSecret?.trim() || '';
+  if (
+    !internalSecret ||
+    internalSecret === DEFAULT_INTERNAL_SERVICE_SECRET ||
+    /^atelier_local_dev/i.test(internalSecret)
+  ) {
+    violations.push(
+      'INTERNAL_SERVICE_SECRET must be explicitly configured with a non-default secret in production',
+    );
+  }
+
+  const authDbUrl = params.rawAuthDatabaseUrl?.trim() || '';
+  if (
+    !authDbUrl ||
+    authDbUrl === DEFAULT_AUTH_DATABASE_URL ||
+    authDbUrl.includes('Atelier_Auth2026!')
+  ) {
+    violations.push('AUTH_DATABASE_URL must be explicitly configured without dev default credentials in production');
+  }
+
+  const redisUrl = params.rawRedisUrl?.trim() || '';
+  if (
+    !redisUrl ||
+    redisUrl === DEFAULT_REDIS_URL ||
+    redisUrl.includes('Atelier_Redis2026!')
+  ) {
+    violations.push('REDIS_URL must be explicitly configured without dev default credentials in production');
+  }
+
+  if (violations.length > 0) {
+    throw new Error(
+      `Production fail-closed config check failed for ${SERVICE_NAME}: ${violations.join('; ')}.`,
+    );
+  }
+}
+
+export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCustomerConfig {
+  if (!envOverride) {
+    loadRootEnv();
+  }
+  const env = envOverride ?? process.env;
   const repoRoot = findRepoRoot(__dirname);
-  const redisUrl = process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
-  const redisPassword = process.env.REDIS_PASSWORD?.trim() || undefined;
+  const nodeEnv = env.NODE_ENV ?? 'development';
 
-  const smtpHost = process.env.SMTP_HOST?.trim() || '127.0.0.1';
-  const smtpPort = parsePort(process.env.SMTP_PORT, 1025);
-  const smtpSecure = parseOptionalBoolean(process.env.SMTP_SECURE, smtpPort === 465);
-  const smtpUser = process.env.SMTP_USER?.trim() || undefined;
-  const smtpPass = process.env.SMTP_PASS?.trim() || undefined;
-  const smtpFrom =
-    process.env.SMTP_FROM?.trim() || smtpUser || 'atelier@fashion-atelier.local';
+  assertProductionSecretsFailClosed({
+    nodeEnv,
+    rawMfaEncryptionKey: env.MFA_ENCRYPTION_KEY,
+    rawInternalServiceSecret: env.INTERNAL_SERVICE_SECRET,
+    rawAuthDatabaseUrl: env.AUTH_DATABASE_URL,
+    rawRedisUrl: env.REDIS_URL,
+  });
 
-  const googleClientId = process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() || '';
-  const googleClientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() || '';
+  const redisUrl = env.REDIS_URL?.trim() || DEFAULT_REDIS_URL;
+  const redisPassword = env.REDIS_PASSWORD?.trim() || undefined;
+
+  const smtpHost = env.SMTP_HOST?.trim() || '127.0.0.1';
+  const smtpPort = parsePort(env.SMTP_PORT, 1025);
+  const smtpSecure = parseOptionalBoolean(env.SMTP_SECURE, smtpPort === 465);
+  const smtpUser = env.SMTP_USER?.trim() || undefined;
+  const smtpPass = env.SMTP_PASS?.trim() || undefined;
+  const smtpFrom = env.SMTP_FROM?.trim() || smtpUser || DEFAULT_SMTP_FROM;
+
+  const googleClientId = env.GOOGLE_OAUTH_CLIENT_ID?.trim() || '';
+  const googleClientSecret = env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() || '';
   const googleCallbackUrl =
-    process.env.GOOGLE_OAUTH_CALLBACK_URL?.trim() ||
+    env.GOOGLE_OAUTH_CALLBACK_URL?.trim() ||
     'http://localhost:4000/api/v1/auth/oauth/google/callback';
 
-  const githubClientId = process.env.GITHUB_OAUTH_CLIENT_ID?.trim() || '';
-  const githubClientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET?.trim() || '';
+  const githubClientId = env.GITHUB_OAUTH_CLIENT_ID?.trim() || '';
+  const githubClientSecret = env.GITHUB_OAUTH_CLIENT_SECRET?.trim() || '';
   const githubCallbackUrl =
-    process.env.GITHUB_OAUTH_CALLBACK_URL?.trim() ||
+    env.GITHUB_OAUTH_CALLBACK_URL?.trim() ||
     'http://localhost:4000/api/v1/auth/oauth/github/callback';
 
-  const adminExceptionEmails = parseEmailList(process.env.OAUTH_ADMIN_EXCEPTION_EMAILS, [
-    'lebao01121@gmail.com',
-  ]);
+  const adminExceptionEmails = parseEmailList(env.OAUTH_ADMIN_EXCEPTION_EMAILS, []);
+  const partnerExceptionEmails: string[] = [];
   const storefrontRedirectBase = (
-    process.env.OAUTH_STOREFRONT_REDIRECT_BASE?.trim() ||
-    process.env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
+    env.OAUTH_STOREFRONT_REDIRECT_BASE?.trim() ||
+    env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
     'http://localhost:3000'
   ).replace(/\/+$/, '');
   const adminRedirectBase = (
-    process.env.OAUTH_ADMIN_REDIRECT_BASE?.trim() ||
-    process.env.NEXT_PUBLIC_ADMIN_PORTAL_URL?.trim() ||
+    env.OAUTH_ADMIN_REDIRECT_BASE?.trim() ||
+    env.NEXT_PUBLIC_ADMIN_PORTAL_URL?.trim() ||
     'http://localhost:3001'
   ).replace(/\/+$/, '');
+  const partnerRedirectBase = storefrontRedirectBase;
 
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(process.env.AUTH_CUSTOMER_PORT ?? process.env.PORT, DEFAULT_PORT),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    port: parsePort(env.AUTH_CUSTOMER_PORT ?? env.PORT, DEFAULT_PORT),
+    nodeEnv,
     repoRoot,
-    database: parseIsolatedDatabaseTarget(process.env.AUTH_DATABASE_URL),
+    database: parseIsolatedDatabaseTarget(env.AUTH_DATABASE_URL),
     redis: {
       url: redisUrl,
       ...(redisPassword ? { password: redisPassword } : {}),
-      configured: Boolean(process.env.REDIS_URL?.trim()),
+      configured: Boolean(env.REDIS_URL?.trim()),
     },
     smtp: {
       host: smtpHost,
@@ -241,12 +333,13 @@ export function loadAuthCustomerConfig(): AuthCustomerConfig {
     },
     security: {
       mfaEncryptionKey:
-        process.env.MFA_ENCRYPTION_KEY?.trim() ||
-        process.env.JWT_ACCESS_SECRET?.trim() ||
-        'atelier_local_dev_mfa_encryption_key_2026',
+        env.MFA_ENCRYPTION_KEY?.trim() ||
+        env.JWT_ACCESS_SECRET?.trim() ||
+        DEFAULT_MFA_ENCRYPTION_KEY,
       internalServiceSecret:
-        process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!',
-      allowedOrigins: parseAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS),
+        env.INTERNAL_SERVICE_SECRET?.trim() || DEFAULT_INTERNAL_SERVICE_SECRET,
+      allowedOrigins: parseAllowedOrigins(env.CORS_ALLOWED_ORIGINS),
+      trustedProxyCidrs: parseTrustProxyCidrs(env.TRUST_PROXY_CIDRS),
     },
     oauth: {
       google: {
@@ -262,12 +355,25 @@ export function loadAuthCustomerConfig(): AuthCustomerConfig {
         enabled: Boolean(githubClientId && githubClientSecret),
       },
       adminExceptionEmails,
+      partnerExceptionEmails,
       storefrontRedirectBase,
       adminRedirectBase,
+      partnerRedirectBase,
     },
     infra: {
-      redisConfigured: Boolean(process.env.REDIS_URL?.trim()),
-      rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
+      redisConfigured: Boolean(env.REDIS_URL?.trim()),
+      rabbitmqConfigured: Boolean(env.RABBITMQ_URL?.trim()),
+    },
+    upstreams: {
+      orderRmaServiceUrl: (
+        env.ORDER_RMA_SERVICE_URL?.trim() || 'http://127.0.0.1:4006'
+      ).replace(/\/+$/, ''),
+    },
+    crm: {
+      rfmRecomputeIntervalMs: (() => {
+        const parsed = Number.parseInt(env.CRM_RFM_RECOMPUTE_INTERVAL_MS?.trim() || '', 10);
+        return Number.isFinite(parsed) && parsed >= 30_000 ? parsed : 6 * 60 * 60 * 1000;
+      })(),
     },
   };
 }

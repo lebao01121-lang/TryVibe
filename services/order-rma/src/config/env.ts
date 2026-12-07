@@ -19,6 +19,7 @@ export interface OrderRmaConfig {
   corsAllowedOrigins: string[];
   reservationTtlSeconds: number;
   sweeperIntervalMs: number;
+  einvoiceRequestWindowHours?: number;
   database: {
     envVar: string;
     configured: boolean;
@@ -70,6 +71,12 @@ export interface OrderRmaConfig {
       token: string | null;
       apiUrl: string;
       webhookSecret: string;
+    };
+    viettelpost?: {
+      token: string | null;
+      apiUrl: string;
+      webhookSecret: string;
+      groupAddressId: number;
     };
   };
 }
@@ -139,10 +146,8 @@ function parseCorsOrigins(raw: string | undefined): string[] {
   const defaults = [
     'http://localhost:3000',
     'http://localhost:3001',
-    'http://localhost:3002',
     'http://127.0.0.1:3000',
     'http://127.0.0.1:3001',
-    'http://127.0.0.1:3002',
     'http://127.0.0.1:4000',
     'http://localhost:4000',
   ];
@@ -173,23 +178,79 @@ function parseIsolatedDatabaseTarget(rawUrl: string | undefined): OrderRmaConfig
 
 export function loadOrderRmaConfig(): OrderRmaConfig {
   loadRootEnv();
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const internalServiceSecret =
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || DEFAULT_INTERNAL_SECRET;
   const rabbitmqUrl = process.env.RABBITMQ_URL?.trim() ?? '';
   const rabbitmqConfigured = rabbitmqUrl.length > 0;
+  const effectiveRabbitmqUrl = rabbitmqUrl || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
+  const database = parseIsolatedDatabaseTarget(process.env.ORDER_DATABASE_URL);
+  const ghnWebhookSecret =
+    process.env.GHN_WEBHOOK_SECRET?.trim() || 'Atelier_GHN_Webhook_2026!';
+  const ghtkWebhookSecret =
+    process.env.GHTK_WEBHOOK_SECRET?.trim() || 'Atelier_GHTK_Webhook_2026!';
+  const ahamoveWebhookSecret =
+    process.env.AHAMOVE_WEBHOOK_SECRET?.trim() || 'Atelier_AhaMove_Webhook_2026!';
+  const viettelpostWebhookSecret =
+    process.env.VIETTELPOST_WEBHOOK_SECRET?.trim() || 'Atelier_ViettelPost_Webhook_2026!';
+
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === DEFAULT_INTERNAL_SECRET ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (!database.configured || database.url.includes('Atelier_Order2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (effectiveRabbitmqUrl.includes('Atelier_Mq2026!')) {
+      violations.push('RABBITMQ_URL');
+    }
+    if (!process.env.GHN_WEBHOOK_SECRET?.trim() || ghnWebhookSecret === 'Atelier_GHN_Webhook_2026!') {
+      violations.push('GHN_WEBHOOK_SECRET');
+    }
+    if (!process.env.GHTK_WEBHOOK_SECRET?.trim() || ghtkWebhookSecret === 'Atelier_GHTK_Webhook_2026!') {
+      violations.push('GHTK_WEBHOOK_SECRET');
+    }
+    if (
+      !process.env.AHAMOVE_WEBHOOK_SECRET?.trim() ||
+      ahamoveWebhookSecret === 'Atelier_AhaMove_Webhook_2026!'
+    ) {
+      violations.push('AHAMOVE_WEBHOOK_SECRET');
+    }
+    if (
+      !process.env.VIETTELPOST_WEBHOOK_SECRET?.trim() ||
+      viettelpostWebhookSecret === 'Atelier_ViettelPost_Webhook_2026!'
+    ) {
+      violations.push('VIETTELPOST_WEBHOOK_SECRET');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
 
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
     port: parsePort(process.env.ORDER_RMA_PORT ?? process.env.PORT, DEFAULT_PORT),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
-    internalServiceSecret:
-      process.env.INTERNAL_SERVICE_SECRET?.trim() || DEFAULT_INTERNAL_SECRET,
+    nodeEnv,
+    internalServiceSecret,
     corsAllowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS),
     reservationTtlSeconds: 900,
     sweeperIntervalMs: 20_000,
-    database: parseIsolatedDatabaseTarget(process.env.ORDER_DATABASE_URL),
+    einvoiceRequestWindowHours: (() => {
+      const parsed = Number.parseInt(process.env.EINVOICE_REQUEST_WINDOW_HOURS?.trim() || '', 10);
+      return Number.isInteger(parsed) && parsed >= 1 && parsed <= 720 ? parsed : 24;
+    })(),
+    database,
     rabbitmq: {
       configured: rabbitmqConfigured,
-      url: rabbitmqUrl || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672',
+      url: effectiveRabbitmqUrl,
     },
     upstreams: {
       authCustomerServiceUrl: normalizeUrl(
@@ -243,8 +304,7 @@ export function loadOrderRmaConfig(): OrderRmaConfig {
           process.env.GHN_API_URL,
           'https://dev-online-gateway.ghn.vn/shiip/public-api',
         ),
-        webhookSecret:
-          process.env.GHN_WEBHOOK_SECRET?.trim() || 'Atelier_GHN_Webhook_2026!',
+        webhookSecret: ghnWebhookSecret,
         fromDistrictId: Number.parseInt(process.env.GHN_FROM_DISTRICT_ID?.trim() || '1482', 10) || 1482,
         fromWardCode: process.env.GHN_FROM_WARD_CODE?.trim() || '1A0107',
       },
@@ -254,14 +314,23 @@ export function loadOrderRmaConfig(): OrderRmaConfig {
           process.env.GHTK_API_URL,
           'https://services.giaohangtietkiem.vn',
         ),
-        webhookSecret:
-          process.env.GHTK_WEBHOOK_SECRET?.trim() || 'Atelier_GHTK_Webhook_2026!',
+        webhookSecret: ghtkWebhookSecret,
       },
       ahamove: {
         token: process.env.AHAMOVE_TOKEN?.trim() || null,
         apiUrl: normalizeUrl(process.env.AHAMOVE_API_URL, 'https://apistg.ahamove.com'),
-        webhookSecret:
-          process.env.AHAMOVE_WEBHOOK_SECRET?.trim() || 'Atelier_AhaMove_Webhook_2026!',
+        webhookSecret: ahamoveWebhookSecret,
+      },
+      viettelpost: {
+        token: process.env.VIETTELPOST_TOKEN?.trim() || null,
+        apiUrl: normalizeUrl(
+          process.env.VIETTELPOST_API_URL,
+          'https://partner.viettelpost.vn/v2',
+        ),
+        webhookSecret: viettelpostWebhookSecret,
+        groupAddressId:
+          Number.parseInt(process.env.VIETTELPOST_GROUP_ADDRESS_ID?.trim() || '10001', 10) ||
+          10001,
       },
     },
   };

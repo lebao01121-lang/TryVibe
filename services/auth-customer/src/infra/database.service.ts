@@ -10,7 +10,7 @@ import {
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import { AUTH_CONFIG_TOKEN, type AuthCustomerConfig } from '../config/env';
-import { seedAuthDatabase } from '../db/seed';
+import { bootstrapAuthSystem } from '../db/bootstrap';
 import { AuthRedisService } from './redis.service';
 
 @Injectable()
@@ -33,7 +33,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     const schemaSql = this.loadSchemaSql();
     await this.client.exec(schemaSql);
 
-    const seedSummary = await seedAuthDatabase(this.client);
+    const bootstrapSummary = await bootstrapAuthSystem(this.client, {
+      nodeEnv: this.config.nodeEnv,
+    });
     await this.syncAllUsersPermissionVersionsToRedis();
 
     this.ready = true;
@@ -42,9 +44,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         mode: this.client.mode,
         dbName: this.client.dbName,
         ...(this.client.dataDir ? { dataDir: this.client.dataDir } : {}),
-        ...seedSummary,
+        ...bootstrapSummary,
       },
-      'Isolated auth_db migrated, seeded, and synced with Redis',
+      'Isolated auth_db migrated, bootstrapped (RBAC + Owner SUPER_ADMIN), and synced with Redis',
     );
   }
 

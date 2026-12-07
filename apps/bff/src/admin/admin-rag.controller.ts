@@ -14,7 +14,6 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
   createApiErrorResponse,
   ErrorCode,
@@ -27,7 +26,10 @@ import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability
 import type { Request, Response } from 'express';
 import { HttpProxyService } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
-import { buildCanonicalQueryString } from '../common/sanitize';
+import {
+  buildCanonicalQueryString,
+  redactBffLayer5Fields,
+} from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import { CurrentUser, RequirePermissions } from '../security/auth-types';
@@ -254,7 +256,7 @@ export class AdminRagController {
     });
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -296,7 +298,7 @@ export class AdminRagController {
     });
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -374,7 +376,7 @@ export class AdminRagController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (respBody) => {
-      const redacted = redactRestrictedFields(respBody, user.roles);
+      const redacted = redactBffLayer5Fields(respBody, user.roles);
       return upstream.ok ? attachCopilotCacheFlushMeta(redacted, flushedKeys) : redacted;
     });
   }
@@ -457,7 +459,7 @@ export class AdminRagController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (respBody) => {
-      const redacted = redactRestrictedFields(respBody, user.roles);
+      const redacted = redactBffLayer5Fields(respBody, user.roles);
       return upstream.ok ? attachCopilotCacheFlushMeta(redacted, flushedKeys) : redacted;
     });
   }
@@ -532,7 +534,7 @@ export class AdminRagController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (respBody) => {
-      const redacted = redactRestrictedFields(respBody, user.roles);
+      const redacted = redactBffLayer5Fields(respBody, user.roles);
       return upstream.ok ? attachCopilotCacheFlushMeta(redacted, flushedKeys) : redacted;
     });
   }
@@ -596,7 +598,7 @@ export class AdminRagController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (respBody) => {
-      const redacted = redactRestrictedFields(respBody, user.roles);
+      const redacted = redactBffLayer5Fields(respBody, user.roles);
       return upstream.ok ? attachCopilotCacheFlushMeta(redacted, flushedKeys) : redacted;
     });
   }
@@ -644,7 +646,7 @@ export class AdminRagController {
     });
 
     this.proxy.sendProxyResponse(res, upstream, (respBody) =>
-      redactRestrictedFields(respBody, user.roles),
+      redactBffLayer5Fields(respBody, user.roles),
     );
   }
 }

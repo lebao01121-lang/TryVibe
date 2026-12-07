@@ -10,6 +10,7 @@
     "start": "node dist/main.js",
     "dev": "tsx watch src/main.ts",
     "lint": "eslint .",
+    "test": "vitest run",
     "test:oauth": "tsx test/oauth-policy.test.ts"
   },
   "dependencies": {

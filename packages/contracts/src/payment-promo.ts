@@ -1,4 +1,21 @@
 import { z } from 'zod';
+import { LoyaltyTierSchema } from './auth';
+import {
+  CampaignTrueNetRoasSchema,
+  EditorialArticleSchema,
+  FlashSaleEventDtoSchema,
+  HeroStageSlotSchema,
+  KolAffiliateSchema,
+  KolPayoutSettlementSchema,
+  KolSeedingShipmentSchema,
+  MarginGuardResultSchema,
+  MarketingBroadcastDtoSchema,
+  MarketingCampaignDtoSchema,
+  PromoBannerDtoSchema,
+  PromotionRuleJsonbSchema,
+  PromotionStackingGroupSchema,
+  SocialPostSchema,
+} from './marketing-growth';
 
 export const PromoType = {
   PERCENT: 'PERCENT',
@@ -20,6 +37,7 @@ export const PromoTypeSchema = z.enum([
 
 export const PromoStatus = {
   NHAP_AI: 'NHAP_AI',
+  PENDING_HITL_APPROVAL: 'PENDING_HITL_APPROVAL',
   ACTIVE: 'ACTIVE',
   INACTIVE: 'INACTIVE',
   PAUSED: 'PAUSED',
@@ -29,6 +47,7 @@ export const PromoStatus = {
 export type PromoStatus = (typeof PromoStatus)[keyof typeof PromoStatus];
 export const PromoStatusSchema = z.enum([
   PromoStatus.NHAP_AI,
+  PromoStatus.PENDING_HITL_APPROVAL,
   PromoStatus.ACTIVE,
   PromoStatus.INACTIVE,
   PromoStatus.PAUSED,
@@ -64,6 +83,8 @@ export const PaymentProvider = {
   VNPAY: 'VNPAY',
   MOMO: 'MOMO',
   COD: 'COD',
+  CASH: 'CASH',
+  POS_CARD: 'POS_CARD',
 } as const;
 export type PaymentProvider = (typeof PaymentProvider)[keyof typeof PaymentProvider];
 export const PaymentProviderSchema = z.enum([
@@ -71,6 +92,8 @@ export const PaymentProviderSchema = z.enum([
   PaymentProvider.VNPAY,
   PaymentProvider.MOMO,
   PaymentProvider.COD,
+  PaymentProvider.CASH,
+  PaymentProvider.POS_CARD,
 ]);
 
 export const PaymentTransactionStatus = {
@@ -94,20 +117,29 @@ export const PaymentTransactionStatusSchema = z.enum([
 
 export const EvaluatePromotionLineItemSchema = z.object({
   skuId: z.string().min(1),
+  skuCode: z.string().min(1).optional(),
   productId: z.string().min(1).optional(),
+  categorySlug: z.string().trim().min(1).nullable().optional(),
+  sizeCode: z.string().min(1).optional(),
   unitPriceVnd: z.number().int().nonnegative(),
   qty: z.number().int().positive(),
   slot: z.string().nullable().optional(),
+  bundleGroupId: z.string().nullable().optional(),
 });
 export type EvaluatePromotionLineItem = z.infer<typeof EvaluatePromotionLineItemSchema>;
 
 export const EvaluatePromotionDtoSchema = z.object({
   voucherCode: z.string().trim().max(64).nullable().optional(),
+  shippingPromoCode: z.string().trim().max(64).nullable().optional(),
   items: z.array(EvaluatePromotionLineItemSchema).min(1),
   subtotalVnd: z.number().int().nonnegative().optional(),
   shippingFeeVnd: z.number().int().nonnegative().default(0),
   userId: z.string().min(1).nullable().optional(),
   isNewCustomer: z.boolean().optional(),
+  isFirstOrder: z.boolean().optional(),
+  loyaltyTier: LoyaltyTierSchema.nullable().optional(),
+  loyaltyPointsUsed: z.coerce.number().int().nonnegative().optional(),
+  loyaltyDiscountVnd: z.coerce.number().int().nonnegative().optional(),
   comboDistinctSlots: z.number().int().nonnegative().optional(),
 });
 export type EvaluatePromotionDTO = z.infer<typeof EvaluatePromotionDtoSchema>;
@@ -132,6 +164,16 @@ export const EvaluatePromotionResultDtoSchema = z.object({
   totalDiscountVnd: z.number().int().nonnegative(),
   allocatedItems: z.array(AllocatedItemDiscountSchema),
   reason: z.string().nullable(),
+  shippingPromoCode: z.string().nullable().optional(),
+  shippingPromotionId: z.string().nullable().optional(),
+  loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
+  stackingGroup: PromotionStackingGroupSchema.nullable().optional(),
+  autoAppliedCode: z.string().nullable().optional(),
+  marginGuard: MarginGuardResultSchema.optional(),
+  campaignId: z.string().min(1).nullable().optional(),
+  linkedAffiliateId: z.string().min(1).nullable().optional(),
+  affiliateCode: z.string().nullable().optional(),
+  linkedAffiliateUserId: z.string().min(1).nullable().optional(),
 });
 export type EvaluatePromotionResultDTO = z.infer<typeof EvaluatePromotionResultDtoSchema>;
 export type EvaluatePromotionResultDto = EvaluatePromotionResultDTO;
@@ -172,6 +214,7 @@ export type CreateClearanceCampaignDraftDto = CreateClearanceCampaignDraftDTO;
 
 export const PromotionDtoSchema = z.object({
   id: z.string().min(1),
+  campaignId: z.string().min(1).nullable().optional(),
   code: z.string().min(1),
   name: z.string().min(1),
   description: z.string().nullable(),
@@ -198,6 +241,22 @@ export const PromotionDtoSchema = z.object({
   applicableSpuIds: z.array(z.string()).optional(),
   targetSizes: z.array(z.string()).optional(),
   bonusTryonCredits: z.number().int().nonnegative().optional(),
+  ruleJsonb: PromotionRuleJsonbSchema.nullable().optional(),
+  targetCategorySlugs: z.array(z.string()).optional(),
+  minLoyaltyTier: LoyaltyTierSchema.nullable().optional(),
+  firstOrderOnly: z.boolean().optional(),
+  autoApply: z.boolean().optional(),
+  stackingGroup: PromotionStackingGroupSchema.optional(),
+  budgetCapVnd: z.number().int().nonnegative().nullable().optional(),
+  budgetSpentVnd: z.number().int().nonnegative().optional(),
+  minMarginGuardPct: z.number().min(0).max(100).nullable().optional(),
+  linkedAffiliateId: z.string().min(1).nullable().optional(),
+  affiliateCode: z.string().trim().max(40).nullable().optional(),
+  approvalAuditLogId: z.string().min(1).nullable().optional(),
+  marginGuard: MarginGuardResultSchema.optional(),
+  isPrivate: z.boolean().optional(),
+  shippingPromoCode: z.string().nullable().optional(),
+  loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -206,6 +265,7 @@ export type PromotionDto = PromotionDTO;
 
 export const CreatePromotionDtoSchema = z
   .object({
+    campaignId: z.string().min(1).nullable().optional(),
     code: z.string().trim().min(2).max(64),
     name: z.string().trim().min(2).max(255).optional(),
     title: z.string().trim().min(2).max(255).optional(),
@@ -229,6 +289,20 @@ export const CreatePromotionDtoSchema = z
     targetProductIds: z.array(z.string().min(1)).optional(),
     targetSizes: z.array(z.string().trim().min(1)).optional(),
     bonusTryonCredits: z.coerce.number().int().nonnegative().max(100).optional(),
+    ruleJsonb: PromotionRuleJsonbSchema.nullable().optional(),
+    targetCategorySlugs: z.array(z.string().trim().min(1)).optional(),
+    minLoyaltyTier: LoyaltyTierSchema.nullable().optional(),
+    firstOrderOnly: z.boolean().optional(),
+    autoApply: z.boolean().optional(),
+    stackingGroup: PromotionStackingGroupSchema.optional(),
+    budgetCapVnd: z.coerce.number().int().nonnegative().nullable().optional(),
+    budgetSpentVnd: z.coerce.number().int().nonnegative().optional(),
+    minMarginGuardPct: z.coerce.number().min(0).max(100).nullable().optional(),
+    linkedAffiliateId: z.string().min(1).nullable().optional(),
+    affiliateCode: z.string().trim().max(40).nullable().optional(),
+    isPrivate: z.boolean().optional(),
+    shippingPromoCode: z.string().trim().max(64).nullable().optional(),
+    loyaltyDiscountVnd: z.coerce.number().int().nonnegative().optional(),
     status: PromoStatusSchema.optional(),
     createdByActorType: z.enum(['USER', 'AI_COPILOT', 'SYSTEM']).optional(),
   })
@@ -239,6 +313,7 @@ export type CreatePromotionDTO = z.infer<typeof CreatePromotionDtoSchema>;
 export type CreatePromotionDto = CreatePromotionDTO;
 
 export const UpdatePromotionDtoSchema = z.object({
+  campaignId: z.string().min(1).nullable().optional(),
   code: z.string().trim().min(2).max(64).optional(),
   name: z.string().trim().min(2).max(255).optional(),
   title: z.string().trim().min(2).max(255).optional(),
@@ -262,6 +337,20 @@ export const UpdatePromotionDtoSchema = z.object({
   targetProductIds: z.array(z.string().min(1)).optional(),
   targetSizes: z.array(z.string().trim().min(1)).optional(),
   bonusTryonCredits: z.coerce.number().int().nonnegative().max(100).optional(),
+  ruleJsonb: PromotionRuleJsonbSchema.nullable().optional(),
+  targetCategorySlugs: z.array(z.string().trim().min(1)).optional(),
+  minLoyaltyTier: LoyaltyTierSchema.nullable().optional(),
+  firstOrderOnly: z.boolean().optional(),
+  autoApply: z.boolean().optional(),
+  stackingGroup: PromotionStackingGroupSchema.optional(),
+  budgetCapVnd: z.coerce.number().int().nonnegative().nullable().optional(),
+  budgetSpentVnd: z.coerce.number().int().nonnegative().optional(),
+  minMarginGuardPct: z.coerce.number().min(0).max(100).nullable().optional(),
+  linkedAffiliateId: z.string().min(1).nullable().optional(),
+  affiliateCode: z.string().trim().max(40).nullable().optional(),
+  isPrivate: z.boolean().optional(),
+  shippingPromoCode: z.string().trim().max(64).nullable().optional(),
+  loyaltyDiscountVnd: z.coerce.number().int().nonnegative().optional(),
   status: PromoStatusSchema.optional(),
   isActive: z.boolean().optional(),
 });
@@ -276,6 +365,36 @@ export const ApprovePromotionDraftDtoSchema = z
   .optional();
 export type ApprovePromotionDraftDTO = z.infer<typeof ApprovePromotionDraftDtoSchema>;
 export type ApprovePromotionDraftDto = ApprovePromotionDraftDTO;
+
+export const ApprovePromotionHitlDtoSchema = z
+  .object({
+    approvedBy: z.string().trim().min(1).max(180).optional(),
+    note: z.string().max(500).optional(),
+    totpCode: z.string().trim().min(4).max(16).optional(),
+    approvalAuditLogId: z.string().min(1).optional(),
+  })
+  .optional();
+export type ApprovePromotionHitlDTO = z.infer<typeof ApprovePromotionHitlDtoSchema>;
+export type ApprovePromotionHitlDto = ApprovePromotionHitlDTO;
+
+export const ApprovePromotionHitlResultSchema = z.object({
+  promotion: PromotionDtoSchema,
+  approvalAuditLogId: z.string().min(1),
+  approvedBy: z.string().min(1),
+  approvedAt: z.string(),
+});
+export type ApprovePromotionHitlResult = z.infer<typeof ApprovePromotionHitlResultSchema>;
+
+export const ResolveAffiliateByVoucherResultSchema = z.object({
+  matched: z.boolean(),
+  voucherCode: z.string().min(1),
+  promotionId: z.string().min(1).nullable(),
+  linkedAffiliateId: z.string().min(1).nullable(),
+  affiliateCode: z.string().nullable(),
+  affiliateUserId: z.string().min(1).nullable(),
+  campaignId: z.string().min(1).nullable().optional(),
+});
+export type ResolveAffiliateByVoucherResult = z.infer<typeof ResolveAffiliateByVoucherResultSchema>;
 
 export const AdminPromotionsQuerySchema = z.object({
   status: z.string().trim().optional(),
@@ -402,6 +521,9 @@ export const PaymentTransactionAdminDtoSchema = z.object({
   method: PaymentProviderSchema,
   txType: z.enum(['CHARGE', 'REFUND']),
   amountVnd: z.number().int().nonnegative(),
+  /** Layer 5 Redacted when caller lacks cost-price permission. */
+  gatewayFeeVnd: z.number().int().nonnegative().optional(),
+  netSettledVnd: z.number().int().optional(),
   refundedAmountVnd: z.number().int().nonnegative(),
   netRefundableVnd: z.number().int().nonnegative(),
   status: PaymentTransactionStatusSchema,
@@ -519,3 +641,20 @@ export const SePayOrderStatusSchema = z.object({
   message: z.string(),
 });
 export type SePayOrderStatusDTO = z.infer<typeof SePayOrderStatusSchema>;
+
+export const CampaignWorkspaceDtoSchema = z.object({
+  campaign: MarketingCampaignDtoSchema,
+  heroSlots: z.array(HeroStageSlotSchema).default([]),
+  flashSales: z.array(FlashSaleEventDtoSchema).default([]),
+  promotions: z.array(PromotionDtoSchema).default([]),
+  promoBanners: z.array(PromoBannerDtoSchema).default([]),
+  editorialArticles: z.array(EditorialArticleSchema).default([]),
+  socialPosts: z.array(SocialPostSchema).default([]),
+  kolAffiliates: z.array(KolAffiliateSchema).default([]),
+  kolSeedings: z.array(KolSeedingShipmentSchema).default([]),
+  kolSettlements: z.array(KolPayoutSettlementSchema).default([]),
+  broadcasts: z.array(MarketingBroadcastDtoSchema).default([]),
+  roas: CampaignTrueNetRoasSchema.nullable().optional(),
+});
+export type CampaignWorkspaceDTO = z.infer<typeof CampaignWorkspaceDtoSchema>;
+export type CampaignWorkspaceDto = CampaignWorkspaceDTO;

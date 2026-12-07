@@ -1280,7 +1280,7 @@ const SEED_NOTIFICATION_LOGS: readonly SeedNotificationLogBlueprint[] = [
   {
     eventId: 'evt-order-confirmed-2026-0001',
     channel: NotificationChannel.EMAIL,
-    recipient: 'minhanh.nguyen@atelier-demo.vn',
+    recipient: 'lebao01121@gmail.com',
     templateCode: 'ORDER_CONFIRMED_VI',
     status: 'SENT',
     retryCount: 0,
@@ -1314,6 +1314,12 @@ export interface NotifySeedSummary {
 }
 
 export async function runNotifyReviewSeed(db: AtelierDbClient): Promise<NotifySeedSummary> {
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    throw new Error(
+      '[runNotifyReviewSeed] Refusing to seed demo review/notification fixtures outside test environments (NODE_ENV=test / VITEST).',
+    );
+  }
+
   const existingReviewsRes = await db.query<{ count: string | number }>(
     'SELECT COUNT(*)::int AS count FROM product_reviews',
   );

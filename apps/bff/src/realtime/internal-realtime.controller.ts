@@ -10,10 +10,17 @@ import {
   Req,
 } from '@nestjs/common';
 import {
+  CHAT_ADMIN_QUEUE_ROOM,
+  CHAT_SOCKET_EVENTS,
+  ChatChannel,
+  ChatSessionStatus,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
+  getChatSessionRoom,
+  InternalChatRealtimeEventSchema,
   type ApiResponse,
+  type ChatBroadcastEventName,
 } from '@atelier/contracts';
 import {
   createLogger,
@@ -25,10 +32,13 @@ import type { Request } from 'express';
 import { BffRedisService } from '../common/redis.service';
 import { BFF_CONFIG_TOKEN, BFF_SERVICE_NAME, type BffConfig } from '../config/env';
 import {
+  CHAT_ADMIN_QUEUE_PRIVILEGED_ROOM,
   RealtimeGateway,
+  recordChatEventForReplay,
   recordOrderEventForReplay,
   recordTryOnEventForReplay,
   RootRealtimeGateway,
+  type ChatRealtimeEventName,
   type OrderRealtimeEventName,
   type TryOnRealtimeEventName,
 } from './realtime.gateway';
@@ -47,6 +57,27 @@ const ALLOWED_ORDER_EVENTS: ReadonlySet<string> = new Set([
   'order:delivered',
   'payment:late-alert',
 ]);
+
+const DEFAULT_ADMIN_QUEUE_CHAT_EVENTS: ReadonlySet<ChatBroadcastEventName> = new Set([
+  CHAT_SOCKET_EVENTS.HANDOVER_REQUESTED,
+  CHAT_SOCKET_EVENTS.HANDOVER_TAKEN,
+  CHAT_SOCKET_EVENTS.HANDOVER_RELEASED,
+  CHAT_SOCKET_EVENTS.SESSION_CLOSED,
+]);
+
+export interface InternalChatEventBody {
+  event?: string;
+  sessionId?: string;
+  channel?: string;
+  status?: string;
+  aiMuted?: boolean;
+  notifyAdminQueue?: boolean;
+  broadcastToAdminQueue?: boolean;
+  payload?: Record<string, unknown>;
+  timestamp?: string;
+  emittedAt?: string;
+  [key: string]: unknown;
+}
 
 export interface InternalTryOnEventBody {
   event?: string;
@@ -231,6 +262,125 @@ export class InternalRealtimeController {
         broadcasted: true,
         rooms,
         event: typedEvent,
+      },
+      {
+        correlationId,
+        service: this.config.serviceName,
+      },
+    );
+  }
+
+  @Post('chat-event')
+  @HttpCode(HttpStatus.OK)
+  async broadcastChatEvent(
+    @Body() body: InternalChatEventBody | undefined,
+    @Req() req: Request,
+  ): Promise<
+    ApiResponse<{
+      broadcasted: boolean;
+      room: string;
+      rooms: string[];
+      event: ChatRealtimeEventName;
+      notifyAdminQueue: boolean;
+      timestamp: string;
+    }>
+  > {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertInternalSecret(req, correlationId);
+
+    const parsed = InternalChatRealtimeEventSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new HttpException(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Body must include valid chat event (chat:message | chat:typing | chat:handover:requested | chat:handover:taken | chat:handover:released | chat:session:closed) and non-empty sessionId.',
+          { issues: parsed.error.issues },
+          { correlationId, service: this.config.serviceName },
+        ),
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const input = parsed.data;
+    const typedEvent: ChatRealtimeEventName = input.event;
+    const sessionId = input.sessionId;
+    const channel = input.channel ?? ChatChannel.STOREFRONT;
+    const timestamp = input.timestamp ?? input.emittedAt ?? new Date().toISOString();
+
+    const flatRest: Record<string, unknown> = {};
+    if (body && typeof body === 'object') {
+      for (const [k, v] of Object.entries(body)) {
+        if (
+          k !== 'event' &&
+          k !== 'sessionId' &&
+          k !== 'payload' &&
+          k !== 'notifyAdminQueue' &&
+          k !== 'broadcastToAdminQueue'
+        ) {
+          flatRest[k] = v;
+        }
+      }
+    }
+
+    const nestedPayload =
+      input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)
+        ? input.payload
+        : {};
+
+    const explicitNotifyQueue = input.notifyAdminQueue ?? input.broadcastToAdminQueue;
+    const notifyAdminQueue =
+      typeof explicitNotifyQueue === 'boolean'
+        ? explicitNotifyQueue
+        : DEFAULT_ADMIN_QUEUE_CHAT_EVENTS.has(typedEvent) ||
+          (typedEvent === CHAT_SOCKET_EVENTS.MESSAGE &&
+            (input.status === ChatSessionStatus.ESCALATED_TO_HUMAN ||
+              input.status === ChatSessionStatus.AGENT_HANDLING ||
+              input.aiMuted === true));
+
+    const mergedPayload: Record<string, unknown> = {
+      ...flatRest,
+      ...nestedPayload,
+      sessionId,
+      channel,
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.aiMuted !== undefined ? { aiMuted: input.aiMuted } : {}),
+      payload: nestedPayload,
+      correlationId: input.correlationId ?? correlationId,
+      timestamp,
+    };
+
+    const eventData = await recordChatEventForReplay(sessionId, typedEvent, mergedPayload, {
+      notifyAdminQueue,
+      redisOverride: this.redis,
+    });
+
+    this.realtimeGateway.emitChatEvent(sessionId, typedEvent, eventData, {
+      notifyAdminQueue,
+    });
+    this.rootRealtimeGateway.emitChatEvent(sessionId, typedEvent, eventData, {
+      notifyAdminQueue,
+    });
+
+    const sessionRoom = getChatSessionRoom(sessionId);
+    const adminQueueRoom =
+      channel === ChatChannel.STOREFRONT
+        ? CHAT_ADMIN_QUEUE_ROOM
+        : CHAT_ADMIN_QUEUE_PRIVILEGED_ROOM;
+    const rooms = notifyAdminQueue ? [sessionRoom, adminQueueRoom] : [sessionRoom];
+
+    this.logger.info(
+      { rooms, event: typedEvent, channel, notifyAdminQueue, correlationId },
+      'Broadcasted Chatbot realtime event to Socket.io rooms (/realtime and /)',
+    );
+
+    return createApiResponse(
+      {
+        broadcasted: true,
+        room: sessionRoom,
+        rooms,
+        event: typedEvent,
+        notifyAdminQueue,
+        timestamp,
       },
       {
         correlationId,

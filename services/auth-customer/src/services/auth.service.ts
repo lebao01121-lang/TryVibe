@@ -8,6 +8,7 @@ import {
   AuditActorType,
   AuthProvider,
   ErrorCode,
+  isLoginAllowedForRoles,
   isMfaRequiredForRoles,
   LoyaltyTier,
   Role,
@@ -29,6 +30,7 @@ import {
   ApiDomainException,
   extractBearerToken,
   extractClientIp,
+  extractCookieFromRequest,
   getCorrelationIdFromRequest,
   isHttpsRequest,
 } from '../common/api-exception';
@@ -52,7 +54,7 @@ import {
   verifyTotpCode,
   type StoredRecoveryCode,
 } from '../crypto/totp';
-import { getDailyTryOnLimitForTier } from '../db/seed';
+import { deterministicReferralCode, getDailyTryOnLimitForTier } from '../db/auth-helpers';
 import { DatabaseService } from '../infra/database.service';
 import { MailService } from '../infra/mail.service';
 import { AuthRedisService } from '../infra/redis.service';
@@ -80,6 +82,11 @@ export interface UserDbRow {
   loyalty_tier: LoyaltyTierValue;
   cod_trust_score: number;
   supplier_id: string | null;
+  date_of_birth?: Date | string | null;
+  referral_code?: string | null;
+  referred_by_user_id?: string | null;
+  marketing_email_opt_in?: boolean | null;
+  marketing_zns_opt_in?: boolean | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -89,6 +96,10 @@ export interface ExtendedUserSummaryDto extends UserSummaryDto {
   deletedAt?: string | null;
   codTrustScore?: number;
   vipTier?: LoyaltyTierValue;
+  dateOfBirth?: string | null;
+  referralCode?: string | null;
+  marketingEmailOptIn?: boolean;
+  marketingZnsOptIn?: boolean;
 }
 
 interface AuthSessionRow {
@@ -157,9 +168,20 @@ interface StoredPasswordResetRecord {
 
 const PASSWORD_RESET_TTL_SECONDS = 600;
 const PASSWORD_RESET_MAX_ATTEMPTS = 5;
+const EMAIL_OTP_TTL_SECONDS = 300;
+const EMAIL_OTP_MAX_ATTEMPTS = 5;
 const FORGOT_PASSWORD_EMAIL_LIMIT = 5;
 const FORGOT_PASSWORD_IP_LIMIT = 20;
 const FORGOT_PASSWORD_WINDOW_MS = 10 * 60 * 1000;
+
+function computeRemainingTtlSeconds(createdAtIso: string, maxTtlSeconds: number): number {
+  const createdMs = Date.parse(createdAtIso);
+  if (!Number.isFinite(createdMs)) {
+    return maxTtlSeconds;
+  }
+  const elapsedSeconds = Math.floor((Date.now() - createdMs) / 1000);
+  return Math.max(1, Math.min(maxTtlSeconds, maxTtlSeconds - elapsedSeconds));
+}
 
 function isLocalSmtpHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
@@ -326,6 +348,14 @@ export class AuthService {
       loyaltyTier: user.loyalty_tier,
       vipTier: user.loyalty_tier,
       codTrustScore: Number(user.cod_trust_score ?? 100),
+      dateOfBirth: user.date_of_birth
+        ? user.date_of_birth instanceof Date
+          ? user.date_of_birth.toISOString().slice(0, 10)
+          : String(user.date_of_birth).slice(0, 10)
+        : null,
+      referralCode: user.referral_code ?? null,
+      marketingEmailOptIn: user.marketing_email_opt_in !== false,
+      marketingZnsOptIn: Boolean(user.marketing_zns_opt_in),
       createdAt: toIso(user.created_at),
       updatedAt: toIso(user.updated_at),
     };
@@ -468,7 +498,7 @@ export class AuthService {
     const email = input.email.trim().toLowerCase();
     const phone = input.phone?.trim() || null;
     const correlationId = getCorrelationIdFromRequest(req);
-    const ipAddress = extractClientIp(req);
+    const ipAddress = this.getClientIp(req);
 
     const existingEmail = await this.db.query<{ id: string; auth_provider?: string | null }>(
       'SELECT id, auth_provider FROM users WHERE LOWER(email) = LOWER($1)',
@@ -507,13 +537,15 @@ export class AuthService {
 
     const userId = crypto.randomUUID();
     const passwordHash = hashPassword(input.password);
+    const referralCode = deterministicReferralCode(`${userId}:${email}`);
 
     const userSummary = await this.db.transaction(async (tx) => {
       await tx.query(
         `INSERT INTO users (
           id, email, phone, password_hash, full_name, status,
-          mfa_enabled, permission_version, loyalty_tier, cod_trust_score, supplier_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, FALSE, 1, $7, 100, NULL)`,
+          mfa_enabled, permission_version, loyalty_tier, cod_trust_score, supplier_id,
+          referral_code
+        ) VALUES ($1, $2, $3, $4, $5, $6, FALSE, 1, $7, 100, NULL, $8)`,
         [
           userId,
           email,
@@ -522,6 +554,7 @@ export class AuthService {
           input.fullName.trim(),
           UserStatus.ACTIVE,
           LoyaltyTier.BRONZE,
+          referralCode,
         ],
       );
 
@@ -543,6 +576,15 @@ export class AuthService {
          VALUES ($1, $2, 0, NOW() + INTERVAL '1 day')
          ON CONFLICT (user_id) DO NOTHING`,
         [userId, getDailyTryOnLimitForTier(LoyaltyTier.BRONZE)],
+      );
+
+      await tx.query(
+        `INSERT INTO loyalty_wallets (
+           user_id, available_points, pending_points, lifetime_earned_points,
+           lifetime_spent_points, lifetime_spend_vnd, current_tier, tier_updated_at
+         ) VALUES ($1, 0, 0, 0, 0, 0, $2, NOW())
+         ON CONFLICT (user_id) DO NOTHING`,
+        [userId, LoyaltyTier.BRONZE],
       );
 
       await this.audit.record(
@@ -637,6 +679,7 @@ export class AuthService {
     }
 
     const summaryWithoutMfa = await this.buildUserSummary(userRow);
+    this.assertLoginAllowedForRoles(summaryWithoutMfa.roles);
     const requiresMfa = isMfaRequiredForRoles(summaryWithoutMfa.roles) || Boolean(userRow.mfa_enabled);
     let mfaVerified = false;
 
@@ -748,6 +791,14 @@ export class AuthService {
     }
 
     const userSummary = await this.buildUserSummary(userRow, undefined, Boolean(session.mfa_verified));
+    if (!isLoginAllowedForRoles(userSummary.roles)) {
+      await this.db.query('UPDATE auth_sessions SET revoked = TRUE WHERE token_family_id = $1', [
+        session.token_family_id,
+      ]);
+      await this.redis.revokeTokenFamily(session.token_family_id);
+      this.clearAuthCookies(req, res);
+      this.assertLoginAllowedForRoles(userSummary.roles);
+    }
     const rotated = await this.rotateSessionAtomic({
       previousSession: session,
       user: userSummary,
@@ -814,7 +865,7 @@ export class AuthService {
     req: Request,
   ): Promise<ForgotPasswordResponse> {
     const email = input.email.trim().toLowerCase();
-    const ipAddress = extractClientIp(req) ?? '127.0.0.1';
+    const ipAddress = this.getClientIp(req) || '127.0.0.1';
     const correlationId = getCorrelationIdFromRequest(req);
 
     // Per-IP and per-email sliding-window rate limits
@@ -862,6 +913,11 @@ export class AuthService {
     const codeHash = sha256Hex(otpCode);
     const tokenHash = sha256Hex(recoveryToken);
 
+    const existingRaw = await this.redis.getPasswordResetKey(`email:${emailHash}`);
+    if (existingRaw) {
+      await this.clearPasswordResetArtifacts(emailHash, existingRaw);
+    }
+
     const record: StoredPasswordResetRecord = {
       userId: user.id,
       email,
@@ -871,7 +927,7 @@ export class AuthService {
       createdAt: new Date().toISOString(),
     };
 
-    // Store ONLY SHA-256 hashes (never plaintext OTP/token) in Redis with 600s TTL
+    // Store ONLY SHA-256 hashes bound to (normalizedEmail, sha256(code/token)) — never global `code:${codeHash}`
     await Promise.all([
       this.redis.setPasswordResetKey(
         `email:${emailHash}`,
@@ -879,15 +935,16 @@ export class AuthService {
         PASSWORD_RESET_TTL_SECONDS,
       ),
       this.redis.setPasswordResetKey(
-        `tok:${tokenHash}`,
-        emailHash,
+        `email_code:${emailHash}:${codeHash}`,
+        user.id,
         PASSWORD_RESET_TTL_SECONDS,
       ),
       this.redis.setPasswordResetKey(
-        `code:${codeHash}`,
-        emailHash,
+        `email_tok:${emailHash}:${tokenHash}`,
+        user.id,
         PASSWORD_RESET_TTL_SECONDS,
       ),
+      this.redis.resetPasswordResetAttempts(emailHash),
     ]);
 
     const storefrontBase = (
@@ -961,48 +1018,44 @@ export class AuthService {
     req: Request,
     res: Response,
   ): Promise<ResetPasswordResponse> {
-    assertStrongPassword(input.newPassword);
-
-    const rawSecret = (input.code ?? input.otp ?? input.token ?? '').trim();
-    if (!rawSecret) {
+    const normalizedEmail = input.email?.trim().toLowerCase() ?? '';
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
-        'Vui lòng cung cấp mã xác thực 6 chữ số hoặc token khôi phục.',
+        'Vui lòng cung cấp địa chỉ email tài khoản cần đặt lại mật khẩu.',
       );
     }
 
-    const compactOtpHash = sha256Hex(rawSecret.replace(/\s+/g, ''));
-    const rawTokenHash = sha256Hex(rawSecret);
-
-    let emailHash: string | null = null;
-    if (input.email && input.email.trim().length > 0) {
-      emailHash = sha256Hex(input.email.trim().toLowerCase());
-    } else {
-      if (input.token && input.token.trim().length > 0) {
-        emailHash = await this.redis.getPasswordResetKey(
-          `tok:${sha256Hex(input.token.trim())}`,
-        );
-      }
-      if (!emailHash) {
-        emailHash = await this.redis.getPasswordResetKey(`code:${compactOtpHash}`);
-      }
-      if (!emailHash) {
-        emailHash = await this.redis.getPasswordResetKey(`tok:${rawTokenHash}`);
-      }
-    }
-
-    if (!emailHash) {
-      throw new ApiDomainException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Mã khôi phục mật khẩu không hợp lệ hoặc đã hết hạn.',
-      );
-    }
-
+    const emailHash = sha256Hex(normalizedEmail);
     const recordKey = `email:${emailHash}`;
+
+    // Atomically increment attempt counter & enforce strict 5-attempt lockout BEFORE returning validation errors
+    const attempts = await this.redis.incrementPasswordResetAttempts(
+      emailHash,
+      PASSWORD_RESET_TTL_SECONDS,
+    );
+    if (attempts > PASSWORD_RESET_MAX_ATTEMPTS) {
+      const existingRaw = await this.redis.getPasswordResetKey(recordKey);
+      await this.clearPasswordResetArtifacts(emailHash, existingRaw);
+      throw new ApiDomainException(
+        HttpStatus.TOO_MANY_REQUESTS,
+        ErrorCode.RATE_LIMITED,
+        'Bạn đã nhập sai mã khôi phục mật khẩu quá số lần cho phép (5 lần). Mã hiện tại đã bị vô hiệu hóa, vui lòng yêu cầu mã mới.',
+        { maxAttempts: PASSWORD_RESET_MAX_ATTEMPTS },
+      );
+    }
+
     const rawStored = await this.redis.getPasswordResetKey(recordKey);
     if (!rawStored) {
+      if (attempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
+        throw new ApiDomainException(
+          HttpStatus.TOO_MANY_REQUESTS,
+          ErrorCode.RATE_LIMITED,
+          'Bạn đã nhập sai mã khôi phục mật khẩu quá số lần cho phép (5 lần). Vui lòng yêu cầu mã mới sau.',
+          { maxAttempts: PASSWORD_RESET_MAX_ATTEMPTS },
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
@@ -1022,41 +1075,81 @@ export class AuthService {
       );
     }
 
-    const codeMatched = constantTimeEqualString(compactOtpHash, stored.codeHash);
-    const tokenMatched = constantTimeEqualString(rawTokenHash, stored.tokenHash);
-
-    if (!codeMatched && !tokenMatched) {
-      const nextAttempts = (stored.attempts ?? 0) + 1;
-      if (nextAttempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
-        await Promise.all([
-          this.redis.deletePasswordResetKey(recordKey),
-          this.redis.deletePasswordResetKey(`tok:${stored.tokenHash}`),
-          this.redis.deletePasswordResetKey(`code:${stored.codeHash}`),
-        ]);
-      } else {
-        await this.redis.setPasswordResetKey(
-          recordKey,
-          JSON.stringify({ ...stored, attempts: nextAttempts }),
-          PASSWORD_RESET_TTL_SECONDS,
-        );
-      }
+    if ((stored.attempts ?? 0) >= PASSWORD_RESET_MAX_ATTEMPTS) {
+      await this.clearPasswordResetArtifacts(emailHash, rawStored);
       throw new ApiDomainException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Mã khôi phục mật khẩu không chính xác hoặc đã hết hạn.',
+        HttpStatus.TOO_MANY_REQUESTS,
+        ErrorCode.RATE_LIMITED,
+        'Bạn đã nhập sai mã khôi phục mật khẩu quá số lần cho phép (5 lần). Mã hiện tại đã bị vô hiệu hóa, vui lòng yêu cầu mã mới.',
+        { maxAttempts: PASSWORD_RESET_MAX_ATTEMPTS },
       );
     }
 
-    // Single-use: immediately delete recovery keys from Redis
+    const rawSecret = (input.code ?? input.otp ?? input.token ?? '').trim();
+    let codeMatched = false;
+    let tokenMatched = false;
+
+    if (rawSecret.length > 0) {
+      const compactOtpHash = sha256Hex(rawSecret.replace(/\s+/g, ''));
+      const rawTokenHash = sha256Hex(rawSecret);
+
+      const [boundCodeUserId, boundTokenUserId] = await Promise.all([
+        this.redis.getPasswordResetKey(`email_code:${emailHash}:${compactOtpHash}`),
+        this.redis.getPasswordResetKey(`email_tok:${emailHash}:${rawTokenHash}`),
+      ]);
+
+      codeMatched =
+        Boolean(boundCodeUserId) &&
+        boundCodeUserId === stored.userId &&
+        constantTimeEqualString(compactOtpHash, stored.codeHash);
+      tokenMatched =
+        Boolean(boundTokenUserId) &&
+        boundTokenUserId === stored.userId &&
+        constantTimeEqualString(rawTokenHash, stored.tokenHash);
+    }
+
+    if (!codeMatched && !tokenMatched) {
+      const nextAttempts = Math.max((stored.attempts ?? 0) + 1, attempts);
+      if (nextAttempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
+        await this.clearPasswordResetArtifacts(emailHash, rawStored);
+        throw new ApiDomainException(
+          HttpStatus.TOO_MANY_REQUESTS,
+          ErrorCode.RATE_LIMITED,
+          'Bạn đã nhập sai mã khôi phục mật khẩu quá số lần cho phép (5 lần). Mã hiện tại đã bị vô hiệu hóa, vui lòng yêu cầu mã mới.',
+          { maxAttempts: PASSWORD_RESET_MAX_ATTEMPTS },
+        );
+      }
+
+      const remainingTtl = computeRemainingTtlSeconds(
+        stored.createdAt,
+        PASSWORD_RESET_TTL_SECONDS,
+      );
+      await this.redis.setPasswordResetKey(
+        recordKey,
+        JSON.stringify({ ...stored, attempts: nextAttempts }),
+        remainingTtl,
+      );
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        rawSecret
+          ? 'Mã khôi phục mật khẩu không chính xác hoặc đã hết hạn.'
+          : 'Vui lòng cung cấp mã xác thực 6 chữ số hoặc token khôi phục.',
+        { attemptsRemaining: Math.max(0, PASSWORD_RESET_MAX_ATTEMPTS - nextAttempts) },
+      );
+    }
+
+    assertStrongPassword(input.newPassword);
+
+    // Single-use: immediately delete email-bound recovery keys & reset attempts in Redis
     await Promise.all([
-      this.redis.deletePasswordResetKey(recordKey),
-      this.redis.deletePasswordResetKey(`tok:${stored.tokenHash}`),
-      this.redis.deletePasswordResetKey(`code:${stored.codeHash}`),
+      this.clearPasswordResetArtifacts(emailHash, rawStored),
+      this.redis.resetPasswordResetAttempts(emailHash),
     ]);
 
     const newPasswordHash = hashPassword(input.newPassword);
     const correlationId = getCorrelationIdFromRequest(req);
-    const ipAddress = extractClientIp(req);
+    const ipAddress = this.getClientIp(req);
 
     const txResult = await this.db.transaction(async (tx) => {
       const existingUserRes = await tx.query<Pick<UserDbRow, 'id' | 'auth_provider'>>(
@@ -1204,7 +1297,7 @@ export class AuthService {
 
     const newPasswordHash = hashPassword(input.newPassword);
     const correlationId = getCorrelationIdFromRequest(req);
-    const ipAddress = extractClientIp(req);
+    const ipAddress = this.getClientIp(req);
 
     const txResult = await this.db.transaction(async (tx) => {
       const updatedUser = await tx.query<UserDbRow>(
@@ -1423,30 +1516,72 @@ export class AuthService {
     return summary;
   }
 
-  async setupTotp(authUser: JwtAccessPayload): Promise<TotpSetupResponse> {
-    const secret = generateTotpSecret(20);
-    const encryptedSecret = encryptTotpSecret(secret, this.config.security.mfaEncryptionKey);
-    const { plaintextCodes, storedCodes } = generateRecoveryCodes(8);
-    const otpauthUri = buildOtpAuthUri(authUser.email, secret, 'Fashion Atelier');
-    const qrSvgDataUrl = buildQrSvgDataUrl(otpauthUri, secret);
+  async setupTotp(
+    authUser: JwtAccessPayload,
+    options?: { mfaVerified?: boolean },
+  ): Promise<TotpSetupResponse> {
+    const callerMfaVerified =
+      options?.mfaVerified !== undefined
+        ? options.mfaVerified === true && authUser.mfaVerified === true
+        : authUser.mfaVerified === true;
 
-    await this.db.query(
-      `INSERT INTO two_factor_auth (user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at)
-       VALUES ($1, 'TOTP', $2, $3::jsonb, NULL)
-       ON CONFLICT (user_id) DO UPDATE
-       SET method = 'TOTP',
-           totp_secret_encrypted = EXCLUDED.totp_secret_encrypted,
-           recovery_codes_jsonb = EXCLUDED.recovery_codes_jsonb,
-           verified_at = NULL`,
-      [authUser.sub, encryptedSecret, JSON.stringify(storedCodes)],
-    );
+    return this.db.transaction(async (tx) => {
+      const userRes = await tx.query<Pick<UserDbRow, 'id' | 'mfa_enabled'>>(
+        'SELECT id, mfa_enabled FROM users WHERE id = $1 FOR UPDATE',
+        [authUser.sub],
+      );
+      if (userRes.rows.length === 0) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy thông tin người dùng.',
+        );
+      }
 
-    return {
-      secret,
-      otpauthUri,
-      qrSvgDataUrl,
-      recoveryCodes: plaintextCodes,
-    };
+      const twoFactorRes = await tx.query<Pick<TwoFactorRow, 'user_id' | 'method' | 'verified_at'>>(
+        'SELECT user_id, method, verified_at FROM two_factor_auth WHERE user_id = $1 FOR UPDATE',
+        [authUser.sub],
+      );
+
+      const userMfaEnabled = Boolean(userRes.rows[0].mfa_enabled);
+      const hasVerifiedTwoFactor = Boolean(twoFactorRes.rows[0]?.verified_at);
+
+      if ((userMfaEnabled || hasVerifiedTwoFactor) && !callerMfaVerified) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          'MFA_ALREADY_ENABLED',
+          'Tài khoản đã kích hoạt xác thực 2 lớp (2FA). Vui lòng xác minh 2FA hiện tại trước khi thiết lập lại TOTP.',
+          {
+            mfaEnabled: userMfaEnabled,
+            hasVerifiedTwoFactor,
+          },
+        );
+      }
+
+      const secret = generateTotpSecret(20);
+      const encryptedSecret = encryptTotpSecret(secret, this.config.security.mfaEncryptionKey);
+      const { plaintextCodes, storedCodes } = generateRecoveryCodes(8);
+      const otpauthUri = buildOtpAuthUri(authUser.email, secret, 'Fashion Atelier');
+      const qrSvgDataUrl = buildQrSvgDataUrl(otpauthUri, secret);
+
+      await tx.query(
+        `INSERT INTO two_factor_auth (user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at)
+         VALUES ($1, 'TOTP', $2, $3::jsonb, NULL)
+         ON CONFLICT (user_id) DO UPDATE
+         SET method = 'TOTP',
+             totp_secret_encrypted = EXCLUDED.totp_secret_encrypted,
+             recovery_codes_jsonb = EXCLUDED.recovery_codes_jsonb,
+             verified_at = NULL`,
+        [authUser.sub, encryptedSecret, JSON.stringify(storedCodes)],
+      );
+
+      return {
+        secret,
+        otpauthUri,
+        qrSvgDataUrl,
+        recoveryCodes: plaintextCodes,
+      };
+    });
   }
 
   async verifyTotp(
@@ -1455,7 +1590,40 @@ export class AuthService {
     req: Request,
     res: Response,
   ): Promise<TwoFactorVerifyResponse> {
-    const verified = await this.tryVerifyTotpOrRecovery(authUser.sub, code.trim());
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = this.getClientIp(req);
+
+    const verified = await this.db.transaction(async (tx) => {
+      const ok = await this.tryVerifyTotpOrRecoveryInTx(tx, authUser.sub, code.trim());
+      if (!ok) {
+        return false;
+      }
+
+      await tx.query(`UPDATE two_factor_auth SET verified_at = NOW() WHERE user_id = $1`, [
+        authUser.sub,
+      ]);
+      await tx.query(`UPDATE users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`, [
+        authUser.sub,
+      ]);
+
+      await this.audit.record(
+        {
+          actorId: authUser.sub,
+          actorEmail: authUser.email,
+          actorType: AuditActorType.USER,
+          action: 'MFA_TOTP_VERIFIED',
+          resourceType: 'two_factor_auth',
+          resourceId: authUser.sub,
+          afterJsonb: { method: 'TOTP', mfaVerified: true },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return true;
+    });
+
     if (!verified) {
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
@@ -1463,27 +1631,6 @@ export class AuthService {
         'Mã TOTP hoặc mã khôi phục không hợp lệ.',
       );
     }
-
-    await this.db.query(
-      `UPDATE two_factor_auth SET verified_at = NOW() WHERE user_id = $1`,
-      [authUser.sub],
-    );
-    await this.db.query(
-      `UPDATE users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`,
-      [authUser.sub],
-    );
-
-    await this.audit.record({
-      actorId: authUser.sub,
-      actorEmail: authUser.email,
-      actorType: AuditActorType.USER,
-      action: 'MFA_TOTP_VERIFIED',
-      resourceType: 'two_factor_auth',
-      resourceId: authUser.sub,
-      afterJsonb: { method: 'TOTP', mfaVerified: true },
-      correlationId: getCorrelationIdFromRequest(req),
-      ipAddress: extractClientIp(req),
-    });
 
     return this.upgradeSessionToMfaVerified(authUser, req, res);
   }
@@ -1506,7 +1653,7 @@ export class AuthService {
 
     const user = userRes.rows[0];
     const otpCode = generateNumericOtp(6);
-    const ttlSeconds = 300;
+    const ttlSeconds = EMAIL_OTP_TTL_SECONDS;
 
     await this.redis.setEmailOtp(user.id, otpCode, ttlSeconds);
 
@@ -1540,51 +1687,101 @@ export class AuthService {
     req: Request,
     res: Response,
   ): Promise<TwoFactorVerifyResponse> {
+    // Atomically increment attempt counter & enforce strict 5-attempt lockout BEFORE returning validation errors
+    const attempts = await this.redis.incrementEmailOtpAttempts(
+      authUser.sub,
+      EMAIL_OTP_TTL_SECONDS,
+    );
+    if (attempts > EMAIL_OTP_MAX_ATTEMPTS) {
+      await this.redis.deleteEmailOtp(authUser.sub);
+      throw new ApiDomainException(
+        HttpStatus.TOO_MANY_REQUESTS,
+        ErrorCode.RATE_LIMITED,
+        'Bạn đã nhập sai mã OTP Email quá số lần cho phép (5 lần). Mã hiện tại đã bị vô hiệu hóa, vui lòng yêu cầu mã mới.',
+        { maxAttempts: EMAIL_OTP_MAX_ATTEMPTS },
+      );
+    }
+
     const normalized = code.replace(/\s+/g, '');
     const expectedOtp = await this.redis.getEmailOtp(authUser.sub);
 
-    if (!expectedOtp || !constantTimeEqualString(normalized, expectedOtp)) {
+    if (
+      !expectedOtp ||
+      normalized.length === 0 ||
+      !constantTimeEqualString(normalized, expectedOtp)
+    ) {
+      if (attempts >= EMAIL_OTP_MAX_ATTEMPTS) {
+        await this.redis.deleteEmailOtp(authUser.sub);
+        throw new ApiDomainException(
+          HttpStatus.TOO_MANY_REQUESTS,
+          ErrorCode.RATE_LIMITED,
+          'Bạn đã nhập sai mã OTP Email quá số lần cho phép (5 lần). Mã hiện tại đã bị vô hiệu hóa, vui lòng yêu cầu mã mới.',
+          { maxAttempts: EMAIL_OTP_MAX_ATTEMPTS },
+        );
+      }
+
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
         ErrorCode.UNAUTHORIZED,
         'Mã OTP Email không đúng hoặc đã hết hạn.',
+        { attemptsRemaining: Math.max(0, EMAIL_OTP_MAX_ATTEMPTS - attempts) },
       );
     }
 
-    await this.redis.deleteEmailOtp(authUser.sub);
+    await Promise.all([
+      this.redis.deleteEmailOtp(authUser.sub),
+      this.redis.resetEmailOtpAttempts(authUser.sub),
+    ]);
 
-    await this.db.query(
-      `INSERT INTO two_factor_auth (user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at)
-       VALUES ($1, 'EMAIL_OTP', NULL, '[]'::jsonb, NOW())
-       ON CONFLICT (user_id) DO UPDATE
-       SET method = 'EMAIL_OTP',
-           verified_at = NOW()`,
-      [authUser.sub],
-    );
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = this.getClientIp(req);
 
-    await this.db.query(
-      `UPDATE users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`,
-      [authUser.sub],
-    );
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO two_factor_auth (user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at)
+         VALUES ($1, 'EMAIL_OTP', NULL, '[]'::jsonb, NOW())
+         ON CONFLICT (user_id) DO UPDATE
+         SET method = 'EMAIL_OTP',
+             verified_at = NOW()`,
+        [authUser.sub],
+      );
 
-    await this.audit.record({
-      actorId: authUser.sub,
-      actorEmail: authUser.email,
-      actorType: AuditActorType.USER,
-      action: 'MFA_EMAIL_OTP_VERIFIED',
-      resourceType: 'two_factor_auth',
-      resourceId: authUser.sub,
-      afterJsonb: { method: 'EMAIL_OTP', mfaVerified: true },
-      correlationId: getCorrelationIdFromRequest(req),
-      ipAddress: extractClientIp(req),
+      await tx.query(`UPDATE users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`, [
+        authUser.sub,
+      ]);
+
+      await this.audit.record(
+        {
+          actorId: authUser.sub,
+          actorEmail: authUser.email,
+          actorType: AuditActorType.USER,
+          action: 'MFA_EMAIL_OTP_VERIFIED',
+          resourceType: 'two_factor_auth',
+          resourceId: authUser.sub,
+          afterJsonb: { method: 'EMAIL_OTP', mfaVerified: true },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
     });
 
     return this.upgradeSessionToMfaVerified(authUser, req, res);
   }
 
   private async tryVerifyTotpOrRecovery(userId: string, candidateCode: string): Promise<boolean> {
-    const res = await this.db.query<TwoFactorRow>(
-      'SELECT * FROM two_factor_auth WHERE user_id = $1',
+    return this.db.transaction((tx) =>
+      this.tryVerifyTotpOrRecoveryInTx(tx, userId, candidateCode),
+    );
+  }
+
+  private async tryVerifyTotpOrRecoveryInTx(
+    tx: AtelierDbExecutor,
+    userId: string,
+    candidateCode: string,
+  ): Promise<boolean> {
+    const res = await tx.query<TwoFactorRow>(
+      'SELECT * FROM two_factor_auth WHERE user_id = $1 FOR UPDATE',
       [userId],
     );
     if (res.rows.length === 0) {
@@ -1613,7 +1810,7 @@ export class AuthService {
     );
     if (idx !== -1) {
       recoveryCodes[idx].used = true;
-      await this.db.query(
+      await tx.query(
         'UPDATE two_factor_auth SET recovery_codes_jsonb = $1::jsonb WHERE user_id = $2',
         [JSON.stringify(recoveryCodes), userId],
       );
@@ -1621,6 +1818,31 @@ export class AuthService {
     }
 
     return false;
+  }
+
+  private async clearPasswordResetArtifacts(
+    emailHash: string,
+    rawRecord?: string | null,
+  ): Promise<void> {
+    const deletions: Promise<void>[] = [this.redis.deletePasswordResetKey(`email:${emailHash}`)];
+    if (rawRecord) {
+      try {
+        const parsed = JSON.parse(rawRecord) as Partial<StoredPasswordResetRecord>;
+        if (parsed.codeHash) {
+          deletions.push(
+            this.redis.deletePasswordResetKey(`email_code:${emailHash}:${parsed.codeHash}`),
+          );
+        }
+        if (parsed.tokenHash) {
+          deletions.push(
+            this.redis.deletePasswordResetKey(`email_tok:${emailHash}:${parsed.tokenHash}`),
+          );
+        }
+      } catch {
+        // Ignore malformed JSON during cleanup
+      }
+    }
+    await Promise.all(deletions);
   }
 
   private async upgradeSessionToMfaVerified(
@@ -1711,6 +1933,17 @@ export class AuthService {
     return latest.rows[0] ?? null;
   }
 
+  assertLoginAllowedForRoles(roles: readonly Role[]): void {
+    if (!isLoginAllowedForRoles(roles)) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Cổng Đối tác (Partner Portal) đã ngừng hoạt động theo Kiến trúc 2 Portals. Tài khoản mang vai trò SUPPLIER không được phép đăng nhập hoặc cấp phiên mới.',
+        { roles },
+      );
+    }
+  }
+
   private async createFreshSessionAndTokens(params: {
     user: UserSummaryDto;
     mfaVerified: boolean;
@@ -1718,6 +1951,7 @@ export class AuthService {
     res: Response;
   }): Promise<{ accessToken: string; csrfToken: string }> {
     const { user, mfaVerified, req, res } = params;
+    this.assertLoginAllowedForRoles(user.roles);
     const refreshToken = generateOpaqueToken(48);
     const refreshTokenHash = sha256Hex(refreshToken);
     const tokenFamilyId = crypto.randomUUID();
@@ -1737,7 +1971,7 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + this.config.jwt.refreshTtlSeconds * 1000);
     const userAgent =
       typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 255) : null;
-    const ipAddress = extractClientIp(req);
+    const ipAddress = this.getClientIp(req);
 
     await this.db.query(
       `INSERT INTO auth_sessions (
@@ -1775,6 +2009,7 @@ export class AuthService {
     loginResponse: LoginResponse;
   }> {
     const { user, mfaVerified, mfaRequired, ipAddress, userAgent } = params;
+    this.assertLoginAllowedForRoles(user.roles);
     const sessionId = crypto.randomUUID();
     const refreshToken = generateOpaqueToken(48);
     const refreshTokenHash = sha256Hex(refreshToken);
@@ -1863,7 +2098,7 @@ export class AuthService {
       typeof req.headers['user-agent'] === 'string'
         ? req.headers['user-agent'].slice(0, 255)
         : previousSession.device_info;
-    const ipAddress = extractClientIp(req);
+    const ipAddress = this.getClientIp(req);
 
     const rotatedOk = await this.db.transaction(async (tx) => {
       const updated = await tx.query<{ id: string }>(
@@ -1947,7 +2182,7 @@ export class AuthService {
         revokedSessionCount: familySessions.rows.length,
       },
       correlationId: getCorrelationIdFromRequest(req),
-      ipAddress: extractClientIp(req),
+      ipAddress: this.getClientIp(req),
     });
 
     this.clearAuthCookies(req, res);
@@ -1959,13 +2194,22 @@ export class AuthService {
     );
   }
 
+  private isProductionEnv(): boolean {
+    return this.config.nodeEnv.trim().toLowerCase() === 'production';
+  }
+
+  private getClientIp(req: Request): string {
+    return extractClientIp(req, this.config.security.trustedProxyCidrs);
+  }
+
   private setAuthCookies(
     req: Request,
     res: Response,
     refreshToken: string,
     csrfToken: string,
   ): void {
-    const secure = isHttpsRequest(req);
+    const secure =
+      this.isProductionEnv() || isHttpsRequest(req, this.config.security.trustedProxyCidrs);
     const maxAgeMs = this.config.jwt.refreshTtlSeconds * 1000;
 
     res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
@@ -1986,7 +2230,8 @@ export class AuthService {
   }
 
   private clearAuthCookies(req: Request, res: Response): void {
-    const secure = isHttpsRequest(req);
+    const secure =
+      this.isProductionEnv() || isHttpsRequest(req, this.config.security.trustedProxyCidrs);
     res.clearCookie(REFRESH_COOKIE_NAME, {
       httpOnly: true,
       sameSite: 'lax',
@@ -2002,27 +2247,7 @@ export class AuthService {
   }
 
   private getCookie(req: Request, name: string): string | null {
-    const cookies = (req as Request & { cookies?: Record<string, unknown> }).cookies;
-    const fromParsed = cookies?.[name];
-    if (typeof fromParsed === 'string' && fromParsed.trim().length > 0) {
-      return fromParsed.trim();
-    }
-
-    const rawHeader = req.headers.cookie;
-    if (typeof rawHeader === 'string' && rawHeader.length > 0) {
-      for (const pair of rawHeader.split(';')) {
-        const idx = pair.indexOf('=');
-        if (idx <= 0) {
-          continue;
-        }
-        const key = pair.slice(0, idx).trim();
-        if (key === name) {
-          return decodeURIComponent(pair.slice(idx + 1).trim());
-        }
-      }
-    }
-
-    return null;
+    return extractCookieFromRequest(req, name);
   }
 
   private extractRequestOrigin(req: Request): string | null {

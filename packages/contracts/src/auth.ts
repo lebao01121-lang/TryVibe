@@ -102,9 +102,14 @@ export const OAuthProviderSchema = z.enum([OAuthProvider.GOOGLE, OAuthProvider.G
 export const OAuthPortal = {
   STOREFRONT: 'storefront',
   ADMIN: 'admin',
+  PARTNER: 'partner',
 } as const;
 export type OAuthPortal = (typeof OAuthPortal)[keyof typeof OAuthPortal];
-export const OAuthPortalSchema = z.enum([OAuthPortal.STOREFRONT, OAuthPortal.ADMIN]);
+export const OAuthPortalSchema = z.enum([
+  OAuthPortal.STOREFRONT,
+  OAuthPortal.ADMIN,
+  OAuthPortal.PARTNER,
+]);
 
 export const OAuthProviderPublicStatusSchema = z.object({
   enabled: z.boolean(),
@@ -116,6 +121,7 @@ export const OAuthProvidersStatusResponseSchema = z.object({
   google: OAuthProviderPublicStatusSchema,
   github: OAuthProviderPublicStatusSchema,
   adminExceptionConfigured: z.boolean(),
+  partnerExceptionConfigured: z.boolean().optional(),
 });
 export type OAuthProvidersStatusResponse = z.infer<typeof OAuthProvidersStatusResponseSchema>;
 
@@ -382,3 +388,37 @@ export const AdminCustomerSummaryDtoSchema = z.object({
   createdAt: z.string(),
 });
 export type AdminCustomerSummaryDto = z.infer<typeof AdminCustomerSummaryDtoSchema>;
+
+export const MarketingAuditAction = {
+  FORCE_DELETE_ACTIVE_ASSET: 'FORCE_DELETE_ACTIVE_ASSET',
+  PROMOTION_HITL_APPROVED: 'PROMOTION_HITL_APPROVED',
+  CAMPAIGN_KILL_SWITCH: 'CAMPAIGN_KILL_SWITCH',
+  KOL_SETTLEMENT_PAID: 'KOL_SETTLEMENT_PAID',
+} as const;
+export type MarketingAuditAction =
+  (typeof MarketingAuditAction)[keyof typeof MarketingAuditAction];
+export const MarketingAuditActionSchema = z.enum([
+  MarketingAuditAction.FORCE_DELETE_ACTIVE_ASSET,
+  MarketingAuditAction.PROMOTION_HITL_APPROVED,
+  MarketingAuditAction.CAMPAIGN_KILL_SWITCH,
+  MarketingAuditAction.KOL_SETTLEMENT_PAID,
+]);
+
+export const GrantKolVipPerkInputSchema = z.object({
+  affiliateId: z.string().min(1),
+  affiliateCode: z.string().trim().min(1).max(64),
+  grantDiamondTier: z.boolean().default(true),
+  bonusTryonDailyLimit: z.coerce.number().int().min(0).max(200).optional(),
+  note: z.string().max(500).optional(),
+});
+export type GrantKolVipPerkInput = z.infer<typeof GrantKolVipPerkInputSchema>;
+
+export const GrantKolVipPerkResultSchema = z.object({
+  userId: z.string().min(1),
+  affiliateId: z.string().min(1),
+  previousLoyaltyTier: LoyaltyTierSchema,
+  currentLoyaltyTier: LoyaltyTierSchema,
+  tryOnDailyLimit: z.number().int().nonnegative(),
+  grantedAt: z.string(),
+});
+export type GrantKolVipPerkResult = z.infer<typeof GrantKolVipPerkResultSchema>;

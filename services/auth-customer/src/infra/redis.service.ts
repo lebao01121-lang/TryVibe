@@ -8,7 +8,9 @@ const LOCKED_PREFIX = 'user:locked:';
 const REVOKED_JTI_PREFIX = 'revoked_jti:';
 const REVOKED_FAMILY_PREFIX = 'revoked_family:';
 const EMAIL_OTP_PREFIX = 'mfa:email_otp:';
+const EMAIL_OTP_ATTEMPTS_PREFIX = 'mfa:email_otp_attempts:';
 const PASSWORD_RESET_PREFIX = 'auth:pwd_reset:';
+const PASSWORD_RESET_ATTEMPTS_PREFIX = 'auth:pwd_reset_attempts:';
 const OAUTH_STATE_PREFIX = 'oauth:state:';
 const OAUTH_TICKET_PREFIX = 'oauth:ticket:';
 
@@ -17,9 +19,17 @@ export class AuthRedisService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('@atelier/auth-customer:redis');
   private readonly client: AtelierRedisClient;
   private readonly fallbackOtpStore = new Map<string, { code: string; expiresAtMs: number }>();
+  private readonly fallbackOtpAttemptsStore = new Map<
+    string,
+    { count: number; expiresAtMs: number }
+  >();
   private readonly fallbackPasswordResetStore = new Map<
     string,
     { value: string; expiresAtMs: number }
+  >();
+  private readonly fallbackPasswordResetAttemptsStore = new Map<
+    string,
+    { count: number; expiresAtMs: number }
   >();
   private readonly fallbackOAuthStateStore = new Map<
     string,
@@ -146,6 +156,56 @@ export class AuthRedisService implements OnModuleInit, OnModuleDestroy {
         expiresAtMs: Date.now() + ttlSeconds * 1000,
       });
     }
+    await this.resetEmailOtpAttempts(userId);
+  }
+
+  async incrementEmailOtpAttempts(userId: string, ttlSeconds: number = 300): Promise<number> {
+    const key = `${EMAIL_OTP_ATTEMPTS_PREFIX}${userId}`;
+    try {
+      const next = await this.client.incr(key, ttlSeconds);
+      this.fallbackOtpAttemptsStore.delete(userId);
+      return next;
+    } catch {
+      const now = Date.now();
+      const existing = this.fallbackOtpAttemptsStore.get(userId);
+      const nextCount = existing && existing.expiresAtMs > now ? existing.count + 1 : 1;
+      const expiresAtMs =
+        existing && existing.expiresAtMs > now ? existing.expiresAtMs : now + ttlSeconds * 1000;
+      this.fallbackOtpAttemptsStore.set(userId, { count: nextCount, expiresAtMs });
+      return nextCount;
+    }
+  }
+
+  async getEmailOtpAttempts(userId: string): Promise<number> {
+    const key = `${EMAIL_OTP_ATTEMPTS_PREFIX}${userId}`;
+    try {
+      const raw = await this.client.get(key);
+      if (raw !== null) {
+        const parsed = Number.parseInt(raw, 10);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    const fallback = this.fallbackOtpAttemptsStore.get(userId);
+    if (!fallback) {
+      return 0;
+    }
+    if (fallback.expiresAtMs <= Date.now()) {
+      this.fallbackOtpAttemptsStore.delete(userId);
+      return 0;
+    }
+    return fallback.count;
+  }
+
+  async resetEmailOtpAttempts(userId: string): Promise<void> {
+    this.fallbackOtpAttemptsStore.delete(userId);
+    try {
+      await this.client.del(`${EMAIL_OTP_ATTEMPTS_PREFIX}${userId}`);
+    } catch {
+      // Ignore Redis cleanup failure
+    }
   }
 
   async getEmailOtp(userId: string): Promise<string | null> {
@@ -226,6 +286,58 @@ export class AuthRedisService implements OnModuleInit, OnModuleDestroy {
     this.fallbackPasswordResetStore.delete(keySuffix);
     try {
       await this.client.del(`${PASSWORD_RESET_PREFIX}${keySuffix}`);
+    } catch {
+      // Ignore Redis cleanup failure
+    }
+  }
+
+  async incrementPasswordResetAttempts(
+    emailHash: string,
+    ttlSeconds: number = 600,
+  ): Promise<number> {
+    const key = `${PASSWORD_RESET_ATTEMPTS_PREFIX}${emailHash}`;
+    try {
+      const next = await this.client.incr(key, ttlSeconds);
+      this.fallbackPasswordResetAttemptsStore.delete(emailHash);
+      return next;
+    } catch {
+      const now = Date.now();
+      const existing = this.fallbackPasswordResetAttemptsStore.get(emailHash);
+      const nextCount = existing && existing.expiresAtMs > now ? existing.count + 1 : 1;
+      const expiresAtMs =
+        existing && existing.expiresAtMs > now ? existing.expiresAtMs : now + ttlSeconds * 1000;
+      this.fallbackPasswordResetAttemptsStore.set(emailHash, { count: nextCount, expiresAtMs });
+      return nextCount;
+    }
+  }
+
+  async getPasswordResetAttempts(emailHash: string): Promise<number> {
+    const key = `${PASSWORD_RESET_ATTEMPTS_PREFIX}${emailHash}`;
+    try {
+      const raw = await this.client.get(key);
+      if (raw !== null) {
+        const parsed = Number.parseInt(raw, 10);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    const fallback = this.fallbackPasswordResetAttemptsStore.get(emailHash);
+    if (!fallback) {
+      return 0;
+    }
+    if (fallback.expiresAtMs <= Date.now()) {
+      this.fallbackPasswordResetAttemptsStore.delete(emailHash);
+      return 0;
+    }
+    return fallback.count;
+  }
+
+  async resetPasswordResetAttempts(emailHash: string): Promise<void> {
+    this.fallbackPasswordResetAttemptsStore.delete(emailHash);
+    try {
+      await this.client.del(`${PASSWORD_RESET_ATTEMPTS_PREFIX}${emailHash}`);
     } catch {
       // Ignore Redis cleanup failure
     }

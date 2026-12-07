@@ -9,11 +9,14 @@ import {
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import {
   ErrorCode,
+  EVENT_NAMES,
   FitType,
   Gender,
+  normalizeColorFamily,
   ProductStatus,
   SizeCode,
   StockStatusSummary,
@@ -45,7 +48,11 @@ import {
   type UpdateHomepageCampaignRequest,
   type VirtualModelCode,
 } from '@atelier/contracts';
-import { createRedisClient, type AtelierRedisClient } from '@atelier/db-client';
+import {
+  createRedisClient,
+  insertOutboxEvent,
+  type AtelierRedisClient,
+} from '@atelier/db-client';
 import {
   createChildTraceparent,
   createLogger,
@@ -57,21 +64,17 @@ import {
   SERVICE_NAME,
 } from '../config/env';
 import { CatalogDbService } from '../db/catalog-db.service';
+import { LookbookHotspotsService } from '../lookbooks/lookbook-hotspots.service';
 import { MeilisearchService } from '../search/meilisearch.service';
-import { resolveOccasionCutoutUrl } from '../occasions/occasion-cutout';
-import { resolveOccasionMacroImageUrl } from '../occasions/occasion-macro';
 import {
   hydrateSeasonCollectionDto,
-  loadSeasonsManifestBySlug,
   type HydratedSeasonCollectionDto,
   type SeasonDbRow,
   type SeasonSwatchEntry,
 } from '../seasons/season-lookbook-data';
-import { SeedAssetGenerator } from '../seed/asset-generator';
 import {
-  buildDefaultCampaignSections,
   buildSeedMediaRegistrationAssets,
-  ensureCampaignSeeded,
+  ensureBrandsAndProductLinesSeeded,
   runCatalogSeed,
   type SeedSummary,
 } from '../seed/catalog-seed';
@@ -83,6 +86,9 @@ interface CategoryRow {
   slug: string;
   name: string;
   description: string | null;
+  seo_title?: string | null;
+  seo_description?: string | null;
+  og_image_url?: string | null;
   sort_order: number;
   is_active: boolean;
   product_count?: number | string;
@@ -110,6 +116,11 @@ interface ProductRow {
   name: string;
   subtitle: string | null;
   brand_name: string;
+  brand_id?: string | null;
+  brand_slug?: string | null;
+  product_line_id?: string | null;
+  product_line_slug?: string | null;
+  product_line_name?: string | null;
   description: string;
   fabric_composition: string;
   fit_type: FitType;
@@ -128,6 +139,9 @@ interface ProductRow {
   occasion_slugs: string[] | string;
   season_slugs: string[] | string;
   fit_stats_jsonb?: ProductFitStatsDto | string | null;
+  seo_title?: string | null;
+  seo_description?: string | null;
+  og_image_url?: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -136,6 +150,7 @@ interface VariantRow {
   id: string;
   product_id: string;
   color_name: string;
+  color_family?: string | null;
   color_hex: string;
   lookbook_main_url: string | null;
   rack_front_asset_id: string | null;
@@ -162,6 +177,8 @@ interface SkuRow {
   in_stock: boolean;
   is_active?: boolean | null;
   is_returnable: boolean;
+  color_family?: string | null;
+  color_hex?: string | null;
 }
 
 interface OccasionDbRow {
@@ -179,6 +196,9 @@ interface OccasionDbRow {
   cover_image_url?: string | null;
   sort_order: number;
   is_active?: boolean | null;
+  seo_title?: string | null;
+  seo_description?: string | null;
+  og_image_url?: string | null;
   updated_at?: Date | string | null;
 }
 
@@ -228,6 +248,14 @@ interface HomepageCampaignRow {
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const STOREFRONT_COPYRIGHT_VALID_SQL = `NOT (
+  cp.id IS NOT NULL
+  AND (
+    cp.ngay_het_han < NOW()
+    OR cp.status IN ('EXPIRED', 'REVOKED')
+  )
+)`;
 
 function parseJsonField<T>(raw: T | string | null | undefined, fallback: T): T {
   if (raw === null || raw === undefined) {
@@ -284,6 +312,8 @@ function stripSensitiveProductFields(product: ProductSpuDto): ProductSpuDto {
           weightGrams: sku.weightGrams,
           inStock: sku.inStock,
           isReturnable: sku.isReturnable,
+          ...(sku.colorFamily !== undefined ? { colorFamily: sku.colorFamily } : {}),
+          ...(sku.colorHex !== undefined ? { colorHex: sku.colorHex } : {}),
         };
         return cleanSku;
       }),
@@ -293,11 +323,17 @@ function stripSensitiveProductFields(product: ProductSpuDto): ProductSpuDto {
 
 export interface ProductListFilters {
   q?: string;
+  brandId?: string;
+  brandSlug?: string;
+  productLineId?: string;
+  productLineSlug?: string;
   categoryId?: string;
   categorySlug?: string;
   size?: string;
   inStockSize?: string;
+  inStock?: boolean;
   color?: string;
+  colorFamily?: string;
   occasion?: string;
   season?: string;
   gender?: string;
@@ -310,6 +346,34 @@ export interface ProductListFilters {
   page?: number;
   pageSize?: number;
   includeCostFields?: boolean;
+}
+
+export interface RackShowcaseFilters {
+  brandSlug?: string;
+  productLineSlug?: string;
+  productLineId?: string;
+}
+
+export interface CatalogFacetBucket {
+  value: string;
+  slug: string;
+  name: string;
+  label: string;
+  hex?: string;
+  count: number;
+}
+
+export interface CatalogFacetDistributionResult {
+  categories: CatalogFacetBucket[];
+  brands: CatalogFacetBucket[];
+  productLines: CatalogFacetBucket[];
+  colorFamilies: CatalogFacetBucket[];
+  occasions: CatalogFacetBucket[];
+  seasons: CatalogFacetBucket[];
+  priceRange: {
+    minVnd: number;
+    maxVnd: number;
+  };
 }
 
 export interface ProductListResult {
@@ -325,8 +389,46 @@ export interface ProductListResult {
     total: number;
     totalPages: number;
   };
+  facetDistribution: CatalogFacetDistributionResult;
   usedMeilisearch: boolean;
   processingTimeMs: number;
+}
+
+export interface SocialFeedProductItem {
+  id: string;
+  skuId: string;
+  productId: string;
+  itemGroupId: string;
+  slug: string;
+  title: string;
+  description: string;
+  canonicalPath: string;
+  imageUrl: string;
+  additionalImageUrls: string[];
+  priceVnd: number;
+  salePriceVnd: number | null;
+  effectivePriceVnd: number;
+  currency: 'VND';
+  availability: 'in_stock' | 'out_of_stock';
+  condition: 'new';
+  sku: string;
+  mpn: string;
+  gtin: string | null;
+  brand: string;
+  category: string;
+  categorySlug: string;
+  color: string;
+  colorFamily: string;
+  colorHex: string;
+  size: string;
+}
+
+export interface SocialFeedProductsResponse {
+  generatedAt: string;
+  totalActiveProducts: number;
+  totalFeedItems: number;
+  currency: 'VND';
+  items: SocialFeedProductItem[];
 }
 
 export interface CategoryViewDto extends CategoryDto {
@@ -377,6 +479,9 @@ export interface OccasionViewDto extends OccasionLookbookDto {
   heroImageUrl: string | null;
   isActive: boolean;
   spuIds: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
   updatedAt?: string;
 }
 
@@ -399,6 +504,9 @@ export interface CreateOccasionInput {
   isActive?: boolean;
   spuIds?: string[];
   productSlugs?: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
 }
 
 export type UpdateOccasionInput = Partial<CreateOccasionInput>;
@@ -425,6 +533,9 @@ export interface CreateSeasonInput {
   isActive?: boolean;
   spuIds?: string[];
   productSlugs?: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
 }
 
 export type UpdateSeasonInput = Partial<CreateSeasonInput>;
@@ -436,6 +547,9 @@ export interface CreateCategoryInput {
   description?: string | null;
   sortOrder?: number;
   isActive?: boolean;
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
 }
 
 export type UpdateCategoryInput = Partial<CreateCategoryInput>;
@@ -501,6 +615,7 @@ export interface AddProductVariantInput {
   size?: SizeCode;
   sizeCode?: SizeCode;
   colorName: string;
+  colorFamily?: string | null;
   colorHex?: string;
   priceVnd?: number;
   basePriceVnd?: number;
@@ -556,6 +671,8 @@ export interface CreateAdminProductInput {
   name: string;
   subtitle?: string | null;
   brandName?: string;
+  brandId?: string | null;
+  productLineId?: string | null;
   description: string;
   fabricComposition: string;
   fitType?: FitType;
@@ -563,15 +680,24 @@ export interface CreateAdminProductInput {
   fabricWeight?: number | string;
   gender?: Gender;
   isTryonEnabled?: boolean;
+  allowTryon?: boolean;
   tryonGarmentCategory?: TryOnGarmentCategory;
   tryonFlatAssetUrl?: string | null;
+  tryonFlatAspectRatio?: string | null;
+  licenseId?: string | null;
+  licenseExpiresAt?: string | null;
+  ngayHetHan?: string | null;
   fitCalibrationNote?: string | null;
   status?: ProductStatus;
   sizeChartId?: string | null;
   occasionSlugs?: string[];
   seasonSlugs?: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
   variants?: Array<{
     colorName: string;
+    colorFamily?: string | null;
     colorHex: string;
     lookbookMainUrl?: string | null;
     tryonFlatPreviewUrl?: string | null;
@@ -595,6 +721,9 @@ export interface UpdateAdminProductInput {
   categorySlug?: string;
   name?: string;
   subtitle?: string | null;
+  brandName?: string;
+  brandId?: string | null;
+  productLineId?: string | null;
   description?: string;
   fabricComposition?: string;
   fitType?: FitType;
@@ -602,14 +731,22 @@ export interface UpdateAdminProductInput {
   fabricWeight?: number | string;
   gender?: Gender;
   isTryonEnabled?: boolean;
+  allowTryon?: boolean;
   tryonGarmentCategory?: TryOnGarmentCategory;
   tryonFlatAssetUrl?: string | null;
+  tryonFlatAspectRatio?: string | null;
+  licenseId?: string | null;
+  licenseExpiresAt?: string | null;
+  ngayHetHan?: string | null;
   fitCalibrationNote?: string | null;
   status?: ProductStatus;
   isActive?: boolean;
   sizeChartId?: string | null;
   occasionSlugs?: string[];
   seasonSlugs?: string[];
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  ogImageUrl?: string | null;
   variantId?: string | null;
   lookbookMainUrl?: string | null;
   rackFrontAssetId?: string | null;
@@ -726,29 +863,116 @@ interface ProductMediaRow {
   created_at: Date | string;
 }
 
+interface StorefrontPublishedSnapshot {
+  loadedAt: number;
+  products: ProductSpuDto[];
+  byId: Map<string, ProductSpuDto>;
+  facetDistribution: CatalogFacetDistributionResult;
+  occTitleBySlug: Map<string, string>;
+  seasonTitleBySlug: Map<string, string>;
+}
+
+const PUBLISHED_SNAPSHOT_TTL_MS = 30_000;
+
 @Injectable()
 export class CatalogService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger(`${SERVICE_NAME}:catalog`);
   private readonly redisClient: AtelierRedisClient;
   private lastSeedSummary: SeedSummary | null = null;
   private seedAssetsRegistered = false;
+  private isDestroyed = false;
+  private publishedSnapshot: StorefrontPublishedSnapshot | null = null;
 
   constructor(
     @Inject(CATALOG_CONFIG_TOKEN)
     private readonly config: CatalogLookbookConfig,
     private readonly dbService: CatalogDbService,
     private readonly meili: MeilisearchService,
+    @Optional() private readonly hotspotsService?: LookbookHotspotsService,
   ) {
     this.redisClient = createRedisClient({ url: this.config.infra.redisUrl });
   }
 
   async onModuleInit(): Promise<void> {
-    await this.seedAndSync(false);
-    // Non-blocking seed asset registration with media-pipeline (retried lazily on rack-showcase if media boots later)
-    void this.registerSeedAssetsWithMediaPipeline();
+    const db = await this.dbService.getClient();
+    const [published, occRes, seasonRes] = await Promise.all([
+      this.loadProductsByWhere(
+        `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+        [ProductStatus.PUBLISHED],
+        false,
+      ),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM occasion_lookbooks'),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM seasonal_collections'),
+    ]);
+    this.setPublishedStorefrontSnapshot(published, occRes.rows, seasonRes.rows);
+
+    this.logger.info(
+      {
+        publishedProducts: published.length,
+        occasions: occRes.rows.length,
+        seasons: seasonRes.rows.length,
+        meilisearchSyncScheduled: published.length > 0,
+      },
+      'Catalog service initialized cleanly (zero auto-seed)',
+    );
+
+    if (published.length > 0) {
+      void this.syncExistingProductsToMeilisearchOnStartup(published);
+    } else {
+      void this.ensureMeilisearchReadyOnStartup();
+    }
+  }
+
+  private async ensureMeilisearchReadyOnStartup(): Promise<void> {
+    if (this.isDestroyed || typeof this.meili.ensureIndexConfigured !== 'function') {
+      return;
+    }
+    try {
+      await this.meili.ensureIndexConfigured();
+    } catch (err: unknown) {
+      if (!this.isDestroyed) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Background Meilisearch index configuration skipped (offline)',
+        );
+      }
+    }
+  }
+
+  private async syncExistingProductsToMeilisearchOnStartup(
+    published: readonly ProductSpuDto[],
+  ): Promise<void> {
+    if (this.isDestroyed || published.length === 0) {
+      return;
+    }
+    try {
+      const synced = await this.meili.syncProducts(published);
+      if (!this.isDestroyed) {
+        this.logger.info(
+          {
+            publishedProducts: published.length,
+            meilisearchSynced: synced,
+          },
+          synced
+            ? 'Background Meilisearch startup sync completed for existing DB products'
+            : 'Meilisearch unavailable at startup; skipped background product index sync',
+        );
+      }
+    } catch (err: unknown) {
+      if (!this.isDestroyed) {
+        this.logger.warn(
+          {
+            publishedProducts: published.length,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Background Meilisearch startup sync failed (ignored gracefully)',
+        );
+      }
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.isDestroyed = true;
     await this.redisClient.quit();
   }
 
@@ -796,6 +1020,12 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
   }
 
   public async registerSeedAssetsWithMediaPipeline(): Promise<boolean> {
+    if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+      throw new ForbiddenException({
+        code: ErrorCode.FORBIDDEN,
+        message: 'Seed asset registration is disabled outside test environments.',
+      });
+    }
     if (this.seedAssetsRegistered) {
       return true;
     }
@@ -825,9 +1055,6 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
   private async fetchMediaSpatialMap(): Promise<
     Record<string, { hangerAnchorX: number; hangerAnchorY: number }>
   > {
-    if (!this.seedAssetsRegistered) {
-      await this.registerSeedAssetsWithMediaPipeline();
-    }
     const res = await this.fetchJsonWithTimeout<{
       data?: Record<string, { hangerAnchorX?: number; hangerAnchorY?: number }>;
     }>(`${this.config.infra.mediaServiceUrl}/v1/media/internal/spatial-map`, {
@@ -922,16 +1149,85 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     return map;
   }
 
+  public async ensureStage8CatalogBackfill(): Promise<{
+    variantsBackfilled: number;
+    skusBackfilled: number;
+    hotspotsSeeded: number;
+  }> {
+    const db = await this.dbService.getClient();
+    const variantRows = await db.query<{
+      id: string;
+      color_name: string;
+      color_family: string | null;
+      color_hex: string;
+    }>(
+      `SELECT id, color_name, color_family, color_hex
+       FROM product_variants
+       WHERE color_family IS NULL OR BTRIM(color_family) = ''`,
+    );
+
+    let variantsBackfilled = 0;
+    for (const row of variantRows.rows) {
+      const normalized = normalizeColorFamily(row.color_name);
+      await db.query(
+        `UPDATE product_variants
+         SET color_family = $2
+         WHERE id = $1::uuid`,
+        [row.id, normalized.label],
+      );
+      variantsBackfilled += 1;
+    }
+
+    const skuUpdateRes = await db.query<{ id: string }>(
+      `UPDATE skus s
+       SET color_family = COALESCE(NULLIF(BTRIM(s.color_family), ''), v.color_family),
+           color_hex = COALESCE(NULLIF(BTRIM(s.color_hex), ''), v.color_hex)
+       FROM product_variants v
+       WHERE s.variant_id = v.id
+         AND (
+           s.color_family IS NULL OR BTRIM(s.color_family) = ''
+           OR s.color_hex IS NULL OR BTRIM(s.color_hex) = ''
+         )
+       RETURNING s.id`,
+    );
+    const skusBackfilled = skuUpdateRes.rows.length;
+
+    let hotspotsSeeded = 0;
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    if (isTestEnv) {
+      if (this.hotspotsService) {
+        hotspotsSeeded = await this.hotspotsService.seedDefaultHotspots().catch(() => 0);
+      }
+
+      await ensureBrandsAndProductLinesSeeded(db).catch((err: unknown) => {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'ensureBrandsAndProductLinesSeeded skipped during backfill',
+        );
+      });
+    }
+
+    this.publishedSnapshot = null;
+    return { variantsBackfilled, skusBackfilled, hotspotsSeeded };
+  }
+
   public async seedAndSync(force = false): Promise<SeedSummary> {
     const db = await this.dbService.getClient();
     const summary = await runCatalogSeed(db, this.config, { force });
     this.lastSeedSummary = summary;
 
-    const published = await this.loadProductsByWhere(
-      'p.status = $1',
-      [ProductStatus.PUBLISHED],
-      false,
-    );
+    await this.ensureStage8CatalogBackfill();
+
+    const [published, occRes, seasonRes] = await Promise.all([
+      this.loadProductsByWhere(
+        `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+        [ProductStatus.PUBLISHED],
+        false,
+      ),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM occasion_lookbooks'),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM seasonal_collections'),
+    ]);
+    this.setPublishedStorefrontSnapshot(published, occRes.rows, seasonRes.rows);
     const synced = await this.meili.syncProducts(published);
 
     this.logger.info(
@@ -964,7 +1260,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const whereClause =
       conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const res = await db.query<CategoryRow>(
-      `SELECT c.id, c.parent_id, c.slug, c.name, c.description, c.sort_order, c.is_active,
+      `SELECT c.id, c.parent_id, c.slug, c.name, c.description,
+              c.seo_title, c.seo_description, c.og_image_url,
+              c.sort_order, c.is_active,
               (SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.status <> 'ARCHIVED') AS product_count
        FROM categories c
        ${whereClause}
@@ -977,6 +1275,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       slug: row.slug,
       name: row.name,
       description: row.description,
+      seoTitle: row.seo_title ?? null,
+      seoDescription: row.seo_description ?? null,
+      ogImageUrl: row.og_image_url ?? null,
       sortOrder: Number(row.sort_order),
       isActive: Boolean(row.is_active),
       productCount: Number(row.product_count ?? 0),
@@ -1035,15 +1336,23 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
 
     const id = randomUUID();
     const inserted = await db.query<CategoryRow>(
-      `INSERT INTO categories (id, parent_id, slug, name, description, sort_order, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, parent_id, slug, name, description, sort_order, is_active`,
+      `INSERT INTO categories (
+         id, parent_id, slug, name, description,
+         seo_title, seo_description, og_image_url,
+         sort_order, is_active
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id, parent_id, slug, name, description,
+                 seo_title, seo_description, og_image_url,
+                 sort_order, is_active`,
       [
         id,
         parentId,
         slug,
         input.name.trim(),
         input.description ?? null,
+        input.seoTitle ?? null,
+        input.seoDescription ?? null,
+        input.ogImageUrl ?? null,
         Number(input.sortOrder ?? 0),
         input.isActive ?? true,
       ],
@@ -1057,6 +1366,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       slug: row.slug,
       name: row.name,
       description: row.description,
+      seoTitle: row.seo_title ?? null,
+      seoDescription: row.seo_description ?? null,
+      ogImageUrl: row.og_image_url ?? null,
       sortOrder: Number(row.sort_order),
       isActive: Boolean(row.is_active),
       productCount: 0,
@@ -1070,7 +1382,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const db = await this.dbService.getClient();
     const isUuid = UUID_REGEX.test(idOrSlug);
     const existingRes = await db.query<CategoryRow>(
-      `SELECT id, parent_id, slug, name, description, sort_order, is_active
+      `SELECT id, parent_id, slug, name, description,
+              seo_title, seo_description, og_image_url,
+              sort_order, is_active
        FROM categories
        WHERE ${isUuid ? 'id = $1' : 'slug = $1'}`,
       [idOrSlug],
@@ -1138,16 +1452,26 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
          slug = $3,
          name = $4,
          description = $5,
-         sort_order = $6,
-         is_active = $7
+         seo_title = $6,
+         seo_description = $7,
+         og_image_url = $8,
+         sort_order = $9,
+         is_active = $10
        WHERE id = $1
-       RETURNING id, parent_id, slug, name, description, sort_order, is_active`,
+       RETURNING id, parent_id, slug, name, description,
+                 seo_title, seo_description, og_image_url,
+                 sort_order, is_active`,
       [
         existing.id,
         nextParentId,
         nextSlug,
         input.name !== undefined ? input.name.trim() : existing.name,
         input.description !== undefined ? input.description : existing.description,
+        input.seoTitle !== undefined ? input.seoTitle : (existing.seo_title ?? null),
+        input.seoDescription !== undefined
+          ? input.seoDescription
+          : (existing.seo_description ?? null),
+        input.ogImageUrl !== undefined ? input.ogImageUrl : (existing.og_image_url ?? null),
         input.sortOrder !== undefined
           ? Number(input.sortOrder)
           : Number(existing.sort_order),
@@ -1167,6 +1491,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       slug: row.slug,
       name: row.name,
       description: row.description,
+      seoTitle: row.seo_title ?? null,
+      seoDescription: row.seo_description ?? null,
+      ogImageUrl: row.og_image_url ?? null,
       sortOrder: Number(row.sort_order),
       isActive: Boolean(row.is_active),
       productCount: Number(countRes.rows[0]?.cnt ?? 0),
@@ -1682,7 +2009,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const sizeChartMap = await this.loadSizeChartMap();
 
     const variantRes = await db.query<VariantRow>(
-      `SELECT id, product_id, color_name, color_hex, lookbook_main_url,
+      `SELECT id, product_id, color_name, color_family, color_hex, lookbook_main_url,
               rack_front_asset_id, rack_back_asset_id, studio_layer_asset_id,
               tryon_flat_preview_url, rack_front_url, rack_back_url, studio_layer_url,
               layer_spec_jsonb
@@ -1698,12 +2025,22 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       [productIds],
     );
 
+    const variantMetaById = new Map<string, { colorFamily: string; colorHex: string }>();
+    for (const vRow of variantRes.rows) {
+      const normalized = normalizeColorFamily(vRow.color_family || vRow.color_name);
+      variantMetaById.set(vRow.id, {
+        colorFamily: vRow.color_family?.trim() || normalized.label,
+        colorHex: vRow.color_hex,
+      });
+    }
+
     const variantIds = variantRes.rows.map((v) => v.id);
     const skuRes =
       variantIds.length > 0
         ? await db.query<SkuRow>(
             `SELECT id, variant_id, sku_code, size_code, base_price_vnd, sale_price_vnd,
-                    cost_price_vnd, supplier_id, barcode, weight_grams, in_stock, is_active, is_returnable
+                    cost_price_vnd, supplier_id, barcode, weight_grams, in_stock, is_active, is_returnable,
+                    color_family, color_hex
              FROM skus
              WHERE variant_id = ANY($1::uuid[])
              ORDER BY sku_code ASC`,
@@ -1713,6 +2050,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
 
     const skusByVariant = new Map<string, SkuDto[]>();
     for (const skuRow of skuRes.rows) {
+      const vMeta = variantMetaById.get(skuRow.variant_id);
       const effectiveSale =
         skuRow.sale_price_vnd !== null && skuRow.sale_price_vnd !== undefined
           ? Number(skuRow.sale_price_vnd)
@@ -1727,6 +2065,8 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         weightGrams: Number(skuRow.weight_grams),
         inStock: Boolean(skuRow.in_stock),
         isReturnable: Boolean(skuRow.is_returnable),
+        colorFamily: skuRow.color_family?.trim() || vMeta?.colorFamily || null,
+        colorHex: skuRow.color_hex?.trim() || vMeta?.colorHex || null,
         ...(skuRow.barcode !== undefined ? { barcode: skuRow.barcode } : {}),
         isActive: skuRow.is_active !== false,
       };
@@ -1741,10 +2081,12 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
 
     const variantsByProduct = new Map<string, ProductVariantDto[]>();
     for (const vRow of variantRes.rows) {
+      const vMeta = variantMetaById.get(vRow.id);
       const dto: ProductVariantDto = {
         id: vRow.id,
         productId: vRow.product_id,
         colorName: vRow.color_name,
+        colorFamily: vMeta?.colorFamily ?? normalizeColorFamily(vRow.color_name).label,
         colorHex: vRow.color_hex,
         lookbookMainUrl: vRow.lookbook_main_url,
         rackFrontAssetId: vRow.rack_front_asset_id,
@@ -1801,40 +2143,56 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       mediaByProduct.set(mRow.product_id, list);
     }
 
-    return productRows.map((pRow) => ({
-      id: pRow.id,
-      categoryId: pRow.category_id,
-      categorySlug: pRow.category_slug,
-      categoryName: pRow.category_name,
-      slug: pRow.slug,
-      name: pRow.name,
-      subtitle: pRow.subtitle,
-      brandName: pRow.brand_name,
-      description: pRow.description,
-      fabricComposition: pRow.fabric_composition,
-      fitType: pRow.fit_type,
-      stretchLevel: pRow.stretch_level,
-      fabricWeight: `${Number(pRow.fabric_weight)}gsm`,
-      gender: pRow.gender,
-      isTryonEnabled: Boolean(pRow.is_tryon_enabled),
-      tryonGarmentCategory: pRow.tryon_garment_category,
-      tryonFlatAssetUrl: pRow.tryon_flat_asset_url,
-      fitCalibrationNote: pRow.fit_calibration_note,
-      minPriceVnd: Number(pRow.min_price_vnd),
-      stockStatusSummary: pRow.stock_status_summary,
-      status: pRow.status,
-      isActive: pRow.status !== ProductStatus.ARCHIVED && pRow.is_active !== false,
-      sizeChartId: pRow.size_chart_id,
-      sizeChart: pRow.size_chart_id
-        ? (sizeChartMap.get(pRow.size_chart_id) ?? null)
-        : null,
-      occasionSlugs: parseJsonField<string[]>(pRow.occasion_slugs, []),
-      seasonSlugs: parseJsonField<string[]>(pRow.season_slugs, []),
-      variants: variantsByProduct.get(pRow.id) ?? [],
-      galleryImages: mediaByProduct.get(pRow.id) ?? [],
-      createdAt: toIsoString(pRow.created_at),
-      updatedAt: toIsoString(pRow.updated_at),
-    }));
+    return productRows.map((pRow) => {
+      const variants = variantsByProduct.get(pRow.id) ?? [];
+      const firstVariant = variants[0];
+      const fitStats = parseJsonField<ProductFitStatsDto | null>(pRow.fit_stats_jsonb, null);
+      return {
+        id: pRow.id,
+        categoryId: pRow.category_id,
+        categorySlug: pRow.category_slug,
+        categoryName: pRow.category_name,
+        slug: pRow.slug,
+        name: pRow.name,
+        subtitle: pRow.subtitle,
+        brandName: pRow.brand_name,
+        brandId: pRow.brand_id ?? null,
+        brandSlug: pRow.brand_slug ?? null,
+        productLineId: pRow.product_line_id ?? null,
+        productLineSlug: pRow.product_line_slug ?? null,
+        productLineName: pRow.product_line_name ?? null,
+        description: pRow.description,
+        fabricComposition: pRow.fabric_composition,
+        fitType: pRow.fit_type,
+        stretchLevel: pRow.stretch_level,
+        fabricWeight: `${Number(pRow.fabric_weight)}gsm`,
+        gender: pRow.gender,
+        isTryonEnabled: Boolean(pRow.is_tryon_enabled),
+        tryonGarmentCategory: pRow.tryon_garment_category,
+        tryonFlatAssetUrl: pRow.tryon_flat_asset_url,
+        fitCalibrationNote: pRow.fit_calibration_note,
+        minPriceVnd: Number(pRow.min_price_vnd),
+        stockStatusSummary: pRow.stock_status_summary,
+        status: pRow.status,
+        isActive: pRow.status !== ProductStatus.ARCHIVED && pRow.is_active !== false,
+        sizeChartId: pRow.size_chart_id,
+        sizeChart: pRow.size_chart_id
+          ? (sizeChartMap.get(pRow.size_chart_id) ?? null)
+          : null,
+        occasionSlugs: parseJsonField<string[]>(pRow.occasion_slugs, []),
+        seasonSlugs: parseJsonField<string[]>(pRow.season_slugs, []),
+        seoTitle: pRow.seo_title ?? null,
+        seoDescription: pRow.seo_description ?? null,
+        ogImageUrl: pRow.og_image_url ?? firstVariant?.lookbookMainUrl ?? null,
+        colorFamily: firstVariant?.colorFamily ?? null,
+        colorHex: firstVariant?.colorHex ?? null,
+        ...(fitStats ? { fitStats } : {}),
+        variants,
+        galleryImages: mediaByProduct.get(pRow.id) ?? [],
+        createdAt: toIsoString(pRow.created_at),
+        updatedAt: toIsoString(pRow.updated_at),
+      };
+    });
   }
 
   private async loadProductsByWhere(
@@ -1845,18 +2203,302 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const db = await this.dbService.getClient();
     const sql = `
       SELECT p.id, p.category_id, c.slug AS category_slug, c.name AS category_name,
-             p.slug, p.name, p.subtitle, p.brand_name, p.description,
+             p.slug, p.name, p.subtitle,
+             COALESCE(b.name, p.brand_name) AS brand_name,
+             p.brand_id,
+             b.slug AS brand_slug,
+             p.product_line_id,
+             pl.slug AS product_line_slug,
+             pl.name_vi AS product_line_name,
+             p.description,
              p.fabric_composition, p.fit_type, p.stretch_level, p.fabric_weight,
              p.gender, p.is_tryon_enabled, p.tryon_garment_category, p.tryon_flat_asset_url,
              p.fit_calibration_note, p.min_price_vnd, p.stock_status_summary, p.status,
-             p.is_active, p.size_chart_id, p.occasion_slugs, p.season_slugs, p.created_at, p.updated_at
+             p.is_active, p.size_chart_id, p.occasion_slugs, p.season_slugs,
+             p.fit_stats_jsonb, p.seo_title, p.seo_description, p.og_image_url,
+             p.created_at, p.updated_at
       FROM products p
       JOIN categories c ON c.id = p.category_id
+      LEFT JOIN brands b ON b.id = p.brand_id
+      LEFT JOIN brand_product_lines pl ON pl.id = p.product_line_id
+      LEFT JOIN copyrights cp ON cp.id = pl.license_id
       ${whereClause ? `WHERE ${whereClause}` : ''}
       ORDER BY p.created_at DESC, p.name ASC
     `;
     const res = await db.query<ProductRow>(sql, params);
     return this.hydrateProducts(res.rows, includeCostFields);
+  }
+
+  public async loadProductsForLine(
+    productLineId: string,
+    options?: { publishedOnly?: boolean; includeCostFields?: boolean },
+  ): Promise<ProductSpuDto[]> {
+    const includeCost = Boolean(options?.includeCostFields);
+    const clauses = ['p.product_line_id = $1::uuid'];
+    const params: unknown[] = [productLineId];
+    if (options?.publishedOnly) {
+      params.push(ProductStatus.PUBLISHED);
+      clauses.push(`p.status = $${params.length}`);
+      clauses.push('COALESCE(p.is_active, TRUE) = TRUE');
+    }
+    const products = await this.loadProductsByWhere(
+      clauses.join(' AND '),
+      params,
+      includeCost,
+    );
+    return includeCost ? products : products.map(stripSensitiveProductFields);
+  }
+
+  public async loadProductsForBrand(
+    brandId: string,
+    options?: {
+      publishedOnly?: boolean;
+      excludeExpiredCopyright?: boolean;
+      includeCostFields?: boolean;
+    },
+  ): Promise<ProductSpuDto[]> {
+    const includeCost = Boolean(options?.includeCostFields);
+    const clauses = ['p.brand_id = $1::uuid'];
+    const params: unknown[] = [brandId];
+    if (options?.publishedOnly) {
+      params.push(ProductStatus.PUBLISHED);
+      clauses.push(`p.status = $${params.length}`);
+      clauses.push('COALESCE(p.is_active, TRUE) = TRUE');
+    }
+    if (options?.excludeExpiredCopyright) {
+      clauses.push(STOREFRONT_COPYRIGHT_VALID_SQL);
+      clauses.push(`(pl.id IS NULL OR pl.status = 'ACTIVE')`);
+    }
+    const products = await this.loadProductsByWhere(
+      clauses.join(' AND '),
+      params,
+      includeCost,
+    );
+    return includeCost ? products : products.map(stripSensitiveProductFields);
+  }
+
+  public async syncProductIdsToMeilisearch(
+    productIds: readonly string[],
+  ): Promise<boolean> {
+    const uniqueIds = Array.from(new Set(productIds.filter((id) => UUID_REGEX.test(id))));
+    if (uniqueIds.length === 0) {
+      return true;
+    }
+    const products = await this.loadProductsByWhere(
+      'p.id = ANY($1::uuid[])',
+      [uniqueIds],
+      false,
+    );
+    return this.meili.syncProducts(products);
+  }
+
+  public async invalidateCaches(slugs: string[] = []): Promise<void> {
+    await this.invalidateStorefrontCaches(slugs);
+  }
+
+  private buildFacetDistributionFromMaps(
+    products: readonly ProductSpuDto[],
+    occTitleBySlug: ReadonlyMap<string, string>,
+    seasonTitleBySlug: ReadonlyMap<string, string>,
+  ): CatalogFacetDistributionResult {
+    const catMap = new Map<string, CatalogFacetBucket>();
+    const brandMap = new Map<string, CatalogFacetBucket>();
+    const lineMap = new Map<string, CatalogFacetBucket>();
+    const colorMap = new Map<string, CatalogFacetBucket>();
+    const occMap = new Map<string, CatalogFacetBucket>();
+    const seasonMap = new Map<string, CatalogFacetBucket>();
+    let minVnd = Number.MAX_SAFE_INTEGER;
+    let maxVnd = 0;
+
+    for (const prod of products) {
+      if (prod.minPriceVnd > 0) {
+        if (prod.minPriceVnd < minVnd) minVnd = prod.minPriceVnd;
+        if (prod.minPriceVnd > maxVnd) maxVnd = prod.minPriceVnd;
+      }
+
+      const cat = catMap.get(prod.categorySlug) ?? {
+        value: prod.categorySlug,
+        slug: prod.categorySlug,
+        name: prod.categoryName,
+        label: prod.categoryName,
+        count: 0,
+      };
+      cat.count += 1;
+      catMap.set(prod.categorySlug, cat);
+
+      if (prod.brandSlug) {
+        const brandBucket = brandMap.get(prod.brandSlug) ?? {
+          value: prod.brandSlug,
+          slug: prod.brandSlug,
+          name: prod.brandName,
+          label: prod.brandName,
+          count: 0,
+        };
+        brandBucket.count += 1;
+        brandMap.set(prod.brandSlug, brandBucket);
+      }
+
+      if (prod.productLineSlug) {
+        const lineLabel = prod.productLineName || prod.productLineSlug;
+        const lineBucket = lineMap.get(prod.productLineSlug) ?? {
+          value: prod.productLineSlug,
+          slug: prod.productLineSlug,
+          name: lineLabel,
+          label: lineLabel,
+          count: 0,
+        };
+        lineBucket.count += 1;
+        lineMap.set(prod.productLineSlug, lineBucket);
+      }
+
+      // Deduplicate color families per product so a 2-variant same-family product counts once
+      const seenColorsForProduct = new Set<string>();
+      for (const variant of prod.variants) {
+        const entry = normalizeColorFamily(variant.colorFamily || variant.colorName);
+        if (!seenColorsForProduct.has(entry.slug)) {
+          seenColorsForProduct.add(entry.slug);
+          const bucket = colorMap.get(entry.slug) ?? {
+            value: entry.slug,
+            slug: entry.slug,
+            name: entry.label,
+            label: entry.label,
+            hex: entry.hex,
+            count: 0,
+          };
+          bucket.count += 1;
+          colorMap.set(entry.slug, bucket);
+        }
+      }
+
+      for (const occSlug of new Set(prod.occasionSlugs)) {
+        const label = occTitleBySlug.get(occSlug) ?? occSlug;
+        const bucket = occMap.get(occSlug) ?? {
+          value: occSlug,
+          slug: occSlug,
+          name: label,
+          label,
+          count: 0,
+        };
+        bucket.count += 1;
+        occMap.set(occSlug, bucket);
+      }
+
+      for (const seasonSlug of new Set(prod.seasonSlugs)) {
+        const label = seasonTitleBySlug.get(seasonSlug) ?? seasonSlug;
+        const bucket = seasonMap.get(seasonSlug) ?? {
+          value: seasonSlug,
+          slug: seasonSlug,
+          name: label,
+          label,
+          count: 0,
+        };
+        bucket.count += 1;
+        seasonMap.set(seasonSlug, bucket);
+      }
+    }
+
+    const byCountDesc = (a: CatalogFacetBucket, b: CatalogFacetBucket) =>
+      b.count - a.count || a.label.localeCompare(b.label);
+
+    return {
+      categories: Array.from(catMap.values()).sort(byCountDesc),
+      brands: Array.from(brandMap.values()).sort(byCountDesc),
+      productLines: Array.from(lineMap.values()).sort(byCountDesc),
+      colorFamilies: Array.from(colorMap.values()).sort(byCountDesc),
+      occasions: Array.from(occMap.values()).sort(byCountDesc),
+      seasons: Array.from(seasonMap.values()).sort(byCountDesc),
+      priceRange: {
+        minVnd: minVnd === Number.MAX_SAFE_INTEGER ? 0 : minVnd,
+        maxVnd,
+      },
+    };
+  }
+
+  private setPublishedStorefrontSnapshot(
+    publishedProducts: readonly ProductSpuDto[],
+    occRows: ReadonlyArray<{ slug: string; title: string }>,
+    seasonRows: ReadonlyArray<{ slug: string; title: string }>,
+  ): StorefrontPublishedSnapshot {
+    const cleanProducts = publishedProducts.map(stripSensitiveProductFields);
+    const byId = new Map<string, ProductSpuDto>(cleanProducts.map((p) => [p.id, p]));
+    const occTitleBySlug = new Map(occRows.map((r) => [r.slug, r.title]));
+    const seasonTitleBySlug = new Map(seasonRows.map((r) => [r.slug, r.title]));
+    const facetDistribution = this.buildFacetDistributionFromMaps(
+      cleanProducts,
+      occTitleBySlug,
+      seasonTitleBySlug,
+    );
+    const snapshot: StorefrontPublishedSnapshot = {
+      loadedAt: Date.now(),
+      products: cleanProducts,
+      byId,
+      facetDistribution,
+      occTitleBySlug,
+      seasonTitleBySlug,
+    };
+    this.publishedSnapshot = snapshot;
+    return snapshot;
+  }
+
+  private async getPublishedStorefrontSnapshot(
+    forceRefresh = false,
+  ): Promise<StorefrontPublishedSnapshot> {
+    if (
+      !forceRefresh &&
+      this.publishedSnapshot &&
+      Date.now() - this.publishedSnapshot.loadedAt < PUBLISHED_SNAPSHOT_TTL_MS
+    ) {
+      return this.publishedSnapshot;
+    }
+    const db = await this.dbService.getClient();
+    const [publishedProducts, occRes, seasonRes] = await Promise.all([
+      this.loadProductsByWhere(
+        `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+        [ProductStatus.PUBLISHED],
+        false,
+      ),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM occasion_lookbooks'),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM seasonal_collections'),
+    ]);
+    return this.setPublishedStorefrontSnapshot(
+      publishedProducts,
+      occRes.rows,
+      seasonRes.rows,
+    );
+  }
+
+  private async computeFacetDistribution(
+    products: readonly ProductSpuDto[],
+    preloadedMaps?: {
+      occTitleBySlug: ReadonlyMap<string, string>;
+      seasonTitleBySlug: ReadonlyMap<string, string>;
+    },
+  ): Promise<CatalogFacetDistributionResult> {
+    if (preloadedMaps) {
+      return this.buildFacetDistributionFromMaps(
+        products,
+        preloadedMaps.occTitleBySlug,
+        preloadedMaps.seasonTitleBySlug,
+      );
+    }
+    if (
+      this.publishedSnapshot &&
+      Date.now() - this.publishedSnapshot.loadedAt < PUBLISHED_SNAPSHOT_TTL_MS
+    ) {
+      return this.buildFacetDistributionFromMaps(
+        products,
+        this.publishedSnapshot.occTitleBySlug,
+        this.publishedSnapshot.seasonTitleBySlug,
+      );
+    }
+    const db = await this.dbService.getClient();
+    const [occRes, seasonRes] = await Promise.all([
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM occasion_lookbooks'),
+      db.query<{ slug: string; title: string }>('SELECT slug, title FROM seasonal_collections'),
+    ]);
+    const occTitleBySlug = new Map(occRes.rows.map((r) => [r.slug, r.title]));
+    const seasonTitleBySlug = new Map(seasonRes.rows.map((r) => [r.slug, r.title]));
+    return this.buildFacetDistributionFromMaps(products, occTitleBySlug, seasonTitleBySlug);
   }
 
   public async listProducts(
@@ -1874,17 +2516,44 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         ? undefined
         : ProductStatus.PUBLISHED);
 
+    const effectiveColorFilter = (filters.colorFamily ?? filters.color)?.trim() || undefined;
+    const canUsePublishedSnapshot =
+      !includeCostFields &&
+      statusFilter === ProductStatus.PUBLISHED &&
+      !filters.categoryId;
+
+    // Load base scope for dynamic facetDistribution (always accurate across both Meilisearch & PostgreSQL paths)
+    const baseWhereClauses: string[] = [];
+    const baseWhereParams: unknown[] = [];
+    if (statusFilter) {
+      baseWhereParams.push(statusFilter);
+      baseWhereClauses.push(`p.status = $${baseWhereParams.length}`);
+    } else if (includeArchived === false) {
+      baseWhereClauses.push(`p.status <> 'ARCHIVED'`);
+    }
+    if (!includeCostFields) {
+      baseWhereClauses.push(STOREFRONT_COPYRIGHT_VALID_SQL);
+    }
+    if (filters.categoryId && UUID_REGEX.test(filters.categoryId)) {
+      baseWhereParams.push(filters.categoryId);
+      baseWhereClauses.push(`p.category_id = $${baseWhereParams.length}`);
+    }
+
     // Try Meilisearch first whenever search query or storefront faceted filtering is used
-    // (Skip Meili when categoryId or includeArchived is explicitly specified so PostgreSQL handles exact filters)
     const shouldUseMeili = Boolean(
       !filters.categoryId &&
+        !filters.brandId &&
         includeArchived === undefined &&
         (filters.q?.trim() ||
           (!includeCostFields &&
             (filters.categorySlug ||
+              filters.brandSlug ||
+              filters.productLineId ||
+              filters.productLineSlug ||
               filters.size ||
               filters.inStockSize ||
-              filters.color ||
+              filters.inStock !== undefined ||
+              effectiveColorFilter ||
               filters.occasion ||
               filters.season ||
               filters.isTryonEnabled !== undefined))),
@@ -1893,10 +2562,15 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     if (shouldUseMeili) {
       const meiliResult = await this.meili.searchProducts({
         q: filters.q,
+        brandSlug: filters.brandSlug,
+        productLineId: filters.productLineId,
+        productLineSlug: filters.productLineSlug,
         categorySlug: filters.categorySlug,
         size: filters.size,
         inStockSize: filters.inStockSize,
-        color: filters.color,
+        inStock: filters.inStock,
+        colorFamily: effectiveColorFilter,
+        color: effectiveColorFilter,
         occasion: filters.occasion,
         season: filters.season,
         gender: filters.gender,
@@ -1910,6 +2584,76 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       });
 
       if (meiliResult.usedMeilisearch) {
+        if (canUsePublishedSnapshot) {
+          const snapshot = await this.getPublishedStorefrontSnapshot();
+          const facetDistribution = snapshot.facetDistribution;
+
+          if (meiliResult.hitIds.length === 0) {
+            return {
+              items: [],
+              total: 0,
+              page,
+              pageSize,
+              limit: pageSize,
+              totalPages: 1,
+              pagination: {
+                page,
+                limit: pageSize,
+                total: 0,
+                totalPages: 1,
+              },
+              facetDistribution,
+              usedMeilisearch: true,
+              processingTimeMs: meiliResult.processingTimeMs,
+            };
+          }
+
+          // Hydrate directly from cached in-memory snapshot (0 redundant SQL queries)
+          const missingIds = meiliResult.hitIds.filter((id) => !snapshot.byId.has(id));
+          let extraById: Map<string, ProductSpuDto> | null = null;
+          if (missingIds.length > 0) {
+            const extraHydrated = await this.loadProductsByWhere(
+              `p.id = ANY($1::uuid[]) AND p.status = $2 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+              [missingIds, ProductStatus.PUBLISHED],
+              false,
+            );
+            extraById = new Map(
+              extraHydrated.map((p) => [p.id, stripSensitiveProductFields(p)]),
+            );
+          }
+
+          const ordered = meiliResult.hitIds
+            .map((id) => snapshot.byId.get(id) ?? extraById?.get(id))
+            .filter((p): p is ProductSpuDto => p !== undefined);
+
+          const totalPages = Math.max(1, Math.ceil(meiliResult.totalHits / pageSize));
+          return {
+            items: ordered,
+            total: meiliResult.totalHits,
+            page,
+            pageSize,
+            limit: pageSize,
+            totalPages,
+            pagination: {
+              page,
+              limit: pageSize,
+              total: meiliResult.totalHits,
+              totalPages,
+            },
+            facetDistribution,
+            usedMeilisearch: true,
+            processingTimeMs: meiliResult.processingTimeMs,
+          };
+        }
+
+        // Non-cached Meilisearch branch (admin/cost fields or non-PUBLISHED filter): load ONCE and reuse!
+        const baseProducts = await this.loadProductsByWhere(
+          baseWhereClauses.join(' AND '),
+          baseWhereParams,
+          includeCostFields,
+        );
+        const facetDistribution = await this.computeFacetDistribution(baseProducts);
+
         if (meiliResult.hitIds.length === 0) {
           return {
             items: [],
@@ -1924,17 +2668,13 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
               total: 0,
               totalPages: 1,
             },
+            facetDistribution,
             usedMeilisearch: true,
             processingTimeMs: meiliResult.processingTimeMs,
           };
         }
 
-        const hydrated = await this.loadProductsByWhere(
-          'p.id = ANY($1::uuid[])',
-          [meiliResult.hitIds],
-          includeCostFields,
-        );
-        const byId = new Map(hydrated.map((p) => [p.id, p]));
+        const byId = new Map(baseProducts.map((p) => [p.id, p]));
         const ordered = meiliResult.hitIds
           .map((id) => byId.get(id))
           .filter((p): p is ProductSpuDto => p !== undefined)
@@ -1954,40 +2694,86 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
             total: meiliResult.totalHits,
             totalPages,
           },
+          facetDistribution,
           usedMeilisearch: true,
           processingTimeMs: meiliResult.processingTimeMs,
         };
       }
     }
 
-    // Direct PostgreSQL fallback (full Vietnamese accent-insensitive filtering)
-    const whereClauses: string[] = [];
-    const whereParams: unknown[] = [];
-    if (statusFilter) {
-      whereParams.push(statusFilter);
-      whereClauses.push(`p.status = $${whereParams.length}`);
-    } else if (includeArchived === false) {
-      whereClauses.push(`p.status <> 'ARCHIVED'`);
-    }
-    if (filters.categoryId && UUID_REGEX.test(filters.categoryId)) {
-      whereParams.push(filters.categoryId);
-      whereClauses.push(`p.category_id = $${whereParams.length}`);
-    }
-
-    const all = await this.loadProductsByWhere(
-      whereClauses.join(' AND '),
-      whereParams,
-      includeCostFields,
-    );
+    // Direct PostgreSQL fallback (full Vietnamese accent-insensitive filtering + B12 colorFamily/sort/facets)
+    const publishedSnap = canUsePublishedSnapshot
+      ? await this.getPublishedStorefrontSnapshot()
+      : null;
+    const all = publishedSnap
+      ? publishedSnap.products
+      : await this.loadProductsByWhere(
+          baseWhereClauses.join(' AND '),
+          baseWhereParams,
+          includeCostFields,
+        );
 
     const foldedQ = filters.q ? foldVietnamese(filters.q) : '';
-    const filtered = all.filter((prod) => {
+    const matchesSearchQ = (prod: ProductSpuDto): boolean => {
+      if (!foldedQ) return true;
+      const skuText = prod.variants
+        .flatMap((v) => v.skus.map((s) => s.skuCode))
+        .join(' ');
+      const haystack = foldVietnamese(
+        `${prod.name} ${prod.slug} ${prod.subtitle ?? ''} ${prod.brandName} ${prod.brandSlug ?? ''} ${prod.productLineName ?? ''} ${prod.productLineSlug ?? ''} ${prod.categoryName} ${prod.fabricComposition} ${prod.description} ${skuText}`,
+      );
+      const tokens = foldedQ.split(' ').filter(Boolean);
+      const synonymsFallback =
+        foldedQ.includes('vay di tiec') && haystack.includes('dam du tiec');
+      return synonymsFallback || tokens.every((tok) => haystack.includes(tok));
+    };
+
+    const searchScoped = foldedQ ? all.filter(matchesSearchQ) : all;
+    const facetDistribution =
+      publishedSnap && !foldedQ
+        ? publishedSnap.facetDistribution
+        : await this.computeFacetDistribution(
+            searchScoped,
+            publishedSnap
+              ? {
+                  occTitleBySlug: publishedSnap.occTitleBySlug,
+                  seasonTitleBySlug: publishedSnap.seasonTitleBySlug,
+                }
+              : undefined,
+          );
+
+    const normalizedColorFilter = effectiveColorFilter
+      ? normalizeColorFamily(effectiveColorFilter)
+      : null;
+    const foldedColorFilter = effectiveColorFilter
+      ? foldVietnamese(effectiveColorFilter)
+      : '';
+
+    const filtered = searchScoped.filter((prod) => {
       if (filters.categoryId && !UUID_REGEX.test(filters.categoryId)) {
         if (prod.categoryId !== filters.categoryId && prod.categorySlug !== filters.categoryId) {
           return false;
         }
       }
       if (filters.categorySlug && prod.categorySlug !== filters.categorySlug) {
+        return false;
+      }
+      if (filters.brandId && prod.brandId !== filters.brandId) {
+        return false;
+      }
+      if (
+        filters.brandSlug &&
+        prod.brandSlug?.toLowerCase() !== filters.brandSlug.toLowerCase()
+      ) {
+        return false;
+      }
+      if (filters.productLineId && prod.productLineId !== filters.productLineId) {
+        return false;
+      }
+      if (
+        filters.productLineSlug &&
+        prod.productLineSlug?.toLowerCase() !== filters.productLineSlug.toLowerCase()
+      ) {
         return false;
       }
       if (filters.gender && prod.gender !== filters.gender.toUpperCase()) {
@@ -2017,6 +2803,10 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       if (filters.season && !prod.seasonSlugs.includes(filters.season)) {
         return false;
       }
+      if (filters.inStock === true) {
+        const hasAnyStock = prod.variants.some((v) => v.skus.some((s) => s.inStock));
+        if (!hasAnyStock) return false;
+      }
       if (filters.size) {
         const want = filters.size.toUpperCase();
         const hasSize = prod.variants.some((v) =>
@@ -2031,33 +2821,27 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         );
         if (!hasStock) return false;
       }
-      if (filters.color) {
-        const wantColor = foldVietnamese(filters.color);
-        const hasColor = prod.variants.some((v) =>
-          foldVietnamese(v.colorName).includes(wantColor),
-        );
+      if (effectiveColorFilter) {
+        const hasColor = prod.variants.some((v) => {
+          const variantFamily = normalizeColorFamily(v.colorFamily || v.colorName);
+          if (
+            normalizedColorFilter &&
+            normalizedColorFilter.slug !== 'khac' &&
+            variantFamily.slug === normalizedColorFilter.slug
+          ) {
+            return true;
+          }
+          if (v.colorFamily && foldVietnamese(v.colorFamily).includes(foldedColorFilter)) {
+            return true;
+          }
+          return foldVietnamese(v.colorName).includes(foldedColorFilter);
+        });
         if (!hasColor) return false;
-      }
-      if (foldedQ) {
-        const skuText = prod.variants
-          .flatMap((v) => v.skus.map((s) => s.skuCode))
-          .join(' ');
-        const haystack = foldVietnamese(
-          `${prod.name} ${prod.slug} ${prod.subtitle ?? ''} ${prod.categoryName} ${prod.fabricComposition} ${prod.description} ${skuText}`,
-        );
-        const tokens = foldedQ.split(' ').filter(Boolean);
-        const synonymsFallback =
-          foldedQ.includes('vay di tiec') && haystack.includes('dam du tiec');
-        if (
-          !synonymsFallback &&
-          !tokens.every((tok) => haystack.includes(tok))
-        ) {
-          return false;
-        }
       }
       return true;
     });
 
+    type WithFitStats = ProductSpuDto & { fitStats?: ProductFitStatsDto | null };
     if (filters.sort === 'price_asc' || filters.sort === 'minPriceVnd:asc') {
       filtered.sort((a, b) => a.minPriceVnd - b.minPriceVnd);
     } else if (
@@ -2065,6 +2849,28 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       filters.sort === 'minPriceVnd:desc'
     ) {
       filtered.sort((a, b) => b.minPriceVnd - a.minPriceVnd);
+    } else if (filters.sort === 'newest' || filters.sort === 'createdAt:desc') {
+      filtered.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+    } else if (filters.sort === 'rating') {
+      filtered.sort((a, b) => {
+        const ra = Number((a as WithFitStats).fitStats?.averageRating ?? 0);
+        const rb = Number((b as WithFitStats).fitStats?.averageRating ?? 0);
+        if (rb !== ra) return rb - ra;
+        const ca = Number((a as WithFitStats).fitStats?.totalReviews ?? 0);
+        const cb = Number((b as WithFitStats).fitStats?.totalReviews ?? 0);
+        return cb - ca || a.name.localeCompare(b.name);
+      });
+    } else if (filters.sort === 'bestseller') {
+      filtered.sort((a, b) => {
+        const ca = Number((a as WithFitStats).fitStats?.totalReviews ?? 0);
+        const cb = Number((b as WithFitStats).fitStats?.totalReviews ?? 0);
+        if (cb !== ca) return cb - ca;
+        const ra = Number((a as WithFitStats).fitStats?.averageRating ?? 0);
+        const rb = Number((b as WithFitStats).fitStats?.averageRating ?? 0);
+        return rb - ra || a.name.localeCompare(b.name);
+      });
     }
 
     const total = filtered.length;
@@ -2086,8 +2892,158 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         total,
         totalPages,
       },
+      facetDistribution,
       usedMeilisearch: false,
       processingTimeMs: Date.now() - startedAt,
+    };
+  }
+
+  public async getSimilarProducts(
+    slugOrId: string,
+    limitRaw = 6,
+  ): Promise<{ productId: string; productSlug: string; items: ProductSpuDto[] }> {
+    const key = slugOrId.trim();
+    const isUuid = UUID_REGEX.test(key);
+    const targetList = await this.loadProductsByWhere(
+      isUuid ? 'p.id = $1::uuid' : 'p.slug = $1',
+      [key],
+      false,
+    );
+    const target = targetList[0];
+    if (!target) {
+      throw new NotFoundException({
+        code: ErrorCode.NOT_FOUND,
+        message: `Product "${slugOrId}" not found`,
+      });
+    }
+
+    const limit = Math.min(20, Math.max(1, Math.trunc(limitRaw)));
+    const candidates = await this.loadProductsByWhere(
+      `p.status = $1 AND COALESCE(p.is_active, TRUE) = TRUE AND p.id <> $2::uuid AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+      [ProductStatus.PUBLISHED, target.id],
+      false,
+    );
+
+    const targetOcc = new Set(target.occasionSlugs);
+    const targetSeason = new Set(target.seasonSlugs);
+
+    const scored = candidates
+      .map((cand) => {
+        let score = 0;
+        if (cand.categoryId === target.categoryId) score += 4;
+        for (const occ of cand.occasionSlugs) {
+          if (targetOcc.has(occ)) score += 2;
+        }
+        for (const s of cand.seasonSlugs) {
+          if (targetSeason.has(s)) score += 1;
+        }
+        if (cand.stockStatusSummary !== StockStatusSummary.OUT_OF_STOCK) {
+          score += 1;
+        }
+        return { cand, score };
+      })
+      .sort((a, b) => b.score - a.score || a.cand.name.localeCompare(b.cand.name))
+      .slice(0, limit)
+      .map(({ cand }) => stripSensitiveProductFields(cand));
+
+    return {
+      productId: target.id,
+      productSlug: target.slug,
+      items: scored,
+    };
+  }
+
+  /**
+   * Social Product Feeds Source (`GET /v1/catalog/feeds/products`):
+   * Strictly returns 100% ACTIVE (`status = 'PUBLISHED' AND is_active = TRUE`) products/SKUs,
+   * Layer-5 clean (0 cost/supplier fields), ready for Google Shopping XML / Meta CSV / TikTok JSON.
+   */
+  public async getSocialFeedProducts(): Promise<SocialFeedProductsResponse> {
+    const activeProducts = await this.loadProductsByWhere(
+      `p.status = $1 AND COALESCE(p.is_active, TRUE) = TRUE AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+      [ProductStatus.PUBLISHED],
+      false,
+    );
+    const cleanProducts = activeProducts.map(stripSensitiveProductFields);
+
+    const items: SocialFeedProductItem[] = [];
+    for (const prod of cleanProducts) {
+      const galleryUrls = Array.isArray((prod as { galleryImages?: Array<{ url?: string }> }).galleryImages)
+        ? ((prod as { galleryImages?: Array<{ url?: string }> }).galleryImages ?? [])
+            .map((g) => g.url)
+            .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        : [];
+
+      for (const variant of prod.variants) {
+        const primaryImage =
+          variant.lookbookMainUrl ||
+          prod.ogImageUrl ||
+          variant.rackFrontUrl ||
+          variant.tryonFlatPreviewUrl ||
+          galleryUrls[0] ||
+          `/images/products/${prod.slug}.webp`;
+        const additionalImages = Array.from(
+          new Set(
+            [
+              variant.rackFrontUrl,
+              variant.rackBackUrl,
+              variant.tryonFlatPreviewUrl,
+              ...galleryUrls,
+            ].filter((u): u is string => Boolean(u && u !== primaryImage)),
+          ),
+        );
+        const colorFamily =
+          variant.colorFamily?.trim() || normalizeColorFamily(variant.colorName).label;
+
+        for (const sku of variant.skus) {
+          const skuExt = sku as SkuDto & { barcode?: string | null; isActive?: boolean };
+          if (skuExt.isActive === false) {
+            continue;
+          }
+          const basePrice = Math.max(0, Math.round(sku.basePriceVnd));
+          const rawSale = Math.max(0, Math.round(sku.salePriceVnd));
+          const hasDiscount = rawSale > 0 && rawSale < basePrice;
+          const salePriceVnd = hasDiscount ? rawSale : null;
+          const effectivePriceVnd = hasDiscount ? rawSale : basePrice;
+
+          items.push({
+            id: sku.skuCode,
+            skuId: sku.id,
+            productId: prod.id,
+            itemGroupId: prod.slug,
+            slug: prod.slug,
+            title: `${prod.name} — ${variant.colorName} (Size ${sku.sizeCode})`,
+            description: prod.seoDescription || prod.description || prod.subtitle || prod.name,
+            canonicalPath: `/san-pham/${prod.slug}`,
+            imageUrl: primaryImage,
+            additionalImageUrls: additionalImages,
+            priceVnd: basePrice,
+            salePriceVnd,
+            effectivePriceVnd,
+            currency: 'VND',
+            availability: sku.inStock ? 'in_stock' : 'out_of_stock',
+            condition: 'new',
+            sku: sku.skuCode,
+            mpn: sku.skuCode,
+            gtin: skuExt.barcode ?? null,
+            brand: prod.brandName || 'TryVibe Atelier',
+            category: prod.categoryName,
+            categorySlug: prod.categorySlug,
+            color: variant.colorName,
+            colorFamily,
+            colorHex: variant.colorHex,
+            size: sku.sizeCode,
+          });
+        }
+      }
+    }
+
+    return {
+      generatedAt: new Date().toISOString(),
+      totalActiveProducts: cleanProducts.length,
+      totalFeedItems: items.length,
+      currency: 'VND',
+      items,
     };
   }
 
@@ -2097,7 +3053,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
   ): Promise<ProductSpuDto> {
     const where = includeCostFields
       ? 'p.slug = $1'
-      : 'p.slug = $1 AND p.status = $2';
+      : `p.slug = $1 AND p.status = $2 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`;
     const params = includeCostFields ? [slug] : [slug, ProductStatus.PUBLISHED];
     const products = await this.loadProductsByWhere(
       where,
@@ -2134,11 +3090,6 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
   }
 
   private mapHomepageCampaignRow(row: HomepageCampaignRow): HomepageCampaignDto {
-    const assetGen = new SeedAssetGenerator(this.config);
-    const defaults = buildDefaultCampaignSections(
-      assetGen.getCampaignEditorialUrls(),
-    );
-
     const parsedIntro = parseJsonField<Partial<CampaignIntro> | null>(
       row.intro_jsonb,
       null,
@@ -2156,98 +3107,137 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       null,
     );
 
-    const intro: CampaignIntro = {
-      ...defaults.intro,
-      ...(parsedIntro ?? {}),
-    };
-
     const sanitizeMediaUrl = (url: string | null | undefined): string | null => {
       if (!url) {
         return null;
       }
       const trimmed = url.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const lower = trimmed.toLowerCase();
+      const isValidMinioSeedUrl =
+        (lower.startsWith('http://') || lower.startsWith('https://')) &&
+        lower.includes('/atelier-public/seed/');
       if (
-        trimmed.startsWith('http://') ||
-        trimmed.startsWith('https://') ||
-        trimmed.startsWith('/media/atelier-')
+        lower.startsWith('/media/') ||
+        lower.includes('/media/atelier-hero-poster.webp') ||
+        lower.includes('/seasons-vitrine/') ||
+        lower.includes('/seasons/season-') ||
+        (lower.includes('/seed/') && !isValidMinioSeedUrl)
+      ) {
+        return null;
+      }
+      if (
+        lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        trimmed.startsWith('/')
       ) {
         return trimmed;
       }
       return null;
     };
 
-    const mergedHeroRaw: CampaignHero = {
-      ...defaults.hero,
-      eyebrow: row.eyebrow || defaults.hero.eyebrow,
-      title: row.hero_title || defaults.hero.title,
-      lead: row.hero_subtitle || defaults.hero.lead,
-      primaryCtaLabel: row.cta_label || defaults.hero.primaryCtaLabel,
-      serviceNote: row.service_note || defaults.hero.serviceNote,
-      posterUrl: row.hero_image_url || defaults.hero.posterUrl,
-      ...(parsedHero ?? {}),
-    };
+    const eyebrow = parsedHero?.eyebrow || row.eyebrow || 'TRYVIBE FASHION STORE';
+    const title = parsedHero?.title || row.hero_title || 'TryVibe';
+    const lead = parsedHero?.lead || row.hero_subtitle || '';
+    const primaryCtaLabel =
+      parsedHero?.primaryCtaLabel || row.cta_label || 'Khám phá bộ sưu tập';
+    const serviceNote = parsedHero?.serviceNote || row.service_note || '';
+    const posterUrl =
+      sanitizeMediaUrl(parsedHero?.posterUrl) ??
+      sanitizeMediaUrl(row.hero_image_url);
+    const videoWebmUrl = sanitizeMediaUrl(parsedHero?.videoWebmUrl);
+    const videoMp4Url = sanitizeMediaUrl(parsedHero?.videoMp4Url);
 
-    const hero: CampaignHero = {
-      ...mergedHeroRaw,
-      videoWebmUrl: sanitizeMediaUrl(mergedHeroRaw.videoWebmUrl),
-      videoMp4Url: sanitizeMediaUrl(mergedHeroRaw.videoMp4Url),
-    };
+    const intro: CampaignIntro | undefined =
+      parsedIntro &&
+      parsedIntro.monogramLeft &&
+      parsedIntro.monogramAmp &&
+      parsedIntro.monogramRight &&
+      parsedIntro.tagline &&
+      parsedIntro.brandName &&
+      parsedIntro.brandSub
+        ? {
+            monogramLeft: parsedIntro.monogramLeft,
+            monogramAmp: parsedIntro.monogramAmp,
+            monogramRight: parsedIntro.monogramRight,
+            tagline: parsedIntro.tagline,
+            brandName: parsedIntro.brandName,
+            brandSub: parsedIntro.brandSub,
+          }
+        : undefined;
 
-    const atelierSteps: AtelierStep[] =
-      Array.isArray(parsedSteps) && parsedSteps.length > 0
-        ? [...parsedSteps].sort((a, b) => a.stepOrder - b.stepOrder)
-        : defaults.atelierSteps;
+    const hero: CampaignHero | undefined = posterUrl
+      ? {
+          eyebrow,
+          title,
+          lead: lead || title,
+          primaryCtaLabel,
+          serviceNote: serviceNote || eyebrow,
+          posterUrl,
+          videoWebmUrl,
+          videoMp4Url,
+        }
+      : undefined;
 
-    const finale: CampaignFinale = {
-      ...defaults.finale,
-      ...(parsedFinale ?? {}),
-      featuredVoices:
-        parsedFinale?.featuredVoices && parsedFinale.featuredVoices.length > 0
-          ? parsedFinale.featuredVoices
-          : defaults.finale.featuredVoices,
-    };
+    const atelierSteps: AtelierStep[] = Array.isArray(parsedSteps)
+      ? [...parsedSteps].sort((a, b) => a.stepOrder - b.stepOrder)
+      : [];
+
+    const finale: CampaignFinale | undefined =
+      parsedFinale &&
+      parsedFinale.eyebrow &&
+      parsedFinale.leadMain &&
+      parsedFinale.leadEmphasis &&
+      parsedFinale.ctaLabel &&
+      parsedFinale.showroomInfo &&
+      parsedFinale.wordmark
+        ? {
+            eyebrow: parsedFinale.eyebrow,
+            leadMain: parsedFinale.leadMain,
+            leadEmphasis: parsedFinale.leadEmphasis,
+            ctaLabel: parsedFinale.ctaLabel,
+            showroomInfo: parsedFinale.showroomInfo,
+            wordmark: parsedFinale.wordmark,
+            featuredVoices: Array.isArray(parsedFinale.featuredVoices)
+              ? parsedFinale.featuredVoices
+              : [],
+          }
+        : undefined;
 
     return {
       id: row.id,
       code: row.slug,
       slug: row.slug,
-      eyebrow: hero.eyebrow,
-      title: hero.title,
-      subtitle: hero.lead,
-      heroTitle: hero.title,
-      heroSubtitle: hero.lead,
-      atelierManifesto: row.atelier_manifesto || defaults.atelierManifesto,
+      eyebrow,
+      title,
+      subtitle: lead,
+      heroTitle: title,
+      heroSubtitle: lead,
+      atelierManifesto: row.atelier_manifesto || '',
       privacyGuaranteeMinutes: Number(row.privacy_guarantee_minutes ?? 15),
-      heroImageUrl: hero.posterUrl,
-      heroVideoUrl: hero.videoWebmUrl ?? null,
-      heroPosterUrl: hero.posterUrl,
-      ctaLabel: hero.primaryCtaLabel,
-      serviceNote: hero.serviceNote,
+      heroImageUrl: posterUrl,
+      heroVideoUrl: videoWebmUrl ?? videoMp4Url ?? null,
+      heroPosterUrl: posterUrl,
+      ctaLabel: primaryCtaLabel,
+      serviceNote,
       isActive: Boolean(row.is_active),
       updatedAt: toIsoString(row.updated_at),
-      intro,
-      hero,
+      ...(intro ? { intro } : {}),
+      ...(hero ? { hero } : {}),
       atelierSteps,
-      finale,
+      ...(finale ? { finale } : {}),
     };
   }
 
-  public async getHomepageCampaign(): Promise<HomepageCampaignDto> {
+  public async getHomepageCampaign(): Promise<HomepageCampaignDto | null> {
     const db = await this.dbService.getClient();
-    let res = await db.query<HomepageCampaignRow>(
+    const res = await db.query<HomepageCampaignRow>(
       'SELECT * FROM homepage_campaigns WHERE is_active = TRUE ORDER BY updated_at DESC LIMIT 1',
     );
     if (res.rows.length === 0) {
-      await ensureCampaignSeeded(db, this.config, false);
-      res = await db.query<HomepageCampaignRow>(
-        'SELECT * FROM homepage_campaigns WHERE is_active = TRUE ORDER BY updated_at DESC LIMIT 1',
-      );
-    }
-    if (res.rows.length === 0) {
-      throw new NotFoundException({
-        code: ErrorCode.NOT_FOUND,
-        message: 'Active homepage campaign not found',
-      });
+      return null;
     }
     return this.mapHomepageCampaignRow(res.rows[0]);
   }
@@ -2258,43 +3248,51 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const current = await this.getHomepageCampaign();
     const db = await this.dbService.getClient();
 
-    const assetGen = new SeedAssetGenerator(this.config);
-    const defaults = buildDefaultCampaignSections(
-      assetGen.getCampaignEditorialUrls(),
-    );
-
-    const baseIntro = current.intro ?? defaults.intro;
+    const baseIntro: CampaignIntro = current?.intro ?? {
+      monogramLeft: 'T',
+      monogramAmp: '&',
+      monogramRight: 'V',
+      tagline: 'Thời trang may sẵn cao cấp',
+      brandName: 'TryVibe',
+      brandSub: 'Fashion Store',
+    };
     const nextIntro: CampaignIntro = {
       ...baseIntro,
       ...(input.intro ?? {}),
       ...(input.tagline ? { tagline: input.tagline } : {}),
     };
 
-    const baseHero = current.hero ?? defaults.hero;
-    const nextEyebrow = input.hero?.eyebrow ?? input.eyebrow ?? baseHero.eyebrow;
+    const nextEyebrow =
+      input.hero?.eyebrow ?? input.eyebrow ?? current?.eyebrow ?? 'TRYVIBE FASHION STORE';
     const nextTitle =
-      input.hero?.title ?? input.heroTitle ?? input.title ?? baseHero.title;
+      input.hero?.title ?? input.heroTitle ?? input.title ?? current?.title ?? 'TryVibe';
     const nextLead =
-      input.hero?.lead ?? input.heroSubtitle ?? input.subtitle ?? baseHero.lead;
+      input.hero?.lead ?? input.heroSubtitle ?? input.subtitle ?? current?.subtitle ?? '';
     const nextCtaLabel =
-      input.hero?.primaryCtaLabel ?? input.ctaLabel ?? baseHero.primaryCtaLabel;
+      input.hero?.primaryCtaLabel ??
+      input.ctaLabel ??
+      current?.ctaLabel ??
+      'Khám phá bộ sưu tập';
     const nextServiceNote =
-      input.hero?.serviceNote ?? input.serviceNote ?? baseHero.serviceNote;
+      input.hero?.serviceNote ?? input.serviceNote ?? current?.serviceNote ?? '';
     const nextPosterUrl =
       input.hero?.posterUrl ??
       input.heroPosterUrl ??
       input.heroImageUrl ??
-      baseHero.posterUrl;
+      current?.heroPosterUrl ??
+      null;
     const nextVideoWebm =
       input.hero?.videoWebmUrl !== undefined
         ? input.hero.videoWebmUrl
         : input.heroVideoUrl !== undefined
           ? input.heroVideoUrl
-          : baseHero.videoWebmUrl;
+          : (current?.hero?.videoWebmUrl ?? null);
+    const nextVideoMp4 =
+      input.hero?.videoMp4Url !== undefined
+        ? input.hero.videoMp4Url
+        : (current?.hero?.videoMp4Url ?? null);
 
-    const nextHero: CampaignHero = {
-      ...baseHero,
-      ...(input.hero ?? {}),
+    const nextHeroJson = {
       eyebrow: nextEyebrow,
       title: nextTitle,
       lead: nextLead,
@@ -2302,9 +3300,10 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       serviceNote: nextServiceNote,
       posterUrl: nextPosterUrl,
       videoWebmUrl: nextVideoWebm,
+      videoMp4Url: nextVideoMp4,
     };
 
-    const baseSteps = current.atelierSteps ?? defaults.atelierSteps;
+    const baseSteps = current?.atelierSteps ?? [];
     let nextSteps: AtelierStep[] = baseSteps;
     if (input.atelierSteps && input.atelierSteps.length > 0) {
       if (input.atelierSteps.length === 1 && baseSteps.length > 1) {
@@ -2321,21 +3320,61 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       nextSteps = nextSteps.sort((a, b) => a.stepOrder - b.stepOrder);
     }
 
-    const baseFinale = current.finale ?? defaults.finale;
-    const nextFinale: CampaignFinale = {
-      ...baseFinale,
-      ...(input.finale ?? {}),
-      featuredVoices:
-        input.finale?.featuredVoices ?? baseFinale.featuredVoices,
-    };
+    const baseFinale: CampaignFinale | null = current?.finale ?? null;
+    const nextFinale: CampaignFinale | null =
+      input.finale || baseFinale
+        ? {
+            eyebrow: input.finale?.eyebrow ?? baseFinale?.eyebrow ?? 'TryVibe',
+            leadMain: input.finale?.leadMain ?? baseFinale?.leadMain ?? nextTitle,
+            leadEmphasis: input.finale?.leadEmphasis ?? baseFinale?.leadEmphasis ?? '',
+            ctaLabel: input.finale?.ctaLabel ?? baseFinale?.ctaLabel ?? nextCtaLabel,
+            showroomInfo: input.finale?.showroomInfo ?? baseFinale?.showroomInfo ?? '',
+            wordmark: input.finale?.wordmark ?? baseFinale?.wordmark ?? 'TryVibe',
+            featuredVoices:
+              input.finale?.featuredVoices ?? baseFinale?.featuredVoices ?? [],
+          }
+        : null;
 
     const nextManifesto =
-      input.atelierManifesto ??
-      current.atelierManifesto ??
-      defaults.atelierManifesto;
+      input.atelierManifesto ?? current?.atelierManifesto ?? '';
     const nextPrivacyMin =
-      input.privacyGuaranteeMinutes ?? current.privacyGuaranteeMinutes ?? 15;
-    const nextIsActive = input.isActive ?? current.isActive;
+      input.privacyGuaranteeMinutes ?? current?.privacyGuaranteeMinutes ?? 15;
+    const nextIsActive = input.isActive ?? current?.isActive ?? true;
+
+    if (!current) {
+      const createdId = randomUUID();
+      const slug = input.slug?.trim() || input.code?.trim() || 'homepage-main';
+      const insertedRes = await db.query<HomepageCampaignRow>(
+        `INSERT INTO homepage_campaigns (
+           id, slug, eyebrow, hero_title, hero_subtitle, atelier_manifesto,
+           cta_label, service_note, privacy_guarantee_minutes, hero_image_url,
+           intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb, is_active, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, $15, NOW()
+         )
+         RETURNING *`,
+        [
+          createdId,
+          slug,
+          nextEyebrow,
+          nextTitle,
+          nextLead,
+          nextManifesto,
+          nextCtaLabel,
+          nextServiceNote,
+          nextPrivacyMin,
+          nextPosterUrl,
+          JSON.stringify(nextIntro),
+          JSON.stringify(nextHeroJson),
+          JSON.stringify(nextSteps),
+          JSON.stringify(nextFinale),
+          nextIsActive,
+        ],
+      );
+      return this.mapHomepageCampaignRow(insertedRes.rows[0]);
+    }
 
     const updatedRes = await db.query<HomepageCampaignRow>(
       `UPDATE homepage_campaigns SET
@@ -2357,16 +3396,16 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
        RETURNING *`,
       [
         current.id,
-        nextHero.eyebrow,
-        nextHero.title,
-        nextHero.lead,
+        nextEyebrow,
+        nextTitle,
+        nextLead,
         nextManifesto,
-        nextHero.primaryCtaLabel,
-        nextHero.serviceNote,
+        nextCtaLabel,
+        nextServiceNote,
         nextPrivacyMin,
-        nextHero.posterUrl,
+        nextPosterUrl,
         JSON.stringify(nextIntro),
-        JSON.stringify(nextHero),
+        JSON.stringify(nextHeroJson),
         JSON.stringify(nextSteps),
         JSON.stringify(nextFinale),
         nextIsActive,
@@ -2393,7 +3432,11 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       homepageCampaign,
     ] = await Promise.all([
       this.listCategories(),
-      this.loadProductsByWhere('p.status = $1', [ProductStatus.PUBLISHED], false),
+      this.loadProductsByWhere(
+        `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`,
+        [ProductStatus.PUBLISHED],
+        false,
+      ),
       db.query<OccasionDbRow>(
         'SELECT * FROM occasion_lookbooks WHERE COALESCE(is_active, TRUE) = TRUE ORDER BY sort_order ASC',
       ),
@@ -2418,8 +3461,13 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       this.getHomepageCampaign(),
     ]);
 
-    const cleanProducts = publishedProducts.map(stripSensitiveProductFields);
-    const productById = new Map(cleanProducts.map((p) => [p.id, p]));
+    const warmedSnapshot = this.setPublishedStorefrontSnapshot(
+      publishedProducts,
+      occasionsRes.rows,
+      seasonsRes.rows,
+    );
+    const cleanProducts = warmedSnapshot.products;
+    const productById = warmedSnapshot.byId;
 
     const occasionLookbooks: OccasionLookbookDto[] = occasionsRes.rows.map(
       (occ) => {
@@ -2444,13 +3492,10 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
               name: p.name,
               minPriceVnd: p.minPriceVnd,
               lookbookMainUrl: v0?.lookbookMainUrl ?? null,
-              heroCutoutUrl: resolveOccasionCutoutUrl(p.slug),
+              heroCutoutUrl: v0?.rackFrontUrl ?? v0?.lookbookMainUrl ?? null,
               tryonFlatPreviewUrl:
                 v0?.tryonFlatPreviewUrl ?? p.tryonFlatAssetUrl ?? null,
-              macroImageUrl: resolveOccasionMacroImageUrl(
-                p.slug,
-                p.fabricComposition,
-              ),
+              macroImageUrl: null,
               isTryonEnabled: p.isTryonEnabled,
               slotLabel: row.slot_label || 'FEATURED',
             };
@@ -2501,16 +3546,25 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     return {
       brand: 'TryVibe · Fashion Atelier',
       platformVersion: '3.0.0',
-      campaign: {
-        code: homepageCampaign.code,
-        eyebrow: homepageCampaign.eyebrow,
-        title: homepageCampaign.title,
-        subtitle: homepageCampaign.subtitle,
-        heroVideoUrl: homepageCampaign.heroVideoUrl ?? undefined,
-        heroPosterUrl: homepageCampaign.heroPosterUrl ?? undefined,
-        ctaLabel: homepageCampaign.ctaLabel,
-        serviceNote: homepageCampaign.serviceNote,
-      },
+      campaign: homepageCampaign
+        ? {
+            code: homepageCampaign.code,
+            eyebrow: homepageCampaign.eyebrow,
+            title: homepageCampaign.title,
+            subtitle: homepageCampaign.subtitle,
+            heroVideoUrl: homepageCampaign.heroVideoUrl ?? undefined,
+            heroPosterUrl: homepageCampaign.heroPosterUrl ?? undefined,
+            ctaLabel: homepageCampaign.ctaLabel,
+            serviceNote: homepageCampaign.serviceNote,
+          }
+        : {
+            code: 'tryvibe-default',
+            eyebrow: 'TRYVIBE FASHION STORE',
+            title: 'TryVibe',
+            subtitle: 'Thời trang may sẵn cao cấp — dữ liệu đang được cập nhật.',
+            ctaLabel: 'Khám phá bộ sưu tập',
+            serviceNote: 'Đổi size miễn phí 7–14 ngày · Xóa ảnh thử đồ AI sau 15 phút',
+          },
       rackPreviewCount: cleanProducts.length,
       occasions: occasionLookbooks.map((occ) => ({
         key: occ.key,
@@ -2608,14 +3662,13 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  public async getRackShowcase(): Promise<RackCollectionDto> {
-    const published = await this.loadProductsByWhere(
-      'p.status = $1',
-      [ProductStatus.PUBLISHED],
-      false,
-    );
-    const cleanProducts = published.map(stripSensitiveProductFields);
+  public async buildRackItemsForProducts(
+    cleanProducts: readonly ProductSpuDto[],
+  ): Promise<RackGarmentItemDto[]> {
     const productIds = cleanProducts.map((p) => p.id);
+    if (productIds.length === 0) {
+      return [];
+    }
 
     const [spatialMap, liveStatsMap, storedStatsMap] = await Promise.all([
       this.fetchMediaSpatialMap(),
@@ -2623,7 +3676,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       this.loadStoredFitStatsMap(productIds),
     ]);
 
-    const items: RackGarmentItemDto[] = cleanProducts.map((product) => {
+    return cleanProducts.map((product) => {
       const fitStats =
         liveStatsMap[product.id] ?? storedStatsMap.get(product.id) ?? null;
       const numericWeight = Number.parseFloat(product.fabricWeight);
@@ -2677,6 +3730,41 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         }),
       };
     });
+  }
+
+  public async getRackShowcase(
+    filters?: RackShowcaseFilters,
+  ): Promise<RackCollectionDto> {
+    const clauses = ['p.status = $1', STOREFRONT_COPYRIGHT_VALID_SQL];
+    const params: unknown[] = [ProductStatus.PUBLISHED];
+
+    if (filters?.brandSlug?.trim()) {
+      params.push(filters.brandSlug.trim().toLowerCase());
+      clauses.push(`LOWER(b.slug) = $${params.length}`);
+    }
+    if (filters?.productLineSlug?.trim()) {
+      params.push(filters.productLineSlug.trim().toLowerCase());
+      clauses.push(`LOWER(pl.slug) = $${params.length}`);
+    }
+    if (filters?.productLineId?.trim()) {
+      if (!UUID_REGEX.test(filters.productLineId.trim())) {
+        return {
+          items: [],
+          total: 0,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      params.push(filters.productLineId.trim());
+      clauses.push(`p.product_line_id = $${params.length}::uuid`);
+    }
+
+    const published = await this.loadProductsByWhere(
+      clauses.join(' AND '),
+      params,
+      false,
+    );
+    const cleanProducts = published.map(stripSensitiveProductFields);
+    const items = await this.buildRackItemsForProducts(cleanProducts);
 
     return {
       items,
@@ -2707,13 +3795,10 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         name: p.name,
         minPriceVnd: p.minPriceVnd,
         lookbookMainUrl: v0?.lookbookMainUrl ?? null,
-        heroCutoutUrl: resolveOccasionCutoutUrl(p.slug),
+        heroCutoutUrl: v0?.rackFrontUrl ?? v0?.lookbookMainUrl ?? null,
         tryonFlatPreviewUrl:
           v0?.tryonFlatPreviewUrl ?? p.tryonFlatAssetUrl ?? null,
-        macroImageUrl: resolveOccasionMacroImageUrl(
-          p.slug,
-          p.fabricComposition,
-        ),
+        macroImageUrl: null,
         isTryonEnabled: p.isTryonEnabled,
         slotLabel: row.slot_label || 'FEATURED',
       };
@@ -2744,6 +3829,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       productSlugs: allLinkedProducts.map((p) => p.slug),
       featuredProducts,
       items,
+      seoTitle: occ.seo_title ?? null,
+      seoDescription: occ.seo_description ?? null,
+      ogImageUrl: occ.og_image_url ?? coverImageUrl ?? null,
       ...(occ.updated_at ? { updatedAt: toIsoString(occ.updated_at) } : {}),
     };
   }
@@ -2752,10 +3840,14 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     activeOnly?: boolean;
   }): Promise<OccasionViewDto[]> {
     const db = await this.dbService.getClient();
-    const whereOcc =
-      filters?.activeOnly === true ? 'WHERE COALESCE(is_active, TRUE) = TRUE' : '';
+    const isActiveOnly = filters?.activeOnly === true;
+    const whereOcc = isActiveOnly ? 'WHERE COALESCE(is_active, TRUE) = TRUE' : '';
+    const productWhere = isActiveOnly
+      ? `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`
+      : `p.status <> 'ARCHIVED'`;
+    const productParams = isActiveOnly ? [ProductStatus.PUBLISHED] : [];
     const [products, occasionsRes, occItemsRes] = await Promise.all([
-      this.loadProductsByWhere(`p.status <> 'ARCHIVED'`, [], false),
+      this.loadProductsByWhere(productWhere, productParams, false),
       db.query<OccasionDbRow>(
         `SELECT * FROM occasion_lookbooks ${whereOcc} ORDER BY sort_order ASC, title ASC`,
       ),
@@ -2772,13 +3864,22 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  public async getOccasionByIdOrSlug(idOrSlug: string): Promise<OccasionViewDto> {
+  public async getOccasionByIdOrSlug(
+    idOrSlug: string,
+    filters?: { activeOnly?: boolean },
+  ): Promise<OccasionViewDto> {
     const db = await this.dbService.getClient();
     const isUuid = UUID_REGEX.test(idOrSlug);
+    const isActiveOnly = filters?.activeOnly === true;
+    const productWhere = isActiveOnly
+      ? `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`
+      : `p.status <> 'ARCHIVED'`;
+    const productParams = isActiveOnly ? [ProductStatus.PUBLISHED] : [];
+    const activeOccFilter = isActiveOnly ? ' AND COALESCE(is_active, TRUE) = TRUE' : '';
     const [products, occRes, occItemsRes] = await Promise.all([
-      this.loadProductsByWhere(`p.status <> 'ARCHIVED'`, [], false),
+      this.loadProductsByWhere(productWhere, productParams, false),
       db.query<OccasionDbRow>(
-        `SELECT * FROM occasion_lookbooks WHERE ${isUuid ? 'id = $1' : 'slug = $1'} LIMIT 1`,
+        `SELECT * FROM occasion_lookbooks WHERE ${isUuid ? 'id = $1' : 'slug = $1'}${activeOccFilter} LIMIT 1`,
         [idOrSlug],
       ),
       db.query<{ occasion_id: string; product_id: string; slot_label: string }>(
@@ -2915,10 +4016,12 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       await tx.query(
         `INSERT INTO occasion_lookbooks (
            id, slug, title, subtitle, description, palette_bg, palette_ink, palette_accent,
-           is_dark, badge_tag, hero_image_url, cover_image_url, sort_order, is_active, updated_at
+           is_dark, badge_tag, hero_image_url, cover_image_url, sort_order, is_active,
+           seo_title, seo_description, og_image_url, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7, $8,
-           $9, $10, $11, $12, $13, $14, NOW()
+           $9, $10, $11, $12, $13, $14,
+           $15, $16, $17, NOW()
          )`,
         [
           id,
@@ -2935,6 +4038,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
           coverImageUrl,
           Number(input.sortOrder ?? 0),
           input.isActive ?? true,
+          input.seoTitle ?? null,
+          input.seoDescription ?? null,
+          input.ogImageUrl ?? coverImageUrl,
         ],
       );
 
@@ -3025,6 +4131,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
            cover_image_url = $12,
            sort_order = $13,
            is_active = $14,
+           seo_title = $15,
+           seo_description = $16,
+           og_image_url = $17,
            updated_at = NOW()
          WHERE id = $1`,
         [
@@ -3048,6 +4157,11 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
           input.isActive !== undefined
             ? Boolean(input.isActive)
             : existing.is_active !== false,
+          input.seoTitle !== undefined ? input.seoTitle : (existing.seo_title ?? null),
+          input.seoDescription !== undefined
+            ? input.seoDescription
+            : (existing.seo_description ?? null),
+          input.ogImageUrl !== undefined ? input.ogImageUrl : (existing.og_image_url ?? nextCover),
         ],
       );
 
@@ -3106,20 +4220,21 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     rows: readonly SeasonDbRow[],
     cleanProducts: readonly ProductSpuDto[],
   ): HydratedSeasonCollectionDto[] {
-    const manifestBySlug = loadSeasonsManifestBySlug();
-    return rows.map((row) =>
-      hydrateSeasonCollectionDto(row, cleanProducts, manifestBySlug),
-    );
+    return rows.map((row) => hydrateSeasonCollectionDto(row, cleanProducts));
   }
 
   public async listSeasons(filters?: {
     activeOnly?: boolean;
   }): Promise<HydratedSeasonCollectionDto[]> {
     const db = await this.dbService.getClient();
-    const whereClause =
-      filters?.activeOnly === true ? 'WHERE COALESCE(is_active, TRUE) = TRUE' : '';
+    const isActiveOnly = filters?.activeOnly === true;
+    const whereClause = isActiveOnly ? 'WHERE COALESCE(is_active, TRUE) = TRUE' : '';
+    const productWhere = isActiveOnly
+      ? `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`
+      : `p.status <> 'ARCHIVED'`;
+    const productParams = isActiveOnly ? [ProductStatus.PUBLISHED] : [];
     const [products, seasonsRes] = await Promise.all([
-      this.loadProductsByWhere(`p.status <> 'ARCHIVED'`, [], false),
+      this.loadProductsByWhere(productWhere, productParams, false),
       db.query<SeasonDbRow>(
         `SELECT * FROM seasonal_collections ${whereClause} ORDER BY sort_order ASC, title ASC`,
       ),
@@ -3131,13 +4246,20 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
 
   public async getSeasonByIdOrSlug(
     idOrSlug: string,
+    filters?: { activeOnly?: boolean },
   ): Promise<HydratedSeasonCollectionDto> {
     const db = await this.dbService.getClient();
     const isUuid = UUID_REGEX.test(idOrSlug);
+    const isActiveOnly = filters?.activeOnly === true;
+    const productWhere = isActiveOnly
+      ? `p.status = $1 AND ${STOREFRONT_COPYRIGHT_VALID_SQL}`
+      : `p.status <> 'ARCHIVED'`;
+    const productParams = isActiveOnly ? [ProductStatus.PUBLISHED] : [];
+    const activeSeasonFilter = isActiveOnly ? ' AND COALESCE(is_active, TRUE) = TRUE' : '';
     const [products, seasonsRes] = await Promise.all([
-      this.loadProductsByWhere(`p.status <> 'ARCHIVED'`, [], false),
+      this.loadProductsByWhere(productWhere, productParams, false),
       db.query<SeasonDbRow>(
-        `SELECT * FROM seasonal_collections WHERE ${isUuid ? 'id = $1' : 'slug = $1 OR code = $1'} LIMIT 1`,
+        `SELECT * FROM seasonal_collections WHERE (${isUuid ? 'id = $1' : 'slug = $1 OR code = $1'})${activeSeasonFilter} LIMIT 1`,
         [idOrSlug],
       ),
     ]);
@@ -3225,12 +4347,14 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
            id, slug, code, months, title, season_tag, short_name, material_headline,
            subtitle, palette_hex, hero_image_url, swatches_jsonb, palette_jsonb,
            lookbook_meta_jsonb, spu_ids_jsonb, product_slugs_jsonb,
-           is_current, is_active, sort_order, updated_at
+           is_current, is_active, sort_order,
+           seo_title, seo_description, og_image_url, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7, $8,
            $9, $10, $11, $12::jsonb, $13::jsonb,
            $14::jsonb, $15::jsonb, $16::jsonb,
-           $17, $18, $19, NOW()
+           $17, $18, $19,
+           $20, $21, $22, NOW()
          )`,
         [
           id,
@@ -3252,6 +4376,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
           Boolean(input.isCurrent ?? false),
           input.isActive ?? true,
           sortOrder,
+          input.seoTitle ?? null,
+          input.seoDescription ?? null,
+          input.ogImageUrl ?? heroImageUrl,
         ],
       );
     });
@@ -3383,6 +4510,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
            is_current = $17,
            is_active = $18,
            sort_order = $19,
+           seo_title = $20,
+           seo_description = $21,
+           og_image_url = $22,
            updated_at = NOW()
          WHERE id = $1`,
         [
@@ -3416,6 +4546,11 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
             ? Boolean(input.isActive)
             : existing.is_active !== false,
           nextOrder,
+          input.seoTitle !== undefined ? input.seoTitle : (existing.seo_title ?? null),
+          input.seoDescription !== undefined
+            ? input.seoDescription
+            : (existing.seo_description ?? null),
+          input.ogImageUrl !== undefined ? input.ogImageUrl : (existing.og_image_url ?? nextHero),
         ],
       );
     });
@@ -3471,6 +4606,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Product "${productId}" not found`);
     }
     const updatedProduct = await this.getAdminProductByIdOrSlug(productId);
+    this.publishedSnapshot = null;
     await this.meili.syncProducts([updatedProduct]);
     return { updated: true, productId };
   }
@@ -3504,6 +4640,68 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         'SELECT id FROM size_charts ORDER BY code ASC LIMIT 1',
       );
       sizeChartId = firstChart.rows[0]?.id ?? null;
+    }
+
+    let resolvedBrandId: string | null = null;
+    let resolvedProductLineId: string | null = null;
+    let resolvedBrandName = input.brandName?.trim() || 'TryVibe Atelier';
+
+    if (input.productLineId && input.productLineId.trim()) {
+      const candidateLineId = input.productLineId.trim();
+      if (!UUID_REGEX.test(candidateLineId)) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `productLineId "${candidateLineId}" không phải UUID hợp lệ.`,
+        });
+      }
+      const lineRes = await db.query<{
+        id: string;
+        brand_id: string;
+        brand_name: string;
+      }>(
+        `SELECT pl.id, pl.brand_id, b.name AS brand_name
+         FROM brand_product_lines pl
+         JOIN brands b ON b.id = pl.brand_id
+         WHERE pl.id = $1::uuid`,
+        [candidateLineId],
+      );
+      const lineRow = lineRes.rows[0];
+      if (!lineRow) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Dòng sản phẩm "${candidateLineId}" không tồn tại.`,
+        });
+      }
+      if (input.brandId && input.brandId.trim() && input.brandId.trim() !== lineRow.brand_id) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'productLineId không thuộc thương hiệu brandId đã chọn.',
+        });
+      }
+      resolvedProductLineId = lineRow.id;
+      resolvedBrandId = lineRow.brand_id;
+      resolvedBrandName = input.brandName?.trim() || lineRow.brand_name;
+    } else if (input.brandId && input.brandId.trim()) {
+      const candidateBrandId = input.brandId.trim();
+      if (!UUID_REGEX.test(candidateBrandId)) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `brandId "${candidateBrandId}" không phải UUID hợp lệ.`,
+        });
+      }
+      const brandRes = await db.query<{ id: string; name: string }>(
+        'SELECT id, name FROM brands WHERE id = $1::uuid',
+        [candidateBrandId],
+      );
+      const brandRow = brandRes.rows[0];
+      if (!brandRow) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Thương hiệu "${candidateBrandId}" không tồn tại.`,
+        });
+      }
+      resolvedBrandId = brandRow.id;
+      resolvedBrandName = input.brandName?.trim() || brandRow.name;
     }
 
     const productId = randomUUID();
@@ -3549,97 +4747,284 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     }
     const minPriceVnd = allPrices.length > 0 ? Math.min(...allPrices) : 1_950_000;
 
-    await db.query(
-      `INSERT INTO products (
-         id, category_id, slug, name, subtitle, brand_name, description,
-         fabric_composition, fit_type, stretch_level, fabric_weight, gender,
-         is_tryon_enabled, tryon_garment_category, tryon_flat_asset_url,
-         fit_calibration_note, min_price_vnd, stock_status_summary, status,
-         size_chart_id, occasion_slugs, season_slugs
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7,
-         $8, $9, $10, $11, $12,
-         $13, $14, $15,
-         $16, $17, $18, $19,
-         $20, $21::jsonb, $22::jsonb
-       )`,
-      [
-        productId,
-        categoryId,
-        slug,
-        input.name,
-        input.subtitle ?? null,
-        input.brandName ?? 'TryVibe Atelier',
-        input.description,
-        input.fabricComposition,
-        input.fitType ?? FitType.REGULAR,
-        input.stretchLevel ?? StretchLevel.NONE,
-        parsedWeight,
-        input.gender ?? Gender.WOMEN,
-        Boolean(input.isTryonEnabled),
-        input.tryonGarmentCategory ?? TryOnGarmentCategory.NONE,
-        input.tryonFlatAssetUrl ?? null,
-        input.fitCalibrationNote ?? null,
-        minPriceVnd,
-        StockStatusSummary.IN_STOCK,
-        input.status ?? ProductStatus.PUBLISHED,
-        sizeChartId,
-        JSON.stringify(input.occasionSlugs ?? []),
-        JSON.stringify(input.seasonSlugs ?? []),
-      ],
+    const rawLicenseExpiresAt = input.licenseExpiresAt ?? input.ngayHetHan ?? null;
+    let parsedLicenseExpiresAt: string | null = null;
+    if (rawLicenseExpiresAt && rawLicenseExpiresAt.trim().length > 0) {
+      const expiresMs = Date.parse(rawLicenseExpiresAt);
+      if (Number.isNaN(expiresMs)) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Ngày hết hạn bản quyền (licenseExpiresAt / ngay_het_han) không hợp lệ.',
+        });
+      }
+      if (expiresMs <= Date.now()) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Giấy phép bản quyền sản phẩm đã hết hạn, không thể tạo mới.',
+        });
+      }
+      parsedLicenseExpiresAt = new Date(expiresMs).toISOString();
+    }
+
+    const effectiveAllowTryon = Boolean(input.isTryonEnabled ?? input.allowTryon ?? false);
+    const tryonFlatAspectRatio = input.tryonFlatAspectRatio?.trim() || null;
+    const tryonFlatVerified = Boolean(
+      input.tryonFlatAssetUrl?.trim() &&
+        (!tryonFlatAspectRatio || tryonFlatAspectRatio === '3:4'),
     );
 
-    for (let vIdx = 0; vIdx < variantsInput.length; vIdx += 1) {
-      const v = variantsInput[vIdx];
-      const variantId = randomUUID();
-      await db.query(
-        `INSERT INTO product_variants (
-           id, product_id, color_name, color_hex, lookbook_main_url,
-           tryon_flat_preview_url, rack_front_url
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    const outboxVariants: Array<{
+      variantId: string;
+      colorName: string;
+      colorHex: string;
+      skus: Array<{
+        skuId: string;
+        skuCode: string;
+        sizeCode: string;
+        basePriceVnd: number;
+        costPriceVnd: number;
+      }>;
+    }> = [];
+
+    // Stage 5.2 (v9.0): Single atomic PostgreSQL transaction:
+    // Save product as DRAFT + bulk-insert SKUs (in_stock=false) + emit `catalog.variants.created` Outbox event!
+    await db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO products (
+           id, category_id, slug, name, subtitle, brand_name, brand_id, product_line_id,
+           description,
+           fabric_composition, fit_type, stretch_level, fabric_weight, gender,
+           is_tryon_enabled, tryon_garment_category, tryon_flat_asset_url,
+           tryon_flat_aspect_ratio, tryon_flat_verified,
+           license_id, license_expires_at,
+           fit_calibration_note, min_price_vnd, stock_status_summary, status,
+           size_chart_id, occasion_slugs, season_slugs,
+           seo_title, seo_description, og_image_url
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7::uuid, $8::uuid,
+           $9,
+           $10, $11, $12, $13, $14,
+           $15, $16, $17,
+           $18, $19,
+           $20, $21::timestamptz,
+           $22, $23, $24, $25,
+           $26, $27::jsonb, $28::jsonb,
+           $29, $30, $31
+         )`,
         [
-          variantId,
           productId,
-          v.colorName,
-          v.colorHex,
-          v.lookbookMainUrl ?? null,
-          v.tryonFlatPreviewUrl ?? null,
-          v.rackFrontUrl ?? null,
+          categoryId,
+          slug,
+          input.name,
+          input.subtitle ?? null,
+          resolvedBrandName,
+          resolvedBrandId,
+          resolvedProductLineId,
+          input.description,
+          input.fabricComposition,
+          input.fitType ?? FitType.REGULAR,
+          input.stretchLevel ?? StretchLevel.NONE,
+          parsedWeight,
+          input.gender ?? Gender.WOMEN,
+          effectiveAllowTryon,
+          input.tryonGarmentCategory ?? TryOnGarmentCategory.NONE,
+          input.tryonFlatAssetUrl ?? null,
+          tryonFlatAspectRatio,
+          tryonFlatVerified,
+          input.licenseId?.trim() || null,
+          parsedLicenseExpiresAt,
+          input.fitCalibrationNote ?? null,
+          minPriceVnd,
+          StockStatusSummary.OUT_OF_STOCK,
+          ProductStatus.DRAFT,
+          sizeChartId,
+          JSON.stringify(input.occasionSlugs ?? []),
+          JSON.stringify(input.seasonSlugs ?? []),
+          input.seoTitle ?? null,
+          input.seoDescription ?? null,
+          input.ogImageUrl ?? variantsInput[0]?.lookbookMainUrl ?? null,
         ],
       );
 
-      for (const s of v.skus ?? []) {
-        const skuId = randomUUID();
-        const skuCode =
-          s.skuCode?.trim() ||
-          `AT-${productId.slice(0, 6).toUpperCase()}-C${vIdx + 1}-${s.sizeCode}`;
-        await db.query(
-          `INSERT INTO skus (
-             id, variant_id, sku_code, size_code, base_price_vnd, sale_price_vnd,
-             cost_price_vnd, supplier_id, weight_grams, in_stock, is_returnable
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      for (let vIdx = 0; vIdx < variantsInput.length; vIdx += 1) {
+        const v = variantsInput[vIdx];
+        const variantId = randomUUID();
+        const variantColorFamily =
+          v.colorFamily?.trim() || normalizeColorFamily(v.colorName).label;
+        await tx.query(
+          `INSERT INTO product_variants (
+             id, product_id, color_name, color_family, color_hex, lookbook_main_url,
+             tryon_flat_preview_url, rack_front_url
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [
-            skuId,
             variantId,
-            skuCode,
-            s.sizeCode,
-            s.basePriceVnd,
-            s.salePriceVnd ?? null,
-            s.costPriceVnd ?? 0,
-            s.supplierId ?? null,
-            s.weightGrams ?? 320,
-            s.inStock ?? true,
-            s.isReturnable ?? true,
+            productId,
+            v.colorName,
+            variantColorFamily,
+            v.colorHex,
+            v.lookbookMainUrl ?? null,
+            v.tryonFlatPreviewUrl ?? null,
+            v.rackFrontUrl ?? null,
           ],
         );
+
+        const variantOutboxSkus: Array<{
+          skuId: string;
+          skuCode: string;
+          sizeCode: string;
+          basePriceVnd: number;
+          costPriceVnd: number;
+        }> = [];
+
+        for (const s of v.skus ?? []) {
+          const skuId = randomUUID();
+          const skuCode =
+            s.skuCode?.trim() ||
+            `AT-${productId.slice(0, 6).toUpperCase()}-C${vIdx + 1}-${s.sizeCode}`;
+          await tx.query(
+            `INSERT INTO skus (
+               id, variant_id, sku_code, size_code, base_price_vnd, sale_price_vnd,
+               cost_price_vnd, supplier_id, weight_grams, in_stock, is_returnable,
+               color_family, color_hex
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+            [
+              skuId,
+              variantId,
+              skuCode,
+              s.sizeCode,
+              s.basePriceVnd,
+              s.salePriceVnd ?? null,
+              s.costPriceVnd ?? 0,
+              s.supplierId ?? null,
+              s.weightGrams ?? 320,
+              false,
+              s.isReturnable ?? true,
+              variantColorFamily,
+              v.colorHex,
+            ],
+          );
+
+          variantOutboxSkus.push({
+            skuId,
+            skuCode,
+            sizeCode: s.sizeCode,
+            basePriceVnd: s.basePriceVnd,
+            costPriceVnd: s.costPriceVnd ?? 0,
+          });
+        }
+
+        outboxVariants.push({
+          variantId,
+          colorName: v.colorName,
+          colorHex: v.colorHex,
+          skus: variantOutboxSkus,
+        });
+      }
+
+      await insertOutboxEvent(tx, {
+        eventId: `catalog.variants.created:${productId}`,
+        aggregateType: 'product',
+        aggregateId: productId,
+        eventType: EVENT_NAMES.CATALOG_VARIANTS_CREATED,
+        routingKey: EVENT_NAMES.CATALOG_VARIANTS_CREATED,
+        payload: {
+          productId,
+          productSlug: slug,
+          productName: input.name,
+          status: ProductStatus.DRAFT,
+          licenseId: input.licenseId?.trim() || null,
+          licenseExpiresAt: parsedLicenseExpiresAt,
+          variants: outboxVariants,
+          createdAt: new Date().toISOString(),
+        },
+      });
+    });
+
+    const created = await this.getAdminProductByIdOrSlug(productId);
+    this.publishedSnapshot = null;
+    return created;
+  }
+
+  private assertReadyForPublish(params: {
+    isTryonEnabled: boolean;
+    tryonFlatAssetUrl: string | null;
+    tryonFlatAspectRatio: string | null;
+    variantFlatPreviewUrls: Array<string | null>;
+    licenseExpiresAt: string | Date | null;
+  }): void {
+    if (params.licenseExpiresAt) {
+      const expiresMs =
+        params.licenseExpiresAt instanceof Date
+          ? params.licenseExpiresAt.getTime()
+          : Date.parse(String(params.licenseExpiresAt));
+      if (Number.isNaN(expiresMs) || expiresMs <= Date.now()) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message:
+            'Không thể xuất bản (PUBLISHED): giấy phép bản quyền sản phẩm đã hết hiệu lực.',
+        });
       }
     }
 
-    const created = await this.getAdminProductByIdOrSlug(productId);
-    if (created.status === ProductStatus.PUBLISHED) {
-      await this.meili.syncProducts([created]);
+    if (params.isTryonEnabled) {
+      const candidateFlatUrl =
+        params.tryonFlatAssetUrl?.trim() ||
+        params.variantFlatPreviewUrls.find((u) => Boolean(u && u.trim().length > 0))?.trim() ||
+        '';
+      if (!candidateFlatUrl) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message:
+            'Không thể chuyển sang PUBLISHED khi bật Thử đồ AI (allow_tryon = true) mà chưa có ảnh phẳng chuẩn tỷ lệ 3:4 đã xử lý hợp lệ.',
+        });
+      }
+      const normalizedRatio = params.tryonFlatAspectRatio?.trim();
+      if (normalizedRatio && normalizedRatio !== '3:4') {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Ảnh phẳng thử đồ AI phải đạt chuẩn tỷ lệ 3:4 (tỷ lệ hiện tại: ${normalizedRatio}).`,
+        });
+      }
     }
-    return created;
+  }
+
+  public async publishAdminProduct(idOrSlug: string): Promise<ProductSpuDto> {
+    const existing = await this.getAdminProductByIdOrSlug(idOrSlug);
+    const db = await this.dbService.getClient();
+    const metaRes = await db.query<{
+      tryon_flat_aspect_ratio: string | null;
+      license_expires_at: string | Date | null;
+    }>(
+      `SELECT tryon_flat_aspect_ratio, license_expires_at
+       FROM products
+       WHERE id = $1
+       LIMIT 1`,
+      [existing.id],
+    );
+    const meta = metaRes.rows[0];
+
+    this.assertReadyForPublish({
+      isTryonEnabled: existing.isTryonEnabled,
+      tryonFlatAssetUrl: existing.tryonFlatAssetUrl,
+      tryonFlatAspectRatio: meta?.tryon_flat_aspect_ratio ?? null,
+      variantFlatPreviewUrls: existing.variants.map((v) => v.tryonFlatPreviewUrl),
+      licenseExpiresAt: meta?.license_expires_at ?? null,
+    });
+
+    await db.query(
+      `UPDATE products
+       SET status = $2,
+           is_active = TRUE,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [existing.id, ProductStatus.PUBLISHED],
+    );
+
+    const updated = await this.getAdminProductByIdOrSlug(existing.id);
+    this.publishedSnapshot = null;
+    await this.meili.syncProducts([updated]);
+    await this.invalidateStorefrontCaches([updated.slug]);
+    return updated;
   }
 
   public async updateAdminProduct(
@@ -3677,6 +5062,128 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         ? Boolean(input.isActive)
         : nextStatus !== ProductStatus.ARCHIVED;
 
+    const currentMetaRes = await db.query<{
+      tryon_flat_aspect_ratio: string | null;
+      license_id: string | null;
+      license_expires_at: string | Date | null;
+    }>(
+      `SELECT tryon_flat_aspect_ratio, license_id, license_expires_at
+       FROM products
+       WHERE id = $1
+       LIMIT 1`,
+      [existing.id],
+    );
+    const currentMeta = currentMetaRes.rows[0];
+
+    const nextIsTryonEnabled =
+      input.isTryonEnabled !== undefined
+        ? input.isTryonEnabled
+        : input.allowTryon !== undefined
+          ? input.allowTryon
+          : existing.isTryonEnabled;
+    const nextTryonFlatAssetUrl =
+      input.tryonFlatAssetUrl !== undefined
+        ? input.tryonFlatAssetUrl
+        : existing.tryonFlatAssetUrl;
+    const nextTryonFlatAspectRatio =
+      input.tryonFlatAspectRatio !== undefined
+        ? input.tryonFlatAspectRatio
+        : (currentMeta?.tryon_flat_aspect_ratio ?? null);
+    const nextLicenseId =
+      input.licenseId !== undefined ? input.licenseId : (currentMeta?.license_id ?? null);
+    const nextLicenseExpiresAt =
+      input.licenseExpiresAt !== undefined
+        ? input.licenseExpiresAt
+        : input.ngayHetHan !== undefined
+          ? input.ngayHetHan
+          : (currentMeta?.license_expires_at ?? null);
+
+    if (nextStatus === ProductStatus.PUBLISHED) {
+      this.assertReadyForPublish({
+        isTryonEnabled: nextIsTryonEnabled,
+        tryonFlatAssetUrl: nextTryonFlatAssetUrl,
+        tryonFlatAspectRatio: nextTryonFlatAspectRatio,
+        variantFlatPreviewUrls: existing.variants.map((v) => v.tryonFlatPreviewUrl),
+        licenseExpiresAt: nextLicenseExpiresAt,
+      });
+    }
+
+    let nextBrandId: string | null = existing.brandId ?? null;
+    let nextProductLineId: string | null = existing.productLineId ?? null;
+    let nextBrandName: string = input.brandName?.trim() || existing.brandName;
+
+    if (input.productLineId !== undefined) {
+      if (input.productLineId === null || input.productLineId.trim() === '') {
+        nextProductLineId = null;
+      } else {
+        const candidateLineId = input.productLineId.trim();
+        if (!UUID_REGEX.test(candidateLineId)) {
+          throw new BadRequestException({
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `productLineId "${candidateLineId}" không phải UUID hợp lệ.`,
+          });
+        }
+        const lineRes = await db.query<{
+          id: string;
+          brand_id: string;
+          brand_name: string;
+        }>(
+          `SELECT pl.id, pl.brand_id, b.name AS brand_name
+           FROM brand_product_lines pl
+           JOIN brands b ON b.id = pl.brand_id
+           WHERE pl.id = $1::uuid`,
+          [candidateLineId],
+        );
+        const lineRow = lineRes.rows[0];
+        if (!lineRow) {
+          throw new BadRequestException({
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Dòng sản phẩm "${candidateLineId}" không tồn tại.`,
+          });
+        }
+        if (input.brandId && input.brandId.trim() && input.brandId.trim() !== lineRow.brand_id) {
+          throw new BadRequestException({
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'productLineId không thuộc thương hiệu brandId đã chọn.',
+          });
+        }
+        nextProductLineId = lineRow.id;
+        nextBrandId = lineRow.brand_id;
+        nextBrandName = input.brandName?.trim() || lineRow.brand_name;
+      }
+    }
+
+    if (input.brandId !== undefined && input.productLineId === undefined) {
+      if (input.brandId === null || input.brandId.trim() === '') {
+        nextBrandId = null;
+        nextProductLineId = null;
+      } else {
+        const candidateBrandId = input.brandId.trim();
+        if (!UUID_REGEX.test(candidateBrandId)) {
+          throw new BadRequestException({
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `brandId "${candidateBrandId}" không phải UUID hợp lệ.`,
+          });
+        }
+        const brandRes = await db.query<{ id: string; name: string }>(
+          'SELECT id, name FROM brands WHERE id = $1::uuid',
+          [candidateBrandId],
+        );
+        const brandRow = brandRes.rows[0];
+        if (!brandRow) {
+          throw new BadRequestException({
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Thương hiệu "${candidateBrandId}" không tồn tại.`,
+          });
+        }
+        if (nextBrandId !== brandRow.id) {
+          nextProductLineId = null;
+        }
+        nextBrandId = brandRow.id;
+        nextBrandName = input.brandName?.trim() || brandRow.name;
+      }
+    }
+
     await db.query(
       `UPDATE products SET
          category_id = $2,
@@ -3697,6 +5204,15 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
          size_chart_id = $17,
          occasion_slugs = $18::jsonb,
          season_slugs = $19::jsonb,
+         seo_title = $20,
+         seo_description = $21,
+         og_image_url = $22,
+         tryon_flat_aspect_ratio = $23,
+         license_id = $24,
+         license_expires_at = $25::timestamptz,
+         brand_id = $26::uuid,
+         product_line_id = $27::uuid,
+         brand_name = $28,
          updated_at = NOW()
        WHERE id = $1`,
       [
@@ -3710,13 +5226,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         input.stretchLevel ?? existing.stretchLevel,
         fabricWeightNum,
         input.gender ?? existing.gender,
-        input.isTryonEnabled !== undefined
-          ? input.isTryonEnabled
-          : existing.isTryonEnabled,
+        nextIsTryonEnabled,
         input.tryonGarmentCategory ?? existing.tryonGarmentCategory,
-        input.tryonFlatAssetUrl !== undefined
-          ? input.tryonFlatAssetUrl
-          : existing.tryonFlatAssetUrl,
+        nextTryonFlatAssetUrl,
         input.fitCalibrationNote !== undefined
           ? input.fitCalibrationNote
           : existing.fitCalibrationNote,
@@ -3725,6 +5237,21 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         input.sizeChartId !== undefined ? input.sizeChartId : existing.sizeChartId,
         JSON.stringify(input.occasionSlugs ?? existing.occasionSlugs),
         JSON.stringify(input.seasonSlugs ?? existing.seasonSlugs),
+        input.seoTitle !== undefined ? input.seoTitle : (existing.seoTitle ?? null),
+        input.seoDescription !== undefined
+          ? input.seoDescription
+          : (existing.seoDescription ?? null),
+        input.ogImageUrl !== undefined ? input.ogImageUrl : (existing.ogImageUrl ?? null),
+        nextTryonFlatAspectRatio,
+        nextLicenseId,
+        nextLicenseExpiresAt
+          ? nextLicenseExpiresAt instanceof Date
+            ? nextLicenseExpiresAt.toISOString()
+            : String(nextLicenseExpiresAt)
+          : null,
+        nextBrandId,
+        nextProductLineId,
+        nextBrandName,
       ],
     );
 
@@ -3774,6 +5301,8 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
 
     const colorName = input.colorName.trim();
     const colorHex = (input.colorHex?.trim() || '#1C1410').toUpperCase();
+    const variantColorFamily =
+      input.colorFamily?.trim() || normalizeColorFamily(colorName).label;
 
     const skuInputs =
       input.skus && input.skus.length > 0
@@ -3825,13 +5354,14 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         targetVariantId = randomUUID();
         await tx.query(
           `INSERT INTO product_variants (
-             id, product_id, color_name, color_hex, lookbook_main_url,
+             id, product_id, color_name, color_family, color_hex, lookbook_main_url,
              tryon_flat_preview_url, rack_front_url
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [
             targetVariantId,
             product.id,
             colorName,
+            variantColorFamily,
             colorHex,
             input.lookbookMainUrl ?? product.variants[0]?.lookbookMainUrl ?? null,
             input.tryonFlatPreviewUrl ?? product.tryonFlatAssetUrl ?? null,
@@ -3874,8 +5404,9 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         await tx.query(
           `INSERT INTO skus (
              id, variant_id, sku_code, size_code, base_price_vnd, sale_price_vnd,
-             cost_price_vnd, supplier_id, barcode, weight_grams, in_stock, is_active, is_returnable
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+             cost_price_vnd, supplier_id, barcode, weight_grams, in_stock, is_active, is_returnable,
+             color_family, color_hex
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
           [
             skuId,
             targetVariantId,
@@ -3890,6 +5421,8 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
             inStock,
             isActive,
             isReturnable,
+            variantColorFamily,
+            colorHex,
           ],
         );
         createdSkuIds.push(skuId);
@@ -4199,6 +5732,11 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
+    const oldEffectivePrice =
+      current.sale_price_vnd !== null && current.sale_price_vnd !== undefined
+        ? Number(current.sale_price_vnd)
+        : Number(current.base_price_vnd);
+
     const nextBase = input.basePriceVnd ?? Number(current.base_price_vnd);
     const nextSale =
       input.salePriceVnd !== undefined
@@ -4208,73 +5746,155 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
     const nextInStock = input.inStock ?? Boolean(current.in_stock);
     const nextWeight = input.weightGrams ?? Number(current.weight_grams);
     const nextReturnable = input.isReturnable ?? Boolean(current.is_returnable);
+    const newEffectivePrice =
+      nextSale !== null && nextSale !== undefined ? Number(nextSale) : Number(nextBase);
 
-    await db.query(
-      `UPDATE skus SET
-         base_price_vnd = $2,
-         sale_price_vnd = $3,
-         cost_price_vnd = $4,
-         in_stock = $5,
-         weight_grams = $6,
-         is_returnable = $7
-       WHERE id = $1`,
-      [
-        current.id,
-        nextBase,
-        nextSale,
-        nextCost,
-        nextInStock,
-        nextWeight,
-        nextReturnable,
-      ],
-    );
+    let droppedPayload: {
+      productId: string;
+      productSlug: string;
+      productName: string;
+      skuId: string;
+      skuCode: string;
+      previousPriceVnd: number;
+      newPriceVnd: number;
+      dropPct: number;
+      imageUrl: string | null;
+      droppedAt: string;
+    } | null = null;
 
-    // Recompute parent product min_price_vnd & stock_status_summary
-    const siblingSkus = await db.query<{
-      base_price_vnd: number;
-      sale_price_vnd: number | null;
-      in_stock: boolean;
-    }>(
-      `SELECT s.base_price_vnd, s.sale_price_vnd, s.in_stock
-       FROM skus s
-       JOIN product_variants v ON v.id = s.variant_id
-       WHERE v.product_id = $1`,
-      [current.product_id],
-    );
+    await db.transaction(async (tx) => {
+      await tx.query(
+        `UPDATE skus SET
+           base_price_vnd = $2,
+           sale_price_vnd = $3,
+           cost_price_vnd = $4,
+           in_stock = $5,
+           weight_grams = $6,
+           is_returnable = $7
+         WHERE id = $1`,
+        [
+          current.id,
+          nextBase,
+          nextSale,
+          nextCost,
+          nextInStock,
+          nextWeight,
+          nextReturnable,
+        ],
+      );
 
-    const minPrice = siblingSkus.rows.reduce((min, s) => {
-      const eff =
-        s.sale_price_vnd !== null && s.sale_price_vnd !== undefined
-          ? Number(s.sale_price_vnd)
-          : Number(s.base_price_vnd);
-      return Math.min(min, eff);
-    }, Number.MAX_SAFE_INTEGER);
+      // Recompute parent product min_price_vnd & stock_status_summary atomically inside the same TX
+      const siblingSkus = await tx.query<{
+        base_price_vnd: number;
+        sale_price_vnd: number | null;
+        in_stock: boolean;
+      }>(
+        `SELECT s.base_price_vnd, s.sale_price_vnd, s.in_stock
+         FROM skus s
+         JOIN product_variants v ON v.id = s.variant_id
+         WHERE v.product_id = $1`,
+        [current.product_id],
+      );
 
-    const inStockCount = siblingSkus.rows.filter((s) => s.in_stock).length;
-    const stockSummary =
-      inStockCount === 0
-        ? StockStatusSummary.OUT_OF_STOCK
-        : inStockCount <= 2
-          ? StockStatusSummary.LOW_STOCK
-          : StockStatusSummary.IN_STOCK;
+      const minPrice = siblingSkus.rows.reduce((min, s) => {
+        const eff =
+          s.sale_price_vnd !== null && s.sale_price_vnd !== undefined
+            ? Number(s.sale_price_vnd)
+            : Number(s.base_price_vnd);
+        return Math.min(min, eff);
+      }, Number.MAX_SAFE_INTEGER);
 
-    await db.query(
-      `UPDATE products SET
-         min_price_vnd = $2,
-         stock_status_summary = $3,
-         updated_at = NOW()
-       WHERE id = $1`,
-      [
-        current.product_id,
-        minPrice === Number.MAX_SAFE_INTEGER ? nextBase : minPrice,
-        stockSummary,
-      ],
-    );
+      const inStockCount = siblingSkus.rows.filter((s) => s.in_stock).length;
+      const stockSummary =
+        inStockCount === 0
+          ? StockStatusSummary.OUT_OF_STOCK
+          : inStockCount <= 2
+            ? StockStatusSummary.LOW_STOCK
+            : StockStatusSummary.IN_STOCK;
+
+      const updatedProdRowRes = await tx.query<{
+        id: string;
+        slug: string;
+        name: string;
+        og_image_url: string | null;
+      }>(
+        `UPDATE products SET
+           min_price_vnd = $2,
+           stock_status_summary = $3,
+           updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, slug, name, og_image_url`,
+        [
+          current.product_id,
+          minPrice === Number.MAX_SAFE_INTEGER ? nextBase : minPrice,
+          stockSummary,
+        ],
+      );
+
+      // Stage 8: Emit catalog.price.dropped atomically inside the same TX when price drops
+      if (newEffectivePrice > 0 && newEffectivePrice < oldEffectivePrice) {
+        const prodMeta = updatedProdRowRes.rows[0];
+        let fallbackImageUrl: string | null = prodMeta?.og_image_url ?? null;
+        if (!fallbackImageUrl) {
+          const variantImgRes = await tx.query<{ lookbook_main_url: string | null }>(
+            `SELECT lookbook_main_url
+             FROM product_variants
+             WHERE product_id = $1
+             ORDER BY sort_order ASC, id ASC
+             LIMIT 1`,
+            [current.product_id],
+          );
+          fallbackImageUrl = variantImgRes.rows[0]?.lookbook_main_url ?? null;
+        }
+        const dropPct =
+          oldEffectivePrice > 0
+            ? Math.round(((oldEffectivePrice - newEffectivePrice) / oldEffectivePrice) * 10000) /
+              100
+            : 0;
+        droppedPayload = {
+          productId: prodMeta?.id ?? current.product_id,
+          productSlug: prodMeta?.slug ?? '',
+          productName: prodMeta?.name ?? '',
+          skuId: current.id,
+          skuCode: current.sku_code,
+          previousPriceVnd: Math.round(oldEffectivePrice),
+          newPriceVnd: Math.round(newEffectivePrice),
+          dropPct,
+          imageUrl: fallbackImageUrl,
+          droppedAt: new Date().toISOString(),
+        };
+        await insertOutboxEvent(tx, {
+          aggregateType: 'product',
+          aggregateId: droppedPayload.productId,
+          eventType: EVENT_NAMES.CATALOG_PRICE_DROPPED,
+          routingKey: EVENT_NAMES.CATALOG_PRICE_DROPPED,
+          correlationId: randomUUID(),
+          payload: droppedPayload,
+        });
+      }
+    });
 
     const updatedProduct = await this.getAdminProductByIdOrSlug(
       current.product_id,
     );
+    this.publishedSnapshot = null;
     await this.meili.syncProducts([updatedProduct]);
+
+    if (droppedPayload && this.config.infra.notifyReviewServiceUrl) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      void fetch(`${this.config.infra.notifyReviewServiceUrl}/internal/notify/price-dropped`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': this.config.infra.internalServiceSecret,
+        },
+        body: JSON.stringify(droppedPayload),
+        signal: controller.signal,
+      })
+        .catch(() => undefined)
+        .finally(() => clearTimeout(timer));
+    }
 
     const updatedSku = updatedProduct.variants
       .flatMap((v) => v.skus)
@@ -4693,6 +6313,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
         );
       }
       const updated = await this.getAdminProductByIdOrSlug(targetProductId);
+      this.publishedSnapshot = null;
       await this.meili.syncProducts([updated]);
       return {
         updated: true,
@@ -4709,6 +6330,7 @@ export class CatalogService implements OnModuleInit, OnModuleDestroy {
   // ==========================================================================
 
   private async invalidateStorefrontCaches(slugs: string[] = []): Promise<void> {
+    this.publishedSnapshot = null;
     const patterns = [
       'bff:storefront:*',
       'bff:product:*',

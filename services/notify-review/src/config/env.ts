@@ -13,7 +13,7 @@ const DEFAULT_RABBITMQ_URL = 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
 const DEFAULT_CATALOG_SERVICE_URL = 'http://127.0.0.1:4002';
 const DEFAULT_ORDER_RMA_SERVICE_URL = 'http://127.0.0.1:4006';
 const DEFAULT_INTERNAL_SERVICE_SECRET = 'Atelier_Internal_Svc_2026!';
-const DEFAULT_OLLAMA_FAST_MODEL = 'qwen2.5:3b';
+const DEFAULT_OLLAMA_FAST_MODEL = 'qwen3.5:4b';
 const DEFAULT_OLLAMA_KEEP_ALIVE = '30m';
 const DEFAULT_OLLAMA_SENTIMENT_TIMEOUT_MS = 10_000;
 const DEFAULT_REDIS_URL = 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
@@ -68,6 +68,13 @@ export interface NotifyReviewConfig {
     rabbitmqConfigured: boolean;
     catalogServiceUrl: string;
     orderRmaServiceUrl: string;
+    authCustomerServiceUrl?: string;
+    inventoryServiceUrl?: string;
+    cartOutfitServiceUrl?: string;
+    paymentPromoServiceUrl?: string;
+    marketingTickIntervalMs?: number;
+    storefrontUrl?: string;
+    bffUrl?: string;
   };
   ollama: {
     baseUrl: string;
@@ -149,7 +156,9 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
   const smtpPass = process.env.SMTP_PASS?.trim() || undefined;
   const mailpitUiPort = parsePort(process.env.MAILPIT_UI_PORT, 8025);
   const smtpFrom =
-    process.env.SMTP_FROM?.trim() || smtpUser || 'atelier@fashion-atelier.local';
+    process.env.SMTP_FROM?.trim() ||
+    smtpUser ||
+    'TryVibe Atelier <noreply@tryvibe.local>';
   const rabbitmqUrl = process.env.RABBITMQ_URL?.trim() || DEFAULT_RABBITMQ_URL;
   const catalogServiceUrl = (
     process.env.CATALOG_SERVICE_URL?.trim() || DEFAULT_CATALOG_SERVICE_URL
@@ -181,13 +190,41 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
       ? zaloTimeoutParsed
       : DEFAULT_ZALO_ZNS_TIMEOUT_MS;
 
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const database = parseIsolatedDatabaseTarget(process.env.NOTIFY_DATABASE_URL);
+
+  if (nodeEnv.trim().toLowerCase() === 'production') {
+    const violations: string[] = [];
+    if (
+      !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+      internalServiceSecret === DEFAULT_INTERNAL_SERVICE_SECRET ||
+      internalServiceSecret.length < 16
+    ) {
+      violations.push('INTERNAL_SERVICE_SECRET');
+    }
+    if (!database.configured || database.url.includes('Atelier_Notify2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (redisUrl.includes('Atelier_Redis2026!')) {
+      violations.push('REDIS_URL');
+    }
+    if (rabbitmqUrl.includes('Atelier_Mq2026!')) {
+      violations.push('RABBITMQ_URL');
+    }
+    if (violations.length > 0) {
+      throw new Error(
+        `[${SERVICE_NAME}] Production startup blocked: missing or insecure default secret(s): ${violations.join(', ')}.`,
+      );
+    }
+  }
+
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
     port: parsePort(process.env.NOTIFY_REVIEW_PORT ?? process.env.PORT, DEFAULT_PORT),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    nodeEnv,
     internalServiceSecret,
-    database: parseIsolatedDatabaseTarget(process.env.NOTIFY_DATABASE_URL),
+    database,
     redis: {
       url: redisUrl,
       configured: Boolean(process.env.REDIS_URL?.trim()),
@@ -227,6 +264,31 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
       rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
       catalogServiceUrl,
       orderRmaServiceUrl,
+      authCustomerServiceUrl: (
+        process.env.AUTH_CUSTOMER_SERVICE_URL?.trim() ||
+        process.env.AUTH_SERVICE_URL?.trim() ||
+        'http://127.0.0.1:4001'
+      ).replace(/\/+$/, ''),
+      inventoryServiceUrl: (
+        process.env.INVENTORY_SERVICE_URL?.trim() || 'http://127.0.0.1:4004'
+      ).replace(/\/+$/, ''),
+      cartOutfitServiceUrl: (
+        process.env.CART_OUTFIT_SERVICE_URL?.trim() || 'http://127.0.0.1:4005'
+      ).replace(/\/+$/, ''),
+      paymentPromoServiceUrl: (
+        process.env.PAYMENT_PROMO_SERVICE_URL?.trim() || 'http://127.0.0.1:4007'
+      ).replace(/\/+$/, ''),
+      marketingTickIntervalMs: 60_000,
+      storefrontUrl: (
+        process.env.STOREFRONT_URL?.trim() ||
+        process.env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
+        'http://localhost:3000'
+      ).replace(/\/+$/, ''),
+      bffUrl: (
+        process.env.BFF_URL?.trim() ||
+        process.env.NEXT_PUBLIC_BFF_URL?.trim() ||
+        'http://localhost:4000'
+      ).replace(/\/+$/, ''),
     },
     ollama: {
       baseUrl: ollamaBaseUrl,

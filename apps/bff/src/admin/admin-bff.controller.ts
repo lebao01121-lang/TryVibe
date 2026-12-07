@@ -1,7 +1,10 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
+  HttpException,
+  HttpStatus,
   Inject,
   Param,
   Patch,
@@ -12,12 +15,14 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
   ADMIN_PORTAL_ROLES,
+  canForceDeleteActiveAsset,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
+  HERO_VIDEO_MAX_SIZE_BYTES,
+  MarketingAuditAction,
   Permission,
   Portal,
   Role,
@@ -33,9 +38,13 @@ import {
 import {
   collectRawRequestBody,
   HttpProxyService,
+  MAX_MEDIA_VIDEO_UPLOAD_BYTES,
 } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
-import { buildCanonicalQueryString } from '../common/sanitize';
+import {
+  buildCanonicalQueryString,
+  redactBffLayer5Fields,
+} from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import {
@@ -254,7 +263,7 @@ function enrichAdminReviewSentimentEnvelope(payload: unknown): unknown {
   };
 }
 
-@Controller('api/v1/admin')
+@Controller(['api/v1/admin', 'bff/v1/admin'])
 @UseGuards(JwtAuthGuard, AdminPortalGuard)
 export class AdminBffController {
   constructor(
@@ -295,6 +304,7 @@ export class AdminBffController {
       submissionsRes,
       inventoryOpsRes,
       orderMetricsRes,
+      pnlSourceRes,
       ordersListRes,
       rmaListRes,
       mediaListRes,
@@ -306,6 +316,7 @@ export class AdminBffController {
       ),
       safeGet(`${this.config.inventoryServiceUrl}/v1/inventory/ops/summary`),
       safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/orders/ops-metrics`),
+      safeGet(`${this.config.orderRmaServiceUrl}/v1/orders/reports/pnl-source`),
       safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/orders?limit=200`),
       safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/rma?limit=200`),
       safeGet(`${this.config.upstreams.mediaPipelineUrl}/v1/media?limit=100`),
@@ -327,9 +338,15 @@ export class AdminBffController {
 
     const orderMetricsOk = Boolean(orderMetricsRes?.ok);
     const orderMetrics = orderMetricsOk ? extractDataObject(orderMetricsRes?.body) : null;
-    const totalOrders = toSafeInt(orderMetrics?.totalOrders);
+    const pnlSourceOk = Boolean(pnlSourceRes?.ok);
+    const pnlSource = pnlSourceOk ? extractDataObject(pnlSourceRes?.body) : null;
+    const totalOrders = toSafeInt(
+      pnlSource?.totalOrderCount ?? orderMetrics?.totalOrders,
+    );
     const latePaymentAlerts = toSafeInt(orderMetrics?.latePaymentAlertsCount);
-    const totalRevenueVnd = toSafeInt(orderMetrics?.totalRevenueVnd);
+    const totalRevenueVnd = toSafeInt(
+      pnlSource?.gmvVnd ?? orderMetrics?.totalRevenueVnd,
+    );
 
     const ordersListOk = Boolean(ordersListRes?.ok);
     const ordersList = ordersListOk ? extractDataArray(ordersListRes?.body) : [];
@@ -691,7 +708,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -776,7 +793,7 @@ export class AdminBffController {
     });
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(enrichAdminReviewSentimentEnvelope(payload), user.roles),
+      redactBffLayer5Fields(enrichAdminReviewSentimentEnvelope(payload), user.roles),
     );
   }
 
@@ -795,7 +812,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -843,7 +860,52 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
+    );
+  }
+
+  @Post('products/:id/publish')
+  @RequirePermissions(Permission.CATALOG_PRODUCT_WRITE)
+  async publishProduct(
+    @Param('id') id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products/${encodeURIComponent(id)}/publish`,
+      req,
+      body: {},
+      correlationId,
+      extraHeaders: { 'x-user-id': user.sub },
+    });
+
+    let revalidation: RevalidationResult | null = null;
+    if (upstream.ok) {
+      const afterJsonb = extractDataObject(upstream.body);
+      const slug = typeof afterJsonb?.slug === 'string' ? afterJsonb.slug : null;
+      const tags = ['storefront', 'products', 'rack', ...(slug ? [`product:${slug}`] : [])];
+      const paths = ['/', '/bo-suu-tap', ...(slug ? [`/san-pham/${slug}`] : [])];
+      const [revalResult] = await Promise.all([
+        this.cacheInvalidation.invalidateAndRevalidate(tags, paths, correlationId),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_PRODUCT_PUBLISHED',
+          resourceType: 'product',
+          resourceId: id,
+          afterJsonb,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
+      revalidation = revalResult;
+    }
+
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -907,7 +969,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -970,7 +1032,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -990,7 +1052,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1038,7 +1100,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactRestrictedFields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
   }
 
@@ -1059,7 +1121,9 @@ export class AdminBffController {
       req,
       extraHeaders: { 'x-user-id': user.sub },
     });
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
+    );
   }
 
   @Get('inventory/stock-levels')
@@ -1078,7 +1142,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1098,7 +1162,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1118,7 +1182,54 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactRestrictedFields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles),
+    );
+  }
+
+  @Get('inventory/stock-card/:skuId')
+  @RequirePermissions(Permission.INVENTORY_STOCK_READ)
+  async getInventoryStockCard(
+    @Param('skuId') skuId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.inventoryServiceUrl}/v1/inventory/stock-card/${encodeURIComponent(skuId)}${qs ? `?${qs}` : ''}`,
+      req,
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-actor-roles': user.roles.join(','),
+      },
+    });
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
+    );
+  }
+
+  @Get('inventory/valuations')
+  @RequirePermissions(Permission.INVENTORY_STOCK_READ)
+  async listInventoryValuations(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.inventoryServiceUrl}/v1/inventory/valuations${qs ? `?${qs}` : ''}`,
+      req,
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-actor-roles': user.roles.join(','),
+      },
+    });
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, user.roles),
     );
   }
 
@@ -1180,25 +1291,55 @@ export class AdminBffController {
   }
 
   @Post('media/upload')
-  @RequirePermissions(Permission.CATALOG_MEDIA_PROCESS)
+  @RequireAnyPermission(
+    Permission.CATALOG_MEDIA_PROCESS,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+  )
   async uploadMedia(
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const contentType = req.headers['content-type'] ?? 'application/json';
     const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
+    const actorHeaders = {
+      'x-user-id': user.sub,
+      'x-user-email': user.email,
+      'x-actor-roles': user.roles.join(','),
+      'x-user-role': user.roles.includes(Role.SUPER_ADMIN)
+        ? Role.SUPER_ADMIN
+        : (user.roles[0] ?? ''),
+      'x-mfa-verified': user.mfaVerified === true ? 'true' : 'false',
+      'x-internal-secret': this.config.internalServiceSecret,
+    };
 
     if (isMultipart) {
-      const rawBody = await collectRawRequestBody(req);
+      let rawBody: Buffer;
+      try {
+        rawBody = await collectRawRequestBody(req, MAX_MEDIA_VIDEO_UPLOAD_BYTES);
+      } catch (error) {
+        res.status(HttpStatus.PAYLOAD_TOO_LARGE).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            error instanceof Error
+              ? error.message
+              : 'Dung lượng tệp tải lên vượt quá giới hạn tối đa 25 MB.',
+            { maxBytes: HERO_VIDEO_MAX_SIZE_BYTES },
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
       const upstream = await this.proxy.request({
         method: 'POST',
         url: `${this.config.upstreams.mediaPipelineUrl}/v1/media/upload`,
         req,
         rawBody,
         contentType,
-        timeoutMs: 30_000,
-        extraHeaders: { 'x-user-id': user.sub },
+        correlationId,
+        timeoutMs: 60_000,
+        extraHeaders: actorHeaders,
       });
       this.proxy.sendProxyResponse(res, upstream);
       return;
@@ -1210,10 +1351,137 @@ export class AdminBffController {
       req,
       body: req.body,
       contentType: 'application/json',
-      timeoutMs: 30_000,
-      extraHeaders: { 'x-user-id': user.sub },
+      correlationId,
+      timeoutMs: 60_000,
+      extraHeaders: actorHeaders,
     });
     this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Delete('media/:assetId')
+  @RequireAnyPermission(
+    Permission.CATALOG_MEDIA_PROCESS,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+  )
+  async deleteMediaAsset(
+    @Param('assetId') assetId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    await this.handleDeleteMediaAsset(assetId, query, req, res, user);
+  }
+
+  @Delete('media/assets/:assetId')
+  @RequireAnyPermission(
+    Permission.CATALOG_MEDIA_PROCESS,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+  )
+  async deleteMediaAssetAlias(
+    @Param('assetId') assetId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    await this.handleDeleteMediaAsset(assetId, query, req, res, user);
+  }
+
+  private async handleDeleteMediaAsset(
+    assetId: string,
+    query: Record<string, unknown>,
+    req: Request,
+    res: Response,
+    user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const rawForce = query.force;
+    const isForce =
+      rawForce === true ||
+      (typeof rawForce === 'string' &&
+        (rawForce.trim().toLowerCase() === 'true' || rawForce.trim() === '1'));
+
+    if (isForce) {
+      if (!canForceDeleteActiveAsset(user.roles)) {
+        throw new HttpException(
+          createApiErrorResponse(
+            ErrorCode.FORBIDDEN,
+            'Chỉ SUPER_ADMIN mới có quyền cưỡng bức xóa tài nguyên đang gắn chiến dịch (Force Delete).',
+            { roles: user.roles, requiredRole: Role.SUPER_ADMIN },
+            { correlationId, service: this.config.serviceName },
+          ),
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (user.mfaVerified !== true) {
+        throw new HttpException(
+          createApiErrorResponse(
+            ErrorCode.MFA_REQUIRED,
+            'Thao tác Force Delete tài nguyên đang chạy chiến dịch yêu cầu xác thực 2 lớp (2FA).',
+            { roles: user.roles },
+            { correlationId, service: this.config.serviceName },
+          ),
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'DELETE',
+      url: `${this.config.upstreams.mediaPipelineUrl}/v1/media/${encodeURIComponent(assetId)}${isForce ? '?force=true' : ''}`,
+      req,
+      correlationId,
+      timeoutMs: 15_000,
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+        'x-user-role': user.roles.includes(Role.SUPER_ADMIN)
+          ? Role.SUPER_ADMIN
+          : (user.roles[0] ?? ''),
+        'x-mfa-verified': user.mfaVerified === true ? 'true' : 'false',
+        'x-internal-secret': this.config.internalServiceSecret,
+      },
+    });
+
+    let revalidation: RevalidationResult | null = null;
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      const isForcedAudit =
+        isForce ||
+        afterObj?.forced === true ||
+        afterObj?.auditAction === 'FORCE_DELETE_ACTIVE_ASSET';
+
+      const [revalResult] = await Promise.all([
+        this.cacheInvalidation.invalidateHomeStageAndRevalidate([], correlationId),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: isForcedAudit
+            ? MarketingAuditAction.FORCE_DELETE_ACTIVE_ASSET
+            : 'ADMIN_MEDIA_ASSET_DELETED',
+          resourceType: 'media_asset',
+          resourceId: assetId,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata: {
+            force: isForce,
+            affectedSlotIds: afterObj?.affectedSlotIds,
+            affectedCampaignId: afterObj?.affectedCampaignId,
+            affectedCampaignName: afterObj?.affectedCampaignName,
+            policyApplied: afterObj?.policyApplied,
+          },
+        }),
+      ]);
+      revalidation = revalResult;
+    }
+
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      attachRevalidationMeta(payload, revalidation),
+    );
   }
 
   @Post('media/:assetId/finalize')

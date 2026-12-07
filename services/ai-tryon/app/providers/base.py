@@ -14,6 +14,7 @@ VTONProviderType = Literal[
     "FAL_CATVTON",
     "FASHN_VTON",
     "LOCAL_GPU_VTON",
+    "SELF_HOSTED_CATVTON_LOCAL",
     "HF_GRADIO_VTON",
     "PHOTOMETRIC_INPAINT",
     "SMART_POSE_WARP",
@@ -22,6 +23,7 @@ VTONProviderType = Literal[
 ]
 
 GENERATIVE_VTON_BADGE = "✦ AI VTON Tạo Sinh"
+SELF_HOSTED_VTON_BADGE = "✦ AI TryVibe Self-Hosted GPU"
 PHOTOMETRIC_INPAINT_BADGE = "✦ AI Atelier Phom Chuẩn"
 POSE_WARP_BADGE = PHOTOMETRIC_INPAINT_BADGE
 CACHE_HIT_BADGE = "⚡ Tức thì từ bộ nhớ đệm"
@@ -33,6 +35,7 @@ PROVIDER_DISPLAY_BADGES: dict[str, str] = {
     "FASHN": GENERATIVE_VTON_BADGE,
     "LOCAL_GPU_VTON": GENERATIVE_VTON_BADGE,
     "LOCAL_GPU": GENERATIVE_VTON_BADGE,
+    "SELF_HOSTED_CATVTON_LOCAL": GENERATIVE_VTON_BADGE,
     "HF_GRADIO_VTON": GENERATIVE_VTON_BADGE,
     "HF_GRADIO": GENERATIVE_VTON_BADGE,
     "CATVTON": GENERATIVE_VTON_BADGE,
@@ -240,6 +243,59 @@ class PoseTooCloseError(Exception):
         self.details = details or {}
 
 
+class VtonUpstreamBusyError(Exception):
+    """
+    Honest retryable domain error raised when generative VTON upstream is temporarily unavailable
+    so caller quota is cleanly rolled back (ZERO fake 2D/3D garment overlay fallback!).
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "Máy chủ AI VTON tạm thời bận hoặc không sẵn sàng — Đã hoàn trả lại +1 lượt thử đồ AI."
+        ),
+        *,
+        code: str = "VTON_UPSTREAM_TEMPORARILY_BUSY",
+        status_code: int = 503,
+        retryable: bool = True,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.retryable = retryable
+        self.details = details or {}
+
+
+class LocalVtonWorkerOfflineError(VtonUpstreamBusyError):
+    """
+    Raised when the self-hosted local GPU worker (`services/ai-tryon-worker:4019`) is offline,
+    unreachable, or missing local CatVTON weights on D: drive.
+    NEVER falls back to fake 2D/3D overlays; triggers clean +1 quota rollback!
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "GPU Worker thử đồ nội bộ (127.0.0.1:4019) hiện đang ngoại tuyến hoặc chưa cài đặt "
+            "trọng số CatVTON — Đã hoàn trả lại +1 lượt thử đồ AI."
+        ),
+        *,
+        code: str = "LOCAL_VTON_WORKER_OFFLINE",
+        status_code: int = 503,
+        retryable: bool = True,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            code=code,
+            status_code=status_code,
+            retryable=retryable,
+            details=details,
+        )
+
+
 @dataclass(frozen=True)
 class ProviderCapabilities:
     name: str
@@ -310,6 +366,10 @@ class TryOnGenerationRequest:
     color_name: str | None = None
     lighting_preset: str = "atelier"  # "morning" | "atelier" | "evening"
     pose_landmarks: list[dict[str, Any]] | dict[str, Any] | None = None
+    garment_category: str | None = None
+    requires_full_body_framing: bool = False
+    vision_hints: dict[str, Any] | None = None
+    preserve_inner_top: bool = False
     step_order: int = 1
     total_steps: int = 1
     correlation_id: str = ""
@@ -476,6 +536,9 @@ class BaseVtonProvider(ABC):
         color_hex: str | None = None,
         color_name: str | None = None,
         lighting_preset: str = "atelier",
+        semantic_garment_category: str | None = None,
+        requires_full_body_framing: bool = False,
+        vision_hints: dict[str, Any] | None = None,
     ) -> VTONRenderStepResult:
         cloth_type = normalize_cloth_type(garment_category)
         req = TryOnGenerationRequest(
@@ -488,6 +551,9 @@ class BaseVtonProvider(ABC):
             color_name=color_name,
             lighting_preset=lighting_preset,
             pose_landmarks=pose_landmarks,
+            garment_category=semantic_garment_category,
+            requires_full_body_framing=requires_full_body_framing,
+            vision_hints=vision_hints,
             step_order=step_order,
             total_steps=total_steps,
         )

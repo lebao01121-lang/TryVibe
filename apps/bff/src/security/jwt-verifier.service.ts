@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import { HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
 import {
+  ADMIN_PORTAL_ROLES,
   createApiErrorResponse,
   ErrorCode,
   JwtAccessPayloadSchema,
@@ -196,11 +197,57 @@ export class JwtVerifierService {
     }
 
     // Immediate Redis revocation & permissionVersion check (< 1ms)
-    const [lockedFlag, redisPermVerRaw, revokedJtiFlag] = await Promise.all([
-      this.redis.getSafe(`user:locked:${payload.sub}`),
-      this.redis.getSafe(`user:perm_ver:${payload.sub}`),
-      this.redis.getSafe(`revoked_jti:${payload.jti}`),
-    ]);
+    // In production, Admin JWT revocation checks MUST fail-closed if Redis is unavailable.
+    const isAdminToken = payload.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role));
+    const requireStrictRevocationCheck =
+      (this.config.nodeEnv ?? 'development').trim().toLowerCase() === 'production' && isAdminToken;
+
+    let lockedFlag: string | null;
+    let redisPermVerRaw: string | null;
+    let revokedJtiFlag: string | null;
+
+    if (requireStrictRevocationCheck) {
+      try {
+        if (typeof this.redis.getStrict === 'function') {
+          [lockedFlag, redisPermVerRaw, revokedJtiFlag] = await Promise.all([
+            this.redis.getStrict(`user:locked:${payload.sub}`),
+            this.redis.getStrict(`user:perm_ver:${payload.sub}`),
+            this.redis.getStrict(`revoked_jti:${payload.jti}`),
+          ]);
+        } else {
+          if (typeof this.redis.isConnected === 'function' && !this.redis.isConnected()) {
+            throw new Error('Redis revocation store disconnected');
+          }
+          [lockedFlag, redisPermVerRaw, revokedJtiFlag] = await Promise.all([
+            this.redis.getSafe(`user:locked:${payload.sub}`),
+            this.redis.getSafe(`user:perm_ver:${payload.sub}`),
+            this.redis.getSafe(`revoked_jti:${payload.jti}`),
+          ]);
+        }
+      } catch (error) {
+        this.logger.error(
+          {
+            sub: payload.sub,
+            roles: payload.roles,
+            correlationId,
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'Redis revocation store unavailable in production — failing closed for Admin JWT',
+        );
+        throw this.buildAuthError(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          ErrorCode.DEPENDENCY_UNAVAILABLE,
+          'Authentication revocation store unavailable; admin access blocked fail-closed in production.',
+          correlationId,
+        );
+      }
+    } else {
+      [lockedFlag, redisPermVerRaw, revokedJtiFlag] = await Promise.all([
+        this.redis.getSafe(`user:locked:${payload.sub}`),
+        this.redis.getSafe(`user:perm_ver:${payload.sub}`),
+        this.redis.getSafe(`revoked_jti:${payload.jti}`),
+      ]);
+    }
 
     if (lockedFlag === '1' || lockedFlag === 'true') {
       throw this.buildAuthError(

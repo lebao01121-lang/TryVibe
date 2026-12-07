@@ -27,12 +27,12 @@ async function bootstrap(): Promise<void> {
     bodyParser: false,
   });
 
-  // Support up to 20MB JSON payloads for base64 image uploads (raw image cap is strictly 10MB)
-  app.useBodyParser('json', { limit: '20mb' });
-  app.useBodyParser('urlencoded', { extended: true, limit: '20mb' });
+  // Support up to 36MB JSON payloads for base64 video (25MB raw) & image uploads
+  app.useBodyParser('json', { limit: '36mb' });
+  app.useBodyParser('urlencoded', { extended: true, limit: '36mb' });
   app.useBodyParser('raw', {
-    type: ['image/*', 'application/octet-stream'],
-    limit: '15mb',
+    type: ['image/*', 'video/*', 'application/octet-stream'],
+    limit: '26mb',
   });
   app.use(correlationIdMiddleware);
   app.use(createPrometheusHttpMiddleware('media-pipeline'));
@@ -62,6 +62,10 @@ async function bootstrap(): Promise<void> {
       TRACEPARENT_HEADER,
       'X-User-Id',
       'X-Supplier-Id',
+      'X-Actor-Roles',
+      'X-User-Role',
+      'X-Mfa-Verified',
+      'X-Internal-Secret',
     ],
     exposedHeaders: [
       HTTP_HEADERS.CORRELATION_ID,

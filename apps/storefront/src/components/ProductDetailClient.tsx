@@ -1,7 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   FitFeedback,
   TryOnGarmentCategory,
@@ -31,9 +32,32 @@ import {
   type ExtendedSizeRecommendResponse,
   type SharedBodyProfileV1,
 } from '@/components/AnatomicalFitVisualizer';
+import { FlashSaleCountdown } from '@/components/FlashSaleCountdown';
+import { PaginationBar } from '@/components/PaginationBar';
+import { PersonalizedRecommendationsShelf } from '@/components/PersonalizedRecommendationsShelf';
 import { ProductStickySubNav } from '@/components/ProductStickySubNav';
+import { WishlistButton } from '@/components/WishlistButton';
+import { usePagination } from '@/hooks/usePagination';
 import { apiFetch, getStoredSession } from '@/lib/api-client';
-import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
+import {
+  getCurrentReturnPath,
+  requireStorefrontAuthForService,
+} from '@/lib/auth-gate';
+import {
+  emitPixelEvent,
+  loadRecentlyViewedProducts,
+  recordRecentlyViewedProduct,
+  type RecentlyViewedProductItem,
+} from '@/lib/attribution';
+import {
+  FORMAT_VND,
+  buildFlashSaleLookup,
+  extractActiveFlashSales,
+  extractProductArray,
+  findFlashSaleForProduct,
+  getPrimaryVariantImage,
+  type ActiveFlashSaleEventView,
+} from '@/lib/catalog-data';
 import {
   emitCartUpdated,
   openQuickBagDrawer,
@@ -72,6 +96,7 @@ export interface ProductDetailClientProps {
   initialFitStats?: ProductFitStatsDto | null;
   initialReviews?: ReviewWithSentiment[];
   initialSentimentSummary?: ReviewSentimentSummary | null;
+  initialFlashSales?: ActiveFlashSaleEventView[];
   reviewsDegraded?: boolean;
   initialOpenTryOn?: boolean;
 }
@@ -263,9 +288,11 @@ export function ProductDetailClient({
   initialFitStats = null,
   initialReviews = [],
   initialSentimentSummary = null,
+  initialFlashSales = [],
   reviewsDegraded = false,
   initialOpenTryOn = false,
 }: ProductDetailClientProps) {
+  const router = useRouter();
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
   const [activeImageMode, setActiveImageMode] = useState<'lookbook' | 'flat'>(
     'lookbook',
@@ -284,8 +311,12 @@ export function ProductDetailClient({
       '',
   );
 
-  // Add-to-cart real BFF state
+  // Add-to-cart & Buy-Now state
   const [addingToCart, setAddingToCart] = useState(false);
+  const [buyingNow, setBuyingNow] = useState(false);
+  const [skuAvailability, setSkuAvailability] = useState<
+    Record<string, { availableQty: number; inStock: boolean }>
+  >({});
   const [cartFeedback, setCartFeedback] = useState<{
     kind: 'success' | 'error';
     message: string;
@@ -324,6 +355,39 @@ export function ProductDetailClient({
     null,
   );
 
+  // Stage 8: Flash Sales, Wishlist guest prompt, Back-in-Stock modal, Similar & Recently Viewed
+  const [flashSales, setFlashSales] =
+    useState<ActiveFlashSaleEventView[]>(initialFlashSales);
+  const [guestWishlistPrompt, setGuestWishlistPrompt] = useState(false);
+  const [bisModalOpen, setBisModalOpen] = useState(false);
+  const [bisSkuId, setBisSkuId] = useState<string>('');
+  const [bisEmail, setBisEmail] = useState('');
+  const [bisPhone, setBisPhone] = useState('');
+  const [bisSubmitting, setBisSubmitting] = useState(false);
+  const [bisFeedback, setBisFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [similarProducts, setSimilarProducts] = useState<ProductSpuDto[]>([]);
+  const [recentlyViewed, setRecentlyViewed] = useState<RecentlyViewedProductItem[]>([]);
+
+  const reviewsSectionRef = useRef<HTMLElement | null>(null);
+  const similarSectionRef = useRef<HTMLElement | null>(null);
+  const recentlyViewedSectionRef = useRef<HTMLElement | null>(null);
+
+  const reviewsPagination = usePagination(reviews, {
+    initialPageSize: 5,
+    resetDeps: [selectedReviewSize, sameBodyOnly, product.id],
+  });
+  const similarPagination = usePagination(similarProducts, {
+    initialPageSize: 4,
+    resetDeps: [product.id],
+  });
+  const recentlyViewedPagination = usePagination(recentlyViewed, {
+    initialPageSize: 4,
+    resetDeps: [product.id],
+  });
+
   const initialTryOnTriggeredRef = useRef(false);
 
   const activeSku =
@@ -335,8 +399,191 @@ export function ProductDetailClient({
     selectedVariantIdx,
   );
 
+  const flashLookup = useMemo(
+    () => buildFlashSaleLookup(flashSales),
+    [flashSales],
+  );
+  const activeFlashSale = useMemo(() => {
+    if (activeSku) {
+      if (
+        activeSku.flashSale &&
+        activeSku.flashSale.endsAt &&
+        Date.parse(activeSku.flashSale.endsAt) > Date.now()
+      ) {
+        return {
+          flashSaleId: activeSku.flashSale.flashSaleId,
+          flashSaleTitle: activeSku.flashSale.name ?? 'Flash Sale TryVibe',
+          startsAt: activeSku.flashSale.startsAt,
+          endsAt: activeSku.flashSale.endsAt,
+          skuId: activeSku.id,
+          productId: product.id,
+          productSlug: product.slug,
+          productName: product.name,
+          flashPriceVnd: activeSku.flashSale.flashPriceVnd,
+          originalPriceVnd: activeSku.flashSale.originalPriceVnd ?? activeSku.basePriceVnd,
+          flashQuota: activeSku.flashSale.flashQuota,
+          soldQty: activeSku.flashSale.flashSold,
+        };
+      }
+      const bySku = flashLookup.bySkuId.get(activeSku.id);
+      if (bySku) return bySku;
+    }
+    return findFlashSaleForProduct(product, flashLookup);
+  }, [activeSku, flashLookup, product]);
+
   const activePriceVnd =
-    activeSku?.salePriceVnd ?? activeSku?.basePriceVnd ?? product.minPriceVnd;
+    activeFlashSale?.flashPriceVnd ??
+    activeSku?.salePriceVnd ??
+    activeSku?.basePriceVnd ??
+    product.minPriceVnd;
+
+  const outOfStockSkus = useMemo(
+    () => (activeVariant?.skus ?? []).filter((s) => !s.inStock),
+    [activeVariant],
+  );
+
+  // Hydrate real availableQty per SKU for low-stock urgency display
+  useEffect(() => {
+    const allSkuIds = Array.from(
+      new Set(
+        product.variants.flatMap((v) => v.skus.map((s) => s.id)).filter(Boolean),
+      ),
+    );
+    if (allSkuIds.length === 0) return;
+    let cancelled = false;
+    void apiFetch<{
+      items?: Record<string, { availableQty: number; inStock: boolean }>;
+    }>('/bff/v1/storefront/inventory/batch-availability', {
+      method: 'POST',
+      skipAuthRefresh: true,
+      timeoutMs: 3500,
+      body: JSON.stringify({ skuIds: allSkuIds }),
+    }).then((res) => {
+      if (!cancelled && res.ok && res.data?.items) {
+        setSkuAvailability(res.data.items);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [product.variants]);
+
+  const activeSkuAvailableQty = activeSku
+    ? skuAvailability[activeSku.id]?.availableQty
+    : undefined;
+
+  // Record Recently Viewed, emit ViewContent pixel, load Similar Products & live Flash Sales
+  useEffect(() => {
+    const primaryImg = getPrimaryVariantImage(product, 0).lookbookUrl;
+    recordRecentlyViewedProduct({
+      id: product.id,
+      slug: product.slug,
+      name: product.name,
+      categoryName: product.categoryName,
+      minPriceVnd: product.minPriceVnd,
+      imageUrl: primaryImg,
+      isTryonEnabled: product.isTryonEnabled,
+    });
+    setRecentlyViewed(loadRecentlyViewedProducts(product.slug, 4));
+
+    const session = getStoredSession();
+    if (session?.user?.email) {
+      setBisEmail((prev) => prev || session.user?.email || '');
+    }
+
+    void emitPixelEvent({
+      eventName: 'ViewContent',
+      productIds: [product.id],
+      valueVnd: product.minPriceVnd,
+    });
+
+    let cancelled = false;
+    void apiFetch<unknown>(
+      `/bff/v1/storefront/products/${encodeURIComponent(product.slug)}/similar`,
+      { skipAuthRefresh: true, timeoutMs: 4000 },
+    ).then((res) => {
+      if (!cancelled && res.ok && res.data) {
+        const list = extractProductArray(res.data).filter(
+          (item) => item.id !== product.id && item.slug !== product.slug,
+        );
+        setSimilarProducts(list.slice(0, 4));
+      }
+    });
+
+    if (initialFlashSales.length === 0) {
+      void apiFetch<unknown>('/bff/v1/storefront/flash-sales/active', {
+        skipAuthRefresh: true,
+        timeoutMs: 3500,
+      }).then((res) => {
+        if (!cancelled && res.ok && res.data) {
+          const parsed = extractActiveFlashSales(res.data);
+          if (parsed.length > 0) setFlashSales(parsed);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialFlashSales.length, product]);
+
+  const handleOpenBackInStock = (skuId?: string) => {
+    const targetId = skuId || activeSku?.id || outOfStockSkus[0]?.id || '';
+    setBisSkuId(targetId);
+    setBisFeedback(null);
+    setBisModalOpen(true);
+  };
+
+  const handleSubmitBackInStock = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const targetSku =
+      (activeVariant?.skus ?? []).find((s) => s.id === bisSkuId) ??
+      outOfStockSkus[0] ??
+      activeSku;
+
+    if (!targetSku || !bisEmail.trim().includes('@')) {
+      setBisFeedback({
+        kind: 'error',
+        text: 'Vui lòng nhập email hợp lệ để nhận thông báo khi sản phẩm có hàng lại.',
+      });
+      return;
+    }
+
+    setBisSubmitting(true);
+    setBisFeedback(null);
+    const res = await apiFetch<{ subscribed?: boolean; message?: string }>(
+      '/bff/v1/storefront/alerts/back-in-stock',
+      {
+        method: 'POST',
+        skipAuthRefresh: true,
+        body: JSON.stringify({
+          productId: product.id,
+          skuId: targetSku.id,
+          skuCode: targetSku.skuCode,
+          sizeCode: targetSku.sizeCode,
+          email: bisEmail.trim().toLowerCase(),
+          ...(bisPhone.trim() ? { phone: bisPhone.trim() } : {}),
+        }),
+      },
+    );
+    setBisSubmitting(false);
+
+    if (res.ok) {
+      setBisFeedback({
+        kind: 'success',
+        text:
+          res.data?.message ||
+          `Đã đăng ký nhận thông báo cho Size ${targetSku.sizeCode} (${activeVariant?.colorName}). TryVibe sẽ báo ngay khi có hàng lại!`,
+      });
+    } else {
+      setBisFeedback({
+        kind: 'error',
+        text:
+          res.error?.message ||
+          'Không thể đăng ký thông báo lúc này. Vui lòng thử lại sau.',
+      });
+    }
+  };
 
   const availableSizeCodes = useMemo(() => {
     const set = new Set<string>();
@@ -478,7 +725,7 @@ export function ProductDetailClient({
         setSizeResult(null);
         setSizeError(
           res.error?.message ||
-            'Chưa thể kết nối máy chủ BFF để tính cỡ trang phục từ bảng số đo thực tế.',
+            'Chưa thể kết nối hệ thống tư vấn size để tính cỡ trang phục từ bảng số đo thực tế.',
         );
       }
       setSizeLoading(false);
@@ -585,6 +832,29 @@ export function ProductDetailClient({
       return;
     }
 
+    if (!getStoredSession()?.accessToken) {
+      requireStorefrontAuthForService({
+        type: 'ADD_TO_CART',
+        productId: product.id,
+        variantId: activeVariant?.id,
+        skuId: activeSku.id,
+        sizeCode: activeSku.sizeCode,
+        colorName: activeVariant?.colorName,
+        quantity: 1,
+        unitPriceVnd: activePriceVnd,
+        productTitle: product.name,
+        thumbnailUrl:
+          activeVariant?.lookbookMainUrl ||
+          activeVariant?.tryonFlatPreviewUrl ||
+          getPrimaryVariantImage(product).lookbookUrl ||
+          undefined,
+        openCartDrawer: true,
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
+
     setAddingToCart(true);
     setCartFeedback(null);
 
@@ -602,6 +872,11 @@ export function ProductDetailClient({
 
     if (res.ok && res.data) {
       emitCartUpdated(res.data);
+      void emitPixelEvent({
+        eventName: 'AddToCart',
+        productIds: [product.id],
+        valueVnd: activePriceVnd,
+      });
       setCartFeedback({
         kind: 'success',
         message: `Đã thêm ${product.name} (${activeVariant?.colorName} · Size ${activeSku.sizeCode}) vào giỏ hàng.`,
@@ -616,6 +891,71 @@ export function ProductDetailClient({
       });
     }
     setAddingToCart(false);
+  };
+
+  const handleBuyNow = async () => {
+    if (!activeSku || !activeSku.inStock) {
+      setCartFeedback({
+        kind: 'error',
+        message: 'Kích cỡ đang chọn tạm hết hàng. Vui lòng chọn kích cỡ khác.',
+      });
+      return;
+    }
+
+    if (!getStoredSession()?.accessToken) {
+      requireStorefrontAuthForService({
+        type: 'BUY_NOW',
+        productId: product.id,
+        variantId: activeVariant?.id,
+        skuId: activeSku.id,
+        sizeCode: activeSku.sizeCode,
+        colorName: activeVariant?.colorName,
+        quantity: 1,
+        unitPriceVnd: activePriceVnd,
+        productTitle: product.name,
+        thumbnailUrl:
+          activeVariant?.lookbookMainUrl ||
+          activeVariant?.tryonFlatPreviewUrl ||
+          getPrimaryVariantImage(product).lookbookUrl ||
+          undefined,
+        returnPath: getCurrentReturnPath(),
+        createdAt: Date.now(),
+      });
+      return;
+    }
+
+    setBuyingNow(true);
+    setCartFeedback(null);
+
+    const res = await apiFetch<CartDto>('/bff/v1/storefront/cart/items', {
+      method: 'POST',
+      skipAuthRefresh: true,
+      body: JSON.stringify({
+        skuId: activeSku.id,
+        productId: product.id,
+        variantId: activeVariant?.id,
+        qty: 1,
+        fromAiTryon: false,
+      }),
+    });
+
+    if (res.ok && res.data) {
+      emitCartUpdated(res.data);
+      void emitPixelEvent({
+        eventName: 'AddToCart',
+        productIds: [product.id],
+        valueVnd: activePriceVnd,
+      });
+      router.push('/thanh-toan');
+    } else {
+      setCartFeedback({
+        kind: 'error',
+        message:
+          res.error?.message ||
+          'Chưa thể tiến hành mua ngay lúc này. Vui lòng thử lại.',
+      });
+      setBuyingNow(false);
+    }
   };
 
   const handleComputeSize = async () => {
@@ -974,7 +1314,7 @@ export function ProductDetailClient({
                     Ảnh tách nền phẳng 3:4
                   </p>
                   <p className="mt-0.5 text-[11px] opacity-75">
-                    Chuẩn 768×1024 cho phòng thử đồ AI
+                    Tối ưu hiển thị sắc nét cho Phòng Thử Đồ AI
                   </p>
                 </div>
               </button>
@@ -1012,7 +1352,7 @@ export function ProductDetailClient({
                     {product.description ? <p>{product.description}</p> : null}
                     {product.fitCalibrationNote ? (
                       <p className="rounded-xl border border-[#B08A4A]/25 bg-[#FBF7EF] px-3.5 py-2.5 text-xs text-[#8A672C]">
-                        <strong>Ghi chú xưởng may:</strong>{' '}
+                        <strong>Ghi chú chọn size:</strong>{' '}
                         {product.fitCalibrationNote}
                       </p>
                     ) : null}
@@ -1070,7 +1410,7 @@ export function ProductDetailClient({
                   <div className="space-y-2 px-6 pb-5 text-sm text-[#5C4B41]">
                     <p>
                       • Miễn phí đổi kích cỡ trong vòng 7–14 ngày kể từ khi nhận
-                      hàng (sản phẩm còn nguyên tem mác xưởng TryVibe).
+                      hàng (sản phẩm còn nguyên tem mác TryVibe).
                     </p>
                     <p>
                       • Ảnh khách hàng tải lên khi ướm thử AI được cách ly tại
@@ -1096,7 +1436,13 @@ export function ProductDetailClient({
                 <span className="font-editorial text-4xl text-[#8A672C]">
                   {FORMAT_VND(activePriceVnd)}
                 </span>
-                {activeSku && activeSku.salePriceVnd < activeSku.basePriceVnd ? (
+                {activeFlashSale &&
+                activeFlashSale.originalPriceVnd &&
+                activeFlashSale.originalPriceVnd > activeFlashSale.flashPriceVnd ? (
+                  <span className="font-editorial text-xl text-[#7A6A5B] line-through">
+                    {FORMAT_VND(activeFlashSale.originalPriceVnd)}
+                  </span>
+                ) : activeSku && activeSku.salePriceVnd < activeSku.basePriceVnd ? (
                   <span className="font-editorial text-xl text-[#7A6A5B] line-through">
                     {FORMAT_VND(activeSku.basePriceVnd)}
                   </span>
@@ -1107,6 +1453,22 @@ export function ProductDetailClient({
                   </span>
                 ) : null}
               </div>
+
+              {activeFlashSale ? (
+                <div className="mt-4">
+                  <FlashSaleCountdown
+                    endsAt={activeFlashSale.endsAt}
+                    flashQuota={activeFlashSale.flashQuota}
+                    soldQty={activeFlashSale.soldQty}
+                    flashPriceVnd={activeFlashSale.flashPriceVnd}
+                    originalPriceVnd={
+                      activeFlashSale.originalPriceVnd ?? activeSku?.basePriceVnd
+                    }
+                    label={activeFlashSale.flashSaleTitle || 'Flash Sale TryVibe'}
+                    variant="card"
+                  />
+                </div>
+              ) : null}
 
               {/* Color Swatches */}
               <div className="mt-6">
@@ -1159,7 +1521,6 @@ export function ProductDetailClient({
                         key={sku.id}
                         type="button"
                         data-testid={`pdp-size-btn-${sku.sizeCode}`}
-                        disabled={!sku.inStock}
                         onClick={() => {
                           setSelectedSkuId(sku.id);
                           if (isCanonicalSizeCode(sku.sizeCode)) {
@@ -1167,12 +1528,14 @@ export function ProductDetailClient({
                           }
                           setCartFeedback(null);
                         }}
-                        className={`relative min-w-14 rounded-2xl border px-4 py-2.5 text-xs font-medium transition-colors ${
+                        className={`relative min-w-14 cursor-pointer rounded-2xl border px-4 py-2.5 text-xs font-medium transition-colors ${
                           selected
-                            ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                            ? sku.inStock
+                              ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                              : 'border-[#8A672C] bg-[#F4EBDA] text-[#5C431C]'
                             : sku.inStock
                               ? 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410] hover:border-[#8A672C]'
-                              : 'cursor-not-allowed border-[#7A6A5B]/20 bg-[#F4EBDA]/40 text-[#7A6A5B]/60 line-through'
+                              : 'border-dashed border-[#7A6A5B]/35 bg-[#F4EBDA]/40 text-[#7A6A5B]/75 line-through hover:border-[#8A672C]'
                         }`}
                       >
                         {sku.sizeCode}
@@ -1186,29 +1549,137 @@ export function ProductDetailClient({
                     );
                   })}
                 </div>
-              </div>
-
-              {/* Primary CTAs: Real Add-to-Cart + Real VirtualTryOnModal */}
-              <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
-                <button
-                  type="button"
-                  data-testid="pdp-add-to-cart-btn"
-                  disabled={addingToCart || !activeSku?.inStock}
-                  onClick={() => void handleAddToCart()}
-                  className="flex-1 rounded-full bg-[#1C1410] px-6 py-3.5 text-center text-xs font-medium uppercase tracking-[0.18em] text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:opacity-45"
-                >
-                  {addingToCart
-                    ? 'Đang thêm vào giỏ...'
-                    : `THÊM VÀO GIỎ HÀNG${activeSku ? ` · SIZE ${activeSku.sizeCode}` : ''}`}
-                </button>
-                {product.isTryonEnabled ? (
+                {activeSku?.inStock &&
+                typeof activeSkuAvailableQty === 'number' &&
+                activeSkuAvailableQty >= 1 &&
+                activeSkuAvailableQty <= 5 ? (
+                  <p
+                    data-testid="pdp-low-stock-urgency"
+                    className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-[#8B2E2E]/25 bg-[#FFF5F4] px-3 py-1 text-[11px] font-medium text-[#8B2E2E]"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#8B2E2E]" />
+                    Chỉ còn {activeSkuAvailableQty} sản phẩm Size{' '}
+                    {activeSku.sizeCode} trong kho
+                  </p>
+                ) : null}
+                {outOfStockSkus.length > 0 && activeSku?.inStock ? (
                   <button
                     type="button"
-                    onClick={handleOpenTryOn}
-                    className="rounded-full border border-[#8A672C] bg-[#F4EBDA] px-5 py-3.5 text-xs font-medium uppercase tracking-[0.14em] text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                    data-testid="pdp-oos-notify-link"
+                    onClick={() => handleOpenBackInStock(outOfStockSkus[0]?.id)}
+                    className="mt-2 text-[11px] font-medium text-[#8A672C] underline underline-offset-4 hover:text-[#1C1410]"
                   >
-                    Mặc thử qua Camera AI
+                    Size bạn cần tạm hết ({outOfStockSkus.map((s) => s.sizeCode).join(', ')})? Báo tôi khi có hàng lại
                   </button>
+                ) : null}
+              </div>
+
+              {/* Primary CTAs: Real Add-to-Cart OR Back-in-Stock + VirtualTryOnModal + Wishlist */}
+              <div className="mt-6 space-y-2.5">
+                {activeSku && !activeSku.inStock ? (
+                  <button
+                    type="button"
+                    data-testid="pdp-back-in-stock-btn"
+                    onClick={() => handleOpenBackInStock(activeSku.id)}
+                    className="w-full cursor-pointer rounded-full border border-[#8A672C] bg-[#1C1410] px-6 py-3.5 text-center text-xs font-medium uppercase tracking-[0.18em] text-[#EBCF8F] transition-opacity hover:opacity-90"
+                  >
+                    Báo tôi khi có hàng lại · Size {activeSku.sizeCode}
+                  </button>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        data-testid="pdp-add-to-cart-btn"
+                        disabled={addingToCart || buyingNow || !activeSku?.inStock}
+                        onClick={() => void handleAddToCart()}
+                        className="cursor-pointer rounded-full bg-[#1C1410] px-5 py-3.5 text-center text-xs font-medium uppercase tracking-[0.16em] text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        {addingToCart
+                          ? 'Đang thêm...'
+                          : `Thêm vào giỏ${activeSku ? ` · ${activeSku.sizeCode}` : ''}`}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="pdp-buy-now-btn"
+                        disabled={addingToCart || buyingNow || !activeSku?.inStock}
+                        onClick={() => void handleBuyNow()}
+                        className="cursor-pointer rounded-full border border-[#8A672C] bg-[#B08A4A] px-5 py-3.5 text-center text-xs font-semibold uppercase tracking-[0.16em] text-[#1C1410] transition-colors hover:bg-[#EBCF8F] disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        {buyingNow ? 'Đang chuyển...' : 'Mua ngay'}
+                      </button>
+                    </div>
+                    {product.isTryonEnabled ? (
+                      <button
+                        type="button"
+                        onClick={handleOpenTryOn}
+                        className="w-full cursor-pointer rounded-full border border-[#8A672C]/70 bg-[#F4EBDA] px-5 py-3 text-xs font-medium uppercase tracking-[0.14em] text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                      >
+                        ✦ Mặc thử qua Camera AI
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* 4-Pillar Trust Strip */}
+                <div
+                  data-testid="pdp-trust-strip"
+                  className="grid grid-cols-2 gap-2 border-t border-[#B08A4A]/20 pt-3.5 text-[11px] text-[#5C4B41]"
+                >
+                  <div className="flex items-center gap-2 rounded-xl bg-[#FBF7EF] px-3 py-2">
+                    <span className="text-[#8A672C]" aria-hidden="true">✓</span>
+                    <span>Freeship từ 2.000.000₫</span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#FBF7EF] px-3 py-2">
+                    <span className="text-[#8A672C]" aria-hidden="true">✓</span>
+                    <span>COD đồng kiểm</span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#FBF7EF] px-3 py-2">
+                    <span className="text-[#8A672C]" aria-hidden="true">✓</span>
+                    <span>Đổi size 14 ngày</span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#FBF7EF] px-3 py-2">
+                    <span className="text-[#8A672C]" aria-hidden="true">✓</span>
+                    <span>Chính hãng TryVibe</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <WishlistButton
+                    productId={product.id}
+                    preferredSkuId={activeSku?.id}
+                    variantId={activeVariant?.id}
+                    productName={product.name}
+                    priceVnd={activePriceVnd}
+                    variant="pill"
+                    className="flex-1"
+                    onGuestClick={() => setGuestWishlistPrompt(true)}
+                  />
+                  {activeSku && !activeSku.inStock && product.isTryonEnabled ? (
+                    <button
+                      type="button"
+                      onClick={handleOpenTryOn}
+                      className="flex-1 rounded-full border border-[#8A672C] bg-[#F4EBDA] px-4 py-2.5 text-xs font-medium text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                    >
+                      ✦ Mặc thử qua Camera AI
+                    </button>
+                  ) : null}
+                </div>
+
+                {guestWishlistPrompt ? (
+                  <p
+                    role="status"
+                    className="rounded-xl border border-[#B08A4A]/40 bg-[#F4EBDA]/80 px-3.5 py-2 text-xs text-[#2B2019]"
+                  >
+                    Vui lòng{' '}
+                    <Link
+                      href="/dang-nhap"
+                      className="font-semibold text-[#8A672C] underline underline-offset-4"
+                    >
+                      đăng nhập
+                    </Link>{' '}
+                    để lưu thiết kế vào mục Yêu thích và nhận thông báo khi giảm giá.
+                  </p>
                 ) : null}
               </div>
 
@@ -1283,7 +1754,7 @@ export function ProductDetailClient({
                 <div className="mt-4 space-y-4">
                   <p className="text-xs leading-relaxed text-[#5C4B41]">
                     Điều chỉnh chiều cao (145–190cm), cân nặng (40–95kg) và tùy
-                    chọn 3 vòng để đối chiếu bảng rập xưởng kết hợp phản hồi độ
+                    chọn 3 vòng để đối chiếu bảng thông số sản phẩm kết hợp phản hồi độ
                     vừa của khách hàng đã mua thật.
                   </p>
 
@@ -1498,20 +1969,20 @@ export function ProductDetailClient({
                 </span>
               ) : null}
             </div>
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full text-left text-xs">
+            <div className="mt-4 w-full overflow-x-auto">
+              <table className="w-full min-w-[560px] text-left text-xs">
                 <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 uppercase tracking-[0.14em] text-[#8A672C]">
                   <tr>
-                    <th className="px-4 py-3">Size</th>
-                    <th className="px-4 py-3">Chiều cao (cm)</th>
-                    <th className="px-4 py-3">Cân nặng (kg)</th>
-                    <th className="px-4 py-3">Ngực (cm)</th>
-                    <th className="px-4 py-3">Eo (cm)</th>
-                    <th className="px-4 py-3">Mông (cm)</th>
-                    <th className="px-4 py-3">Vai (cm)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Size</th>
+                    <th className="whitespace-nowrap px-4 py-3">Chiều cao (cm)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Cân nặng (kg)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Ngực (cm)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Eo (cm)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Mông (cm)</th>
+                    <th className="whitespace-nowrap px-4 py-3">Vai (cm)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#B08A4A]/15 font-mono">
+                <tbody className="divide-y divide-[#B08A4A]/15 font-mono tabular-nums">
                   {product.sizeChart.rows.map((row) => {
                     const highlighted =
                       sizeResult?.recommendedSize === row.sizeCode;
@@ -1520,19 +1991,19 @@ export function ProductDetailClient({
                         key={row.sizeCode}
                         className={highlighted ? 'bg-[#F4EBDA]/75' : undefined}
                       >
-                        <td className="px-4 py-2.5 font-semibold text-[#1C1410]">
+                        <td className="whitespace-nowrap px-4 py-2.5 font-semibold text-[#1C1410]">
                           {row.sizeCode}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="whitespace-nowrap px-4 py-2.5">
                           {row.heightMinCm} – {row.heightMaxCm}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="whitespace-nowrap px-4 py-2.5">
                           {row.weightMinKg} – {row.weightMaxKg}
                         </td>
-                        <td className="px-4 py-2.5">{row.bustCm ?? '—'}</td>
-                        <td className="px-4 py-2.5">{row.waistCm ?? '—'}</td>
-                        <td className="px-4 py-2.5">{row.hipCm ?? '—'}</td>
-                        <td className="px-4 py-2.5">{row.shoulderCm ?? '—'}</td>
+                        <td className="whitespace-nowrap px-4 py-2.5">{row.bustCm ?? '—'}</td>
+                        <td className="whitespace-nowrap px-4 py-2.5">{row.waistCm ?? '—'}</td>
+                        <td className="whitespace-nowrap px-4 py-2.5">{row.hipCm ?? '—'}</td>
+                        <td className="whitespace-nowrap px-4 py-2.5">{row.shoulderCm ?? '—'}</td>
                       </tr>
                     );
                   })}
@@ -1545,6 +2016,7 @@ export function ProductDetailClient({
         {/* Verified Fit Reviews Section (#pdp-reviews & #danh-gia-do-vua) */}
         <section
           id="pdp-reviews"
+          ref={reviewsSectionRef}
           data-testid="pdp-reviews"
           className="mt-14 scroll-mt-36 rounded-3xl border border-[#B08A4A]/30 bg-white p-6 lg:p-8"
         >
@@ -1869,7 +2341,7 @@ export function ProductDetailClient({
                 </div>
               ) : (
                 <div className="space-y-3.5">
-                  {reviews.map((review) => {
+                  {reviewsPagination.pageItems.map((review) => {
                     const heightLabel = formatHeightMeters(
                       review.reviewerHeightCm,
                     );
@@ -1937,6 +2409,28 @@ export function ProductDetailClient({
                           {review.comment}
                         </p>
 
+                        {Array.isArray(review.photoUrls) &&
+                        review.photoUrls.length > 0 ? (
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {review.photoUrls.map((photoUrl, pIdx) => (
+                              <a
+                                key={`${review.id}-photo-${pIdx}`}
+                                href={photoUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="block h-16 w-16 overflow-hidden rounded-xl border border-[#B08A4A]/35 bg-white"
+                              >
+                                <img
+                                  src={photoUrl}
+                                  alt={`Ảnh thực tế đánh giá ${pIdx + 1}`}
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
+                              </a>
+                            ))}
+                          </div>
+                        ) : null}
+
                         <p className="mt-2 text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
                           Đã xác thực đơn hàng ·{' '}
                           {formatReviewDate(review.createdAt)}
@@ -1944,12 +2438,308 @@ export function ProductDetailClient({
                       </article>
                     );
                   })}
+                  <PaginationBar
+                    page={reviewsPagination.page}
+                    totalPages={reviewsPagination.totalPages}
+                    totalItems={reviewsPagination.totalItems}
+                    pageSize={reviewsPagination.pageSize}
+                    pageSizeOptions={[5, 10, 20]}
+                    itemLabel="đánh giá"
+                    scrollTargetRef={reviewsSectionRef}
+                    ariaLabel="Phân trang đánh giá sản phẩm"
+                    testId="pdp-reviews-pagination"
+                    onPageChange={reviewsPagination.setPage}
+                    onPageSizeChange={reviewsPagination.setPageSize}
+                  />
                 </div>
               )}
             </div>
           </div>
         </section>
+
+        {/* Tuyển chọn cá nhân hóa đa tín hiệu (GET /bff/v1/storefront/recommendations/personalized) */}
+        <PersonalizedRecommendationsShelf
+          surface="pdp"
+          excludeProductId={product.id}
+          excludeProductSlugs={[product.slug]}
+          preferredSizeOverride={
+            sizeResult?.recommendedSize ?? savedBodyProfile?.recommendedSize ?? null
+          }
+          limit={4}
+          catalogProducts={similarProducts}
+        />
+
+        {/* Sản phẩm tương tự (GET /bff/v1/storefront/products/:slug/similar) */}
+        {similarProducts.length > 0 ? (
+          <section
+            ref={similarSectionRef}
+            data-testid="pdp-similar-products"
+            className="mt-14 scroll-mt-28 border-t border-[#B08A4A]/20 pt-10"
+          >
+            <div className="flex items-end justify-between gap-3">
+              <div>
+                <p className="atelier-eyebrow text-[#8A672C]">Gợi ý đồng điệu</p>
+                <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410]">
+                  Sản phẩm tương tự
+                </h2>
+              </div>
+              <Link
+                href={`/bo-suu-tap/${encodeURIComponent(product.categorySlug)}`}
+                className="text-xs font-medium text-[#8A672C] underline underline-offset-4 hover:text-[#1C1410]"
+              >
+                Xem thêm {product.categoryName} →
+              </Link>
+            </div>
+
+            <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              {similarPagination.pageItems.map((sim) => {
+                const { lookbookUrl: simImg } = getPrimaryVariantImage(sim, 0);
+                return (
+                  <article
+                    key={sim.id}
+                    className="group flex flex-col rounded-3xl border border-[#B08A4A]/25 bg-[#FBF7EF] p-3 transition-all hover:border-[#8A672C] hover:shadow-md"
+                  >
+                    <div className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[#F4EBDA]">
+                      <Link
+                        href={`/san-pham/${encodeURIComponent(sim.slug)}`}
+                        className="block h-full w-full"
+                      >
+                        <img
+                          src={simImg}
+                          alt={sim.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+                        />
+                      </Link>
+                      <div className="absolute top-2.5 right-2.5 z-10">
+                        <WishlistButton
+                          productId={sim.id}
+                          productName={sim.name}
+                          priceVnd={sim.minPriceVnd}
+                        />
+                      </div>
+                    </div>
+                    <div className="mt-3 px-1">
+                      <p className="text-[10px] uppercase tracking-[0.16em] text-[#8A672C]">
+                        {sim.categoryName}
+                      </p>
+                      <Link
+                        href={`/san-pham/${encodeURIComponent(sim.slug)}`}
+                        className="font-editorial mt-0.5 block text-xl leading-snug text-[#1C1410] hover:text-[#8A672C]"
+                      >
+                        {sim.name}
+                      </Link>
+                      <p className="mt-1 font-editorial text-lg text-[#8A672C]">
+                        {FORMAT_VND(sim.minPriceVnd)}
+                      </p>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+            <PaginationBar
+              page={similarPagination.page}
+              totalPages={similarPagination.totalPages}
+              totalItems={similarPagination.totalItems}
+              pageSize={similarPagination.pageSize}
+              pageSizeOptions={[4, 8, 12]}
+              itemLabel="sản phẩm tương tự"
+              scrollTargetRef={similarSectionRef}
+              ariaLabel="Phân trang sản phẩm tương tự"
+              onPageChange={similarPagination.setPage}
+              onPageSizeChange={similarPagination.setPageSize}
+            />
+          </section>
+        ) : null}
+
+        {/* Đã xem gần đây (localStorage synced) */}
+        {recentlyViewed.length > 0 ? (
+          <section
+            ref={recentlyViewedSectionRef}
+            data-testid="pdp-recently-viewed"
+            className="mt-12 scroll-mt-28 border-t border-[#B08A4A]/20 pt-10"
+          >
+            <div>
+              <p className="atelier-eyebrow text-[#8A672C]">Lịch sử khám phá</p>
+              <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410]">
+                Đã xem gần đây
+              </h2>
+            </div>
+
+            <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              {recentlyViewedPagination.pageItems.map((item) => (
+                <article
+                  key={item.slug}
+                  className="group flex flex-col rounded-3xl border border-[#B08A4A]/20 bg-white p-3 transition-all hover:border-[#8A672C]"
+                >
+                  <Link
+                    href={`/san-pham/${encodeURIComponent(item.slug)}`}
+                    className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[#F4EBDA]"
+                  >
+                    <img
+                      src={item.imageUrl}
+                      alt={item.name}
+                      loading="lazy"
+                      className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+                    />
+                  </Link>
+                  <div className="mt-3 px-1">
+                    <p className="text-[10px] uppercase tracking-[0.16em] text-[#8A672C]">
+                      {item.categoryName}
+                    </p>
+                    <Link
+                      href={`/san-pham/${encodeURIComponent(item.slug)}`}
+                      className="font-editorial mt-0.5 block text-lg leading-snug text-[#1C1410] hover:text-[#8A672C]"
+                    >
+                      {item.name}
+                    </Link>
+                    <p className="mt-1 font-editorial text-base text-[#8A672C]">
+                      {FORMAT_VND(item.minPriceVnd)}
+                    </p>
+                  </div>
+                </article>
+              ))}
+            </div>
+            <PaginationBar
+              page={recentlyViewedPagination.page}
+              totalPages={recentlyViewedPagination.totalPages}
+              totalItems={recentlyViewedPagination.totalItems}
+              pageSize={recentlyViewedPagination.pageSize}
+              pageSizeOptions={[4, 8]}
+              itemLabel="thiết kế đã xem"
+              scrollTargetRef={recentlyViewedSectionRef}
+              ariaLabel="Phân trang thiết kế đã xem gần đây"
+              onPageChange={recentlyViewedPagination.setPage}
+              onPageSizeChange={recentlyViewedPagination.setPageSize}
+            />
+          </section>
+        ) : null}
       </div>
+
+      {/* Back-in-Stock Alert Modal */}
+      {bisModalOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bisModalTitle"
+          data-testid="pdp-back-in-stock-modal"
+          onClick={() => setBisModalOpen(false)}
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-[#140E0A]/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-[28px] border border-[#B08A4A]/45 bg-[#FBF7EF] p-6 text-[#2B2019] shadow-2xl sm:p-7"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
+              <div>
+                <p className="atelier-eyebrow text-[#8A672C]">
+                  Thông báo khi có hàng lại
+                </p>
+                <h2
+                  id="bisModalTitle"
+                  className="font-editorial mt-1 text-3xl font-light text-[#1C1410]"
+                >
+                  Báo tôi khi có hàng lại
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBisModalOpen(false)}
+                aria-label="Đóng cửa sổ thông báo có hàng"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-[#8A672C]/35 text-lg text-[#8A672C]"
+              >
+                ×
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitBackInStock} className="mt-5 space-y-4">
+              <div className="rounded-2xl border border-[#B08A4A]/25 bg-white p-3.5 text-xs">
+                <p className="font-medium text-[#1C1410]">{product.name}</p>
+                <p className="mt-0.5 text-[#7A6A5B]">
+                  Màu {activeVariant?.colorName}
+                </p>
+                {outOfStockSkus.length > 0 ? (
+                  <label className="mt-2.5 block">
+                    <span className="text-[11px] uppercase tracking-[0.14em] text-[#8A672C]">
+                      Chọn size cần báo
+                    </span>
+                    <select
+                      value={bisSkuId}
+                      onChange={(e) => setBisSkuId(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF] px-3 py-2 text-xs text-[#1C1410]"
+                    >
+                      {outOfStockSkus.map((sku) => (
+                        <option key={sku.id} value={sku.id}>
+                          Size {sku.sizeCode} ({sku.skuCode})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+              </div>
+
+              <label className="block text-xs">
+                <span className="text-[#5C4B41]">Email nhận thông báo *</span>
+                <input
+                  type="email"
+                  required
+                  value={bisEmail}
+                  onChange={(e) => setBisEmail(e.target.value)}
+                  placeholder="ten@gmail.com"
+                  data-testid="bis-email-input"
+                  className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3.5 py-2.5 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                />
+              </label>
+
+              <label className="block text-xs">
+                <span className="text-[#5C4B41]">
+                  Số điện thoại nhận Zalo ZNS (tùy chọn)
+                </span>
+                <input
+                  type="tel"
+                  value={bisPhone}
+                  onChange={(e) => setBisPhone(e.target.value)}
+                  placeholder="0901234567"
+                  data-testid="bis-phone-input"
+                  className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3.5 py-2.5 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                />
+              </label>
+
+              {bisFeedback ? (
+                <p
+                  role="status"
+                  data-testid="bis-feedback"
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                    bisFeedback.kind === 'success'
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                      : 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]'
+                  }`}
+                >
+                  {bisFeedback.text}
+                </p>
+              ) : null}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setBisModalOpen(false)}
+                  className="rounded-full border border-[#8A672C]/40 px-4 py-2 text-xs uppercase tracking-[0.14em] text-[#5C431C]"
+                >
+                  Đóng
+                </button>
+                <button
+                  type="submit"
+                  disabled={bisSubmitting}
+                  data-testid="bis-submit-btn"
+                  className="rounded-full bg-[#1C1410] px-5 py-2 text-xs font-medium uppercase tracking-[0.16em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+                >
+                  {bisSubmitting ? 'Đang đăng ký...' : 'Đăng ký nhận báo'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
 
       {/* Fullscreen Lightbox Zoom Modal */}
       {zoomOpen ? (

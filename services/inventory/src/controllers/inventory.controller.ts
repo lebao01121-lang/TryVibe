@@ -19,11 +19,18 @@ import {
   createApiResponse,
   ErrorCode,
   InventoryLedgerReason,
+  InventoryValuationsQuerySchema,
+  OutboundShipRequestSchema,
   ReserveStockRequestSchema,
+  RmaRestockRequestSchema,
+  StockCardQuerySchema,
   WarehouseTypeSchema,
   type ApiResponse,
   type BatchAvailabilityResponse,
+  type InventoryValuationsResponseDto,
+  type OutboundShipResponse,
   type ReserveStockResponse,
+  type StockCardResponseDto,
   type StockReservationAdminDto,
 } from '@atelier/contracts';
 import {
@@ -60,9 +67,20 @@ const OptionalReleaseBodySchema = z
   .object({
     reservationId: z.string().min(1).optional(),
     referenceId: z.string().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).max(160).optional(),
     reason: z
       .enum([InventoryLedgerReason.RELEASE_EXPIRED, InventoryLedgerReason.CANCEL_RELEASE])
       .default(InventoryLedgerReason.CANCEL_RELEASE),
+    items: z
+      .array(
+        z.object({
+          skuId: z.string().trim().min(1),
+          qty: z.number().int().positive(),
+          warehouseCode: z.string().trim().min(1).optional(),
+        }),
+      )
+      .min(1)
+      .optional(),
   })
   .optional();
 
@@ -96,15 +114,6 @@ const SyncCatalogSkusSchema = z.object({
       }),
     )
     .max(1000),
-});
-
-const RmaRestockSchema = z.object({
-  skuId: z.string().trim().min(1),
-  qty: z.number().int().positive().default(1),
-  restockable: z.boolean().default(true),
-  warehouseCode: z.string().trim().min(1).optional(),
-  referenceId: z.string().trim().min(1).optional(),
-  note: z.string().max(400).optional(),
 });
 
 const AdjustmentBodySchema = z
@@ -402,6 +411,23 @@ export class InventoryApiController {
     });
   }
 
+  @Post('internal/outbound-ship')
+  @HttpCode(HttpStatus.OK)
+  async outboundShipAlias(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<OutboundShipResponse>> {
+    this.assertInternalSecret(req);
+    const input = parseWithZod(OutboundShipRequestSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const traceparent = getTraceparentFromRequest(req);
+    const data = await this.inventoryService.outboundShip(input, { correlationId, traceparent });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
   @Post('rma-restock')
   @HttpCode(HttpStatus.OK)
   async rmaRestock(
@@ -409,7 +435,7 @@ export class InventoryApiController {
     @Req() req: Request,
   ): Promise<ApiResponse<RmaRestockResult>> {
     this.assertInternalSecret(req);
-    const input = parseWithZod(RmaRestockSchema, body);
+    const input = parseWithZod(RmaRestockRequestSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
     const traceparent = getTraceparentFromRequest(req);
     const data = await this.inventoryService.rmaRestock(input, correlationId, traceparent);
@@ -629,6 +655,75 @@ export class InventoryApiController {
     });
   }
 
+  @Get('stock-card/:skuId')
+  async getStockCard(
+    @Param('skuId') skuId: string,
+    @Query('warehouseId') warehouseId: string | undefined,
+    @Query('warehouseCode') warehouseCode: string | undefined,
+    @Query('dateFrom') dateFrom: string | undefined,
+    @Query('dateTo') dateTo: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<StockCardResponseDto>> {
+    const query = parseWithZod(StockCardQuerySchema, {
+      ...(warehouseId ? { warehouseId } : {}),
+      ...(warehouseCode ? { warehouseCode } : {}),
+      ...(dateFrom ? { dateFrom } : {}),
+      ...(dateTo ? { dateTo } : {}),
+    });
+    const data = await this.inventoryService.getStockCard(skuId, query);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('admin/stock-card/:skuId')
+  async getAdminStockCard(
+    @Param('skuId') skuId: string,
+    @Query('warehouseId') warehouseId: string | undefined,
+    @Query('warehouseCode') warehouseCode: string | undefined,
+    @Query('dateFrom') dateFrom: string | undefined,
+    @Query('dateTo') dateTo: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<StockCardResponseDto>> {
+    return this.getStockCard(skuId, warehouseId, warehouseCode, dateFrom, dateTo, req);
+  }
+
+  @Get('valuations')
+  async getValuations(
+    @Query('warehouseId') warehouseId: string | undefined,
+    @Query('warehouseCode') warehouseCode: string | undefined,
+    @Query('skuId') skuId: string | undefined,
+    @Query('search') search: string | undefined,
+    @Query('q') q: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<InventoryValuationsResponseDto>> {
+    const query = parseWithZod(InventoryValuationsQuerySchema, {
+      ...(warehouseId ? { warehouseId } : {}),
+      ...(warehouseCode ? { warehouseCode } : {}),
+      ...(skuId ? { skuId } : {}),
+      ...(search ? { search } : {}),
+      ...(q ? { q } : {}),
+    });
+    const data = await this.inventoryService.getValuations(query);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('admin/valuations')
+  async getAdminValuations(
+    @Query('warehouseId') warehouseId: string | undefined,
+    @Query('warehouseCode') warehouseCode: string | undefined,
+    @Query('skuId') skuId: string | undefined,
+    @Query('search') search: string | undefined,
+    @Query('q') q: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<InventoryValuationsResponseDto>> {
+    return this.getValuations(warehouseId, warehouseCode, skuId, search, q, req);
+  }
+
   @Get('admin/ledger')
   async listAdminLedger(
     @Query('sku') sku: string | undefined,
@@ -653,6 +748,61 @@ export class InventoryApiController {
     });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+}
+
+@Controller('v1/internal/inventory')
+export class InventoryInternalController {
+  constructor(
+    @Inject(INVENTORY_CONFIG_TOKEN) private readonly config: InventoryConfig,
+    private readonly inventoryService: InventoryService,
+  ) {}
+
+  private assertInternalSecret(req: Request): void {
+    const raw = req.headers['x-internal-secret'];
+    const candidate = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+    const expected = this.config.internalServiceSecret;
+    if (!candidate || !expected || !timingSafeSecretEquals(candidate, expected)) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
+      );
+    }
+  }
+
+  @Post('outbound-ship')
+  @HttpCode(HttpStatus.OK)
+  async outboundShip(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<OutboundShipResponse>> {
+    this.assertInternalSecret(req);
+    const input = parseWithZod(OutboundShipRequestSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const traceparent = getTraceparentFromRequest(req);
+    const data = await this.inventoryService.outboundShip(input, { correlationId, traceparent });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('rma-restock')
+  @HttpCode(HttpStatus.OK)
+  async rmaRestock(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<RmaRestockResult>> {
+    this.assertInternalSecret(req);
+    const input = parseWithZod(RmaRestockRequestSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const traceparent = getTraceparentFromRequest(req);
+    const data = await this.inventoryService.rmaRestock(input, correlationId, traceparent);
+    return createApiResponse(data, {
+      correlationId,
       service: SERVICE_NAME,
     });
   }

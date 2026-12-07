@@ -588,3 +588,62 @@ class TestStage2AMotionReelEngineAndEndpoint:
             with Image.open(io.BytesIO(decoded_webp)) as anim_img:
                 assert anim_img.format == "WEBP"
                 assert anim_img.n_frames == 18
+
+    def test_depth_dynamic_multiple_of_14_and_fp16_casting_plus_upscaler_nan_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        # 1) Dynamic Depth-Anything-V2 aspect-preserving multiple-of-14 sizing
+        h_dyn, w_dyn = MotionReelEngine._resolve_dynamic_depth_hw(768, 576, max_side=518, multiple_of=14)
+        assert (h_dyn, w_dyn) == (518, 392)
+        assert h_dyn % 14 == 0 and w_dyn % 14 == 0
+
+        # 2) FP16 dynamic Depth session dispatches float16 tensor and returns valid normalized map
+        fake_depth = tmp_path / "depth_fp16.onnx"
+        fake_depth.write_bytes(b"mock-depth-fp16")
+        portrait_rgb = _make_portrait_rgb(width=288, height=384)
+        seen_dtypes: list[np.dtype] = []
+        seen_shapes: list[tuple[int, ...]] = []
+
+        class _FakeFp16DepthSession:
+            def run(self, _outputs: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+                inp = next(iter(feed.values()))
+                seen_dtypes.append(inp.dtype)
+                seen_shapes.append(tuple(inp.shape))
+                _, _, ih, iw = inp.shape
+                grad = np.linspace(0.2, 4.2, ih, dtype=np.float32)[:, None]
+                return [np.broadcast_to(grad, (1, ih, iw)).astype(np.float16)]
+
+        mask_gen = OfflineAgnosticMaskGenerator(segformer_onnx_path=None)
+        engine = MotionReelEngine(mask_generator=mask_gen, depth_onnx_path=fake_depth)
+        with patch.object(engine, "_ensure_depth_ort_session", return_value=_FakeFp16DepthSession()):
+            engine._depth_input_name = "pixel_values"
+            engine._depth_input_hw = (518, 518)
+            engine._depth_input_dynamic = True
+            engine._depth_input_dtype = np.float16
+            sil, _, face_lock, _ = engine.extract_motion_masks(portrait_rgb, "upper")
+            dmap, backend = engine.estimate_depth_map(portrait_rgb, sil, face_lock)
+
+        assert backend == "depth_anything_v2_onnx"
+        assert seen_dtypes == [np.dtype(np.float16)]
+        assert seen_shapes == [(1, 3, 518, 392)]
+        assert dmap.shape == (384, 288)
+        assert bool(np.isfinite(dmap).all())
+
+        # 3) Upscaler guards against non-finite ONNX outputs by falling back cleanly to LANCZOS
+        src_img = Image.fromarray(_make_portrait_rgb(128, 160), mode="RGB")
+        fake_up = tmp_path / "nan_span.onnx"
+        fake_up.write_bytes(b"mock-nan-span")
+
+        class _FakeNanUpscaler:
+            def run(self, _outputs: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+                inp = next(iter(feed.values()))
+                out = np.full((1, 3, inp.shape[2] * 2, inp.shape[3] * 2), np.nan, dtype=np.float32)
+                return [out]
+
+        with patch(
+            "app.catvton_engine._get_upscaler_ort_session",
+            return_value=(_FakeNanUpscaler(), "image"),
+        ):
+            recovered = _upscale_with_optional_onnx(src_img, (256, 320), fake_up, tile_size=128)
+        assert recovered.size == (256, 320)
+        assert np.asarray(recovered, dtype=np.uint8).mean() > 50.0

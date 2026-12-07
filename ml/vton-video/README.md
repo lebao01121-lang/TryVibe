@@ -23,10 +23,13 @@ Gói triển khai **1-Click Zero-Cost Cloud GPU Video Worker (`:4029`)** thế h
 3. **Sắc Nét 4 Bước Với `LCM-LoRA` + Chống Nhấp Nháy `Motion-Adaptive Temporal EMA`**:
    - Tích hợp `latent-consistency/lcm-lora-sdv1-5` với `LCMScheduler` (`4 steps`, `guidance_scale = 1.3`, hoặc fast-path `CFG=1.0` khi `<= 1.05`) tái tạo sắc nét đường ve áo, hàng cúc và thớ vải (tự động fallback về `DPMSolverMultistepScheduler` nếu chạy offline chưa tải LoRA).
    - **Temporal EMA thích ứng chuyển động**: Hòa trộn `~0.18` khung hình tổng hợp liền trước tại các điểm ảnh ít chuyển động (`|frame_t - frame_{t-1}| < 14`) để triệt tiêu hoàn toàn hiện tượng rung nhiễu khuếch tán khi đứng yên, đồng thời giữ `1.0` khung hình mới tại vùng đang chuyển động (không bóng ma!).
-4. **Telemetry Chi Tiết Trên `GET /health` & Kết Nối Nóng Không Cần Khởi Động Lại `./run`**:
-   - Endpoint `/health` báo cáo trực tiếp `gpuCount`, `dualGpuActive`, `occlusionMaskReady`, `lcmLoraLoaded` bên cạnh `gpuName`, `vramTotalGb`, `frameTunnelReady`.
+4. **Stage 2B Cloud Neural I2V Catwalk (`0đ` · `POST /v1/video-vton/animate-still`) & Tự Động Nạp TryVibe LoRA (`tryvibe_catvton_lora.safetensors`)**:
+   - **Auto-Discovery TryVibe LoRA**: Khi đính kèm Dataset chứa `tryvibe_catvton_lora.safetensors` vào `/kaggle/input/**` (hoặc đặt biến môi trường `VIDEO_VTON_LORA_PATH`), worker `:4029` tự động hòa trộn trọng số LoRA độc quyền TryVibe lên CatVTON UNet (tương thích song song với `LCM-LoRA`, fallback an toàn nếu chưa đính kèm) và báo cáo `tryvibeLoraLoaded: true` trên `GET /health`.
+   - **Stage 2B Cloud Neural I2V Catwalk**: Bật `ENABLE_CLOUD_I2V_CATWALK = True` trong Cell 3 của Kaggle Notebook để tải `SVD-XT FP16` (`stabilityai/stable-video-diffusion-img2vid-xt-1-1`, CPU offload, yêu cầu `>= 14 GB` VRAM -> chạy mượt trên Kaggle `T4 x2` / Modal L4) vào `/tmp/tryvibe-models/svd-xt` (**`0 byte`** chạm `/kaggle/working`). Endpoint `POST /v1/video-vton/animate-still` chạy chung trên **cùng 1 đường hầm HTTPS `cloudflared`**, tạo video catwalk AI MP4/WebP thật 100% trong RAM (`io.BytesIO`, zeroize trong `finally:`) và tự động mở chip tùy chọn **"🎬 Video AI Thật (Cloud 0đ)"** trên Storefront khi `cloudI2vReady: true` (giữ **2.5D Offline 0₫** làm chế độ mặc định tức thì!).
+5. **Telemetry Chi Tiết Trên `GET /health` & Kết Nối Nóng Không Cần Khởi Động Lại `./run`**:
+   - Endpoint `/health` báo cáo trực tiếp `gpuCount`, `dualGpuActive`, `occlusionMaskReady`, `lcmLoraLoaded`, `tryvibeLoraLoaded`, `cloudI2vReady` bên cạnh `gpuName`, `vramTotalGb`, `frameTunnelReady`.
    - Hỗ trợ **1-Click Copy & Paste khối `.env` trực tiếp vào Admin Portal (`:3001` → `AI Ops & Health`)** để áp dụng nóng ngay lập tức mà **không cần tắt/bật lại `./run`**.
-5. **Cam Kết Bảo Mật Zero-Trust & Zero-PII (`0 byte` lưu ổ đĩa)**:
+6. **Cam Kết Bảo Mật Zero-Trust & Zero-PII (`0 byte` lưu ổ đĩa)**:
    - Xác thực khóa bí mật `X-TryOn-Worker-Secret` hằng thời gian (`hmac.compare_digest`, fail-closed).
    - Cầu dao ngắt phiên cứng **40 giây** (`TRYON_STREAM_MAX_SECONDS=40`) tự động đóng phiên và ghi đè `0x00` (`zeroize_buffer` + `.zero_()`) lên toàn bộ bộ đệm khung hình, latent cả 2 GPU và bộ đệm Temporal EMA trong RAM. Tuyệt đối **0 byte** chạm `/kaggle/working`.
 

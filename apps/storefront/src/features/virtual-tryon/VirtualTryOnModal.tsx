@@ -127,6 +127,7 @@ import {
   isNetworkUnreachableError,
   markTryOnBffReachability,
   resolveProviderBadge,
+  type StorefrontTryOnCapabilities,
   type TryOnBffReachability,
 } from './vton/tryOnSynthesisClient';
 import type {
@@ -1458,7 +1459,9 @@ export function VirtualTryOnModal({
 
   // Live Zero-Trust Generative VTON Capabilities (`GET /bff/v1/storefront/tryon/capabilities`)
   const [capabilities, setCapabilities] =
-    useState<TryOnCapabilitiesDTO | null>(() => getCachedTryOnCapabilities());
+    useState<StorefrontTryOnCapabilities | null>(() =>
+      getCachedTryOnCapabilities(),
+    );
   const [bffReachability, setBffReachability] =
     useState<TryOnBffReachability>(() => getTryOnBffReachability());
 
@@ -1543,9 +1546,12 @@ export function VirtualTryOnModal({
   const [stylistVisionOpen, setStylistVisionOpen] = useState(false);
   const stylistVisionAbortRef = useRef<AbortController | null>(null);
 
-  // Stage 2A 100% Offline 0-VND 2.5D Lookbook Motion Reel State (Zero-PII RAM-only)
+  // Stage 2A Offline 2.5D & Stage 2B Cloud Neural I2V Motion State (Zero-PII RAM-only)
   const [motionPreset, setMotionPreset] =
     useState<MotionReelPreset>('editorial_sway');
+  const [motionEngineMode, setMotionEngineMode] = useState<
+    'offline_2_5d' | 'cloud_i2v'
+  >('offline_2_5d');
   const [motionReel, setMotionReel] = useState<MotionReelResponse | null>(null);
   const [motionReelLoading, setMotionReelLoading] = useState(false);
   const [motionReelError, setMotionReelError] = useState<string | null>(null);
@@ -4107,10 +4113,21 @@ export function VirtualTryOnModal({
     serverPortrait?.sha256Hash,
   ]);
 
+  const cloudI2vReady = Boolean(capabilities?.cloudI2vReady);
+  const activeMotionEngineMode: 'offline_2_5d' | 'cloud_i2v' = cloudI2vReady
+    ? motionEngineMode
+    : 'offline_2_5d';
+
   const handleGenerateMotionReel = useCallback(
-    async (presetOverride?: MotionReelPreset) => {
+    async (
+      presetOverride?: MotionReelPreset,
+      modeOverride?: 'offline_2_5d' | 'cloud_i2v',
+    ) => {
       if (!hasValidAiResult || !resolvedAfterUrl) return;
       const targetPreset = presetOverride ?? motionPreset;
+      const targetMode = modeOverride ?? activeMotionEngineMode;
+      const isCloudI2v = targetMode === 'cloud_i2v';
+
       if (motionReelAbortRef.current) {
         motionReelAbortRef.current.abort();
       }
@@ -4118,6 +4135,14 @@ export function VirtualTryOnModal({
       motionReelAbortRef.current = controller;
       setMotionReelLoading(true);
       setMotionReelError(null);
+
+      const motionPromptByPreset: Record<MotionReelPreset, string> = {
+        editorial_sway: 'subtle runway turn and natural fabric sway',
+        runway_zoom:
+          'slow haute couture catwalk step forward with natural cloth drape',
+        gentle_breeze:
+          'gentle studio breeze rippling fabric naturally while standing poised',
+      };
 
       try {
         const clothType = resolveMotionReelClothType(
@@ -4129,8 +4154,12 @@ export function VirtualTryOnModal({
           clothType,
           preset: targetPreset,
           durationSeconds: 3.0,
-          fps: 18,
-          outputFormat: 'webp',
+          fps: isCloudI2v ? 12 : 18,
+          outputFormat: isCloudI2v ? 'mp4' : 'webp',
+          mode: targetMode,
+          ...(isCloudI2v
+            ? { motionPrompt: motionPromptByPreset[targetPreset] }
+            : {}),
           headers: getGuestHeader(),
           signal: controller.signal,
         });
@@ -4138,7 +4167,9 @@ export function VirtualTryOnModal({
         setMotionReel(result);
         setMotionViewMode('motion');
         showAtelierToast(
-          'Đã tạo Ảnh Động 2.5D Lookbook offline (0₫ · chỉ giữ tạm trên RAM).',
+          result.contentType.startsWith('video/') || result.mode === 'cloud_i2v'
+            ? 'Đã tạo Video AI Thật trên Cloud GPU (0₫ · chỉ giữ tạm trên RAM).'
+            : 'Đã tạo Ảnh Động 2.5D Lookbook offline (0₫ · chỉ giữ tạm trên RAM).',
           'gold',
         );
       } catch (err) {
@@ -4146,7 +4177,9 @@ export function VirtualTryOnModal({
         const message =
           err instanceof TryOnSynthesisError || err instanceof Error
             ? err.message
-            : 'Dịch vụ tạo Ảnh Động 2.5D offline hiện tạm bận. Ảnh thử đồ tĩnh HD của bạn vẫn được giữ nguyên.';
+            : isCloudI2v
+              ? 'Cloud GPU tạo Video AI Thật tạm thời chưa sẵn sàng. Bạn có thể dùng chế độ 2.5D Offline (0₫) ngay bên cạnh.'
+              : 'Dịch vụ tạo Ảnh Động 2.5D offline hiện tạm bận. Ảnh thử đồ tĩnh HD của bạn vẫn được giữ nguyên.';
         setMotionReelError(message);
       } finally {
         if (motionReelAbortRef.current === controller) {
@@ -4159,6 +4192,7 @@ export function VirtualTryOnModal({
     },
     [
       activeGarmentSpecs,
+      activeMotionEngineMode,
       focusedSpec,
       hasValidAiResult,
       motionPreset,
@@ -4170,11 +4204,18 @@ export function VirtualTryOnModal({
     if (!motionReel?.motionDataUrl || typeof document === 'undefined') {
       return;
     }
+    const isVideo =
+      motionReel.contentType.startsWith('video/') ||
+      motionReel.format === 'mp4';
+    const downloadFileName = isVideo
+      ? `tryvibe-catwalk-ai-${motionReel.preset}.mp4`
+      : `tryvibe-lookbook-2.5d-${motionReel.preset}.webp`;
+
     const bytes = dataUrlToUint8Array(motionReel.motionDataUrl);
     if (!bytes || bytes.byteLength === 0) {
       const fallbackAnchor = document.createElement('a');
       fallbackAnchor.href = motionReel.motionDataUrl;
-      fallbackAnchor.download = `tryvibe-lookbook-2.5d-${motionReel.preset}.webp`;
+      fallbackAnchor.download = downloadFileName;
       document.body.appendChild(fallbackAnchor);
       fallbackAnchor.click();
       document.body.removeChild(fallbackAnchor);
@@ -4183,12 +4224,12 @@ export function VirtualTryOnModal({
     const blobBuffer = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(blobBuffer).set(bytes);
     const blob = new Blob([blobBuffer], {
-      type: motionReel.contentType || 'image/webp',
+      type: motionReel.contentType || (isVideo ? 'video/mp4' : 'image/webp'),
     });
     const blobUrl = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = blobUrl;
-    anchor.download = `tryvibe-lookbook-2.5d-${motionReel.preset}.webp`;
+    anchor.download = downloadFileName;
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
@@ -4969,31 +5010,58 @@ export function VirtualTryOnModal({
     LIGHTING_PRESET_CSS_FILTER.atelier;
 
   const isViewingMotionReel = Boolean(motionReel && motionViewMode === 'motion');
+  const isMotionReelVideo = Boolean(
+    motionReel &&
+      (motionReel.contentType.startsWith('video/') ||
+        motionReel.format === 'mp4'),
+  );
+  const isMotionReelCloud = Boolean(
+    motionReel &&
+      (isMotionReelVideo || motionReel.mode === 'cloud_i2v'),
+  );
 
   const motionReelStageFrame = motionReel ? (
     <div
       data-testid="tryon-motion-reel-stage"
       className="relative flex aspect-[3/4] h-full max-h-full max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#EBCF8F]/60 bg-[#1C1410] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)]"
     >
-      <img
-        src={motionReel.motionDataUrl}
-        alt="Ảnh động 2.5D Lookbook TryVibe"
-        data-testid="tryon-motion-reel-img"
-        draggable={false}
-        style={{ filter: activeLightingFilter }}
-        className="block h-full w-full object-cover transition-[filter] duration-200 ease-out"
-      />
+      {isMotionReelVideo ? (
+        <video
+          autoPlay
+          loop
+          muted
+          playsInline
+          src={motionReel.motionDataUrl}
+          data-testid="tryon-motion-reel-video"
+          style={{ filter: activeLightingFilter }}
+          className="block h-full w-full object-cover transition-[filter] duration-200 ease-out"
+        />
+      ) : (
+        <img
+          src={motionReel.motionDataUrl}
+          alt="Ảnh động 2.5D Lookbook TryVibe"
+          data-testid="tryon-motion-reel-img"
+          draggable={false}
+          style={{ filter: activeLightingFilter }}
+          className="block h-full w-full object-cover transition-[filter] duration-200 ease-out"
+        />
+      )}
       <span
         data-testid="tryon-motion-reel-badge"
         className="pointer-events-none absolute top-3 left-3 z-20 inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/85 px-2.5 py-0.5 font-mono text-[9.5px] font-semibold tracking-[0.04em] whitespace-nowrap text-[#EBCF8F] shadow-md backdrop-blur-md"
       >
         <span aria-hidden="true">✦</span>
-        <span>2.5D OFFLINE · 0₫ · RAM ONLY</span>
+        <span>
+          {isMotionReelCloud
+            ? 'CLOUD AI VIDEO · 0₫ · RAM ONLY'
+            : '2.5D OFFLINE · 0₫ · RAM ONLY'}
+        </span>
       </span>
 
       <div className="absolute right-3 bottom-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
         <span className="rounded-full border border-[#B08A4A]/45 bg-[#1C1410]/82 px-2.5 py-1 font-mono text-[9.5px] whitespace-nowrap tabular-nums text-[#FBF7EF]/92 backdrop-blur-md">
-          {motionReel.fps} FPS · {motionReel.durationSeconds.toFixed(1)}s · WebP
+          {motionReel.fps} FPS · {motionReel.durationSeconds.toFixed(1)}s ·{' '}
+          {isMotionReelVideo ? 'MP4' : 'WebP'}
         </span>
         <button
           type="button"
@@ -5001,7 +5069,9 @@ export function VirtualTryOnModal({
           onClick={handleDownloadMotionReel}
           className="cursor-pointer rounded-full border border-[#EBCF8F]/75 bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3 py-1 text-[10.5px] font-semibold whitespace-nowrap text-[#1C1410] shadow-lg transition-all hover:brightness-105"
         >
-          ⬇ Tải Ảnh Động (.webp)
+          {isMotionReelVideo
+            ? '⬇ Tải Video AI (.mp4)'
+            : '⬇ Tải Ảnh Động (.webp)'}
         </button>
       </div>
     </div>
@@ -5043,12 +5113,16 @@ export function VirtualTryOnModal({
                   : 'text-[#FBF7EF]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]'
               }`}
             >
-              Ảnh Động 2.5D
+              {isMotionReelCloud ? 'Video AI Cloud' : 'Ảnh Động 2.5D'}
             </button>
           </div>
         ) : (
           <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium tracking-[0.04em] text-[#EBCF8F]">
-            <span>✨ Tạo Ảnh Động 2.5D (0đ)</span>
+            <span>
+              {activeMotionEngineMode === 'cloud_i2v'
+                ? '🎬 Video AI Thật (Cloud 0đ)'
+                : '✨ Tạo Ảnh Động 2.5D (0đ)'}
+            </span>
           </span>
         )}
 
@@ -5060,7 +5134,9 @@ export function VirtualTryOnModal({
               onClick={handleDownloadMotionReel}
               className="cursor-pointer rounded-full border border-[#B08A4A]/55 bg-[#241A14] px-2.5 py-1 text-[10px] font-medium whitespace-nowrap text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#2F221A]"
             >
-              Tải Ảnh Động (.webp)
+              {isMotionReelVideo
+                ? 'Tải Video AI (.mp4)'
+                : 'Tải Ảnh Động (.webp)'}
             </button>
           ) : null}
 
@@ -5077,18 +5153,72 @@ export function VirtualTryOnModal({
                   aria-hidden="true"
                   className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[#1C1410]/30 border-t-[#1C1410]"
                 />
-                <span>Đang tạo ảnh động 2.5D offline...</span>
+                <span>
+                  {activeMotionEngineMode === 'cloud_i2v'
+                    ? 'Đang tạo Video AI Cloud (0đ)...'
+                    : 'Đang tạo ảnh động 2.5D offline...'}
+                </span>
               </>
             ) : (
               <span>
-                {motionReel && motionReel.preset !== motionPreset
-                  ? '✨ Tạo Ảnh Động (mẫu mới)'
-                  : '✨ Tạo Ảnh Động'}
+                {activeMotionEngineMode === 'cloud_i2v'
+                  ? '🎬 Tạo Video AI (Cloud)'
+                  : motionReel && motionReel.preset !== motionPreset
+                    ? '✨ Tạo Ảnh Động (mẫu mới)'
+                    : '✨ Tạo Ảnh Động'}
               </span>
             )}
           </button>
         </div>
       </div>
+
+      {cloudI2vReady ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/18 pt-1.5">
+          <div
+            role="group"
+            aria-label="Chọn chế độ tạo chuyển động Offline 2.5D hoặc Cloud Video AI"
+            className="inline-flex max-w-full flex-wrap items-center gap-1"
+          >
+            <button
+              type="button"
+              data-testid="tryon-motion-mode-offline-btn"
+              aria-pressed={activeMotionEngineMode === 'offline_2_5d'}
+              disabled={motionReelLoading}
+              onClick={() => {
+                setMotionEngineMode('offline_2_5d');
+                setMotionReelError(null);
+              }}
+              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-all disabled:opacity-60 ${
+                activeMotionEngineMode === 'offline_2_5d'
+                  ? 'border-[#EBCF8F]/70 bg-[#2C2017] text-[#EBCF8F]'
+                  : 'border-[#B08A4A]/25 bg-[#120C09] text-[#FBF7EF]/70 hover:border-[#B08A4A]/55 hover:text-[#EBCF8F]'
+              }`}
+            >
+              2.5D Offline 0₫
+            </button>
+            <button
+              type="button"
+              data-testid="tryon-motion-mode-cloud-i2v-btn"
+              aria-pressed={activeMotionEngineMode === 'cloud_i2v'}
+              disabled={motionReelLoading}
+              onClick={() => {
+                setMotionEngineMode('cloud_i2v');
+                setMotionReelError(null);
+              }}
+              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-all disabled:opacity-60 ${
+                activeMotionEngineMode === 'cloud_i2v'
+                  ? 'border-[#EBCF8F]/85 bg-gradient-to-r from-[#B08A4A]/90 to-[#8A672C]/90 text-[#FBF7EF] shadow-xs'
+                  : 'border-[#B08A4A]/35 bg-[#120C09] text-[#EBD9B4]/85 hover:border-[#EBCF8F]/70 hover:text-[#EBCF8F]'
+              }`}
+            >
+              🎬 Video AI Thật (Cloud 0đ)
+            </button>
+          </div>
+          <span className="font-mono text-[9px] tracking-[0.04em] whitespace-nowrap text-emerald-300/85">
+            Cloud GPU I2V sẵn sàng
+          </span>
+        </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/18 pt-1.5">
         <div
@@ -5122,7 +5252,13 @@ export function VirtualTryOnModal({
         </div>
 
         <span className="font-mono text-[9px] tracking-[0.04em] whitespace-nowrap text-[#EBD9B4]/70">
-          {motionReel ? '2.5D OFFLINE · 0₫ · RAM ONLY' : 'Animated WebP · 0₫ · RAM Only'}
+          {motionReel
+            ? isMotionReelCloud
+              ? 'CLOUD AI VIDEO · 0₫ · RAM ONLY'
+              : '2.5D OFFLINE · 0₫ · RAM ONLY'
+            : activeMotionEngineMode === 'cloud_i2v'
+              ? 'Cloud I2V MP4 · 0₫ · RAM Only'
+              : 'Animated WebP · 0₫ · RAM Only'}
         </span>
       </div>
 

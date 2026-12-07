@@ -86,6 +86,7 @@ const TRYON_SYNTHESIZE_TIMEOUT_MS = 105_000;
 const TRYON_PARSE_MULTILAYER_TIMEOUT_MS = 25_000;
 const TRYON_GARMENT_SCAN_TIMEOUT_MS = 15_000;
 const TRYON_ANIMATE_STILL_TIMEOUT_MS = 45_000;
+const TRYON_ANIMATE_STILL_CLOUD_I2V_TIMEOUT_MS = 95_000;
 const TRYON_MULTI_LAYER_SCAN_TIMEOUT_MS = 25_000;
 const TRYON_VISION_INSPECT_TIMEOUT_MS = 22_000;
 const TRYON_GARMENT_SCAN_MAX_JSON_BYTES = 12 * 1024 * 1024;
@@ -150,12 +151,37 @@ function normalizeBffGarmentScanSlot(
 
 type TryOnMotionReelPreset = 'editorial_sway' | 'runway_zoom' | 'gentle_breeze';
 type TryOnMotionReelClothType = 'upper' | 'lower' | 'overall' | 'outerwear' | 'ao_dai';
+type TryOnMotionReelMode = 'offline_2_5d' | 'cloud_i2v' | 'auto';
 
 const TRYON_MOTION_REEL_PRESETS: ReadonlySet<TryOnMotionReelPreset> = new Set([
   'editorial_sway',
   'runway_zoom',
   'gentle_breeze',
 ]);
+
+const TRYON_MOTION_REEL_MODES: ReadonlySet<TryOnMotionReelMode> = new Set([
+  'offline_2_5d',
+  'cloud_i2v',
+  'auto',
+]);
+
+function normalizeBffMotionReelMode(
+  rawMode: unknown,
+): TryOnMotionReelMode | null | 'INVALID' {
+  if (rawMode === undefined || rawMode === null) {
+    return null;
+  }
+  if (typeof rawMode !== 'string') {
+    return 'INVALID';
+  }
+  const cleaned = rawMode.trim().toLowerCase().replace(/-/g, '_');
+  if (cleaned.length === 0) {
+    return null;
+  }
+  return TRYON_MOTION_REEL_MODES.has(cleaned as TryOnMotionReelMode)
+    ? (cleaned as TryOnMotionReelMode)
+    : 'INVALID';
+}
 
 function normalizeBffMotionReelPreset(
   rawPreset: unknown,
@@ -746,9 +772,16 @@ export class StorefrontCommerceTryOnController {
           : typeof upstreamRaw.offlineMotionReelReady === 'boolean'
             ? upstreamRaw.offlineMotionReelReady
             : Boolean(merged.localWorkerOnline && merged.weightsReady);
+      const cloudI2vReady =
+        typeof upstreamData.cloudI2vReady === 'boolean'
+          ? upstreamData.cloudI2vReady
+          : typeof upstreamRaw.cloudI2vReady === 'boolean'
+            ? upstreamRaw.cloudI2vReady
+            : false;
       const payloadWithMotion = {
         ...merged,
         offlineMotionReelReady,
+        cloudI2vReady,
       };
       res.status(200).json({
         ...payloadWithMotion,
@@ -767,6 +800,7 @@ export class StorefrontCommerceTryOnController {
     const fallback = {
       ...this.mergeBffLiveVideoCapabilities(this.buildUnconfiguredCapabilities()),
       offlineMotionReelReady: false,
+      cloudI2vReady: false,
     };
     res.status(200).json({
       ...fallback,
@@ -1488,6 +1522,54 @@ export class StorefrontCommerceTryOnController {
       return;
     }
 
+    const normalizedMode = normalizeBffMotionReelMode(rec?.mode);
+    if (normalizedMode === 'INVALID') {
+      res.status(400).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Invalid mode: expected offline_2_5d, cloud_i2v, or auto.',
+          { field: 'mode' },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+    const effectiveMode: TryOnMotionReelMode = normalizedMode ?? 'offline_2_5d';
+
+    const rawMotionPrompt =
+      rec && rec.motionPrompt !== undefined
+        ? rec.motionPrompt
+        : rec?.motion_prompt;
+    let motionPrompt: string | undefined;
+    if (rawMotionPrompt !== undefined && rawMotionPrompt !== null) {
+      if (typeof rawMotionPrompt !== 'string') {
+        res.status(400).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'Invalid motionPrompt: expected a string up to 240 characters.',
+            { field: 'motionPrompt' },
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      const trimmedPrompt = rawMotionPrompt.trim();
+      if (trimmedPrompt.length > 240) {
+        res.status(400).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'Invalid motionPrompt: maximum 240 characters allowed.',
+            { field: 'motionPrompt', maxLength: 240 },
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      if (trimmedPrompt.length > 0) {
+        motionPrompt = trimmedPrompt;
+      }
+    }
+
     const preset = normalizeBffMotionReelPreset(rec?.preset);
     if (preset === 'INVALID') {
       res.status(400).json(
@@ -1533,12 +1615,14 @@ export class StorefrontCommerceTryOnController {
     }
 
     const rawFps = rec?.fps;
-    const fps = rawFps === undefined || rawFps === null ? 18 : Number(rawFps);
-    if (!Number.isInteger(fps) || fps < 10 || fps > 24) {
+    const defaultFps = effectiveMode === 'cloud_i2v' ? 12 : 18;
+    const minFps = effectiveMode === 'offline_2_5d' ? 10 : 6;
+    const fps = rawFps === undefined || rawFps === null ? defaultFps : Number(rawFps);
+    if (!Number.isInteger(fps) || fps < minFps || fps > 24) {
       res.status(400).json(
         createApiErrorResponse(
           ErrorCode.VALIDATION_ERROR,
-          'Invalid fps: expected an integer between 10 and 24.',
+          `Invalid fps: expected an integer between ${minFps} and 24.`,
           { field: 'fps' },
           { correlationId, service: this.config.serviceName },
         ),
@@ -1548,17 +1632,24 @@ export class StorefrontCommerceTryOnController {
 
     const rawFormat =
       rec && rec.outputFormat !== undefined ? rec.outputFormat : rec?.output_format;
+    const defaultFormat = effectiveMode === 'cloud_i2v' ? 'mp4' : 'webp';
     const outputFormat =
       rawFormat === undefined || rawFormat === null
-        ? 'webp'
+        ? defaultFormat
         : typeof rawFormat === 'string'
-          ? rawFormat.trim().toLowerCase() || 'webp'
+          ? rawFormat.trim().toLowerCase() || defaultFormat
           : '';
-    if (outputFormat !== 'webp') {
+    const formatValid =
+      effectiveMode === 'offline_2_5d'
+        ? outputFormat === 'webp'
+        : outputFormat === 'mp4' || outputFormat === 'webp';
+    if (!formatValid) {
       res.status(400).json(
         createApiErrorResponse(
           ErrorCode.VALIDATION_ERROR,
-          'Invalid outputFormat: only webp is supported for offline 2.5D motion reels.',
+          effectiveMode === 'offline_2_5d'
+            ? 'Invalid outputFormat: only webp is supported for offline 2.5D motion reels.'
+            : 'Invalid outputFormat: expected mp4 or webp for Cloud Neural I2V.',
           { field: 'outputFormat' },
           { correlationId, service: this.config.serviceName },
         ),
@@ -1574,6 +1665,11 @@ export class StorefrontCommerceTryOnController {
         : {}),
     };
 
+    const timeoutMs =
+      effectiveMode === 'cloud_i2v' || effectiveMode === 'auto'
+        ? TRYON_ANIMATE_STILL_CLOUD_I2V_TIMEOUT_MS
+        : TRYON_ANIMATE_STILL_TIMEOUT_MS;
+
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.aiTryonServiceUrl}/v1/tryon/animate-still`,
@@ -1585,9 +1681,11 @@ export class StorefrontCommerceTryOnController {
         durationSeconds,
         fps,
         outputFormat,
+        ...(normalizedMode ? { mode: normalizedMode } : {}),
+        ...(motionPrompt ? { motionPrompt } : {}),
       },
       extraHeaders,
-      timeoutMs: TRYON_ANIMATE_STILL_TIMEOUT_MS,
+      timeoutMs,
     });
 
     if (this.isUpstreamUnreachable(upstream)) {

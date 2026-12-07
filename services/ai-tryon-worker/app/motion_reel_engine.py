@@ -298,6 +298,8 @@ class MotionReelEngine:
         self._depth_session: Any = None
         self._depth_input_name: str = ""
         self._depth_input_hw: tuple[int, int] = (518, 518)
+        self._depth_input_dynamic: bool = False
+        self._depth_input_dtype: Any = np.float32
 
     @property
     def depth_onnx_available(self) -> bool:
@@ -317,6 +319,8 @@ class MotionReelEngine:
             was_loaded = self._depth_session is not None
             self._depth_session = None
             self._depth_input_name = ""
+            self._depth_input_dynamic = False
+            self._depth_input_dtype = np.float32
         return was_loaded
 
     def _ensure_depth_ort_session(self) -> Any | None:
@@ -342,16 +346,26 @@ class MotionReelEngine:
                     return None
                 inp = inputs[0]
                 self._depth_input_name = str(inp.name)
+                self._depth_input_dtype = (
+                    np.float16 if "float16" in str(getattr(inp, "type", "")).lower() else np.float32
+                )
                 shape = inp.shape
                 if isinstance(shape, (list, tuple)) and len(shape) == 4:
-                    h_dim = int(shape[2]) if isinstance(shape[2], int) and shape[2] > 0 else 518
-                    w_dim = int(shape[3]) if isinstance(shape[3], int) and shape[3] > 0 else 518
+                    h_fixed = isinstance(shape[2], int) and shape[2] > 0
+                    w_fixed = isinstance(shape[3], int) and shape[3] > 0
+                    self._depth_input_dynamic = not (h_fixed and w_fixed)
+                    h_dim = int(shape[2]) if h_fixed else 518
+                    w_dim = int(shape[3]) if w_fixed else 518
                     self._depth_input_hw = (h_dim, w_dim)
+                else:
+                    self._depth_input_dynamic = False
                 self._depth_session = session
                 logger.info(
-                    "Loaded offline Depth-Anything-V2 ONNX from %s (input=%s).",
+                    "Loaded offline Depth-Anything-V2 ONNX from %s (input=%s, dynamic=%s, dtype=%s).",
                     self.depth_onnx_path,
                     self._depth_input_hw,
+                    self._depth_input_dynamic,
+                    np.dtype(self._depth_input_dtype).name,
                 )
                 return self._depth_session
             except Exception as exc:
@@ -466,6 +480,26 @@ class MotionReelEngine:
         person_sil = cv2.morphologyEx(person_sil, cv2.MORPH_CLOSE, close_k)
         return person_sil, garment_clean, lock_dilated, sway_weight
 
+    @staticmethod
+    def _resolve_dynamic_depth_hw(
+        src_h: int,
+        src_w: int,
+        *,
+        max_side: int = 518,
+        multiple_of: int = 14,
+    ) -> tuple[int, int]:
+        """
+        Match HuggingFace `DPTImageProcessor` for Depth-Anything-V2 (`keep_aspect_ratio=True`,
+        `ensure_multiple_of=14`, longest side capped at `max_side=518`), giving crisp aspect-true
+        depth separation and faster CPU inference than squashing portraits to 518x518.
+        """
+        scale = float(max_side) / float(max(1, src_h, src_w))
+        raw_h = max(float(multiple_of), float(src_h) * scale)
+        raw_w = max(float(multiple_of), float(src_w) * scale)
+        snap_h = max(multiple_of, int(round(raw_h / multiple_of)) * multiple_of)
+        snap_w = max(multiple_of, int(round(raw_w / multiple_of)) * multiple_of)
+        return min(max_side, snap_h), min(max_side, snap_w)
+
     def estimate_depth_map(
         self,
         rgb_u8: np.ndarray,
@@ -483,13 +517,20 @@ class MotionReelEngine:
         session = self._ensure_depth_ort_session()
         if session is not None:
             try:
-                in_h, in_w = self._depth_input_hw
-                resized = cv2.resize(rgb_u8, (in_w, in_h), interpolation=cv2.INTER_AREA)
+                if self._depth_input_dynamic:
+                    max_side = max(self._depth_input_hw)
+                    in_h, in_w = self._resolve_dynamic_depth_hw(h, w, max_side=max_side, multiple_of=14)
+                else:
+                    in_h, in_w = self._depth_input_hw
+                interp = cv2.INTER_AREA if (in_h < h or in_w < w) else cv2.INTER_CUBIC
+                resized = cv2.resize(rgb_u8, (in_w, in_h), interpolation=interp)
                 tensor = (resized.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
-                tensor = np.transpose(tensor, (2, 0, 1))[None, :, :, :].astype(np.float32, copy=False)
+                tensor = np.transpose(tensor, (2, 0, 1))[None, :, :, :].astype(
+                    self._depth_input_dtype, copy=False
+                )
                 raw = np.asarray(session.run(None, {self._depth_input_name: tensor})[0], dtype=np.float32)
                 depth_2d = np.squeeze(raw)
-                if depth_2d.ndim == 2 and depth_2d.size > 0:
+                if depth_2d.ndim == 2 and depth_2d.size > 0 and bool(np.isfinite(depth_2d).all()):
                     p2, p98 = float(np.percentile(depth_2d, 2)), float(np.percentile(depth_2d, 98))
                     denom = max(1e-5, p98 - p2)
                     norm = np.clip((depth_2d - p2) / denom, 0.0, 1.0).astype(np.float32)

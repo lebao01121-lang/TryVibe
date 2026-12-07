@@ -65,6 +65,7 @@ from app.providers.remote_video_worker_client import (
     RemoteVideoWorkerClient,
     RemoteVideoWorkerError,
     build_remote_video_worker_client_from_settings,
+    validate_remote_video_worker_url,
 )
 from app.security.vton_security_shield import (
     ACTIVE_SECURITY_SHIELDS,
@@ -72,6 +73,7 @@ from app.security.vton_security_shield import (
     OutboundUrlAndSsrfGuard,
     PrivacyConsentAndRoomAuthGuard,
     RoomAuthorizationError,
+    SsrfUrlBlockedError,
     VerifiedEndpointAllowlist,
     _is_ip_restricted,
     _normalize_origin,
@@ -278,11 +280,113 @@ def _normalize_portrait_768x1024_bytes(
 
 _LOCAL_WORKER_HEALTH_CACHE_TTL_SECONDS = 6.0
 _LOCAL_WORKER_HEALTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REMOTE_VIDEO_HEALTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def clear_local_worker_health_cache() -> None:
-    """Clear in-memory `:4019/health` probe cache (used in tests and manual resets)."""
+    """Clear in-memory `:4019/health` & `:4029/health` probe caches (used in tests and manual resets)."""
     _LOCAL_WORKER_HEALTH_CACHE.clear()
+    _REMOTE_VIDEO_HEALTH_CACHE.clear()
+
+
+def clear_remote_video_worker_health_cache() -> None:
+    """Clear in-memory `:4029/health` remote video worker probe cache."""
+    _REMOTE_VIDEO_HEALTH_CACHE.clear()
+
+
+def _empty_remote_video_health(*, configured: bool, endpoint: str = "") -> dict[str, Any]:
+    return {
+        "configured": configured,
+        "online": False,
+        "cloudI2vReady": False,
+        "tryvibeLoraLoaded": False,
+        "endpoint": endpoint,
+    }
+
+
+async def probe_remote_video_worker_health(
+    settings: Settings,
+    *,
+    remote_client: RemoteVideoWorkerClient | None = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """
+    Probe `GET {REMOTE_STREAM_VTON_URL}/health` (SSRF-hardened, 1.5s timeout, 6s cache)
+    to report truthful `cloudI2vReady` & `tryvibeLoraLoaded` capabilities.
+    Returns immediately with ZERO network calls when `REMOTE_STREAM_VTON_URL` is unset or disabled.
+    """
+    raw_url = (getattr(settings, "remote_stream_vton_url", "") or "").strip()
+    raw_pref = (
+        getattr(settings, "tryon_live_video_provider", "auto") or "auto"
+    ).strip().lower().replace("-", "_")
+    if remote_client is None and (
+        not raw_url or raw_pref in ("disabled", "none", "off", "false")
+    ):
+        return _empty_remote_video_health(configured=False, endpoint="")
+
+    if remote_client is not None:
+        health_url = f"{remote_client.base_url}/health"
+        if not force_refresh:
+            cached = _REMOTE_VIDEO_HEALTH_CACHE.get(health_url)
+            if cached is not None and (time.monotonic() - cached[0]) < _LOCAL_WORKER_HEALTH_CACHE_TTL_SECONDS:
+                return dict(cached[1])
+        snapshot = _empty_remote_video_health(configured=True, endpoint=health_url)
+        try:
+            res = await remote_client.probe_health()
+            raw_dict = res.raw if isinstance(res.raw, dict) else {}
+            snapshot = {
+                "configured": True,
+                "online": bool(res.ok),
+                "cloudI2vReady": bool(raw_dict.get("cloudI2vReady", False)) if res.ok else False,
+                "tryvibeLoraLoaded": bool(raw_dict.get("tryvibeLoraLoaded", False)) if res.ok else False,
+                "endpoint": health_url,
+            }
+        except Exception:
+            snapshot = _empty_remote_video_health(configured=True, endpoint=health_url)
+        _REMOTE_VIDEO_HEALTH_CACHE[health_url] = (time.monotonic(), dict(snapshot))
+        return snapshot
+
+    try:
+        origin = validate_remote_video_worker_url(
+            raw_url,
+            configured_remote_url=raw_url,
+        )
+    except Exception:
+        return _empty_remote_video_health(configured=True, endpoint="")
+
+    health_url = f"{origin}/health"
+    now_mono = time.monotonic()
+    if not force_refresh:
+        cached = _REMOTE_VIDEO_HEALTH_CACHE.get(health_url)
+        if cached is not None and (now_mono - cached[0]) < _LOCAL_WORKER_HEALTH_CACHE_TTL_SECONDS:
+            return dict(cached[1])
+
+    snapshot = _empty_remote_video_health(configured=True, endpoint=health_url)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    secret = (getattr(settings, "remote_stream_vton_secret", "") or "").strip()
+    if secret:
+        headers["X-TryOn-Worker-Secret"] = secret
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=1.0)) as client:
+            resp = await client.get(health_url, headers=headers, follow_redirects=False)
+        if resp.status_code == 200:
+            data = resp.json() if resp.content else {}
+            if not isinstance(data, dict):
+                data = {}
+            is_ok = bool(data.get("ok", True))
+            snapshot = {
+                "configured": True,
+                "online": is_ok,
+                "cloudI2vReady": bool(data.get("cloudI2vReady", False)) if is_ok else False,
+                "tryvibeLoraLoaded": bool(data.get("tryvibeLoraLoaded", False)) if is_ok else False,
+                "endpoint": health_url,
+            }
+    except Exception:
+        snapshot = _empty_remote_video_health(configured=True, endpoint=health_url)
+
+    _REMOTE_VIDEO_HEALTH_CACHE[health_url] = (time.monotonic(), dict(snapshot))
+    return snapshot
 
 
 def _resolve_local_worker_health_url(endpoint: str) -> str:
@@ -417,6 +521,7 @@ def build_tryon_capabilities(
     settings: Settings,
     *,
     worker_health: dict[str, Any] | None = None,
+    remote_video_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Compute canonical `TryOnCapabilitiesDTO` matching `@atelier/contracts` (ZERO `OFFLINE_LOCAL_3D`).
@@ -481,6 +586,12 @@ def build_tryon_capabilities(
     else:
         offline_motion_reel_ready = False
 
+    cloud_i2v_ready = (
+        bool(remote_video_health.get("cloudI2vReady", False))
+        if isinstance(remote_video_health, dict) and bool(remote_video_health.get("online", True))
+        else False
+    )
+
     stream_max_seconds = int(settings.tryon_stream_max_seconds)
     strategy = (settings.tryon_engine_strategy or "auto").strip().lower().replace("-", "_")
     active_tier: Literal[
@@ -529,6 +640,7 @@ def build_tryon_capabilities(
             "localWorkerOnline": local_worker_online,
             "weightsReady": weights_ready,
             "offlineMotionReelReady": offline_motion_reel_ready,
+            "cloudI2vReady": cloud_i2v_ready,
             "loraLoaded": lora_loaded,
             "vramFreeMb": vram_free_mb,
             "gpuName": gpu_name,
@@ -577,6 +689,7 @@ def build_tryon_capabilities(
             "localWorkerOnline": False,
             "weightsReady": False,
             "offlineMotionReelReady": False,
+            "cloudI2vReady": cloud_i2v_ready,
             "loraLoaded": False,
             "vramFreeMb": 0,
             "gpuName": "",
@@ -639,6 +752,7 @@ def build_tryon_capabilities(
         "localWorkerOnline": local_worker_online,
         "weightsReady": weights_ready,
         "offlineMotionReelReady": offline_motion_reel_ready,
+        "cloudI2vReady": cloud_i2v_ready,
         "loraLoaded": lora_loaded,
         "vramFreeMb": vram_free_mb,
         "gpuName": gpu_name,
@@ -1545,7 +1659,16 @@ async def get_v1_tryon_capabilities(request: Request) -> JSONResponse:
     """
     settings, _, _, _, provider, _, _ = _get_services(request)
     worker_health = await probe_local_vton_worker_health(settings, provider=provider)
-    capabilities = build_tryon_capabilities(settings, worker_health=worker_health)
+    injected_remote = getattr(request.app.state, "remote_video_worker_client", None)
+    remote_video_health = await probe_remote_video_worker_health(
+        settings,
+        remote_client=injected_remote,
+    )
+    capabilities = build_tryon_capabilities(
+        settings,
+        worker_health=worker_health,
+        remote_video_health=remote_video_health,
+    )
     return build_stage2_response(
         capabilities,
         request=request,
@@ -3843,6 +3966,230 @@ ANIMATE_STILL_ALLOWED_PRESETS: frozenset[str] = frozenset(
     {"editorial_sway", "runway_zoom", "gentle_breeze"}
 )
 ANIMATE_STILL_TIMEOUT_SECONDS = 45.0
+ANIMATE_STILL_CLOUD_I2V_TIMEOUT_SECONDS = 90.0
+ANIMATE_STILL_ALLOWED_MODES: frozenset[str] = frozenset(
+    {"offline_2_5d", "cloud_i2v", "auto"}
+)
+ANIMATE_STILL_DEFAULT_MOTION_PROMPT = "subtle runway turn and natural fabric sway"
+ANIMATE_STILL_MAX_MOTION_PROMPT_CHARS = 240
+
+
+def _normalize_animate_still_mode(
+    raw: Any,
+) -> Literal["offline_2_5d", "cloud_i2v", "auto"]:
+    if raw is None:
+        return "offline_2_5d"
+    if not isinstance(raw, str):
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="VALIDATION_ERROR",
+            message="Trường 'mode' phải là chuỗi hợp lệ ('offline_2_5d' | 'cloud_i2v' | 'auto').",
+        )
+    cleaned = raw.strip().lower().replace("-", "_")
+    if not cleaned:
+        return "offline_2_5d"
+    if cleaned not in ANIMATE_STILL_ALLOWED_MODES:
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="VALIDATION_ERROR",
+            message=(
+                f"Chế độ mode '{raw}' không hợp lệ "
+                "('offline_2_5d' | 'cloud_i2v' | 'auto')."
+            ),
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def _normalize_animate_still_motion_prompt(raw: Any) -> str:
+    if raw is None:
+        return ANIMATE_STILL_DEFAULT_MOTION_PROMPT
+    if not isinstance(raw, str):
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="VALIDATION_ERROR",
+            message="Trường 'motionPrompt' phải là chuỗi văn bản hợp lệ.",
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        return ANIMATE_STILL_DEFAULT_MOTION_PROMPT
+    if len(cleaned) > ANIMATE_STILL_MAX_MOTION_PROMPT_CHARS:
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="VALIDATION_ERROR",
+            message=f"Trường 'motionPrompt' tối đa {ANIMATE_STILL_MAX_MOTION_PROMPT_CHARS} ký tự.",
+        )
+    return cleaned
+
+
+def _resolve_remote_cloud_i2v_animate_url(settings: Settings) -> str:
+    raw_url = (getattr(settings, "remote_stream_vton_url", "") or "").strip()
+    if not raw_url:
+        raise TryOnApiError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="REMOTE_STREAM_GPU_REQUIRED",
+            message=(
+                "Chưa cấu hình REMOTE_STREAM_VTON_URL cho tính năng Video AI Thật (Cloud 0đ). "
+                "Bạn có thể sử dụng chế độ 2.5D Offline (0đ) ngay bên cạnh."
+            ),
+            details={"fallbackMode": "OFFLINE_2_5D_LOOKBOOK_REEL"},
+        )
+    try:
+        origin = validate_remote_video_worker_url(
+            raw_url,
+            configured_remote_url=raw_url,
+        )
+    except SsrfUrlBlockedError as exc:
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="SSRF_URL_BLOCKED",
+            message=str(exc),
+        ) from exc
+    return f"{origin}/v1/video-vton/animate-still"
+
+
+async def _forward_animate_still_to_cloud_i2v(
+    *,
+    settings: Settings,
+    raw_image_str: str,
+    cloth_type: str,
+    preset: str,
+    motion_prompt: str,
+    duration_seconds: float,
+    fps: int,
+    output_format: str,
+) -> dict[str, Any]:
+    target_url = _resolve_remote_cloud_i2v_animate_url(settings)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    remote_secret = (getattr(settings, "remote_stream_vton_secret", "") or "").strip()
+    if remote_secret:
+        headers["X-TryOn-Worker-Secret"] = remote_secret
+
+    cloud_payload = {
+        "imageBase64": raw_image_str,
+        "clothType": cloth_type,
+        "motionPrompt": motion_prompt,
+        "durationSeconds": round(duration_seconds, 2),
+        "fps": fps,
+        "outputFormat": output_format,
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(ANIMATE_STILL_CLOUD_I2V_TIMEOUT_SECONDS, connect=5.0)
+        ) as client:
+            resp = await client.post(
+                target_url,
+                json=cloud_payload,
+                headers=headers,
+                follow_redirects=False,
+            )
+    except httpx.TimeoutException as exc:
+        raise TryOnApiError(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="REMOTE_VIDEO_WORKER_TIMEOUT",
+            message="Máy chủ Cloud GPU I2V (:4029) phản hồi quá thời gian chờ 90 giây.",
+            details={"fallbackMode": "OFFLINE_2_5D_LOOKBOOK_REEL"},
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise TryOnApiError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="REMOTE_STREAM_GPU_REQUIRED",
+            message=(
+                "Không thể kết nối máy chủ Cloud GPU Video I2V (:4029). "
+                "Bạn có thể sử dụng chế độ 2.5D Offline (0đ) ngay bên cạnh."
+            ),
+            details={
+                "reason": exc.__class__.__name__,
+                "fallbackMode": "OFFLINE_2_5D_LOOKBOOK_REEL",
+            },
+        ) from exc
+
+    if resp.status_code in (301, 302, 303, 307, 308):
+        raise TryOnApiError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="SSRF_URL_BLOCKED",
+            message="Blocked unexpected HTTP redirect from remote Cloud I2V worker endpoint.",
+        )
+
+    parsed_json: dict[str, Any] = {}
+    if resp.content:
+        try:
+            candidate = resp.json()
+            if isinstance(candidate, dict):
+                parsed_json = candidate
+        except Exception:
+            parsed_json = {}
+
+    if resp.status_code >= 400:
+        err_obj = parsed_json.get("error") if isinstance(parsed_json.get("error"), dict) else {}
+        err_code = str(
+            parsed_json.get("code")
+            or parsed_json.get("errorCode")
+            or err_obj.get("code")
+            or (
+                "REMOTE_STREAM_GPU_REQUIRED"
+                if resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+                else "CLOUD_I2V_FAILED"
+            )
+        ).strip()
+        raw_err_msg = str(
+            parsed_json.get("message")
+            or parsed_json.get("detail")
+            or err_obj.get("message")
+            or f"Cloud I2V worker returned HTTP {resp.status_code}."
+        ).strip()
+        safe_msg = raw_err_msg.replace(remote_secret, "[REDACTED]") if remote_secret else raw_err_msg
+        err_details = dict(err_obj.get("details")) if isinstance(err_obj.get("details"), dict) else {}
+        for extra_k in ("missingWeights", "downloadGuide", "gpuName", "vramTotalMb", "minVramGb"):
+            if extra_k in parsed_json and extra_k not in err_details:
+                err_details[extra_k] = parsed_json[extra_k]
+        err_details.setdefault("fallbackMode", "OFFLINE_2_5D_LOOKBOOK_REEL")
+        raise TryOnApiError(
+            status_code=resp.status_code,
+            code=err_code,
+            message=safe_msg,
+            details=err_details or None,
+        )
+
+    motion_data_url = str(
+        parsed_json.get("motionDataUrl")
+        or parsed_json.get("motion_data_url")
+        or ""
+    ).strip()
+    if not (motion_data_url.startswith("data:video/") or motion_data_url.startswith("data:image/")):
+        raise TryOnApiError(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="ANIMATE_STILL_INVALID_OUTPUT",
+            message="Máy chủ Cloud GPU I2V trả về dữ liệu video không hợp lệ.",
+        )
+
+    content_type = str(
+        parsed_json.get("contentType")
+        or ("video/mp4" if motion_data_url.startswith("data:video/") else "image/webp")
+    )
+    resolved_fmt = str(
+        parsed_json.get("format")
+        or ("mp4" if content_type.startswith("video/") else "webp")
+    )
+    engine_name = str(parsed_json.get("engine") or "CLOUD_NEURAL_I2V_SVD_XT")
+    return {
+        "ok": True,
+        "motionDataUrl": motion_data_url,
+        "contentType": content_type,
+        "format": resolved_fmt,
+        "width": int(parsed_json.get("width") or 0),
+        "height": int(parsed_json.get("height") or 0),
+        "frameCount": int(parsed_json.get("frameCount") or 0),
+        "fps": int(parsed_json.get("fps") or fps),
+        "durationSeconds": float(parsed_json.get("durationSeconds") or duration_seconds),
+        "preset": preset,
+        "engine": engine_name,
+        "depthBackend": engine_name,
+        "mode": "cloud_i2v",
+        "latencyMs": int(parsed_json.get("latencyMs") or 0),
+        "vramPeakMb": int(parsed_json.get("vramPeakMb") or 0),
+        "zeroPiiRamOnly": True,
+    }
 
 
 def _normalize_animate_still_cloth_type(
@@ -3930,11 +4277,14 @@ def _resolve_local_worker_animate_url(settings: Settings) -> str:
 @v1_router.post("/animate-still")
 async def animate_still_v1(request: Request) -> JSONResponse:
     """
-    Stage 2A Zero-PII RAM-only 100% Offline 0-VND 2.5D Lookbook Motion Reel proxy
-    (`:4009/v1/tryon/animate-still` -> `:4019/v1/tryon/animate-still`).
-    Strictly validates JPEG/PNG/WebP Magic Bytes (<= 10 MB) and preset allowlist in RAM,
-    forwards `X-TryOn-Worker-Secret` with a 45s timeout, writes 0 bytes to disk/MinIO/DB,
-    and returns honest `503 LOCAL_VTON_UNAVAILABLE` if worker `:4019` is unreachable.
+    Stage 2A + 2B Hybrid Zero-PII RAM-only Motion Reel & Cloud Neural I2V Proxy:
+      - `mode="offline_2_5d"` (default — 100% backward-compatible with Stage 2A callers):
+        proxies strictly in RAM to local worker `:4019/v1/tryon/animate-still` (45s timeout).
+      - `mode="cloud_i2v"`: proxies strictly in RAM to SSRF-verified remote Cloud GPU worker
+        `{REMOTE_STREAM_VTON_URL}/v1/video-vton/animate-still` with `X-TryOn-Worker-Secret`
+        (90s timeout, honest 503 if VRAM/weights missing — ZERO fake 2D overlay!).
+      - `mode="auto"`: attempts remote Cloud GPU I2V when configured & healthy (`cloudI2vReady`),
+        otherwise seamlessly falls back to local Offline 2A (`OFFLINE_2_5D_LOOKBOOK_REEL`).
     """
     settings, _, _, _, _, _, _ = _get_services(request)
     try:
@@ -3972,6 +4322,12 @@ async def animate_still_v1(request: Request) -> JSONResponse:
         max_bytes=MAX_UPLOAD_BYTES,
     )
 
+    mode = _normalize_animate_still_mode(payload.get("mode"))
+    motion_prompt = _normalize_animate_still_motion_prompt(
+        payload.get("motionPrompt")
+        if "motionPrompt" in payload
+        else payload.get("motion_prompt")
+    )
     cloth_type = _normalize_animate_still_cloth_type(
         payload.get("clothType") if "clothType" in payload else payload.get("cloth_type")
     )
@@ -3998,19 +4354,21 @@ async def animate_still_v1(request: Request) -> JSONResponse:
         )
 
     raw_fps = payload.get("fps")
+    default_fps = 12 if mode == "cloud_i2v" else 18
+    min_fps = 6 if mode in ("cloud_i2v", "auto") else 10
     try:
-        fps = int(raw_fps) if raw_fps is not None else 18
+        fps = int(raw_fps) if raw_fps is not None else default_fps
     except (TypeError, ValueError) as exc:
         raise TryOnApiError(
             status_code=status.HTTP_400_BAD_REQUEST,
             code="VALIDATION_ERROR",
-            message="Trường 'fps' phải là số nguyên trong khoảng 10..24.",
+            message=f"Trường 'fps' phải là số nguyên trong khoảng {min_fps}..24.",
         ) from exc
-    if not (10 <= fps <= 24):
+    if not (min_fps <= fps <= 24):
         raise TryOnApiError(
             status_code=status.HTTP_400_BAD_REQUEST,
             code="VALIDATION_ERROR",
-            message="Trường 'fps' phải nằm trong khoảng 10..24.",
+            message=f"Trường 'fps' phải nằm trong khoảng {min_fps}..24.",
         )
 
     raw_format = (
@@ -4018,14 +4376,88 @@ async def animate_still_v1(request: Request) -> JSONResponse:
         if "outputFormat" in payload
         else payload.get("output_format")
     )
-    output_format = str(raw_format or "webp").strip().lower()
-    if output_format != "webp":
-        raise TryOnApiError(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            code="VALIDATION_ERROR",
-            message="Chỉ hỗ trợ định dạng outputFormat='webp' cho Ảnh Động 2.5D Offline.",
+    default_fmt = "mp4" if mode == "cloud_i2v" else "webp"
+    output_format = str(raw_format if raw_format is not None else default_fmt).strip().lower() or default_fmt
+    if mode == "offline_2_5d":
+        if output_format != "webp":
+            raise TryOnApiError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="VALIDATION_ERROR",
+                message="Chỉ hỗ trợ định dạng outputFormat='webp' cho Ảnh Động 2.5D Offline.",
+            )
+    else:
+        if output_format not in ("mp4", "webp"):
+            raise TryOnApiError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="VALIDATION_ERROR",
+                message="Chỉ hỗ trợ outputFormat='mp4' hoặc 'webp' cho Cloud Neural I2V.",
+            )
+
+    # 1) Explicit Cloud Neural I2V mode (`mode == "cloud_i2v"`)
+    if mode == "cloud_i2v":
+        cloud_mapped = await _forward_animate_still_to_cloud_i2v(
+            settings=settings,
+            raw_image_str=raw_image_str,
+            cloth_type=cloth_type,
+            preset=preset,
+            motion_prompt=motion_prompt,
+            duration_seconds=duration_seconds,
+            fps=fps,
+            output_format=output_format,
+        )
+        return build_stage2_response(
+            cloud_mapped,
+            request=request,
+            status_code=status.HTTP_200_OK,
         )
 
+    # 2) Auto Hybrid mode (`mode == "auto"`): try Cloud I2V if configured & healthy, else fall back to Offline 2A
+    fallback_from_cloud = False
+    if mode == "auto":
+        has_remote = bool((getattr(settings, "remote_stream_vton_url", "") or "").strip())
+        if has_remote:
+            injected_remote = getattr(request.app.state, "remote_video_worker_client", None)
+            remote_health = await probe_remote_video_worker_health(
+                settings,
+                remote_client=injected_remote,
+            )
+            if remote_health.get("cloudI2vReady"):
+                try:
+                    cloud_fps = int(raw_fps) if raw_fps is not None else 12
+                    cloud_fmt = (
+                        str(raw_format).strip().lower()
+                        if raw_format is not None and str(raw_format).strip()
+                        else "mp4"
+                    )
+                    cloud_mapped = await _forward_animate_still_to_cloud_i2v(
+                        settings=settings,
+                        raw_image_str=raw_image_str,
+                        cloth_type=cloth_type,
+                        preset=preset,
+                        motion_prompt=motion_prompt,
+                        duration_seconds=duration_seconds,
+                        fps=cloud_fps,
+                        output_format=cloud_fmt,
+                    )
+                    return build_stage2_response(
+                        cloud_mapped,
+                        request=request,
+                        status_code=status.HTTP_200_OK,
+                    )
+                except TryOnApiError as exc:
+                    if exc.status_code not in (
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        status.HTTP_504_GATEWAY_TIMEOUT,
+                    ):
+                        raise
+                    fallback_from_cloud = True
+            else:
+                fallback_from_cloud = True
+        else:
+            fallback_from_cloud = True
+
+    # 3) Local Offline 2.5D Lookbook Reel (`:4019/v1/tryon/animate-still`)
+    offline_fps = max(10, min(24, fps if raw_fps is not None else 18))
     target_url = _resolve_local_worker_animate_url(settings)
     headers: dict[str, str] = {"Accept": "application/json"}
     worker_secret = (settings.local_vton_worker_secret or "").strip()
@@ -4037,8 +4469,8 @@ async def animate_still_v1(request: Request) -> JSONResponse:
         "clothType": cloth_type,
         "preset": preset,
         "durationSeconds": round(duration_seconds, 2),
-        "fps": fps,
-        "outputFormat": output_format,
+        "fps": offline_fps,
+        "outputFormat": "webp",
     }
 
     try:
@@ -4104,7 +4536,7 @@ async def animate_still_v1(request: Request) -> JSONResponse:
             message="Worker Ảnh Động 2.5D trả về dữ liệu không hợp lệ.",
         )
 
-    mapped = {
+    mapped: dict[str, Any] = {
         "ok": True,
         "motionDataUrl": motion_data_url,
         "contentType": str(parsed_json.get("contentType") or "image/webp"),
@@ -4112,13 +4544,17 @@ async def animate_still_v1(request: Request) -> JSONResponse:
         "width": int(parsed_json.get("width") or 0),
         "height": int(parsed_json.get("height") or 0),
         "frameCount": int(parsed_json.get("frameCount") or 0),
-        "fps": int(parsed_json.get("fps") or fps),
+        "fps": int(parsed_json.get("fps") or offline_fps),
         "durationSeconds": float(parsed_json.get("durationSeconds") or duration_seconds),
         "preset": str(parsed_json.get("preset") or preset),
         "depthBackend": str(parsed_json.get("depthBackend") or "segformer_silhouette_2_5d"),
+        "engine": str(parsed_json.get("engine") or "OFFLINE_2_5D_LOOKBOOK_REEL"),
+        "mode": "offline_2_5d",
         "latencyMs": int(parsed_json.get("latencyMs") or 0),
         "zeroPiiRamOnly": True,
     }
+    if fallback_from_cloud:
+        mapped["fallbackFrom"] = "cloud_i2v"
     return build_stage2_response(
         mapped,
         request=request,
@@ -6426,6 +6862,7 @@ async def update_runtime_live_video_tunnel_config(
         settings.remote_stream_vton_secret = next_secret
     if next_provider is not None:
         settings.tryon_live_video_provider = next_provider
+    clear_remote_video_worker_health_cache()
 
     msg = (
         "Đã cập nhật nóng đường hầm GPU Video trực tiếp trong bộ nhớ ai-tryon (:4009)."

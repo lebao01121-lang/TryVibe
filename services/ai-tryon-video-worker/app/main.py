@@ -8,6 +8,7 @@ Port `4029` FastAPI application exposing:
   - `POST   /v1/video-vton/stream/{session_id}/hot-swap`
   - `DELETE /v1/video-vton/stream/{session_id}`
   - `POST   /v1/video-vton/motion-clip`
+  - `POST   /v1/video-vton/animate-still`
 
 Zero-Trust Enforcements:
   - Constant-time `X-TryOn-Worker-Secret` (`hmac.compare_digest`) on ALL non-health routes.
@@ -30,7 +31,13 @@ from .gpu_probe import (
     inspect_model_weights,
     probe_gpu_hardware,
 )
-from .motion_clip_engine import MotionClipEngine, MotionClipPipelineProtocol
+from .motion_clip_engine import (
+    DEFAULT_I2V_MOTION_PROMPT,
+    MotionClipEngine,
+    MotionClipPipelineProtocol,
+    StillToVideoI2VEngine,
+    StillToVideoPipelineProtocol,
+)
 from .neural_frame_engine import NeuralStreamFrameProcessor
 from .security import (
     MAX_IMAGE_BYTES,
@@ -63,6 +70,8 @@ def create_video_worker_app(
     motion_pipelines: dict[str, MotionClipPipelineProtocol] | None = None,
     webrtc_manager: WebRTCLiveVideoManager | None = None,
     motion_clip_engine: MotionClipEngine | None = None,
+    still_to_video_pipeline: StillToVideoPipelineProtocol | None = None,
+    still_to_video_engine: StillToVideoI2VEngine | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_video_worker_settings()
     resolved_webrtc = webrtc_manager or WebRTCLiveVideoManager(
@@ -75,6 +84,11 @@ def create_video_worker_app(
         settings=resolved_settings,
         gpu_probe=gpu_probe,
         pipelines=motion_pipelines,
+    )
+    resolved_i2v = still_to_video_engine or StillToVideoI2VEngine(
+        settings=resolved_settings,
+        gpu_probe=gpu_probe,
+        pipeline=still_to_video_pipeline,
     )
 
     application = FastAPI(
@@ -91,6 +105,7 @@ def create_video_worker_app(
     application.state.gpu_probe = gpu_probe
     application.state.webrtc_manager = resolved_webrtc
     application.state.motion_clip_engine = resolved_motion
+    application.state.still_to_video_engine = resolved_i2v
 
     @application.exception_handler(VideoWorkerError)
     async def handle_video_worker_error(
@@ -132,6 +147,7 @@ def create_video_worker_app(
         probe_fn: Callable[[], GpuHardwareInfo] = request.app.state.gpu_probe
         webrtc: WebRTCLiveVideoManager = request.app.state.webrtc_manager
         motion: MotionClipEngine = request.app.state.motion_clip_engine
+        i2v: StillToVideoI2VEngine = request.app.state.still_to_video_engine
 
         hw = probe_fn()
         weights = inspect_model_weights(cfg)
@@ -154,8 +170,10 @@ def create_video_worker_app(
             "frameTunnelReady": webrtc.frame_processor.is_ready(hw),
             "occlusionMaskReady": webrtc.frame_processor.is_occlusion_mask_ready(hw, weights),
             "lcmLoraLoaded": webrtc.frame_processor.is_lcm_lora_loaded(hw, weights),
+            "tryvibeLoraLoaded": webrtc.frame_processor.is_tryvibe_lora_loaded(hw),
             "neuralFrameEngine": webrtc.frame_processor.engine_name,
             "motionClipReady": motion.is_motion_clip_ready(hw),
+            "cloudI2vReady": i2v.is_cloud_i2v_ready(hw),
             "supportedBackends": weights.supported_backends,
             "activeSessions": webrtc.active_session_count,
             "maxStreamSeconds": cfg.max_stream_seconds,
@@ -491,6 +509,108 @@ def create_video_worker_app(
                 "height": result.height,
                 "clothType": result.cloth_type,
                 "sizeBytes": len(result.video_bytes),
+            },
+        )
+
+    @application.post("/v1/video-vton/animate-still", tags=["cloud-i2v"])
+    async def animate_still_i2v(request: Request) -> JSONResponse:
+        cfg: VideoWorkerSettings = request.app.state.settings
+        verify_worker_secret(request, cfg.worker_secret)
+        i2v: StillToVideoI2VEngine = request.app.state.still_to_video_engine
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise WorkerValidationError(
+                "Cloud I2V animate-still request body must be valid JSON.",
+                code="INVALID_REQUEST_BODY",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise WorkerValidationError(
+                "Cloud I2V animate-still payload must be a JSON object.",
+                code="INVALID_REQUEST_BODY",
+            )
+
+        image_b64 = (
+            payload.get("imageBase64")
+            or payload.get("image_base64")
+            or payload.get("imageDataUrl")
+            or payload.get("image_b64")
+            or ""
+        )
+        cloth_type = str(payload.get("clothType") or payload.get("cloth_type") or "upper")
+        motion_prompt = str(
+            payload.get("motionPrompt")
+            or payload.get("motion_prompt")
+            or DEFAULT_I2V_MOTION_PROMPT
+        )
+
+        raw_dur = (
+            payload.get("durationSeconds")
+            if "durationSeconds" in payload
+            else payload.get("duration_seconds")
+        )
+        try:
+            duration_seconds = float(raw_dur) if raw_dur is not None else 3.0
+        except (TypeError, ValueError) as exc:
+            raise WorkerValidationError(
+                "durationSeconds must be a valid number between 1.5 and 5.0.",
+                code="INVALID_CLIP_DURATION",
+                details={"field": "durationSeconds"},
+            ) from exc
+
+        raw_fps = payload.get("fps")
+        try:
+            fps = int(raw_fps) if raw_fps is not None else 12
+        except (TypeError, ValueError) as exc:
+            raise WorkerValidationError(
+                "fps must be an integer between 6 and 24.",
+                code="VALIDATION_ERROR",
+                details={"field": "fps"},
+            ) from exc
+
+        output_format = str(
+            payload.get("outputFormat")
+            or payload.get("output_format")
+            or "mp4"
+        ).strip().lower()
+
+        result = await i2v.animate_still(
+            image_base64=str(image_b64),
+            cloth_type=cloth_type,
+            motion_prompt=motion_prompt,
+            duration_seconds=duration_seconds,
+            fps=fps,
+            output_format=output_format,
+        )
+
+        encoded_b64 = base64.b64encode(result.media_bytes).decode("ascii")
+        motion_data_url = f"data:{result.content_type};base64,{encoded_b64}"
+        telemetry_headers = {
+            "X-TryOn-Video-Engine": result.engine,
+            "X-TryOn-Latency-Ms": str(result.latency_ms),
+            "X-TryOn-Vram-Peak-Mb": str(result.vram_peak_mb),
+            "X-TryOn-Video-Fps": str(result.fps),
+            "X-TryOn-Frame-Count": str(result.frame_count),
+            "X-TryOn-Duration-Seconds": f"{result.duration_seconds:.3f}",
+        }
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            headers=telemetry_headers,
+            content={
+                "ok": True,
+                "motionDataUrl": motion_data_url,
+                "contentType": result.content_type,
+                "format": result.format,
+                "width": result.width,
+                "height": result.height,
+                "frameCount": result.frame_count,
+                "fps": result.fps,
+                "durationSeconds": result.duration_seconds,
+                "engine": result.engine,
+                "latencyMs": result.latency_ms,
+                "vramPeakMb": result.vram_peak_mb,
+                "zeroPiiRamOnly": result.zero_pii_ram_only,
             },
         )
 

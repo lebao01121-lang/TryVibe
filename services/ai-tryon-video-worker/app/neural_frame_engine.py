@@ -855,6 +855,160 @@ def _fuse_lcm_lora_into_unet(unet: Any, lcm_lora_dir: Path, lora_scale: float = 
     return False
 
 
+def _fuse_tryvibe_lora_into_unet(
+    unet: Any,
+    lora_path: str | Path | None,
+    lora_scale: float = 0.75,
+) -> bool:
+    """
+    Optionally load & fuse TryVibe's domain-trained `tryvibe_catvton_lora.safetensors` onto the
+    CatVTON UNet (skipping `attn2` cross-attention). Supports both standard Diffusers/PEFT UNet
+    module keys AND CatVTON's numeric `0..15` self-attention block keys, composing safely on top
+    of LCM-LoRA via pure-PyTorch in-place delta fusion (`W += scale * (up @ down)`).
+    Always fails safely to `False` if the checkpoint is missing, invalid, or incompatible.
+    """
+    if not lora_path:
+        return False
+    candidate = Path(lora_path)
+    if candidate.is_dir():
+        direct = candidate / "tryvibe_catvton_lora.safetensors"
+        ckpt: Path | None = direct if direct.is_file() else _find_weight_file(
+            candidate, patterns=("*tryvibe*lora*.safetensors", "*.safetensors")
+        )
+    else:
+        ckpt = candidate if candidate.is_file() and candidate.suffix.lower() == ".safetensors" else None
+
+    if ckpt is None or not ckpt.is_file():
+        return False
+
+    try:
+        import torch  # type: ignore[import-not-found]
+        from safetensors.torch import load_file as load_safetensors  # type: ignore[import-not-found]
+
+        lora_sd = load_safetensors(str(ckpt), device="cpu")
+        if not isinstance(lora_sd, dict) or not lora_sd:
+            return False
+
+        attn1_names = [
+            name
+            for name, mod in unet.named_modules()
+            if name.endswith(".attn1") and hasattr(mod, "to_q")
+        ]
+
+        down_map: dict[str, Any] = {}
+        up_map: dict[str, Any] = {}
+        alpha_map: dict[str, float] = {}
+
+        for raw_k, tensor in lora_sd.items():
+            k = raw_k
+            for prefix in ("base_model.model.unet.", "base_model.model.", "unet.", "attn."):
+                if k.startswith(prefix):
+                    k = k[len(prefix) :]
+                    break
+            if ".attn2." in k:
+                continue
+
+            # Map CatVTON numeric attn1 prefixes (`0.to_q.lora_A.weight` -> `<attn1_name>.to_q...`)
+            head, sep, rest = k.partition(".")
+            if sep and head.isdigit():
+                idx = int(head)
+                if 0 <= idx < len(attn1_names):
+                    k = f"{attn1_names[idx]}.{rest}"
+
+            k_norm = (
+                k.replace(".processor.to_q_lora.", ".to_q.lora.")
+                .replace(".processor.to_k_lora.", ".to_k.lora.")
+                .replace(".processor.to_v_lora.", ".to_v.lora.")
+                .replace(".processor.to_out_lora.", ".to_out.0.lora.")
+                .replace("_lora.down.weight", ".lora.down.weight")
+                .replace("_lora.up.weight", ".lora.up.weight")
+                .replace(".lora_down.weight", ".lora.down.weight")
+                .replace(".lora_up.weight", ".lora.up.weight")
+                .replace(".lora_A.default.weight", ".lora.down.weight")
+                .replace(".lora_B.default.weight", ".lora.up.weight")
+                .replace(".lora_A.weight", ".lora.down.weight")
+                .replace(".lora_B.weight", ".lora.up.weight")
+                .replace(".lora_linear_layer.down.weight", ".lora.down.weight")
+                .replace(".lora_linear_layer.up.weight", ".lora.up.weight")
+            )
+            if k_norm.endswith(".lora.down.weight"):
+                down_map[k_norm[: -len(".lora.down.weight")]] = tensor
+            elif k_norm.endswith(".lora.up.weight"):
+                up_map[k_norm[: -len(".lora.up.weight")]] = tensor
+            elif k_norm.endswith(".alpha"):
+                alpha_map[k_norm[: -len(".alpha")]] = (
+                    float(tensor.item()) if hasattr(tensor, "item") else float(tensor)
+                )
+
+        modules_by_name = dict(unet.named_modules())
+        fused_count = 0
+        with torch.no_grad():
+            for mod_path, down_w in down_map.items():
+                up_w = up_map.get(mod_path)
+                target_mod = modules_by_name.get(mod_path)
+                if up_w is None or target_mod is None or not hasattr(target_mod, "weight"):
+                    continue
+                w_param = target_mod.weight
+                rank = max(1, int(down_w.shape[0]))
+                alpha = alpha_map.get(mod_path, float(rank))
+                eff_scale = float(lora_scale) * (alpha / float(rank))
+                down_f = down_w.to(device=w_param.device, dtype=torch.float32)
+                up_f = up_w.to(device=w_param.device, dtype=torch.float32)
+
+                if down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 2:
+                    delta = up_f @ down_f
+                elif down_f.ndim == 4 and up_f.ndim == 4 and w_param.ndim == 4:
+                    if down_f.shape[2:] == (1, 1) and up_f.shape[2:] == (1, 1):
+                        delta = (
+                            up_f.squeeze(3).squeeze(2) @ down_f.squeeze(3).squeeze(2)
+                        ).unsqueeze(2).unsqueeze(3)
+                    else:
+                        delta = torch.nn.functional.conv2d(
+                            down_f.permute(1, 0, 2, 3), up_f
+                        ).permute(1, 0, 2, 3)
+                elif (
+                    down_f.ndim == 2
+                    and up_f.ndim == 2
+                    and w_param.ndim == 4
+                    and w_param.shape[2:] == (1, 1)
+                ):
+                    delta = (up_f @ down_f).unsqueeze(2).unsqueeze(3)
+                else:
+                    continue
+
+                if delta.shape == w_param.shape:
+                    w_param.copy_((w_param.float() + eff_scale * delta).to(dtype=w_param.dtype))
+                    fused_count += 1
+
+        if fused_count > 0:
+            logger.info("Fused TryVibe CatVTON LoRA '%s' into %d UNet layer(s).", ckpt.name, fused_count)
+            return True
+
+        # Safe PEFT fallback only when matrix-delta keys didn't match (caught if incompatible with LCM-LoRA)
+        if hasattr(unet, "load_lora_adapter"):
+            unet.load_lora_adapter(
+                str(ckpt.parent),
+                weight_name=ckpt.name,
+                adapter_name="tryvibe_catvton",
+                local_files_only=True,
+            )
+            if hasattr(unet, "fuse_lora"):
+                unet.fuse_lora(lora_scale=lora_scale, adapter_names=["tryvibe_catvton"])
+            if hasattr(unet, "unload_lora_weights"):
+                try:
+                    unet.unload_lora_weights()
+                except Exception:
+                    pass
+            return True
+    except Exception as exc:
+        logger.warning(
+            "Optional TryVibe CatVTON LoRA fusion from '%s' skipped (%s); continuing with base CatVTON.",
+            ckpt,
+            exc.__class__.__name__,
+        )
+    return False
+
+
 class _SegFormerClothesTracker:
     """
     Lazy FP16 loader for `mattmdjaga/segformer_b2_clothes` (`<MODELS_DIR>/segformer-b2`).
@@ -940,6 +1094,7 @@ class _CatVtonGpuReplica:
         self._device: Any = None
         self._dtype: Any = None
         self._lcm_lora_loaded: bool = False
+        self._tryvibe_lora_loaded: bool = False
         self._session_cache: dict[str, dict[str, Any]] = {}
 
     @property
@@ -949,6 +1104,10 @@ class _CatVtonGpuReplica:
     @property
     def lcm_lora_loaded(self) -> bool:
         return self._lcm_lora_loaded
+
+    @property
+    def tryvibe_lora_loaded(self) -> bool:
+        return self._tryvibe_lora_loaded
 
     def _ensure_loaded(self) -> None:
         if self._unet is not None and self._vae is not None:
@@ -1079,6 +1238,16 @@ class _CatVtonGpuReplica:
                     use_karras_sigmas=True,
                 )
 
+        # 2b) Optional TryVibe domain-trained CatVTON LoRA (`VIDEO_VTON_LORA_PATH`)
+        tryvibe_lora_loaded = False
+        resolved_lora = self.settings.resolved_lora_path
+        if resolved_lora is not None:
+            tryvibe_lora_loaded = _fuse_tryvibe_lora_into_unet(
+                unet,
+                resolved_lora,
+                lora_scale=0.75,
+            )
+
         # 3) Always enforce `_SkipCrossAttnProcessor` on `attn2` (CatVTON passes encoder_hidden_states=None)
         class _SkipCrossAttnProcessor:
             def __call__(
@@ -1122,10 +1291,12 @@ class _CatVtonGpuReplica:
         self._device = device
         self._dtype = dtype
         self._lcm_lora_loaded = lcm_loaded
+        self._tryvibe_lora_loaded = tryvibe_lora_loaded
         logger.info(
-            "Loaded CatVTON + TAESD FP16 replica on %s (lcm_lora=%s, steps=%d, res=%dx%d).",
+            "Loaded CatVTON + TAESD FP16 replica on %s (lcm_lora=%s, tryvibe_lora=%s, steps=%d, res=%dx%d).",
             device,
             lcm_loaded,
+            tryvibe_lora_loaded,
             self.settings.stream_infer_steps,
             self.settings.stream_infer_width,
             self.settings.stream_infer_height,
@@ -1353,6 +1524,7 @@ class _CatVtonGpuReplica:
             self._vae = None
             self._scheduler = None
             self._lcm_lora_loaded = False
+            self._tryvibe_lora_loaded = False
 
 
 class _DiffusersCatVtonTaesdBackend:
@@ -1400,6 +1572,10 @@ class _DiffusersCatVtonTaesdBackend:
     @property
     def lcm_lora_loaded(self) -> bool:
         return bool(self._replicas) and any(bool(getattr(r, "lcm_lora_loaded", False)) for r in self._replicas)
+
+    @property
+    def tryvibe_lora_loaded(self) -> bool:
+        return bool(self._replicas) and any(bool(getattr(r, "tryvibe_lora_loaded", False)) for r in self._replicas)
 
     @staticmethod
     def _find_catvton_attn_file(catvton_dir: Path) -> Path | None:
@@ -1761,6 +1937,28 @@ class NeuralStreamFrameProcessor:
             return False
         inv = weights or inspect_model_weights(self.settings)
         return bool(inv.lcm_lora_ready)
+
+    def is_tryvibe_lora_loaded(
+        self,
+        hw: GpuHardwareInfo | None = None,
+    ) -> bool:
+        if self._diffusers_backend.has_loaded_replicas:
+            return self._diffusers_backend.tryvibe_lora_loaded
+        if self._injected_backend is not None and hasattr(
+            self._injected_backend, "tryvibe_lora_loaded"
+        ):
+            return bool(getattr(self._injected_backend, "tryvibe_lora_loaded"))
+        lora_path = self.settings.resolved_lora_path
+        if (
+            lora_path is None
+            or not lora_path.is_file()
+            or lora_path.suffix.lower() != ".safetensors"
+        ):
+            return False
+        info = hw or self._gpu_probe()
+        if not self.meets_stream_vram(info):
+            return False
+        return True
 
     def can_process_live_frame(self) -> bool:
         """

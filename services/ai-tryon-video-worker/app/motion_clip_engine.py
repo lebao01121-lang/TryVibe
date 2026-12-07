@@ -635,3 +635,509 @@ class MotionClipEngine:
                 if arr.flags.writeable:
                     arr.fill(0)
             frames_rgb.clear()
+
+
+# =============================================================================
+# Stage 2B — Cloud Neural Image-to-Video (I2V) Catwalk Engine (SVD-XT / Wan2.1)
+# =============================================================================
+
+DEFAULT_I2V_MOTION_PROMPT = "subtle runway turn and natural fabric sway"
+MIN_I2V_DURATION_SECONDS = 1.5
+MAX_I2V_DURATION_SECONDS = 5.0
+MIN_I2V_FPS = 6
+MAX_I2V_FPS = 24
+MAX_I2V_PROMPT_CHARS = 240
+
+I2VOutputFormat = Literal["mp4", "webp"]
+I2VBackendId = Literal["svd_xt", "wan2_1_i2v"]
+
+I2V_ENGINE_NAMES: dict[I2VBackendId, str] = {
+    "svd_xt": "CLOUD_NEURAL_I2V_SVD_XT",
+    "wan2_1_i2v": "CLOUD_NEURAL_I2V_WAN21",
+}
+
+I2V_WEIGHT_DOWNLOAD_GUIDES: dict[I2VBackendId, dict[str, Any]] = {
+    "svd_xt": {
+        "repo": "stabilityai/stable-video-diffusion-img2vid-xt-1-1",
+        "targetDir": "<VIDEO_VTON_MODELS_DIR>/svd-xt/",
+        "expectedFiles": ["model_index.json", "unet/*.safetensors", "vae/*.safetensors"],
+        "command": (
+            "huggingface-cli download stabilityai/stable-video-diffusion-img2vid-xt-1-1 "
+            "--include 'model_index.json' 'scheduler/*' 'feature_extractor/*' "
+            "'image_encoder/*fp16*' 'image_encoder/config.json' "
+            "'unet/*fp16*' 'unet/config.json' 'vae/*fp16*' 'vae/config.json' "
+            "--local-dir /tmp/tryvibe-models/svd-xt"
+        ),
+    },
+    "wan2_1_i2v": {
+        "repo": "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+        "targetDir": "<VIDEO_VTON_MODELS_DIR>/wan21-i2v/",
+        "expectedFiles": ["model_index.json", "*.safetensors"],
+        "command": (
+            "huggingface-cli download Wan-AI/Wan2.1-I2V-14B-480P-Diffusers "
+            "--local-dir /tmp/tryvibe-models/wan21-i2v"
+        ),
+    },
+}
+
+
+def normalize_i2v_cloth_type(raw: str | None) -> str:
+    cleaned = (raw or "upper").strip().lower().replace("-", "_")
+    if cleaned in ("ao_dai", "aodai"):
+        return "ao_dai"
+    return normalize_cloth_type(cleaned)
+
+
+def encode_frames_to_animated_webp_bytes(
+    frames_rgb: list[np.ndarray],
+    *,
+    fps: int = 12,
+    quality: int = 84,
+) -> tuple[bytes, str]:
+    """Encode RGB frames to a looping Animated WebP **100% in RAM** (`io.BytesIO`)."""
+    if not frames_rgb:
+        raise WorkerValidationError(
+            "Cannot encode an empty frame sequence to Animated WebP.",
+            code="EMPTY_FRAME_SEQUENCE",
+        )
+    pil_frames = [
+        Image.fromarray(
+            np.clip(frame[:, :, :3], 0, 255).astype(np.uint8)
+            if frame.dtype != np.uint8
+            else frame[:, :, :3],
+            mode="RGB",
+        )
+        for frame in frames_rgb[:MAX_CLIP_FRAMES]
+    ]
+    duration_ms = max(30, int(round(1000.0 / max(1, int(fps)))))
+    out_buf = io.BytesIO()
+    pil_frames[0].save(
+        out_buf,
+        format="WEBP",
+        save_all=True,
+        append_images=pil_frames[1:],
+        duration=duration_ms,
+        loop=0,
+        quality=max(50, min(int(quality), 95)),
+        method=4,
+    )
+    raw = out_buf.getvalue()
+    out_buf.close()
+    return raw, "image/webp"
+
+
+@dataclass(frozen=True)
+class StillToVideoI2VResult:
+    """In-memory result of Stage 2B Cloud Neural Image-to-Video synthesis."""
+
+    media_bytes: bytes
+    content_type: str
+    format: I2VOutputFormat
+    width: int
+    height: int
+    frame_count: int
+    fps: int
+    duration_seconds: float
+    engine: str
+    latency_ms: int
+    vram_peak_mb: int
+    cloth_type: str
+    motion_prompt: str
+    zero_pii_ram_only: bool = True
+
+
+@runtime_checkable
+class StillToVideoPipelineProtocol(Protocol):
+    """Pluggable Stage 2B Neural I2V pipeline protocol (SVD-XT / Wan2.1-I2V / test mock)."""
+
+    engine_name: str
+
+    def animate_still_image(
+        self,
+        *,
+        image_rgb: np.ndarray,
+        cloth_type: str,
+        motion_prompt: str,
+        num_frames: int,
+        fps: int,
+    ) -> tuple[list[np.ndarray], int]:
+        """Generate neural catwalk video frames strictly in memory and return `(frames_rgb, vram_peak_mb)`."""
+        ...
+
+
+def _dir_has_i2v_weights(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    for pattern in ("model_index.json", "*.safetensors", "**/*.safetensors"):
+        if any(directory.glob(pattern)):
+            return True
+    return False
+
+
+class DiffusersStillToVideoI2VPipeline:
+    """
+    Production CUDA >= 14 GB VRAM Image-to-Video adapter supporting:
+      - `svd_xt`: `StableVideoDiffusionPipeline` (`stabilityai/stable-video-diffusion-img2vid-xt-1-1`)
+        in FP16 with `enable_model_cpu_offload()` + chunked VAE decoding so it runs smoothly at
+        `0 VND` on Kaggle free `T4 x2` (15 GB per GPU) or Modal L4/L40S.
+      - `wan2_1_i2v`: `WanImageToVideoPipeline` / `DiffusionPipeline` (`Wan2.1-I2V`) in FP16/BF16
+        with CPU offload.
+    Loads strictly from local weights (`local_files_only=True`).
+    """
+
+    def __init__(self, *, backend_id: I2VBackendId, weights_dir: Path) -> None:
+        self.backend_id: I2VBackendId = backend_id
+        self.engine_name: str = I2V_ENGINE_NAMES[backend_id]
+        self.weights_dir = weights_dir
+        self._pipe: Any = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._pipe is not None:
+            return self._pipe
+        try:
+            import torch  # type: ignore[import-not-found]
+            import diffusers  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise VideoWorkerError(
+                code="VIDEO_DIFFUSION_RUNTIME_NOT_INSTALLED",
+                message=(
+                    f"PyTorch + Diffusers CUDA runtime is required to execute '{self.engine_name}'. "
+                    "Install `diffusers>=0.31`, `accelerate`, and CUDA PyTorch on a >= 14 GB GPU node."
+                ),
+                status_code=503,
+            ) from exc
+
+        if not torch.cuda.is_available():
+            raise RemoteGpuInsufficientVramError(
+                gpu_name="CPU",
+                vram_total_mb=0,
+                vram_free_mb=0,
+                min_vram_gb=14.0,
+            )
+
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": torch.float16,
+            "local_files_only": True,
+        }
+        has_fp16_variant = any(self.weights_dir.rglob("*fp16*.safetensors"))
+        if has_fp16_variant:
+            load_kwargs["variant"] = "fp16"
+
+        if self.backend_id == "svd_xt" and hasattr(diffusers, "StableVideoDiffusionPipeline"):
+            pipe = diffusers.StableVideoDiffusionPipeline.from_pretrained(
+                str(self.weights_dir),
+                **load_kwargs,
+            )
+        elif self.backend_id == "wan2_1_i2v" and hasattr(diffusers, "WanImageToVideoPipeline"):
+            pipe = diffusers.WanImageToVideoPipeline.from_pretrained(
+                str(self.weights_dir),
+                **load_kwargs,
+            )
+        else:
+            pipe = diffusers.DiffusionPipeline.from_pretrained(
+                str(self.weights_dir),
+                **load_kwargs,
+            )
+
+        if hasattr(pipe, "enable_model_cpu_offload"):
+            pipe.enable_model_cpu_offload()
+        else:
+            pipe = pipe.to("cuda")
+        if hasattr(pipe, "unet") and hasattr(pipe.unet, "enable_forward_chunking"):
+            try:
+                pipe.unet.enable_forward_chunking()
+            except Exception:
+                pass
+        if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_slicing"):
+            try:
+                pipe.vae.enable_slicing()
+            except Exception:
+                pass
+        self._pipe = pipe
+        return self._pipe
+
+    def animate_still_image(
+        self,
+        *,
+        image_rgb: np.ndarray,
+        cloth_type: str,
+        motion_prompt: str,
+        num_frames: int,
+        fps: int,
+    ) -> tuple[list[np.ndarray], int]:
+        import torch  # type: ignore[import-not-found]
+
+        pipe = self._ensure_loaded()
+        torch.cuda.reset_peak_memory_stats()
+
+        # Portrait 3:4 dimensions divisible by 64 for SVD-XT / Wan2.1 latent alignment
+        target_w, target_h = 576, 768
+        pil_in = Image.fromarray(image_rgb, mode="RGB").resize(
+            (target_w, target_h),
+            Image.Resampling.LANCZOS,
+        )
+        gen = torch.Generator(device="cpu").manual_seed(42)
+
+        with torch.inference_mode():
+            if self.backend_id == "svd_xt":
+                svd_frames = max(14, min(int(num_frames), 25))
+                motion_bucket_id = 110 if cloth_type in ("ao_dai", "overall") else 96
+                out = pipe(
+                    image=pil_in,
+                    width=target_w,
+                    height=target_h,
+                    num_frames=svd_frames,
+                    num_inference_steps=20,
+                    motion_bucket_id=motion_bucket_id,
+                    fps=max(6, min(int(fps), 24)),
+                    noise_aug_strength=0.02,
+                    decode_chunk_size=4,
+                    generator=gen,
+                )
+            else:
+                wan_frames = max(17, min(int(num_frames), 49))
+                out = pipe(
+                    image=pil_in,
+                    prompt=motion_prompt or DEFAULT_I2V_MOTION_PROMPT,
+                    negative_prompt="blurry, distorted face, extra limbs, flicker, low quality",
+                    height=target_h,
+                    width=target_w,
+                    num_frames=wan_frames,
+                    num_inference_steps=20,
+                    guidance_scale=5.0,
+                    generator=gen,
+                )
+
+        raw_out_frames = getattr(out, "frames", None)
+        if raw_out_frames is None:
+            raise VideoWorkerError(
+                code="VIDEO_PIPELINE_OUTPUT_INVALID",
+                message=f"I2V pipeline '{self.engine_name}' returned no output frames.",
+                status_code=500,
+            )
+        seq = raw_out_frames[0] if raw_out_frames and isinstance(raw_out_frames[0], list) else raw_out_frames
+        out_arrays = [
+            np.asarray(f.convert("RGB"), dtype=np.uint8)
+            if isinstance(f, Image.Image)
+            else np.asarray(f, dtype=np.uint8)
+            for f in seq
+        ]
+        peak_mb = int(torch.cuda.max_memory_allocated() // (1024 * 1024))
+        return out_arrays, peak_mb
+
+
+class StillToVideoI2VEngine:
+    """
+    Stage 2B Cloud Neural Image-to-Video Catwalk engine (`POST /v1/video-vton/animate-still`).
+      - Enforces honest `>= video_vton_i2v_min_vram_gb` (default `14.0 GB` -> Kaggle `T4 x2` / Modal L4)
+        and installed I2V checkpoints (`SVD-XT` / `Wan2.1-I2V`). ZERO fake 2D overlay fallback!
+      - Encodes real 3–4s catwalk MP4 or Animated WebP strictly in RAM (`io.BytesIO`) and zeroizes
+        all raw input/output image buffers in `finally:` (100% Zero-PII RAM-only).
+    """
+
+    def __init__(
+        self,
+        settings: VideoWorkerSettings,
+        *,
+        gpu_probe: Callable[[], GpuHardwareInfo] = probe_gpu_hardware,
+        pipeline: StillToVideoPipelineProtocol | None = None,
+    ) -> None:
+        self.settings = settings
+        self._gpu_probe = gpu_probe
+        self._injected_pipeline = pipeline
+        self._production_pipelines: dict[I2VBackendId, DiffusersStillToVideoI2VPipeline] = {}
+
+    def meets_i2v_vram(self, hw: GpuHardwareInfo | None = None) -> bool:
+        info = hw or self._gpu_probe()
+        return info.meets_min_vram(self.settings.video_vton_i2v_min_vram_gb)
+
+    def detect_installed_i2v_backend(self) -> tuple[I2VBackendId, Path] | None:
+        explicit_raw = (self.settings.video_vton_i2v_model_dir or "").strip()
+        if explicit_raw:
+            explicit_dir = Path(explicit_raw).resolve()
+            if _dir_has_i2v_weights(explicit_dir):
+                backend: I2VBackendId = (
+                    "wan2_1_i2v" if "wan" in explicit_dir.name.lower() else "svd_xt"
+                )
+                return backend, explicit_dir
+            return None
+
+        if _dir_has_i2v_weights(self.settings.i2v_svd_xt_dir):
+            return "svd_xt", self.settings.i2v_svd_xt_dir
+        if _dir_has_i2v_weights(self.settings.i2v_wan21_dir):
+            return "wan2_1_i2v", self.settings.i2v_wan21_dir
+        return None
+
+    def is_cloud_i2v_ready(self, hw: GpuHardwareInfo | None = None) -> bool:
+        if self._injected_pipeline is not None:
+            return True
+        info = hw or self._gpu_probe()
+        if not self.meets_i2v_vram(info):
+            return False
+        return self.detect_installed_i2v_backend() is not None
+
+    def _resolve_pipeline(self) -> StillToVideoPipelineProtocol:
+        if self._injected_pipeline is not None:
+            return self._injected_pipeline
+
+        hw = self._gpu_probe()
+        if not self.meets_i2v_vram(hw):
+            raise RemoteGpuInsufficientVramError(
+                gpu_name=hw.gpu_name,
+                vram_total_mb=hw.vram_total_mb,
+                vram_free_mb=hw.vram_free_mb,
+                min_vram_gb=self.settings.video_vton_i2v_min_vram_gb,
+                stream_max_seconds=self.settings.max_stream_seconds,
+            )
+
+        detected = self.detect_installed_i2v_backend()
+        if detected is None:
+            target_dir = self.settings.resolved_i2v_model_dir
+            backend_guess: I2VBackendId = (
+                "wan2_1_i2v" if "wan" in target_dir.name.lower() else "svd_xt"
+            )
+            raise VideoWeightsNotInstalledError(
+                backend=I2V_ENGINE_NAMES[backend_guess],
+                missing_weights=[f"{backend_guess} ({target_dir})"],
+                download_guide=I2V_WEIGHT_DOWNLOAD_GUIDES[backend_guess],
+            )
+
+        backend_id, weights_dir = detected
+        pipe = self._production_pipelines.get(backend_id)
+        if pipe is None or pipe.weights_dir != weights_dir:
+            pipe = DiffusersStillToVideoI2VPipeline(
+                backend_id=backend_id,
+                weights_dir=weights_dir,
+            )
+            self._production_pipelines[backend_id] = pipe
+        return pipe
+
+    async def animate_still(
+        self,
+        *,
+        image_base64: str,
+        cloth_type: str = "upper",
+        motion_prompt: str = DEFAULT_I2V_MOTION_PROMPT,
+        duration_seconds: float = 3.0,
+        fps: int = 12,
+        output_format: str = "mp4",
+    ) -> StillToVideoI2VResult:
+        norm_format = (output_format or "mp4").strip().lower()
+        if norm_format not in ("mp4", "webp"):
+            raise WorkerValidationError(
+                f"Unsupported outputFormat '{output_format}'; expected 'mp4' or 'webp'.",
+                code="INVALID_OUTPUT_FORMAT",
+                details={"outputFormat": output_format, "supported": ["mp4", "webp"]},
+            )
+
+        dur = float(duration_seconds)
+        if not (MIN_I2V_DURATION_SECONDS <= dur <= MAX_I2V_DURATION_SECONDS):
+            raise WorkerValidationError(
+                f"I2V durationSeconds ({dur:.2f}s) must be between {MIN_I2V_DURATION_SECONDS:.1f}s and {MAX_I2V_DURATION_SECONDS:.1f}s.",
+                code="INVALID_CLIP_DURATION",
+                details={
+                    "durationSeconds": dur,
+                    "minSeconds": MIN_I2V_DURATION_SECONDS,
+                    "maxSeconds": MAX_I2V_DURATION_SECONDS,
+                },
+            )
+
+        effective_fps = int(fps)
+        if not (MIN_I2V_FPS <= effective_fps <= MAX_I2V_FPS):
+            raise WorkerValidationError(
+                f"I2V fps ({effective_fps}) must be between {MIN_I2V_FPS} and {MAX_I2V_FPS}.",
+                code="VALIDATION_ERROR",
+                details={"fps": effective_fps, "minFps": MIN_I2V_FPS, "maxFps": MAX_I2V_FPS},
+            )
+
+        clean_prompt = (motion_prompt or DEFAULT_I2V_MOTION_PROMPT).strip()
+        if not clean_prompt:
+            clean_prompt = DEFAULT_I2V_MOTION_PROMPT
+        if len(clean_prompt) > MAX_I2V_PROMPT_CHARS:
+            raise WorkerValidationError(
+                f"motionPrompt exceeds maximum length of {MAX_I2V_PROMPT_CHARS} characters.",
+                code="VALIDATION_ERROR",
+                details={"maxChars": MAX_I2V_PROMPT_CHARS},
+            )
+
+        norm_cloth = normalize_i2v_cloth_type(cloth_type)
+        raw_img_buf: bytearray | None = None
+        image_rgb: np.ndarray | None = None
+        out_frames: list[np.ndarray] = []
+
+        try:
+            # 1) Validate still image magic bytes strictly in RAM
+            raw_img_buf = decode_base64_to_bytearray(
+                image_base64,
+                max_bytes=MAX_IMAGE_BYTES,
+                label="imageBase64",
+                error_code="INVALID_IMAGE_MAGIC_BYTES",
+            )
+            validate_image_magic_bytes(raw_img_buf, label="imageBase64")
+            with Image.open(io.BytesIO(bytes(raw_img_buf))) as img:
+                image_rgb = np.array(img.convert("RGB"), dtype=np.uint8, copy=True)
+
+            # 2) Enforce honest VRAM & I2V weights readiness BEFORE inference (ZERO fake 2D paste!)
+            pipeline = self._resolve_pipeline()
+
+            # 3) Run neural I2V synthesis + encode MP4 or Animated WebP strictly in RAM (`io.BytesIO`)
+            target_frames = max(8, min(MAX_CLIP_FRAMES, int(round(dur * effective_fps))))
+            started = time.perf_counter()
+            out_frames, vram_peak_mb = await asyncio.to_thread(
+                pipeline.animate_still_image,
+                image_rgb=image_rgb,
+                cloth_type=norm_cloth,
+                motion_prompt=clean_prompt,
+                num_frames=target_frames,
+                fps=effective_fps,
+            )
+            if not out_frames:
+                raise VideoWorkerError(
+                    code="VIDEO_PIPELINE_OUTPUT_INVALID",
+                    message=f"I2V pipeline '{pipeline.engine_name}' produced zero frames.",
+                    status_code=500,
+                )
+
+            if norm_format == "webp":
+                media_bytes, content_type = await asyncio.to_thread(
+                    encode_frames_to_animated_webp_bytes,
+                    out_frames,
+                    fps=effective_fps,
+                )
+            else:
+                media_bytes, content_type = await asyncio.to_thread(
+                    encode_frames_to_video_bytes,
+                    out_frames,
+                    fps=effective_fps,
+                    output_format="mp4",
+                )
+
+            latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
+            out_h, out_w = out_frames[0].shape[:2]
+            out_duration = round(len(out_frames) / float(effective_fps), 3)
+
+            return StillToVideoI2VResult(
+                media_bytes=media_bytes,
+                content_type=content_type,
+                format=norm_format,  # type: ignore[arg-type]
+                width=int(out_w),
+                height=int(out_h),
+                frame_count=len(out_frames),
+                fps=effective_fps,
+                duration_seconds=out_duration,
+                engine=pipeline.engine_name,
+                latency_ms=latency_ms,
+                vram_peak_mb=int(vram_peak_mb),
+                cloth_type=norm_cloth,
+                motion_prompt=clean_prompt,
+                zero_pii_ram_only=True,
+            )
+        finally:
+            # Zero-PII RAM hygiene: wipe raw still bytes, decoded image, and intermediate frames
+            zeroize_buffer(raw_img_buf)
+            if image_rgb is not None and image_rgb.flags.writeable:
+                image_rgb.fill(0)
+            for arr in out_frames:
+                if arr.flags.writeable:
+                    arr.fill(0)
+            out_frames.clear()

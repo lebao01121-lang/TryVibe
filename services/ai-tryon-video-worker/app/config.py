@@ -202,6 +202,26 @@ class VideoWorkerSettings(BaseSettings):
         ge=1.0,
         le=64.0,
     )
+    video_vton_lora_path: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "VIDEO_VTON_LORA_PATH",
+            "TRYVIBE_VIDEO_VTON_LORA_PATH",
+        ),
+    )
+    video_vton_i2v_model_dir: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "VIDEO_VTON_I2V_MODEL_DIR",
+            "VIDEO_I2V_MODEL_DIR",
+        ),
+    )
+    video_vton_i2v_min_vram_gb: float = Field(
+        default=14.0,
+        validation_alias="VIDEO_VTON_I2V_MIN_VRAM_GB",
+        ge=1.0,
+        le=192.0,
+    )
 
     @field_validator("max_stream_seconds", mode="after")
     @classmethod
@@ -250,6 +270,36 @@ class VideoWorkerSettings(BaseSettings):
     @property
     def magic_tryon_dir(self) -> Path:
         return (self.resolved_models_dir / "magic-tryon-1.3b-turbo").resolve()
+
+    @property
+    def i2v_svd_xt_dir(self) -> Path:
+        return (self.resolved_models_dir / "svd-xt").resolve()
+
+    @property
+    def i2v_wan21_dir(self) -> Path:
+        return (self.resolved_models_dir / "wan21-i2v").resolve()
+
+    @property
+    def resolved_i2v_model_dir(self) -> Path:
+        raw = (self.video_vton_i2v_model_dir or "").strip()
+        if raw:
+            return Path(raw).resolve()
+        if self.i2v_svd_xt_dir.is_dir():
+            return self.i2v_svd_xt_dir
+        if self.i2v_wan21_dir.is_dir():
+            return self.i2v_wan21_dir
+        return self.i2v_svd_xt_dir
+
+    @property
+    def resolved_lora_path(self) -> Path | None:
+        raw = (self.video_vton_lora_path or "").strip()
+        if not raw:
+            return None
+        return Path(raw).resolve()
+
+    @property
+    def i2v_min_vram_mb(self) -> int:
+        return int(round(self.video_vton_i2v_min_vram_gb * 1024.0))
 
     @property
     def min_vram_mb(self) -> int:

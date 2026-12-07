@@ -562,21 +562,23 @@ _UPSCALER_ORT_LOCK = threading.Lock()
 _UPSCALER_ORT_SESSION: Any = None
 _UPSCALER_ORT_PATH: Path | None = None
 _UPSCALER_ORT_INPUT_NAME: str = ""
+_UPSCALER_ORT_INPUT_DTYPE: Any = np.float32
 
 
 def unload_upscaler_onnx_session() -> bool:
     """Release cached CPU ONNX upscaler session from RAM cleanly."""
-    global _UPSCALER_ORT_SESSION, _UPSCALER_ORT_PATH, _UPSCALER_ORT_INPUT_NAME
+    global _UPSCALER_ORT_SESSION, _UPSCALER_ORT_PATH, _UPSCALER_ORT_INPUT_NAME, _UPSCALER_ORT_INPUT_DTYPE
     with _UPSCALER_ORT_LOCK:
         was_loaded = _UPSCALER_ORT_SESSION is not None
         _UPSCALER_ORT_SESSION = None
         _UPSCALER_ORT_PATH = None
         _UPSCALER_ORT_INPUT_NAME = ""
+        _UPSCALER_ORT_INPUT_DTYPE = np.float32
     return was_loaded
 
 
 def _get_upscaler_ort_session(onnx_path: Path) -> tuple[Any, str] | None:
-    global _UPSCALER_ORT_SESSION, _UPSCALER_ORT_PATH, _UPSCALER_ORT_INPUT_NAME
+    global _UPSCALER_ORT_SESSION, _UPSCALER_ORT_PATH, _UPSCALER_ORT_INPUT_NAME, _UPSCALER_ORT_INPUT_DTYPE
     if importlib.util.find_spec("onnxruntime") is None:
         return None
     resolved = onnx_path.resolve()
@@ -604,7 +606,15 @@ def _get_upscaler_ort_session(onnx_path: Path) -> tuple[Any, str] | None:
             _UPSCALER_ORT_SESSION = session
             _UPSCALER_ORT_PATH = resolved
             _UPSCALER_ORT_INPUT_NAME = str(inputs[0].name)
-            logger.info("Loaded optional CPU 2x ONNX upscaler from %s.", resolved)
+            _UPSCALER_ORT_INPUT_DTYPE = (
+                np.float16 if "float16" in str(getattr(inputs[0], "type", "")).lower() else np.float32
+            )
+            logger.info(
+                "Loaded optional CPU 2x ONNX upscaler from %s (input=%s, dtype=%s).",
+                resolved,
+                _UPSCALER_ORT_INPUT_NAME,
+                np.dtype(_UPSCALER_ORT_INPUT_DTYPE).name,
+            )
             return _UPSCALER_ORT_SESSION, _UPSCALER_ORT_INPUT_NAME
         except Exception as exc:
             logger.warning("Optional ONNX upscaler load failed (%s); falling back to LANCZOS.", exc)
@@ -634,6 +644,14 @@ def _upscale_with_optional_onnx(
         return rgb if rgb.size == output_size else rgb.resize(output_size, Image.Resampling.LANCZOS)
 
     session, input_name = loaded
+    in_dtype: Any = _UPSCALER_ORT_INPUT_DTYPE if session is _UPSCALER_ORT_SESSION else np.float32
+    if session is not _UPSCALER_ORT_SESSION and hasattr(session, "get_inputs"):
+        try:
+            sess_inputs = session.get_inputs()
+            if sess_inputs and "float16" in str(getattr(sess_inputs[0], "type", "")).lower():
+                in_dtype = np.float16
+        except Exception:
+            pass
     try:
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
         h, w = arr.shape[:2]
@@ -653,10 +671,12 @@ def _upscale_with_optional_onnx(
 
                 tile = arr[py0:py1, px0:px1, :]
                 th, tw = tile.shape[:2]
-                inp = np.transpose(tile, (2, 0, 1))[None, :, :, :].astype(np.float32, copy=False)
+                inp = np.transpose(tile, (2, 0, 1))[None, :, :, :].astype(in_dtype, copy=False)
                 raw_out = np.asarray(session.run(None, {input_name: inp})[0], dtype=np.float32)
                 if raw_out.ndim != 4 or raw_out.shape[1] < 3:
                     raise ValueError(f"Unexpected ONNX upscaler output shape: {raw_out.shape}")
+                if not bool(np.isfinite(raw_out).all()):
+                    raise ValueError("ONNX upscaler emitted non-finite pixel values")
 
                 oh, ow = int(raw_out.shape[2]), int(raw_out.shape[3])
                 if scale is None:

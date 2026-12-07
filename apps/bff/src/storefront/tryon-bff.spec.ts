@@ -1485,4 +1485,110 @@ describe('Stage 2 & Stage 4 Try-On Contracts, BFF Proxies & 0:40 Stream Circuit 
     expect(data.zeroPiiRamOnly).toBe(true);
     expect(data.workerSecret).toBeUndefined();
   });
+
+  it('passes through Stage 2B mode, motionPrompt, 95s timeout on animate-still and cloudI2vReady on capabilities', async () => {
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+      verifyRequest: vi.fn(),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+
+    // 1. Capabilities passes through cloudI2vReady=true from ai-tryon
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            activeTier: TryOnProviderTier.TIER3_REALTIME_VIDEO_WEBRTC,
+            realtimeVideoAvailable: true,
+            hdImageVtonAvailable: true,
+            activeProviders: ['SELF_HOSTED_CATVTON_LOCAL', 'remote_stream_vton'],
+            maxStreamSeconds: 40,
+            streamMaxSeconds: 40,
+            streamVtonAvailable: true,
+            liveVideoProvider: 'remote_gpu',
+            retentionSeconds: 900,
+            requiresPrivacyConsent: true,
+            securityShieldsActive: ['VerifiedEndpointAllowlist'],
+            localWorkerOnline: true,
+            weightsReady: true,
+            offlineMotionReelReady: true,
+            cloudI2vReady: true,
+          },
+          error: null,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const capsRes = createResMock();
+    await ctrl.getTryOnCapabilities(
+      { headers: { 'x-guest-session-id': 'guest-stage2b-1' }, ip: '10.0.6.1' } as unknown as AuthenticatedRequest,
+      capsRes.res,
+    );
+    expect(capsRes.getStatus()).toBe(200);
+    const capsBody = capsRes.getBody() as Record<string, unknown>;
+    expect(capsBody.cloudI2vReady).toBe(true);
+    expect((capsBody.data as Record<string, unknown>).cloudI2vReady).toBe(true);
+
+    // 2. Invalid mode -> 400
+    const badModeRes = createResMock();
+    await ctrl.animateStillMotionReel(
+      { imageBase64: 'data:image/webp;base64,UklGRg==', mode: 'invalid_engine' },
+      { headers: { 'content-type': 'application/json' }, ip: '10.0.6.2' } as unknown as BufferedTryOnRequest,
+      badModeRes.res,
+    );
+    expect(badModeRes.getStatus()).toBe(400);
+
+    // 3. mode='cloud_i2v' forwards mode, motionPrompt, outputFormat='mp4' with 95_000ms timeout
+    const proxySpy = vi.spyOn(proxy, 'request').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      contentType: 'application/json',
+      setCookies: [],
+      correlationId: 'corr-stage2b-i2v',
+      isJson: true,
+      body: {
+        ok: true,
+        motionDataUrl: 'data:video/mp4;base64,AAAAIGZ0eXBpc29t',
+        contentType: 'video/mp4',
+        format: 'mp4',
+        width: 576,
+        height: 768,
+        frameCount: 36,
+        fps: 12,
+        durationSeconds: 3.0,
+        engine: 'CLOUD_NEURAL_I2V_SVD_XT',
+        mode: 'cloud_i2v',
+        zeroPiiRamOnly: true,
+      },
+    } as unknown as Awaited<ReturnType<HttpProxyService['request']>>);
+    const cloudRes = createResMock();
+    await ctrl.animateStillMotionReel(
+      {
+        imageBase64: 'data:image/webp;base64,UklGRg==',
+        clothType: 'ao_dai',
+        mode: 'cloud_i2v',
+        motionPrompt: 'runway turn with flowing silk hem',
+        durationSeconds: 3.0,
+        fps: 12,
+        outputFormat: 'mp4',
+      },
+      { headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-stage2b-1' }, ip: '10.0.6.3' } as unknown as BufferedTryOnRequest,
+      cloudRes.res,
+    );
+    expect(cloudRes.getStatus()).toBe(200);
+    expect(proxySpy).toHaveBeenCalledTimes(1);
+    const reqArg = proxySpy.mock.calls[0]?.[0];
+    expect(reqArg?.timeoutMs).toBe(95_000);
+    expect(reqArg?.body).toMatchObject({
+      mode: 'cloud_i2v',
+      motionPrompt: 'runway turn with flowing silk hem',
+      outputFormat: 'mp4',
+      fps: 12,
+    });
+    const cloudBody = cloudRes.getBody() as Record<string, unknown>;
+    expect((cloudBody.data as Record<string, unknown>).contentType).toBe('video/mp4');
+  });
 });

@@ -58,14 +58,19 @@ const TRYON_SIGNALS_ENDPOINT = '/bff/v1/storefront/tryon/signals';
 
 export type TryOnBffReachability = 'unknown' | 'online' | 'offline';
 
-let cachedCapabilitiesSnapshot: TryOnCapabilitiesDTO | null = null;
+export type StorefrontTryOnCapabilities = TryOnCapabilitiesDTO & {
+  offlineMotionReelReady?: boolean;
+  cloudI2vReady?: boolean;
+};
+
+let cachedCapabilitiesSnapshot: StorefrontTryOnCapabilities | null = null;
 let lastBffReachability: TryOnBffReachability = 'unknown';
-let inFlightCapabilitiesPromise: Promise<TryOnCapabilitiesDTO> | null = null;
+let inFlightCapabilitiesPromise: Promise<StorefrontTryOnCapabilities> | null = null;
 let lastCapabilitiesNetworkFailAt = 0;
 
 const CAPABILITIES_OFFLINE_BACKOFF_MS = 4_000;
 
-export function getCachedTryOnCapabilities(): TryOnCapabilitiesDTO | null {
+export function getCachedTryOnCapabilities(): StorefrontTryOnCapabilities | null {
   return cachedCapabilitiesSnapshot;
 }
 
@@ -371,7 +376,7 @@ export function emitTryOnDemandSignal(params: EmitTryOnDemandSignalParams): void
   });
 }
 
-export function buildFallbackCapabilities(): TryOnCapabilitiesDTO {
+export function buildFallbackCapabilities(): StorefrontTryOnCapabilities {
   return {
     activeTier: TryOnProviderTier.UNCONFIGURED,
     realtimeVideoAvailable: false,
@@ -383,6 +388,8 @@ export function buildFallbackCapabilities(): TryOnCapabilitiesDTO {
     securityShieldsActive: [...TRYON_ZERO_TRUST_SHIELDS],
     localWorkerOnline: false,
     weightsReady: false,
+    offlineMotionReelReady: false,
+    cloudI2vReady: false,
     loraLoaded: false,
     vramFreeMb: 0,
     gpuName: undefined,
@@ -415,7 +422,7 @@ function normalizeActiveTier(raw: unknown): TryOnProviderTier {
 export async function fetchTryOnCapabilities(
   headers?: Record<string, string>,
   options?: { force?: boolean },
-): Promise<TryOnCapabilitiesDTO> {
+): Promise<StorefrontTryOnCapabilities> {
   if (inFlightCapabilitiesPromise) {
     return inFlightCapabilitiesPromise;
   }
@@ -427,8 +434,8 @@ export async function fetchTryOnCapabilities(
     return buildFallbackCapabilities();
   }
 
-  let runPromise: Promise<TryOnCapabilitiesDTO> | null = null;
-  runPromise = (async (): Promise<TryOnCapabilitiesDTO> => {
+  let runPromise: Promise<StorefrontTryOnCapabilities> | null = null;
+  runPromise = (async (): Promise<StorefrontTryOnCapabilities> => {
     try {
       const res = await apiFetch<Record<string, unknown>>(CAPABILITIES_ENDPOINT, {
         method: 'GET',
@@ -469,6 +476,13 @@ export async function fetchTryOnCapabilities(
         'local_worker_online',
       );
       const weightsReady = pickBoolean(raw, 'weightsReady', 'weights_ready');
+      const offlineMotionReelReady = pickBoolean(
+        raw,
+        'offlineMotionReelReady',
+        'offline_motion_reel_ready',
+      );
+      const cloudI2vReady =
+        pickBoolean(raw, 'cloudI2vReady', 'cloud_i2v_ready') ?? false;
       const loraLoaded = pickBoolean(raw, 'loraLoaded', 'lora_loaded');
       const vramFreeMb = pickNumber(raw, 'vramFreeMb', 'vram_free_mb');
       const gpuName = pickString(raw, 'gpuName', 'gpu_name');
@@ -499,7 +513,7 @@ export async function fetchTryOnCapabilities(
           'maxStreamSeconds',
         ) ?? TRYON_STREAM_MAX_SECONDS;
 
-      const capabilities: TryOnCapabilitiesDTO = {
+      const capabilities: StorefrontTryOnCapabilities = {
         activeTier: normalizeActiveTier(raw.activeTier),
         realtimeVideoAvailable: Boolean(
           raw.realtimeVideoAvailable || streamVtonAvailable,
@@ -517,6 +531,10 @@ export async function fetchTryOnCapabilities(
             : [...TRYON_ZERO_TRUST_SHIELDS],
         ...(typeof localWorkerOnline === 'boolean' ? { localWorkerOnline } : {}),
         ...(typeof weightsReady === 'boolean' ? { weightsReady } : {}),
+        ...(typeof offlineMotionReelReady === 'boolean'
+          ? { offlineMotionReelReady }
+          : {}),
+        cloudI2vReady,
         ...(typeof loraLoaded === 'boolean' ? { loraLoaded } : {}),
         ...(typeof vramFreeMb === 'number' ? { vramFreeMb } : {}),
         ...(gpuName ? { gpuName } : {}),
@@ -883,13 +901,17 @@ export type MotionReelClothType =
   | 'outerwear'
   | 'ao_dai';
 
+export type MotionReelMode = 'offline_2_5d' | 'cloud_i2v' | 'auto';
+
 export interface MotionReelRequestParams {
   imageDataUrl: string;
   clothType?: MotionReelClothType;
   preset?: MotionReelPreset;
   durationSeconds?: number;
   fps?: number;
-  outputFormat?: 'webp';
+  outputFormat?: 'webp' | 'mp4';
+  mode?: MotionReelMode;
+  motionPrompt?: string;
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
@@ -898,7 +920,7 @@ export interface MotionReelResponse {
   ok: boolean;
   motionDataUrl: string;
   contentType: string;
-  format: 'webp';
+  format: 'webp' | 'mp4';
   width: number;
   height: number;
   frameCount: number;
@@ -906,6 +928,9 @@ export interface MotionReelResponse {
   durationSeconds: number;
   preset: MotionReelPreset;
   depthBackend: string;
+  engine?: string;
+  mode?: MotionReelMode;
+  vramPeakMb?: number;
   latencyMs: number;
   zeroPiiRamOnly: boolean;
 }
@@ -937,17 +962,23 @@ export async function requestOfflineMotionReel(
     clothType = 'upper',
     preset = 'editorial_sway',
     durationSeconds = 3.0,
-    fps = 18,
-    outputFormat = 'webp',
+    mode,
+    motionPrompt,
     headers,
     signal,
   } = params;
+
+  const isCloudRequest = mode === 'cloud_i2v' || mode === 'auto';
+  const fps = params.fps ?? (mode === 'cloud_i2v' ? 12 : 18);
+  const outputFormat: 'webp' | 'mp4' =
+    params.outputFormat ?? (mode === 'cloud_i2v' ? 'mp4' : 'webp');
+  const timeoutMs = isCloudRequest ? 98_000 : 48_000;
 
   if (signal?.aborted) {
     throw createAbortError('Đã hủy tạo Ảnh Động 2.5D.');
   }
 
-  const linked = createLinkedSignal(signal, 48_000);
+  const linked = createLinkedSignal(signal, timeoutMs);
   try {
     const imageBase64 = await convertImageSourceToBase64DataUrl(
       imageDataUrl,
@@ -963,6 +994,7 @@ export async function requestOfflineMotionReel(
         ? { [HTTP_HEADERS.GUEST_SESSION_ID]: getOrCreateGuestSessionId() }
         : {};
 
+    const trimmedPrompt = motionPrompt?.trim();
     const res = await apiFetch<Record<string, unknown>>(ANIMATE_STILL_ENDPOINT, {
       method: 'POST',
       headers: {
@@ -971,7 +1003,7 @@ export async function requestOfflineMotionReel(
       },
       skipAuthRefresh: true,
       signal: linked.signal,
-      timeoutMs: 48_000,
+      timeoutMs,
       body: JSON.stringify({
         imageBase64,
         clothType,
@@ -979,6 +1011,8 @@ export async function requestOfflineMotionReel(
         durationSeconds,
         fps,
         outputFormat,
+        ...(mode ? { mode } : {}),
+        ...(trimmedPrompt ? { motionPrompt: trimmedPrompt } : {}),
       }),
     });
 
@@ -992,20 +1026,30 @@ export async function requestOfflineMotionReel(
         res.error?.code,
         res.error?.message,
       );
-      const code = networkUnreachable
+      const code: string = networkUnreachable
         ? 'BFF_UNREACHABLE'
-        : res.error?.code ??
-          (res.status === 503
-            ? 'LOCAL_VTON_UNAVAILABLE'
-            : 'ANIMATE_STILL_FAILED');
+        : String(
+            res.error?.code ??
+              (res.status === 503
+                ? mode === 'cloud_i2v'
+                  ? 'REMOTE_STREAM_GPU_REQUIRED'
+                  : 'LOCAL_VTON_UNAVAILABLE'
+                : 'ANIMATE_STILL_FAILED'),
+          );
       const message =
-        res.status === 503 || code === 'LOCAL_VTON_UNAVAILABLE'
-          ? 'Worker tạo Ảnh Động 2.5D Offline (:4019) tạm thời chưa sẵn sàng. Ảnh tĩnh HD của bạn vẫn được giữ nguyên.'
-          : mapVietnameseErrorMessage(
-              res.status,
-              res.error?.code,
-              res.error?.message,
-            );
+        mode === 'cloud_i2v' &&
+        (res.status === 503 ||
+          code === 'VIDEO_WEIGHTS_NOT_INSTALLED' ||
+          code === 'REMOTE_GPU_INSUFFICIENT_VRAM' ||
+          code === 'REMOTE_STREAM_GPU_REQUIRED')
+          ? 'Cloud GPU tạo Video AI Thật (:4029) chưa sẵn sàng. Bạn có thể chuyển sang chế độ 2.5D Offline (0₫) ngay bên cạnh.'
+          : res.status === 503 || code === 'LOCAL_VTON_UNAVAILABLE'
+            ? 'Worker tạo Ảnh Động 2.5D Offline (:4019) tạm thời chưa sẵn sàng. Ảnh tĩnh HD của bạn vẫn được giữ nguyên.'
+            : mapVietnameseErrorMessage(
+                res.status,
+                res.error?.code,
+                res.error?.message,
+              );
       throw new TryOnSynthesisError(message, code, {
         statusCode: res.status,
         isNetworkUnreachable: networkUnreachable,
@@ -1014,20 +1058,35 @@ export async function requestOfflineMotionReel(
 
     const raw = asRecord(res.data);
     const motionDataUrl = pickString(raw, 'motionDataUrl', 'motion_data_url');
-    if (!motionDataUrl || !motionDataUrl.startsWith('data:image/')) {
+    if (
+      !motionDataUrl ||
+      (!motionDataUrl.startsWith('data:image/') &&
+        !motionDataUrl.startsWith('data:video/'))
+    ) {
       throw new TryOnSynthesisError(
-        'Dữ liệu Ảnh Động 2.5D trả về không hợp lệ. Vui lòng thử lại.',
+        'Dữ liệu Ảnh Động / Video AI trả về không hợp lệ. Vui lòng thử lại.',
         'ANIMATE_STILL_INVALID_OUTPUT',
         { statusCode: res.status },
       );
     }
 
+    const contentType =
+      pickString(raw, 'contentType', 'content_type') ??
+      (motionDataUrl.startsWith('data:video/') ? 'video/mp4' : 'image/webp');
+    const rawFormat = pickString(raw, 'format')?.toLowerCase();
+    const resolvedFormat: 'webp' | 'mp4' =
+      rawFormat === 'mp4' || contentType.startsWith('video/') ? 'mp4' : 'webp';
+    const rawMode = pickString(raw, 'mode');
+    const resolvedMode: MotionReelMode | undefined =
+      rawMode === 'cloud_i2v' || rawMode === 'offline_2_5d' || rawMode === 'auto'
+        ? rawMode
+        : mode;
+
     return {
       ok: pickBoolean(raw, 'ok') ?? true,
       motionDataUrl,
-      contentType:
-        pickString(raw, 'contentType', 'content_type') ?? 'image/webp',
-      format: 'webp',
+      contentType,
+      format: resolvedFormat,
       width: pickNumber(raw, 'width') ?? 576,
       height: pickNumber(raw, 'height') ?? 768,
       frameCount:
@@ -1039,8 +1098,11 @@ export async function requestOfflineMotionReel(
         durationSeconds,
       preset: normalizeMotionReelPreset(pickString(raw, 'preset'), preset),
       depthBackend:
-        pickString(raw, 'depthBackend', 'depth_backend') ??
+        pickString(raw, 'depthBackend', 'depth_backend', 'engine') ??
         'segformer_silhouette_2_5d',
+      engine: pickString(raw, 'engine'),
+      mode: resolvedMode,
+      vramPeakMb: pickNumber(raw, 'vramPeakMb', 'vram_peak_mb'),
       latencyMs: pickNumber(raw, 'latencyMs', 'latency_ms') ?? 0,
       zeroPiiRamOnly:
         pickBoolean(raw, 'zeroPiiRamOnly', 'zero_pii_ram_only') ?? true,

@@ -1,5 +1,0 @@
-packages:
-  - 'apps/*'
-  - 'services/*'
-  - '!services/ai-tryon'
-  - 'packages/*'

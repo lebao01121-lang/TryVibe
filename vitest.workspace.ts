@@ -6,6 +6,7 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 const candidateWorkspaceProjects = [
   'packages/contracts',
+  'packages/db-client',
   'services/inventory',
   'services/order-rma',
   'services/payment-promo',

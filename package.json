@@ -21,6 +21,7 @@
     "eval:ai:live": "pnpm --filter @atelier/ai-harness eval:live",
     "infra:certs": "node infra/nginx/setup-certs.mjs",
     "infra:local-dev": "node scripts/local-infra-dev.mjs",
+    "verify:db": "node scripts/verify-db-isolation.mjs",
     "verify:phase0": "node scripts/verify-phase0.mjs",
     "verify:phase1": "node scripts/verify-phase1.mjs",
     "verify:phase2": "node scripts/verify-phase2.mjs",

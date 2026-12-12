@@ -12,6 +12,7 @@ const candidateWorkspaceProjects = [
   'services/payment-promo',
   'services/catalog-lookbook',
   'apps/bff',
+  'apps/mcp-copilot',
   'packages/ai-harness',
   'packages/observability',
 ];

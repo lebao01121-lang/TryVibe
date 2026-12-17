@@ -7,10 +7,12 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const candidateWorkspaceProjects = [
   'packages/contracts',
   'packages/db-client',
+  'services/auth-customer',
   'services/inventory',
   'services/order-rma',
   'services/payment-promo',
   'services/catalog-lookbook',
+  'services/media-pipeline',
   'apps/bff',
   'apps/mcp-copilot',
   'packages/ai-harness',

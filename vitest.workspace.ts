@@ -8,6 +8,7 @@ const candidateWorkspaceProjects = [
   'packages/contracts',
   'packages/db-client',
   'services/auth-customer',
+  'services/cart-outfit',
   'services/inventory',
   'services/order-rma',
   'services/payment-promo',

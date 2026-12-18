@@ -12,6 +12,7 @@ const candidateWorkspaceProjects = [
   'services/inventory',
   'services/order-rma',
   'services/payment-promo',
+  'services/notify-review',
   'services/catalog-lookbook',
   'services/media-pipeline',
   'apps/bff',

@@ -1,0 +1,76 @@
+name: tryvibe-video-vton-gpu
+
+# =============================================================================
+# TryVibe Stage 2B — Production NVIDIA CUDA 24GB+ GPU Video VTON Compose Profile
+# Target: RTX 4090 (24GB) / A100 / L4 (RunPod, Vast.ai, LAN GPU Workstation)
+#
+# Usage:
+#   export REMOTE_STREAM_VTON_SECRET="$(openssl rand -hex 32)"
+#   export VIDEO_VTON_MODELS_DIR="/srv/tryvibe-models/video-vton"
+#   docker compose -f infra/docker/docker-compose.video-gpu.yml up -d --build
+#
+# Security:
+#   - ZERO hardcoded secrets (`REMOTE_STREAM_VTON_SECRET` is strictly required).
+#   - RAM-only `tmpfs` scratch mount (zero user video frames persisted on disk).
+#   - Non-root container user (`uid=10001`), `no-new-privileges:true`, log rotation.
+# =============================================================================
+
+x-video-logging: &video-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+services:
+  ai-tryon-video-worker:
+    build:
+      context: ../../services/ai-tryon-video-worker
+      dockerfile: Dockerfile
+    image: tryvibe/ai-tryon-video-worker:1.0.0-cu124
+    container_name: tryvibe-ai-tryon-video-worker
+    restart: unless-stopped
+    logging: *video-logging
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${VIDEO_VTON_BIND_HOST:-127.0.0.1}:${VIDEO_VTON_WORKER_PORT:-4029}:4029/tcp"
+    environment:
+      VIDEO_VTON_WORKER_HOST: "0.0.0.0"
+      VIDEO_VTON_WORKER_PORT: "4029"
+      REMOTE_STREAM_VTON_SECRET: "${REMOTE_STREAM_VTON_SECRET:?REMOTE_STREAM_VTON_SECRET must be set to a strong random secret}"
+      TRYON_STREAM_MAX_SECONDS: "${TRYON_STREAM_MAX_SECONDS:-40}"
+      VIDEO_VTON_MIN_VRAM_GB: "${VIDEO_VTON_MIN_VRAM_GB:-20.0}"
+      VIDEO_VTON_LIVE_ENGINE_MODE: "${VIDEO_VTON_LIVE_ENGINE_MODE:-stream_vton_trt}"
+      VIDEO_VTON_TARGET_FPS: "${VIDEO_VTON_TARGET_FPS:-20}"
+      VIDEO_VTON_RESOLUTION: "${VIDEO_VTON_RESOLUTION:-720}"
+      VIDEO_VTON_MODELS_DIR: "/models"
+      VIDEO_VTON_TMP_DIR: "/tmp/tryvibe-video-worker"
+      VIDEO_VTON_MAX_CONCURRENT_SESSIONS: "${VIDEO_VTON_MAX_CONCURRENT_SESSIONS:-4}"
+      VIDEO_VTON_HOT_SWAP_TRANSITION_MS: "${VIDEO_VTON_HOT_SWAP_TRANSITION_MS:-180}"
+      VIDEO_VTON_ICE_SERVERS_JSON: "${VIDEO_VTON_ICE_SERVERS_JSON:-}"
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
+    volumes:
+      - "${VIDEO_VTON_MODELS_DIR:-../../.project-data/ai-models/video-vton}:/models:ro"
+    tmpfs:
+      - /tmp/tryvibe-video-worker:rw,noexec,nosuid,size=512m
+    shm_size: "4gb"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4029/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
+    networks:
+      - tryvibe_video_gpu_net
+
+networks:
+  tryvibe_video_gpu_net:
+    driver: bridge

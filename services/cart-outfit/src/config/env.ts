@@ -17,6 +17,7 @@ const DEFAULT_CORS_ORIGINS = [
   'http://127.0.0.1:4000',
   'https://localhost',
   'https://admin.localhost',
+  'https://partner.localhost',
 ] as const;
 
 export interface CartOutfitConfig {

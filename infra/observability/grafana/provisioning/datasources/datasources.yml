@@ -1,0 +1,63 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: atelier-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: atelier-tempo
+
+  - name: Tempo
+    uid: atelier-tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: false
+    editable: false
+    jsonData:
+      httpMethod: GET
+      tracesToLogsV2:
+        datasourceUid: atelier-loki
+        spanStartTimeShift: "-1h"
+        spanEndTimeShift: "1h"
+        filterByTraceID: true
+        filterBySpanID: false
+      tracesToMetrics:
+        datasourceUid: atelier-prometheus
+        spanStartTimeShift: "-1h"
+        spanEndTimeShift: "1h"
+      serviceMap:
+        datasourceUid: atelier-prometheus
+      nodeGraph:
+        enabled: true
+      search:
+        hide: false
+
+  - name: Loki
+    uid: atelier-loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    isDefault: false
+    editable: false
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        - name: TraceID
+          datasourceUid: atelier-tempo
+          matcherRegex: "(?:traceId|trace_id)[\"=:\\s]+([0-9a-f]{32})"
+          url: "$${__value.raw}"
+          urlDisplayLabel: View Trace in Tempo
+        - name: Traceparent
+          datasourceUid: atelier-tempo
+          matcherRegex: "traceparent[\"=:\\s]+00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}"
+          url: "$${__value.raw}"
+          urlDisplayLabel: View W3C Trace in Tempo

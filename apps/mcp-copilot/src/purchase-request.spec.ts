@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { BffPassThroughClient } from './bff-client.js';
 import type { McpCopilotConfig } from './config.js';
 import { extractSkuCodesFromPrompt } from './nhap-ai-v2.js';
-import { parsePurchaseNumbers } from './orchestrator.js';
+import { parsePurchaseNumbers, planActionFromRequest } from './orchestrator.js';
 import type { CopilotRagService } from './rag-service.js';
 import { createLiveToolExecutors } from './tools.js';
 
@@ -66,6 +66,22 @@ describe('parsePurchaseNumbers', () => {
       expect(parsePurchaseNumbers(message, [CODE])).toEqual(quantity ? { quantity } : {});
     },
   );
+});
+
+describe('planActionFromRequest', () => {
+  it.each([
+    ['Quy trình duyệt đơn nhập hàng như thế nào?', 'POLICY_RAG_QA'],
+    ['Cho tôi biết quy trình nhập hàng', 'POLICY_RAG_QA'],
+    ['NHAP_AI là gì', 'POLICY_RAG_QA'],
+    [`Tạo đơn nhập hàng theo đúng quy trình cho ${NAME} size M`, 'PO_DRAFT_ONLY'],
+    [`Tạo đơn nhập hàng nháp: 12 ${NAME} size M`, 'PO_DRAFT_ONLY'],
+    [
+      'Kiểm tra các sản phẩm đang được thử đồ AI nhiều trong tuần qua mà tồn kho thấp và lập nháp đơn nhập hàng',
+      'DEMAND_AND_PO_DRAFT',
+    ],
+  ])('"%s" -> %s', (message, plan) => {
+    expect(planActionFromRequest(message)).toBe(plan);
+  });
 });
 
 describe('stock and try-on numbers', () => {

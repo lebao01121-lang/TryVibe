@@ -607,7 +607,7 @@ function resolvePromptRoleScope(roles: readonly Role[]): PromptRoleScope {
   return 'ADMIN_COPILOT';
 }
 
-function planActionFromRequest(
+export function planActionFromRequest(
   message: string,
   context?: Record<string, unknown>,
 ): PlannedAction {
@@ -683,7 +683,13 @@ function planActionFromRequest(
     /\b(get_tryon_demand_signals|thu do(?: ai)? nhieu|tin hieu thu do|nhu cau thu do|try[\s-]?on demand|demand signal|sap het|sap chay hang|luot thu do)\b/.test(
       folded,
     );
+  // "Quy trình đơn nhập hàng như thế nào?" asks for the rules; an order names a code or a number
+  const asksHowItWorks =
+    /\b(?:nhu the nao|the nao|ra sao|la gi)\b|(?<!theo |dung )\b(?:quy trinh|huong dan|quy dinh|chinh sach)\b/.test(
+      folded,
+    ) && !/\d/.test(folded);
   const mentionsPoDraft =
+    !asksHowItWorks &&
     /\b(create_purchase_order_draft|nhap_ai|nhap ai|lap nhap|don nhap hang|tao po|lap po|po draft|purchase order|dat nhap|nhap kho|bo sung ton kho|nhap them)\b/.test(
       folded,
     );

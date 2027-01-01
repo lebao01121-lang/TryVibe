@@ -1,6 +1,11 @@
+import { Role } from '@atelier/contracts';
 import { describe, expect, it } from 'vitest';
+import type { BffPassThroughClient } from './bff-client.js';
+import type { McpCopilotConfig } from './config.js';
 import { extractSkuCodesFromPrompt } from './nhap-ai-v2.js';
 import { parsePurchaseNumbers } from './orchestrator.js';
+import type { CopilotRagService } from './rag-service.js';
+import { createLiveToolExecutors } from './tools.js';
 
 const NAME = 'Quần Culottes Linen Hữu Cơ';
 const CODE = 'AT-AOCALE-C1-M';
@@ -61,4 +66,41 @@ describe('parsePurchaseNumbers', () => {
       expect(parsePurchaseNumbers(message, [CODE])).toEqual(quantity ? { quantity } : {});
     },
   );
+});
+
+describe('stock and try-on numbers', () => {
+  const row = (warehouseCode: string, availableQty: number) => ({
+    skuId: SKU_ID,
+    skuCode: CODE,
+    warehouseCode,
+    availableQty,
+    safetyThreshold: 3,
+  });
+  const rows = [row('HN_ATELIER', 9), row('CENTRAL_WH', 2), row('HCM_SHOWROOM', 7)];
+  const executors = createLiveToolExecutors(
+    {
+      getJson: async (path: string) => ({
+        ok: true,
+        status: 200,
+        data: { items: /stock-levels|nhap-ai-inputs/.test(path) ? rows : [] },
+      }),
+      postJson: async (_path: string, body: unknown) => ({ ok: true, status: 201, data: body }),
+    } as unknown as BffPassThroughClient,
+    { resolveCitations: async () => [] } as unknown as CopilotRagService,
+    { defaultSupplierId: 'sup-a' } as McpCopilotConfig,
+  );
+
+  it('drafts a purchase from the stock of the receiving warehouse', async () => {
+    const draft = (warehouseCode?: string) =>
+      executors.createPurchaseOrderDraft(
+        {
+          warehouseCode,
+          rationale: 'test',
+          items: [{ skuCode: CODE, quantity: 5, unitCostVnd: 500_000 }],
+        },
+        [Role.SUPER_ADMIN],
+      );
+    expect((await draft()).rationale).toContain('Tồn 2 ');
+    expect((await draft('HN_ATELIER')).rationale).toContain('Tồn 9 ');
+  });
 });

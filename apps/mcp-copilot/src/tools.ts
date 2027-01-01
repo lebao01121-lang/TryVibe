@@ -461,6 +461,18 @@ export interface EnrichedInventoryHealthResult {
 
 const FLAGSHIP_PRODUCT_ID = 'abc8d089-785d-4562-89dc-e788ab683f30';
 const FLAGSHIP_SIZE_M_SKU_CODE = 'AT-AOBLLI-C1-M';
+/** Purchases are sent here unless the request names another warehouse. */
+const DEFAULT_RECEIVING_WAREHOUSE = 'CENTRAL_WH';
+
+/** Stock comes as one row per warehouse: with the wanted one last, a Map keyed by SKU keeps its row. */
+function warehouseLast<T extends { warehouseCode?: unknown }>(
+  rows: readonly T[],
+  warehouseCode: string,
+): T[] {
+  return [...rows].sort(
+    (a, b) => Number(a.warehouseCode === warehouseCode) - Number(b.warehouseCode === warehouseCode),
+  );
+}
 
 function asArray<T>(raw: unknown, nestedKeys: readonly string[] = ['items', 'data', 'rows']): T[] {
   if (Array.isArray(raw)) {
@@ -942,7 +954,7 @@ export function createLiveToolExecutors(
         : [];
     const nhapBySkuId = new Map<string, NhapAiV2SkuInputRow>();
     const nhapBySkuCode = new Map<string, NhapAiV2SkuInputRow>();
-    for (const nr of nhapRows) {
+    for (const nr of warehouseLast(nhapRows, DEFAULT_RECEIVING_WAREHOUSE)) {
       if (nr.skuId) nhapBySkuId.set(nr.skuId, nr);
       if (nr.skuCode) nhapBySkuCode.set(nr.skuCode.toUpperCase(), nr);
     }
@@ -1016,7 +1028,7 @@ export function createLiveToolExecutors(
 
     const stockBySkuId = new Map<string, Record<string, unknown>>();
     const stockBySkuCode = new Map<string, Record<string, unknown>>();
-    for (const row of stockRows) {
+    for (const row of warehouseLast(stockRows, DEFAULT_RECEIVING_WAREHOUSE)) {
       const sid = asString(row.skuId ?? row.sku_id);
       const scode = asString(row.skuCode ?? row.sku_code);
       if (sid) stockBySkuId.set(sid, row);
@@ -1432,6 +1444,7 @@ export function createLiveToolExecutors(
     callerRoles,
   ) => {
     const canSeeCost = canRolesReadCostFields(callerRoles);
+    const warehouseCode = input.warehouseCode || DEFAULT_RECEIVING_WAREHOUSE;
 
     const explicitSupplierId = input.supplierId?.trim() || '';
     const requestedSkuCodes = input.items
@@ -1467,7 +1480,7 @@ export function createLiveToolExecutors(
         : [];
     const nhapBySkuCode = new Map<string, NhapAiV2SkuInputRow>();
     const nhapBySkuId = new Map<string, NhapAiV2SkuInputRow>();
-    for (const nr of nhapRows) {
+    for (const nr of warehouseLast(nhapRows, warehouseCode)) {
       if (nr.skuCode) nhapBySkuCode.set(nr.skuCode.toUpperCase(), nr);
       if (nr.skuId) nhapBySkuId.set(nr.skuId, nr);
     }
@@ -1475,7 +1488,10 @@ export function createLiveToolExecutors(
     const stockBySkuCode = new Map<string, Record<string, unknown>>();
     const stockBySkuId = new Map<string, Record<string, unknown>>();
     if (stockRes?.ok) {
-      for (const row of asArray<Record<string, unknown>>(stockRes.data, ['items', 'stockLevels'])) {
+      for (const row of warehouseLast(
+        asArray<Record<string, unknown>>(stockRes.data, ['items', 'stockLevels']),
+        warehouseCode,
+      )) {
         const scode = asString(row.skuCode ?? row.sku_code);
         const sid = asString(row.skuId ?? row.sku_id);
         if (scode) stockBySkuCode.set(scode.toUpperCase(), row);
@@ -1523,7 +1539,6 @@ export function createLiveToolExecutors(
       }
     }
 
-    const warehouseCode = input.warehouseCode || 'WH_HN_CENTRAL';
     const maskedCallerRationale = maskPii(input.rationale);
 
     // A product that was never in stock has no inventory row yet: look its code up in the catalogue

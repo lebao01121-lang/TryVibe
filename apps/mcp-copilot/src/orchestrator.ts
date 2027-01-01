@@ -1967,7 +1967,7 @@ export class RuleBasedMcpOrchestrator {
               warehouseCode:
                 typeof contextObj.warehouseCode === 'string'
                   ? contextObj.warehouseCode
-                  : 'WH_HN_CENTRAL',
+                  : undefined,
               expectedDeliveryDate:
                 typeof contextObj.expectedDeliveryDate === 'string'
                   ? contextObj.expectedDeliveryDate

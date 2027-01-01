@@ -85,6 +85,12 @@ const TIMELINE_STEPS: Array<{ status: OrderStatus; label: string; desc: string }
   },
 ];
 
+// COD is paid on delivery, so the steps before it must not claim a payment.
+const COD_STEP_DESC: Partial<Record<OrderStatus, string>> = {
+  [OrderStatus.AWAITING_PAYMENT]: 'Trả tiền khi nhận hàng',
+  [OrderStatus.CONFIRMED]: 'Đã giữ hàng, chưa thanh toán',
+};
+
 const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   [OrderStatus.PENDING_RESERVATION]: 'Đang giữ tồn kho',
   [OrderStatus.FAILED_OUT_OF_STOCK]: 'Hết hàng khi giữ kho',
@@ -456,7 +462,7 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
       });
 
       socket.on('order:paid', () => {
-        setRealtimeBanner('Đã nhận thanh toán VietQR thành công — Đơn hàng đã được xác nhận!');
+        setRealtimeBanner('Đã nhận thanh toán thành công — Đơn hàng đã được xác nhận!');
         void fetchOrderAndRma();
       });
 
@@ -1380,7 +1386,10 @@ export function OrderDetailClient({ orderCode }: OrderDetailClientProps) {
                 <p className="mt-1 font-editorial text-lg leading-tight font-medium">
                   {step.label}
                 </p>
-                <p className="mt-1 text-[11px] opacity-80">{step.desc}</p>
+                <p className="mt-1 text-[11px] opacity-80">
+                  {(order.paymentMethod === PaymentMethod.COD && COD_STEP_DESC[step.status]) ||
+                    step.desc}
+                </p>
               </li>
             );
           })}

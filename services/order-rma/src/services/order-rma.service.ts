@@ -2854,7 +2854,7 @@ export class OrderRmaService implements OnModuleInit, OnModuleDestroy {
       sideEffects.push(
         this.upstream.emitRealtimeOrderEventNonFatal(
           {
-            event: 'order:paid',
+            event: 'order:updated',
             orderId,
             orderCode,
             status: OrderStatus.CONFIRMED,

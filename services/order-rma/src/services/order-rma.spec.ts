@@ -983,7 +983,7 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
   });
 
   it('executes Checkout Saga with proportional discount allocation, idempotency, and COD Risk Shield enforcement', async () => {
-    const { service, actor } = createOrderHarness({ codTrustScore: 85 });
+    const { service, upstream, actor } = createOrderHarness({ codTrustScore: 85 });
 
     // Missing Idempotency-Key -> 400
     await expect(
@@ -1063,6 +1063,15 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
     expect(codConfirmed.depositRequiredVnd).toBe(Math.round(codConfirmed.grandTotalVnd * 0.2));
     expect(codConfirmed.shipment?.codCollectVnd).toBe(
       codConfirmed.grandTotalVnd - codConfirmed.depositRequiredVnd,
+    );
+    // Nothing is paid yet, so the shopper must not be told that the payment arrived
+    expect(upstream.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode: codConfirmed.orderCode }),
+      expect.anything(),
+    );
+    expect(upstream.emitRealtimeOrderEventNonFatal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:paid' }),
+      expect.anything(),
     );
 
     // 3. COD Risk Shield — Low Trust Score (< 60) blocks even low-value COD order (< 3M)

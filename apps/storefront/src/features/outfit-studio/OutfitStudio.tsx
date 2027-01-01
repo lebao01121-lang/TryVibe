@@ -580,7 +580,8 @@ export function OutfitStudio({
 
   // Fetch live server-calculated Combo discount (-5% for 2 items, -10% for >= 3 items)
   useEffect(() => {
-    if (orderedSelections.length === 0) {
+    // The preview API needs an account; guests keep localTotals, which uses the same rule
+    if (orderedSelections.length === 0 || !getStoredSession()?.accessToken) {
       setPreviewData(null);
       setIsPreviewLoading(false);
       return;

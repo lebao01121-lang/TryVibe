@@ -235,6 +235,8 @@ export function OutfitStudio({
   onOpenBag,
   onOpenTryOn,
 }: OutfitStudioProps) {
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [isInView, setIsInView] = useState(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const flySeqRef = useRef(0);
   const itemCardRefs = useRef<Partial<Record<OutfitSlot, HTMLLIElement | null>>>({});
@@ -1215,8 +1217,20 @@ export function OutfitStudio({
     setViewSide('front');
   }, []);
 
+  // On the home page the studio is one section of many: its bottom bar shows only while it is on screen
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el) return undefined;
+    const observer = new IntersectionObserver((entries) =>
+      setIsInView(Boolean(entries.at(-1)?.isIntersecting)),
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <section
+      ref={sectionRef}
       id="build"
       data-nav-theme="light"
       className={`build ${styles.studioSection} relative pt-10 pb-28 lg:py-16`}
@@ -2016,6 +2030,7 @@ export function OutfitStudio({
       {/* Responsive Mobile (< 1024px) Sticky Bottom Summary Bar */}
       <div
         data-testid="studio-mobile-summary-bar"
+        hidden={!isInView}
         className="fixed inset-x-0 bottom-0 z-[65] flex items-center justify-between gap-3 border-t border-[#B08A4A]/35 bg-[#FBF7EF]/96 px-4 py-3 shadow-[0_-10px_28px_-12px_rgba(28,20,16,0.25)] backdrop-blur-md lg:hidden"
       >
         <div className="min-w-0">

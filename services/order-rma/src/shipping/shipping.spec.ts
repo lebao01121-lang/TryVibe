@@ -441,7 +441,7 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
       items: [{ skuCode: 'TV-SLK-M', name: 'Áo Lụa TryVibe', qty: 1, priceVnd: 1_950_000 }],
     });
     expect(created.provider).toBe('viettelpost');
-    expect(created.trackingCode).toMatch(/^VTP26/);
+    expect(created.trackingCode).toMatch(/^VTP\d{6}/);
     expect(created.rawProviderResponse).toMatchObject({ originWarehouseCode: 'HCM_SHOWROOM' });
 
     const whPayload = {

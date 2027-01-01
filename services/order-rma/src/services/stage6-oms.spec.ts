@@ -621,8 +621,8 @@ describe('Stage 6 OMS/POS Backend Integration (Real PGlite: DoD #1, DoD #2, DoD 
     expect(shipped.status).toBe(OrderStatus.SHIPPED);
     expect(shipped.shipments).toHaveLength(2);
     const [ship1, ship2] = shipped.shipments;
-    expect(ship1!.trackingCode).toMatch(/^VTP26/);
-    expect(ship2!.trackingCode).toMatch(/^VTP26/);
+    expect(ship1!.trackingCode).toMatch(/^VTP\d{6}/);
+    expect(ship2!.trackingCode).toMatch(/^VTP\d{6}/);
     expect(ship1!.trackingCode).not.toBe(ship2!.trackingCode);
     expect(ship1!.labelPdfUrl).toContain(`/v1/orders/admin/shipments/${ship1!.id}/label-pdf`);
 

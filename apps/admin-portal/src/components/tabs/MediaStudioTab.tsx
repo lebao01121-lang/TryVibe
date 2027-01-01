@@ -1167,7 +1167,7 @@ export function MediaStudioTab({
           </div>
         </div>
 
-        <div className="mt-6 grid gap-6 lg:grid-cols-[290px_290px_1fr]">
+        <div className="mt-6 grid gap-6 lg:grid-cols-2 xl:grid-cols-[290px_290px_minmax(0,1fr)]">
           {/* Column 1: Interactive 2:3 Crosshair Calibration Stage */}
           <div>
             <p className={`text-[11px] font-medium uppercase tracking-[0.16em] ${goldTextCls}`}>
@@ -1393,7 +1393,7 @@ export function MediaStudioTab({
           </div>
 
           {/* Column 3: Controls, Pixel BoundingBox Telemetry, Quick Attach & Asset Library */}
-          <div className="flex flex-col justify-between space-y-5">
+          <div className="flex flex-col justify-between space-y-5 lg:col-span-2 xl:col-span-1">
             <div className="space-y-4">
               {/* Anchor Inputs */}
               <div className="grid gap-3 sm:grid-cols-3">

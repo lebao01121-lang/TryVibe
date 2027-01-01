@@ -105,6 +105,11 @@ export function middleware(request: NextRequest) {
 
   // Enforce mandatory authentication on direct visits to customer service routes
   if (isProtectedServicePath(pathname) && !hasValidAuthSessionCookie(request)) {
+    // The client router keeps the answer to a prefetched link. A redirect kept that way still sends
+    // shoppers to the login page after they sign in; an empty answer makes the router load the page itself.
+    if (request.headers.get('sec-fetch-dest') === 'empty') {
+      return new NextResponse(null, { status: 204 });
+    }
     const callbackTarget = `${pathname}${search}`;
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = '/dang-nhap';

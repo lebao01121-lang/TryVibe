@@ -1389,6 +1389,8 @@ export function CheckoutPageClient() {
       setQrCandidateIdx(0);
       setSepayStatusNotice(null);
       setCreatedOrder(order);
+      // The QR screen replaces this page: show it from the top, not from where the button was
+      window.scrollTo(0, 0);
       return;
     }
 

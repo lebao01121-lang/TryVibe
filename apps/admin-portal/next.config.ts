@@ -1,4 +1,5 @@
 import type { NextConfig } from 'next';
+import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 
 // Enable Next.js standalone runtime bundle for Docker/Linux/CI builds (and Windows with Developer Mode via NEXT_OUTPUT_STANDALONE=1).
 // Prevents Next.js 15 copyTracedFiles EPERM on Windows hosts without SeCreateSymbolicLinkPrivilege for pnpm symlinks.
@@ -30,4 +31,9 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// `next dev` must not share a folder with `next build`: mixed output answers 500 "Cannot find module './215.js'".
+// `.next/cache` is the one place a build does not wipe and Turbo does not store.
+export default (phase: string): NextConfig =>
+  phase === PHASE_DEVELOPMENT_SERVER
+    ? { ...nextConfig, distDir: '.next/cache/dev' }
+    : nextConfig;

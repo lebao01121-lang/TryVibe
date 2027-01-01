@@ -1637,7 +1637,8 @@ export function StorefrontChatDrawer({
           aria-label="Mở Cố vấn Stylist AI TryVibe"
           aria-expanded={open}
           onClick={() => onOpenChange(true)}
-          className="fixed right-5 bottom-5 z-[1040] inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-[#B08A4A]/65 bg-[#1C1410] px-4 py-3 text-xs font-medium tracking-[0.12em] text-[#FBF7EF] shadow-[0_18px_42px_-12px_rgba(28,20,16,0.55)] transition-all duration-300 hover:-translate-y-0.5 hover:border-[#EBCF8F] hover:shadow-[0_22px_50px_-12px_rgba(176,138,74,0.48)] active:scale-[0.98] sm:right-6 sm:bottom-6"
+          // Below the drawers and modals (z 85 and up), so it never covers their buttons.
+          className="fixed right-5 bottom-5 z-[80] inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-[#B08A4A]/65 bg-[#1C1410] px-4 py-3 text-xs font-medium tracking-[0.12em] text-[#FBF7EF] shadow-[0_18px_42px_-12px_rgba(28,20,16,0.55)] transition-all duration-300 hover:-translate-y-0.5 hover:border-[#EBCF8F] hover:shadow-[0_22px_50px_-12px_rgba(176,138,74,0.48)] active:scale-[0.98] sm:right-6 sm:bottom-6"
         >
           <span
             aria-hidden="true"

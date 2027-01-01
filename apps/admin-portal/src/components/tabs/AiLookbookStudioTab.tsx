@@ -563,7 +563,7 @@ export function AiLookbookStudioTab() {
     } else {
       const errMsg =
         res.error?.message ||
-        'GPU Worker tự chủ (:4019) chưa sẵn sàng hoặc cần bật pnpm vton:worker để tổng hợp Lookbook CatVTON LoRA.';
+        'GPU Worker tự chủ (:4019) chưa sẵn sàng. Hãy chạy ./run để bật trước khi tổng hợp Lookbook CatVTON LoRA.';
       setLoraError(errMsg);
     }
     setLoraGenerating(false);

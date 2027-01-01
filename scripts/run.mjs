@@ -12,7 +12,7 @@
  *   ./run --reset         Reset volumes / local DBs & MinIO cleanly (no demo seed), migrate & run
  *   ./run --status        Print live status table for infra + Ollama + ports 3000..4010
  *   ./run --down          Free ports 3000..4010 and run `docker compose down`
- *   ./run --verify        Ensure infra ready, run `pnpm eval:ai` + `pnpm verify:all`
+ *   ./run --verify        Run every offline gate (same as `pnpm verify:all`)
  *   ./run --smoke-test    Full Step 1..6 boot, verify 14/14 200 OK, clean exit 0
  *   ./run --docker        Require Docker Desktop strictly (exit 1 if unavailable)
  *   ./run --ollama-docker Start optional `atelier-ollama` Docker profile (`--profile ollama-docker`)
@@ -166,7 +166,7 @@ ${ANSI.bold}Các cờ hỗ trợ:${ANSI.reset}
                       (Để sao lưu trước khi làm sạch toàn bộ, dùng: ${ANSI.cyan}pnpm db:clean-slate${ANSI.reset})
   ${ANSI.green}--status${ANSI.reset}            In bảng kiểm tra nhanh trạng thái Hạ tầng, Ollama, VTON & 14 cổng 3000..4019.
   ${ANSI.green}--down${ANSI.reset}              Giải phóng sạch cổng 3000..4019 và tắt cụm Docker (compose down).
-  ${ANSI.green}--verify${ANSI.reset}            Đảm bảo hạ tầng sẵn sàng, chạy ${ANSI.cyan}pnpm eval:ai${ANSI.reset} + ${ANSI.cyan}pnpm verify:all${ANSI.reset}.
+  ${ANSI.green}--verify${ANSI.reset}            Chạy 5 cổng kiểm định không cần hạ tầng (giống ${ANSI.cyan}pnpm verify:all${ANSI.reset}).
   ${ANSI.green}--smoke-test${ANSI.reset}        Chạy trọn Bước 1 -> Bước 6, xác minh 14/14 cổng trả ${ANSI.green}200 OK${ANSI.reset},
                       in bảng xanh rồi tự động tắt gọn tiến trình (exit 0).
   ${ANSI.green}--docker${ANSI.reset}            Ép bắt buộc Docker Desktop phải đang bật (thoát mã 1 nếu không có).
@@ -1059,26 +1059,18 @@ async function handleDown() {
   console.log('');
 }
 
-async function handleVerify(flags) {
-  console.log(`\n${ANSI.bold}${ANSI.cyan}[VERIFY] Khởi chạy cổng kiểm định AI Harness (pnpm eval:ai) & Tổng kiểm toán (pnpm verify:all)...${ANSI.reset}`);
-  const docker = inspectDockerStatus();
-  if (flags.strictDocker && !docker.running) {
-    printDockerRequiredGuide(docker.installed);
-    process.exit(1);
+async function handleVerify() {
+  const gates = ['eval:ai', 'verify:ui', 'verify:db', 'verify:arch', 'git:check-safe'];
+  for (const gate of gates) {
+    console.log(`\n${ANSI.bold}${ANSI.cyan}[VERIFY] pnpm ${gate}${ANSI.reset}`);
+    const res = await runForeground('pnpm', [gate]);
+    if (!res.ok) {
+      logErr(`Cổng kiểm định \`pnpm ${gate}\` không đạt.`);
+      process.exit(res.code || 1);
+    }
   }
-  if (docker.running && !flags.forceLocal) {
-    logInfo('Docker đang chạy — đảm bảo cụm hạ tầng online trước khi kiểm định...');
-    await runForeground('docker', ['compose', '-f', COMPOSE_FILE, 'up', '-d']);
-    await waitForDockerHealthy(90_000);
-  } else {
-    logWarn('Chạy kiểm định ở chế độ INFRA_MODE=LOCAL_DEV_HARNESS (verify:all sẽ tự bật/dọn sạch hạ tầng).');
-  }
-
-  const evalRes = await runForeground('pnpm', ['eval:ai']);
-  if (!evalRes.ok) process.exit(evalRes.code || 1);
-
-  const allRes = await runForeground('pnpm', ['verify:all']);
-  process.exit(allRes.ok ? 0 : allRes.code || 1);
+  logOk(`${gates.length}/${gates.length} cổng kiểm định đều đạt.`);
+  process.exit(0);
 }
 
 // ============================================================================
@@ -1163,7 +1155,7 @@ async function main() {
     process.exit(0);
   }
   if (flags.verify) {
-    await handleVerify(flags);
+    await handleVerify();
     process.exit(0);
   }
 
@@ -1427,7 +1419,7 @@ async function main() {
     const missingOptionalSpecs = allSelectedSpecs.filter((s) => s.optionalMissing);
     for (const ms of missingOptionalSpecs) {
       logWarn(
-        `Chưa tìm thấy môi trường GPU Worker cục bộ tại ${ms.missingVenvDir} — bỏ qua tự khởi chạy ${ms.tag} (hệ thống vẫn chạy bình thường, không crash). Cài đặt 100% trên ổ D: bằng lệnh: powershell -ExecutionPolicy Bypass -File scripts/setup-local-vton-worker.ps1 -Install`,
+        `Chưa tìm thấy môi trường GPU Worker cục bộ tại ${ms.missingVenvDir} — bỏ qua tự khởi chạy ${ms.tag} (hệ thống vẫn chạy bình thường, không crash).`,
       );
     }
     const specs = allSelectedSpecs.filter((s) => !s.optionalMissing);

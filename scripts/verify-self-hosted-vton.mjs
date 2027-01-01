@@ -10,7 +10,7 @@
  *   - ZERO bytes written to `C:`.
  *
  * 5 Automated Verification Gates:
- *   Gate 1 — Config, Roadmap & Zero 3rd-Party Default (`lotrinh.md`, `.env`, `.env.example`, `package.json`, `setup-local-vton-worker.ps1`)
+ *   Gate 1 — Config, Roadmap & Zero 3rd-Party Default (`lotrinh.md`, `.env`, `.env.example`, `package.json`)
  *   Gate 2 — Training Suite (`ml/vton-train/`) Syntax, Notebook JSON, Zero-PII Negative Tests & 4/4 `--dry-run`
  *   Gate 3 — Local 4GB GPU Worker (`services/ai-tryon-worker/`) `py_compile`, Contract Pytest, 4GB Optimizations & Zero External URLs
  *   Gate 4 — `services/ai-tryon` 5 Zero-Trust Shields + Full Pytest & Zero-Torch Web Venv Isolation
@@ -445,56 +445,6 @@ async function gate1ConfigRoadmap({ check }) {
     'package.json wires "verify:vton-selfhosted" -> "node scripts/verify-self-hosted-vton.mjs"',
     `package.json "verify:vton-selfhosted" mismatch: ${pkg.scripts?.['verify:vton-selfhosted']}`,
   );
-  check(
-    typeof pkg.scripts?.['vton:worker'] === 'string' &&
-      pkg.scripts['vton:worker'].includes('scripts/setup-local-vton-worker.ps1'),
-    'package.json wires "vton:worker" -> scripts/setup-local-vton-worker.ps1',
-    `package.json "vton:worker" missing or invalid: ${pkg.scripts?.['vton:worker']}`,
-  );
-
-  // 1.5 scripts/setup-local-vton-worker.ps1
-  const ps1Path = path.join(ROOT_DIR, 'scripts', 'setup-local-vton-worker.ps1');
-  check(
-    fs.existsSync(ps1Path),
-    'scripts/setup-local-vton-worker.ps1 exists',
-    'Missing scripts/setup-local-vton-worker.ps1',
-  );
-  if (fs.existsSync(ps1Path)) {
-    const ps1 = fs.readFileSync(ps1Path, 'utf8');
-    const ps1Checks = [
-      ['.project-data isolation', /\.project-data/i],
-      ['vton-worker-venv on D:', /vton-worker-venv/i],
-      ['UV_CACHE_DIR & PIP_CACHE_DIR', /UV_CACHE_DIR[\s\S]*PIP_CACHE_DIR/],
-      ['HF_HOME & TORCH_HOME', /HF_HOME[\s\S]*TORCH_HOME/],
-      ['TEMP & TMP override', /\$env:TEMP[\s\S]*\$env:TMP/],
-      ['HF_HUB_OFFLINE=1 on -Run', /HF_HUB_OFFLINE\s*=\s*"1"/],
-    ];
-    for (const [label, re] of ps1Checks) {
-      check(
-        re.test(ps1),
-        `setup-local-vton-worker.ps1 enforces ${label}`,
-        `setup-local-vton-worker.ps1 missing: ${label}`,
-      );
-    }
-    check(
-      !/["']C:\\/i.test(ps1),
-      'setup-local-vton-worker.ps1 contains 0 hardcoded C:\\ storage paths',
-      'setup-local-vton-worker.ps1 contains a hardcoded C:\\ path',
-    );
-
-    if (IS_WIN) {
-      const astCmd = await runCommand('powershell', [
-        '-NoProfile',
-        '-Command',
-        `$tokens=$null; $errs=$null; [System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replace(/'/g, "''")}', [ref]$tokens, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } else { Write-Output 'AST_OK' }`,
-      ]);
-      check(
-        astCmd.code === 0 && astCmd.stdout.includes('AST_OK'),
-        'setup-local-vton-worker.ps1 passed PowerShell AST parse (0 syntax errors)',
-        `setup-local-vton-worker.ps1 syntax error: ${tailLines(astCmd.stderr || astCmd.stdout, 5)}`,
-      );
-    }
-  }
 }
 
 // =============================================================================

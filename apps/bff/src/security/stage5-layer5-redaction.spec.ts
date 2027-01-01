@@ -677,6 +677,39 @@ describe('Stage 5 DoD #5 — BFF Layer-5 Redaction & SQL P&L Proxies', () => {
     }
   });
 
+  it('counts completed try-ons per Vietnamese day for the overview chart', async () => {
+    const config = createMockBffConfig();
+    const ctrl = new AdminPhase5Controller(
+      config,
+      new HttpProxyService(config),
+      {} as unknown as CacheInvalidationService,
+      {} as unknown as BffRedisService,
+      {} as unknown as AuditLoggerService,
+    );
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const items = String(input).includes('/v1/tryon/signals')
+        ? [
+            // 18:30 UTC is already the next morning in Vietnam
+            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T18:30:00.123456+00:00' },
+            { signalType: 'TRYON_COMPLETED', createdAt: '2027-01-01T03:00:00+00:00' },
+            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T10:00:00+00:00' },
+            { signalType: 'MO_PHONG_THU', createdAt: '2026-12-31T10:00:00+00:00' },
+          ]
+        : [];
+      return new Response(JSON.stringify({ success: true, data: { items } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const cap = createCaptureRes();
+    await ctrl.getTryOnDemandSummary({}, createMockReq(), cap.res, makeUser(Role.SUPER_ADMIN));
+    expect((cap.getBody() as { data: { dailyTryOns: unknown } }).data.dailyTryOns).toEqual({
+      '2026-12-31': 1,
+      '2027-01-01': 2,
+    });
+  });
+
   it('enforces unconditional Layer-5 redaction across ALL Storefront (:3000) endpoints for CUSTOMER', async () => {
     const config = createMockBffConfig();
     const proxy = new HttpProxyService(config);

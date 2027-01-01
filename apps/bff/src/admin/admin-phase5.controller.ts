@@ -1387,6 +1387,8 @@ export class AdminPhase5Controller {
       THEM_GIO_SAU_THU: 0,
       MUA_SAU_THU: 0,
     };
+    // shortcut: counted within the 500 newest signals, ask ai-tryon for daily totals once shops pass that in 21 days
+    const dailyTryOns: Record<string, number> = {};
 
     if (rawSignalsRes?.ok) {
       const rawData = extractDataObject(rawSignalsRes.body);
@@ -1399,6 +1401,11 @@ export class AdminPhase5Controller {
           signalCounts.MO_PHONG_THU += 1;
         } else if (sig === 'THU_THANH_CONG' || sig === 'TRYON_COMPLETED') {
           signalCounts.THU_THANH_CONG += 1;
+          const at = Date.parse(String(ev.createdAt));
+          if (!Number.isNaN(at)) {
+            const vnDay = new Date(at + 7 * 3_600_000).toISOString().slice(0, 10);
+            dailyTryOns[vnDay] = (dailyTryOns[vnDay] ?? 0) + 1;
+          }
         } else if (sig === 'THEM_GIO_SAU_THU' || sig === 'ADD_TO_CART_AFTER_TRYON') {
           signalCounts.THEM_GIO_SAU_THU += 1;
         } else if (sig === 'MUA_SAU_THU' || sig === 'PURCHASE_AFTER_TRYON') {
@@ -1452,6 +1459,7 @@ export class AdminPhase5Controller {
                 THU_THANH_CONG: totalTryOns,
                 THEM_GIO_SAU_THU: totalAtc,
               },
+              dailyTryOns,
               tryOnToCartRate: Number((overallRatePct / 100).toFixed(4)),
               tryOnToCartRatePct: overallRatePct,
             },

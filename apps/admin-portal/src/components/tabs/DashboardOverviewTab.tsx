@@ -18,7 +18,6 @@ import {
   Role,
   hasPermission,
   type BiPnlWaterfallResponseDto,
-  type InventoryLedgerEntryDto,
   type OrderDTO,
   type ProductSpuDto,
   type PurchaseOrderDTO,
@@ -146,6 +145,8 @@ interface TryOnDemandSummarySnapshot {
   };
   tryOnToCartRate?: number;
   tryOnToCartRatePct?: number;
+  /** Completed try-ons per day, keyed YYYY-MM-DD */
+  dailyTryOns?: Record<string, number>;
 }
 
 interface DlqSnapshot {
@@ -434,9 +435,6 @@ export function DashboardOverviewTab({
   const [rmas, setRmas] = useState<RmaRequestDTO[]>([]);
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
   const [stockLevels, setStockLevels] = useState<StockLevelAdminDto[]>([]);
-  const [ledgerEntries, setLedgerEntries] = useState<InventoryLedgerEntryDto[]>(
-    [],
-  );
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderDTO[]>([]);
   const [users, setUsers] = useState<UserSummaryDto[]>([]);
   const [healthCluster, setHealthCluster] =
@@ -493,7 +491,6 @@ export function DashboardOverviewTab({
       rmaRes,
       productsRes,
       stockRes,
-      ledgerRes,
       poRes,
       clusterRes,
       funnelRes,
@@ -509,9 +506,6 @@ export function DashboardOverviewTab({
         : null,
       canReadInventory
         ? adminFetch<unknown>('/api/v1/admin/inventory/stock-levels')
-        : null,
-      canReadInventory
-        ? adminFetch<unknown>('/api/v1/admin/inventory/ledger')
         : null,
       canReadPo
         ? adminFetch<unknown>('/api/v1/admin/procurement/purchase-orders')
@@ -546,8 +540,6 @@ export function DashboardOverviewTab({
       setProducts(extractList<ProductSpuDto>(productsRes.data));
     if (stockRes?.ok)
       setStockLevels(extractList<StockLevelAdminDto>(stockRes.data));
-    if (ledgerRes?.ok)
-      setLedgerEntries(extractList<InventoryLedgerEntryDto>(ledgerRes.data));
     if (poRes?.ok)
       setPurchaseOrders(extractList<PurchaseOrderDTO>(poRes.data));
     if (clusterRes?.ok && clusterRes.data) setHealthCluster(clusterRes.data);
@@ -894,7 +886,7 @@ export function DashboardOverviewTab({
     let daysCount = timeframe === '7d' ? 7 : timeframe === '14d' ? 14 : 10;
 
     const orderDateMap = new Map<string, { count: number; rev: number }>();
-    const ledgerDateMap = new Map<string, number>();
+    const dailyTryOns = tryOnDemand?.dailyTryOns ?? {};
     let earliestTs = now.getTime();
 
     const validRevenueStatuses = new Set<OrderStatus>([
@@ -932,12 +924,8 @@ export function DashboardOverviewTab({
       }
     }
 
-    for (const entry of ledgerEntries) {
-      const dt = new Date(entry.createdAt);
-      if (Number.isNaN(dt.getTime())) continue;
-      if (dt.getTime() < earliestTs) earliestTs = dt.getTime();
-      const key = toDayKey(dt);
-      ledgerDateMap.set(key, (ledgerDateMap.get(key) ?? 0) + 1);
+    for (const day of Object.keys(dailyTryOns)) {
+      earliestTs = Math.min(earliestTs, Date.parse(day));
     }
 
     if (timeframe === 'all') {
@@ -953,23 +941,8 @@ export function DashboardOverviewTab({
       keys.push(toDayKey(d));
     }
 
-    // Distribute live Try-On total across buckets weighted by real daily order/ledger activity (keeping exact total sum)
-    const totalTryOnSignal = metrics.tryOnSessions;
-    const rawWeights = keys.map((k, idx) => {
-      const o = orderDateMap.get(k)?.count ?? 0;
-      const l = ledgerDateMap.get(k) ?? 0;
-      if (o > 0 || l > 0) return o * 3 + l + 1;
-      return idx === keys.length - 1 ? 2 : 0.45;
-    });
-    const weightSum = rawWeights.reduce((s, w) => s + w, 0) || 1;
-
-    return keys.map((key, idx) => {
+    return keys.map((key) => {
       const o = orderDateMap.get(key) ?? { count: 0, rev: 0 };
-      const ledgerHits = ledgerDateMap.get(key) ?? 0;
-      const allocatedTryOn =
-        totalTryOnSignal > 0
-          ? Math.round((totalTryOnSignal * (rawWeights[idx] ?? 0)) / weightSum)
-          : ledgerHits;
 
       return {
         key,
@@ -977,10 +950,10 @@ export function DashboardOverviewTab({
         fullDate: key,
         orderCount: o.count,
         revenueVnd: o.rev,
-        aiActivity: Math.max(allocatedTryOn, o.count > 0 ? o.count : 0),
+        aiActivity: dailyTryOns[key] ?? 0,
       };
     });
-  }, [orders, pnlWaterfall, ledgerEntries, timeframe, metrics.tryOnSessions]);
+  }, [orders, pnlWaterfall, tryOnDemand, timeframe]);
 
   // 7-bar sparkline values for Card 1
   const miniBarHeights = useMemo(() => {
@@ -1133,11 +1106,10 @@ export function DashboardOverviewTab({
   }, [recentQueue]);
 
   // Derived data for LiveChartPrimitives (zero random jitter, 100% real API metrics)
-  const tryOnCurveValues = useMemo(() => {
-    const slice = chartBuckets.slice(-7).map((b) => b.aiActivity);
-    if (slice.some((v) => v > 0)) return slice;
-    return [0, 0, 0, 0, 0, 0, metrics.tryOnSessions];
-  }, [chartBuckets, metrics.tryOnSessions]);
+  const tryOnCurveValues = useMemo(
+    () => chartBuckets.slice(-7).map((b) => b.aiActivity),
+    [chartBuckets],
+  );
 
   const comboChartPoints = useMemo(
     () =>
@@ -1613,7 +1585,7 @@ export function DashboardOverviewTab({
                     backgroundColor: darkMode ? '#34D399' : '#059669',
                   }}
                 />
-                Lượt thử AI &amp; Doanh thu (Miền)
+                Lượt thử AI (Miền)
               </span>
             </div>
           </div>
@@ -1622,9 +1594,9 @@ export function DashboardOverviewTab({
             className="mt-4"
             points={comboChartPoints}
             barLabel="Số đơn hàng (Cột)"
-            lineLabel="Tín hiệu AI / Kho (Miền)"
+            lineLabel="Lượt thử AI (Miền)"
             formatBarValue={(v) => `${Math.round(v)} đơn`}
-            formatLineValue={(v) => `${Math.round(v)} tín hiệu`}
+            formatLineValue={(v) => `${Math.round(v)} lượt`}
             timeframes={[
               { id: '7d', label: '7 ngày' },
               { id: '14d', label: '14 ngày' },

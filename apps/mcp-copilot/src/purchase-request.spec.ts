@@ -103,4 +103,13 @@ describe('stock and try-on numbers', () => {
     expect((await draft()).rationale).toContain('Tồn 2 ');
     expect((await draft('HN_ATELIER')).rationale).toContain('Tồn 9 ');
   });
+
+  it('reports no try-ons when nobody has tried anything', async () => {
+    const demand = await executors.getTryOnDemandAnalytics({}, [Role.SUPER_ADMIN]);
+    expect(demand.signals).toMatchObject([
+      { skuCode: CODE, tryOnSessions: 0, addToCartCount: 0, currentAvailableQty: 2 },
+    ]);
+    expect(demand.highDemandLowStock).toEqual([]);
+    expect(demand.signalCounts.MO_PHONG_THU).toBe(0);
+  });
 });

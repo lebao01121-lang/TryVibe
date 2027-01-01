@@ -1092,9 +1092,12 @@ export function createLiveToolExecutors(
             ? Number(((addToCartCount / tryOnSessions) * 100).toFixed(2))
             : 0;
       const tryOnToCartRate = Number((tryOnToCartRatePct / 100).toFixed(4));
-      const currentAvailableQty = matchedStock
-        ? asNumber(matchedStock.availableQty ?? matchedStock.available_qty, 0)
-        : 2;
+      const nhapMatch =
+        (skuId ? nhapBySkuId.get(skuId) : undefined) ??
+        nhapBySkuCode.get(skuCode.toUpperCase());
+      const currentAvailableQty =
+        nhapMatch?.availableQty ??
+        asNumber(matchedStock?.availableQty ?? matchedStock?.available_qty, 0);
       const safetyThreshold = matchedStock
         ? asNumber(matchedStock.safetyThreshold ?? matchedStock.safety_threshold, 10)
         : 10;
@@ -1107,9 +1110,6 @@ export function createLiveToolExecutors(
             : 'LOW';
 
       const rawCost = matchedStock?.costPriceVnd ?? matchedStock?.unitCostVnd ?? matchedStock?.cost_price;
-      const nhapMatch =
-        (skuId ? nhapBySkuId.get(skuId) : undefined) ??
-        nhapBySkuCode.get(skuCode.toUpperCase());
       const tryonCount7d = asNumber(
         d.tryonCount7d ?? d.tryon_count_7d ?? nhapMatch?.tryonCount7d,
         tryOnSessions,
@@ -1169,12 +1169,14 @@ export function createLiveToolExecutors(
     }
 
     // Supplement with live low-stock SKUs from inventory if not already present in demand summary
-    for (const row of stockRows) {
+    for (const row of stockBySkuCode.values()) {
       const skuCode = asString(row.skuCode ?? row.sku_code);
       if (!skuCode || seenSkuCodes.has(skuCode.toUpperCase())) {
         continue;
       }
-      const avail = asNumber(row.availableQty ?? row.available_qty, 0);
+      const avail =
+        nhapBySkuCode.get(skuCode.toUpperCase())?.availableQty ??
+        asNumber(row.availableQty ?? row.available_qty, 0);
       const threshold = asNumber(row.safetyThreshold ?? row.safety_threshold, 10);
       if (avail <= threshold) {
         const rawCost = row.costPriceVnd ?? row.unitCostVnd ?? row.cost_price;
@@ -1191,13 +1193,13 @@ export function createLiveToolExecutors(
           skuId: asString(row.skuId ?? row.sku_id),
           skuCode,
           size: asString(row.sizeCode ?? row.size, inferSizeFromSkuCode(skuCode)),
-          tryOnSessions: 12,
-          addToCartCount: 4,
-          purchaseCount: 1,
+          tryOnSessions: 0,
+          addToCartCount: 0,
+          purchaseCount: 0,
           currentAvailableQty: avail,
           safetyThreshold: threshold,
-          tryOnToCartRate: 0.3333,
-          tryOnToCartRatePct: 33.33,
+          tryOnToCartRate: 0,
+          tryOnToCartRatePct: 0,
           stockoutRisk: avail <= 5 ? 'HIGH' : 'MEDIUM',
           ...(canSeeCost && rawCost !== undefined ? { cost_price: asNumber(rawCost) } : {}),
         });
@@ -1217,7 +1219,7 @@ export function createLiveToolExecutors(
     const sumAtc = finalSignals.reduce((s, e) => s + e.addToCartCount, 0);
     const sumPurchases = finalSignals.reduce((s, e) => s + e.purchaseCount, 0);
     const signalCounts: LiveTryOnSignalCounts = {
-      MO_PHONG_THU: asNumber(rawCountsObj?.MO_PHONG_THU, Math.max(sumTryOns, 1)),
+      MO_PHONG_THU: asNumber(rawCountsObj?.MO_PHONG_THU, sumTryOns),
       THU_THANH_CONG: asNumber(rawCountsObj?.THU_THANH_CONG, sumTryOns),
       THEM_GIO_SAU_THU: asNumber(rawCountsObj?.THEM_GIO_SAU_THU, sumAtc),
       MUA_SAU_THU: asNumber(rawCountsObj?.MUA_SAU_THU, sumPurchases),
@@ -1233,6 +1235,7 @@ export function createLiveToolExecutors(
 
     const highDemandLowStock = finalSignals.filter(
       (s) =>
+        s.tryOnSessions > 0 &&
         s.currentAvailableQty <= s.safetyThreshold &&
         (s.stockoutRisk === 'HIGH' || s.tryOnToCartRatePct >= 15 || s.currentAvailableQty <= 5),
     );

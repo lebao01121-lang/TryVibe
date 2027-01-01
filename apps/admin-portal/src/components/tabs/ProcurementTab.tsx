@@ -10,7 +10,10 @@ import {
   type StockLevelAdminDto,
   type WarehouseDto,
 } from '@atelier/contracts';
-import { AnimatedTelemetryNumber } from '@atelier/motion-kit';
+import {
+  AnimatedTelemetryNumber,
+  LiveStreamProgressBar,
+} from '@atelier/motion-kit';
 import { adminFetch, extractList, getAdminSession } from '@/lib/api-client';
 import { InboundApVietQrPanel } from './procurement/InboundApVietQrPanel';
 import { InboundGrnRtvPanel } from './procurement/InboundGrnRtvPanel';
@@ -154,6 +157,12 @@ export function ProcurementTab({
         ),
     [payables],
   );
+  const payableTotalVnd = useMemo(
+    () => payables.reduce((sum, p) => sum + p.amountPayableVnd, 0),
+    [payables],
+  );
+  // floor: never show 100% while something is still owed
+  const settledPct = Math.floor((1 - unpaidTotalVnd / payableTotalVnd) * 100);
 
   const handleRefreshAll = async () => {
     await loadAll();
@@ -187,6 +196,17 @@ export function ProcurementTab({
                   <AnimatedTelemetryNumber value={unpaidTotalVnd} format="vnd" />
                 </strong>
               </p>
+            ) : null}
+            {showCostData && payableTotalVnd > 0 ? (
+              <LiveStreamProgressBar
+                percent={settledPct}
+                tone="emerald"
+                height="xs"
+                label="Đã tất toán"
+                rightText={`${settledPct}%`}
+                ariaLabel="Tỷ lệ đã tất toán công nợ xưởng"
+                className="mt-2 max-w-xs text-[#7A6A5B]"
+              />
             ) : null}
           </div>
 

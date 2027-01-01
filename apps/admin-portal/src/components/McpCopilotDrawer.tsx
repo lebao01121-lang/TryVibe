@@ -1684,7 +1684,11 @@ export function McpCopilotDrawer({
           aria-hidden="true"
           className="relative flex h-7 w-7 items-center justify-center rounded-full border border-[#EBCF8F]/60 bg-[#2B2019] text-[#EBCF8F]"
         >
-          <IconSparkle className="h-3.5 w-3.5" />
+          <span className="absolute inset-0 overflow-hidden rounded-full">
+            <span className="telemetry-anim telemetry-copilot-halo-ring" />
+            <span className="absolute inset-0.5 rounded-full bg-[#2B2019]" />
+          </span>
+          <IconSparkle className="relative h-3.5 w-3.5" />
           <span
             className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[#1C1410] ${
               ollamaInfo.reachable ? 'bg-emerald-400' : 'bg-amber-400'
@@ -1830,14 +1834,16 @@ export function McpCopilotDrawer({
             ) : (
               <>
                 <ul className="adm-chat-scroll max-h-52 space-y-1.5 overflow-y-auto pr-1">
-                  {sessionsPagination.paginatedItems.map((item) => {
+                  {sessionsPagination.paginatedItems.map((item, idx) => {
                     const isActive = item.id === sessionId;
                     const isConfirmingDelete =
                       confirmDeleteSessionId === item.id;
                     return (
                       <li
                         key={item.id}
-                        className={`group flex items-center gap-2 rounded-2xl border px-3 py-2 transition-colors ${
+                        style={{ '--row-idx': idx } as CSSProperties}
+                        // A stagger row that is paused stays at opacity 0, so drop the animation when motion is off.
+                        className={`telemetry-row-stagger motion-reduce:animate-none! in-data-[live-motion=paused]:animate-none! group flex items-center gap-2 rounded-2xl border px-3 py-2 transition-colors ${
                           isActive
                             ? 'border-[#1C1410]/80 bg-white shadow-2xs'
                             : 'border-transparent bg-white/70 hover:border-[#D8C5A3] hover:bg-white'

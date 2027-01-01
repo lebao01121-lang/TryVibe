@@ -45,6 +45,7 @@ export interface CartOutfitConfig {
   upstreams: {
     catalogServiceUrl: string;
     inventoryServiceUrl: string;
+    paymentPromoServiceUrl: string;
   };
 }
 
@@ -132,6 +133,9 @@ export function loadCartOutfitConfig(): CartOutfitConfig {
   const inventoryServiceUrl = (
     process.env.INVENTORY_SERVICE_URL?.trim() || 'http://127.0.0.1:4004'
   ).replace(/\/+$/, '');
+  const paymentPromoServiceUrl = (
+    process.env.PAYMENT_PROMO_SERVICE_URL?.trim() || 'http://127.0.0.1:4007'
+  ).replace(/\/+$/, '');
 
   if (nodeEnv.trim().toLowerCase() === 'production') {
     const violations: string[] = [];
@@ -173,6 +177,7 @@ export function loadCartOutfitConfig(): CartOutfitConfig {
     upstreams: {
       catalogServiceUrl,
       inventoryServiceUrl,
+      paymentPromoServiceUrl,
     },
   };
 }

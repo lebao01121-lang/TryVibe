@@ -15,7 +15,12 @@ import {
   getCurrentReturnPath,
   requireStorefrontAuthForService,
 } from '@/lib/auth-gate';
-import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
+import {
+  buildFlashSaleLookup,
+  extractActiveFlashSales,
+  FORMAT_VND,
+  getPrimaryVariantImage,
+} from '@/lib/catalog-data';
 import { GiftCardPreview } from './GiftCardPreview';
 
 export interface QuickBagDrawerProps {
@@ -85,6 +90,7 @@ export function QuickBagDrawer({
   const [quickVariantIdx, setQuickVariantIdx] = useState(0);
   const [quickSkuId, setQuickSkuId] = useState<string>('');
   const [addingQuick, setAddingQuick] = useState(false);
+  const [flashBySkuId, setFlashBySkuId] = useState(() => buildFlashSaleLookup([]).bySkuId);
 
   // Shared packaging & 140-char calligraphic gift note synced with <GiftCardPreview />
   const defaultPkgId =
@@ -115,6 +121,22 @@ export function QuickBagDrawer({
       }
     }
   }, [open, quickProduct, syncQuickProductDefaults]);
+
+  // Product cards carry the regular price, so read the running Flash Sales when a product is opened
+  useEffect(() => {
+    if (!open || !quickProduct) return undefined;
+    let cancelled = false;
+    void apiFetch<unknown>('/bff/v1/storefront/flash-sales/active', {
+      skipAuthRefresh: true,
+    }).then((res) => {
+      if (!cancelled && res.ok && res.data) {
+        setFlashBySkuId(buildFlashSaleLookup(extractActiveFlashSales(res.data)).bySkuId);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, quickProduct]);
 
   // Escape key closes drawer cleanly
   useEffect(() => {
@@ -265,7 +287,7 @@ export function QuickBagDrawer({
         sizeCode: sku.sizeCode,
         colorName: variant?.colorName,
         quantity: 1,
-        unitPriceVnd: sku.salePriceVnd ?? quickProduct.minPriceVnd,
+        unitPriceVnd: quickPriceVnd,
         productTitle: quickProduct.name,
         thumbnailUrl: getPrimaryVariantImage(quickProduct).lookbookUrl || undefined,
         openCartDrawer: true,
@@ -400,6 +422,11 @@ export function QuickBagDrawer({
     ? activeQuickVariant.skus.find((s) => s.id === quickSkuId) ??
       activeQuickVariant.skus[0]
     : null;
+  const quickFlash = activeQuickSku ? flashBySkuId.get(activeQuickSku.id) : undefined;
+  const quickPriceVnd = Math.min(
+    activeQuickSku?.salePriceVnd ?? quickProduct?.minPriceVnd ?? 0,
+    quickFlash && quickFlash.soldQty < quickFlash.flashQuota ? quickFlash.flashPriceVnd : Infinity,
+  );
   const activePkgObj =
     packagingOptions.find((p) => p.id === selectedPkgId) ?? packagingOptions[0] ?? null;
 
@@ -535,7 +562,7 @@ export function QuickBagDrawer({
                     {quickProduct.fabricComposition}
                   </p>
                   <p className="mt-1.5 font-editorial text-xl text-[#8A672C]">
-                    {FORMAT_VND(activeQuickSku?.salePriceVnd ?? quickProduct.minPriceVnd)}
+                    {FORMAT_VND(quickPriceVnd)}
                   </p>
                 </div>
               </div>
@@ -898,7 +925,7 @@ export function QuickBagDrawer({
                 </small>
                 <b className="font-editorial text-3xl font-medium text-[#1C1410]">
                   {FORMAT_VND(
-                    (activeQuickSku?.salePriceVnd ?? quickProduct.minPriceVnd) +
+                    quickPriceVnd +
                       (giftWrapEnabled ? (activePkgObj?.priceVnd ?? 0) : 0),
                   )}
                 </b>

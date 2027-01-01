@@ -167,6 +167,47 @@ export class UpstreamClientService {
     }
   }
 
+  /**
+   * Active Flash Sale price per SKU, by the rule order-rma charges: quota must be left.
+   * Empty when payment-promo is unreachable, and then order-rma charges the regular price too.
+   */
+  async fetchActiveFlashPrices(
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<Map<string, number>> {
+    const prices = new Map<string, number>();
+    try {
+      const response = await fetch(
+        `${this.config.upstreams.paymentPromoServiceUrl}/v1/flash-sales/active`,
+        {
+          headers: {
+            Accept: 'application/json',
+            'X-Correlation-Id': correlationId,
+            [TRACEPARENT_HEADER]: createChildTraceparent(traceparent),
+          },
+          signal: AbortSignal.timeout(2500),
+        },
+      );
+      const json = (await response.json()) as {
+        data?: Array<{ items?: Array<Record<string, unknown>> }> | null;
+      };
+      for (const event of json.data ?? []) {
+        for (const item of event.items ?? []) {
+          const price = Math.round(Number(item.flashPriceVnd));
+          if (price > 0 && Number(item.flashQuota) > Number(item.flashSold)) {
+            prices.set(String(item.skuId), price);
+          }
+        }
+      }
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error), correlationId },
+        'Failed to reach payment-promo active Flash Sales (cart shows regular prices)',
+      );
+    }
+    return prices;
+  }
+
   async fetchPackagingOptions(
     correlationId: string,
     traceparent?: string,

@@ -1738,7 +1738,11 @@ export function OutfitStudio({
 
                         <div className="flex shrink-0 items-center gap-1.5">
                           <span className="font-editorial text-[15px] font-semibold text-[#2B2019]">
-                            {FORMAT_VND(sel.unitPriceVnd)}
+                            {/* The server price follows a running Flash Sale, so the items add up to the total */}
+                            {FORMAT_VND(
+                              previewData?.items.find((item) => item.skuId === sel.skuId)?.unitPriceVnd ??
+                                sel.unitPriceVnd,
+                            )}
                           </span>
                           <button
                             type="button"

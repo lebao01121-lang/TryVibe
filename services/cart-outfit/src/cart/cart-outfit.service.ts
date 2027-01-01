@@ -327,10 +327,19 @@ export class CartOutfitService {
       { availableQty: number; inStock: boolean; lowStockWarning: boolean }
     >;
   }> {
-    const [skuRes, availRes] = await Promise.all([
+    const [skuRes, availRes, flashPrices] = await Promise.all([
       this.upstream.fetchSkusSnapshot(skuIds, correlationId, traceparent),
       this.upstream.fetchBatchAvailability(skuIds, correlationId, traceparent),
+      skuIds.length > 0
+        ? this.upstream.fetchActiveFlashPrices(correlationId, traceparent)
+        : new Map<string, number>(),
     ]);
+    for (const snap of skuRes.map.values()) {
+      snap.effectivePriceVnd = Math.min(
+        snap.effectivePriceVnd,
+        flashPrices.get(snap.skuId) ?? Infinity,
+      );
+    }
 
     const availability = new Map<
       string,

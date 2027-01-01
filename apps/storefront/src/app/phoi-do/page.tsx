@@ -2,10 +2,12 @@ import type { Metadata } from 'next';
 import { HomeOutfitStudioBridge } from '@/components/HomeOutfitStudioBridge';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
+  fetchActiveFlashSales,
   fetchStorefrontBootstrap,
   fetchStorefrontProducts,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
+import { withFlashSalePrices } from '@/lib/catalog-data';
 
 export const dynamic = 'force-dynamic';
 
@@ -34,9 +36,10 @@ export default async function OutfitStudioPage({
       ? query.share.trim()
       : null;
 
-  const [bootstrap, catalog] = await Promise.all([
+  const [bootstrap, catalog, flashSales] = await Promise.all([
     fetchStorefrontBootstrap(),
     fetchStorefrontProducts({ limit: 32 }),
+    fetchActiveFlashSales(),
   ]);
 
   const products =
@@ -47,7 +50,7 @@ export default async function OutfitStudioPage({
   return (
     <InnerPageFrame>
       <HomeOutfitStudioBridge
-        products={products}
+        products={withFlashSalePrices(products, flashSales)}
         packagingOptions={bootstrap.packagingOptions}
         initialShareCode={shareCode}
         showSizeAdvisor

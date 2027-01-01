@@ -577,6 +577,28 @@ export function buildFlashSaleLookup(events: ActiveFlashSaleEventView[]): {
   return { bySkuId, byProductId, byProductSlug };
 }
 
+/** Products carrying the running Flash Sale price on each SKU, for screens that read only the product prices. */
+export function withFlashSalePrices(
+  products: ProductSpuDto[],
+  events: ActiveFlashSaleEventView[],
+): ProductSpuDto[] {
+  const { bySkuId } = buildFlashSaleLookup(events);
+  return products.map((product) => {
+    let minPriceVnd = product.minPriceVnd;
+    const variants = product.variants.map((variant) => ({
+      ...variant,
+      skus: variant.skus.map((sku) => {
+        const flash = bySkuId.get(sku.id);
+        if (!flash || flash.soldQty >= flash.flashQuota) return sku;
+        const salePriceVnd = Math.min(sku.salePriceVnd ?? sku.basePriceVnd, flash.flashPriceVnd);
+        minPriceVnd = Math.min(minPriceVnd, salePriceVnd);
+        return { ...sku, salePriceVnd };
+      }),
+    }));
+    return { ...product, variants, minPriceVnd };
+  });
+}
+
 export function findFlashSaleForProduct(
   product: ProductSpuDto,
   lookup: ReturnType<typeof buildFlashSaleLookup>,

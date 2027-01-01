@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start -p 3000",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/__tests__/auth-gate-middleware.spec.ts src/__tests__/session-person-store.spec.ts src/__tests__/tryon-synthesis-client.spec.ts src/__tests__/tryon-vision-client.spec.ts src/components/brand/brand-line-vitrine.spec.ts src/components/hero/hero-brand-stage.spec.ts",
+    "test": "tsx --test src/__tests__/auth-gate-middleware.spec.ts src/__tests__/flash-sale-prices.spec.ts src/__tests__/session-person-store.spec.ts src/__tests__/tryon-synthesis-client.spec.ts src/__tests__/tryon-vision-client.spec.ts src/components/brand/brand-line-vitrine.spec.ts src/components/hero/hero-brand-stage.spec.ts",
     "lint": "eslint ."
   },
   "dependencies": {

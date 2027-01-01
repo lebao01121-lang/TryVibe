@@ -21,6 +21,7 @@ import {
   fetchStorefrontProducts,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
+import { withFlashSalePrices } from '@/lib/catalog-data';
 import {
   buildOrganizationJsonLd,
   buildWebSiteJsonLd,
@@ -245,7 +246,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
       {occasions.length > 0 ? <OccasionShowcase occasions={occasions} /> : null}
       {studioProducts.length > 0 ? (
         <HomeOutfitStudioBridge
-          products={studioProducts}
+          products={withFlashSalePrices(studioProducts, activeFlashSales)}
           packagingOptions={bootstrap.packagingOptions}
           showSizeAdvisor
         />

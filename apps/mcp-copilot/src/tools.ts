@@ -460,7 +460,6 @@ export interface EnrichedInventoryHealthResult {
 }
 
 const FLAGSHIP_PRODUCT_ID = 'abc8d089-785d-4562-89dc-e788ab683f30';
-const FLAGSHIP_SIZE_M_SKU_ID = '86f73860-17cd-4361-87f1-41a47c66aa9a';
 const FLAGSHIP_SIZE_M_SKU_CODE = 'AT-AOBLLI-C1-M';
 
 function asArray<T>(raw: unknown, nestedKeys: readonly string[] = ['items', 'data', 'rows']): T[] {
@@ -751,10 +750,18 @@ export interface LiveToolExecutors {
         quantity?: number;
         useQuantitativeQty?: boolean;
         unitCostVnd?: number;
+        /** Unit price the person wrote in the request; unitCostVnd is only used when no price list has one. */
+        requestedUnitCostVnd?: number;
       }>;
     },
     callerRoles: readonly Role[],
   ) => Promise<EnrichedPurchaseOrderResult>;
+  /** The SKU whose full product name is written in the message, or the closest names when there is none. */
+  findSkuByProductName: (message: string) => Promise<{
+    item: { skuId: string; skuCode: string; productName: string } | null;
+    matchedName: string;
+    suggestions: string[];
+  }>;
   analyzeRefundAndSizing: (
     input: {
       productId?: string;
@@ -1028,9 +1035,8 @@ export function createLiveToolExecutors(
         (rawSkuCode ? stockBySkuCode.get(rawSkuCode.toUpperCase()) : undefined);
 
       const skuCode =
-        rawSkuCode ||
-        asString(matchedStock?.skuCode ?? matchedStock?.sku_code) ||
-        FLAGSHIP_SIZE_M_SKU_CODE;
+        rawSkuCode || asString(matchedStock?.skuCode ?? matchedStock?.sku_code);
+      if (!skuCode) continue;
       const productId =
         asString(d.productId ?? d.product_id) ||
         asString(matchedStock?.productId ?? matchedStock?.product_id) ||
@@ -1122,7 +1128,7 @@ export function createLiveToolExecutors(
         productName,
         ...(colorName ? { colorName } : {}),
         ...(colorHex ? { colorHex } : {}),
-        skuId: skuId || asString(matchedStock?.skuId ?? matchedStock?.sku_id, FLAGSHIP_SIZE_M_SKU_ID),
+        skuId: skuId || asString(matchedStock?.skuId ?? matchedStock?.sku_id),
         skuCode,
         size,
         tryOnSessions,
@@ -1170,7 +1176,7 @@ export function createLiveToolExecutors(
             asString(row.productName ?? row.product_name, `SKU ${skuCode}`),
           ...(catalogInfo?.colorName ? { colorName: catalogInfo.colorName } : {}),
           ...(catalogInfo?.colorHex ? { colorHex: catalogInfo.colorHex } : {}),
-          skuId: asString(row.skuId ?? row.sku_id, FLAGSHIP_SIZE_M_SKU_ID),
+          skuId: asString(row.skuId ?? row.sku_id),
           skuCode,
           size: asString(row.sizeCode ?? row.size, inferSizeFromSkuCode(skuCode)),
           tryOnSessions: 12,
@@ -1187,48 +1193,7 @@ export function createLiveToolExecutors(
       }
     }
 
-    // Offline fallback if BFF is completely offline (unit/standalone test)
-    const finalSignals: LiveDemandSignalEntry[] =
-      mergedSignals.length > 0
-        ? mergedSignals.slice(0, Math.max(limit, 10))
-        : [
-            {
-              productId: FLAGSHIP_PRODUCT_ID,
-              productName: 'Áo Blazer Linen Dáng Suông',
-              colorName: 'Cát Ngà',
-              colorHex: '#D8C9B4',
-              skuId: FLAGSHIP_SIZE_M_SKU_ID,
-              skuCode: FLAGSHIP_SIZE_M_SKU_CODE,
-              size: 'M',
-              tryOnSessions: 26,
-              addToCartCount: 16,
-              purchaseCount: 5,
-              currentAvailableQty: 2,
-              safetyThreshold: 10,
-              tryOnToCartRate: 0.6154,
-              tryOnToCartRatePct: 61.54,
-              stockoutRisk: 'HIGH',
-              ...(canSeeCost ? { cost_price: 920_000 } : {}),
-            },
-            {
-              productId: '50863e07-0006-47a0-8bc9-4f076498f5c3',
-              productName: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-              colorName: 'Đỏ Rượu Vang',
-              colorHex: '#5E1924',
-              skuId: '3976aa43-8f7d-4d64-8f0d-9f06224aeaa9',
-              skuCode: 'AT-DADUTI-C1-M',
-              size: 'M',
-              tryOnSessions: 28,
-              addToCartCount: 2,
-              purchaseCount: 0,
-              currentAvailableQty: 18,
-              safetyThreshold: 8,
-              tryOnToCartRate: 0.0714,
-              tryOnToCartRatePct: 7.14,
-              stockoutRisk: 'LOW',
-              ...(canSeeCost ? { cost_price: 1_180_000 } : {}),
-            },
-          ];
+    const finalSignals = mergedSignals.slice(0, Math.max(limit, 10));
 
     const rawCountsObj =
       demandRes.data?.signalCounts &&
@@ -1357,6 +1322,111 @@ export function createLiveToolExecutors(
     return redactRestrictedFields(result, callerRoles);
   };
 
+  type CatalogRow = Record<string, unknown>;
+
+  const listCatalogProducts = async (): Promise<CatalogRow[]> => {
+    const products: CatalogRow[] = [];
+    for (let page = 1, full = true; full; page += 1) {
+      const res = await bffClient.getJson<unknown>(
+        `/api/v1/admin/products?pageSize=100&page=${page}`,
+        undefined,
+        4_000,
+      );
+      throwIfAuthOrClientError(res);
+      if (!res.ok) {
+        throw new BffHttpError(
+          422,
+          ErrorCode.VALIDATION_ERROR,
+          'Danh mục sản phẩm chưa trả lời. Hãy thử lại sau ít phút.',
+        );
+      }
+      const rows = asArray<CatalogRow>(res.data, ['items', 'products', 'data']);
+      products.push(...rows);
+      full = rows.length === 100;
+    }
+    return products;
+  };
+
+  const toCatalogSku = (product: CatalogRow, variant: CatalogRow, sku: CatalogRow) => ({
+    skuId: asString(sku.id),
+    skuCode: asString(sku.skuCode),
+    productName: `${asString(product.name)} (${asString(variant.colorName)} · Size ${asString(sku.sizeCode)})`,
+  });
+
+  const findSkuByProductName: LiveToolExecutors['findSkuByProductName'] = async (message) => {
+    const fold = (value: unknown) =>
+      foldViSearch(asString(value)).split(/[\s-]+/).filter(Boolean).join(' ');
+    const text = ` ${fold(message)} `;
+    const has = (phrase: string) => phrase !== '' && text.includes(` ${phrase} `);
+    const named = (rows: CatalogRow[], key: string) => {
+      const found = rows.filter((row) => has(fold(row[key])));
+      // "Kem" is also written inside "Kem Sữa": keep the longer name only
+      return found.filter(
+        (row) =>
+          !found.some(
+            (other) =>
+              fold(other[key]) !== fold(row[key]) &&
+              ` ${fold(other[key])} `.includes(` ${fold(row[key])} `),
+          ),
+      );
+    };
+    const list = (rows: CatalogRow[], key: string) => rows.map((row) => asString(row[key])).join(', ');
+    const ask = (question: string) =>
+      new BffHttpError(422, ErrorCode.VALIDATION_ERROR, question);
+
+    const products = await listCatalogProducts();
+    const hits = named(products, 'name');
+    const product = hits[0];
+    if (!product) {
+      // Two words of a name next to each other ("quần culottes") are close enough to suggest it
+      const closeness = (row: CatalogRow) => {
+        const words = fold(row.name).split(' ');
+        return words.filter((word, i) => i > 0 && has(`${words[i - 1]} ${word}`)).length;
+      };
+      const suggestions = products
+        .filter((row) => closeness(row) > 0)
+        .sort((a, b) => closeness(b) - closeness(a))
+        .slice(0, 3)
+        .map((row) => asString(row.name));
+      return { item: null, matchedName: '', suggestions };
+    }
+    const name = asString(product.name);
+    if (hits.length > 1) {
+      throw ask(
+        `Mỗi lần mình lập nháp cho một sản phẩm, câu này có: ${list(hits, 'name')}. Hãy gửi từng sản phẩm một.`,
+      );
+    }
+
+    const variants = asArray<CatalogRow>(product.variants);
+    const colors = variants.length === 1 ? variants : named(variants, 'colorName');
+    const variant = colors[0];
+    if (!variant || colors.length > 1) {
+      throw ask(
+        `${name} có các màu: ${list(variants, 'colorName')}. Hãy gửi lại cả câu và ghi rõ một màu.`,
+      );
+    }
+
+    const skus = asArray<CatalogRow>(variant.skus);
+    const codes = skus.map((row) => fold(row.sizeCode));
+    // "size S, M": read every size in the list, so the second one is not dropped silently
+    const askedSizes = Array.from(
+      text.matchAll(new RegExp(` (?:size|co)((?: (?:size|co|va|${codes.join('|')}))+)(?= )`, 'g')),
+      (match) => match[1]!.split(' '),
+    ).flat();
+    const sizes = skus.length === 1 ? skus : skus.filter((_, i) => askedSizes.includes(codes[i]!));
+    const sku = sizes[0];
+    if (!sku || sizes.length > 1) {
+      throw ask(
+        `${name} có các size: ${list(skus, 'sizeCode')}. Hãy gửi lại cả câu và ghi rõ một size.`,
+      );
+    }
+    return {
+      item: toCatalogSku(product, variant, sku),
+      matchedName: name,
+      suggestions: [],
+    };
+  };
+
   const createPurchaseOrderDraft: LiveToolExecutors['createPurchaseOrderDraft'] = async (
     input,
     callerRoles,
@@ -1456,6 +1526,29 @@ export function createLiveToolExecutors(
     const warehouseCode = input.warehouseCode || 'WH_HN_CENTRAL';
     const maskedCallerRationale = maskPii(input.rationale);
 
+    // A product that was never in stock has no inventory row yet: look its code up in the catalogue
+    const codesWithoutStock = input.items
+      .filter((item) => !item.skuId)
+      .map((item) => item.skuCode.trim().toUpperCase())
+      .filter((code) => !nhapBySkuCode.has(code) && !stockBySkuCode.has(code));
+    const catalogBySkuCode = new Map(
+      (codesWithoutStock.length > 0 ? await listCatalogProducts() : []).flatMap((product) =>
+        asArray<CatalogRow>(product.variants).flatMap((variant) =>
+          asArray<CatalogRow>(variant.skus).map(
+            (sku) => [asString(sku.skuCode).toUpperCase(), toCatalogSku(product, variant, sku)] as const,
+          ),
+        ),
+      ),
+    );
+    const unknownSkuCodes = codesWithoutStock.filter((code) => !catalogBySkuCode.has(code));
+    if (unknownSkuCodes.length > 0) {
+      throw new BffHttpError(
+        422,
+        ErrorCode.VALIDATION_ERROR,
+        `Không tìm thấy mã hàng ${unknownSkuCodes.join(', ')}. Hãy kiểm tra lại mã, hoặc gửi lại với đủ tên sản phẩm, màu và size.`,
+      );
+    }
+
     const resolvedLines = input.items.map((item) => {
       const upperCode = item.skuCode.trim().toUpperCase();
       const nhapRow =
@@ -1470,18 +1563,21 @@ export function createLiveToolExecutors(
         skuId:
           item.skuId ||
           nhapRow?.skuId ||
-          asString(stockRow?.skuId ?? stockRow?.sku_id) ||
-          FLAGSHIP_SIZE_M_SKU_ID,
+          asString(stockRow?.skuId ?? stockRow?.sku_id, catalogBySkuCode.get(upperCode)?.skuId),
         skuCode: item.skuCode.trim(),
         productName:
           item.productName ??
           nhapRow?.productName ??
-          asString(stockRow?.productName ?? stockRow?.product_name, item.skuCode.trim()),
+          asString(
+            stockRow?.productName ?? stockRow?.product_name,
+            catalogBySkuCode.get(upperCode)?.productName ?? item.skuCode.trim(),
+          ),
         warehouseCode,
         explicitSupplierId: explicitSupplierId || undefined,
         explicitQuantity: item.quantity,
         useQuantitativeQty: item.useQuantitativeQty ?? item.quantity === undefined,
         explicitUnitCostVnd: item.unitCostVnd,
+        requestedUnitCostVnd: item.requestedUnitCostVnd,
         nhapAiRow: nhapRow,
         stockFallbackRow: stockRow,
         tryonSignal: tryonSig,
@@ -1601,7 +1697,7 @@ export function createLiveToolExecutors(
     const mappedItems = poItemsRaw.map((line, idx) => {
       const scode = asString(
         line.skuCode ?? line.sku_code,
-        resolvedLines[idx]?.recommendation.skuCode ?? FLAGSHIP_SIZE_M_SKU_CODE,
+        resolvedLines[idx]?.recommendation.skuCode,
       );
       const matched = resolvedBySkuCode.get(scode.toUpperCase()) ?? resolvedLines[idx];
       const rec = matched?.recommendation;
@@ -3054,6 +3150,7 @@ export function createLiveToolExecutors(
     getTryOnDemandAnalytics,
     getInventoryHealth,
     suggestNhapAiFromTryOnDemand,
+    findSkuByProductName,
     createPurchaseOrderDraft,
     analyzeRefundAndSizing,
     createClearanceCampaignDraft,

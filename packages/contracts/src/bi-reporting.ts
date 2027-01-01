@@ -472,6 +472,7 @@ export const NhapAiV2PricingSource = {
   SUPPLIER_MOQ_TIER: 'SUPPLIER_MOQ_TIER',
   SKU_WAC: 'SKU_WAC',
   LAST_GRN_COST: 'LAST_GRN_COST',
+  REQUESTED_PRICE: 'REQUESTED_PRICE',
   MISSING_SUPPLIER_COST: 'MISSING_SUPPLIER_COST',
 } as const;
 export type NhapAiV2PricingSource =
@@ -480,6 +481,7 @@ export const NhapAiV2PricingSourceSchema = z.enum([
   NhapAiV2PricingSource.SUPPLIER_MOQ_TIER,
   NhapAiV2PricingSource.SKU_WAC,
   NhapAiV2PricingSource.LAST_GRN_COST,
+  NhapAiV2PricingSource.REQUESTED_PRICE,
   NhapAiV2PricingSource.MISSING_SUPPLIER_COST,
 ]);
 

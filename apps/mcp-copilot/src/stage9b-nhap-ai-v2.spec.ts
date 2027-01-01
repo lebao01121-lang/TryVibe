@@ -442,8 +442,23 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       }
 
       if (req.method === 'GET' && url.pathname === '/api/v1/admin/products') {
+        const variant = (colorName: string, code: string) => ({
+          colorName,
+          skus: ['S', 'M'].map((sizeCode) => ({ id: `${code}-${sizeCode}`, skuCode: `${code}-${sizeCode}`, sizeCode })),
+        });
         res.statusCode = 200;
-        res.end(JSON.stringify({ success: true, data: { items: [] } }));
+        res.end(
+          JSON.stringify({
+            success: true,
+            data: {
+              items: [
+                { name: 'Quần Culottes Linen Hữu Cơ', variants: [variant('Be Cát', 'AT-QUCULI-C1')] },
+                { name: 'Áo Khoác Tweed', variants: [variant('Ngà', 'AT-TWEED-C1'), variant('Cacao', 'AT-TWEED-C2')] },
+                { name: 'Áo Khoác Tweed Nút Đồng', variants: [variant('Kem', 'AT-TWNUT-C1')] },
+              ],
+            },
+          }),
+        );
         return;
       }
 
@@ -644,6 +659,84 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
         const content = readFileSync(filePath, 'utf8');
         expect(forbiddenPattern.test(content)).toBe(false);
       }
+    },
+    90_000,
+  );
+
+  it(
+    'drafts exactly the product, quantity and price written in the request, and asks instead of guessing',
+    async () => {
+      recordedPoPayloads.length = 0;
+      for (const message of [
+        'Tạo đơn nhập hàng nháp: 12 Quần Culottes Linen Hữu Cơ size M, đơn giá 500000 đồng',
+        'Tạo đơn nhập hàng nháp: 7 áo khoác tweed nút đồng size S, giá 1tr2',
+        // In the catalogue, but never in stock
+        'Tạo đơn nhập hàng nháp: 9 cái mã AT-QUCULI-C1-S, giá 520k',
+      ]) {
+        const { status } = await postAdminChat(message, [Role.SUPER_ADMIN]);
+        expect(status).toBe(200);
+      }
+      const lines = recordedPoPayloads.map((p) => (p.items as Array<Record<string, unknown>>)[0]);
+      expect(lines).toEqual([
+        {
+          skuId: 'AT-QUCULI-C1-M',
+          skuCode: 'AT-QUCULI-C1-M',
+          productName: 'Quần Culottes Linen Hữu Cơ (Be Cát · Size M)',
+          orderedQty: 12,
+          unitCostVnd: 500_000,
+        },
+        {
+          skuId: 'AT-TWNUT-C1-S',
+          skuCode: 'AT-TWNUT-C1-S',
+          productName: 'Áo Khoác Tweed Nút Đồng (Kem · Size S)',
+          orderedQty: 7,
+          unitCostVnd: 1_200_000,
+        },
+        {
+          skuId: 'AT-QUCULI-C1-S',
+          skuCode: 'AT-QUCULI-C1-S',
+          productName: 'Quần Culottes Linen Hữu Cơ (Be Cát · Size S)',
+          orderedQty: 9,
+          unitCostVnd: 520_000,
+        },
+      ]);
+
+      for (const [message, question] of [
+        ['Tạo đơn nhập hàng nháp: 10 quần culottes size M', 'Có phải bạn muốn nhập: Quần Culottes Linen Hữu Cơ'],
+        ['Tạo đơn nhập hàng nháp', 'Mình chưa biết cần nhập sản phẩm nào'],
+        ['Tạo đơn nhập hàng nháp: 10 Áo Khoác Tweed size M', 'Ngà, Cacao'],
+        ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ', 'S, M'],
+        ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ size S và M', 'ghi rõ một size'],
+        ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ và Áo Khoác Tweed size M', 'từng sản phẩm một'],
+        ['Tạo đơn nhập hàng nháp: 10 cái mã AT-KHONGCO-C9-M', 'AT-KHONGCO-C9-M'],
+      ] as const) {
+        const { status, body } = await postAdminChat(message, [Role.SUPER_ADMIN]);
+        expect(status).toBe(422);
+        expect((body.error as { message: string }).message).toContain(question);
+      }
+      expect(recordedPoPayloads).toHaveLength(3);
+
+      // Below the supplier minimum: the reply says why the quantity was raised
+      const raised = await postAdminChat(`Tạo đơn nhập hàng nháp: 5 cái mã ${SKU_MOQ_CODE}`, [Role.SUPER_ADMIN]);
+      expect(JSON.stringify(raised.body)).toContain('yêu cầu 5 sp nhưng NCC nhận tối thiểu 20 sp');
+
+      // The 1-click queue prompt: each code keeps its own suggested quantity
+      await postAdminChat(
+        `Tổng hợp toàn bộ hàng chờ tín hiệu thử đồ cao / tồn kho thấp và lập phiếu nhập hàng NHAP_AI: NHAP_AI-AOBLLI-M (${SKU_MOQ_CODE} · Kem Size M: 54 lượt thử / tồn 2 -> đề xuất +35); NHAP_AI-SOMILU-M (${SKU_WAC_CODE} · Be Size M: 30 lượt thử / tồn 3 -> đề xuất +25).`,
+        [Role.SUPER_ADMIN],
+      );
+      expect(recordedPoPayloads.at(-1)?.items).toMatchObject([
+        { skuCode: SKU_MOQ_CODE, orderedQty: 35 },
+        { skuCode: SKU_WAC_CODE, orderedQty: 25 },
+      ]);
+
+      // The 1-click prompt that names no product uses the real try-on signals
+      const fromSignals = await postAdminChat(
+        'Kiểm tra các sản phẩm đang được thử đồ AI nhiều trong tuần qua mà tồn kho thấp và lập nháp đơn nhập hàng',
+        [Role.SUPER_ADMIN],
+      );
+      expect(fromSignals.status).toBe(200);
+      expect(recordedPoPayloads.at(-1)?.items).toMatchObject([{ skuCode: SKU_MOQ_CODE }]);
     },
     90_000,
   );

@@ -517,6 +517,89 @@ function extractRequestedSize(message: string): string | null {
   return match?.[1] ? match[1].toUpperCase() : null;
 }
 
+/**
+ * Quantity and unit price written in a purchase request, e.g. "12 Quần Culottes size M, đơn giá 500.000đ".
+ * Two different numbers are asked about, not guessed.
+ */
+export function parsePurchaseNumbers(
+  message: string,
+  products: readonly string[] = [],
+): { quantity?: number; requestedUnitCostVnd?: number } {
+  const number = '(\\d+(?:[.,]\\d+)*)';
+  const alone = '(?<![\\w.,-])';
+  const money = '\\s*(?:(k|nghin|ngan|trieu|tr)(\\d{1,3})?|d|dong|vnd)\\b';
+  const piece = '\\s*(?:cai|chiec|bo|sp|san pham|mon|ao|quan|chan vay|vay|dam|khan|vi|that lung|tui)\\b';
+
+  let text = products
+    .reduce(
+      (rest, product) => rest.replaceAll(foldVietnamese(product), ' sp '),
+      foldVietnamese(message),
+    )
+    // Stock, sales, selling price and budget are not the order: "còn 3 cái", "2 sp/ngày", "giá bán 1.550.000", "tổng 6 triệu"
+    .replace(/\b(?:con|ton|ban|duoi)(?: (?:lai|kho|con|duoc|hien tai|khoang))*[ :]+\d[\d.,]*/g, ' ')
+    .replace(/\d[\d.,]*\s*[a-z]+\s*\/\s*(?:ngay|tuan|thang)\b/g, ' ')
+    .replace(/\bgia (?:ban|tri|le|goc|niem yet)\b[^\d]{0,12}\d[\d.,]*/g, ' ')
+    .replace(new RegExp(`\\b(?:tong|ngan sach)\\b[^\\d]{0,12}${number}${money}`, 'g'), ' ');
+
+  /** Reads the numbers of a pattern and takes them out of the text, so a price is not read again as a quantity. */
+  const take = (pattern: string, min: number): number[] => {
+    const values: number[] = [];
+    for (const [match, digits = '', unit = '', decimals] of text.matchAll(new RegExp(pattern, 'g'))) {
+      const grouped = /[.,]\d{3}(?!\d)/.test(digits);
+      const base = Number(
+        decimals ? `${digits}.${decimals}` : digits.replace(/[.,]/g, grouped ? '' : '.'),
+      );
+      const value = Math.round(base * (unit.startsWith('tr') ? 1_000_000 : unit ? 1_000 : 1));
+      if (value >= min) {
+        values.push(value);
+        text = text.replace(match, ' ');
+      }
+    }
+    return values;
+  };
+  const only = (what: string, values: number[]): number | undefined => {
+    const distinct = Array.from(new Set(values));
+    if (distinct.length > 1) {
+      const shown = distinct.map((v) => new Intl.NumberFormat('vi-VN').format(v)).join(' và ');
+      throw new BffHttpError(
+        422,
+        ErrorCode.VALIDATION_ERROR,
+        `Câu này có nhiều ${what} khác nhau (${shown}). Hãy gửi lại, mỗi lần một sản phẩm và một ${what}.`,
+      );
+    }
+    return distinct[0];
+  };
+
+  // A lower amount is a year, a rating or a size, not the cost of a garment
+  const minCostVnd = 10_000;
+  const unitPrices = take(`\\bgia\\b[^\\d]{0,12}${number}(?:${money})?`, minCostVnd);
+  const otherPrices = take(`${alone}${number}${money}`, minCostVnd);
+  const requestedUnitCostVnd = only('đơn giá', unitPrices.length > 0 ? unitPrices : otherPrices);
+  const quantity = only('số lượng', [
+    ...take(`\\b(?:so luong|sl|x)\\s*:?\\s*${number}`, 1),
+    ...take(`${alone}${number}${piece}`, 1),
+  ]);
+
+  return {
+    ...(quantity ? { quantity } : {}),
+    ...(requestedUnitCostVnd ? { requestedUnitCostVnd } : {}),
+  };
+}
+
+/** SKU codes named by a 1-click Admin Portal trigger or written in the message. */
+function collectRequestedSkuCodes(
+  message: string,
+  contextObj: Record<string, unknown>,
+): string[] {
+  const codes = [
+    contextObj.skuCode,
+    ...(Array.isArray(contextObj.skuCodes) ? contextObj.skuCodes : []),
+  ]
+    .filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+    .map((c) => c.trim().toUpperCase());
+  return Array.from(new Set([...codes, ...extractSkuCodesFromPrompt(message)]));
+}
+
 function resolvePromptRoleScope(roles: readonly Role[]): PromptRoleScope {
   if (roles.includes(Role.WAREHOUSE_MANAGER)) return 'WAREHOUSE_COPILOT';
   if (roles.includes(Role.CATALOG_AI_OPERATOR)) return 'CATALOG_COPILOT';
@@ -597,7 +680,7 @@ function planActionFromRequest(
   }
 
   const mentionsTryOnDemand =
-    /\b(get_tryon_demand_signals|thu do nhieu|tin hieu thu do|nhu cau thu do|try[\s-]?on demand|demand signal|sap het|sap chay hang|luot thu do)\b/.test(
+    /\b(get_tryon_demand_signals|thu do(?: ai)? nhieu|tin hieu thu do|nhu cau thu do|try[\s-]?on demand|demand signal|sap het|sap chay hang|luot thu do)\b/.test(
       folded,
     );
   const mentionsPoDraft =
@@ -624,28 +707,22 @@ function planActionFromRequest(
   return 'POLICY_RAG_QA';
 }
 
+type PoDraftItem = Parameters<LiveToolExecutors['createPurchaseOrderDraft']>[0]['items'][number];
+
 function buildPoItemsFromDemand(
   message: string,
   contextObj: Record<string, unknown>,
+  namedItem: PoDraftItem | null,
   demandAnalytics: EnrichedDemandAnalytics | null,
-  llmArgItems?: unknown,
-): Array<{
-  skuId?: string;
-  skuCode: string;
-  productName?: string;
-  quantity?: number;
-  useQuantitativeQty?: boolean;
-  unitCostVnd?: number;
-}> {
+): PoDraftItem[] {
+  const directSkuCodes = collectRequestedSkuCodes(message, contextObj);
   const explicitItems = Array.isArray(contextObj.items)
     ? (contextObj.items as Array<Record<string, unknown>>)
-    : Array.isArray(llmArgItems)
-      ? (llmArgItems as Array<Record<string, unknown>>)
-      : [];
+    : [];
 
   if (explicitItems.length > 0) {
     const validExplicit = explicitItems
-      .filter((it) => it && typeof it === 'object')
+      .filter((it) => it && typeof it.skuCode === 'string' && it.skuCode.trim())
       .map((it) => {
         const rawQty = it.orderedQty ?? it.quantity;
         const parsedQty =
@@ -654,10 +731,7 @@ function buildPoItemsFromDemand(
             : undefined;
         return {
           skuId: typeof it.skuId === 'string' && it.skuId.trim() ? it.skuId.trim() : undefined,
-          skuCode:
-            typeof it.skuCode === 'string' && it.skuCode.trim()
-              ? it.skuCode.trim()
-              : 'AT-AOBLLI-C1-M',
+          skuCode: String(it.skuCode).trim(),
           productName:
             typeof it.productName === 'string' ? it.productName : undefined,
           ...(parsedQty !== undefined ? { quantity: parsedQty } : {}),
@@ -676,33 +750,32 @@ function buildPoItemsFromDemand(
     }
   }
 
-  // Support 1-click Admin Portal triggers passing skuCode / skuCodes or mentioning SKU code in Vietnamese prompt
-  const contextSkuCodes: string[] = [];
-  if (typeof contextObj.skuCode === 'string' && contextObj.skuCode.trim()) {
-    contextSkuCodes.push(contextObj.skuCode.trim().toUpperCase());
-  }
-  if (Array.isArray(contextObj.skuCodes)) {
-    for (const sc of contextObj.skuCodes) {
-      if (typeof sc === 'string' && sc.trim()) {
-        contextSkuCodes.push(sc.trim().toUpperCase());
-      }
-    }
-  }
-  const promptSkuCodes = extractSkuCodesFromPrompt(message);
-  const directSkuCodes = Array.from(new Set([...contextSkuCodes, ...promptSkuCodes]));
   if (directSkuCodes.length > 0) {
-    return directSkuCodes.slice(0, 5).map((skuCode) => ({
-      skuId:
-        directSkuCodes.length === 1 && typeof contextObj.skuId === 'string' && contextObj.skuId.trim()
-          ? contextObj.skuId.trim()
-          : undefined,
-      skuCode,
-      productName:
-        directSkuCodes.length === 1 && typeof contextObj.productName === 'string'
-          ? contextObj.productName
-          : undefined,
-      useQuantitativeQty: true,
-    }));
+    const numbers = parsePurchaseNumbers(message, directSkuCodes);
+    return directSkuCodes.slice(0, 5).map((skuCode) => {
+      // The try-on queue prompt carries one figure per code: "AT-… (… -> đề xuất +35)"
+      const suggested = foldVietnamese(message)
+        .split(skuCode.toLowerCase())[1]
+        ?.match(/^[^;]*de xuat \+(\d+)/)?.[1];
+      const quantity = numbers.quantity ?? (suggested ? Number(suggested) : undefined);
+      return {
+        skuId:
+          directSkuCodes.length === 1 && typeof contextObj.skuId === 'string' && contextObj.skuId.trim()
+            ? contextObj.skuId.trim()
+            : undefined,
+        skuCode,
+        productName:
+          directSkuCodes.length === 1 && typeof contextObj.productName === 'string'
+            ? contextObj.productName
+            : undefined,
+        ...numbers,
+        quantity,
+        useQuantitativeQty: quantity === undefined,
+      };
+    });
+  }
+  if (namedItem) {
+    return [namedItem];
   }
 
   const requestedSize = extractRequestedSize(message);
@@ -724,26 +797,17 @@ function buildPoItemsFromDemand(
     return b.tryOnSessions - a.tryOnSessions;
   });
 
-  const selected = candidates.slice(0, 2);
-  if (selected.length > 0) {
-    return selected.map((sig) => ({
-      skuId: sig.skuId,
-      skuCode: sig.skuCode,
-      productName: sig.productName,
-      useQuantitativeQty: true,
-      ...(sig.cost_price !== undefined && sig.cost_price > 0
-        ? { unitCostVnd: sig.cost_price }
-        : {}),
-    }));
-  }
-
-  return [
-    {
-      skuCode: 'AT-AOBLLI-C1-M',
-      productName: 'Áo Blazer Linen Dáng Suông (Size M)',
-      useQuantitativeQty: true,
-    },
-  ];
+  const { quantity } = parsePurchaseNumbers(message);
+  return candidates.slice(0, 2).map((sig) => ({
+    skuId: sig.skuId || undefined,
+    skuCode: sig.skuCode,
+    productName: sig.productName,
+    quantity,
+    useQuantitativeQty: quantity === undefined,
+    ...(sig.cost_price !== undefined && sig.cost_price > 0
+      ? { unitCostVnd: sig.cost_price }
+      : {}),
+  }));
 }
 
 function buildSlidingHistoryMessages(
@@ -1688,6 +1752,7 @@ export class RuleBasedMcpOrchestrator {
         // =====================================================================
         // Case 3: Admin MCP Tools — Layer 5 RBAC Pre-Check + Multi-Step Live Ollama Tool Calling Loop
         // =====================================================================
+        let namedPoItem: PoDraftItem | null = null;
         if (plan === 'VALIDATE_GARMENT_IMAGE') {
           const auth = authorizeToolCall(
             McpToolName.VALIDATE_AND_PROCESS_GARMENT_IMAGE,
@@ -1742,6 +1807,31 @@ export class RuleBasedMcpOrchestrator {
                 startedAt,
                 toolTraces,
               );
+            }
+            if (
+              !Array.isArray(contextObj.items) &&
+              collectRequestedSkuCodes(request.message, contextObj).length === 0
+            ) {
+              const found = await this.executors.findSkuByProductName(request.message);
+              if (found.item) {
+                const numbers = parsePurchaseNumbers(request.message, [found.matchedName]);
+                namedPoItem = {
+                  ...found.item,
+                  useQuantitativeQty: numbers.quantity === undefined,
+                  ...numbers,
+                };
+              } else if (plan === 'PO_DRAFT_ONLY' || found.suggestions.length > 0) {
+                // Ask instead of guessing a product
+                throw new BffHttpError(
+                  422,
+                  ErrorCode.VALIDATION_ERROR,
+                  `${
+                    found.suggestions.length > 0
+                      ? `Mình chưa thấy đúng tên sản phẩm này trong danh mục. Có phải bạn muốn nhập: ${found.suggestions.join(', ')}?`
+                      : 'Mình chưa biết cần nhập sản phẩm nào.'
+                  } Hãy gửi lại cả câu với đủ tên sản phẩm (hoặc mã hàng), màu, size và số lượng.`,
+                );
+              }
             }
           }
           if (wantsDemand) {
@@ -1844,12 +1934,23 @@ export class RuleBasedMcpOrchestrator {
             'MUTATING_DRAFT',
           );
 
+          // The model may ask for the draft before it has read the demand signals
+          if (plan === 'DEMAND_AND_PO_DRAFT') {
+            await runDemandSignalsTool();
+          }
           const poItems = buildPoItemsFromDemand(
             request.message,
             contextObj,
+            namedPoItem,
             state.demandAnalytics,
-            args.items,
           );
+          if (poItems.length === 0) {
+            throw new BffHttpError(
+              422,
+              ErrorCode.VALIDATION_ERROR,
+              'Chưa có sản phẩm nào vừa được thử nhiều vừa sắp hết để đề xuất nhập. Hãy ghi tên hoặc mã sản phẩm bạn muốn nhập.',
+            );
+          }
           const supplierId =
             (typeof contextObj.supplierId === 'string' && contextObj.supplierId.trim()
               ? contextObj.supplierId.trim()
@@ -2367,7 +2468,9 @@ export class RuleBasedMcpOrchestrator {
                   apBudgetChecked: res.apBudgetChecked,
                   items: res.items.slice(0, 3).map((i) => ({
                     skuCode: i.skuCode,
+                    productName: i.productName,
                     qty: i.orderedQty ?? i.quantity,
+                    unitCostVnd: i.unitCostVnd,
                     rop: i.ropUnits,
                     doi: i.doiDays,
                     strPct: i.strPct,
@@ -2497,7 +2600,12 @@ export class RuleBasedMcpOrchestrator {
         }
         if (finalPo) {
           summaryLines.push(
-            `Đã khởi tạo bản nháp đơn nhập hàng NHAP_AI v2 **${finalPo.poNumber}** (tổng ${finalPo.totalQuantity} sản phẩm · nguồn giá ${finalPo.pricingSource ?? 'ERP'}) ở trạng thái **NHAP_AI** (nguồn: \`AI_COPILOT\`). ${finalPo.rationale}`,
+            `Đã khởi tạo bản nháp đơn nhập hàng NHAP_AI v2 **${finalPo.poNumber}** gồm ${finalPo.items
+              .map(
+                (i) =>
+                  `${i.orderedQty ?? i.quantity} × ${i.productName ?? i.skuCode}${i.unitCostVnd ? ` giá ${new Intl.NumberFormat('vi-VN').format(i.unitCostVnd)}₫` : ''}`,
+              )
+              .join('; ')} (tổng ${finalPo.totalQuantity} sản phẩm · nguồn giá ${finalPo.pricingSource ?? 'ERP'}) ở trạng thái **NHAP_AI** (nguồn: \`AI_COPILOT\`). ${finalPo.rationale}`,
           );
         }
 
@@ -2517,7 +2625,9 @@ export class RuleBasedMcpOrchestrator {
         };
 
         const synthRemainingMs = ADMIN_TURN_LLM_BUDGET_MS - (Date.now() - startedAt);
-        if (ollamaUsedLive && llmReplyText && !completedExtraStep) {
+        if (finalPo) {
+          // Keep the app's own words: a model may restate the draft with another product, quantity or price
+        } else if (ollamaUsedLive && llmReplyText && !completedExtraStep) {
           finalReply = llmReplyText;
         } else if (
           (ollamaHealth?.reachable || Boolean(geminiCfg.apiKey)) &&

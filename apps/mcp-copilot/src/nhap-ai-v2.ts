@@ -431,6 +431,7 @@ export interface ResolveNhapAiV2LineParams {
   explicitQuantity?: number;
   useQuantitativeQty?: boolean;
   explicitUnitCostVnd?: number;
+  requestedUnitCostVnd?: number;
   nhapAiRow?: NhapAiV2SkuInputRow;
   stockFallbackRow?: Record<string, unknown>;
   tryonSignal?: {
@@ -575,6 +576,7 @@ export function resolveNhapAiV2Line(
       : Math.max(moq, Math.min(10_000, Math.floor(params.explicitQuantity)));
 
   // ERP Cost Resolution Priority (ZERO fabricated cost!):
+  // 0) Unit price the person wrote in the request
   // 1) Matching supplier_price_tiers unit cost for orderedQty (respecting MOQ)
   // 2) sku_valuations.weighted_avg_cost_vnd (SKU_WAC)
   // 3) sku_valuations.last_grn_unit_cost_vnd (LAST_GRN_COST)
@@ -602,7 +604,10 @@ export function resolveNhapAiV2Line(
     asNum(stockRow?.lastGrnUnitCostVnd ?? stockRow?.last_grn_unit_cost_vnd);
   const baseCatalogCandidate = chosenSupplier?.baseUnitCostVnd;
 
-  if (matchedTier && matchedTier.unitCostVnd > 0) {
+  if (params.requestedUnitCostVnd) {
+    pricingSource = NhapAiV2PricingSource.REQUESTED_PRICE;
+    resolvedUnitCostVnd = params.requestedUnitCostVnd;
+  } else if (matchedTier && matchedTier.unitCostVnd > 0) {
     pricingSource = NhapAiV2PricingSource.SUPPLIER_MOQ_TIER;
     resolvedUnitCostVnd = Math.round(matchedTier.unitCostVnd);
     appliedMoqTier = {
@@ -666,8 +671,13 @@ export function resolveNhapAiV2Line(
     ? 'kiểm tra công nợ AP: Đạt (apBudgetChecked=true)'
     : 'cảnh báo hạn mức công nợ AP vượt ngưỡng — cần Kế toán/Admin duyệt 2FA (apBudgetChecked=false)';
 
+  const raisedToMoqClause =
+    !params.useQuantitativeQty && params.explicitQuantity && params.explicitQuantity < moq
+      ? `yêu cầu ${params.explicitQuantity} sp nhưng NCC nhận tối thiểu ${moq} sp. `
+      : '';
+
   const rationaleVi =
-    `[NHAP_AI v2] SKU ${params.skuCode}: Tồn ${availableQty} (đang về ${inTransitQty}, PO mở ${openPoQty}) vs ROP ${ropUnits} (${doiClause}), ` +
+    `[NHAP_AI v2] SKU ${params.skuCode}: ${raisedToMoqClause}Tồn ${availableQty} (đang về ${inTransitQty}, PO mở ${openPoQty}) vs ROP ${ropUnits} (${doiClause}), ` +
     `STR ${strPct.toFixed(1)}%, ${gmroiClause}, Try-On 7 ngày: ${tryonCount7d} lượt (hệ số cầu ${tryonVelocityMultiplier}x${unmetDemandCount > 0 ? `, cầu chờ ${unmetDemandCount}` : ''}), ` +
     `${slaClause}, ${moqTierClause}, nguồn giá: ${pricingSource}, ${apClause}. Đề xuất nhập ${orderedQty} sp khóa NHAP_AI chờ phê duyệt + 2FA.`;
 
@@ -998,7 +1008,11 @@ export function buildClearanceOddSizeCandidates(
 }
 
 export function extractSkuCodesFromPrompt(message: string): string[] {
-  const matches = message.toUpperCase().match(/\b[A-Z]{2,5}-[A-Z0-9]{2,12}(?:-[A-Z0-9]{1,8}){1,3}\b/g);
+  const matches = message
+    // Part of a skuId such as "…-abcd-4361-87f1-…" looks like a SKU code
+    .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, ' ')
+    .toUpperCase()
+    .match(/\b[A-Z]{2,5}-[A-Z0-9]{2,12}(?:-[A-Z0-9]{1,8}){1,3}\b/g);
   if (!matches) return [];
   const seen = new Set<string>();
   const out: string[] = [];

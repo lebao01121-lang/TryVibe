@@ -9,6 +9,7 @@ import {
   RmaReasonCode,
   RmaStatus,
   RmaType,
+  ShipmentStatus,
   ShippingMethod,
 } from '@atelier/contracts';
 import type { AtelierDbExecutor } from '@atelier/db-client';
@@ -1178,6 +1179,7 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
 
     const packed = await service.packOrder(order.orderCode, { packPhotoUrl: 'https://cdn.test/pack.jpg' }, 'corr-pack');
     expect(packed.status).toBe(OrderStatus.PACKING);
+    expect(packed.shipment!.status).toBe(ShipmentStatus.READY_TO_PICK);
 
     const shipped = await service.shipOrder(order.orderCode, 'corr-ship');
     expect(shipped.status).toBe(OrderStatus.SHIPPED);

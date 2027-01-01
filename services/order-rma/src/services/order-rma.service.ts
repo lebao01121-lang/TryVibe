@@ -4592,7 +4592,8 @@ export class OrderRmaService implements OnModuleInit, OnModuleDestroy {
                updated_at = NOW()
            WHERE id = $1
            RETURNING *`,
-          [sh.id, packPhotoUrl, ShipmentStatus.PICKED],
+          // Packed, still in the warehouse: PICKED is for the carrier's pick-up
+          [sh.id, packPhotoUrl, ShipmentStatus.READY_TO_PICK],
         );
         if (shipRes.rows[0] && !updatedShipment) {
           updatedShipment = this.mapShipmentRow(shipRes.rows[0]);

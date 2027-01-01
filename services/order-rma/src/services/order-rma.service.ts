@@ -927,9 +927,14 @@ function isHcmProvince(provinceName: string): boolean {
   );
 }
 
-function generateOrderCode(prefix = 'TX-2026'): string {
+/** Year in Vietnam: a server on UTC is still in the old year on New Year's morning */
+function currentVnYear(): number {
+  return new Date(Date.now() + 7 * 3_600_000).getUTCFullYear();
+}
+
+function generateOrderCode(prefix: 'TX' | 'POS' | 'SEED' = 'TX'): string {
   const suffix = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
-  return `${prefix}${suffix}`;
+  return `${prefix}-${currentVnYear()}${suffix}`;
 }
 
 function generateReplacementOrderCode(): string {
@@ -939,7 +944,7 @@ function generateReplacementOrderCode(): string {
 
 function generateRmaCode(): string {
   const suffix = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
-  return `RMA-2026${suffix}`;
+  return `RMA-${currentVnYear()}${suffix}`;
 }
 
 function generateCodBatchCode(): string {
@@ -8555,7 +8560,7 @@ export class OrderRmaService implements OnModuleInit, OnModuleDestroy {
     };
 
     const orderId = crypto.randomUUID();
-    const orderCode = generateOrderCode(isPosChannel ? 'POS-2026' : 'TX-2026');
+    const orderCode = generateOrderCode(isPosChannel ? 'POS' : 'TX');
     const initialExpiresAt = new Date(Date.now() + this.config.reservationTtlSeconds * 1000);
     const vatRequestDeadlineAt = this.computeVatRequestDeadline();
     const finalAdminBuyerVatInfo = adminVatRequestState.buyerVatInfo
@@ -12095,7 +12100,7 @@ export class OrderRmaService implements OnModuleInit, OnModuleDestroy {
         };
 
     const orderId = crypto.randomUUID();
-    const orderCode = generateOrderCode('SEED-2026');
+    const orderCode = generateOrderCode('SEED');
     const initialExpiresAt = new Date(Date.now() + this.config.reservationTtlSeconds * 1000);
     const insertedItemIds: string[] = [];
 

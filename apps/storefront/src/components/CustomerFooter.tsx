@@ -83,7 +83,7 @@ export function CustomerFooter() {
       <div className="border-t border-[#B08A4A]/15 px-6 py-5">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-3 text-center text-xs tracking-widest text-[#FBF7EF]/55 sm:flex-row sm:text-left lg:px-4">
           <span>
-            © 2026 TryVibe Fashion Store · Bản quyền trải nghiệm khách hàng
+            © {new Date().getFullYear()} TryVibe Fashion Store · Bản quyền trải nghiệm khách hàng
           </span>
           <PerformanceTierToggle />
         </div>

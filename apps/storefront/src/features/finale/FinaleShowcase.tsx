@@ -195,7 +195,7 @@ export function FinaleShowcase({ finale }: FinaleShowcaseProps) {
         {/* Clean Customer Footer (.foot) */}
         <footer className="foot">
           <span>
-            © 2026 {finale.wordmark.normalize('NFC')} Fashion Store · 28 Tràng Tiền, Hoàn Kiếm, Hà Nội &amp; 14 Xuân Thủy, Thảo Điền, TP.HCM
+            © {new Date().getFullYear()} {finale.wordmark.normalize('NFC')} Fashion Store · 28 Tràng Tiền, Hoàn Kiếm, Hà Nội &amp; 14 Xuân Thủy, Thảo Điền, TP.HCM
           </span>
           <div className="flex flex-wrap items-center gap-5">
             <Link href="/bo-suu-tap" className="hover:text-[#EBCF8F]">

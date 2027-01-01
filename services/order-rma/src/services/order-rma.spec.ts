@@ -1117,6 +1117,22 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
     expect(upstream.releasePromotionNonFatal).toHaveBeenCalled();
   });
 
+  it('dates an order code with the year in Vietnam', async () => {
+    const { service, actor } = createOrderHarness({});
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-31T18:00:00Z')); // 01:00 on 1 January in Hanoi
+    const order = await service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.VIETQR,
+        items: [{ skuId: SKU_2, qty: 1 }],
+      },
+      'idem-new-year',
+      actor,
+    );
+    expect(order.orderCode).toMatch(/^TX-2027/);
+  });
+
   it('handles payment-succeeded, late payment refund, expiry sweep, shipping webhook & RMA partial/full refund', async () => {
     const { service, db, upstream, actor } = createOrderHarness({ loyaltyTier: 'GOLD' });
     const adminActor: OrderActorContext = { ...actor, actorRoles: ['SUPER_ADMIN'] };

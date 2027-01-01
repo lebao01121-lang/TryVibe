@@ -1,0 +1,313 @@
+name: TryVibe CI
+
+on:
+  push:
+    branches:
+      - main
+      - Le_Bao
+  pull_request:
+    branches:
+      - main
+      - Le_Bao
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tryvibe-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  git-safety-and-scripts:
+    name: Git Safety & Root Script Integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      npm_config_store_dir: /home/runner/.local/share/pnpm/store
+      npm_config_cache_dir: /home/runner/.cache/pnpm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # Version (pnpm@9.15.4) is read automatically from root package.json packageManager
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Git push-safety audit
+        run: pnpm git:check-safe
+
+      - name: Verify root package.json workspace filters & offline verification scripts
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const rootPkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const scripts = rootPkg.scripts || {};
+            const workspaces = new Map();
+            for (const base of ['apps', 'packages', 'services']) {
+              if (!fs.existsSync(base)) continue;
+              for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+                if (!entry.isDirectory()) continue;
+                const pkgPath = path.join(base, entry.name, 'package.json');
+                if (!fs.existsSync(pkgPath)) continue;
+                const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+                if (pkg.name) workspaces.set(pkg.name, pkg.scripts || {});
+              }
+            }
+            const errors = [];
+            for (const [name, cmd] of Object.entries(scripts)) {
+              const filterMatch = cmd.match(/pnpm\s+--filter\s+(\S+)\s+(\S+)/);
+              if (filterMatch) {
+                const [, pkgName, targetScript] = filterMatch;
+                const wsScripts = workspaces.get(pkgName);
+                if (!wsScripts) {
+                  errors.push(name + ': unknown workspace package ' + pkgName);
+                } else if (!wsScripts[targetScript]) {
+                  errors.push(name + ': script ' + targetScript + ' missing in ' + pkgName);
+                }
+              }
+            }
+            const requiredGateScripts = [
+              'git:check-safe',
+              'verify:ui',
+              'verify:db',
+              'verify:arch',
+              'verify:ma-d',
+              'verify:ma-f',
+            ];
+            for (const gateName of requiredGateScripts) {
+              const cmd = scripts[gateName];
+              if (!cmd) {
+                errors.push('Missing required root script: ' + gateName);
+                continue;
+              }
+              const m = cmd.match(/^node\s+(\S+)/);
+              if (m && !fs.existsSync(m[1])) {
+                errors.push(gateName + ': target script file not found -> ' + m[1]);
+              }
+            }
+            if (errors.length > 0) {
+              console.error('BROKEN ROOT SCRIPTS:\n' + errors.join('\n'));
+              process.exit(1);
+            }
+            console.log('PASS: verified all workspace filters & 6 required gate scripts across ' + Object.keys(scripts).length + ' root scripts.');
+          "
+
+  monorepo-build-test-verify:
+    name: Monorepo Build, Typecheck, Lint, Test & 5 Offline Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+      NODE_OPTIONS: '--max-old-space-size=4096'
+      NEXT_TELEMETRY_DISABLED: '1'
+      npm_config_store_dir: /home/runner/.local/share/pnpm/store
+      npm_config_cache_dir: /home/runner/.cache/pnpm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # Version (pnpm@9.15.4) is read automatically from root package.json packageManager
+
+      - name: Setup Node.js 22 with pnpm store cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages, services & 2 portals
+        run: pnpm turbo run build
+
+      - name: Run typecheck, lint & unit tests
+        run: pnpm turbo run typecheck lint test
+
+      - name: Run OAuth 2-Portal isolation tests
+        run: pnpm --filter @atelier/auth-customer test:oauth
+
+      - name: Run offline AI harness evaluation
+        run: pnpm eval:ai
+
+      - name: Gate 1 — Quiet Luxury UI tokens & 2-Portal isolation
+        run: pnpm verify:ui
+
+      - name: Gate 2 — 10 isolated PostgreSQL databases & schemas
+        run: pnpm verify:db
+
+      - name: Gate 3 — BFF Zero-DB & Local AI 0d architecture
+        run: pnpm verify:arch
+
+      - name: Gate 4 — E-Commerce Mã D acceptance (6 sub-gates)
+        run: pnpm verify:ma-d
+
+      - name: Gate 5 — Full Integration Mã F acceptance (6 sub-gates)
+        run: pnpm verify:ma-f
+
+      - name: Validate Stage 9B 2-Portal E2E syntax & manifest
+        run: node scripts/verify-stage9b-e2e.mjs --syntax-check
+
+  python-ai-tests:
+    name: Python AI Try-On & Worker Unit Tests (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            services/ai-tryon/pyproject.toml
+            services/ai-tryon-worker/pyproject.toml
+            services/ai-tryon-video-worker/pyproject.toml
+
+      - name: Install CPU-safe Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "pytest>=8.3.0" \
+            "pytest-asyncio>=0.24.0" \
+            "fastapi>=0.115.0" \
+            "uvicorn[standard]>=0.32.0" \
+            "pydantic>=2.9.0" \
+            "pydantic-settings>=2.6.0" \
+            "httpx>=0.27.0" \
+            "gradio-client>=1.3.0" \
+            "pillow>=10.4.0" \
+            "opencv-python-headless>=4.10.0" \
+            "onnxruntime>=1.19.0" \
+            "numpy>=1.26.0" \
+            "scipy>=1.13.0" \
+            "aio-pika>=9.4.3" \
+            "redis>=5.2.0" \
+            "minio>=7.2.0" \
+            "boto3>=1.35.0" \
+            "python-multipart>=0.0.17" \
+            "sqlalchemy[asyncio]>=2.0.36" \
+            "alembic>=1.14.0" \
+            "psycopg[binary]>=3.2.3" \
+            "aiosqlite>=0.20.0" \
+            "safetensors>=0.4.5" \
+            "pyyaml>=6.0.2"
+
+      - name: Run CPU-safe unit test suite (services/ai-tryon)
+        working-directory: services/ai-tryon
+        run: PYTHONPATH=. pytest tests -q --tb=short
+
+      - name: Run CPU-safe unit test suite (services/ai-tryon-worker)
+        working-directory: services/ai-tryon-worker
+        run: |
+          if python -c "import torch, diffusers" 2>/dev/null; then
+            echo "GPU/CUDA Python stack detected — running full ai-tryon-worker suite."
+            PYTHONPATH=. pytest tests -q --tb=short \
+              -o asyncio_mode=auto \
+              -o asyncio_default_fixture_loop_scope=function
+          else
+            echo "CPU-only runner detected (torch/diffusers not installed) — skipping 4 torch/diffusers-dependent worker tests cleanly."
+            PYTHONPATH=. pytest tests -q --tb=short \
+              -o asyncio_mode=auto \
+              -o asyncio_default_fixture_loop_scope=function \
+              -k "not (test_lora_enable_flag_skips_lora_and_health_reports_lora_modes or test_synthesis_uses_channels_last_seq_bs1_cfg_and_reports_reserved_vram_header or test_progress_endpoint_404_live_step_updates_and_cooperative_mid_loop_cancel or test_trimmed_pipeline_skips_clip_text_encoder_and_prewarm_runs_cpu_onnx_only)"
+          fi
+
+      - name: Run CPU-safe unit test suite (services/ai-tryon-video-worker)
+        working-directory: services/ai-tryon-video-worker
+        run: PYTHONPATH=. pytest tests -q --tb=short
+
+  docker-compose-validate:
+    name: Docker Compose Production & Observability Syntax Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate production, observability, video-gpu & dev Docker Compose manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          SECRETS_DIR="/tmp/ci-secrets"
+          ENV_FILE="/tmp/ci-compose.env"
+          cleanup() {
+            rm -rf "${SECRETS_DIR}" "${ENV_FILE}"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "${SECRETS_DIR}"
+          chmod 700 "${SECRETS_DIR}"
+
+          for secret_file in \
+            postgres_password.txt \
+            redis_password.txt \
+            rabbitmq_password.txt \
+            minio_secret_key.txt \
+            internal_service_secret.txt \
+            meilisearch_master_key.txt \
+            jwt_private_key.pem; do
+            printf 'ci-placeholder-value\n' > "${SECRETS_DIR}/${secret_file}"
+            chmod 600 "${SECRETS_DIR}/${secret_file}"
+          done
+
+          cat > "${ENV_FILE}" <<'EOF'
+          ATELIER_SECRETS_DIR=/tmp/ci-secrets
+          POSTGRES_USER=ci_postgres
+          RABBITMQ_USER=ci_rabbitmq
+          RABBITMQ_PASSWORD=ci_placeholder_rabbitmq_pass
+          MINIO_ROOT_USER=ci_minio
+          MINIO_SECRET_KEY=ci_placeholder_minio_secret
+          REDIS_PASSWORD=ci_placeholder_redis_pass
+          MEILISEARCH_MASTER_KEY=ci_placeholder_meili_master_key_32
+          INTERNAL_SERVICE_SECRET=ci_placeholder_internal_service_secret
+          JWT_SECRET=ci_placeholder_jwt_signing_secret
+          LOCAL_VTON_WORKER_SECRET=ci_placeholder_vton_worker_secret
+          REMOTE_STREAM_VTON_SECRET=ci_placeholder_remote_stream_vton_secret
+          AUTH_DB_PASSWORD=ci_placeholder_auth_db_pass
+          CATALOG_DB_PASSWORD=ci_placeholder_catalog_db_pass
+          MEDIA_DB_PASSWORD=ci_placeholder_media_db_pass
+          INVENTORY_DB_PASSWORD=ci_placeholder_inventory_db_pass
+          CART_DB_PASSWORD=ci_placeholder_cart_db_pass
+          ORDER_DB_PASSWORD=ci_placeholder_order_db_pass
+          PAYMENT_DB_PASSWORD=ci_placeholder_payment_db_pass
+          NOTIFY_DB_PASSWORD=ci_placeholder_notify_db_pass
+          TRYON_DB_PASSWORD=ci_placeholder_tryon_db_pass
+          RAG_DB_PASSWORD=ci_placeholder_rag_db_pass
+          GRAFANA_ADMIN_USER=ci_admin
+          GRAFANA_ADMIN_PASSWORD=ci_placeholder_grafana_pass
+          EOF
+          chmod 600 "${ENV_FILE}"
+
+          echo "Validating base production compose (infra/docker-compose.prod.yml)..."
+          docker compose --env-file "${ENV_FILE}" -f infra/docker-compose.prod.yml config --quiet
+
+          echo "Validating production compose with observability profile..."
+          docker compose --env-file "${ENV_FILE}" -f infra/docker-compose.prod.yml --profile observability config --quiet
+
+          echo "Validating video GPU worker compose (infra/docker/docker-compose.video-gpu.yml)..."
+          docker compose --env-file "${ENV_FILE}" -f infra/docker/docker-compose.video-gpu.yml config --quiet
+
+          echo "Validating local dev compose (infra/docker-compose.yml)..."
+          docker compose -f infra/docker-compose.yml config --quiet
+
+          echo "PASS: all Docker Compose manifests validated cleanly."

@@ -24,6 +24,7 @@
     "verify:db": "node scripts/verify-db-isolation.mjs",
     "verify:arch": "node scripts/verify-bff-local-ai.mjs",
     "verify:ma-d": "node scripts/verify-ecommerce-ma-d.mjs",
+    "verify:ma-f": "node scripts/verify-integration-ma-f.mjs",
     "verify:phase0": "node scripts/verify-phase0.mjs",
     "verify:phase1": "node scripts/verify-phase1.mjs",
     "verify:phase2": "node scripts/verify-phase2.mjs",

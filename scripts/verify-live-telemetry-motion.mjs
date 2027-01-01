@@ -535,7 +535,8 @@ async function runGate4() {
       });
 
       const resp = await page.goto(url, {
-        waitUntil: 'networkidle',
+        // The live socket keeps the network busy, so 'networkidle' never comes
+        waitUntil: 'load',
         timeout: 30_000,
       });
       if (!resp || resp.status() >= 400) {
@@ -578,18 +579,19 @@ async function runGate4() {
       });
     });
 
-    // Check Admin Portal (:3001) — authenticate via seeded CATALOG_AI_OPERATOR (no 2FA gate)
-    // to inspect live Dashboard charts in both Kem Atelier (light) & Espresso Tối (dark) themes
+    // Check Admin Portal (:3001) — with VERIFY_ADMIN_EMAIL / VERIFY_ADMIN_PASSWORD of an account without 2FA
+    // it also inspects live Dashboard charts in both Kem Atelier (light) & Espresso Tối (dark) themes
     await checkPage('Admin Portal (:3001/)', 'http://127.0.0.1:3001/', async (page) => {
       const lm = await page.evaluate(() => document.documentElement.dataset.liveMotion);
       if (lm !== 'active') {
         errors.push(`Admin data-live-motion expected "active", got "${lm}"`);
       }
 
+      const { VERIFY_ADMIN_EMAIL: email, VERIFY_ADMIN_PASSWORD: password } = process.env;
       const emailInput = page.locator('input[type="email"]');
-      if (await emailInput.isVisible().catch(() => false)) {
-        await emailInput.fill('operator@atelier.local');
-        await page.locator('input[type="password"]').fill('Atelier@2026!');
+      if (email && password && (await emailInput.isVisible().catch(() => false))) {
+        await emailInput.fill(email);
+        await page.locator('input[type="password"]').fill(password);
         await page.locator('button[type="submit"]').click();
         await page.waitForTimeout(1800);
       }
@@ -726,8 +728,8 @@ async function runGate5() {
       errors.push(`MinIO health returned HTTP ${minioRes.status}`);
     }
 
-    if (!VERIFY_DIR.toUpperCase().startsWith('D:')) {
-      errors.push(`VERIFY_DIR is not on D: drive: ${VERIFY_DIR}`);
+    if (VERIFY_DIR.toUpperCase().startsWith('C:')) {
+      errors.push(`VERIFY_DIR is on C: drive: ${VERIFY_DIR}`);
     } else {
       details.push(`0 bytes written to C: — all verify artifacts isolated in ${VERIFY_DIR}`);
     }

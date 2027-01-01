@@ -330,7 +330,8 @@ body.is-loading {
  * ============================================================================ */
 .autoplay {
   position: fixed;
-  left: clamp(16px, 4vw, 48px);
+  /* Beside the chat button: the hero's own buttons fill the left and the middle */
+  left: calc(100vw - 382px);
   bottom: 28px;
   z-index: 96;
   display: flex;
@@ -347,6 +348,13 @@ body.is-loading {
   text-transform: uppercase;
   cursor: pointer;
   transition: opacity 0.5s;
+}
+
+/* Phones: the outfit total bar and the chat button already take the whole bottom edge */
+@media (max-width: 639px) {
+  .autoplay {
+    display: none;
+  }
 }
 
 .autoplay__dot {

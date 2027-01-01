@@ -514,15 +514,24 @@ body[data-camera-active='true'] .telemetry-anim::after {
   animation-play-state: paused !important;
 }
 
+/* Entrances start at opacity 0: pausing them would leave the content invisible. */
+html[data-live-motion='paused'] .telemetry-tab-enter,
+html[data-live-motion='paused'] .telemetry-row-stagger {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .telemetry-tab-enter,
+  .telemetry-row-stagger {
+    animation: none !important;
+  }
+
   .telemetry-anim,
   .telemetry-anim::before,
   .telemetry-anim::after,
   .telemetry-sync-bar::after,
   .telemetry-top-scanline::after,
-  .telemetry-copilot-halo-ring,
-  .telemetry-tab-enter,
-  .telemetry-row-stagger {
+  .telemetry-copilot-halo-ring {
     animation-play-state: paused !important;
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;

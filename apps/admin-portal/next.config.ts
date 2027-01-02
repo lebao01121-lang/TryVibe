@@ -43,6 +43,7 @@ export default function createNextConfig(phase: string): NextConfig {
 
   return {
     ...(useStandaloneOutput ? { output: 'standalone' as const } : {}),
+    devIndicators: false,
     reactStrictMode: true,
     compress: true,
     poweredByHeader: false,
@@ -85,6 +86,10 @@ export default function createNextConfig(phase: string): NextConfig {
         {
           source: '/bff/:path*',
           destination: `${bffOrigin}/bff/:path*`,
+        },
+        {
+          source: '/socket.io',
+          destination: `${bffOrigin}/socket.io/`,
         },
         {
           source: '/socket.io/:path*',

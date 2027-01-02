@@ -2177,7 +2177,35 @@ class TestP0ToP2SecurityHardeningRegressions:
         assert len(captured_requests) == 1
         assert captured_requests[0].url.host == "93.184.216.34"
         assert captured_requests[0].headers.get("host") == "cdn.atelier.example.com"
-        assert captured_requests[0].extensions.get("sni_hostname") == b"cdn.atelier.example.com"
+        assert captured_requests[0].extensions.get("sni_hostname") == "cdn.atelier.example.com"
+        assert isinstance(captured_requests[0].extensions.get("sni_hostname"), str)
+
+        # Same-site public tunnel `/storage/...` URL shortcuts directly to MinIO without external HTTPS hairpin
+        fake_minio = MagicMock()
+        fake_minio.endpoint_url = "http://127.0.0.1:9000"
+        fake_minio.get_object_bytes = AsyncMock(return_value=b"MINIO-DIRECT-BYTES")
+        tunnel_bytes = await OutboundUrlAndSsrfGuard.resolve_public_or_garment_asset_bytes(
+            "https://tryvibe.ap.vn/storage/atelier-public/seed/shirt.webp",
+            minio=fake_minio,
+            allowed_minio_buckets=("atelier-public", "atelier-garments"),
+            private_bucket="atelier-private-tryon",
+            storefront_url="https://tryvibe.ap.vn",
+            allow_local_minio_fallback=False,
+        )
+        assert tunnel_bytes == b"MINIO-DIRECT-BYTES"
+        fake_minio.get_object_bytes.assert_awaited_once_with(
+            bucket="atelier-public",
+            key="seed/shirt.webp",
+        )
+        with pytest.raises(ForbiddenMinioBucketError):
+            await OutboundUrlAndSsrfGuard.resolve_public_or_garment_asset_bytes(
+                "https://www.tryvibe.ap.vn/storage/atelier-private-tryon/uploads/secret.webp",
+                minio=fake_minio,
+                allowed_minio_buckets=("atelier-public", "atelier-garments"),
+                private_bucket="atelier-private-tryon",
+                storefront_url="https://tryvibe.ap.vn",
+                allow_local_minio_fallback=False,
+            )
 
         # 6) V-21 & R2-L07c: Heavy (2) and CPU Vision (4) semaphores reject overflow with 429 RATE_LIMITED
         from types import SimpleNamespace

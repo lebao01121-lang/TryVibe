@@ -888,7 +888,8 @@ class OutboundUrlAndSsrfGuard:
         )
         kwargs: dict[str, Any] = {"headers": {"Host": host_header}}
         if parsed.scheme == "https":
-            kwargs["extensions"] = {"sni_hostname": orig_host.encode("idna")}
+            # httpcore expects `sni_hostname` as `str` (encodes IDNA internally on TLS handshake)
+            kwargs["extensions"] = {"sni_hostname": orig_host}
         return pinned_url, kwargs
 
     @classmethod
@@ -1069,6 +1070,30 @@ class OutboundUrlAndSsrfGuard:
                 data = cand.read_bytes()
                 return data if len(data) >= min_bytes else None
             return None
+
+        if lower.startswith(("http://", "https://")):
+            parsed_self = urlsplit(cleaned)
+            if parsed_self.path.startswith("/storage/") and not parsed_self.username and not parsed_self.password:
+                cand_origin = f"{parsed_self.scheme}://{parsed_self.netloc}".lower()
+                trusted_self_origins: set[str] = set()
+                for raw_self in (
+                    storefront_url,
+                    os.environ.get("PUBLIC_STOREFRONT_URL"),
+                    os.environ.get("NEXT_PUBLIC_STOREFRONT_URL"),
+                ):
+                    if not raw_self:
+                        continue
+                    ps = urlsplit(raw_self.strip())
+                    if ps.scheme in ("http", "https") and ps.netloc:
+                        base_o = f"{ps.scheme}://{ps.netloc}".lower()
+                        trusted_self_origins.add(base_o)
+                        host_only = ps.hostname or ""
+                        if host_only and not host_only.startswith("www.") and "." in host_only:
+                            port_sfx = f":{ps.port}" if ps.port else ""
+                            trusted_self_origins.add(f"{ps.scheme}://www.{host_only}{port_sfx}".lower())
+                if cand_origin in trusted_self_origins:
+                    cleaned = parsed_self.path
+                    lower = cleaned.lower()
 
         if cleaned.startswith("/storage/"):
             bkt, obj_key = cls.validate_storage_proxy_garment_path(

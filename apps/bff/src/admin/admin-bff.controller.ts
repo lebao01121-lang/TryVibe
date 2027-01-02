@@ -3,9 +3,11 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   HttpException,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -27,6 +29,8 @@ import {
   Portal,
   Role,
   type ApiResponse,
+  type AuthPermissionsUpdatedEventPayload,
+  type CatalogSkuDirectoryItemDto,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
@@ -39,13 +43,19 @@ import {
   collectRawRequestBody,
   HttpProxyService,
   MAX_MEDIA_VIDEO_UPLOAD_BYTES,
+  type ProxyResponseResult,
 } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
+import { enrichOrdersPayloadWithTaxBadges } from './admin-order-tax-enrichment.helper';
 import {
   buildCanonicalQueryString,
   redactBffLayer5Fields,
 } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import {
+  RealtimeGateway,
+  RootRealtimeGateway,
+} from '../realtime/realtime.gateway';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import {
   CurrentUser,
@@ -53,6 +63,7 @@ import {
   RequirePermissions,
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
+import { projectChatProofAndOrderByRole } from '../common/pii-projection';
 
 export interface AdminLedgerModuleSkeleton {
   key: string;
@@ -263,6 +274,85 @@ function enrichAdminReviewSentimentEnvelope(payload: unknown): unknown {
   };
 }
 
+export interface StorefrontRevalidateWebhookParams {
+  slug?: string | null;
+  paths?: string[];
+  tags?: string[];
+  storefrontUrl?: string;
+  secret?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Non-fatal fire-and-forget Next.js On-Demand ISR webhook helper.
+ * Always catches network/timeout errors silently so Admin catalog mutations never fail if Storefront is down.
+ */
+export async function triggerStorefrontRevalidateNonFatal(
+  params: StorefrontRevalidateWebhookParams,
+): Promise<boolean> {
+  const baseUrl = (
+    params.storefrontUrl?.trim() ||
+    process.env.STOREFRONT_INTERNAL_URL?.trim() ||
+    process.env.STOREFRONT_URL?.trim() ||
+    'http://127.0.0.1:3000'
+  ).replace(/\/+$/, '');
+  const secret =
+    params.secret?.trim() ||
+    process.env.REVALIDATE_SECRET?.trim() ||
+    process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+    '';
+
+  if (!secret) {
+    return false;
+  }
+
+  const cleanSlug = params.slug?.trim() || undefined;
+  const paths = Array.from(
+    new Set([
+      '/',
+      '/bo-suu-tap',
+      ...(cleanSlug ? [`/san-pham/${cleanSlug}`] : []),
+      ...(params.paths ?? []),
+    ]),
+  );
+  const tags = Array.from(
+    new Set([
+      'storefront',
+      'catalog',
+      'collections',
+      'products',
+      'rack',
+      ...(cleanSlug ? [`product:${cleanSlug}`] : []),
+      ...(params.tags ?? []),
+    ]),
+  );
+
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return false;
+  }
+
+  try {
+    const res = await fetchFn(`${baseUrl}/api/revalidate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-revalidate-secret': secret,
+      },
+      body: JSON.stringify({
+        ...(cleanSlug ? { slug: cleanSlug } : {}),
+        paths,
+        tags,
+      }),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 2500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 @Controller(['api/v1/admin', 'bff/v1/admin'])
 @UseGuards(JwtAuthGuard, AdminPortalGuard)
 export class AdminBffController {
@@ -273,7 +363,20 @@ export class AdminBffController {
     private readonly cacheInvalidation: CacheInvalidationService,
     @Inject(BffRedisService) private readonly redis: BffRedisService,
     @Inject(AuditLoggerService) private readonly audit: AuditLoggerService,
+    @Optional()
+    @Inject(RealtimeGateway)
+    private readonly realtimeGateway?: RealtimeGateway,
+    @Optional()
+    @Inject(RootRealtimeGateway)
+    private readonly rootRealtimeGateway?: RootRealtimeGateway,
   ) {}
+
+  private broadcastAuthPermissionsUpdated(
+    payload: AuthPermissionsUpdatedEventPayload,
+  ): void {
+    this.realtimeGateway?.emitAuthPermissionsUpdated(payload);
+    this.rootRealtimeGateway?.emitAuthPermissionsUpdated(payload);
+  }
 
   @Get('overview')
   async getOverview(
@@ -301,24 +404,18 @@ export class AdminBffController {
     };
 
     const [
-      submissionsRes,
       inventoryOpsRes,
       orderMetricsRes,
       pnlSourceRes,
-      ordersListRes,
-      rmaListRes,
+      kpiCountsRes,
       mediaListRes,
       campaignRes,
       usersRes,
     ] = await Promise.all([
-      safeGet(
-        `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/submissions?status=PENDING_REVIEW`,
-      ),
       safeGet(`${this.config.inventoryServiceUrl}/v1/inventory/ops/summary`),
       safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/orders/ops-metrics`),
       safeGet(`${this.config.orderRmaServiceUrl}/v1/orders/reports/pnl-source`),
-      safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/orders?limit=200`),
-      safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/rma?limit=200`),
+      safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/kpi-counts`),
       safeGet(`${this.config.upstreams.mediaPipelineUrl}/v1/media?limit=100`),
       safeGet(`${this.config.upstreams.catalogLookbookUrl}/v1/catalog/homepage-campaign`),
       isSuperAdmin
@@ -326,8 +423,8 @@ export class AdminBffController {
         : Promise.resolve(null),
     ]);
 
-    const catalogOk = Boolean(submissionsRes?.ok);
-    const pendingSubmissions = catalogOk ? extractDataArray(submissionsRes?.body).length : 0;
+    const catalogOk = Boolean(campaignRes?.ok);
+    const pendingSubmissions = 0;
 
     const inventoryOk = Boolean(inventoryOpsRes?.ok);
     const invSummary = inventoryOk ? extractDataObject(inventoryOpsRes?.body) : null;
@@ -340,37 +437,62 @@ export class AdminBffController {
     const orderMetrics = orderMetricsOk ? extractDataObject(orderMetricsRes?.body) : null;
     const pnlSourceOk = Boolean(pnlSourceRes?.ok);
     const pnlSource = pnlSourceOk ? extractDataObject(pnlSourceRes?.body) : null;
-    const totalOrders = toSafeInt(
-      pnlSource?.totalOrderCount ?? orderMetrics?.totalOrders,
-    );
-    const latePaymentAlerts = toSafeInt(orderMetrics?.latePaymentAlertsCount);
-    const totalRevenueVnd = toSafeInt(
-      pnlSource?.gmvVnd ?? orderMetrics?.totalRevenueVnd,
+    const kpiCountsObj = kpiCountsRes?.ok ? extractDataObject(kpiCountsRes.body) : null;
+    const kpiCountsOk = Boolean(
+      kpiCountsRes?.ok &&
+        kpiCountsObj &&
+        (kpiCountsObj.totalOrders !== undefined ||
+          kpiCountsObj.pendingOrders !== undefined ||
+          kpiCountsObj.pendingRmas !== undefined),
     );
 
-    const ordersListOk = Boolean(ordersListRes?.ok);
-    const ordersList = ordersListOk ? extractDataArray(ordersListRes?.body) : [];
+    let fallbackOrdersRes: ProxyResponseResult | null = null;
+    let fallbackRmaRes: ProxyResponseResult | null = null;
+    if (!kpiCountsOk) {
+      [fallbackOrdersRes, fallbackRmaRes] = await Promise.all([
+        safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/orders?page=1&limit=20`),
+        safeGet(`${this.config.orderRmaServiceUrl}/v1/admin/rma?page=1&limit=20`),
+      ]);
+    }
+
+    const totalOrders = toSafeInt(
+      kpiCountsObj?.totalOrders ?? pnlSource?.totalOrderCount ?? orderMetrics?.totalOrders,
+    );
+    const latePaymentAlerts = toSafeInt(
+      kpiCountsObj?.latePaymentAlerts ?? orderMetrics?.latePaymentAlertsCount,
+    );
+    const totalRevenueVnd = toSafeInt(
+      pnlSource?.gmvVnd ?? kpiCountsObj?.totalRevenueVnd ?? orderMetrics?.totalRevenueVnd,
+    );
+
+    const ordersListOk = Boolean(fallbackOrdersRes?.ok);
+    const ordersList = ordersListOk ? extractDataArray(fallbackOrdersRes?.body) : [];
     const actionableOrderStatuses = new Set([
       'AWAITING_PAYMENT',
       'CONFIRMED',
       'PACKING',
       'LATE_PAYMENT_NEEDS_REFUND',
     ]);
-    const pendingOrders = ordersListOk
-      ? ordersList.filter((ord) =>
-          actionableOrderStatuses.has(String(ord.status ?? '').toUpperCase()),
-        ).length
-      : latePaymentAlerts;
+    const pendingOrders = kpiCountsOk
+      ? toSafeInt(kpiCountsObj?.pendingOrders)
+      : ordersListOk
+        ? ordersList.filter((ord) =>
+            actionableOrderStatuses.has(String(ord.status ?? '').toUpperCase()),
+          ).length
+        : latePaymentAlerts;
 
-    const rmaListOk = Boolean(rmaListRes?.ok);
-    const rmaList = rmaListOk ? extractDataArray(rmaListRes?.body) : [];
+    const rmaListOk = Boolean(fallbackRmaRes?.ok);
+    const rmaList = rmaListOk ? extractDataArray(fallbackRmaRes?.body) : [];
     const closedRmaStatuses = new Set(['COMPLETED', 'REJECTED', 'CANCELLED', 'REFUNDED']);
-    const pendingRmas = rmaListOk
-      ? rmaList.filter((rma) => !closedRmaStatuses.has(String(rma.status ?? '').toUpperCase()))
-          .length
-      : 0;
+    const pendingRmas = kpiCountsOk
+      ? toSafeInt(kpiCountsObj?.pendingRmas)
+      : rmaListOk
+        ? rmaList.filter(
+            (rma) => !closedRmaStatuses.has(String(rma.status ?? '').toUpperCase()),
+          ).length
+        : 0;
 
-    const orderRmaOk = orderMetricsOk || ordersListOk || rmaListOk;
+    const orderRmaOk = kpiCountsOk || orderMetricsOk || ordersListOk || rmaListOk;
 
     const mediaOk = Boolean(mediaListRes?.ok);
     const mediaList = mediaOk ? extractDataArray(mediaListRes?.body) : [];
@@ -438,7 +560,7 @@ export class AdminBffController {
           },
           {
             key: 'catalog-lookbook',
-            label: 'Danh mục SPU / SKU & Duyệt mẫu Đối tác',
+            label: 'Danh mục SPU / SKU & Bộ sưu tập',
             boundedContext: 'catalog-lookbook',
             status: catalogOk ? 'active' : 'degraded',
             pendingItems: pendingSubmissions,
@@ -523,6 +645,24 @@ export class AdminBffController {
       req,
       body,
     });
+    if (upstream.ok) {
+      const dataObj = extractDataObject(upstream.body);
+      const roles = Array.isArray(dataObj?.roles)
+        ? dataObj.roles.filter((r): r is Role => typeof r === 'string')
+        : undefined;
+      const permissionVersion =
+        typeof dataObj?.permissionVersion === 'number' &&
+        Number.isFinite(dataObj.permissionVersion)
+          ? dataObj.permissionVersion
+          : undefined;
+      this.broadcastAuthPermissionsUpdated({
+        userId: id.trim(),
+        ...(roles ? { roles } : {}),
+        ...(permissionVersion !== undefined ? { permissionVersion } : {}),
+        reason: 'ROLES_UPDATED',
+        updatedAt: new Date().toISOString(),
+      });
+    }
     this.proxy.sendProxyResponse(res, upstream);
   }
 
@@ -540,6 +680,31 @@ export class AdminBffController {
       req,
       body,
     });
+    if (upstream.ok) {
+      const dataObj = extractDataObject(upstream.body);
+      const rawReqStatus =
+        body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).status
+          : undefined;
+      const status =
+        typeof dataObj?.status === 'string' && dataObj.status.trim()
+          ? dataObj.status.trim()
+          : typeof rawReqStatus === 'string' && rawReqStatus.trim()
+            ? rawReqStatus.trim()
+            : undefined;
+      const permissionVersion =
+        typeof dataObj?.permissionVersion === 'number' &&
+        Number.isFinite(dataObj.permissionVersion)
+          ? dataObj.permissionVersion
+          : undefined;
+      this.broadcastAuthPermissionsUpdated({
+        userId: id.trim(),
+        ...(status ? { status } : {}),
+        ...(permissionVersion !== undefined ? { permissionVersion } : {}),
+        reason: 'STATUS_UPDATED',
+        updatedAt: new Date().toISOString(),
+      });
+    }
     this.proxy.sendProxyResponse(res, upstream);
   }
 
@@ -568,6 +733,13 @@ export class AdminBffController {
       req,
       body,
     });
+    if (upstream.ok) {
+      this.broadcastAuthPermissionsUpdated({
+        roleId: id.trim(),
+        reason: 'ROLE_PERMISSIONS_UPDATED',
+        updatedAt: new Date().toISOString(),
+      });
+    }
     this.proxy.sendProxyResponse(res, upstream);
   }
 
@@ -584,6 +756,25 @@ export class AdminBffController {
       url: `${this.config.upstreams.authCustomerUrl}/v1/audit-logs${qs ? `?${qs}` : ''}`,
       req,
     });
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Get('audit-logs/verify-chain')
+  @RequirePermissions(Permission.ADMIN_AUDIT_READ)
+  async verifyAuditLogChain(
+    @Query('limit') limit: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString({
+      ...(limit !== undefined && String(limit).trim().length > 0 ? { limit } : {}),
+    });
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.upstreams.authCustomerUrl}/v1/audit-logs/verify-chain${qs ? `?${qs}` : ''}`,
+      req,
+    });
+    res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream);
   }
 
@@ -692,6 +883,161 @@ export class AdminBffController {
     this.proxy.sendProxyResponse(res, upstream);
   }
 
+  @Get('catalog/sku-directory')
+  @RequireAnyPermission(
+    Permission.CATALOG_PRODUCT_READ,
+    Permission.INVENTORY_STOCK_READ,
+    Permission.INVENTORY_PO_READ,
+  )
+  async getCatalogSkuDirectory(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId((req.headers ?? {}) as HeaderBag);
+    const rawSearch =
+      typeof query?.q === 'string'
+        ? query.q.trim()
+        : typeof query?.search === 'string'
+          ? query.search.trim()
+          : '';
+    const includeArchived =
+      query?.includeArchived === true ||
+      String(query?.includeArchived ?? '').toLowerCase() === 'true';
+
+    const pageSize = 100;
+    const fetchCatalogPage = (page: number) => {
+      const qs = buildCanonicalQueryString({
+        page,
+        pageSize,
+        includeArchived: includeArchived ? 'true' : undefined,
+        ...(rawSearch ? { q: rawSearch } : {}),
+      });
+      return this.proxy.request({
+        method: 'GET',
+        url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products?${qs}`,
+        req,
+        correlationId,
+        extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+      });
+    };
+
+    const firstRes = await fetchCatalogPage(1);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!firstRes.ok) {
+      this.proxy.sendProxyResponse(res, firstRes, (payload) =>
+        redactBffLayer5Fields(payload, user.roles, user.permissions),
+      );
+      return;
+    }
+
+    const firstDataObj = extractDataObject(firstRes.body);
+    const allProducts: Record<string, unknown>[] = [...extractDataArray(firstRes.body)];
+    const rawTotalPages = Number(
+      firstDataObj?.totalPages ??
+        (firstDataObj?.pagination as Record<string, unknown> | undefined)?.totalPages ??
+        (typeof firstDataObj?.total === 'number'
+          ? Math.ceil(firstDataObj.total / pageSize)
+          : 1),
+    );
+    const totalPages = Math.min(25, Math.max(1, Number.isFinite(rawTotalPages) ? rawTotalPages : 1));
+    if (totalPages > 1) {
+      const extraPages = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, i) => fetchCatalogPage(i + 2)),
+      );
+      for (const pageRes of extraPages) {
+        if (pageRes.ok) {
+          allProducts.push(...extractDataArray(pageRes.body));
+        }
+      }
+    }
+
+    const seenSkuIds = new Set<string>();
+    const items: CatalogSkuDirectoryItemDto[] = [];
+    for (const prod of allProducts) {
+      const productId = typeof prod.id === 'string' ? prod.id.trim() : '';
+      const productName = typeof prod.name === 'string' ? prod.name.trim() : '';
+      const productStatus = typeof prod.status === 'string' ? prod.status.trim().toUpperCase() : undefined;
+      if (!productId || !productName) continue;
+      if (!includeArchived && productStatus === 'ARCHIVED') continue;
+
+      const productSlug = typeof prod.slug === 'string' && prod.slug.trim() ? prod.slug.trim() : undefined;
+      const productThumb =
+        (typeof prod.thumbnailUrl === 'string' && prod.thumbnailUrl.trim()) ||
+        (typeof prod.coverImageUrl === 'string' && prod.coverImageUrl.trim()) ||
+        null;
+      const productFallbackPrice = Math.max(
+        0,
+        Math.round(Number(prod.salePriceVnd ?? prod.basePriceVnd ?? 0) || 0),
+      );
+
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      for (const rawVar of variants) {
+        if (!rawVar || typeof rawVar !== 'object') continue;
+        const variant = rawVar as Record<string, unknown>;
+        const variantId = typeof variant.id === 'string' && variant.id.trim() ? variant.id.trim() : undefined;
+        const colorName =
+          typeof variant.colorName === 'string' && variant.colorName.trim()
+            ? variant.colorName.trim()
+            : 'Mặc định';
+        const colorHex =
+          typeof variant.colorHex === 'string' && variant.colorHex.trim()
+            ? variant.colorHex.trim()
+            : null;
+        const variantThumb =
+          (typeof variant.lookbookMainUrl === 'string' && variant.lookbookMainUrl.trim()) ||
+          (typeof variant.rackFrontUrl === 'string' && variant.rackFrontUrl.trim()) ||
+          (typeof variant.tryonFlatPreviewUrl === 'string' && variant.tryonFlatPreviewUrl.trim()) ||
+          productThumb;
+
+        const skus = Array.isArray(variant.skus) ? variant.skus : [];
+        for (const rawSku of skus) {
+          if (!rawSku || typeof rawSku !== 'object') continue;
+          const sku = rawSku as Record<string, unknown>;
+          const skuId = typeof sku.id === 'string' ? sku.id.trim() : '';
+          const skuCode = typeof sku.skuCode === 'string' ? sku.skuCode.trim() : '';
+          const sizeCode =
+            typeof sku.sizeCode === 'string' && sku.sizeCode.trim()
+              ? sku.sizeCode.trim()
+              : 'FREE';
+          if (!skuId || !skuCode || seenSkuIds.has(skuId)) continue;
+          seenSkuIds.add(skuId);
+
+          const rawPrice = Number(sku.salePriceVnd ?? sku.basePriceVnd ?? productFallbackPrice);
+          const retailPriceVnd =
+            Number.isFinite(rawPrice) && rawPrice >= 0 ? Math.round(rawPrice) : productFallbackPrice;
+
+          items.push({
+            skuId,
+            skuCode,
+            productId,
+            ...(productSlug ? { productSlug } : {}),
+            productName,
+            ...(variantId ? { variantId } : {}),
+            colorName,
+            colorHex:
+              typeof sku.colorHex === 'string' && sku.colorHex.trim()
+                ? sku.colorHex.trim()
+                : colorHex,
+            sizeCode,
+            thumbnailUrl: variantThumb,
+            retailPriceVnd,
+            ...(productStatus ? { status: productStatus } : {}),
+            ...(typeof sku.inStock === 'boolean' ? { inStock: sku.inStock } : {}),
+          });
+        }
+      }
+    }
+
+    res.status(HttpStatus.OK).json(
+      createApiResponse(
+        { items, total: items.length },
+        { correlationId, service: this.config.serviceName },
+      ),
+    );
+  }
+
   @Get('products')
   @RequirePermissions(Permission.CATALOG_PRODUCT_READ)
   async listProducts(
@@ -708,7 +1054,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -793,7 +1139,7 @@ export class AdminBffController {
     });
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(enrichAdminReviewSentimentEnvelope(payload), user.roles),
+      redactBffLayer5Fields(enrichAdminReviewSentimentEnvelope(payload), user.roles, user.permissions),
     );
   }
 
@@ -812,7 +1158,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -839,11 +1185,8 @@ export class AdminBffController {
       const afterObj = extractDataObject(upstream.body);
       const resourceId = typeof afterObj?.id === 'string' ? afterObj.id : null;
       const slug = typeof afterObj?.slug === 'string' ? afterObj.slug : null;
-      const tags = ['storefront', 'products', 'rack', ...(slug ? [`product:${slug}`] : [])];
-      const paths = ['/', '/bo-suu-tap', ...(slug ? [`/san-pham/${slug}`] : [])];
-
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(tags, paths, correlationId),
+        this.revalidateCatalogMutationNonFatal(slug, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -860,7 +1203,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles, user.permissions), revalidation),
     );
   }
 
@@ -886,10 +1229,8 @@ export class AdminBffController {
     if (upstream.ok) {
       const afterJsonb = extractDataObject(upstream.body);
       const slug = typeof afterJsonb?.slug === 'string' ? afterJsonb.slug : null;
-      const tags = ['storefront', 'products', 'rack', ...(slug ? [`product:${slug}`] : [])];
-      const paths = ['/', '/bo-suu-tap', ...(slug ? [`/san-pham/${slug}`] : [])];
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(tags, paths, correlationId),
+        this.revalidateCatalogMutationNonFatal(slug, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -905,7 +1246,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles, user.permissions), revalidation),
     );
   }
 
@@ -948,11 +1289,9 @@ export class AdminBffController {
           : typeof beforeJsonb?.slug === 'string'
             ? beforeJsonb.slug
             : null;
-      const tags = ['storefront', 'products', 'rack', ...(slug ? [`product:${slug}`] : [])];
-      const paths = ['/', '/bo-suu-tap', ...(slug ? [`/san-pham/${slug}`] : [])];
 
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(tags, paths, correlationId),
+        this.revalidateCatalogMutationNonFatal(slug, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -969,7 +1308,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles, user.permissions), revalidation),
     );
   }
 
@@ -1002,16 +1341,25 @@ export class AdminBffController {
     let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
       const afterJsonb = extractDataObject(upstream.body);
-      const tags = [
-        'storefront',
-        'products',
-        'rack',
-        ...(productSlug ? [`product:${productSlug}`] : []),
-      ];
-      const paths = ['/', '/bo-suu-tap', ...(productSlug ? [`/san-pham/${productSlug}`] : [])];
+      let effectiveSlug =
+        (typeof afterJsonb?.productSlug === 'string' && afterJsonb.productSlug.trim()) ||
+        (typeof afterJsonb?.slug === 'string' && afterJsonb.slug.trim()) ||
+        productSlug;
+      if (
+        !effectiveSlug &&
+        typeof afterJsonb?.productId === 'string' &&
+        afterJsonb.productId.trim()
+      ) {
+        effectiveSlug = await this.resolveProductSlugById(
+          afterJsonb.productId.trim(),
+          req,
+          correlationId,
+          user.sub,
+        );
+      }
 
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(tags, paths, correlationId),
+        this.revalidateCatalogMutationNonFatal(effectiveSlug, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -1032,75 +1380,7 @@ export class AdminBffController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
-    );
-  }
-
-  @Get('submissions')
-  @RequirePermissions(Permission.CATALOG_PRODUCT_READ)
-  async listSubmissions(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/submissions${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: { 'x-user-id': user.sub },
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Patch('submissions/:id/review')
-  @RequirePermissions(Permission.CATALOG_PRODUCT_WRITE)
-  async reviewSubmission(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'PATCH',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/submissions/${encodeURIComponent(id)}/review`,
-      req,
-      body,
-      correlationId,
-      extraHeaders: { 'x-user-id': user.sub },
-    });
-
-    let revalidation: RevalidationResult | null = null;
-    if (upstream.ok) {
-      const afterJsonb = extractDataObject(upstream.body);
-      const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'products'],
-          ['/', '/bo-suu-tap'],
-          correlationId,
-        ),
-        this.audit.record({
-          actorId: user.sub,
-          actorEmail: user.email,
-          action: 'ADMIN_SUBMISSION_REVIEWED',
-          resourceType: 'supplier_product_submission',
-          resourceId: id,
-          beforeJsonb: null,
-          afterJsonb,
-          correlationId,
-          ipAddress: this.proxy.extractClientIp(req),
-        }),
-      ]);
-      revalidation = revalResult;
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
+      attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles, user.permissions), revalidation),
     );
   }
 
@@ -1122,7 +1402,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1142,7 +1422,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1162,7 +1442,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1182,7 +1462,7 @@ export class AdminBffController {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1206,7 +1486,7 @@ export class AdminBffController {
       },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1229,7 +1509,7 @@ export class AdminBffController {
       },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      redactBffLayer5Fields(payload, user.roles, user.permissions),
     );
   }
 
@@ -1294,6 +1574,8 @@ export class AdminBffController {
   @RequireAnyPermission(
     Permission.CATALOG_MEDIA_PROCESS,
     Permission.MARKETING_CAMPAIGN_MANAGE,
+    Permission.PROCUREMENT_INBOUND_MANAGE,
+    Permission.INVENTORY_PO_APPROVE,
   )
   async uploadMedia(
     @Req() req: Request,
@@ -1566,18 +1848,28 @@ export class AdminBffController {
       };
 
       // Sync spatial coordinates to catalog-lookbook:4002 layer_spec_jsonb when linked to a variant/product
+      let resolvedSpatialSlug: string | null =
+        (typeof bodyObj.productSlug === 'string' && bodyObj.productSlug.trim()) ||
+        (typeof afterJsonb?.productSlug === 'string' && afterJsonb.productSlug.trim()) ||
+        (typeof beforeData?.productSlug === 'string' && beforeData.productSlug.trim()) ||
+        null;
+
       const syncCatalogSpatial = async (): Promise<void> => {
         try {
           let targetProductId =
             typeof bodyObj.productId === 'string' && bodyObj.productId.trim()
               ? bodyObj.productId.trim()
-              : undefined;
+              : typeof afterJsonb?.productId === 'string' && afterJsonb.productId.trim()
+                ? afterJsonb.productId.trim()
+                : typeof beforeData?.productId === 'string' && beforeData.productId.trim()
+                  ? beforeData.productId.trim()
+                  : undefined;
           let targetVariantId =
             typeof bodyObj.variantId === 'string' && bodyObj.variantId.trim()
               ? bodyObj.variantId.trim()
               : undefined;
 
-          if (!targetVariantId) {
+          if (!targetVariantId || !resolvedSpatialSlug) {
             const matched = await this.findVariantByRackAssetId(
               assetId,
               req,
@@ -1585,7 +1877,17 @@ export class AdminBffController {
               user.sub,
             );
             targetProductId = targetProductId ?? matched.productId ?? undefined;
-            targetVariantId = matched.variantId ?? undefined;
+            targetVariantId = targetVariantId ?? matched.variantId ?? undefined;
+            resolvedSpatialSlug = resolvedSpatialSlug ?? matched.productSlug;
+          }
+
+          if (!resolvedSpatialSlug && targetProductId) {
+            resolvedSpatialSlug = await this.resolveProductSlugById(
+              targetProductId,
+              req,
+              correlationId,
+              user.sub,
+            );
           }
 
           if (targetVariantId || targetProductId) {
@@ -1613,14 +1915,25 @@ export class AdminBffController {
         }
       };
 
+      await syncCatalogSpatial();
+
       const [revalResult, storefrontPatternFlushed] = await Promise.all([
         this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'rack', 'bootstrap', 'products'],
-          ['/', '/bo-suu-tap'],
+          [
+            'storefront',
+            'rack',
+            'bootstrap',
+            'products',
+            ...(resolvedSpatialSlug ? [`product:${resolvedSpatialSlug}`] : []),
+          ],
+          [
+            '/',
+            '/bo-suu-tap',
+            ...(resolvedSpatialSlug ? [`/san-pham/${resolvedSpatialSlug}`] : []),
+          ],
           correlationId,
         ),
         this.redis.delByPatternSafe('storefront:*'),
-        syncCatalogSpatial(),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -1644,46 +1957,133 @@ export class AdminBffController {
     );
   }
 
+  private async resolveProductSlugById(
+    productId: string,
+    req: Request,
+    correlationId: string,
+    userId: string,
+  ): Promise<string | null> {
+    try {
+      const prodRes = await this.proxy.request({
+        method: 'GET',
+        url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products/${encodeURIComponent(productId)}`,
+        req,
+        correlationId,
+        timeoutMs: 2_500,
+        extraHeaders: { 'x-user-id': userId },
+      });
+      const prodData = prodRes.ok ? extractDataObject(prodRes.body) : null;
+      return typeof prodData?.slug === 'string' && prodData.slug.trim()
+        ? prodData.slug.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async findVariantByRackAssetId(
     assetId: string,
     req: Request,
     correlationId: string,
     userId: string,
-  ): Promise<{ productId: string | null; variantId: string | null }> {
+  ): Promise<{ productId: string | null; variantId: string | null; productSlug: string | null }> {
     try {
-      const listRes = await this.proxy.request({
-        method: 'GET',
-        url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products?pageSize=100`,
-        req,
-        correlationId,
-        timeoutMs: 2500,
-        extraHeaders: { 'x-user-id': userId },
-      });
-      if (!listRes.ok || !listRes.body || typeof listRes.body !== 'object') {
-        return { productId: null, variantId: null };
-      }
-      const root = listRes.body as Record<string, unknown>;
-      const items = Array.isArray(root.data)
-        ? root.data
-        : Array.isArray((root.data as Record<string, unknown> | undefined)?.items)
-          ? ((root.data as Record<string, unknown>).items as unknown[])
-          : [];
-      for (const product of items) {
-        const prodRec = product as Record<string, unknown>;
-        const productId = typeof prodRec.id === 'string' ? prodRec.id : null;
-        const variants = Array.isArray(prodRec?.variants)
-          ? (prodRec.variants as Array<Record<string, unknown>>)
-          : [];
-        for (const variant of variants) {
-          if (variant.rackFrontAssetId === assetId && typeof variant.id === 'string') {
-            return { productId, variantId: variant.id };
+      const pageSize = 100;
+      for (let page = 1; page <= 25; page += 1) {
+        const listRes = await this.proxy.request({
+          method: 'GET',
+          url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products?page=${page}&pageSize=${pageSize}&includeArchived=true`,
+          req,
+          correlationId,
+          timeoutMs: 2500,
+          extraHeaders: { 'x-user-id': userId },
+        });
+        if (!listRes.ok || !listRes.body || typeof listRes.body !== 'object') {
+          break;
+        }
+        const dataObj = extractDataObject(listRes.body);
+        const items = extractDataArray(listRes.body);
+        for (const prodRec of items) {
+          const productId = typeof prodRec.id === 'string' ? prodRec.id : null;
+          const productSlug = typeof prodRec.slug === 'string' ? prodRec.slug : null;
+          const variants = Array.isArray(prodRec?.variants)
+            ? (prodRec.variants as Array<Record<string, unknown>>)
+            : [];
+          for (const variant of variants) {
+            const matchedAsset =
+              variant.rackFrontAssetId === assetId ||
+              variant.rackBackAssetId === assetId ||
+              variant.studioLayerAssetId === assetId ||
+              variant.rackAssetId === assetId;
+            if (matchedAsset && typeof variant.id === 'string') {
+              return { productId, variantId: variant.id, productSlug };
+            }
           }
+        }
+        const totalPages = Number(
+          dataObj?.totalPages ??
+            (dataObj?.pagination as Record<string, unknown> | undefined)?.totalPages ??
+            (typeof dataObj?.total === 'number' ? Math.ceil(dataObj.total / pageSize) : 1),
+        );
+        if (!Number.isFinite(totalPages) || page >= totalPages || items.length === 0) {
+          break;
         }
       }
     } catch {
       // Non-fatal lookup
     }
-    return { productId: null, variantId: null };
+    return { productId: null, variantId: null, productSlug: null };
+  }
+
+  private async revalidateCatalogMutationNonFatal(
+    slug: string | null,
+    correlationId: string,
+  ): Promise<RevalidationResult | null> {
+    const tags = [
+      'storefront',
+      'catalog',
+      'collections',
+      'products',
+      'rack',
+      ...(slug ? [`product:${slug}`] : []),
+    ];
+    const paths = ['/', '/bo-suu-tap', ...(slug ? [`/san-pham/${slug}`] : [])];
+
+    try {
+      const result = await this.cacheInvalidation.invalidateAndRevalidate(
+        tags,
+        paths,
+        correlationId,
+      );
+      const internalStorefrontUrl = process.env.STOREFRONT_INTERNAL_URL?.trim();
+      if (
+        result &&
+        result.revalidated === false &&
+        internalStorefrontUrl &&
+        internalStorefrontUrl.replace(/\/+$/, '') !==
+          this.config.storefrontUrl.replace(/\/+$/, '')
+      ) {
+        void triggerStorefrontRevalidateNonFatal({
+          slug,
+          paths,
+          tags,
+          storefrontUrl: internalStorefrontUrl,
+          secret: this.config.revalidateSecret,
+        });
+      }
+      return result ?? null;
+    } catch {
+      void triggerStorefrontRevalidateNonFatal({
+        slug,
+        paths,
+        tags,
+        storefrontUrl:
+          process.env.STOREFRONT_INTERNAL_URL?.trim() ||
+          this.config.storefrontUrl,
+        secret: this.config.revalidateSecret,
+      });
+      return null;
+    }
   }
 
   private async findSkuBeforeSnapshot(
@@ -1693,42 +2093,313 @@ export class AdminBffController {
     userId: string,
   ): Promise<{ sku: Record<string, unknown> | null; productSlug: string | null }> {
     try {
-      const listRes = await this.proxy.request({
-        method: 'GET',
-        url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products`,
-        req,
-        correlationId,
-        timeoutMs: 2500,
-        extraHeaders: { 'x-user-id': userId },
-      });
-      if (!listRes.ok || !listRes.body || typeof listRes.body !== 'object') {
-        return { sku: null, productSlug: null };
-      }
-      const root = listRes.body as Record<string, unknown>;
-      const items = Array.isArray(root.data)
-        ? root.data
-        : Array.isArray((root.data as Record<string, unknown> | undefined)?.items)
-          ? ((root.data as Record<string, unknown>).items as unknown[])
-          : [];
-      for (const product of items) {
-        const prodRec = product as Record<string, unknown>;
-        const productSlug = typeof prodRec.slug === 'string' ? prodRec.slug : null;
-        const variants = Array.isArray(prodRec?.variants)
-          ? (prodRec.variants as Array<Record<string, unknown>>)
-          : [];
-        for (const variant of variants) {
-          const skus = Array.isArray(variant.skus)
-            ? (variant.skus as Array<Record<string, unknown>>)
+      const pageSize = 100;
+      for (let page = 1; page <= 25; page += 1) {
+        const listRes = await this.proxy.request({
+          method: 'GET',
+          url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products?page=${page}&pageSize=${pageSize}&includeArchived=true`,
+          req,
+          correlationId,
+          timeoutMs: 2500,
+          extraHeaders: { 'x-user-id': userId },
+        });
+        if (!listRes.ok || !listRes.body || typeof listRes.body !== 'object') {
+          break;
+        }
+        const dataObj = extractDataObject(listRes.body);
+        const items = extractDataArray(listRes.body);
+        for (const prodRec of items) {
+          const productSlug = typeof prodRec.slug === 'string' ? prodRec.slug : null;
+          const variants = Array.isArray(prodRec?.variants)
+            ? (prodRec.variants as Array<Record<string, unknown>>)
             : [];
-          const found = skus.find((sku) => sku.id === skuId);
-          if (found) {
-            return { sku: found, productSlug };
+          for (const variant of variants) {
+            const skus = Array.isArray(variant.skus)
+              ? (variant.skus as Array<Record<string, unknown>>)
+              : [];
+            const found = skus.find((sku) => sku.id === skuId);
+            if (found) {
+              return { sku: found, productSlug };
+            }
           }
+        }
+        const totalPages = Number(
+          dataObj?.totalPages ??
+            (dataObj?.pagination as Record<string, unknown> | undefined)?.totalPages ??
+            (typeof dataObj?.total === 'number' ? Math.ceil(dataObj.total / pageSize) : 1),
+        );
+        if (!Number.isFinite(totalPages) || page >= totalPages || items.length === 0) {
+          break;
         }
       }
     } catch {
       // Non-fatal snapshot lookup
     }
     return { sku: null, productSlug: null };
+  }
+
+  // ============================================================================
+  // Retail Purchase Receipts & Dual-Tier Order Dossier Views
+  // (`SUPER_ADMIN` Full PII + Cost/Margin vs `ORDER_STAFF` Partial PII + Layer-5)
+  // ============================================================================
+
+  private buildAdminInternalActorHeaders(
+    user: JwtAccessPayload,
+    correlationId?: string,
+  ): Record<string, string> {
+    return {
+      'x-user-id': user.sub,
+      'x-user-email': user.email,
+      'x-actor-roles': user.roles.join(','),
+      'x-internal-secret': this.config.internalServiceSecret,
+      ...(correlationId ? { 'x-correlation-id': correlationId } : {}),
+    };
+  }
+
+  private sendAdminProjectedJsonOrBinary(
+    res: Response,
+    upstream: ProxyResponseResult,
+    user: JwtAccessPayload,
+    fallbackPdfFilenameId?: string,
+  ): void {
+    const ctLower = (upstream.contentType || '').toLowerCase();
+    if (ctLower.includes('application/json') && !Buffer.isBuffer(upstream.body)) {
+      this.proxy.sendProxyResponse(res, upstream, (payload) =>
+        projectChatProofAndOrderByRole(payload, user),
+      );
+      return;
+    }
+    if (upstream.ok && fallbackPdfFilenameId && !upstream.contentDisposition) {
+      const safeId = fallbackPdfFilenameId.trim().replace(/[^A-Za-z0-9._-]/g, '-') || 'Receipt';
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="Bien-lai-TryVibe-${safeId}.pdf"`,
+      );
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Get('orders/:code/receipts')
+  @RequireAnyPermission(Permission.EINVOICE_READ, Permission.ORDER_READ)
+  async getAdminOrderReceipts(
+    @Param('code') code: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedCode = code.trim();
+    if (!trimmedCode) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã đơn hàng không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/by-order/${encodeURIComponent(trimmedCode)}`,
+      req,
+      correlationId,
+      extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      projectChatProofAndOrderByRole(payload, user),
+    );
+  }
+
+  @Get('orders/:code')
+  @RequirePermissions(Permission.ORDER_READ)
+  async getAdminOrderDetail(
+    @Param('code') code: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedCode = code.trim();
+    if (!trimmedCode) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã đơn hàng không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/${encodeURIComponent(trimmedCode)}`,
+      req,
+      correlationId,
+      extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+    });
+
+    const enrichedBody = upstream.ok
+      ? await enrichOrdersPayloadWithTaxBadges(
+          upstream.body,
+          this.proxy,
+          this.config,
+          user,
+          correlationId,
+        )
+      : upstream.body;
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(
+      res,
+      { ...upstream, body: enrichedBody },
+      (payload) => projectChatProofAndOrderByRole(payload, user),
+    );
+  }
+
+  // Note (P2-01): Canonical GET /api/v1/admin/receipts/:id/pdf route lives in AdminStage7TaxController.
+  // Non-routed helper retained solely for existing direct-invocation unit tests.
+  async getAdminReceiptPdf(
+    @Param('id') id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã biên lai không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/${encodeURIComponent(trimmedId)}/pdf`,
+      req,
+      binary: true,
+      timeoutMs: 25_000,
+      correlationId,
+      extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+    });
+
+    this.sendAdminProjectedJsonOrBinary(res, upstream, user, trimmedId);
+  }
+
+  @Get('receipts/:id')
+  @RequireAnyPermission(Permission.EINVOICE_READ, Permission.ORDER_READ)
+  async getAdminReceiptById(
+    @Param('id') id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã biên lai không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/${encodeURIComponent(trimmedId)}`,
+      req,
+      correlationId,
+      extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      projectChatProofAndOrderByRole(payload, user),
+    );
+  }
+
+  @Post(['receipts/:id/resend-email', 'receipts/:id/resend'])
+  @HttpCode(HttpStatus.OK)
+  @RequireAnyPermission(
+    Permission.EINVOICE_READ,
+    Permission.ORDER_READ,
+    Permission.ORDER_MANAGE,
+  )
+  async resendAdminReceiptEmail(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã biên lai không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/${encodeURIComponent(trimmedId)}/resend-email`,
+      req,
+      body: {
+        ...bodyObj,
+        actorId: user.sub,
+        actorEmail: user.email,
+        actorRole: user.roles[0] ?? Role.ORDER_STAFF,
+      },
+      correlationId,
+      timeoutMs: 20_000,
+      extraHeaders: this.buildAdminInternalActorHeaders(user, correlationId),
+    });
+
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_RECEIPT_EMAIL_RESENT',
+        resourceType: 'payment_receipt',
+        resourceId: trimmedId,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      projectChatProofAndOrderByRole(payload, user),
+    );
   }
 }

@@ -20,6 +20,9 @@ read_secret REDIS_PASSWORD
 read_secret RABBITMQ_PASSWORD
 read_secret MINIO_SECRET_KEY
 read_secret INTERNAL_SERVICE_SECRET
+read_secret TRYON_TEMP_ENCRYPTION_KEY
+read_secret LOCAL_VTON_WORKER_SECRET
+read_secret REMOTE_STREAM_VTON_SECRET
 
 # Assemble connection URLs from secret-backed credentials when not explicitly set
 if [ -z "${TRYON_DATABASE_URL:-}" ] && [ -n "${TRYON_DB_PASSWORD:-}" ]; then
@@ -51,7 +54,7 @@ case "$ROLE" in
   api)
     echo "[ai-tryon] Starting FastAPI API role on ${HOST}:${PORT}"
     export TRYON_ENABLE_BACKGROUND_PURGE="${TRYON_ENABLE_BACKGROUND_PURGE:-false}"
-    exec uvicorn app.main:app --host "$HOST" --port "$PORT" --proxy-headers --forwarded-allow-ips='*'
+    exec uvicorn app.main:app --host "$HOST" --port "$PORT" --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     ;;
 
   worker)
@@ -93,6 +96,9 @@ async def run_worker() -> None:
         private_bucket=cfg.minio_bucket_private_tryon,
         garments_bucket=cfg.minio_bucket_garments,
         public_bucket=cfg.minio_bucket_public,
+        documents_bucket=cfg.minio_bucket_documents,
+        encryption_secret=cfg.tryon_temp_encryption_key,
+        is_production=(cfg.app_env.strip().lower() == "production"),
     )
     provider = get_vton_provider(
         cfg.vton_provider,
@@ -108,9 +114,12 @@ async def run_worker() -> None:
         hf_vton_timeout_seconds=cfg.hf_vton_timeout_seconds,
         hf_vton_enabled=cfg.hf_vton_enabled,
         local_vton_endpoint=cfg.local_vton_endpoint,
+        local_vton_worker_secret=cfg.local_vton_worker_secret,
         total_timeout_seconds=cfg.tryon_total_timeout_seconds,
         circuit_breaker_seconds=cfg.tryon_circuit_breaker_seconds,
         tmp_dir=cfg.tryon_tmp_dir,
+        engine_strategy=cfg.tryon_engine_strategy,
+        allow_zerogpu_fallback=cfg.tryon_allow_zerogpu_fallback,
     )
     cache_quota = TryOnCacheQuota(
         redis_url=cfg.redis_url,
@@ -182,7 +191,7 @@ PYEOF
   all)
     echo "[ai-tryon] Starting combined API + RabbitMQ worker + auto-purge role on ${HOST}:${PORT}"
     export TRYON_ENABLE_BACKGROUND_PURGE="${TRYON_ENABLE_BACKGROUND_PURGE:-true}"
-    exec uvicorn app.main:app --host "$HOST" --port "$PORT" --proxy-headers --forwarded-allow-ips='*'
+    exec uvicorn app.main:app --host "$HOST" --port "$PORT" --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     ;;
 
   *)

@@ -66,10 +66,10 @@ _SLOT_TO_CATEGORY: dict[TryOnGarmentSlot, TryOnGarmentCategory] = {
 }
 
 _SLOT_DEFAULT_LABEL_VI: dict[TryOnGarmentSlot, str] = {
-    "upper": "Áo thân trên",
-    "outerwear": "Áo khoác ngoài",
-    "lower": "Quần / Chân váy",
-    "onePiece": "Đầm / Áo liền thân",
+    "upper": "Áo nam thân trên",
+    "outerwear": "Áo khoác nam",
+    "lower": "Quần nam",
+    "onePiece": "Bộ trang phục nam",
 }
 
 
@@ -598,10 +598,10 @@ def _build_heuristic_garment_analysis(
     if any(k in summary_lc for k in ("blazer", "khoác", "khoac", "coat", "jacket", "măng tô", "trench", "cardigan")):
         recommended_slot = "outerwear"
         garment_category = "UPPER"
-    elif any(k in summary_lc for k in ("áo dài", "ao dai", "đầm", "váy liền", "dress", "jumpsuit")) or target_category == "OVERALL":
+    elif any(k in summary_lc for k in ("ao dai", "dress", "jumpsuit")) or target_category == "OVERALL":
         recommended_slot = "onePiece"
         garment_category = "OVERALL"
-    elif any(k in summary_lc for k in ("quần", "chân váy", "trouser", "pants", "skirt", "culottes")) or target_category == "LOWER":
+    elif any(k in summary_lc for k in ("quần", "jeans", "short", "trouser", "pants", "skirt", "culottes")) or target_category == "LOWER":
         recommended_slot = "lower"
         garment_category = "LOWER"
     elif fg_h >= 0.78 and fg_w <= 0.68:
@@ -631,17 +631,17 @@ def _build_heuristic_garment_analysis(
         neckline_vi = "Cổ thanh lịch dễ phối"
         silhouette_vi = "Dáng suông nhẹ tôn vai"
 
-    if any(k in summary_lc for k in ("lụa", "satin", "silk")):
-        fabric_hint_vi = "Lụa tơ tằm mềm rủ nhẹ"
+    if any(k in summary_lc for k in ("coolmax", "pique", "oxford", "cotton")):
+        fabric_hint_vi = "Cotton Coolmax / Oxford thoáng khí đứng phom"
     elif any(k in summary_lc for k in ("linen", "đũi")):
         fabric_hint_vi = "Linen tự nhiên thoáng nhẹ"
-    elif any(k in summary_lc for k in ("len", "cashmere", "tweed", "dạ", "wool")):
-        fabric_hint_vi = "Dệt kim / dạ cao cấp đứng phom"
+    elif any(k in summary_lc for k in ("denim", "jeans", "ripstop", "kaki")):
+        fabric_hint_vi = "Denim / Twill bền chắc đứng ống"
     else:
-        fabric_hint_vi = "Vải dệt mịn bề mặt tinh tế"
+        fabric_hint_vi = "Vải dệt kỹ thuật mịn mát dễ vận động"
 
     styling_note_vi = (
-        f"Sắc {color_vi.lower()} dễ hài hòa cùng phụ kiện vàng đồng và tông kem trung tính."
+        f"Tông {color_vi.lower()} dễ phối cùng quần Jeans/Quần tây tối giản và giày Sneaker hoặc Loafer da bò."
     )
 
     upper_color_vi = str(metrics.get("upper_color_vi") or color_vi)
@@ -669,10 +669,10 @@ def _build_heuristic_garment_analysis(
     )
     has_lower_kw = any(
         k in summary_lc
-        for k in ("quần", "chân váy", "trouser", "pants", "skirt", "culottes", "jeans")
+        for k in ("quần", "short", "trouser", "pants", "skirt", "culottes", "jeans")
     )
     has_onepiece_kw = any(
-        k in summary_lc for k in ("áo dài", "ao dai", "đầm", "váy liền", "dress", "jumpsuit")
+        k in summary_lc for k in ("ao dai", "dress", "jumpsuit")
     )
     has_set_kw = any(
         k in summary_lc for k in ("bộ ", "set ", "outfit", "suit", "nguyên cây", "phối ")
@@ -702,7 +702,7 @@ def _build_heuristic_garment_analysis(
                 detected_layers.append(
                     {
                         "slot": "lower",
-                        "labelVi": "Quần / Chân váy",
+                        "labelVi": "Quần nam",
                         "colorNameVi": lower_color_vi,
                     }
                 )
@@ -718,7 +718,7 @@ def _build_heuristic_garment_analysis(
             detected_layers.append(
                 {
                     "slot": "lower",
-                    "labelVi": "Quần / Chân váy",
+                    "labelVi": "Quần nam",
                     "colorNameVi": lower_color_vi,
                 }
             )
@@ -802,21 +802,21 @@ def _build_heuristic_stylist_critique(
     )
     if target_category == "OVERALL":
         pairings = [
-            "Giày cao gót hoặc loafer da màu nude/nâu trầm",
-            "Túi clutch hoặc túi xách phom cứng tối giản",
-            "Khuyên tai ngọc trai hoặc ánh vàng đồng mảnh",
+            "Giày Loafer da bò hoặc Sneaker tối giản",
+            "Thắt lưng da bò khóa kim loại xước mờ",
+            "Nước hoa nam EDP hương gỗ Woody Vetiver",
         ]
     elif target_category == "LOWER":
         pairings = [
-            "Áo sơ mi lụa hoặc áo dệt kim màu kem ngà",
-            "Thắt lưng da bản nhỏ khóa vàng đồng",
-            "Giày mũi nhọn hoặc loafer da tối giản",
+            "Áo thun Coolmax hoặc áo sơ mi Oxford chống nhăn",
+            "Thắt lưng da bò bản 3.4cm",
+            "Giày Sneaker trắng tối giản hoặc Loafer da bò",
         ]
     else:
         pairings = [
-            "Quần tây ống suông hoặc chân váy midi tông trung tính",
-            "Túi xách da mềm màu nâu cacao hoặc đen",
-            "Phụ kiện ánh vàng đồng thanh mảnh",
+            "Quần tây Smart-Trouser hoặc Quần Jeans Slim co giãn",
+            "Balo Cordura hoặc Ví da RFID tối giản",
+            "Giày Sneaker da trắng hoặc Loafer nam",
         ]
 
     return {
@@ -1127,6 +1127,7 @@ class OllamaVisionInspector:
         garment_summary: str | None = None,
         target_category: TryOnGarmentCategory | None = None,
         requires_full_body: bool = False,
+        gpu_busy: bool = False,
     ) -> dict[str, Any]:
         started = time.perf_counter()
 
@@ -1162,6 +1163,8 @@ class OllamaVisionInspector:
                 "Blocked non-loopback OLLAMA_BASE_URL '%s'; returning deterministic heuristic_fallback.",
                 self.raw_base_url,
             )
+        # CatVTON and qwen3.5:4b do not fit in memory together, so never load the model mid-render.
+        if safe_base_url is None or gpu_busy:
             return {
                 "ok": True,
                 "task": task,
@@ -1172,19 +1175,32 @@ class OllamaVisionInspector:
                 fallback_section_key: fallback_section,
             }
 
-        # 3. Smart VRAM handoff: release ~3.3 GB VRAM (`keep_alive = 0`) for PORTRAIT_PREFLIGHT &
-        #    GARMENT_ANALYZE whenever local 4 GB RTX 3050 Ti CatVTON is active; keep warm (`"30s"`)
-        #    for RESULT_STYLIST or when synthesis/live mirror is offloaded to remote 32 GB GPU.
+        # 3. Smart VRAM handoff:
+        #    - On macOS / non-CUDA unified-memory hosts (`in_process_cpu_engine_active=True`,
+        #      no low-VRAM <= 6 GB CUDA worker active), keep Ollama warm (`"15m"`, `vramReleased=False`)
+        #      so `qwen3.5:4b` is NOT needlessly evicted on every try-on preflight (P2-02).
+        #    - When a low-VRAM CUDA CatVTON worker (<= 6 GB RTX 3050 Ti) is active locally,
+        #      release ~3.3 GB VRAM (`keep_alive = 0`) for PORTRAIT_PREFLIGHT & GARMENT_ANALYZE.
+        #    - Keep warm (`"30s"`) for RESULT_STYLIST or when offloaded to remote 32 GB GPU.
+        in_process_cpu_host = bool(
+            getattr(self._settings, "in_process_cpu_engine_active", False)
+        )
         remote_url = (getattr(self._settings, "remote_stream_vton_url", "") or "").strip()
         live_provider = (
             getattr(self._settings, "tryon_live_video_provider", "auto") or "auto"
         ).strip().lower().replace("-", "_")
-        local_4gb_catvton_active = (not remote_url) or (live_provider != "remote_gpu")
+        local_4gb_catvton_active = (
+            (not in_process_cpu_host)
+            and ((not remote_url) or (live_provider != "remote_gpu"))
+        )
         release_vram = (
             task in ("PORTRAIT_PREFLIGHT", "GARMENT_ANALYZE")
             and local_4gb_catvton_active
         )
-        keep_alive_value: int | str = 0 if release_vram else "30s"
+        if in_process_cpu_host:
+            keep_alive_value: int | str = "15m"
+        else:
+            keep_alive_value = 0 if release_vram else "30s"
 
         system_prompt, user_prompt = _build_prompts(
             task,

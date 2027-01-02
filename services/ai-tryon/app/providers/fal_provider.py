@@ -2,14 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
-from app.preprocessing.normalizer import normalize_user_portrait_3x4
 from app.providers.base import (
     GENERATIVE_VTON_BADGE,
     BaseVtonProvider,
@@ -18,8 +15,7 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
+    normalize_person_png,
 )
 from app.providers.photometric_inpaint_provider import (
     CANVAS_H,
@@ -57,6 +53,7 @@ class FalCatVtonProvider(BaseVtonProvider):
     """
 
     name: str = "fal"
+    legacy_preview_prefix: str = "fal"
     provider_type: VTONProviderType = "FAL_CATVTON"
     capabilities: ProviderCapabilities = ProviderCapabilities(
         name="fal",
@@ -96,13 +93,6 @@ class FalCatVtonProvider(BaseVtonProvider):
     def _to_data_uri(payload: bytes, mime: str = "image/png") -> str:
         encoded = base64.b64encode(payload).decode("ascii")
         return f"data:{mime};base64,{encoded}"
-
-    @staticmethod
-    def _normalize_person_png(person_bytes: bytes) -> bytes:
-        canvas = normalize_user_portrait_3x4(person_bytes, target_size=(CANVAS_W, CANVAS_H))
-        out = io.BytesIO()
-        canvas.convert("RGB").save(out, format="PNG")
-        return out.getvalue()
 
     def _build_payload(
         self,
@@ -169,7 +159,7 @@ class FalCatVtonProvider(BaseVtonProvider):
         garment_bytes = await resolve_bytes_or_url(request.garment_bytes, request.garment_image_url)
 
         cloth_type = request.normalized_cloth_type
-        person_png = await asyncio.to_thread(self._normalize_person_png, person_bytes)
+        person_png = await asyncio.to_thread(normalize_person_png, person_bytes)
         garment_png, clean_collar = await asyncio.to_thread(
             composite_garment_studio_white,
             garment_bytes,
@@ -246,14 +236,18 @@ class FalCatVtonProvider(BaseVtonProvider):
                     f"fal.ai ({self.fal_vton_model}) timed out after {budget:.1f}s waiting for image."
                 )
 
-            # Shield 2: Strict Anti-SSRF validation before downloading external AI output image
-            OutboundUrlAndSsrfGuard.validate_url(image_url, allow_configured_minio=False)
-            img_resp = await client.get(image_url, follow_redirects=False)
-            img_resp.raise_for_status()
+            # Shield 2: Anti-SSRF IP-pinned fetch with strict 10 MB streaming cap (no redirects)
+            raw_img_bytes = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
+                image_url,
+                allow_configured_minio=False,
+                max_bytes=10 * 1024 * 1024,
+                max_redirects=0,
+                client=client,
+            )
             # Shield 3: Strict Magic Bytes check + EXIF strip + clean WebP re-encode
             sanitized_webp = await asyncio.to_thread(
                 MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
-                img_resp.content,
+                raw_img_bytes,
             )
             normalized_bytes = await asyncio.to_thread(
                 normalize_output_768x1024, sanitized_webp, fmt="WEBP"
@@ -273,23 +267,6 @@ class FalCatVtonProvider(BaseVtonProvider):
             width=CANVAS_W,
             height=CANVAS_H,
             notes=f"Generated via fal.ai {self.fal_vton_model}.",
-        )
-
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
-        return VTONResult(
-            job_id=f"fal_preview_{request.garment_sku_id}",
-            provider=self.name,
-            status="COMPLETED",
-            result_bucket=self.private_bucket,
-            result_object_key=f"previews/{request.user_id}/fal_preview.webp",
-            preview_url=f"minio://{self.private_bucket}/previews/{request.user_id}/fal_preview.webp",
-            aspect_ratio=request.aspect_ratio,
-            latency_ms=0,
-            created_at=now,
-            expires_at=expires_at,
-            notes=f"FalCatVtonProvider ({self.fal_vton_model}) active.",
         )
 
     async def health_check(self) -> bool:

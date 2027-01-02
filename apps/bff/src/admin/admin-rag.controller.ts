@@ -15,9 +15,9 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
   createApiErrorResponse,
   ErrorCode,
-  hasPermission,
   Permission,
   Role,
   type JwtAccessPayload,
@@ -42,11 +42,6 @@ const ALLOWED_RAG_ROLES: ReadonlySet<Role> = new Set([
 
 const COPILOT_CACHE_PATTERN = 'copilot:cache:*';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const root = asRecord(body);
@@ -159,12 +154,9 @@ export class AdminRagController {
 
     const isSuperAdmin = user.roles.includes(Role.SUPER_ADMIN);
     if (!isSuperAdmin) {
-      const hasWrite =
-        user.permissions.includes(Permission.CATALOG_PRODUCT_WRITE) ||
-        hasPermission(user.roles, Permission.CATALOG_PRODUCT_WRITE);
-      const hasAiApprove =
-        user.permissions.includes(Permission.CATALOG_AI_APPROVE) ||
-        hasPermission(user.roles, Permission.CATALOG_AI_APPROVE);
+      const userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
+      const hasWrite = userPermissions.includes(Permission.CATALOG_PRODUCT_WRITE);
+      const hasAiApprove = userPermissions.includes(Permission.CATALOG_AI_APPROVE);
 
       if (!hasWrite || !hasAiApprove) {
         throw new HttpException(

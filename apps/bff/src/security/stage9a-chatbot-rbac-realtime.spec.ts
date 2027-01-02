@@ -3,6 +3,7 @@ import { HttpException, HttpStatus, type ExecutionContext } from '@nestjs/common
 import { Reflector } from '@nestjs/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  boundedMapSet,
   CHAT_ADMIN_QUEUE_ROOM,
   CHAT_SOCKET_EVENTS,
   ChatChannel,
@@ -14,6 +15,7 @@ import {
   hasPermission,
   Permission,
   Role,
+  ROLE_PERMISSIONS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import type { Response } from 'express';
@@ -31,9 +33,15 @@ import {
   clearChatReplayMemoryForTests,
   RealtimeGateway,
   RootRealtimeGateway,
+  sanitizeSharedChatRealtimePayload,
 } from '../realtime/realtime.gateway';
 import { StorefrontBffService } from '../storefront/storefront-bff.controller';
-import { StorefrontStage9aChatController } from '../storefront/storefront-stage9a-chat.controller';
+import {
+  GUEST_SESSION_COOKIE_NAME,
+  signGuestSessionId,
+  StorefrontStage9aChatController,
+  verifySignedGuestSessionCookie,
+} from '../storefront/storefront-stage9a-chat.controller';
 import type { AuditLoggerService } from './audit-logger.service';
 import type { AuthenticatedRequest } from './auth-types';
 import { AdminPortalGuard } from './guards';
@@ -116,7 +124,7 @@ function makeUser(role: Role, overrides: Partial<JwtAccessPayload> = {}): JwtAcc
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId: role === Role.SUPPLIER ? '11111111-1111-4111-8111-111111111101' : null,
     loyaltyTier: 'GOLD',
     mfaVerified: true,
@@ -478,16 +486,16 @@ describe('Stage 9A (P1): Chatbot Socket.io Realtime, RBAC Scope, 2FA PII Unmask,
       createMockReq({ 'x-internal-secret': config.internalServiceSecret }),
     );
 
-    // 1. Unauthenticated Guest CANNOT join any chat room (Zero-Trust Socket.io Policy)
+    // 1. Guest CANNOT join a session owned by a registered CUSTOMER (cross-owner blocked)
     const guestB = createMockSocket({
       id: 'sock-guest-b',
-      auth: { guestSessionId: 'guest-bob-999' },
+      auth: { guestSessionId: signGuestSessionId('guest-bob-999', config.internalServiceSecret) },
     });
     const bobJoin = await gateway.handleChatSubscribe(guestB.socket, {
       sessionId: 'sess-guest-a',
     });
     expect(bobJoin.ok).toBe(false);
-    expect(bobJoin.error).toContain('AUTH_REQUIRED_FOR_SERVICE');
+    expect(bobJoin.error).toContain('FORBIDDEN');
     expect(guestB.joinedRooms).toHaveLength(0);
 
     // 2. Authenticated CUSTOMER owner CAN join own room, receives replayed handover event, and can emit chat:typing
@@ -745,9 +753,9 @@ describe('Stage 9A (P1): Chatbot Socket.io Realtime, RBAC Scope, 2FA PII Unmask,
     await controller.promoteMessageToRag(
       'msg-gap-1',
       {
-        title: 'Chính sách giặt hấp Áo Dài Lụa',
+        title: 'Chính sách giặt hấp Áo Blazer Linen',
         category: 'CARE_GUIDE',
-        content: 'Áo dài lụa tơ tằm Bảo Lộc nên giặt khô hoặc giặt tay nước lạnh.',
+        content: 'Áo blazer linen nam nên giặt khô hoặc giặt tay nước lạnh.',
         qualityLabel: ChatQualityLabel.THIEU_TRI_THUC_RAG,
       },
       createMockReq(),
@@ -1039,12 +1047,13 @@ describe('Stage 9A (P1): Chatbot Socket.io Realtime, RBAC Scope, 2FA PII Unmask,
       rootGateway,
     );
 
+    const signedRlGuest = signGuestSessionId('guest-rl-001', config.internalServiceSecret);
     for (let i = 1; i <= 20; i += 1) {
       const r = createCaptureRes();
       await sfChatCtrl.sendMessage(
         'sess-rl-1',
         { message: `Tin nhắn ${i}` },
-        createMockReq({ 'x-guest-session-id': 'guest-rl-001' }),
+        createMockReq({ 'x-guest-session-id': signedRlGuest }),
         r.res,
       );
       expect(r.getStatus()).toBe(HttpStatus.OK);
@@ -1054,7 +1063,7 @@ describe('Stage 9A (P1): Chatbot Socket.io Realtime, RBAC Scope, 2FA PII Unmask,
     await sfChatCtrl.sendMessage(
       'sess-rl-1',
       { message: 'Tin nhắn vượt giới hạn 21' },
-      createMockReq({ 'x-guest-session-id': 'guest-rl-001' }),
+      createMockReq({ 'x-guest-session-id': signedRlGuest }),
       r21.res,
     );
     expect(r21.getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
@@ -1194,5 +1203,365 @@ describe('Stage 9A (P1): Chatbot Socket.io Realtime, RBAC Scope, 2FA PII Unmask,
         makeUser(Role.ORDER_STAFF),
       ),
     ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+  });
+
+  // ============================================================================
+  // SEC-BFF-02 (Guest Chat Cookie Binding) & NV-COM-01 (Realtime URL Sanitization)
+  // ============================================================================
+
+  it('[SEC-BFF-02] isolates guests behind the same NAT/IP via random HMAC-signed HttpOnly cookie and rejects unsigned/mismatched guestSessionId on claim-guest', async () => {
+    const config = createMockBffConfig();
+    const { redis } = createMockRedis();
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn(async () => null),
+    } as unknown as JwtVerifierService;
+    const { proxy, calls } = createStubProxy(async (opts) => ({
+      status: opts.method === 'POST' && opts.url.endsWith('/sessions') ? 201 : 200,
+      ok: true,
+      body: {
+        success: true,
+        data: {
+          session: { id: 'sess-guest-isolated' },
+          claimedCount: 1,
+        },
+      },
+      rawText: '{}',
+      contentType: 'application/json',
+      setCookies: [],
+    }));
+
+    const gw = new RealtimeGateway(config, jwtVerifier, proxy, redis);
+    const rootGw = new RootRealtimeGateway(config, jwtVerifier, proxy, redis);
+    const ctrl = new StorefrontStage9aChatController(
+      config,
+      proxy,
+      redis,
+      jwtVerifier,
+      gw,
+      rootGw,
+    );
+
+    // 1. Two guests behind the EXACT SAME clientIp without cookies MUST receive distinct random guestSessionIds + signed HttpOnly cookies
+    const resGuestA = createCaptureRes();
+    await ctrl.createSession({}, createMockReq(), resGuestA.res);
+    expect(resGuestA.getStatus()).toBe(201);
+
+    const resGuestB = createCaptureRes();
+    await ctrl.createSession({}, createMockReq(), resGuestB.res);
+    expect(resGuestB.getStatus()).toBe(201);
+
+    const guestIdA = calls[0]?.extraHeaders?.['x-guest-session-id'];
+    const guestIdB = calls[1]?.extraHeaders?.['x-guest-session-id'];
+    expect(guestIdA).toBeTruthy();
+    expect(guestIdB).toBeTruthy();
+    expect(guestIdA).not.toBe(guestIdB);
+    expect(guestIdA).toMatch(/^guest_[0-9a-f]{32}$/);
+    expect(guestIdB).toMatch(/^guest_[0-9a-f]{32}$/);
+
+    // Verify Set-Cookie has HttpOnly + SameSite=Lax + valid HMAC signature
+    const cookieHeaderA = String(resGuestA.getHeaders()['set-cookie'] ?? '');
+    expect(cookieHeaderA).toContain(`${GUEST_SESSION_COOKIE_NAME}=`);
+    expect(cookieHeaderA).toContain('HttpOnly');
+    expect(cookieHeaderA).toContain('SameSite=Lax');
+
+    const rawCookieValA = decodeURIComponent(
+      cookieHeaderA.split(';')[0]!.slice(`${GUEST_SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(
+      verifySignedGuestSessionCookie(rawCookieValA, config.internalServiceSecret),
+    ).toBe(guestIdA);
+
+    // 2. claim-guest MUST reject arbitrary unsigned guestSessionId (no signed cookie) with 403
+    const customer = makeUser(Role.CUSTOMER, { sub: 'cust-hijacker-01', mfaVerified: false });
+    calls.length = 0;
+    const unsignedClaimRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      { guestSessionId: guestIdA },
+      createMockReq({ 'x-guest-session-id': guestIdA! }),
+      unsignedClaimRes.res,
+      customer,
+    );
+    expect(unsignedClaimRes.getStatus()).toBe(HttpStatus.FORBIDDEN);
+    expect(calls).toHaveLength(0);
+
+    // 3. claim-guest MUST reject tampered cookie signature with 403
+    const tamperedClaimRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      { guestSessionId: guestIdA },
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${guestIdA}.tamperedSignature01234567890123456789012`,
+      }),
+      tamperedClaimRes.res,
+      customer,
+    );
+    expect(tamperedClaimRes.getStatus()).toBe(HttpStatus.FORBIDDEN);
+    expect(calls).toHaveLength(0);
+
+    // 4. claim-guest MUST reject mismatched body guestSessionId even when caller owns another valid signed cookie
+    const signedCookieB = signGuestSessionId(guestIdB!, config.internalServiceSecret);
+    const mismatchClaimRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      { guestSessionId: guestIdA },
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${signedCookieB}`,
+      }),
+      mismatchClaimRes.res,
+      customer,
+    );
+    expect(mismatchClaimRes.getStatus()).toBe(HttpStatus.FORBIDDEN);
+    expect(calls).toHaveLength(0);
+
+    // 5. claim-guest SUCCEEDS when valid HMAC-signed cookie matches
+    const validClaimRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      { guestSessionId: guestIdA },
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${rawCookieValA}`,
+      }),
+      validClaimRes.res,
+      customer,
+    );
+    expect(validClaimRes.getStatus()).toBe(HttpStatus.OK);
+    expect(calls).toHaveLength(1);
+    expect((calls[0]?.body as Record<string, unknown>)?.guestSessionId).toBe(guestIdA);
+
+    // 6. Browser claim-guest SUCCEEDS with valid signed HttpOnly cookie + empty `{}` body
+    //    even when api-sdk auto-attaches an unsigned localStorage `x-guest-session-id` header
+    calls.length = 0;
+    const browserClaimRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      {},
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${rawCookieValA}`,
+        'x-guest-session-id': 'guest-local-storage-uuid-9999',
+      }),
+      browserClaimRes.res,
+      customer,
+    );
+    expect(browserClaimRes.getStatus()).toBe(HttpStatus.OK);
+    expect(calls).toHaveLength(1);
+    expect((calls[0]?.body as Record<string, unknown>)?.guestSessionId).toBe(guestIdA);
+
+    // 7. claim-guest STILL rejects a mismatched SIGNED `x-guest-session-id` header with 403
+    calls.length = 0;
+    const signedHeaderMismatchRes = createCaptureRes();
+    await ctrl.claimGuestSessions(
+      {},
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${rawCookieValA}`,
+        'x-guest-session-id': signedCookieB,
+      }),
+      signedHeaderMismatchRes.res,
+      customer,
+    );
+    expect(signedHeaderMismatchRes.getStatus()).toBe(HttpStatus.FORBIDDEN);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('[NV-COM-01] strips non-relative http(s)://, protocol-relative //, and javascript: imageUrl/redactedUrl/originalImageUrl on realtime chat broadcasts while preserving safe relative paths', () => {
+    const sanitized = sanitizeSharedChatRealtimePayload('sess-nv-com-01', {
+      event: CHAT_SOCKET_EVENTS.MESSAGE,
+      message: {
+        id: 'msg-1',
+        attachments: [
+          {
+            id: 'att-evil-https',
+            imageUrl: 'https://attacker.example/steal-token.png',
+            redactedUrl: 'http://169.254.169.254/latest/meta-data/',
+            originalImageUrl: 'https://internal-minio:9000/private/orig.webp',
+          },
+          {
+            id: 'att-evil-proto',
+            imageUrl: '//evil.example/pixel.png',
+            redactedUrl: 'javascript:alert(1)',
+          },
+          {
+            id: 'att-safe-rel',
+            imageUrl: '/bff/v1/storefront/chat/sessions/sess-nv-com-01/attachments/att-safe-rel/image',
+            redactedUrl: '/bff/v1/storefront/chat/sessions/sess-nv-com-01/attachments/att-safe-rel/image',
+          },
+          {
+            id: 'att-shredded',
+            imageUrl: '',
+            redactedUrl: '',
+          },
+        ],
+      },
+    });
+
+    const msg = sanitized.message as { attachments: Array<Record<string, unknown>> };
+    expect(msg.attachments).toHaveLength(4);
+
+    // External http(s):// & originalImageUrl MUST be stripped completely
+    expect(msg.attachments[0]?.imageUrl).toBeUndefined();
+    expect(msg.attachments[0]?.redactedUrl).toBeUndefined();
+    expect(msg.attachments[0]?.originalImageUrl).toBeUndefined();
+
+    // Protocol-relative // & javascript: URLs MUST be stripped completely
+    expect(msg.attachments[1]?.imageUrl).toBeUndefined();
+    expect(msg.attachments[1]?.redactedUrl).toBeUndefined();
+
+    // Safe root-relative proxy URLs MUST be preserved
+    expect(msg.attachments[2]?.imageUrl).toBe(
+      '/bff/v1/storefront/chat/sessions/sess-nv-com-01/attachments/att-safe-rel/image',
+    );
+    expect(msg.attachments[2]?.redactedUrl).toBe(
+      '/bff/v1/storefront/chat/sessions/sess-nv-com-01/attachments/att-safe-rel/image',
+    );
+
+    // Shredded empty-string sentinel preserved
+    expect(msg.attachments[3]?.imageUrl).toBe('');
+    expect(msg.attachments[3]?.redactedUrl).toBe('');
+  });
+
+  it('[#10-bff-mcp] boundedMapSet strictly caps BFF runtime Maps under max+50 insertions and evicts expired/oldest entries', () => {
+    const cap = 25;
+    const store = new Map<string, { val: number; expiresAtMs: number }>();
+    const now = Date.now();
+    for (let i = 0; i < cap + 50; i += 1) {
+      boundedMapSet(
+        store,
+        `entry-${i}`,
+        { val: i, expiresAtMs: now + 60_000 },
+        cap,
+        (e) => e.expiresAtMs <= now,
+      );
+      expect(store.size).toBeLessThanOrEqual(cap);
+    }
+    expect(store.size).toBe(cap);
+    expect(store.has('entry-0')).toBe(false);
+    expect(store.has(`entry-${cap + 49}`)).toBe(true);
+
+    // Expired entries are evicted before live ones when cap is reached
+    const expMap = new Map<string, number>();
+    boundedMapSet(expMap, 'expired-1', now - 1_000, 2, (exp) => exp <= now);
+    boundedMapSet(expMap, 'live-1', now + 60_000, 2, (exp) => exp <= now);
+    boundedMapSet(expMap, 'live-2', now + 60_000, 2, (exp) => exp <= now);
+    expect(expMap.size).toBe(2);
+    expect(expMap.has('expired-1')).toBe(false);
+    expect(expMap.has('live-1')).toBe(true);
+    expect(expMap.has('live-2')).toBe(true);
+  });
+
+  it('[#15-bff-auth] blocks unsigned guestSessionId hijack on Storefront Chat HTTP & WebSocket while staying compatible with signed HttpOnly cookie + unsigned client localStorage UUID', async () => {
+    const config = createMockBffConfig();
+    const { redis } = createMockRedis();
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn(async () => null),
+    } as unknown as JwtVerifierService;
+    const victimGuestId = 'guest_aabbccddeeff00112233445566778899';
+    const victimSignedCookie = signGuestSessionId(victimGuestId, config.internalServiceSecret);
+
+    const { proxy, calls } = createStubProxy(async (opts) => {
+      if (opts.url.includes('/sessions/sess-victim/access-check')) {
+        const callerGuest = opts.extraHeaders?.['x-guest-session-id'];
+        const authorized = callerGuest === victimGuestId;
+        return {
+          status: authorized ? 200 : 403,
+          ok: authorized,
+          body: {
+            success: authorized,
+            data: {
+              exists: true,
+              authorized,
+              sessionId: 'sess-victim',
+              channel: ChatChannel.STOREFRONT,
+              status: ChatSessionStatus.ACTIVE,
+              guestSessionId: victimGuestId,
+            },
+          },
+          rawText: '{}',
+          contentType: 'application/json',
+          setCookies: [],
+        };
+      }
+      return {
+        status: opts.method === 'POST' && opts.url.endsWith('/sessions') ? 201 : 200,
+        ok: true,
+        body: { success: true, data: { session: { id: 'sess-victim' } } },
+        rawText: '{}',
+        contentType: 'application/json',
+        setCookies: [],
+      };
+    });
+
+    const gw = new RealtimeGateway(config, jwtVerifier, proxy, redis);
+    const rootGw = new RootRealtimeGateway(config, jwtVerifier, proxy, redis);
+    gw.server = createMockIoServer().server;
+    const ctrl = new StorefrontStage9aChatController(
+      config,
+      proxy,
+      redis,
+      jwtVerifier,
+      gw,
+      rootGw,
+    );
+
+    // 1. HTTP hijack attempt: attacker sends raw unsigned victim guestSessionId via header/query/body
+    //    BFF MUST NOT trust victimGuestId and MUST NOT mint a signed cookie for victimGuestId!
+    const hijackGetRes = createCaptureRes();
+    await ctrl.getSessionById(
+      'sess-victim',
+      createMockReq({ 'x-guest-session-id': victimGuestId }),
+      hijackGetRes.res,
+    );
+    expect(calls[0]?.extraHeaders?.['x-guest-session-id']).not.toBe(victimGuestId);
+
+    calls.length = 0;
+    const hijackCreateRes = createCaptureRes();
+    await ctrl.createSession(
+      { guestSessionId: victimGuestId },
+      createMockReq({ 'x-guest-session-id': victimGuestId }),
+      hijackCreateRes.res,
+    );
+    const mintedGuestId = calls[0]?.extraHeaders?.['x-guest-session-id'];
+    expect(mintedGuestId).toBeTruthy();
+    expect(mintedGuestId).not.toBe(victimGuestId);
+    const setCookieHeader = String(hijackCreateRes.getHeaders()['set-cookie'] ?? '');
+    expect(setCookieHeader).not.toContain(victimGuestId);
+
+    // 2. Legitimate Storefront guest: sends signed HttpOnly cookie alongside unsigned localStorage UUID
+    calls.length = 0;
+    const legitGetRes = createCaptureRes();
+    await ctrl.getSessionById(
+      'sess-victim',
+      createMockReq({
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${victimSignedCookie}`,
+        'x-guest-session-id': 'guest-local-storage-uuid-1234',
+      }),
+      legitGetRes.res,
+    );
+    expect(calls[0]?.extraHeaders?.['x-guest-session-id']).toBe(victimGuestId);
+
+    // 3. WebSocket hijack attempt: raw unsigned victim guestSessionId in handshake auth, header, cookie, or chat:subscribe payload -> BLOCKED!
+    const attackerSock = createMockSocket({
+      id: 'sock-attacker-unsigned',
+      auth: { guestSessionId: victimGuestId },
+      headers: {
+        'x-guest-session-id': victimGuestId,
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${victimGuestId}`,
+      },
+    });
+    const hijackSub = await gw.handleChatSubscribe(attackerSock.socket, {
+      sessionId: 'sess-victim',
+      guestSessionId: victimGuestId,
+    });
+    expect(hijackSub.ok).toBe(false);
+    expect(attackerSock.joinedRooms).toHaveLength(0);
+
+    // 4. Legitimate Storefront WebSocket guest: signed HttpOnly cookie in handshake + unsigned localStorage UUID in chat:subscribe payload -> ALLOWED!
+    const legitSock = createMockSocket({
+      id: 'sock-legit-signed',
+      auth: { guestSessionId: 'guest-local-storage-uuid-1234' },
+      headers: {
+        cookie: `${GUEST_SESSION_COOKIE_NAME}=${victimSignedCookie}`,
+      },
+    });
+    const legitSub = await gw.handleChatSubscribe(legitSock.socket, {
+      sessionId: 'sess-victim',
+      guestSessionId: 'guest-local-storage-uuid-1234',
+    });
+    expect(legitSub.ok).toBe(true);
+    expect(legitSub.room).toBe('chat:sess-victim');
   });
 });

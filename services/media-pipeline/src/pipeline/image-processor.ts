@@ -1,10 +1,41 @@
+import { BadRequestException } from '@nestjs/common';
 import sharp from 'sharp';
+
+export const MAX_SAFE_IMAGE_PIXELS = 25_000_000;
+
+const SHARP_SAFE_INPUT_OPTIONS: sharp.SharpOptions = {
+  limitInputPixels: MAX_SAFE_IMAGE_PIXELS,
+};
+
+export function assertSafeImagePixelDimensions(
+  width: number | undefined,
+  height: number | undefined,
+): void {
+  const w = width ?? 0;
+  const h = height ?? 0;
+  if (w * h > MAX_SAFE_IMAGE_PIXELS) {
+    throw new BadRequestException(
+      `Kích thước điểm ảnh (${w}x${h}) vượt quá giới hạn an toàn tối đa ${MAX_SAFE_IMAGE_PIXELS.toLocaleString('en-US')} pixels (chống bom giải nén RGBA). / Image dimensions (${w}x${h}) exceed maximum safe pixel limit (${MAX_SAFE_IMAGE_PIXELS} pixels).`,
+    );
+  }
+}
+
+export function rethrowAsBadRequestIfPixelLimitError(err: unknown): void {
+  if (err instanceof BadRequestException) {
+    throw err;
+  }
+  if (err instanceof Error && /exceeds pixel limit/i.test(err.message)) {
+    throw new BadRequestException(
+      `Ảnh đầu vào vượt quá giới hạn điểm ảnh an toàn tối đa ${MAX_SAFE_IMAGE_PIXELS.toLocaleString('en-US')} pixels. / Input image exceeds maximum safe pixel limit (${MAX_SAFE_IMAGE_PIXELS} pixels).`,
+    );
+  }
+}
 
 export interface MagicByteDetection {
   valid: boolean;
-  kind: 'image' | 'video' | 'unknown';
+  kind: 'image' | 'video' | 'model3d' | 'unknown';
   mimeType: string | null;
-  format: 'jpeg' | 'png' | 'webp' | 'mp4' | 'webm' | null;
+  format: 'jpeg' | 'png' | 'webp' | 'mp4' | 'webm' | 'glb' | null;
 }
 
 export interface AspectAndAlphaInspection {
@@ -173,6 +204,18 @@ export function detectMagicBytes(buffer: Buffer): MagicByteDetection {
     return { valid: true, kind: 'video', mimeType: 'video/webm', format: 'webm' };
   }
 
+  // Binary glTF 2.0 (.glb): 'glTF' (67 6C 54 46) at offset 0..3 AND version 2 at offset 4..7
+  if (
+    buffer.length >= 12 &&
+    buffer[0] === 0x67 &&
+    buffer[1] === 0x6c &&
+    buffer[2] === 0x54 &&
+    buffer[3] === 0x46 &&
+    buffer.readUInt32LE(4) === 2
+  ) {
+    return { valid: true, kind: 'model3d', mimeType: 'model/gltf-binary', format: 'glb' };
+  }
+
   return { valid: false, kind: 'unknown', mimeType: null, format: null };
 }
 
@@ -182,13 +225,20 @@ function toHexChannel(value: number): string {
 }
 
 export async function inspectAspectAndAlpha(buffer: Buffer): Promise<AspectAndAlphaInspection> {
-  const metadata = await sharp(buffer).metadata();
+  let metadata: sharp.Metadata;
+  try {
+    metadata = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
   const width = metadata.width ?? 0;
   const height = metadata.height ?? 0;
 
   if (width <= 0 || height <= 0) {
     throw new Error('Image dimensions could not be decoded');
   }
+  assertSafeImagePixelDimensions(width, height);
 
   const aspectRatio = width / height;
   const aspectDeviationPct =
@@ -196,10 +246,19 @@ export async function inspectAspectAndAlpha(buffer: Buffer): Promise<AspectAndAl
   const aspectValid = aspectDeviationPct <= RACK_ASPECT_TOLERANCE_PCT;
   const hasAlphaMetadata = metadata.hasAlpha === true;
 
-  const { data, info } = await sharp(buffer)
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
+  let data: Buffer;
+  let info: sharp.OutputInfo;
+  try {
+    const rawOut = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    data = rawOut.data;
+    info = rawOut.info;
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 
   const w = info.width;
   const h = info.height;
@@ -234,9 +293,16 @@ export async function inspectAspectAndAlpha(buffer: Buffer): Promise<AspectAndAl
 }
 
 export async function computeDominantHex(buffer: Buffer): Promise<string> {
-  const stats = await sharp(buffer).stats();
-  const { r, g, b } = stats.dominant;
-  return `#${toHexChannel(r)}${toHexChannel(g)}${toHexChannel(b)}`;
+  try {
+    const meta = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+    assertSafeImagePixelDimensions(meta.width, meta.height);
+    const stats = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).stats();
+    const { r, g, b } = stats.dominant;
+    return `#${toHexChannel(r)}${toHexChannel(g)}${toHexChannel(b)}`;
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 }
 
 /**
@@ -246,10 +312,21 @@ export async function computeDominantHex(buffer: Buffer): Promise<string> {
  *   all non-background pixels outside RGB tolerance.
  */
 export async function computePixelBoundingBox(buffer: Buffer): Promise<PixelBoundingBox> {
-  const { data, info } = await sharp(buffer)
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
+  let data: Buffer;
+  let info: sharp.OutputInfo;
+  try {
+    const meta = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+    assertSafeImagePixelDimensions(meta.width, meta.height);
+    const rawOut = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    data = rawOut.data;
+    info = rawOut.info;
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 
   const imgW = Math.max(1, info.width);
   const imgH = Math.max(1, info.height);
@@ -373,43 +450,50 @@ export async function computePixelBoundingBox(buffer: Buffer): Promise<PixelBoun
  * Produces 480x720 and 720x1080 WebP variants preserving full alpha transparency.
  */
 export async function generateRackCutoutVariants(buffer: Buffer): Promise<RackCutoutVariants> {
-  const [res480, res720] = await Promise.all([
-    sharp(buffer)
-      .ensureAlpha()
-      .resize(480, 720, {
-        fit: 'contain',
-        position: 'centre',
-        background: TRANSPARENT_RGBA,
-      })
-      .webp({ quality: 88, alphaQuality: 100 })
-      .toBuffer({ resolveWithObject: true }),
-    sharp(buffer)
-      .ensureAlpha()
-      .resize(720, 1080, {
-        fit: 'contain',
-        position: 'centre',
-        background: TRANSPARENT_RGBA,
-      })
-      .webp({ quality: 90, alphaQuality: 100 })
-      .toBuffer({ resolveWithObject: true }),
-  ]);
+  try {
+    const meta = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+    assertSafeImagePixelDimensions(meta.width, meta.height);
+    const [res480, res720] = await Promise.all([
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+        .ensureAlpha()
+        .resize(480, 720, {
+          fit: 'contain',
+          position: 'centre',
+          background: TRANSPARENT_RGBA,
+        })
+        .webp({ quality: 88, alphaQuality: 100 })
+        .toBuffer({ resolveWithObject: true }),
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+        .ensureAlpha()
+        .resize(720, 1080, {
+          fit: 'contain',
+          position: 'centre',
+          background: TRANSPARENT_RGBA,
+        })
+        .webp({ quality: 90, alphaQuality: 100 })
+        .toBuffer({ resolveWithObject: true }),
+    ]);
 
-  return {
-    w480: {
-      buffer: res480.data,
-      width: res480.info.width,
-      height: res480.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: res480.data.length,
-    },
-    w720: {
-      buffer: res720.data,
-      width: res720.info.width,
-      height: res720.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: res720.data.length,
-    },
-  };
+    return {
+      w480: {
+        buffer: res480.data,
+        width: res480.info.width,
+        height: res480.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: res480.data.length,
+      },
+      w720: {
+        buffer: res720.data,
+        width: res720.info.width,
+        height: res720.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: res720.data.length,
+      },
+    };
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 }
 
 /**
@@ -418,53 +502,60 @@ export async function generateRackCutoutVariants(buffer: Buffer): Promise<RackCu
  * plus a matching Storefront/Admin public preview variant (768x1024 + 720w).
  */
 export async function generateTryOnFlatLayVariants(buffer: Buffer): Promise<TryOnFlatLayVariants> {
-  const flatRes = await sharp(buffer)
-    .flatten({ background: STUDIO_NEUTRAL_RGB })
-    .resize(768, 1024, {
-      fit: 'contain',
-      position: 'centre',
-      background: STUDIO_NEUTRAL_RGBA,
-    })
-    .webp({ quality: 92 })
-    .toBuffer({ resolveWithObject: true });
-
-  const [previewRes, w720Res] = await Promise.all([
-    sharp(flatRes.data)
-      .webp({ quality: 86 })
-      .toBuffer({ resolveWithObject: true }),
-    sharp(flatRes.data)
-      .resize(720, 960, {
+  try {
+    const meta = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+    assertSafeImagePixelDimensions(meta.width, meta.height);
+    const flatRes = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+      .flatten({ background: STUDIO_NEUTRAL_RGB })
+      .resize(768, 1024, {
         fit: 'contain',
         position: 'centre',
         background: STUDIO_NEUTRAL_RGBA,
       })
-      .webp({ quality: 86 })
-      .toBuffer({ resolveWithObject: true }),
-  ]);
+      .webp({ quality: 92 })
+      .toBuffer({ resolveWithObject: true });
 
-  return {
-    flat768x1024: {
-      buffer: flatRes.data,
-      width: flatRes.info.width,
-      height: flatRes.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: flatRes.data.length,
-    },
-    preview768x1024: {
-      buffer: previewRes.data,
-      width: previewRes.info.width,
-      height: previewRes.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: previewRes.data.length,
-    },
-    w720: {
-      buffer: w720Res.data,
-      width: w720Res.info.width,
-      height: w720Res.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: w720Res.data.length,
-    },
-  };
+    const [previewRes, w720Res] = await Promise.all([
+      sharp(flatRes.data, SHARP_SAFE_INPUT_OPTIONS)
+        .webp({ quality: 86 })
+        .toBuffer({ resolveWithObject: true }),
+      sharp(flatRes.data, SHARP_SAFE_INPUT_OPTIONS)
+        .resize(720, 960, {
+          fit: 'contain',
+          position: 'centre',
+          background: STUDIO_NEUTRAL_RGBA,
+        })
+        .webp({ quality: 86 })
+        .toBuffer({ resolveWithObject: true }),
+    ]);
+
+    return {
+      flat768x1024: {
+        buffer: flatRes.data,
+        width: flatRes.info.width,
+        height: flatRes.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: flatRes.data.length,
+      },
+      preview768x1024: {
+        buffer: previewRes.data,
+        width: previewRes.info.width,
+        height: previewRes.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: previewRes.data.length,
+      },
+      w720: {
+        buffer: w720Res.data,
+        width: w720Res.info.width,
+        height: w720Res.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: w720Res.data.length,
+      },
+    };
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 }
 
 /**
@@ -472,33 +563,40 @@ export async function generateTryOnFlatLayVariants(buffer: Buffer): Promise<TryO
  * Produces 960w and 1600w WebP variants for Storefront PDP/Lookbook galleries.
  */
 export async function generateLookbookVariants(buffer: Buffer): Promise<LookbookVariants> {
-  const [res960, res1600] = await Promise.all([
-    sharp(buffer)
-      .resize({ width: 960, withoutEnlargement: false })
-      .webp({ quality: 88 })
-      .toBuffer({ resolveWithObject: true }),
-    sharp(buffer)
-      .resize({ width: 1600, withoutEnlargement: true })
-      .webp({ quality: 90 })
-      .toBuffer({ resolveWithObject: true }),
-  ]);
+  try {
+    const meta = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
+    assertSafeImagePixelDimensions(meta.width, meta.height);
+    const [res960, res1600] = await Promise.all([
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+        .resize({ width: 960, withoutEnlargement: false })
+        .webp({ quality: 88 })
+        .toBuffer({ resolveWithObject: true }),
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
+        .resize({ width: 1600, withoutEnlargement: true })
+        .webp({ quality: 90 })
+        .toBuffer({ resolveWithObject: true }),
+    ]);
 
-  return {
-    w960: {
-      buffer: res960.data,
-      width: res960.info.width,
-      height: res960.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: res960.data.length,
-    },
-    w1600: {
-      buffer: res1600.data,
-      width: res1600.info.width,
-      height: res1600.info.height,
-      mimeType: 'image/webp',
-      sizeBytes: res1600.data.length,
-    },
-  };
+    return {
+      w960: {
+        buffer: res960.data,
+        width: res960.info.width,
+        height: res960.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: res960.data.length,
+      },
+      w1600: {
+        buffer: res1600.data,
+        width: res1600.info.width,
+        height: res1600.info.height,
+        mimeType: 'image/webp',
+        sizeBytes: res1600.data.length,
+      },
+    };
+  } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
+    throw err;
+  }
 }
 
 const GARMENT_TARGET_ASPECT_RATIO = 3 / 4; // 0.75
@@ -684,7 +782,7 @@ export async function analyzeGarmentImage(buffer: Buffer): Promise<GarmentValida
   let rgbaChannels = 4;
 
   try {
-    const metadata = await sharp(buffer).metadata();
+    const metadata = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS).metadata();
     width = metadata.width ?? 0;
     height = metadata.height ?? 0;
     hasAlpha = metadata.hasAlpha === true;
@@ -692,8 +790,9 @@ export async function analyzeGarmentImage(buffer: Buffer): Promise<GarmentValida
     if (width <= 0 || height <= 0) {
       throw new Error('Image dimensions could not be decoded');
     }
+    assertSafeImagePixelDimensions(width, height);
 
-    const rawDecoded = await sharp(buffer)
+    const rawDecoded = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
       .ensureAlpha()
       .raw()
       .toBuffer({ resolveWithObject: true });
@@ -702,6 +801,7 @@ export async function analyzeGarmentImage(buffer: Buffer): Promise<GarmentValida
     rgbaHeight = rawDecoded.info.height;
     rgbaChannels = rawDecoded.info.channels;
   } catch (err: unknown) {
+    rethrowAsBadRequestIfPixelLimitError(err);
     return {
       isValid: false,
       qualityScore: 0,
@@ -797,13 +897,13 @@ export async function analyzeGarmentImage(buffer: Buffer): Promise<GarmentValida
   if (hasRealTransparentCorners) {
     // Evaluate on both light studio and dark studio backdrops so neither dark blazers nor ivory gowns lose contrast
     const [lightGray, darkGray] = await Promise.all([
-      sharp(buffer)
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
         .flatten({ background: STUDIO_NEUTRAL_RGB })
         .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
         .grayscale()
         .raw()
         .toBuffer({ resolveWithObject: true }),
-      sharp(buffer)
+      sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
         .flatten({ background: { r: 28, g: 20, b: 16 } })
         .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
         .grayscale()
@@ -824,7 +924,7 @@ export async function analyzeGarmentImage(buffer: Buffer): Promise<GarmentValida
     laplacianVariance = Math.max(lightStats.laplacianVariance, darkStats.laplacianVariance);
     luminanceStdDev = Math.max(lightStats.luminanceStdDev, darkStats.luminanceStdDev);
   } else {
-    const grayRes = await sharp(buffer)
+    const grayRes = await sharp(buffer, SHARP_SAFE_INPUT_OPTIONS)
       .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
       .grayscale()
       .raw()

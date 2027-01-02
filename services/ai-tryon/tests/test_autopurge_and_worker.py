@@ -209,6 +209,10 @@ class TestTryOnAutoPurgeTask:
             fresh_res = await db_sess.get(TryOnResult, "res-fresh")
 
             assert exp_img is not None and exp_img.is_purged is True and exp_img.purged_at is not None
+            assert exp_img.ip_address == "0.0.0.0"
+            assert exp_img.sha256_hash == "0" * 64
+            assert exp_img.minio_object_key == ""
+            assert exp_img.user_id is None
             assert exp_sess is not None and exp_sess.is_purged is True
             assert exp_res is not None and exp_res.is_purged is True
 
@@ -228,6 +232,200 @@ class TestTryOnAutoPurgeTask:
         assert summary["enabled"] is True and summary["ttlMinutes"] == 15
         await purger.stop()
         assert purger.status_summary()["enabled"] is False
+
+    async def test_hard_deletes_unreferenced_expired_temp_user_images_and_zeroes_pii(
+        self,
+        isolated_db: TryOnDatabase,
+        memory_cache_quota: TryOnCacheQuota,
+        fake_minio: FakeMinioStorageClient,
+    ) -> None:
+        now = utcnow()
+        expired_created = now - timedelta(minutes=20)
+        expired_at = now - timedelta(minutes=5)
+        fresh_created = now - timedelta(minutes=2)
+        fresh_expires = now + timedelta(minutes=13)
+
+        unref_exp_key = "uploads/unreferenced-expired-selfie.png"
+        unref_fresh_key = "uploads/unreferenced-fresh-selfie.png"
+        fake_minio.seed_object(unref_exp_key, b"pii-selfie-expired", last_modified=expired_created)
+        fake_minio.seed_object(unref_fresh_key, b"pii-selfie-fresh", last_modified=fresh_created)
+
+        async with isolated_db.session() as db_sess:
+            db_sess.add(
+                TempUserImage(
+                    id="img-unref-expired",
+                    user_id="u-pii-exp",
+                    guest_session_id="guest-pii-exp",
+                    ip_address="203.0.113.77",
+                    source="STATIC_UPLOAD",
+                    minio_object_key=unref_exp_key,
+                    sha256_hash="e" * 64,
+                    pose_score=0.92,
+                    privacy_consent=True,
+                    expires_at=expired_at,
+                    is_purged=False,
+                    created_at=expired_created,
+                )
+            )
+            db_sess.add(
+                TempUserImage(
+                    id="img-unref-fresh",
+                    user_id="u-pii-fresh",
+                    guest_session_id="guest-pii-fresh",
+                    ip_address="203.0.113.88",
+                    source="STATIC_UPLOAD",
+                    minio_object_key=unref_fresh_key,
+                    sha256_hash="f" * 64,
+                    pose_score=0.96,
+                    privacy_consent=True,
+                    expires_at=fresh_expires,
+                    is_purged=False,
+                    created_at=fresh_created,
+                )
+            )
+            await db_sess.commit()
+
+        purger = TryOnAutoPurgeTask(
+            db=isolated_db,
+            minio=fake_minio,  # type: ignore[arg-type]
+            cache_quota=memory_cache_quota,
+            ttl_minutes=15,
+        )
+        report = await purger.run_once()
+        report_dict = report.as_dict()
+
+        assert report.purged_images == 1
+        assert report.hard_deleted_images == 1
+        assert report_dict["hardDeletedImages"] == 1
+        assert await fake_minio.head_object(key=unref_exp_key) is False
+        assert await fake_minio.head_object(key=unref_fresh_key) is True
+
+        async with isolated_db.session() as db_sess:
+            # Expired unreferenced row MUST be hard-deleted (`DELETE`) from temp_user_images
+            assert await db_sess.get(TempUserImage, "img-unref-expired") is None
+            # Fresh unreferenced row (< 15m) MUST remain untouched
+            kept = await db_sess.get(TempUserImage, "img-unref-fresh")
+            assert kept is not None and kept.is_purged is False
+            assert kept.ip_address == "203.0.113.88"
+            assert kept.sha256_hash == "f" * 64
+
+    async def test_batched_purge_skips_already_purged_rows_and_retries_on_minio_outage(
+        self,
+        isolated_db: TryOnDatabase,
+        memory_cache_quota: TryOnCacheQuota,
+        fake_minio: FakeMinioStorageClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import app.tasks.auto_purge as ap_mod
+
+        # Force small batch size (7) to exercise multi-chunk cursor pagination deterministically
+        monkeypatch.setattr(ap_mod, "PURGE_BATCH_SIZE", 7)
+
+        now = utcnow()
+        old_ts = now - timedelta(minutes=30)
+        exp_ts = now - timedelta(minutes=15)
+
+        # Seed 10 already-purged historical FK-retained rows + 18 unpurged expired rows (1 will fail MinIO on tick 1)
+        flaky_key = "uploads/flaky-minio-portrait.webp"
+        async with isolated_db.session() as db_sess:
+            for i in range(10):
+                pid = f"hist-purged-{i:03d}"
+                db_sess.add(
+                    TempUserImage(
+                        id=pid,
+                        user_id=None,
+                        ip_address="0.0.0.0",
+                        source="STATIC_UPLOAD",
+                        minio_object_key="",
+                        sha256_hash="0" * 64,
+                        pose_score=1.0,
+                        privacy_consent=True,
+                        expires_at=exp_ts,
+                        is_purged=True,
+                        purged_at=old_ts,
+                        created_at=old_ts,
+                    )
+                )
+                await db_sess.flush()
+                db_sess.add(
+                    TryOnSession(
+                        id=f"hist-sess-{i:03d}",
+                        user_id=None,
+                        temp_image_id=pid,
+                        mode="SINGLE",
+                        status="COMPLETED",
+                        expires_at=exp_ts,
+                        is_purged=True,
+                        purged_at=old_ts,
+                        created_at=old_ts,
+                    )
+                )
+
+            for j in range(18):
+                uid = f"new-exp-{j:03d}"
+                key = flaky_key if j == 5 else f"uploads/{uid}.webp"
+                fake_minio.seed_object(key, b"customer-portrait", last_modified=now)
+                db_sess.add(
+                    TempUserImage(
+                        id=uid,
+                        user_id=f"u-{j}",
+                        ip_address="198.51.100.10",
+                        source="STATIC_UPLOAD",
+                        minio_object_key=key,
+                        sha256_hash="a" * 64,
+                        pose_score=1.0,
+                        privacy_consent=True,
+                        expires_at=exp_ts,
+                        is_purged=False,
+                        created_at=old_ts,
+                    )
+                )
+            await db_sess.commit()
+
+        orig_head = fake_minio.head_object
+        fail_flaky = True
+
+        async def _flaky_head(*, key: str, bucket: str | None = None) -> bool:
+            if fail_flaky and key == flaky_key:
+                raise ConnectionError("Simulated transient MinIO network blip")
+            return await orig_head(key=key, bucket=bucket)
+
+        fake_minio.head_object = _flaky_head  # type: ignore[method-assign]
+
+        purger = TryOnAutoPurgeTask(
+            db=isolated_db,
+            minio=fake_minio,  # type: ignore[arg-type]
+            cache_quota=memory_cache_quota,
+            ttl_minutes=15,
+        )
+
+        # Tick 1: 17 of 18 unpurged rows purged & hard-deleted across 3 batches; flaky row preserved in DB!
+        r1 = await purger.run_once()
+        assert r1.purged_images == 17
+        assert r1.hard_deleted_images == 17
+        assert any("flaky-minio-portrait.webp" in e for e in r1.errors)
+
+        async with isolated_db.session() as db_sess:
+            flaky_row = await db_sess.get(TempUserImage, "new-exp-005")
+            assert flaky_row is not None
+            assert flaky_row.is_purged is False
+            assert flaky_row.minio_object_key == flaky_key
+
+        # Tick 2: MinIO recovers -> flaky row is deleted from MinIO first, then hard-deleted from DB!
+        fail_flaky = False
+        r2 = await purger.run_once()
+        assert r2.purged_images == 1
+        assert r2.hard_deleted_images == 1
+        assert r2.errors == []
+        assert await orig_head(key=flaky_key) is False
+
+        async with isolated_db.session() as db_sess:
+            assert await db_sess.get(TempUserImage, "new-exp-005") is None
+
+        # Tick 3: 0 unpurged rows remain -> 10 historical is_purged=True rows are NOT rescanned!
+        r3 = await purger.run_once()
+        assert r3.purged_images == 0
+        assert r3.hard_deleted_images == 0
 
 
 # =============================================================================

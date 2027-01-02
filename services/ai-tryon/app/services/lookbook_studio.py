@@ -25,11 +25,8 @@ from app.providers.base import (
 from app.providers.mock_provider import get_vton_provider
 from app.security.vton_security_shield import (
     MAX_IMAGE_BYTES,
-    InvalidImageMagicBytesError,
     MagicBytesAndPillowSanitizer,
     OutboundUrlAndSsrfGuard,
-    SsrfUrlBlockedError,
-    VtonSecurityError,
 )
 from app.storage.minio_client import MinioStorageClient
 
@@ -75,62 +72,38 @@ class VirtualStudioModel:
 
 VIRTUAL_STUDIO_MODELS: tuple[VirtualStudioModel, ...] = (
     VirtualStudioModel(
-        code="MODEL_VN_FEMALE_01",
-        display_name="Linh Chi · Studio Nắng Sớm (1m68 · 49kg)",
-        height_cm=168,
-        weight_kg=49,
-        gender="FEMALE",
-        vibe="Ánh nắng sớm Hà Nội · Tông kem ngà nhẹ bẫng",
-        studio_backdrop="Warm Morning Ivory Studio",
-        palette=("#FBF7EF", "#F0E4CE", "#B08A4A"),
-        portrait_rel_path=None,
-        is_dark_scene=False,
-    ),
-    VirtualStudioModel(
-        code="MODEL_VN_FEMALE_02",
-        display_name="Ngọc Diệp · Atelier Tràng Tiền (1m72 · 52kg)",
-        height_cm=172,
-        weight_kg=52,
-        gender="FEMALE",
-        vibe="Kiến trúc Đông Dương · Phom dáng thanh lịch Tràng Tiền",
-        studio_backdrop="Trang Tien Archway Daylight",
-        palette=("#F4EBDA", "#DFCEB4", "#6E5035"),
-        portrait_rel_path=None,
-        is_dark_scene=False,
-    ),
-    VirtualStudioModel(
         code="MODEL_VN_MALE_01",
-        display_name="Minh Quân · Heritage Linen (1m79 · 68kg)",
-        height_cm=179,
-        weight_kg=68,
+        display_name="Minh Quân · YaMe Essential F3 (1m78 · 70kg)",
+        height_cm=178,
+        weight_kg=70,
         gender="MALE",
-        vibe="Tối giản đương đại · Sắc cát đá & linen tự nhiên",
-        studio_backdrop="Warm Sandstone Atelier",
-        palette=("#EFE7DA", "#CFC2AE", "#3B2D24"),
+        vibe="Tối giản nam tính · Ánh sáng studio trung tính sắc nét",
+        studio_backdrop="Minimal Monochrome Menswear Studio",
+        palette=("#F5F5F5", "#E5E5E5", "#18181B"),
         portrait_rel_path=None,
         is_dark_scene=False,
     ),
     VirtualStudioModel(
         code="MODEL_VN_MALE_02",
-        display_name="Hoàng Nam · Evening Tailoring (1m82 · 72kg)",
+        display_name="Hoàng Nam · The CEO Executive (1m82 · 74kg)",
         height_cm=182,
-        weight_kg=72,
+        weight_kg=74,
         gender="MALE",
-        vibe="Dạ tiệc sang trọng · Ánh đèn champagne trên nền cacao trầm",
-        studio_backdrop="Evening Cocoa & Champagne Spotlight",
-        palette=("#261B15", "#1C1410", "#EBCF8F"),
+        vibe="Lịch lãm công sở · Ánh đèn studio trầm hiện đại",
+        studio_backdrop="Executive Charcoal Menswear Spotlight",
+        palette=("#1E293B", "#0F172A", "#CBD5E1"),
         portrait_rel_path=None,
         is_dark_scene=True,
     ),
     VirtualStudioModel(
         code="MODEL_EDITORIAL_UNISEX_01",
-        display_name="TryVibe Editorial · Warm Ivory Studio (1m75)",
+        display_name="YaMe Studio · Urban Minimalist (1m75 · 66kg)",
         height_cm=175,
-        weight_kg=None,
-        gender="UNISEX",
-        vibe="Nghệ thuật triển lãm · Phông nền ngà tinh giản Quiet Luxury",
-        studio_backdrop="Gallery Warm Ivory Backdrop",
-        palette=("#FAF5EC", "#ECE1CE", "#B08A4A"),
+        weight_kg=66,
+        gender="MALE",
+        vibe="Năng động đô thị · Phông nền bê tông sáng tối giản",
+        studio_backdrop="Urban Concrete Daylight Backdrop",
+        palette=("#FAFAFA", "#E4E4E7", "#27272A"),
         portrait_rel_path=None,
         is_dark_scene=False,
     ),
@@ -140,49 +113,56 @@ VIRTUAL_STUDIO_MODELS_BY_CODE: dict[str, VirtualStudioModel] = {
     m.code: m for m in VIRTUAL_STUDIO_MODELS
 }
 
-# AI Lookbook Studio lighting & prompt presets (zero demo disk asset dependencies)
+# AI Lookbook Studio Men's lighting & prompt presets (zero demo disk asset dependencies)
 TRYVIBE_6_SEASON_PRESETS: dict[str, dict[str, Any]] = {
-    "xuan-tam-xuan": {
-        "seasonName": "Xuân Tầm Xuân",
-        "modelCode": "MODEL_VN_FEMALE_01",
-        "portraitRelPath": None,
-        "lightingPreset": "morning",
-        "scenePrompt": "Hanoi early spring warm ivory daylight, Bao Loc silk sheen, quiet luxury editorial",
-    },
-    "ha-pho-co": {
-        "seasonName": "Hạ Phố Cổ",
-        "modelCode": "MODEL_VN_FEMALE_02",
-        "portraitRelPath": None,
-        "lightingPreset": "morning",
-        "scenePrompt": "Hanoi Old Quarter summer sunlight, breathable organic linen texture, architectural shadows",
-    },
-    "thu-hoang-hon": {
-        "seasonName": "Thu Hoàng Hôn",
+    "gu-don-gian": {
+        "seasonName": "Gu Đơn Giản — Non Branded",
         "modelCode": "MODEL_VN_MALE_01",
         "portraitRelPath": None,
-        "lightingPreset": "atelier",
-        "scenePrompt": "Trang Tien autumn sunset amber light, tailored linen blazer and wool drape",
+        "lightingPreset": "morning",
+        "scenePrompt": "Clean minimalist menswear studio daylight, breathable coolmax cotton & tailored fit",
     },
-    "dong-cashmere": {
-        "seasonName": "Đông Cashmere",
+    "gu-cong-nghe": {
+        "seasonName": "Gu Công Nghệ — Techwear",
+        "modelCode": "MODEL_VN_MALE_02",
+        "portraitRelPath": None,
+        "lightingPreset": "atelier",
+        "scenePrompt": "Modern urban architectural menswear light, water-repellent technical nylon & crisp oxford",
+    },
+    "gu-the-thao": {
+        "seasonName": "Gu Thể Thao — Active",
+        "modelCode": "MODEL_VN_MALE_01",
+        "portraitRelPath": None,
+        "lightingPreset": "morning",
+        "scenePrompt": "Athletic menswear daylight studio, quick-dry 4-way stretch performance apparel",
+    },
+    "phu-kien-nuoc-hoa": {
+        "seasonName": "Phụ Kiện & Nước Hoa Nam",
         "modelCode": "MODEL_VN_MALE_02",
         "portraitRelPath": None,
         "lightingPreset": "evening",
-        "scenePrompt": "Hanoi winter cashmere and tweed atelier, warm cocoa and champagne studio light",
+        "scenePrompt": "Executive charcoal menswear studio light, full-grain leather and smart-casual tailoring",
     },
-    "resort-ban-mai": {
-        "seasonName": "Resort Ban Mai",
-        "modelCode": "MODEL_VN_FEMALE_01",
+    "xuan-tam-xuan": {
+        "seasonName": "Gu Đơn Giản Xuân",
+        "modelCode": "MODEL_VN_MALE_01",
         "portraitRelPath": None,
         "lightingPreset": "morning",
-        "scenePrompt": "Morning resort sunlit veranda, fluid pleated silk and organic ivory linen",
+        "scenePrompt": "Clean minimalist menswear morning daylight, crisp oxford shirt and tailored trousers",
     },
-    "atelier-di-san": {
-        "seasonName": "Atelier Di Sản",
-        "modelCode": "MODEL_EDITORIAL_UNISEX_01",
+    "thu-hoang-hon": {
+        "seasonName": "The CEO Công Sở",
+        "modelCode": "MODEL_VN_MALE_01",
+        "portraitRelPath": None,
+        "lightingPreset": "atelier",
+        "scenePrompt": "Modern menswear studio light, tailored smart-casual blazer and pleated trousers",
+    },
+    "dong-cashmere": {
+        "seasonName": "#Y2010 Thu Đông",
+        "modelCode": "MODEL_VN_MALE_02",
         "portraitRelPath": None,
         "lightingPreset": "evening",
-        "scenePrompt": "TryVibe heritage evening gallery, bias-cut satin & Ao Dai craftsmanship spotlight",
+        "scenePrompt": "Evening urban menswear studio light, heavyweight jacket and structured denim",
     },
 }
 
@@ -233,9 +213,9 @@ def _infer_lighting_preset(model: VirtualStudioModel, scene_prompt: str) -> Lite
 
 def _infer_cloth_type(product_name: str | None, scene_prompt: str) -> str:
     combined = f"{product_name or ''} {scene_prompt or ''}".lower()
-    if any(tok in combined for tok in ("đầm", "váy liền", "dress", "áo dài", "ao dai", "jumpsuit", "overall", "one piece", "one-piece")):
+    if any(tok in combined for tok in ("dress", "ao dai", "jumpsuit", "overall", "one piece", "one-piece")):
         return "overall"
-    if any(tok in combined for tok in ("quần", "chân váy", "trouser", "pants", "skirt", "culottes", "bottom", "lower")):
+    if any(tok in combined for tok in ("quần", "jeans", "short", "trouser", "pants", "skirt", "culottes", "bottom", "lower")):
         return "lower"
     if any(tok in combined for tok in ("blazer", "trench", "coat", "jacket", "áo khoác", "cardigan", "outerwear", "măng tô")):
         return "outerwear"
@@ -701,106 +681,18 @@ class LookbookStudioService:
         )
 
     async def _fetch_bytes_from_source(self, source: str) -> bytes | None:
-        cleaned = (source or "").strip()
-        if not cleaned:
-            return None
-
-        lower = cleaned.lower()
-        if lower.startswith("data:") and "," in cleaned:
-            try:
-                raw = base64.b64decode(cleaned.split(",", 1)[1].strip())
-                if len(raw) > MAX_IMAGE_BYTES:
-                    raise InvalidImageMagicBytesError(
-                        f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
-                    )
-                return raw if raw and len(raw) > 128 else None
-            except VtonSecurityError:
-                raise
-            except Exception:
-                return None
-
-        # Safe relative web path ONLY inside `apps/storefront/public/images/` (no LFI / no localhost SSRF)
-        if cleaned.startswith("/"):
-            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
-                cleaned,
-                allowed_prefixes=("/images/",),
-            )
-            images_root = STOREFRONT_IMAGES_DIR.resolve()
-            candidate = (STOREFRONT_PUBLIC_DIR / safe_rel.lstrip("/")).resolve()
-            if not candidate.is_relative_to(images_root):
-                raise SsrfUrlBlockedError(
-                    f"Blocked path traversal outside storefront images directory: '{cleaned}'.",
-                    details={"path": cleaned},
-                )
-            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
-                data = await asyncio.to_thread(candidate.read_bytes)
-                if data and len(data) > 128:
-                    return data
-            return None
-
-        # Lock `minio://` strictly to public/garment buckets (explicit HTTP 403 on atelier-private-tryon)
-        if lower.startswith("minio://"):
-            bucket, key = OutboundUrlAndSsrfGuard.validate_minio_garment_uri(
-                cleaned,
-                allowed_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
-                private_bucket=self.minio.private_bucket,
-            )
-            try:
-                data = await self.minio.get_object_bytes(bucket=bucket, key=key)
-                if data and len(data) > 128:
-                    return data
-            except Exception:
-                pass
-            return None
-
-        # Reject any non-http(s) string (NEVER execute arbitrary Path(cleaned).read_bytes() LFI!)
-        if not lower.startswith(("http://", "https://")):
-            raise SsrfUrlBlockedError(
-                f"Blocked untrusted local filesystem path or unsupported URL '{cleaned}'.",
-                details={"url": cleaned},
-            )
-
-        # Validate HTTP(S) URL against Shield 2 Anti-SSRF + MinIO public/garment bucket lock
-        validated_url = OutboundUrlAndSsrfGuard.validate_garment_source_url(
-            cleaned,
+        return await OutboundUrlAndSsrfGuard.resolve_public_or_garment_asset_bytes(
+            source,
+            minio=self.minio,
             minio_endpoint_url=self.minio.endpoint_url,
             allowed_minio_buckets=(self.minio.garments_bucket, self.minio.public_bucket),
             private_bucket=self.minio.private_bucket,
+            allowed_relative_prefixes=("/images/",),
+            max_bytes=MAX_IMAGE_BYTES,
+            min_bytes=129,
+            timeout_seconds=4.0,
+            allow_local_minio_fallback=False,
         )
-        try:
-            data = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
-                validated_url,
-                allow_configured_minio=True,
-                minio_endpoint_url=self.minio.endpoint_url,
-                max_bytes=MAX_IMAGE_BYTES,
-                timeout_seconds=4.0,
-                max_redirects=0,
-            )
-            if data and len(data) > 128:
-                return data
-        except VtonSecurityError:
-            raise
-        except Exception:
-            pass
-
-        # Direct MinIO bucket fallback strictly limited to public/garment buckets (NEVER private_bucket!)
-        parsed = urlparse(validated_url)
-        parts = [p for p in parsed.path.lstrip("/").split("/") if p]
-        if len(parts) >= 2 and parts[0] in (
-            self.minio.garments_bucket,
-            self.minio.public_bucket,
-        ):
-            try:
-                data = await self.minio.get_object_bytes(
-                    bucket=parts[0],
-                    key="/".join(parts[1:]),
-                )
-                if data and len(data) > 128:
-                    return data
-            except Exception:
-                pass
-
-        return None
 
     async def _fetch_garment_bytes(
         self,
@@ -880,9 +772,11 @@ class LookbookStudioService:
 
         resolved_model_code = (
             (virtual_model_code or "").strip()
-            or (str(season_meta["modelCode"]) if season_meta else "MODEL_VN_FEMALE_01")
+            or (str(season_meta["modelCode"]) if season_meta else "MODEL_VN_MALE_01")
         )
         model = VIRTUAL_STUDIO_MODELS_BY_CODE.get(resolved_model_code)
+        if model is None and resolved_model_code.startswith("MODEL_VN_"):
+            model = VIRTUAL_STUDIO_MODELS_BY_CODE["MODEL_VN_MALE_01"]
         if model is None:
             raise ValueError(
                 f"Unknown virtualModelCode '{resolved_model_code}'. "
@@ -894,7 +788,7 @@ class LookbookStudioService:
             or (
                 str(season_meta["scenePrompt"])
                 if season_meta
-                else "Warm Ivory Hanoi Atelier studio daylight, quiet luxury fashion editorial"
+                else "Clean minimalist menswear studio daylight, modern Vietnamese men's fashion"
             )
         )
 

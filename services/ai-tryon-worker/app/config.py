@@ -8,10 +8,12 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("atelier.ai_tryon_worker.config")
+
+DEFAULT_DEV_WORKER_SECRET = "tryvibe-local-vton-secret-dev"
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ROOT_ENV_PATH = REPO_ROOT / ".env"
@@ -77,6 +79,10 @@ def configure_safe_cuda_alloc_conf(*, platform: str | None = None) -> str | None
     """
     resolved_platform = platform if platform is not None else sys.platform
     raw_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+
+    if resolved_platform == "darwin":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        return (raw_conf.strip() or None) if raw_conf is not None else None
 
     if resolved_platform == "win32":
         if raw_conf is None:
@@ -180,6 +186,10 @@ class WorkerSettings(BaseSettings):
 
     service_name: str = "ai-tryon-worker"
     service_version: str = "1.0.0"
+    app_env: str = Field(
+        default="development",
+        validation_alias=AliasChoices("APP_ENV", "NODE_ENV"),
+    )
 
     local_vton_worker_host: str = Field(
         default="127.0.0.1",
@@ -192,8 +202,16 @@ class WorkerSettings(BaseSettings):
         le=65535,
     )
     local_vton_worker_secret: str = Field(
-        default="tryvibe-local-vton-secret-dev",
+        default=DEFAULT_DEV_WORKER_SECRET,
         validation_alias="LOCAL_VTON_WORKER_SECRET",
+    )
+    local_vton_device: str = Field(
+        default="auto",
+        validation_alias="LOCAL_VTON_DEVICE",
+    )
+    local_vton_mps_vae_fp32: bool = Field(
+        default=True,
+        validation_alias="LOCAL_VTON_MPS_VAE_FP32",
     )
 
     local_vton_models_dir: str = Field(
@@ -221,8 +239,9 @@ class WorkerSettings(BaseSettings):
         validation_alias="TRYON_TMP_DIR",
     )
 
+    # 90s idle -> auto-unload CatVTON so the 4 GB GPU is handed back to the chatbot LLM (qwen3:4b).
     local_vton_idle_unload_seconds: int = Field(
-        default=300,
+        default=90,
         validation_alias="LOCAL_VTON_IDLE_UNLOAD_SECONDS",
         ge=5,
         le=3600,
@@ -255,6 +274,19 @@ class WorkerSettings(BaseSettings):
         default=20,
         validation_alias="LOCAL_VTON_STEPS",
         ge=4,
+        le=80,
+    )
+    # Optional per-request quality presets (`qualityMode`): "fast" -> 8 steps, "hd" -> 20 steps.
+    local_vton_fast_steps: int = Field(
+        default=8,
+        validation_alias="LOCAL_VTON_FAST_STEPS",
+        ge=4,
+        le=40,
+    )
+    local_vton_hd_steps: int = Field(
+        default=20,
+        validation_alias="LOCAL_VTON_HD_STEPS",
+        ge=8,
         le=80,
     )
     local_vton_guidance_scale: float = Field(
@@ -333,7 +365,7 @@ class WorkerSettings(BaseSettings):
         default=18,
         validation_alias="LOCAL_VTON_MOTION_REEL_FPS",
         ge=10,
-        le=24,
+        le=30,
     )
     local_vton_motion_reel_duration_sec: float = Field(
         default=3.0,
@@ -353,6 +385,21 @@ class WorkerSettings(BaseSettings):
     )
 
     def model_post_init(self, __context: object) -> None:
+        is_production = (
+            (self.app_env or "").strip().lower() == "production"
+            or (os.environ.get("APP_ENV") or "").strip().lower() == "production"
+            or (os.environ.get("NODE_ENV") or "").strip().lower() == "production"
+        )
+        secret_clean = (self.local_vton_worker_secret or "").strip()
+        if is_production and (
+            not secret_clean
+            or len(secret_clean) < 16
+            or secret_clean == DEFAULT_DEV_WORKER_SECRET
+        ):
+            raise ValueError(
+                "LOCAL_VTON_WORKER_SECRET must be set to a strong secret (>= 16 chars, "
+                "not the default dev secret) when APP_ENV/NODE_ENV is production."
+            )
         bootstrap_worker_d_drive_env(
             models_dir=self.local_vton_models_dir,
             tmp_dir=self.local_vton_tmp_dir,

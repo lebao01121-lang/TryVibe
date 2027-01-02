@@ -131,14 +131,14 @@ export async function resolveWebhookRawBody(
  * External Provider Webhooks & IPN Gateway (CSRF-exempt by design: external payment
  * gateways & shipping carriers authenticate via HMAC / provider signature headers).
  */
-@Controller('bff/v1')
+@Controller()
 export class PublicWebhooksController {
   constructor(
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
   ) {}
 
-  @Get('payments/webhooks/:provider')
+  @Get('bff/v1/payments/webhooks/:provider')
   async paymentWebhookGet(
     @Param('provider') provider: string,
     @Req() req: RequestWithRawBody,
@@ -152,7 +152,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('payments/webhooks/:provider')
+  @Post('bff/v1/payments/webhooks/:provider')
   @HttpCode(HttpStatus.OK)
   async paymentWebhookPost(
     @Param('provider') provider: string,
@@ -167,7 +167,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Get('payments/vnpay/ipn')
+  @Get('bff/v1/payments/vnpay/ipn')
   async vnpayIpnGet(
     @Req() req: RequestWithRawBody,
     @Res() res: Response,
@@ -180,7 +180,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('payments/vnpay/ipn')
+  @Post('bff/v1/payments/vnpay/ipn')
   @HttpCode(HttpStatus.OK)
   async vnpayIpnPost(
     @Req() req: RequestWithRawBody,
@@ -194,7 +194,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('payments/momo/ipn')
+  @Post('bff/v1/payments/momo/ipn')
   @HttpCode(HttpStatus.OK)
   async momoIpnPost(
     @Req() req: RequestWithRawBody,
@@ -208,7 +208,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('payments/payos/webhook')
+  @Post('bff/v1/payments/payos/webhook')
   @HttpCode(HttpStatus.OK)
   async payosWebhookPost(
     @Req() req: RequestWithRawBody,
@@ -222,7 +222,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('payments/sepay/webhook')
+  @Post(['bff/v1/payments/sepay/webhook', 'api/v1/payments/sepay/webhook'])
   @HttpCode(HttpStatus.OK)
   async sepayWebhookPost(
     @Req() req: RequestWithRawBody,
@@ -241,7 +241,7 @@ export class PublicWebhooksController {
    * Mirrors `/bff/v1/storefront/payments/sepay/status/:orderCode` with strict CustomerAuthGuard
    * and zero-trust owner identity binding so customer ownership is always enforced in payment-promo.
    */
-  @Get('payments/sepay/status/:orderCode')
+  @Get('bff/v1/payments/sepay/status/:orderCode')
   @UseGuards(CustomerAuthGuard)
   async getSePayOrderStatus(
     @Param('orderCode') orderCode: string,
@@ -296,7 +296,7 @@ export class PublicWebhooksController {
     );
   }
 
-  @Post('webhooks/shipping/:provider')
+  @Post('bff/v1/webhooks/shipping/:provider')
   @HttpCode(HttpStatus.OK)
   async shippingWebhookPost(
     @Param('provider') provider: string,
@@ -340,44 +340,6 @@ export class PublicWebhooksController {
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${baseTargetUrl}${rawQs}`,
-      req,
-      rawBody: payload.rawBody,
-      body: payload.body,
-      contentType: payload.contentType,
-      correlationId,
-      extraHeaders,
-      timeoutMs: 20_000,
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream);
-  }
-}
-
-/**
- * `/api/v1` public webhook alias so SePay dashboard configurations using either
- * `/api/v1/payments/sepay/webhook` or `/bff/v1/payments/sepay/webhook` both work.
- */
-@Controller('api/v1')
-export class ApiPublicWebhooksController {
-  constructor(
-    @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
-    @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
-  ) {}
-
-  @Post('payments/sepay/webhook')
-  @HttpCode(HttpStatus.OK)
-  async sepayWebhookAliasPost(
-    @Req() req: RequestWithRawBody,
-    @Res() res: Response,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const clientIp = this.proxy.extractClientIp(req);
-    const rawQs = extractRawQueryString(req);
-    const extraHeaders = extractWebhookForwardHeaders(req, correlationId, clientIp);
-    const payload = await resolveWebhookRawBody(req);
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/v1/payments/sepay/webhook${rawQs}`,
       req,
       rawBody: payload.rawBody,
       body: payload.body,

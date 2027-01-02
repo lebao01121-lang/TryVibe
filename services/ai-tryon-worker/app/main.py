@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import logging
@@ -19,6 +20,8 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 
 from .catvton_engine import (
+    MPS_DEFAULT_FAST_STEPS,
+    MPS_DEFAULT_HD_STEPS,
     CatVtonLocal4GbEngine,
     LocalVtonWeightsNotInstalledError,
     LocalVtonWorkerError,
@@ -31,24 +34,28 @@ from .motion_reel_engine import MotionReelEngine
 logger = logging.getLogger("atelier.ai_tryon_worker.http")
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_WIDTH = 4096
+MAX_IMAGE_HEIGHT = 4096
+MAX_IMAGE_PIXELS = 16_777_216  # 4096 x 4096 pixel-count OOM cap (SEC-COM-05)
 WORKER_SECRET_HEADER = "X-TryOn-Worker-Secret"
 TRYON_JOB_ID_HEADER = "X-TryOn-Job-Id"
 
 
 class WorkerValidationError(LocalVtonWorkerError):
-    """Raised on malformed inputs or spoofed image Magic Bytes (HTTP 400)."""
+    """Raised on malformed inputs, oversized uploads (413), or spoofed image Magic Bytes (400)."""
 
     def __init__(
         self,
         message: str,
         *,
         code: str = "INVALID_IMAGE_MAGIC_BYTES",
+        status_code: int = status.HTTP_400_BAD_REQUEST,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             code=code,
             message=message,
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status_code,
             details=details,
         )
 
@@ -64,6 +71,43 @@ class WorkerUnauthorizedError(LocalVtonWorkerError):
         )
 
 
+VALID_QUALITY_MODES: frozenset[str] = frozenset({"fast", "hd"})
+
+
+def normalize_quality_mode(raw_value: Any) -> str | None:
+    """Normalize optional `qualityMode` (`"fast"` | `"hd"`); unknown/empty values -> `None`."""
+    if raw_value is None:
+        return None
+    cleaned = str(raw_value).strip().lower()
+    return cleaned if cleaned in VALID_QUALITY_MODES else None
+
+
+def resolve_quality_steps(
+    settings: WorkerSettings,
+    *,
+    quality_mode: str | None,
+    explicit_steps: int | None,
+    device_backend: str | None = None,
+) -> tuple[int | None, int]:
+    """
+    Resolve `(steps_to_pass_engine, steps_used)`.
+    Explicit `steps` always wins; otherwise on CUDA/default `fast` -> `LOCAL_VTON_FAST_STEPS` (8),
+    `hd` -> `LOCAL_VTON_HD_STEPS` (20); on Apple Silicon `mps` `fast` -> 8, `hd` -> 16.
+    With neither, `steps` stays `None` so the engine keeps its backward-compatible default.
+    """
+    if explicit_steps is not None and int(explicit_steps) > 0:
+        return int(explicit_steps), int(explicit_steps)
+    is_mps = (device_backend or "").strip().lower() == "mps"
+    if quality_mode == "fast":
+        fast_steps = MPS_DEFAULT_FAST_STEPS if is_mps else int(settings.local_vton_fast_steps)
+        return fast_steps, fast_steps
+    if quality_mode == "hd":
+        hd_steps = MPS_DEFAULT_HD_STEPS if is_mps else int(settings.local_vton_hd_steps)
+        return hd_steps, hd_steps
+    default_steps = MPS_DEFAULT_HD_STEPS if is_mps else int(settings.local_vton_steps)
+    return None, default_steps
+
+
 def verify_worker_secret(request: Request, settings: WorkerSettings) -> None:
     """Validate `X-TryOn-Worker-Secret` using constant-time `hmac.compare_digest`."""
     expected = (settings.local_vton_worker_secret or "").strip()
@@ -72,50 +116,49 @@ def verify_worker_secret(request: Request, settings: WorkerSettings) -> None:
         raise WorkerUnauthorizedError()
 
 
+async def _read_upload_field_capped(
+    field: Any,
+    *,
+    label: str,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read multipart file field in 64KB chunks, aborting immediately with 413 if `> max_bytes`."""
+    limit = MAX_IMAGE_BYTES if max_bytes is None else max_bytes
+    buf = bytearray()
+    while True:
+        chunk = await field.read(65536)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > limit:
+            buf.clear()
+            raise WorkerValidationError(
+                f"{label} exceeds maximum allowed size of 10 MB ({limit} bytes).",
+                code="FILE_TOO_LARGE",
+                status_code=413,
+                details={"label": label, "maxBytes": limit},
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def validate_image_magic_bytes(raw_bytes: bytes, *, label: str = "image") -> tuple[str, str]:
     """
     Strictly validate JPEG, PNG, or WebP Magic Bytes + 10 MB size cap + Pillow decode integrity.
     Rejects spoofed text/HTML/binary payloads with HTTP 400 `INVALID_IMAGE_MAGIC_BYTES`.
     """
-    if not raw_bytes or len(raw_bytes) < 12:
-        raise WorkerValidationError(
-            f"{label} payload is empty or shorter than 12 bytes.",
-            details={"field": label},
-        )
-    if len(raw_bytes) > MAX_IMAGE_BYTES:
-        raise WorkerValidationError(
-            f"{label} exceeds maximum 10 MB size limit ({len(raw_bytes)} bytes).",
-            details={"field": label, "sizeBytes": len(raw_bytes), "maxBytes": MAX_IMAGE_BYTES},
-        )
+    from app.image_guard import verify_image_header_and_magic
 
-    if raw_bytes[:3] == b"\xff\xd8\xff":
-        detected_mime, ext = "image/jpeg", "jpg"
-    elif raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-        detected_mime, ext = "image/png", "png"
-    elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
-        detected_mime, ext = "image/webp", "webp"
-    else:
-        raise WorkerValidationError(
-            f"{label} has invalid Magic Bytes: only authentic JPEG, PNG, and WebP are accepted.",
-            details={"field": label, "headerHex": raw_bytes[:12].hex()},
-        )
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            w, h = img.size
-            if w <= 0 or h <= 0:
-                raise WorkerValidationError(f"{label} has non-positive image dimensions.")
-    except WorkerValidationError:
-        raise
-    except Exception as exc:
-        raise WorkerValidationError(
-            f"{label} failed Pillow image structure verification ({exc.__class__.__name__}).",
-            details={"field": label},
-        ) from exc
-
-    return detected_mime, ext
+    mime, ext, _, _ = verify_image_header_and_magic(
+        raw_bytes,
+        label=label,
+        max_bytes=MAX_IMAGE_BYTES,
+        max_width=MAX_IMAGE_WIDTH,
+        max_height=MAX_IMAGE_HEIGHT,
+        max_pixels=MAX_IMAGE_PIXELS,
+        error_cls=WorkerValidationError,
+        verify_structure=True,
+    )
+    return mime, ext
 
 
 def _decode_b64_image(
@@ -245,6 +288,7 @@ def create_worker_app(
         default_duration_sec=resolved_settings.local_vton_motion_reel_duration_sec,
     )
 
+    is_prod = (resolved_settings.app_env or "").strip().lower() == "production"
     application = FastAPI(
         title="TryVibe Self-Hosted Offline 4GB VRAM VTON Worker",
         version=resolved_settings.service_version,
@@ -253,6 +297,9 @@ def create_worker_app(
             "engineered for NVIDIA RTX 3050 Ti 4 GB VRAM with 60s VRAM auto-unload."
         ),
         lifespan=_lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     application.state.settings = resolved_settings
     application.state.engine = resolved_engine
@@ -306,8 +353,7 @@ def create_worker_app(
     @application.get("/worker/progress/{job_id}", tags=["worker"])
     async def get_job_progress(job_id: str, request: Request) -> JSONResponse:
         cfg: WorkerSettings = request.app.state.settings
-        if request.headers.get(WORKER_SECRET_HEADER) is not None:
-            verify_worker_secret(request, cfg)
+        verify_worker_secret(request, cfg)
         eng: CatVtonLocal4GbEngine = request.app.state.engine
         progress = eng.get_job_progress(job_id)
         if progress is None:
@@ -423,37 +469,56 @@ def create_worker_app(
         cloth_type = "upper"
         response_format = "webp"
         steps: int | None = None
+        quality_mode: str | None = None
         guidance_scale: float | None = None
         seed: int | None = None
         pose_landmarks: list[dict[str, Any]] | dict[str, Any] | None = None
         preserve_inner_top = False
         vision_hints: dict[str, Any] | None = None
+        segformer_mask_url: str | None = None
+        garment_slot: str | None = None
         requested_job_id = (request.headers.get(TRYON_JOB_ID_HEADER) or "").strip()
 
         if "multipart/form-data" in content_type:
+            raw_cl = (request.headers.get("content-length") or "").strip()
+            max_form_bytes = (MAX_IMAGE_BYTES * 2) + (1024 * 1024)
+            if raw_cl.isdigit() and int(raw_cl) > max_form_bytes:
+                raise WorkerValidationError(
+                    f"Multipart form exceeds maximum allowed size ({max_form_bytes} bytes).",
+                    code="FILE_TOO_LARGE",
+                    status_code=413,
+                    details={"sizeBytes": int(raw_cl), "maxBytes": max_form_bytes},
+                )
             form = await request.form()
-            person_field = form.get("person_image") or form.get("human_image")
-            garment_field = form.get("garment_image") or form.get("cloth_image")
-            if person_field is None or not hasattr(person_field, "read"):
-                raise WorkerValidationError("Missing multipart file field 'person_image'.")
-            if garment_field is None or not hasattr(garment_field, "read"):
-                raise WorkerValidationError("Missing multipart file field 'garment_image'.")
-            person_bytes = await person_field.read()
-            garment_bytes = await garment_field.read()
-            if not requested_job_id:
-                raw_form_job_id = form.get("job_id") or form.get("jobId")
-                if raw_form_job_id is not None:
-                    requested_job_id = str(raw_form_job_id).strip()
-            cloth_type = str(form.get("cloth_type") or form.get("category") or "upper")
-            response_format = str(form.get("response_format") or "webp").strip().lower()
-            raw_steps = form.get("steps")
-            raw_cfg = form.get("guidance_scale")
-            raw_seed = form.get("seed")
-            raw_pose = form.get("pose_landmarks") or form.get("poseLandmarks")
-            raw_preserve = form.get("preserve_inner_top") or form.get("preserveInnerTop")
-            raw_vhints = form.get("visionHints") or form.get("vision_hints")
+            try:
+                person_field = form.get("person_image") or form.get("human_image")
+                garment_field = form.get("garment_image") or form.get("cloth_image")
+                if person_field is None or not hasattr(person_field, "read"):
+                    raise WorkerValidationError("Missing multipart file field 'person_image'.")
+                if garment_field is None or not hasattr(garment_field, "read"):
+                    raise WorkerValidationError("Missing multipart file field 'garment_image'.")
+                person_bytes = await _read_upload_field_capped(person_field, label="person_image")
+                garment_bytes = await _read_upload_field_capped(garment_field, label="garment_image")
+                if not requested_job_id:
+                    raw_form_job_id = form.get("job_id") or form.get("jobId")
+                    if raw_form_job_id is not None:
+                        requested_job_id = str(raw_form_job_id).strip()
+                cloth_type = str(form.get("cloth_type") or form.get("category") or "upper")
+                response_format = str(form.get("response_format") or "webp").strip().lower()
+                raw_steps = form.get("steps")
+                raw_quality = form.get("qualityMode") or form.get("quality_mode")
+                raw_cfg = form.get("guidance_scale")
+                raw_seed = form.get("seed")
+                raw_pose = form.get("pose_landmarks") or form.get("poseLandmarks")
+                raw_preserve = form.get("preserve_inner_top") or form.get("preserveInnerTop")
+                raw_vhints = form.get("visionHints") or form.get("vision_hints")
+                raw_segmask_url = form.get("segformerMaskUrl") or form.get("segformer_mask_url")
+                raw_garment_slot = form.get("garmentSlot") or form.get("garment_slot")
+            finally:
+                await form.close()
             if raw_steps:
                 steps = int(str(raw_steps))
+            quality_mode = normalize_quality_mode(raw_quality)
             if raw_cfg:
                 guidance_scale = float(str(raw_cfg))
             if raw_seed:
@@ -468,6 +533,10 @@ def create_worker_app(
                 vision_hints = _parse_optional_vision_hints(
                     raw_vhints if isinstance(raw_vhints, str) else str(raw_vhints)
                 )
+            if raw_segmask_url is not None and str(raw_segmask_url).strip():
+                segformer_mask_url = str(raw_segmask_url).strip()
+            if raw_garment_slot is not None and str(raw_garment_slot).strip():
+                garment_slot = str(raw_garment_slot).strip().upper()
         else:
             try:
                 payload = await request.json()
@@ -502,6 +571,11 @@ def create_worker_app(
             response_format = str(payload.get("response_format") or "webp").strip().lower()
             if payload.get("steps") is not None:
                 steps = int(payload["steps"])
+            quality_mode = normalize_quality_mode(
+                payload.get("qualityMode")
+                if payload.get("qualityMode") is not None
+                else payload.get("quality_mode")
+            )
             if payload.get("guidance_scale") is not None:
                 guidance_scale = float(payload["guidance_scale"])
             if payload.get("seed") is not None:
@@ -524,8 +598,43 @@ def create_worker_app(
                 else payload.get("vision_hints")
             )
             vision_hints = _parse_optional_vision_hints(raw_vhints_j)
+            raw_segmask_j = (
+                payload.get("segformerMaskUrl")
+                if payload.get("segformerMaskUrl") is not None
+                else payload.get("segformer_mask_url")
+            )
+            if isinstance(raw_segmask_j, str) and raw_segmask_j.strip():
+                segformer_mask_url = raw_segmask_j.strip()
+            raw_slot_j = (
+                payload.get("garmentSlot")
+                if payload.get("garmentSlot") is not None
+                else payload.get("garment_slot")
+            )
+            if isinstance(raw_slot_j, str) and raw_slot_j.strip():
+                garment_slot = raw_slot_j.strip().upper()
+                if not payload.get("cloth_type") and not payload.get("category"):
+                    cloth_type = {
+                        "TOP": "upper",
+                        "BOTTOM": "lower",
+                        "ONE_PIECE": "overall",
+                        "OUTERWEAR": "outerwear",
+                    }.get(garment_slot, cloth_type)
 
         resolved_job_id = requested_job_id or str(uuid.uuid4())
+        resolved_backend: str | None = None
+        if hasattr(eng, "inspect_readiness"):
+            try:
+                snap = eng.inspect_readiness()
+                if getattr(snap, "device_backend", None) == "mps" and getattr(snap, "weights_ready", False):
+                    resolved_backend = "mps"
+            except Exception:
+                resolved_backend = None
+        steps, steps_used = resolve_quality_steps(
+            cfg,
+            quality_mode=quality_mode,
+            explicit_steps=steps,
+            device_backend=resolved_backend,
+        )
 
         # Validate Magic Bytes strictly on BOTH person and garment images
         validate_image_magic_bytes(person_bytes, label="person_image")
@@ -537,6 +646,25 @@ def create_worker_app(
             extra_synth_kwargs["preserve_inner_top"] = True
         if vision_hints is not None:
             extra_synth_kwargs["vision_hints"] = vision_hints
+        if quality_mode is not None:
+            extra_synth_kwargs["quality_mode"] = quality_mode
+        if segformer_mask_url is not None or garment_slot is not None:
+            try:
+                synth_sig = inspect.signature(eng.synthesize)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in synth_sig.parameters.values()
+                )
+                if segformer_mask_url is not None and (
+                    accepts_var_kw or "segformer_mask_url" in synth_sig.parameters
+                ):
+                    extra_synth_kwargs["segformer_mask_url"] = segformer_mask_url
+                if garment_slot is not None and (
+                    accepts_var_kw or "garment_slot" in synth_sig.parameters
+                ):
+                    extra_synth_kwargs["garment_slot"] = garment_slot
+            except (TypeError, ValueError):
+                pass
         result = await eng.synthesize(
             person_bytes=person_bytes,
             garment_bytes=garment_bytes,
@@ -548,6 +676,7 @@ def create_worker_app(
             job_id=resolved_job_id,
             **extra_synth_kwargs,
         )
+        steps_used = result.steps_used or steps_used
 
         telemetry_headers = {
             "X-TryOn-Engine": result.engine,
@@ -558,7 +687,12 @@ def create_worker_app(
             "X-TryOn-Lora-Loaded": "true" if result.lora_loaded else "false",
             "X-TryOn-Mask-Backend": result.mask_backend,
             "X-TryOn-Pose-Too-Close": "true" if result.pose_too_close else "false",
+            "X-TryOn-Steps-Used": str(steps_used),
         }
+        if quality_mode is not None:
+            telemetry_headers["X-TryOn-Quality-Mode"] = quality_mode
+        if garment_slot is not None:
+            telemetry_headers["X-TryOn-Garment-Slot"] = garment_slot
 
         accept_header = (request.headers.get("accept") or "").lower()
         wants_json = response_format == "json" or (
@@ -585,6 +719,8 @@ def create_worker_app(
                     "cloth_type": result.cloth_type,
                     "pose_too_close": result.pose_too_close,
                     "pose_warning": result.pose_warning,
+                    "qualityMode": quality_mode,
+                    "stepsUsed": steps_used,
                 },
             )
 
@@ -626,6 +762,7 @@ def create_worker_app(
             label="image_b64",
             max_b64_chars=17_200_000,
         )
+        validate_image_magic_bytes(raw_bytes, label="image_b64")
         hint_slot = payload.get("hint_slot")
         if hint_slot is None and "hintSlot" in payload:
             hint_slot = payload.get("hintSlot")
@@ -736,6 +873,7 @@ def create_worker_app(
             label="image_b64",
             max_b64_chars=17_200_000,
         )
+        validate_image_magic_bytes(raw_bytes, label="image_b64")
         slot_val = payload.get("slot")
 
         extracted = await asyncio.to_thread(
@@ -809,6 +947,55 @@ def create_worker_app(
                 "X-TryOn-Motion-Preset": motion_out.preset,
             },
             content=motion_out.to_response_dict(),
+        )
+
+    @application.post("/v1/tryon/depth-map", tags=["motion"])
+    @application.post("/worker/depth-map", tags=["motion"])
+    async def depth_map_endpoint(request: Request) -> JSONResponse:
+        """
+        100% Offline `0₫` Zero-PII RAM-only 3D Depth-Anything-V2 + SegFormer Cloth/Person Mask API.
+        Powers smooth 60 FPS WebGL2 3D Parallax & Cloth Breeze video playback with zero disk writes.
+        """
+        cfg: WorkerSettings = request.app.state.settings
+        verify_worker_secret(request, cfg)
+        motion_eng: MotionReelEngine = request.app.state.motion_reel_engine
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise WorkerValidationError(
+                "Request body must be valid JSON.",
+                code="INVALID_REQUEST_BODY",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise WorkerValidationError(
+                "JSON payload must be an object.",
+                code="INVALID_REQUEST_BODY",
+            )
+
+        raw_b64 = (
+            payload.get("imageBase64")
+            or payload.get("image_base64")
+            or payload.get("image_b64")
+            or payload.get("imageDataUrl")
+        )
+        raw_bytes = _decode_b64_image(raw_b64, label="imageBase64")
+        validate_image_magic_bytes(raw_bytes, label="imageBase64")
+
+        cloth_type = str(payload.get("clothType") or payload.get("cloth_type") or "upper")
+
+        depth_out = await asyncio.to_thread(
+            motion_eng.extract_depth_and_masks,
+            raw_bytes,
+            cloth_type=cloth_type,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            headers={
+                "X-TryOn-Latency-Ms": str(depth_out.latency_ms),
+                "X-TryOn-Depth-Backend": depth_out.depth_backend,
+            },
+            content=depth_out.to_response_dict(),
         )
 
     return application

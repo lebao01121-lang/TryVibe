@@ -58,11 +58,6 @@ from app.providers.photometric_inpaint_provider import (
     normalize_output_768x1024,
     prepare_clean_garment_rgba,
 )
-from app.providers.smart_pose_warp_provider import (
-    DetectedPose,
-    SmartPoseWarpVTONProvider,
-    detect_pose_and_validate,
-)
 
 __all__ = [
     "AnatomicalPose",
@@ -73,7 +68,6 @@ __all__ = [
     "ClothType",
     "CompositeVtonRouter",
     "DEFAULT_POSE_TOO_CLOSE_MESSAGE",
-    "DetectedPose",
     "FalCatVtonProvider",
     "FalCatVTONProvider",
     "FashnVtonProvider",
@@ -96,7 +90,6 @@ __all__ = [
     "PreparedGarmentData",
     "ProviderCapabilities",
     "ProviderCircuitBreaker",
-    "SmartPoseWarpVTONProvider",
     "TryOnGenerationRequest",
     "TryOnGenerationResult",
     "VTONProvider",
@@ -110,7 +103,6 @@ __all__ = [
     "cloth_type_to_step_category",
     "composite_garment_studio_white",
     "detect_anatomical_pose",
-    "detect_pose_and_validate",
     "get_provider_display_badge",
     "get_vton_provider",
     "is_quota_or_fatal_error",

@@ -6,6 +6,7 @@ import {
   HttpException,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Post,
   Query,
@@ -14,9 +15,9 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
   createApiErrorResponse,
   ErrorCode,
-  hasPermission,
   Permission,
   Role,
   type JwtAccessPayload,
@@ -24,20 +25,19 @@ import {
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
 import { HttpProxyService, type ProxyResponseResult } from '../common/http-proxy.service';
+import { BffRedisService } from '../common/redis.service';
 import {
   buildCanonicalQueryString,
   redactBffLayer5Fields,
 } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import { emitBffOrderUpdatedRealtimeNonFatal } from '../realtime/order-realtime-broadcaster.helper';
+import { RealtimeGateway, RootRealtimeGateway } from '../realtime/realtime.gateway';
 import { AuditLoggerService } from '../security/audit-logger.service';
-import { CurrentUser, RequirePermissions } from '../security/auth-types';
+import { CurrentUser, RequireAnyPermission, RequirePermissions } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
+import { projectChatProofAndOrderByRole } from '../common/pii-projection';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
@@ -57,7 +57,45 @@ export class AdminStage7TaxController {
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
     @Inject(AuditLoggerService) private readonly audit: AuditLoggerService,
+    @Optional() @Inject(BffRedisService) private readonly redis?: BffRedisService,
+    @Optional()
+    @Inject(RealtimeGateway)
+    private readonly realtimeGateway?: RealtimeGateway,
+    @Optional()
+    @Inject(RootRealtimeGateway)
+    private readonly rootRealtimeGateway?: RootRealtimeGateway,
   ) {}
+
+  private async emitTaxOrderUpdatedNonFatal(
+    afterObj: Record<string, unknown> | null,
+    fallbackOrderCode?: string | null,
+    taxAction?: string,
+  ): Promise<void> {
+    const resolvedOrderCode =
+      (typeof afterObj?.orderCode === 'string' && afterObj.orderCode.trim()) ||
+      (typeof afterObj?.order_code === 'string' && afterObj.order_code.trim()) ||
+      (typeof fallbackOrderCode === 'string' && fallbackOrderCode.trim()) ||
+      null;
+    const resolvedOrderId =
+      (typeof afterObj?.orderId === 'string' && afterObj.orderId.trim()) ||
+      (typeof afterObj?.order_id === 'string' && afterObj.order_id.trim()) ||
+      null;
+    await emitBffOrderUpdatedRealtimeNonFatal({
+      orderCode: resolvedOrderCode,
+      orderId: resolvedOrderId,
+      payload: {
+        source: 'einvoice',
+        ...(taxAction ? { taxAction } : {}),
+        ...(typeof afterObj?.status === 'string' ? { einvoiceStatus: afterObj.status } : {}),
+        ...(typeof afterObj?.invoiceNumber === 'string'
+          ? { einvoiceNumber: afterObj.invoiceNumber }
+          : {}),
+      },
+      redis: this.redis,
+      realtimeGateway: this.realtimeGateway,
+      rootRealtimeGateway: this.rootRealtimeGateway,
+    });
+  }
 
   private buildTaxActorHeaders(user: JwtAccessPayload): Record<string, string> {
     return {
@@ -80,8 +118,8 @@ export class AdminStage7TaxController {
   ): void {
     const canManage =
       user.roles.includes(Role.SUPER_ADMIN) ||
-      user.permissions.includes(Permission.EINVOICE_MANAGE) ||
-      hasPermission(user.roles, Permission.EINVOICE_MANAGE);
+      (Array.isArray(user.permissions) &&
+        user.permissions.includes(Permission.EINVOICE_MANAGE));
 
     if (!canManage) {
       throw new HttpException(
@@ -111,16 +149,38 @@ export class AdminStage7TaxController {
     }
   }
 
+  private sanitizeTaxPayload<T>(payload: T, user: JwtAccessPayload): T {
+    const layer5Clean = redactBffLayer5Fields(payload, user.roles);
+    if (user.roles.includes(Role.SUPER_ADMIN)) {
+      return layer5Clean;
+    }
+    return projectChatProofAndOrderByRole(layer5Clean, user.roles);
+  }
+
   private sendJsonOrBinaryRedacted(
     res: Response,
     upstream: ProxyResponseResult,
     user: JwtAccessPayload,
   ): void {
-    if (isJsonContentType(upstream.contentType) && !Buffer.isBuffer(upstream.body)) {
-      this.proxy.sendProxyResponse(res, upstream, (payload) =>
-        redactBffLayer5Fields(payload, user.roles),
-      );
-      return;
+    if (isJsonContentType(upstream.contentType)) {
+      if (Buffer.isBuffer(upstream.body)) {
+        try {
+          const parsedJson = JSON.parse(upstream.body.toString('utf8')) as unknown;
+          this.proxy.sendProxyResponse(
+            res,
+            { ...upstream, body: parsedJson },
+            (payload) => this.sanitizeTaxPayload(payload, user),
+          );
+          return;
+        } catch {
+          // fall through if body is not valid JSON
+        }
+      } else {
+        this.proxy.sendProxyResponse(res, upstream, (payload) =>
+          this.sanitizeTaxPayload(payload, user),
+        );
+        return;
+      }
     }
     this.proxy.sendProxyResponse(res, upstream);
   }
@@ -146,7 +206,7 @@ export class AdminStage7TaxController {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 
@@ -166,24 +226,39 @@ export class AdminStage7TaxController {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 
   @Get('receipts/:id/pdf')
-  @RequirePermissions(Permission.EINVOICE_READ)
+  @RequireAnyPermission(Permission.EINVOICE_READ, Permission.ORDER_READ)
   async getReceiptPdf(
     @Param('id') id: string,
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã biên lai không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
     const upstream = await this.proxy.request({
       method: 'GET',
-      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/${encodeURIComponent(id)}/pdf`,
+      url: `${this.config.paymentPromoServiceUrl}/v1/receipts/${encodeURIComponent(trimmedId)}/pdf`,
       req,
       binary: true,
       timeoutMs: 25_000,
+      correlationId,
       extraHeaders: this.buildTaxActorHeaders(user),
     });
     res.setHeader('Cache-Control', 'no-store');
@@ -309,7 +384,7 @@ export class AdminStage7TaxController {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 
@@ -330,7 +405,7 @@ export class AdminStage7TaxController {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 
@@ -350,7 +425,7 @@ export class AdminStage7TaxController {
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 
@@ -451,18 +526,21 @@ export class AdminStage7TaxController {
       const afterObj = extractDataObject(upstream.body);
       const resourceId =
         typeof afterObj?.id === 'string' ? afterObj.id : orderCode || null;
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_EINVOICE_ISSUED_FOR_ORDER',
-        resourceType: 'einvoice',
-        resourceId,
-        beforeJsonb: null,
-        afterJsonb: afterObj,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-        extraMetadata: orderCode ? { orderCode } : undefined,
-      });
+      await Promise.all([
+        this.emitTaxOrderUpdatedNonFatal(afterObj, orderCode, 'EINVOICE_ISSUED'),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_EINVOICE_ISSUED_FOR_ORDER',
+          resourceType: 'einvoice',
+          resourceId,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata: orderCode ? { orderCode } : undefined,
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -500,17 +578,25 @@ export class AdminStage7TaxController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_EINVOICE_ISSUED',
-        resourceType: 'einvoice',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const afterObj = extractDataObject(upstream.body);
+      await Promise.all([
+        this.emitTaxOrderUpdatedNonFatal(
+          afterObj,
+          typeof bodyObj.orderCode === 'string' ? bodyObj.orderCode : null,
+          'EINVOICE_ISSUED',
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_EINVOICE_ISSUED',
+          resourceType: 'einvoice',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -548,19 +634,27 @@ export class AdminStage7TaxController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_EINVOICE_ADJUSTED',
-        resourceType: 'einvoice',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-        extraMetadata:
-          typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : undefined,
-      });
+      const afterObj = extractDataObject(upstream.body);
+      await Promise.all([
+        this.emitTaxOrderUpdatedNonFatal(
+          afterObj,
+          typeof bodyObj.orderCode === 'string' ? bodyObj.orderCode : null,
+          'EINVOICE_ADJUSTED',
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_EINVOICE_ADJUSTED',
+          resourceType: 'einvoice',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata:
+            typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : undefined,
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -598,19 +692,27 @@ export class AdminStage7TaxController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_EINVOICE_REPLACED',
-        resourceType: 'einvoice',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-        extraMetadata:
-          typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : undefined,
-      });
+      const afterObj = extractDataObject(upstream.body);
+      await Promise.all([
+        this.emitTaxOrderUpdatedNonFatal(
+          afterObj,
+          typeof bodyObj.orderCode === 'string' ? bodyObj.orderCode : null,
+          'EINVOICE_REPLACED',
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_EINVOICE_REPLACED',
+          resourceType: 'einvoice',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata:
+            typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : undefined,
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -648,23 +750,31 @@ export class AdminStage7TaxController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_EINVOICE_CANCELLED',
-        resourceType: 'einvoice',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-        extraMetadata: {
-          ...(typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : {}),
-          ...(typeof bodyObj.form04ssRef === 'string'
-            ? { form04ssRef: bodyObj.form04ssRef }
-            : {}),
-        },
-      });
+      const afterObj = extractDataObject(upstream.body);
+      await Promise.all([
+        this.emitTaxOrderUpdatedNonFatal(
+          afterObj,
+          typeof bodyObj.orderCode === 'string' ? bodyObj.orderCode : null,
+          'EINVOICE_CANCELLED',
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_EINVOICE_CANCELLED',
+          resourceType: 'einvoice',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata: {
+            ...(typeof bodyObj.reason === 'string' ? { reason: bodyObj.reason } : {}),
+            ...(typeof bodyObj.form04ssRef === 'string'
+              ? { form04ssRef: bodyObj.form04ssRef }
+              : {}),
+          },
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -714,7 +824,7 @@ export class AdminStage7TaxController {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.sanitizeTaxPayload(payload, user),
     );
   }
 }

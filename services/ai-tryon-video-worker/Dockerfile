@@ -60,7 +60,7 @@ COPY pyproject.toml ./
 # Install PyTorch CUDA 12.4 wheels first, then service + [cuda] runtime dependencies
 RUN pip install --upgrade pip setuptools wheel \
     && pip install --index-url https://download.pytorch.org/whl/cu124 \
-        "torch>=2.4.0" "torchvision>=0.19.0" \
+        "torch>=2.4.0" \
     && pip install ".[cuda]"
 
 COPY app ./app

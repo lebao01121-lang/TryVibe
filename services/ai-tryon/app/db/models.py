@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Float,
@@ -15,7 +16,11 @@ from sqlalchemy import (
     TypeDecorator,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+JSONBCompat = JSON().with_variant(JSONB(astext_type=Text()), "postgresql")
 
 
 def utcnow() -> datetime:
@@ -44,7 +49,7 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 
 class Base(DeclarativeBase):
-    """Declarative base for all 6 isolated `tryon_db` tables."""
+    """Declarative base for all isolated `tryon_db` tables."""
 
 
 class TempUserImage(Base):
@@ -190,3 +195,53 @@ class TryOnDemandEvent(Base):
     user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     signal_type: Mapped[str] = mapped_column(String(48), nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+
+
+class ModelComboRenderJob(Base):
+    """Tier-2 on-demand & Tier-1 admin pre-bake studio-model combo render job ledger (Zero-PII)."""
+
+    __tablename__ = "model_combo_render_jobs"
+    __table_args__ = (
+        Index("idx_model_combo_jobs_status_priority_created", "status", "priority_class", "created_at"),
+        Index("idx_model_combo_jobs_user_status", "requested_by_user_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    combo_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    studio_model_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    priority_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    requested_by_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    slots_jsonb: Mapped[dict[str, Any]] = mapped_column(JSONBCompat, nullable=False, default=dict)
+    quality_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="fast")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="QUEUED", index=True)
+    result_image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    combo_record_jsonb: Mapped[dict[str, Any] | None] = mapped_column(JSONBCompat, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    render_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class AdminPrebakeBatch(Base):
+    """Tier-1 Admin Pre-bake Matrix batch progress ledger (Zero-PII)."""
+
+    __tablename__ = "admin_prebake_batches"
+    __table_args__ = (
+        Index("idx_admin_prebake_batches_model_status", "studio_model_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    preset_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    studio_model_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    total_combos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed_combos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cached_skipped_combos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_combos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED", index=True)
+    job_ids_jsonb: Mapped[list[str]] = mapped_column(JSONBCompat, nullable=False, default=list)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)

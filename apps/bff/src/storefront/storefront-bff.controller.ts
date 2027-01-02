@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -15,9 +15,12 @@ import {
 import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
   ADMIN_PORTAL_ROLES,
+  asRecord,
+  boundedMapSet,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
+  isMfaRequiredForRoles,
   Role,
   SeasonAiRestyleRequestSchema,
   type HomepageCampaignDto,
@@ -27,11 +30,16 @@ import {
   type StorefrontOccasionSummary,
   type StorefrontSeasonSummary,
 } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import {
+  getOrCreateCorrelationId,
+  hasValidInternalSecret,
+  type HeaderBag,
+} from '@atelier/observability';
 import type { Request, Response } from 'express';
 import {
   CacheInvalidationService,
   STOREFRONT_BOOTSTRAP_CACHE_KEY,
+  STOREFRONT_BOOTSTRAP_COMPACT_CACHE_KEY,
   STOREFRONT_CATEGORIES_CACHE_KEY,
   STOREFRONT_OCCASIONS_CACHE_KEY,
   STOREFRONT_RACK_CACHE_KEY,
@@ -43,14 +51,31 @@ import {
   buildCanonicalQueryString,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
-import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import {
+  BFF_CONFIG_TOKEN,
+  isPaymentSimulationEnabled,
+  isProductionRuntime,
+  type BffConfig,
+} from '../config/env';
+import {
+  extractCookieValue,
+  GUEST_SESSION_COOKIE_NAME,
+  mintSignedGuestSession,
+  setSignedGuestSessionCookie,
+  signGuestSessionId,
+  verifySignedGuestSessionCookie,
+} from './storefront-chat-guest.helper';
 import { CurrentUser, type AuthenticatedRequest } from '../security/auth-types';
+import { isLoadTestBypassAllowed } from '../security/client-ip';
 import { CustomerAuthGuard, JwtAuthGuard } from '../security/guards';
 import { JwtVerifierService } from '../security/jwt-verifier.service';
+import { resolveLiveCustomerLoyaltyTier } from '../realtime/order-realtime-broadcaster.helper';
 
-export { STOREFRONT_BOOTSTRAP_CACHE_KEY };
+export { STOREFRONT_BOOTSTRAP_CACHE_KEY, STOREFRONT_BOOTSTRAP_COMPACT_CACHE_KEY };
 
 const BOOTSTRAP_TTL_SECONDS = 300;
+const BOOTSTRAP_COMPACT_MEMORY_TTL_MS = 15_000;
+const BOOTSTRAP_COMPACT_FEATURED_LIMIT = 8;
 const RACK_TTL_SECONDS = 120;
 const OCCASIONS_TTL_SECONDS = 300;
 const SEASONS_TTL_SECONDS = 300;
@@ -62,65 +87,20 @@ const STOREFRONT_CHAT_RATE_LIMIT = 20;
 const STOREFRONT_CHAT_GUEST_IP_RATE_LIMIT = 30;
 const STOREFRONT_CHAT_RATE_WINDOW_SECONDS = 60;
 
+// Extra non-cost internal procurement/secret keys beyond stripStorefrontSensitiveFields (normalized without `_`)
 const STOREFRONT_CHAT_EXTRA_SENSITIVE_KEYS: ReadonlySet<string> = new Set([
-  'costpricevnd',
-  'cost_price_vnd',
-  'costprice',
-  'cost_price',
-  'unitcostvnd',
-  'unit_cost_vnd',
-  'totalcostvnd',
-  'total_cost_vnd',
-  'estimatedcostvnd',
-  'estimated_cost_vnd',
-  'landedcostvnd',
-  'landed_cost_vnd',
-  'wholesalecostvnd',
-  'wholesale_cost_vnd',
-  'wholesalepricevnd',
-  'wholesale_price_vnd',
-  'gianhap',
-  'gia_nhap',
-  'cogs',
-  'suppliercost',
-  'supplier_cost',
-  'suppliercode',
-  'supplier_code',
-  'suppliername',
-  'supplier_name',
   'supplieremail',
-  'supplier_email',
   'purchaseorder',
-  'purchase_order',
   'purchaseorders',
-  'purchase_orders',
   'pocode',
-  'po_code',
   'ponumber',
-  'po_number',
   'poid',
-  'po_id',
   'draftpo',
-  'draft_po',
   'grncode',
-  'grn_code',
   'grnid',
-  'grn_id',
   'payables',
   'payableid',
-  'payable_id',
-  'supplierpayable',
-  'supplier_payable',
-  'supplierbatchcode',
-  'supplier_batch_code',
-  'marginpct',
-  'margin_pct',
-  'profitmargin',
-  'profit_margin',
   'internalsecret',
-  'internal_secret',
-  'supplierid',
-  'supplier_id',
 ]);
 
 const STOREFRONT_BLOCKED_ACTION_CARD_TYPES: ReadonlySet<string> = new Set([
@@ -133,34 +113,24 @@ function stripExtraChatInternalFields(
   value: unknown,
   seen: WeakSet<object> = new WeakSet<object>(),
 ): unknown {
-  if (value === null || value === undefined || typeof value !== 'object') {
-    return value;
-  }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-  if (seen.has(value)) {
-    return undefined;
-  }
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (seen.has(value)) return undefined;
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       return value.map((item) => stripExtraChatInternalFields(item, seen));
     }
-    const record = value as Record<string, unknown>;
     const cleaned: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(record)) {
-      if (STOREFRONT_CHAT_EXTRA_SENSITIVE_KEYS.has(key.toLowerCase())) {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (STOREFRONT_CHAT_EXTRA_SENSITIVE_KEYS.has(key.toLowerCase().replace(/_/g, ''))) {
         continue;
       }
       if (key === 'actionCards' && Array.isArray(entry)) {
         cleaned[key] = entry
           .filter((card) => {
-            if (!card || typeof card !== 'object' || Array.isArray(card)) {
-              return false;
-            }
-            const cardType = String((card as Record<string, unknown>).type ?? '').toUpperCase();
-            return !STOREFRONT_BLOCKED_ACTION_CARD_TYPES.has(cardType);
+            const rec = asRecord(card);
+            return Boolean(rec && !STOREFRONT_BLOCKED_ACTION_CARD_TYPES.has(String(rec.type ?? '').toUpperCase()));
           })
           .map((card) => stripExtraChatInternalFields(card, seen));
         continue;
@@ -408,12 +378,6 @@ function createNeutralBrandCampaign(): StorefrontHomepageCampaign {
   };
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function unwrapDataPayload(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
   if (!rec) {
@@ -490,6 +454,11 @@ function mergeHomepageCampaign(
 @Injectable()
 export class StorefrontBffService {
   private readonly chatRateWindows = new Map<string, number[]>();
+  private compactBootstrapMemoryCache: {
+    json: string;
+    expiresAt: number;
+    allowPaymentSimulation: boolean;
+  } | null = null;
 
   constructor(
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
@@ -498,22 +467,26 @@ export class StorefrontBffService {
     @Inject(CacheInvalidationService)
     private readonly cacheInvalidation: CacheInvalidationService,
     @Inject(JwtVerifierService) private readonly jwtVerifier: JwtVerifierService,
-  ) {}
+  ) {
+    this.cacheInvalidation?.registerLocalInvalidator?.(() => {
+      this.compactBootstrapMemoryCache = null;
+    });
+  }
 
   private async isAuthorizedBootstrapTopologyCaller(req: Request): Promise<boolean> {
-    const rawSecret = req.headers?.['x-internal-secret'];
-    const suppliedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret)?.trim();
-    const expectedSecret = this.config.internalServiceSecret?.trim();
-    if (suppliedSecret && expectedSecret) {
-      const a = Buffer.from(suppliedSecret, 'utf8');
-      const b = Buffer.from(expectedSecret, 'utf8');
-      if (a.length === b.length && timingSafeEqual(a, b)) {
-        return true;
-      }
+    if (
+      hasValidInternalSecret(req.headers as HeaderBag, this.config.internalServiceSecret)
+    ) {
+      return true;
     }
 
     const user = await this.jwtVerifier.verifyRequestOptional(req as AuthenticatedRequest);
-    if (user && user.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role))) {
+    if (
+      user &&
+      ((!isMfaRequiredForRoles(user.roles) && user.mfaRequired !== true) ||
+        user.mfaVerified === true) &&
+      user.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role))
+    ) {
       return true;
     }
 
@@ -523,13 +496,49 @@ export class StorefrontBffService {
   async handleBootstrap(req: Request, res: Response): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const includeInternalTopology = await this.isAuthorizedBootstrapTopologyCaller(req);
+    const allowPaymentSimulation = isPaymentSimulationEnabled(this.config);
+    const rawCompact = (req.query as Record<string, unknown> | undefined)?.compact;
+    const compactParam = Array.isArray(rawCompact) ? rawCompact[0] : rawCompact;
+    const isCompact =
+      compactParam === '1' ||
+      compactParam === 'true' ||
+      compactParam === true ||
+      compactParam === 1;
+    const cacheKey = isCompact
+      ? STOREFRONT_BOOTSTRAP_COMPACT_CACHE_KEY
+      : STOREFRONT_BOOTSTRAP_CACHE_KEY;
 
-    // Fast path: serve pre-serialized public JSON envelope straight from Redis (< 5ms, p95 << 80ms)
-    if (!includeInternalTopology) {
-      const cachedEnvelopeJson = await this.redis.getSafe(STOREFRONT_BOOTSTRAP_CACHE_KEY);
-      if (cachedEnvelopeJson) {
+    // Fast path 1: in-process 15s short-TTL SWR memory cache for compact bootstrap (< 5ms hits).
+    if (!includeInternalTopology && isCompact && this.compactBootstrapMemoryCache) {
+      if (
+        Date.now() < this.compactBootstrapMemoryCache.expiresAt &&
+        this.compactBootstrapMemoryCache.allowPaymentSimulation === allowPaymentSimulation
+      ) {
         res.setHeader('X-Cache', 'HIT');
-        res.setHeader('X-Cache-Key', STOREFRONT_BOOTSTRAP_CACHE_KEY);
+        res.setHeader('X-Cache-Key', cacheKey);
+        res.status(200).type('application/json').send(this.compactBootstrapMemoryCache.json);
+        return;
+      }
+      this.compactBootstrapMemoryCache = null;
+    }
+
+    // Fast path 2: serve pre-serialized public JSON envelope straight from Redis (< 5ms, p95 << 80ms),
+    // ensuring cached allowPaymentSimulation flag matches current runtime environment (fail-closed).
+    if (!includeInternalTopology) {
+      const cachedEnvelopeJson = await this.redis.getSafe(cacheKey);
+      if (
+        cachedEnvelopeJson &&
+        cachedEnvelopeJson.includes(`"allowPaymentSimulation":${allowPaymentSimulation}`)
+      ) {
+        if (isCompact) {
+          this.compactBootstrapMemoryCache = {
+            json: cachedEnvelopeJson,
+            expiresAt: Date.now() + BOOTSTRAP_COMPACT_MEMORY_TTL_MS,
+            allowPaymentSimulation,
+          };
+        }
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('X-Cache-Key', cacheKey);
         res.status(200).type('application/json').send(cachedEnvelopeJson);
         return;
       }
@@ -712,11 +721,20 @@ export class StorefrontBffService {
 
     type PublicStorefrontBootstrapPayload = Omit<
       StorefrontBootstrapDto,
-      'serviceStatus' | 'servicesStatus' | 'homepageCampaign'
+      | 'serviceStatus'
+      | 'servicesStatus'
+      | 'homepageCampaign'
+      | 'seasonalCollections'
+      | 'occasionLookbooks'
+      | 'seasons'
     > & {
       degraded: boolean;
       isEmpty: boolean;
+      allowPaymentSimulation: boolean;
       homepageCampaign: StorefrontHomepageCampaign | null;
+      seasonalCollections?: StorefrontSeasonSummary[];
+      occasionLookbooks?: StorefrontBootstrapDto['occasionLookbooks'];
+      seasons?: StorefrontBootstrapDto['seasons'] | StorefrontSeasonSummary[];
       serviceStatus: {
         bff: 'ok' | 'degraded';
         status: 'ok' | 'unavailable';
@@ -726,6 +744,19 @@ export class StorefrontBffService {
       servicesStatus?: Record<string, 'ok' | 'degraded' | 'down'>;
     };
 
+    const compactSeasons: StorefrontSeasonSummary[] = mappedSeasons.map((season) => ({
+      slug: season.slug,
+      months: season.months,
+      name: season.name,
+      ...(season.shortName ? { shortName: season.shortName } : {}),
+      ...(season.materialHeadline ? { materialHeadline: season.materialHeadline } : {}),
+      note: season.note,
+      isCurrent: season.isCurrent,
+      isCurrentSeason: season.isCurrentSeason,
+      coverAssetUrl: season.coverAssetUrl,
+      ...(season.productCount !== undefined ? { productCount: season.productCount } : {}),
+    }));
+
     const payload: PublicStorefrontBootstrapPayload = stripStorefrontSensitiveFields({
       brand: mergedCampaign.intro?.brandName
         ? `${mergedCampaign.intro.brandName} · ${mergedCampaign.intro.brandSub}`
@@ -733,6 +764,7 @@ export class StorefrontBffService {
       platformVersion: '3.0.0',
       degraded: !catalogOk,
       isEmpty,
+      allowPaymentSimulation,
       campaign: {
         code: mergedCampaign.code,
         title: hero.title || mergedCampaign.title,
@@ -748,7 +780,7 @@ export class StorefrontBffService {
       },
       rackPreviewCount: rawFeatured.length,
       occasions: mappedOccasions,
-      seasonalCollections: mappedSeasons,
+      ...(isCompact ? {} : { seasonalCollections: mappedSeasons }),
       serviceStatus: {
         bff: catalogOk ? 'ok' : 'degraded',
         status: catalogOk ? 'ok' : 'unavailable',
@@ -756,10 +788,17 @@ export class StorefrontBffService {
         phase: 'phase-3',
       },
       generatedAt: new Date().toISOString(),
-      featuredProducts: rawFeatured as StorefrontBootstrapDto['featuredProducts'],
+      featuredProducts: (isCompact
+        ? rawFeatured.slice(0, BOOTSTRAP_COMPACT_FEATURED_LIMIT)
+        : rawFeatured) as StorefrontBootstrapDto['featuredProducts'],
       categories: rawCategories as StorefrontBootstrapDto['categories'],
-      occasionLookbooks: rawOccasions as StorefrontBootstrapDto['occasionLookbooks'],
-      seasons: rawSeasons as StorefrontBootstrapDto['seasons'],
+      ...(isCompact
+        ? { seasons: compactSeasons }
+        : {
+            occasionLookbooks:
+              rawOccasions as StorefrontBootstrapDto['occasionLookbooks'],
+            seasons: rawSeasons as StorefrontBootstrapDto['seasons'],
+          }),
       packagingOptions: rawPackaging as StorefrontBootstrapDto['packagingOptions'],
       homepageCampaign: mergedCampaign,
       ...(includeInternalTopology && servicesStatus ? { servicesStatus } : {}),
@@ -773,16 +812,23 @@ export class StorefrontBffService {
 
     if (catalogOk && !includeInternalTopology) {
       await this.redis.setSafe(
-        STOREFRONT_BOOTSTRAP_CACHE_KEY,
+        cacheKey,
         serializedEnvelope,
         BOOTSTRAP_TTL_SECONDS,
       );
+      if (isCompact) {
+        this.compactBootstrapMemoryCache = {
+          json: serializedEnvelope,
+          expiresAt: Date.now() + BOOTSTRAP_COMPACT_MEMORY_TTL_MS,
+          allowPaymentSimulation,
+        };
+      }
     } else {
       res.setHeader('Cache-Control', 'no-store');
     }
 
     res.setHeader('X-Cache', includeInternalTopology ? 'BYPASS' : 'MISS');
-    res.setHeader('X-Cache-Key', STOREFRONT_BOOTSTRAP_CACHE_KEY);
+    res.setHeader('X-Cache-Key', cacheKey);
     res.status(200).type('application/json').send(serializedEnvelope);
   }
 
@@ -944,18 +990,23 @@ export class StorefrontBffService {
       return;
     }
 
-    await this.redis.setSafe(cacheKey, sceneImageUrl, SEASON_RESTYLE_TTL_SECONDS);
+    const upstreamCacheHit =
+      upstreamData?.cacheHit === true || upstreamData?.cached === true;
+    const cacheTtlSeconds = sceneImageUrl.startsWith('data:')
+      ? 300
+      : SEASON_RESTYLE_TTL_SECONDS;
+    await this.redis.setSafe(cacheKey, sceneImageUrl, cacheTtlSeconds);
 
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const payload: SeasonAiRestyleResponse = {
       status: 'COMPLETED',
       seasonSlug: normalizedSlug,
       comboKey,
-      cacheHit: false,
+      cacheHit: upstreamCacheHit,
       sceneImageUrl,
       latencyMs,
     };
-    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('X-Cache', upstreamCacheHit ? 'HIT' : 'MISS');
     res.setHeader('X-Cache-Key', cacheKey);
     res.status(200).json(
       createApiResponse(payload, {
@@ -974,18 +1025,64 @@ export class StorefrontBffService {
     const queryAliases: ReadonlyArray<[string, string]> = [
       ['color_family', 'colorFamily'],
       ['category_slug', 'categorySlug'],
+      ['category_id', 'categoryId'],
+      ['sub_category', 'subCategory'],
+      ['sub_category_slug', 'subCategorySlug'],
+      ['sub_type', 'subType'],
+      ['product_line_slug', 'productLineSlug'],
+      ['product_line_id', 'productLineId'],
+      ['line_slug', 'productLineSlug'],
+      ['fit_type', 'fitType'],
+      ['fit_code', 'fitCode'],
+      ['price_bucket', 'priceBucket'],
       ['min_price', 'minPrice'],
+      ['min_price_vnd', 'minPrice'],
       ['max_price', 'maxPrice'],
+      ['max_price_vnd', 'maxPrice'],
       ['in_stock', 'inStock'],
+      ['in_stock_only', 'inStock'],
       ['page_size', 'pageSize'],
-      ['size_code', 'sizeCode'],
+      ['limit', 'pageSize'],
+      ['size_code', 'size'],
+      ['sizeCode', 'size'],
+      ['sale_mode', 'saleMode'],
     ];
-    for (const [snakeKey, camelKey] of queryAliases) {
-      if (normalizedQuery[camelKey] === undefined && normalizedQuery[snakeKey] !== undefined) {
-        normalizedQuery[camelKey] = normalizedQuery[snakeKey];
+    for (const [aliasKey, canonicalKey] of queryAliases) {
+      if (
+        normalizedQuery[canonicalKey] === undefined &&
+        normalizedQuery[aliasKey] !== undefined
+      ) {
+        normalizedQuery[canonicalKey] = normalizedQuery[aliasKey];
       }
-      delete normalizedQuery[snakeKey];
+      delete normalizedQuery[aliasKey];
     }
+
+    if (normalizedQuery.pageSize !== undefined && normalizedQuery.pageSize !== null) {
+      const parsedPs = Number(normalizedQuery.pageSize);
+      if (Number.isFinite(parsedPs)) {
+        normalizedQuery.pageSize = String(Math.min(200, Math.max(1, Math.trunc(parsedPs))));
+      }
+    }
+
+    const rawSale =
+      typeof normalizedQuery.sale === 'string'
+        ? normalizedQuery.sale.trim().toLowerCase()
+        : normalizedQuery.sale === true || normalizedQuery.sale === 1
+          ? '1'
+          : '';
+    if (
+      rawSale &&
+      normalizedQuery.saleMode === undefined &&
+      (rawSale === 'launch_20' ||
+        rawSale === 'flash_sale' ||
+        rawSale === 'outlet' ||
+        rawSale === 'combo')
+    ) {
+      normalizedQuery.saleMode = rawSale;
+    }
+    const filterGenericSale =
+      (rawSale === '1' || rawSale === 'true' || rawSale === 'all') &&
+      normalizedQuery.saleMode === undefined;
 
     const canonical = buildCanonicalQueryString(normalizedQuery);
     const cacheKey = `bff:storefront:products:${canonical || 'all'}`;
@@ -997,6 +1094,48 @@ export class StorefrontBffService {
       downstreamPath: `/v1/catalog/products${querySuffix}`,
       req,
       res,
+      transform: filterGenericSale
+        ? (body) => {
+            const root = asRecord(body);
+            const data = asRecord(root?.data);
+            if (!root || !data || !Array.isArray(data.items)) return body;
+            const filtered = data.items.filter((entry) => {
+              const p = asRecord(entry);
+              if (!p) return false;
+              const variants = Array.isArray(p.variants) ? p.variants : [];
+              const hasSkus = variants.some(
+                (v) =>
+                  Array.isArray(asRecord(v)?.skus) &&
+                  (asRecord(v)!.skus as unknown[]).length > 0,
+              );
+              if (!hasSkus) return true;
+              if (p.isNewLaunchTrial === true || p.flashSale != null) return true;
+              for (const v of variants) {
+                const skus = Array.isArray(asRecord(v)?.skus) ? (asRecord(v)!.skus as unknown[]) : [];
+                for (const s of skus) {
+                  const sr = asRecord(s);
+                  if (Number(sr?.basePriceVnd ?? 0) > Number(sr?.salePriceVnd ?? 0)) return true;
+                }
+              }
+              return false;
+            });
+            const ps = Math.max(1, Number(data.pageSize ?? 20) || 20);
+            const total = filtered.length;
+            const totalPages = total === 0 ? 0 : Math.ceil(total / ps);
+            return {
+              ...root,
+              data: {
+                ...data,
+                items: filtered,
+                total,
+                totalPages,
+                ...(asRecord(data.pagination)
+                  ? { pagination: { ...(data.pagination as Record<string, unknown>), total, totalPages } }
+                  : {}),
+              },
+            };
+          }
+        : undefined,
     });
   }
 
@@ -1106,11 +1245,18 @@ export class StorefrontBffService {
     res.status(200).type('application/json').send(serialized);
   }
 
-  async handleListCategories(req: Request, res: Response): Promise<void> {
+  async handleListCategories(
+    req: Request,
+    res: Response,
+    query: Record<string, unknown> = {},
+  ): Promise<void> {
+    const canonical = buildCanonicalQueryString(query);
     await this.handleCachedCatalogProxy({
-      cacheKey: STOREFRONT_CATEGORIES_CACHE_KEY,
+      cacheKey: canonical
+        ? `${STOREFRONT_CATEGORIES_CACHE_KEY}:${canonical}`
+        : STOREFRONT_CATEGORIES_CACHE_KEY,
       ttlSeconds: BOOTSTRAP_TTL_SECONDS,
-      downstreamPath: '/v1/catalog/categories',
+      downstreamPath: `/v1/catalog/categories${canonical ? `?${canonical}` : ''}`,
       req,
       res,
     });
@@ -1160,7 +1306,19 @@ export class StorefrontBffService {
     delete req.headers['x-user-name'];
     delete req.headers['x-loyalty-tier'];
 
-    const user = await this.jwtVerifier.verifyRequestOptional(req);
+    const rawUser = await this.jwtVerifier.verifyRequestOptional(req);
+    const user: JwtAccessPayload | null = rawUser
+      ? {
+          ...rawUser,
+          loyaltyTier: await resolveLiveCustomerLoyaltyTier({
+            user: rawUser,
+            redis: this.redis,
+            proxy: this.proxy,
+            authCustomerUrl: this.config.upstreams.authCustomerUrl,
+            internalServiceSecret: this.config.internalServiceSecret,
+          }),
+        }
+      : null;
     const bodyObj = asRecord(body) ?? {};
     const rawQuery =
       typeof bodyObj.query === 'string'
@@ -1257,26 +1415,61 @@ export class StorefrontBffService {
     delete req.headers['x-user-name'];
     delete req.headers['x-loyalty-tier'];
 
-    const user = await this.jwtVerifier.verifyRequestOptional(req);
+    const rawUser = await this.jwtVerifier.verifyRequestOptional(req);
+    const user: JwtAccessPayload | null = rawUser
+      ? {
+          ...rawUser,
+          loyaltyTier: await resolveLiveCustomerLoyaltyTier({
+            user: rawUser,
+            redis: this.redis,
+            proxy: this.proxy,
+            authCustomerUrl: this.config.upstreams.authCustomerUrl,
+            internalServiceSecret: this.config.internalServiceSecret,
+          }),
+        }
+      : null;
 
     const bodyObj = asRecord(body) ?? {};
+    const signingSecret =
+      this.config.guestOrderTokenSecret?.trim() || this.config.internalServiceSecret;
+    const cookieGuest = extractCookieValue(req, [
+      GUEST_SESSION_COOKIE_NAME,
+      'atelier_guest_session_id',
+    ]);
+    const verifiedCookieGuestId = verifySignedGuestSessionCookie(
+      cookieGuest,
+      signingSecret,
+    );
     const headerGuestRaw = req.headers['x-guest-session-id'];
     const headerGuest = Array.isArray(headerGuestRaw) ? headerGuestRaw[0] : headerGuestRaw;
     const bodyGuest =
       typeof bodyObj.guestSessionId === 'string' && bodyObj.guestSessionId.trim().length > 0
         ? bodyObj.guestSessionId.trim()
         : undefined;
-    const guestSessionId =
-      (typeof headerGuest === 'string' && headerGuest.trim().length > 0
-        ? headerGuest.trim().slice(0, 128)
-        : undefined) ??
-      bodyGuest?.slice(0, 128) ??
-      `guest-${createHash('sha256').update(clientIp).digest('hex').slice(0, 16)}`;
+    const explicitSignedGuest =
+      verifySignedGuestSessionCookie(
+        typeof headerGuest === 'string' ? headerGuest : undefined,
+        signingSecret,
+      ) ?? verifySignedGuestSessionCookie(bodyGuest, signingSecret);
+
+    // Never trust raw unsigned guestSessionId header/body; require verified HMAC token or mint fresh ID.
+    const resolvedGuestId = verifiedCookieGuestId ?? explicitSignedGuest;
+    const guestSessionId = (
+      resolvedGuestId ?? mintSignedGuestSession(signingSecret).guestSessionId
+    ).slice(0, 128);
+    if (!user && !verifiedCookieGuestId && typeof res.setHeader === 'function') {
+      setSignedGuestSessionCookie(
+        req,
+        res,
+        signGuestSessionId(guestSessionId, signingSecret),
+        isProductionRuntime(this.config.nodeEnv),
+      );
+    }
 
     // Dedicated sliding-window rate limiter (20 req/min) keyed by userId OR guestSessionId + clientIp
     const bypassHeader = req.headers['x-load-test-bypass'];
     const isRateLimitBypassed =
-      this.config.nodeEnv !== 'production' && bypassHeader === '1';
+      isLoadTestBypassAllowed(this.config) && bypassHeader === '1';
 
     if (isRateLimitBypassed) {
       res.setHeader('X-RateLimit-Limit', String(STOREFRONT_CHAT_RATE_LIMIT));
@@ -1347,7 +1540,11 @@ export class StorefrontBffService {
       return;
     }
 
-    const existingContext = asRecord(bodyObj.context) ?? {};
+    const existingContext = { ...(asRecord(bodyObj.context) ?? {}) };
+    delete existingContext.userId;
+    delete existingContext.roles;
+    delete existingContext.channel;
+    delete existingContext.isSuperAdmin;
     const safeSessionId =
       typeof bodyObj.sessionId === 'string' && bodyObj.sessionId.trim().length > 0
         ? bodyObj.sessionId.trim().slice(0, 128)
@@ -1451,15 +1648,13 @@ export class StorefrontBffService {
     const existing = this.chatRateWindows.get(rateKey) ?? [];
     const active = existing.filter((ts) => ts > cutoff);
     active.push(nowMs);
-    this.chatRateWindows.set(rateKey, active);
-
-    if (this.chatRateWindows.size > 1500) {
-      for (const [k, timestamps] of this.chatRateWindows.entries()) {
-        if (timestamps.length === 0 || timestamps[timestamps.length - 1] <= cutoff) {
-          this.chatRateWindows.delete(k);
-        }
-      }
-    }
+    boundedMapSet(
+      this.chatRateWindows,
+      rateKey,
+      active,
+      1_500,
+      (timestamps) => timestamps.length === 0 || timestamps[timestamps.length - 1] <= cutoff,
+    );
 
     const oldest = active[0] ?? nowMs;
     const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
@@ -1683,6 +1878,7 @@ export class StorefrontBffService {
     downstreamPath: string;
     req: Request;
     res: Response;
+    transform?: (sanitized: unknown) => unknown;
   }): Promise<void> {
     const correlationId = getOrCreateCorrelationId(opts.req.headers as HeaderBag);
 
@@ -1701,7 +1897,9 @@ export class StorefrontBffService {
       correlationId,
     });
 
-    const sanitizedBody = stripStorefrontSensitiveFields(upstream.body);
+    const baseSanitized = stripStorefrontSensitiveFields(upstream.body);
+    const sanitizedBody =
+      upstream.ok && opts.transform ? opts.transform(baseSanitized) : baseSanitized;
     if (upstream.ok) {
       const serialized = JSON.stringify(sanitizedBody);
       await this.redis.setSafe(opts.cacheKey, serialized, opts.ttlSeconds);
@@ -1717,33 +1915,33 @@ export class StorefrontBffService {
   }
 }
 
-@Controller('bff/v1/storefront')
+@Controller('bff/v1')
 export class StorefrontBffController {
   constructor(
     @Inject(StorefrontBffService) private readonly storefront: StorefrontBffService,
   ) {}
 
-  @Get('bootstrap')
+  @Get('storefront/bootstrap')
   async getBootstrap(@Req() req: Request, @Res() res: Response): Promise<void> {
     await this.storefront.handleBootstrap(req, res);
   }
 
-  @Get('rack-collection')
+  @Get(['storefront/rack-collection', 'rack-collection'])
   async getRackCollection(@Req() req: Request, @Res() res: Response): Promise<void> {
     await this.storefront.handleRackCollection(req, res);
   }
 
-  @Get('occasions')
+  @Get(['storefront/occasions', 'occasions'])
   async getOccasions(@Req() req: Request, @Res() res: Response): Promise<void> {
     await this.storefront.handleOccasions(req, res);
   }
 
-  @Get('seasons')
+  @Get(['storefront/seasons', 'seasons'])
   async getSeasons(@Req() req: Request, @Res() res: Response): Promise<void> {
     await this.storefront.handleSeasons(req, res);
   }
 
-  @Post('seasons/:seasonSlug/ai-restyle')
+  @Post(['storefront/seasons/:seasonSlug/ai-restyle', 'seasons/:seasonSlug/ai-restyle'])
   async restyleSeason(
     @Param('seasonSlug') seasonSlug: string,
     @Body() body: unknown,
@@ -1753,7 +1951,7 @@ export class StorefrontBffController {
     await this.storefront.handleSeasonAiRestyle(seasonSlug, body, req, res);
   }
 
-  @Get('products')
+  @Get('storefront/products')
   async listProducts(
     @Query() query: Record<string, unknown>,
     @Req() req: Request,
@@ -1762,7 +1960,7 @@ export class StorefrontBffController {
     await this.storefront.handleListProducts(query, req, res);
   }
 
-  @Get('products/:slugOrId/reviews')
+  @Get('storefront/products/:slugOrId/reviews')
   async listProductReviewsBySlugOrId(
     @Param('slugOrId') slugOrId: string,
     @Query() query: Record<string, unknown>,
@@ -1772,7 +1970,7 @@ export class StorefrontBffController {
     await this.storefront.handleListProductReviewsBySlugOrId(slugOrId, query, req, res);
   }
 
-  @Get('products/:slug')
+  @Get(['storefront/products/:slug', 'products/:slug'])
   async getProductBySlug(
     @Param('slug') slug: string,
     @Req() req: Request,
@@ -1781,7 +1979,7 @@ export class StorefrontBffController {
     await this.storefront.handleProductCompositeBySlug(slug, req, res);
   }
 
-  @Post('chat')
+  @Post('storefront/chat')
   @UseGuards(CustomerAuthGuard)
   async chatStorefront(
     @Body() body: unknown,
@@ -1791,12 +1989,16 @@ export class StorefrontBffController {
     await this.storefront.handleStorefrontChat(body, req, res);
   }
 
-  @Get('categories')
-  async listCategories(@Req() req: Request, @Res() res: Response): Promise<void> {
-    await this.storefront.handleListCategories(req, res);
+  @Get('storefront/categories')
+  async listCategories(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query() query?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.storefront.handleListCategories(req, res, query ?? {});
   }
 
-  @Post('size-recommend')
+  @Post('storefront/size-recommend')
   async recommendSize(
     @Body() body: unknown,
     @Req() req: Request,
@@ -1805,7 +2007,7 @@ export class StorefrontBffController {
     await this.storefront.handleSizeRecommend(body, req, res);
   }
 
-  @Post('rag/query')
+  @Post('storefront/rag/query')
   @UseGuards(CustomerAuthGuard)
   async queryRag(
     @Body() body: unknown,
@@ -1815,7 +2017,7 @@ export class StorefrontBffController {
     await this.storefront.handleRagQuery(body, req, res);
   }
 
-  @Get('reviews/products/:productId')
+  @Get('storefront/reviews/products/:productId')
   async listProductReviews(
     @Param('productId') productId: string,
     @Query() query: Record<string, unknown>,
@@ -1825,7 +2027,7 @@ export class StorefrontBffController {
     await this.storefront.handleListProductReviews(productId, query, req, res);
   }
 
-  @Post('reviews')
+  @Post('storefront/reviews')
   @UseGuards(JwtAuthGuard)
   async createReview(
     @Body() body: unknown,
@@ -1834,46 +2036,5 @@ export class StorefrontBffController {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     await this.storefront.handleCreateReview(body, req, res, user);
-  }
-}
-
-@Controller('bff/v1')
-export class StorefrontAliasBffController {
-  constructor(
-    @Inject(StorefrontBffService) private readonly storefront: StorefrontBffService,
-  ) {}
-
-  @Get('rack-collection')
-  async getRackCollectionAlias(@Req() req: Request, @Res() res: Response): Promise<void> {
-    await this.storefront.handleRackCollection(req, res);
-  }
-
-  @Get('occasions')
-  async getOccasionsAlias(@Req() req: Request, @Res() res: Response): Promise<void> {
-    await this.storefront.handleOccasions(req, res);
-  }
-
-  @Get('seasons')
-  async getSeasonsAlias(@Req() req: Request, @Res() res: Response): Promise<void> {
-    await this.storefront.handleSeasons(req, res);
-  }
-
-  @Post('seasons/:seasonSlug/ai-restyle')
-  async restyleSeasonAlias(
-    @Param('seasonSlug') seasonSlug: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
-    await this.storefront.handleSeasonAiRestyle(seasonSlug, body, req, res);
-  }
-
-  @Get('products/:slug')
-  async getProductBySlugAlias(
-    @Param('slug') slug: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
-    await this.storefront.handleProductCompositeBySlug(slug, req, res);
   }
 }

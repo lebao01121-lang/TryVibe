@@ -5,7 +5,7 @@ import {
   type CopilotFeedbackRating,
   type CopilotFeedbackSummary,
 } from '@atelier/ai-harness';
-import type { OllamaAiProvider } from '@atelier/contracts';
+import { boundedMapSet, type OllamaAiProvider } from '@atelier/contracts';
 import type { PersistedTelemetryTotals } from './rag-service.js';
 
 export interface CopilotOpsMetricsSnapshot {
@@ -73,9 +73,11 @@ export class CopilotOpsMetricsTracker {
     this.totalChatTurns += Math.max(0, totals.totalEvents);
     for (const [toolName, count] of Object.entries(totals.toolCallsByName)) {
       if (count > 0) {
-        this.toolCallsByName.set(
+        boundedMapSet(
+          this.toolCallsByName,
           toolName,
           (this.toolCallsByName.get(toolName) ?? 0) + count,
+          256,
         );
       }
     }
@@ -149,7 +151,12 @@ export class CopilotOpsMetricsTracker {
     this.totalChatTurns += 1;
 
     for (const name of params.toolNames) {
-      this.toolCallsByName.set(name, (this.toolCallsByName.get(name) ?? 0) + 1);
+      boundedMapSet(
+        this.toolCallsByName,
+        name,
+        (this.toolCallsByName.get(name) ?? 0) + 1,
+        256,
+      );
     }
 
     if (params.cacheLookup) {

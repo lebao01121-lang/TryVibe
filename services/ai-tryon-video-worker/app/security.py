@@ -25,6 +25,9 @@ from PIL import Image
 
 WORKER_SECRET_HEADER = "X-TryOn-Worker-Secret"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024        # 10 MB per image/frame
+MAX_IMAGE_WIDTH = 4096
+MAX_IMAGE_HEIGHT = 4096
+MAX_IMAGE_PIXELS = 16_777_216             # 4096 x 4096 pixel-count OOM cap (SEC-COM-05)
 MAX_VIDEO_CLIP_BYTES = 25 * 1024 * 1024   # 25 MB per 5s clip
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -79,19 +82,20 @@ class WorkerUnauthorizedError(VideoWorkerError):
 
 
 class WorkerValidationError(VideoWorkerError):
-    """HTTP 400 on invalid inputs, spoofed magic bytes, or disallowed URLs."""
+    """HTTP 400/413 on invalid inputs, oversized streams, spoofed magic bytes, or disallowed URLs."""
 
     def __init__(
         self,
         message: str,
         *,
         code: str = "INVALID_IMAGE_MAGIC_BYTES",
+        status_code: int = status.HTTP_400_BAD_REQUEST,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             code=code,
             message=message,
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status_code,
             details=details,
         )
 
@@ -292,8 +296,7 @@ def validate_image_magic_bytes(
         )
 
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            img.verify()
+        # SEC-COM-05: Header-only dimension & pixel-count OOM cap BEFORE pixel decode / verify
         with Image.open(io.BytesIO(data)) as img:
             w, h = img.size
             if w <= 0 or h <= 0:
@@ -302,6 +305,22 @@ def validate_image_magic_bytes(
                     code="INVALID_IMAGE_MAGIC_BYTES",
                     details={"field": label},
                 )
+            if w > MAX_IMAGE_WIDTH or h > MAX_IMAGE_HEIGHT or (w * h) > MAX_IMAGE_PIXELS:
+                raise WorkerValidationError(
+                    f"{label} dimensions ({w}x{h}, {w * h} px) exceed maximum allowed limit "
+                    f"({MAX_IMAGE_WIDTH}x{MAX_IMAGE_HEIGHT}, {MAX_IMAGE_PIXELS} px).",
+                    code="INVALID_IMAGE_MAGIC_BYTES",
+                    details={
+                        "field": label,
+                        "width": w,
+                        "height": h,
+                        "pixels": w * h,
+                        "maxWidth": MAX_IMAGE_WIDTH,
+                        "maxHeight": MAX_IMAGE_HEIGHT,
+                        "maxPixels": MAX_IMAGE_PIXELS,
+                    },
+                )
+            img.verify()
     except WorkerValidationError:
         raise
     except Exception as exc:

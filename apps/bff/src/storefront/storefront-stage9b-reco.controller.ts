@@ -8,6 +8,7 @@ import {
   Res,
 } from '@nestjs/common';
 import {
+  asRecord,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
@@ -58,37 +59,52 @@ const VIP_LOYALTY_OR_RFM_TIERS: ReadonlySet<string> = new Set([
 ]);
 
 const FASHION_INTENT_KEYWORDS: readonly string[] = [
-  'lụa',
-  'lua',
-  'silk',
-  'linen',
-  'tweed',
-  'cashmere',
-  'blazer',
-  'đầm',
-  'dam',
-  'váy',
-  'vay',
-  'áo dài',
-  'ao dai',
+  'áo thun',
+  'ao thun',
+  'polo',
+  'henley',
+  'tank top',
+  'cool touch',
   'sơ mi',
   'so mi',
-  'quần',
-  'quan',
-  'dạ tiệc',
-  'da tiec',
+  'oxford',
+  'áo khoác',
+  'ao khoac',
+  'blazer',
+  'quần jeans',
+  'quan jeans',
+  'jeans',
+  'selvedge',
+  'quần dài',
+  'quan dai',
+  'quần tây',
+  'quan tay',
+  'chinos',
+  'kaki',
+  'quần short',
+  'quan short',
+  'cargo',
+  'giày',
+  'giay',
+  'loafer',
+  'sneaker',
+  'dép',
+  'dep',
+  'nước hoa',
+  'nuoc hoa',
+  'edp',
+  'balo',
+  'túi đeo',
+  'ví da',
+  'thắt lưng',
+  'nón',
+  'tất',
+  'vớ',
+  'boxer',
   'công sở',
   'cong so',
-  'resort',
-  'cardigan',
-  'clutch',
 ];
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractList(body: unknown): Record<string, unknown>[] {
   if (Array.isArray(body)) {

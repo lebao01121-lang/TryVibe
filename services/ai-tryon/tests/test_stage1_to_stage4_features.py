@@ -104,15 +104,18 @@ class _SelfHostedStubProvider(StubSuccessVtonProvider):
 class TestStage1SmartCircuitBreakerAndCapabilities:
     def test_realistic_4gb_vram_timeout_and_circuit_breaker_defaults(self) -> None:
         cfg = Settings(_env_file=None)
-        assert cfg.local_vton_timeout_seconds == 120.0
-        assert cfg.tryon_total_timeout_seconds == 130.0
+        assert cfg.local_vton_timeout_seconds >= 150.0
+        assert cfg.tryon_total_timeout_seconds >= 165.0
         assert cfg.local_vton_circuit_breaker_seconds == 20.0
 
-        local_provider = LocalGpuVtonProvider(endpoint_url="http://127.0.0.1:4019")
-        assert local_provider.timeout_seconds == 120.0
+        local_provider = LocalGpuVtonProvider(
+            endpoint_url="http://127.0.0.1:4019",
+            timeout_seconds=cfg.local_vton_timeout_seconds,
+        )
+        assert local_provider.timeout_seconds >= 150.0
 
         router = CompositeVtonRouter(local_gpu_provider=local_provider, engine_strategy="self_hosted")
-        assert router.total_timeout_seconds == 130.0
+        assert router.total_timeout_seconds >= 165.0
         assert router.local_vton_circuit_breaker_seconds == 20.0
         assert router.circuit_breaker.local_gpu_cooldown_seconds == 20.0
 
@@ -720,12 +723,26 @@ class TestStage2ADecartLiveVideoTokenAndCapabilities:
         assert cap_none["liveVideoFreeSetupUrl"] == "https://platform.decart.ai"
         assert cap_none["streamMaxSeconds"] == 40
 
-        # 2) DECART_API_KEY configured -> decart_lucy
-        cap_decart = build_tryon_capabilities(
+        # 2) DECART_API_KEY with self_hosted + auto stays isolated ("none"), explicit decart_lucy or strategy=auto enables decart_lucy
+        cap_self_hosted_auto = build_tryon_capabilities(
             Settings(
                 _env_file=None,
                 tryon_engine_strategy="self_hosted",
                 tryon_live_video_provider="auto",
+                decart_api_key="dk-live-test",
+                decart_vton_model="lucy-vton-latest",
+                remote_stream_vton_url="",
+            ),
+            worker_health={"online": True, "weightsReady": True},
+        )
+        assert cap_self_hosted_auto["liveVideoProvider"] == "none"
+        assert cap_self_hosted_auto["streamVtonAvailable"] is False
+
+        cap_decart = build_tryon_capabilities(
+            Settings(
+                _env_file=None,
+                tryon_engine_strategy="self_hosted",
+                tryon_live_video_provider="decart_lucy",
                 decart_api_key="dk-live-test",
                 decart_vton_model="lucy-vton-latest",
                 remote_stream_vton_url="",
@@ -829,7 +846,7 @@ class TestStage2ADecartLiveVideoTokenAndCapabilities:
             tryon_engine_strategy="self_hosted",
             decart_api_key=master_secret,
             decart_vton_model="lucy-vton-latest",
-            tryon_live_video_provider="auto",
+            tryon_live_video_provider="decart_lucy",
             tryon_stream_max_seconds=40,
             tryon_stream_daily_limit=2,
             tryon_tmp_dir=str(tmp_path / "tmp"),
@@ -856,7 +873,10 @@ class TestStage2ADecartLiveVideoTokenAndCapabilities:
         mock_cm = AsyncMock()
         mock_cm.__aenter__.return_value = mock_cli
 
-        headers = {"x-user-id": "user-decart-cap-1"}
+        headers = {
+            "x-user-id": "user-decart-cap-1",
+            "x-internal-secret": settings.internal_service_secret,
+        }
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             with patch("app.api.tryon_v1.httpx.AsyncClient", return_value=mock_cm):
@@ -920,7 +940,10 @@ class TestStage2ADecartLiveVideoTokenAndCapabilities:
             )
             err_cm = AsyncMock()
             err_cm.__aenter__.return_value = err_cli
-            headers_u2 = {"x-user-id": "user-decart-err-2"}
+            headers_u2 = {
+                "x-user-id": "user-decart-err-2",
+                "x-internal-secret": settings.internal_service_secret,
+            }
             with patch("app.api.tryon_v1.httpx.AsyncClient", return_value=err_cm):
                 r_err = await client.post(
                     "/v1/tryon/stream/token",

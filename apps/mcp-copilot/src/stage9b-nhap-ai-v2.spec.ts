@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BiGmroiBand,
@@ -13,6 +12,7 @@ import {
   Role,
 } from '@atelier/contracts';
 import { loadConfig } from './config.js';
+import { computeTryOnVelocityMultiplier, resolveNhapAiV2Line } from './nhap-ai-v2.js';
 import { createMcpCopilotServer, type McpCopilotApp } from './server.js';
 
 function makeUnsignedTestJwt(payload: Record<string, unknown>): string {
@@ -37,8 +37,8 @@ function collectKeyPaths(value: unknown, prefix = ''): string[] {
 
 describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARANCE_ODD_SIZE & Layer-5 Isolation', () => {
   const testDataDir = resolve(
-    process.cwd(),
-    '../../.project-data/tmp',
+    import.meta.dirname,
+    '../../../.project-data/tmp',
     `stage9b-mcp-spec-${randomUUID().slice(0, 8)}`,
   );
   const internalSecret = 'stage9b-test-internal-secret';
@@ -65,6 +65,9 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
   const SKU_CLEARANCE_ID = '46f73860-17cd-4361-87f1-41a47c66aa9f';
   const SKU_TIGHT_MARGIN_CODE = 'AT-TIGHT-C1-XS';
   const SKU_TIGHT_MARGIN_ID = '36f73860-17cd-4361-87f1-41a47c66aa90';
+  const SKU_MODEL_STYLING_CODE = 'AT-MSTYLE-C1-M';
+  const SKU_MODEL_STYLING_ID = '26f73860-17cd-4361-87f1-41a47c66aa91';
+  const PROD_MODEL_STYLING_ID = 'prod-model-styling-06';
 
   const recordedPoPayloads: Array<Record<string, unknown>> = [];
   const recordedClearancePayloads: Array<Record<string, unknown>> = [];
@@ -279,6 +282,48 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
         },
       ],
     },
+    {
+      skuId: SKU_MODEL_STYLING_ID,
+      skuCode: SKU_MODEL_STYLING_CODE,
+      productId: PROD_MODEL_STYLING_ID,
+      productName: 'Áo Sơ Mi Lụa Phối Đồ Người Mẫu',
+      sizeCode: 'M',
+      warehouseCode: 'WH_HN_CENTRAL',
+      availableQty: 2,
+      inTransitQty: 0,
+      openPoQty: 0,
+      avgDailySales: 1.5,
+      sigmaDailyDemand: 0.4,
+      ropUnits: 10,
+      doiDays: 1.3,
+      strPct: 74.0,
+      leadTimeDays: 5,
+      zScore: 1.65,
+      gmroi: 3.0,
+      gmroiBand: BiGmroiBand.EXCELLENT,
+      capitalPriority: true,
+      weightedAvgCostVnd: 580_000,
+      lastGrnUnitCostVnd: 590_000,
+      tryonCount7d: 4,
+      tryonToCartRatePct: 25.0,
+      tryonToOrderRatePct: 10.0,
+      unmetDemandCount: 1,
+      suppliers: [
+        {
+          supplierId: SUP_A_ID,
+          supplierCode: 'SUP-A-SILK',
+          supplierName: 'Xưởng Lụa & Linen Bảo Lộc (SLA A)',
+          slaTier: 'A',
+          onTimeInFullPct: 98.5,
+          leadTimeDays: 5,
+          moq: 15,
+          isPreferred: true,
+          apBalanceDueVnd: 45_000_000,
+          apCreditLimitVnd: 500_000_000,
+          priceTiers: [{ minQty: 15, maxQty: 150, unitCostVnd: 550_000 }],
+        },
+      ],
+    },
   ];
 
   const inventoryHealthFixtureItems = [
@@ -434,6 +479,20 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
                   tryonVelocityMultiplier: 1.48,
                   unmetDemandCount: 4,
                 },
+                {
+                  productId: PROD_MODEL_STYLING_ID,
+                  skuId: SKU_MODEL_STYLING_ID,
+                  skuCode: SKU_MODEL_STYLING_CODE,
+                  size: 'M',
+                  tryOnSessions: 22,
+                  tryonCount7d: 22,
+                  modelStylingDemandCount: 18,
+                  addToCartCount: 8,
+                  purchaseCount: 3,
+                  tryOnToCartRatePct: 36.36,
+                  tryonToOrderRatePct: 13.64,
+                  unmetDemandCount: 1,
+                },
               ],
             },
           }),
@@ -444,7 +503,11 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       if (req.method === 'GET' && url.pathname === '/api/v1/admin/products') {
         const variant = (colorName: string, code: string) => ({
           colorName,
-          skus: ['S', 'M'].map((sizeCode) => ({ id: `${code}-${sizeCode}`, skuCode: `${code}-${sizeCode}`, sizeCode })),
+          skus: ['S', 'M'].map((sizeCode) => ({
+            id: `${code}-${sizeCode}`,
+            skuCode: `${code}-${sizeCode}`,
+            sizeCode,
+          })),
         });
         res.statusCode = 200;
         res.end(
@@ -452,9 +515,18 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
             success: true,
             data: {
               items: [
-                { name: 'Quần Culottes Linen Hữu Cơ', variants: [variant('Be Cát', 'AT-QUCULI-C1')] },
-                { name: 'Áo Khoác Tweed', variants: [variant('Ngà', 'AT-TWEED-C1'), variant('Cacao', 'AT-TWEED-C2')] },
-                { name: 'Áo Khoác Tweed Nút Đồng', variants: [variant('Kem', 'AT-TWNUT-C1')] },
+                {
+                  name: 'Quần Culottes Linen Hữu Cơ',
+                  variants: [variant('Be Cát', 'AT-QUCULI-C1')],
+                },
+                {
+                  name: 'Áo Khoác Tweed',
+                  variants: [variant('Ngà', 'AT-TWEED-C1'), variant('Cacao', 'AT-TWEED-C2')],
+                },
+                {
+                  name: 'Áo Khoác Tweed Nút Đồng',
+                  variants: [variant('Kem', 'AT-TWNUT-C1')],
+                },
               ],
             },
           }),
@@ -536,6 +608,7 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
         ragDataDirRoot: testDataDir,
         ragDbName: 'rag_vector_db_stage9b_test',
         ollamaOfflineMode: true,
+        allowUnsignedTestJwt: true,
         internalServiceSecret: internalSecret,
         piiEncryptionSecret: 'stage9b-aes256gcm-test-key',
         piiRetentionIntervalMs: 0,
@@ -567,7 +640,11 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
     roles: Role[],
     context?: Record<string, unknown>,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
-    const token = makeUnsignedTestJwt({ sub: `user-${roles[0]}`, roles });
+    const token = makeUnsignedTestJwt({
+      sub: `user-${roles[0]}`,
+      roles,
+      mfaVerified: true,
+    });
     const res = await fetch(`${mcpBaseUrl}/v1/copilot/chat`, {
       method: 'POST',
       headers: {
@@ -651,7 +728,7 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       const forbiddenPattern = new RegExp('850_' + '000|850' + '000');
       expect(forbiddenPattern.test(serialized)).toBe(false);
 
-      const srcDir = dirname(fileURLToPath(import.meta.url));
+      const srcDir = import.meta.dirname;
       const srcFiles = readdirSync(srcDir)
         .filter((f) => f.endsWith('.ts'))
         .map((f) => join(srcDir, f));
@@ -670,13 +747,14 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       for (const message of [
         'Tạo đơn nhập hàng nháp: 12 Quần Culottes Linen Hữu Cơ size M, đơn giá 500000 đồng',
         'Tạo đơn nhập hàng nháp: 7 áo khoác tweed nút đồng size S, giá 1tr2',
-        // In the catalogue, but never in stock
         'Tạo đơn nhập hàng nháp: 9 cái mã AT-QUCULI-C1-S, giá 520k',
       ]) {
         const { status } = await postAdminChat(message, [Role.SUPER_ADMIN]);
         expect(status).toBe(200);
       }
-      const lines = recordedPoPayloads.map((p) => (p.items as Array<Record<string, unknown>>)[0]);
+      const lines = recordedPoPayloads.map(
+        (p) => (p.items as Array<Record<string, unknown>>)[0],
+      );
       expect(lines).toEqual([
         {
           skuId: 'AT-QUCULI-C1-M',
@@ -702,12 +780,18 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       ]);
 
       for (const [message, question] of [
-        ['Tạo đơn nhập hàng nháp: 10 quần culottes size M', 'Có phải bạn muốn nhập: Quần Culottes Linen Hữu Cơ'],
+        [
+          'Tạo đơn nhập hàng nháp: 10 quần culottes size M',
+          'Có phải bạn muốn nhập: Quần Culottes Linen Hữu Cơ',
+        ],
         ['Tạo đơn nhập hàng nháp', 'Mình chưa biết cần nhập sản phẩm nào'],
         ['Tạo đơn nhập hàng nháp: 10 Áo Khoác Tweed size M', 'Ngà, Cacao'],
         ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ', 'S, M'],
         ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ size S và M', 'ghi rõ một size'],
-        ['Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ và Áo Khoác Tweed size M', 'từng sản phẩm một'],
+        [
+          'Tạo đơn nhập hàng nháp: 10 Quần Culottes Linen Hữu Cơ và Áo Khoác Tweed size M',
+          'từng sản phẩm một',
+        ],
         ['Tạo đơn nhập hàng nháp: 10 cái mã AT-KHONGCO-C9-M', 'AT-KHONGCO-C9-M'],
       ] as const) {
         const { status, body } = await postAdminChat(message, [Role.SUPER_ADMIN]);
@@ -716,11 +800,14 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       }
       expect(recordedPoPayloads).toHaveLength(3);
 
-      // Below the supplier minimum: the reply says why the quantity was raised
-      const raised = await postAdminChat(`Tạo đơn nhập hàng nháp: 5 cái mã ${SKU_MOQ_CODE}`, [Role.SUPER_ADMIN]);
-      expect(JSON.stringify(raised.body)).toContain('yêu cầu 5 sp nhưng NCC nhận tối thiểu 20 sp');
+      const raised = await postAdminChat(
+        `Tạo đơn nhập hàng nháp: 5 cái mã ${SKU_MOQ_CODE}`,
+        [Role.SUPER_ADMIN],
+      );
+      expect(JSON.stringify(raised.body)).toContain(
+        'yêu cầu 5 sp nhưng NCC nhận tối thiểu 20 sp',
+      );
 
-      // The 1-click queue prompt: each code keeps its own suggested quantity
       await postAdminChat(
         `Tổng hợp toàn bộ hàng chờ tín hiệu thử đồ cao / tồn kho thấp và lập phiếu nhập hàng NHAP_AI: NHAP_AI-AOBLLI-M (${SKU_MOQ_CODE} · Kem Size M: 54 lượt thử / tồn 2 -> đề xuất +35); NHAP_AI-SOMILU-M (${SKU_WAC_CODE} · Be Size M: 30 lượt thử / tồn 3 -> đề xuất +25).`,
         [Role.SUPER_ADMIN],
@@ -730,13 +817,15 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
         { skuCode: SKU_WAC_CODE, orderedQty: 25 },
       ]);
 
-      // The 1-click prompt that names no product uses the real try-on signals
       const fromSignals = await postAdminChat(
         'Kiểm tra các sản phẩm đang được thử đồ AI nhiều trong tuần qua mà tồn kho thấp và lập nháp đơn nhập hàng',
         [Role.SUPER_ADMIN],
       );
       expect(fromSignals.status).toBe(200);
-      expect(recordedPoPayloads.at(-1)?.items).toMatchObject([{ skuCode: SKU_MOQ_CODE }]);
+      expect(recordedPoPayloads.at(-1)?.items).toMatchObject([
+        { skuCode: SKU_MOQ_CODE },
+        { skuCode: SKU_MODEL_STYLING_CODE },
+      ]);
     },
     90_000,
   );
@@ -806,6 +895,7 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       const adminToken = makeUnsignedTestJwt({
         sub: 'admin-stage9b-422',
         roles: [Role.SUPER_ADMIN],
+        mfaVerified: true,
       });
       const createSessRes = await fetch(`${mcpBaseUrl}/internal/copilot/sessions`, {
         method: 'POST',
@@ -1006,6 +1096,254 @@ describe('Stage 9B (P2) DoD #2 — NHAP_AI v2 Quantitative Replenishment, CLEARA
       expect(clrOpCand?.gmroiBand).toBe(BiGmroiBand.LOW);
       expect(clrOpCand?.strPct).toBe(18.5);
       expect(clrOpCand?.minMarginGuardPct).toBe(15);
+    },
+    90_000,
+  );
+
+  it(
+    'DoD #4: NHAP_AI v2 incorporates modelStylingDemandCount (MODEL_COMBO_RENDERED / MODEL_STYLING_SAVED / MODEL_STYLING_PERSONAL_TRYON) into replenishment priority & rationale while keeping transactionalDbConnections === 0',
+    async () => {
+      // 1) Pure comparison: same SKU with vs without modelStylingDemandCount -> strictly higher multiplier & qty
+      const multWithout = computeTryOnVelocityMultiplier({
+        tryonCount7d: 4,
+        modelStylingDemandCount: 0,
+        tryonToCartRatePct: 25.0,
+        tryonToOrderRatePct: 10.0,
+        unmetDemandCount: 1,
+      });
+      const multWith = computeTryOnVelocityMultiplier({
+        tryonCount7d: 4,
+        modelStylingDemandCount: 18,
+        tryonToCartRatePct: 25.0,
+        tryonToOrderRatePct: 10.0,
+        unmetDemandCount: 1,
+      });
+      expect(multWith).toBeGreaterThan(multWithout);
+      expect(multWith).toBeLessThanOrEqual(1.8);
+
+      const msFixture = nhapAiFixtureItems.find((item) => item.skuCode === SKU_MODEL_STYLING_CODE)!;
+      const baseLine = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        tryonSignal: {
+          tryonCount7d: 4,
+          modelStylingDemandCount: 0,
+          tryonToCartRatePct: 25.0,
+          tryonToOrderRatePct: 10.0,
+          unmetDemandCount: 1,
+        },
+        canSeeCost: true,
+      });
+      const boostedLine = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        tryonSignal: {
+          tryonCount7d: 22,
+          modelStylingDemandCount: 18,
+          tryonToCartRatePct: 36.36,
+          tryonToOrderRatePct: 13.64,
+          unmetDemandCount: 1,
+        },
+        canSeeCost: true,
+      });
+
+      expect(boostedLine.recommendation.modelStylingDemandCount).toBe(18);
+      expect(boostedLine.recommendation.tryonDemandCount).toBeGreaterThan(
+        baseLine.recommendation.tryonDemandCount,
+      );
+      expect(boostedLine.recommendation.tryonVelocityMultiplier).toBeGreaterThan(
+        baseLine.recommendation.tryonVelocityMultiplier,
+      );
+      expect(boostedLine.orderedQty).toBeGreaterThan(baseLine.orderedQty);
+      expect(boostedLine.recommendation.rationaleVi).toContain(
+        'Nhu cầu cao từ Phối đồ trên Người mẫu & Thử đồ AI',
+      );
+      expect(baseLine.recommendation.rationaleVi).not.toContain('Phối đồ trên Người mẫu');
+
+      // 2) End-to-end HTTP NHAP_AI v2 PO draft via BFF -> surfaces modelStylingDemandCount & rationale
+      const { status, body } = await postAdminChat(
+        `Lập nháp NHAP_AI v2 cho SKU ${SKU_MODEL_STYLING_CODE}`,
+        [Role.SUPER_ADMIN],
+      );
+      expect(status).toBe(200);
+      const data = body.data as Record<string, unknown>;
+      const cards = data.actionCards as Array<Record<string, unknown>>;
+      const poCard = cards.find((c) => c.type === CopilotActionCardType.PO_DRAFT_CREATED);
+      expect(poCard).toBeDefined();
+      const payload = poCard?.payload as Record<string, unknown>;
+      const items = payload.items as Array<Record<string, unknown>>;
+      expect(items[0]?.skuCode).toBe(SKU_MODEL_STYLING_CODE);
+      expect(items[0]?.modelStylingDemandCount).toBe(18);
+      expect(Number(items[0]?.tryonDemandCount)).toBeGreaterThanOrEqual(22);
+      expect(Number(items[0]?.recommendedOrderQty)).toBeGreaterThan(baseLine.orderedQty);
+      expect(String(payload.rationale ?? '')).toContain(
+        'Nhu cầu cao từ Phối đồ trên Người mẫu & Thử đồ AI',
+      );
+
+      // 3) getTryOnDemandAnalytics (get_tryon_demand_signals) exposes modelStylingDemandCount cleanly
+      const adminToken = makeUnsignedTestJwt({
+        sub: 'admin-stage5-ms',
+        roles: [Role.SUPER_ADMIN],
+      });
+      const demandAnalytics = await app.harness.jwtContext.run(
+        {
+          userId: 'admin-stage5-ms',
+          roles: [Role.SUPER_ADMIN],
+          bearerToken: adminToken,
+          correlationId: 'corr-stage5-model-styling',
+        },
+        () => app.executors.getTryOnDemandAnalytics({ periodDays: 14, limit: 10 }, [Role.SUPER_ADMIN]),
+      );
+      const msEntry = demandAnalytics.signals.find((s) => s.skuCode === SKU_MODEL_STYLING_CODE);
+      expect(msEntry).toBeDefined();
+      expect(msEntry?.modelStylingDemandCount).toBe(18);
+      expect(msEntry?.tryonDemandCount).toBeGreaterThanOrEqual(22);
+      expect(msEntry?.stockoutRisk).toBe('HIGH');
+
+      // 4) Hard System Invariant: transactionalDbConnections === 0 MUST remain 0
+      const healthRes = await fetch(`${mcpBaseUrl}/health`);
+      const healthJson = (await healthRes.json()) as {
+        transactionalDbConnections?: number;
+        metadata?: { transactionalDbConnections?: number };
+      };
+      expect(healthRes.status).toBe(200);
+      expect(
+        healthJson.transactionalDbConnections ?? healthJson.metadata?.transactionalDbConnections,
+      ).toBe(0);
+    },
+    90_000,
+  );
+
+  it(
+    'DoD #5: NHAP_AI v2 folds Chatbot unmet demand & Aging >60d cover dampening into optimal qty, emits valid HITL+2FA approveEndpoint, and enforces ZERO hardcoded 850k or stock-levels?limit=200 truncation',
+    async () => {
+      const msFixture = nhapAiFixtureItems.find((item) => item.skuCode === SKU_MODEL_STYLING_CODE)!;
+
+      // 1) Chatbot unmet demand signal increases velocity & recommended qty and appears in Vietnamese rationale
+      const withoutChatbot = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        tryonSignal: {
+          tryonCount7d: 4,
+          unmetDemandCount: 1,
+          chatbotDemandCount: 0,
+        },
+        canSeeCost: true,
+      });
+      const withChatbot = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        tryonSignal: {
+          tryonCount7d: 4,
+          unmetDemandCount: 1,
+          chatbotDemandCount: 9,
+        },
+        canSeeCost: true,
+      });
+      expect(withChatbot.recommendation.unmetDemandCount).toBe(10);
+      expect(withChatbot.orderedQty).toBeGreaterThan(withoutChatbot.orderedQty);
+      expect(withChatbot.recommendation.rationaleVi).toContain('cầu Chatbot 9');
+
+      // 2) Aging >60d + low STR (<30%) dampens targetCoverDemand (preventing overstock on slow-moving inventory) while respecting MOQ
+      const freshAgingLine = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          strPct: 22.0,
+          aging61PlusQty: 0,
+          aging90PlusQty: 0,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        canSeeCost: true,
+      });
+      const heavyAgingLine = resolveNhapAiV2Line({
+        skuId: SKU_MODEL_STYLING_ID,
+        skuCode: SKU_MODEL_STYLING_CODE,
+        productName: msFixture.productName,
+        warehouseCode: 'WH_HN_CENTRAL',
+        nhapAiRow: {
+          ...msFixture,
+          strPct: 22.0,
+          aging61PlusQty: 12,
+          aging90PlusQty: 5,
+          suppliers: msFixture.suppliers.map((s) => ({
+            ...s,
+            slaTier: s.slaTier as 'A' | 'B' | 'C' | 'D',
+          })),
+        },
+        canSeeCost: true,
+      });
+      expect(heavyAgingLine.targetCoverDemand).toBeLessThan(freshAgingLine.targetCoverDemand);
+      expect(heavyAgingLine.orderedQty).toBeLessThan(freshAgingLine.orderedQty);
+      expect(heavyAgingLine.orderedQty).toBeGreaterThanOrEqual(15); // MOQ respected
+      expect(heavyAgingLine.recommendation.rationaleVi).toContain('tồn >60d: 12 sp');
+
+      // 3) Static source guard: ZERO hardcoded 850k cost & ZERO stock-levels?limit=200 truncation
+      const nhapSrc = readFileSync(resolve(import.meta.dirname, 'nhap-ai-v2.ts'), 'utf8');
+      const toolsSrc = readFileSync(resolve(import.meta.dirname, 'tools.ts'), 'utf8');
+      const forbiddenCostRegex = new RegExp('850_' + '000|850' + '000|850\\.' + '000');
+      expect(forbiddenCostRegex.test(nhapSrc)).toBe(false);
+      expect(forbiddenCostRegex.test(toolsSrc)).toBe(false);
+      expect(toolsSrc.includes('stock-levels?limit=200')).toBe(false);
+
+      // 4) Action card emits valid approveEndpoint for HITL + 2FA session & audit logging
+      const { status, body } = await postAdminChat(
+        `Lập nháp NHAP_AI v2 cho SKU ${SKU_MOQ_CODE}`,
+        [Role.SUPER_ADMIN],
+      );
+      expect(status).toBe(200);
+      const cards = (body.data as Record<string, unknown>).actionCards as Array<
+        Record<string, unknown>
+      >;
+      const poCard = cards.find((c) => c.type === CopilotActionCardType.PO_DRAFT_CREATED);
+      expect(poCard).toBeDefined();
+      expect(String(poCard?.approveEndpoint ?? '')).toMatch(
+        /^\/api\/v1\/admin\/procurement\/purchase-orders\/[^/]+\/submit$/,
+      );
+      expect(poCard?.status).toBe('NHAP_AI');
+      expect(poCard?.requiresHumanApproval).toBe(true);
     },
     90_000,
   );

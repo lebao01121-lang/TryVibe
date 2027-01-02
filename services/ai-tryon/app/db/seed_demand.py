@@ -43,10 +43,10 @@ GROUP_A_SKU_CODE = "AT-AOBLLI-C1-XL"
 GROUP_A_SIZE_CODE = "XL"
 
 # Group B — High Try-On, Low Conversion (healthy stock -> UX/fit optimization insight)
-GROUP_B_SLUG = "dam-du-tiec-lua-satin-co-do"
+GROUP_B_SLUG = "ao-so-mi-nam-oxford-tay-dai"
 GROUP_B_PRODUCT_ID = catalog_deterministic_uuid(f"product:{GROUP_B_SLUG}")
 GROUP_B_SKU_ID = catalog_deterministic_uuid(f"sku:{GROUP_B_SLUG}:0:M")
-GROUP_B_SKU_CODE = "AT-DADUTI-C1-M"
+GROUP_B_SKU_CODE = "AT-AOSOMI-C1-M"
 GROUP_B_SIZE_CODE = "M"
 
 SEEDED_DEMAND_TARGETS: dict[str, dict[str, Any]] = {

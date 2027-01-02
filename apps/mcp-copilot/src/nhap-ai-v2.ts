@@ -2,6 +2,7 @@ import {
   BiGmroiBand,
   ErrorCode,
   NhapAiV2PricingSource,
+  asStr,
   classifyGmroiBand,
   type ClearanceOddSizeCandidate,
   type NhapAiV2AppliedMoqTier,
@@ -67,10 +68,14 @@ export interface NhapAiV2SkuInputRow {
   lastGrnUnitCostVnd?: number | null;
   retailPriceVnd?: number;
   tryonCount7d?: number;
+  modelStylingDemandCount?: number;
   tryonToCartRatePct?: number;
   tryonToOrderRatePct?: number;
   tryonVelocityMultiplier?: number;
   unmetDemandCount?: number;
+  chatbotDemandCount?: number;
+  aging61PlusQty?: number;
+  aging90PlusQty?: number;
   apBalanceDueVnd?: number;
   apCreditLimitVnd?: number;
   suppliers: NhapAiV2SupplierOptionInput[];
@@ -106,10 +111,6 @@ function asNum(value: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function asStr(value: unknown, fallback = ''): string {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : fallback;
-}
-
 function normalizeSlaTier(raw: unknown): 'A' | 'B' | 'C' | 'D' | undefined {
   const s = asStr(raw).toUpperCase();
   if (s === 'A' || s === 'B' || s === 'C' || s === 'D') return s;
@@ -143,32 +144,41 @@ export function inferSizeCodeFromSku(skuCode: string): string {
 
 export function computeTryOnVelocityMultiplier(params: {
   tryonCount7d: number;
+  modelStylingDemandCount?: number;
   tryonToCartRatePct?: number;
   tryonToOrderRatePct?: number;
   liveVideoSnapshots?: number;
   unmetDemandCount?: number;
 }): number {
   const safeTryon7d = Math.max(0, Math.floor(params.tryonCount7d || 0));
+  const safeModelStyling = Math.max(0, Math.floor(params.modelStylingDemandCount ?? 0));
   const safeAtcPct = Math.max(0, Math.min(100, Number(params.tryonToCartRatePct ?? 0) || 0));
   const safeOrderPct = Math.max(0, Math.min(100, Number(params.tryonToOrderRatePct ?? 0) || 0));
   const safeSnapshots = Math.max(0, Math.floor(params.liveVideoSnapshots ?? 0));
   const safeUnmet = Math.max(0, Math.floor(params.unmetDemandCount ?? 0));
 
-  const rawVolumeBoost = Math.min(0.35, 0.085 * Math.log1p(safeTryon7d + safeSnapshots));
+  const effectiveTryonVolume = safeTryon7d + safeSnapshots + safeModelStyling;
+  const rawVolumeBoost = Math.min(0.35, 0.085 * Math.log1p(effectiveTryonVolume));
   const volumeBoost =
-    safeAtcPct >= 10 || safeOrderPct > 0 || safeSnapshots >= 2
+    safeAtcPct >= 10 || safeOrderPct > 0 || safeSnapshots >= 2 || safeModelStyling >= 2
       ? rawVolumeBoost
-      : safeTryon7d > 0
+      : effectiveTryonVolume > 0
         ? rawVolumeBoost * 0.35
         : 0;
 
   const conversionBoost =
-    safeTryon7d > 0 || safeSnapshots > 0
+    effectiveTryonVolume > 0
       ? Math.min(0.3, (safeAtcPct / 100) * 0.22 + (safeOrderPct / 100) * 0.35)
       : 0;
 
+  const modelStylingIntentBoost =
+    safeModelStyling > 0 ? Math.min(0.15, 0.045 * Math.log1p(safeModelStyling)) : 0;
+
   const unmetBoost = Math.min(0.25, 0.065 * Math.log1p(safeUnmet));
-  const bounded = Math.max(1.0, Math.min(1.8, 1.0 + volumeBoost + conversionBoost + unmetBoost));
+  const bounded = Math.max(
+    1.0,
+    Math.min(1.8, 1.0 + volumeBoost + conversionBoost + modelStylingIntentBoost + unmetBoost),
+  );
   return Number(bounded.toFixed(3));
 }
 
@@ -317,6 +327,24 @@ export function parseNhapAiInputsResponse(raw: unknown): NhapAiV2SkuInputRow[] {
     const avgDailySales = Math.max(0, asNum(row.avgDailySales ?? row.avg_daily_sales) ?? 0);
     const availableQty = Math.max(0, Math.floor(asNum(row.availableQty ?? row.available_qty) ?? 0));
     const doiRaw = asNum(row.doiDays ?? row.doi_days);
+    const agingQtyObj =
+      row.agingQty && typeof row.agingQty === 'object'
+        ? (row.agingQty as Record<string, unknown>)
+        : row.aging_qty && typeof row.aging_qty === 'object'
+          ? (row.aging_qty as Record<string, unknown>)
+          : null;
+    const parsedAging61To90 = asNum(
+      agingQtyObj?.days61To90 ?? row.aging61To90Qty ?? row.aging_61_90_qty,
+    );
+    const parsedAging90Plus = asNum(
+      agingQtyObj?.days90Plus ?? row.aging90PlusQty ?? row.aging_90_plus_qty,
+    );
+    const parsedAging61Plus =
+      asNum(row.aging61PlusQty ?? row.aging_61_plus_qty) ??
+      (parsedAging61To90 !== undefined || parsedAging90Plus !== undefined
+        ? Math.max(0, Math.floor(parsedAging61To90 ?? 0)) +
+          Math.max(0, Math.floor(parsedAging90Plus ?? 0))
+        : undefined);
 
     parsed.push({
       skuId: skuId || skuCode,
@@ -358,10 +386,23 @@ export function parseNhapAiInputsResponse(raw: unknown): NhapAiV2SkuInputRow[] {
         asNum(row.lastGrnUnitCostVnd ?? row.last_grn_unit_cost_vnd) ?? null,
       retailPriceVnd: asNum(row.retailPriceVnd ?? row.retail_price_vnd ?? row.salePriceVnd ?? row.basePriceVnd),
       tryonCount7d: asNum(row.tryonCount7d ?? row.tryon_count_7d),
+      modelStylingDemandCount: asNum(
+        row.modelStylingDemandCount ?? row.model_styling_demand_count,
+      ),
       tryonToCartRatePct: asNum(row.tryonToCartRatePct ?? row.tryon_to_cart_rate_pct),
       tryonToOrderRatePct: asNum(row.tryonToOrderRatePct ?? row.tryon_to_order_rate_pct),
       tryonVelocityMultiplier: asNum(row.tryonVelocityMultiplier ?? row.tryon_velocity_multiplier),
       unmetDemandCount: asNum(row.unmetDemandCount ?? row.unmet_demand_count),
+      chatbotDemandCount: asNum(
+        row.chatbotDemandCount ??
+          row.chatbot_demand_count ??
+          row.chatUnmetDemandCount ??
+          row.chat_unmet_demand_count,
+      ),
+      aging61PlusQty:
+        parsedAging61Plus !== undefined ? Math.max(0, Math.floor(parsedAging61Plus)) : undefined,
+      aging90PlusQty:
+        parsedAging90Plus !== undefined ? Math.max(0, Math.floor(parsedAging90Plus)) : undefined,
       apBalanceDueVnd: asNum(row.apBalanceDueVnd ?? row.ap_balance_due_vnd),
       apCreditLimitVnd: asNum(row.apCreditLimitVnd ?? row.ap_credit_limit_vnd),
       suppliers,
@@ -436,17 +477,25 @@ export interface ResolveNhapAiV2LineParams {
   stockFallbackRow?: Record<string, unknown>;
   tryonSignal?: {
     tryonCount7d?: number;
+    modelStylingDemandCount?: number;
+    tryonDemandCount?: number;
     tryonToCartRatePct?: number;
     tryonToOrderRatePct?: number;
     tryonVelocityMultiplier?: number;
     unmetDemandCount?: number;
+    chatbotDemandCount?: number;
   };
   canSeeCost: boolean;
   targetCoverDays?: number;
 }
 
+export type NhapAiV2ResolvedItemRecommendation = NhapAiV2ItemRecommendation & {
+  modelStylingDemandCount: number;
+  tryonDemandCount: number;
+};
+
 export interface ResolvedNhapAiV2LineResult {
-  recommendation: NhapAiV2ItemRecommendation;
+  recommendation: NhapAiV2ResolvedItemRecommendation;
   orderedQty: number;
   resolvedUnitCostVnd: number | null;
   missingCost: boolean;
@@ -518,9 +567,24 @@ export function resolveNhapAiV2Line(
         : null;
   const strPct = Math.max(0, Math.min(100, row?.strPct ?? 0));
 
-  const tryonCount7d = Math.max(
+  const rawTryonCount7d = Math.max(
     0,
     Math.floor(params.tryonSignal?.tryonCount7d ?? row?.tryonCount7d ?? 0),
+  );
+  const modelStylingDemandCount = Math.max(
+    0,
+    Math.floor(
+      params.tryonSignal?.modelStylingDemandCount ??
+        row?.modelStylingDemandCount ??
+        0,
+    ),
+  );
+  const tryonCount7d = Math.max(rawTryonCount7d, modelStylingDemandCount);
+  const tryonDemandCount = Math.max(
+    tryonCount7d,
+    params.tryonSignal?.tryonDemandCount !== undefined
+      ? Math.floor(params.tryonSignal.tryonDemandCount)
+      : rawTryonCount7d + modelStylingDemandCount,
   );
   const tryonToCartRatePct = Math.max(
     0,
@@ -530,24 +594,44 @@ export function resolveNhapAiV2Line(
     0,
     Math.min(100, params.tryonSignal?.tryonToOrderRatePct ?? row?.tryonToOrderRatePct ?? 0),
   );
-  const unmetDemandCount = Math.max(
+  const rawUnmetDemandCount = Math.max(
     0,
     Math.floor(params.tryonSignal?.unmetDemandCount ?? row?.unmetDemandCount ?? 0),
   );
+  const chatbotDemandCount = Math.max(
+    0,
+    Math.floor(params.tryonSignal?.chatbotDemandCount ?? row?.chatbotDemandCount ?? 0),
+  );
+  const unmetDemandCount = rawUnmetDemandCount + chatbotDemandCount;
+  const aging90PlusQty = Math.max(0, Math.floor(row?.aging90PlusQty ?? 0));
+  const aging61PlusQty = Math.max(
+    aging90PlusQty,
+    Math.floor(row?.aging61PlusQty ?? aging90PlusQty),
+  );
 
+  const computedMult = computeTryOnVelocityMultiplier({
+    tryonCount7d: rawTryonCount7d,
+    modelStylingDemandCount,
+    tryonToCartRatePct,
+    tryonToOrderRatePct,
+    unmetDemandCount,
+  });
+  const providedMult =
+    params.tryonSignal?.tryonVelocityMultiplier ?? row?.tryonVelocityMultiplier;
   const rawMult =
-    params.tryonSignal?.tryonVelocityMultiplier ??
-    row?.tryonVelocityMultiplier ??
-    computeTryOnVelocityMultiplier({
-      tryonCount7d,
-      tryonToCartRatePct,
-      tryonToOrderRatePct,
-      unmetDemandCount,
-    });
+    modelStylingDemandCount > 0 || chatbotDemandCount > 0
+      ? providedMult !== undefined
+        ? Math.max(providedMult, computedMult)
+        : computedMult
+      : providedMult ?? computedMult;
   const tryonVelocityMultiplier = Number(Math.max(1.0, Math.min(1.8, rawMult)).toFixed(3));
 
   const targetCoverDays = Math.max(1, Math.floor(params.targetCoverDays ?? DEFAULT_TARGET_COVER_DAYS));
-  const targetCoverDemand = Number((avgDailySales * targetCoverDays).toFixed(2));
+  const agingCoverDampener =
+    aging61PlusQty > 0 && strPct < 30 ? (aging90PlusQty > 0 ? 0.65 : 0.8) : 1.0;
+  const targetCoverDemand = Number(
+    (avgDailySales * targetCoverDays * agingCoverDampener).toFixed(2),
+  );
   const netSupply = availableQty + inTransitQty + openPoQty;
   const baseNeed = Number((ropUnits + targetCoverDemand - netSupply).toFixed(2));
 
@@ -561,10 +645,10 @@ export function resolveNhapAiV2Line(
     quantitativeQty = Math.max(moq, Math.ceil(unmetDemandCount * tryonVelocityMultiplier));
   } else if (params.explicitQuantity !== undefined && params.explicitQuantity > 0) {
     quantitativeQty = Math.max(moq, Math.floor(params.explicitQuantity));
-  } else if (availableQty <= ropUnits || tryonCount7d >= 5) {
+  } else if (availableQty <= ropUnits || tryonDemandCount >= 5 || modelStylingDemandCount >= 3) {
     quantitativeQty = Math.max(
       moq,
-      Math.ceil(Math.max(1, tryonCount7d * 0.6) * tryonVelocityMultiplier),
+      Math.ceil(Math.max(1, tryonDemandCount * 0.6) * tryonVelocityMultiplier),
     );
   } else {
     quantitativeQty = Math.max(moq, 1);
@@ -670,6 +754,16 @@ export function resolveNhapAiV2Line(
   const apClause = apBudgetChecked
     ? 'kiểm tra công nợ AP: Đạt (apBudgetChecked=true)'
     : 'cảnh báo hạn mức công nợ AP vượt ngưỡng — cần Kế toán/Admin duyệt 2FA (apBudgetChecked=false)';
+  const modelStylingClause =
+    modelStylingDemandCount > 0
+      ? `, Nhu cầu cao từ Phối đồ trên Người mẫu & Thử đồ AI (Phối đồ mẫu: ${modelStylingDemandCount} lượt)`
+      : '';
+  const chatbotDemandClause =
+    chatbotDemandCount > 0 ? `, cầu Chatbot ${chatbotDemandCount}` : '';
+  const agingClause =
+    aging61PlusQty > 0
+      ? `, tồn >60d: ${aging61PlusQty} sp${agingCoverDampener < 1 ? ` (giảm hệ số phủ ${(agingCoverDampener * 100).toFixed(0)}%)` : ''}`
+      : '';
 
   const raisedToMoqClause =
     !params.useQuantitativeQty && params.explicitQuantity && params.explicitQuantity < moq
@@ -678,10 +772,10 @@ export function resolveNhapAiV2Line(
 
   const rationaleVi =
     `[NHAP_AI v2] SKU ${params.skuCode}: ${raisedToMoqClause}Tồn ${availableQty} (đang về ${inTransitQty}, PO mở ${openPoQty}) vs ROP ${ropUnits} (${doiClause}), ` +
-    `STR ${strPct.toFixed(1)}%, ${gmroiClause}, Try-On 7 ngày: ${tryonCount7d} lượt (hệ số cầu ${tryonVelocityMultiplier}x${unmetDemandCount > 0 ? `, cầu chờ ${unmetDemandCount}` : ''}), ` +
+    `STR ${strPct.toFixed(1)}%${agingClause}, ${gmroiClause}, Try-On 7 ngày: ${tryonCount7d} lượt (hệ số cầu ${tryonVelocityMultiplier}x${unmetDemandCount > 0 ? `, cầu chờ ${unmetDemandCount}` : ''}${chatbotDemandClause}${modelStylingClause}), ` +
     `${slaClause}, ${moqTierClause}, nguồn giá: ${pricingSource}, ${apClause}. Đề xuất nhập ${orderedQty} sp khóa NHAP_AI chờ phê duyệt + 2FA.`;
 
-  const recommendation: NhapAiV2ItemRecommendation = {
+  const recommendation: NhapAiV2ResolvedItemRecommendation = {
     skuId: row?.skuId ?? params.skuId ?? params.skuCode,
     skuCode: params.skuCode,
     productId: row?.productId,
@@ -719,6 +813,8 @@ export function resolveNhapAiV2Line(
     doiDays,
     strPct,
     tryonCount7d,
+    modelStylingDemandCount,
+    tryonDemandCount,
     tryonToCartRatePct,
     tryonToOrderRatePct,
     tryonVelocityMultiplier,
@@ -1009,7 +1105,7 @@ export function buildClearanceOddSizeCandidates(
 
 export function extractSkuCodesFromPrompt(message: string): string[] {
   const matches = message
-    // Part of a skuId such as "…-abcd-4361-87f1-…" looks like a SKU code
+    // Part of a skuId such as "...-abcd-4361-87f1-..." looks like a SKU code
     .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, ' ')
     .toUpperCase()
     .match(/\b[A-Z]{2,5}-[A-Z0-9]{2,12}(?:-[A-Z0-9]{1,8}){1,3}\b/g);

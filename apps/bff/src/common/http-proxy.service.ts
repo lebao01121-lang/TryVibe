@@ -43,6 +43,25 @@ export interface ProxyResponseResult<T = unknown> {
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 export const MAX_MEDIA_VIDEO_UPLOAD_BYTES = 26 * 1024 * 1024; // 25 MB video + multipart framing overhead
+export const PAYLOAD_TOO_LARGE_ERROR_CODE = 'PAYLOAD_TOO_LARGE';
+export const UPLOAD_STREAM_ABORTED_ERROR_CODE = 'UPLOAD_STREAM_ABORTED';
+
+export function isPayloadTooLargeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const rec = err as { code?: unknown; message?: unknown };
+  if (rec.code === PAYLOAD_TOO_LARGE_ERROR_CODE) {
+    return true;
+  }
+  if (typeof rec.message === 'string') {
+    return (
+      rec.message.includes(PAYLOAD_TOO_LARGE_ERROR_CODE) ||
+      /exceeds maximum limit/i.test(rec.message)
+    );
+  }
+  return false;
+}
 
 export async function collectRawRequestBody(
   req: Request,
@@ -52,18 +71,80 @@ export async function collectRawRequestBody(
   let total = 0;
 
   return new Promise<Buffer>((resolve, reject) => {
-    req.on('data', (chunk: Buffer | string) => {
+    let settled = false;
+
+    const cleanup = (): void => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+      req.removeListener('close', onClose);
+    };
+
+    const settleResolve = (buf: Buffer): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(buf);
+    };
+
+    const settleReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
-        req.pause();
-        reject(new Error(`Request payload exceeds maximum limit of ${maxBytes} bytes.`));
+        if (typeof req.pause === 'function') {
+          req.pause();
+        }
+        settleReject(
+          Object.assign(
+            new Error(`Request payload exceeds maximum limit of ${maxBytes} bytes.`),
+            { code: PAYLOAD_TOO_LARGE_ERROR_CODE },
+          ),
+        );
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    };
+
+    const onEnd = (): void => {
+      settleResolve(Buffer.concat(chunks));
+    };
+
+    const onError = (err: unknown): void => {
+      settleReject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const onAborted = (): void => {
+      settleReject(
+        Object.assign(new Error('Request stream was aborted before completion.'), {
+          code: UPLOAD_STREAM_ABORTED_ERROR_CODE,
+        }),
+      );
+    };
+
+    const onClose = (): void => {
+      if (!settled && !(req as { readableEnded?: boolean }).readableEnded) {
+        settleReject(
+          Object.assign(new Error('Request stream closed prematurely before completion.'), {
+            code: UPLOAD_STREAM_ABORTED_ERROR_CODE,
+          }),
+        );
+      }
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 
@@ -90,6 +171,8 @@ export class HttpProxyService {
       this.copyHeaderIfPresent(reqHeaders, headers, 'x-csrf-token', HTTP_HEADERS.CSRF_TOKEN);
       this.copyHeaderIfPresent(reqHeaders, headers, 'origin', 'Origin');
       this.copyHeaderIfPresent(reqHeaders, headers, 'referer', 'Referer');
+      this.copyHeaderIfPresent(reqHeaders, headers, 'x-forwarded-proto', 'X-Forwarded-Proto');
+      this.copyHeaderIfPresent(reqHeaders, headers, 'x-forwarded-host', 'X-Forwarded-Host');
       this.copyHeaderIfPresent(reqHeaders, headers, 'user-agent', 'User-Agent');
       this.copyHeaderIfPresent(
         reqHeaders,
@@ -102,6 +185,12 @@ export class HttpProxyService {
         headers,
         'x-guest-session-id',
         HTTP_HEADERS.GUEST_SESSION_ID,
+      );
+      this.copyHeaderIfPresent(
+        reqHeaders,
+        headers,
+        'x-client-platform',
+        HTTP_HEADERS.CLIENT_PLATFORM,
       );
 
       const clientIp = this.extractClientIp(options.req);
@@ -119,9 +208,11 @@ export class HttpProxyService {
     headers.delete('x-mfa-verified');
     headers.delete('x-supplier-id');
     headers.delete('x-internal-secret');
+    headers.delete('x-internal-service-secret');
     headers.delete('x-user-email');
     headers.delete('x-user-name');
     headers.delete('x-loyalty-tier');
+    headers.delete('x-verified-order-code');
 
     if (options.extraHeaders) {
       for (const [key, value] of Object.entries(options.extraHeaders)) {
@@ -404,11 +495,9 @@ export class HttpProxyService {
       return false;
     }
     let targetOrigin: string;
-    let pathname: string;
     try {
       const parsed = new URL(rawUrl);
       targetOrigin = parsed.origin;
-      pathname = parsed.pathname;
     } catch {
       return false;
     }
@@ -424,49 +513,26 @@ export class HttpProxyService {
       }
     };
 
-    const isPaymentPromo =
-      matchesBase(this.config.paymentPromoServiceUrl) ||
-      matchesBase(this.config.upstreams?.paymentPromoUrl);
-    if (isPaymentPromo) {
-      return (
-        pathname.startsWith('/internal/') ||
-        pathname.startsWith('/v1/internal/') ||
-        pathname.startsWith('/v1/payments/') ||
-        pathname.startsWith('/v1/einvoices/') ||
-        pathname.startsWith('/v1/receipts/') ||
-        pathname.startsWith('/v1/promotions/') ||
-        pathname.startsWith('/v1/campaigns/') ||
-        pathname.startsWith('/v1/marketing/') ||
-        pathname.startsWith('/v1/social/') ||
-        pathname.startsWith('/v1/kol/') ||
-        pathname.startsWith('/v1/flash-sales/') ||
-        pathname.startsWith('/v1/promo-banners/') ||
-        pathname.startsWith('/v1/attribution/') ||
-        pathname.startsWith('/v1/loyalty/')
-      );
-    }
+    const internalServiceBases: Array<string | undefined> = [
+      this.config.upstreams?.catalogLookbookUrl,
+      this.config.notifyReviewServiceUrl,
+      this.config.upstreams?.notifyReviewUrl,
+      this.config.upstreams?.mediaPipelineUrl,
+      this.config.inventoryServiceUrl,
+      this.config.upstreams?.inventoryUrl,
+      this.config.orderRmaServiceUrl,
+      this.config.upstreams?.orderRmaUrl,
+      this.config.paymentPromoServiceUrl,
+      this.config.upstreams?.paymentPromoUrl,
+      this.config.cartOutfitServiceUrl,
+      this.config.upstreams?.cartOutfitUrl,
+      this.config.aiTryonServiceUrl,
+      this.config.upstreams?.aiTryOnUrl,
+      this.config.mcpCopilotUrl,
+      this.config.upstreams?.mcpCopilotUrl,
+    ];
 
-    const isMediaPipeline = matchesBase(this.config.upstreams?.mediaPipelineUrl);
-    if (isMediaPipeline) {
-      return (
-        pathname.startsWith('/internal/') ||
-        pathname.startsWith('/v1/internal/') ||
-        pathname.startsWith('/v1/media')
-      );
-    }
-
-    const isAiTryon =
-      matchesBase(this.config.aiTryonServiceUrl) ||
-      matchesBase(this.config.upstreams?.aiTryOnUrl);
-    if (isAiTryon) {
-      return (
-        pathname.startsWith('/internal/') ||
-        pathname.startsWith('/v1/internal/') ||
-        pathname.startsWith('/v1/tryon')
-      );
-    }
-
-    return false;
+    return internalServiceBases.some((baseUrl) => matchesBase(baseUrl));
   }
 
   private copyHeaderIfPresent(

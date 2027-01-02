@@ -14,8 +14,6 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
     VtonUpstreamBusyError,
 )
 from app.providers.circuit_breaker import ProviderCircuitBreaker, is_quota_or_fatal_error
@@ -81,7 +79,7 @@ class CompositeVtonRouter(BaseVtonProvider):
         photometric_provider: PhotometricInpaintWarpProvider | None = None,
         pose_warp_provider: Any | None = None,  # Backwards-compat alias
         circuit_breaker: ProviderCircuitBreaker | None = None,
-        total_timeout_seconds: float = 130.0,
+        total_timeout_seconds: float = 165.0,
         circuit_breaker_seconds: int = 180,
         local_vton_circuit_breaker_seconds: float = 20.0,
         private_bucket: str = "atelier-private-tryon",
@@ -89,16 +87,19 @@ class CompositeVtonRouter(BaseVtonProvider):
         engine_strategy: str = "auto",
         allow_zerogpu_fallback: bool = True,
         allow_photometric_fallback: bool | None = None,
+        allow_in_process_cpu_engine: bool = False,
     ) -> None:
         self.engine_strategy = normalize_engine_strategy(engine_strategy)
         self.allow_zerogpu_fallback = bool(allow_zerogpu_fallback)
         self.local_vton_circuit_breaker_seconds = max(
             5.0, float(local_vton_circuit_breaker_seconds)
         )
-        # Stage 1 Permanent 2D Paste Purge: NEVER route to PhotometricInpaintWarpProvider
-        # 2D sticker pasting in ANY strategy (`self_hosted`, `cloud_only`, OR `auto`)!
+        # Stage 1 Permanent 2D Paste Purge: legacy `allow_photometric_fallback` flag is ignored;
+        # macOS non-CUDA in-process ONNX+Photometric CPU engine is opted in explicitly via
+        # `allow_in_process_cpu_engine` when no CUDA `:4019` worker exists.
         del allow_photometric_fallback
         self.allow_photometric_fallback = False
+        self.allow_in_process_cpu_engine = bool(allow_in_process_cpu_engine)
 
         self.circuit_breaker = circuit_breaker or ProviderCircuitBreaker(
             cooldown_seconds=float(circuit_breaker_seconds),
@@ -217,6 +218,25 @@ class CompositeVtonRouter(BaseVtonProvider):
                 )
             return None
 
+    async def _synthesize_in_process_cpu_engine(
+        self,
+        *,
+        hydrated_req: TryOnGenerationRequest,
+    ) -> TryOnGenerationResult:
+        """
+        100% Self-Hosted, Zero-Torch Apple Silicon / Non-CUDA CPU+ONNX synthesis engine.
+        Executes SegFormer-B2 ONNX human/cloth parsing + INPAINT_TELEA old-garment suppression +
+        TPS anatomical warp + CIE-LAB ambient relighting completely in-process (0 external calls).
+        """
+        res = await self.photometric_provider.synthesize(hydrated_req)
+        return dataclasses.replace(
+            res,
+            provider_used="PHOTOMETRIC_INPAINT",
+            provider_type="PHOTOMETRIC_INPAINT",
+            provider_badge="✦ Thử Ảnh Chuẩn HD",
+            estimated_cost_usd=0.0,
+        )
+
     async def _synthesize_self_hosted_only(
         self,
         *,
@@ -225,10 +245,13 @@ class CompositeVtonRouter(BaseVtonProvider):
     ) -> TryOnGenerationResult:
         """
         100% Self-Hosted isolated execution path:
-        Routes EXCLUSIVELY to `LocalOrRemoteGpuProvider` — ZERO 3rd-party API calls and
-        ZERO fake 2D/3D overlay fallback!
+        Routes to `LocalOrRemoteGpuProvider` (`:4019`) when online; on non-CUDA macOS hosts
+        where `allow_in_process_cpu_engine=True` and `:4019` is absent, executes the local
+        in-process Zero-Torch ONNX + Photometric CPU engine (ZERO 3rd-party API calls!).
         """
         if self.local_gpu_provider is None or not self.local_gpu_provider.endpoint_url:
+            if self.allow_in_process_cpu_engine:
+                return await self._synthesize_in_process_cpu_engine(hydrated_req=hydrated_req)
             raise LocalVtonWorkerOfflineError(
                 "Chế độ 100% Self-Hosted đang bật nhưng chưa cấu hình LOCAL_VTON_ENDPOINT. "
                 "Đã hoàn trả lại +1 lượt thử đồ AI.",
@@ -236,6 +259,8 @@ class CompositeVtonRouter(BaseVtonProvider):
             )
 
         if not self.circuit_breaker.allow_request("local_gpu"):
+            if self.allow_in_process_cpu_engine:
+                return await self._synthesize_in_process_cpu_engine(hydrated_req=hydrated_req)
             cooldown = round(self.circuit_breaker.remaining_cooldown_seconds("local_gpu"), 1)
             raise LocalVtonWorkerOfflineError(
                 f"GPU Worker thử đồ nội bộ đang tạm ngưng phục hồi sau sự cố (thử lại sau {cooldown}s). "
@@ -247,14 +272,19 @@ class CompositeVtonRouter(BaseVtonProvider):
 
         remaining = max(5.0, deadline - time.monotonic())
         req_job_id = (getattr(hydrated_req, "job_id", "") or "").strip()
+        effective_budget = (
+            min(float(hydrated_req.timeout_seconds), remaining)
+            if hydrated_req.timeout_seconds is not None
+            else remaining
+        )
         tier_req = dataclasses.replace(
             hydrated_req,
-            timeout_seconds=min(float(hydrated_req.timeout_seconds or remaining), remaining),
+            timeout_seconds=effective_budget,
         )
         try:
             res = await asyncio.wait_for(
                 self.local_gpu_provider.synthesize(tier_req),
-                timeout=remaining + 0.5,
+                timeout=effective_budget + 0.5,
             )
             self.circuit_breaker.record_success("local_gpu")
             return res
@@ -270,6 +300,16 @@ class CompositeVtonRouter(BaseVtonProvider):
                     trip_immediately=False,
                     cooldown_override=self.local_vton_circuit_breaker_seconds,
                 )
+            if self.allow_in_process_cpu_engine and exc.code in (
+                "LOCAL_VTON_WORKER_OFFLINE",
+                "LOCAL_VTON_CIRCUIT_OPEN",
+                "LOCAL_VTON_WEIGHTS_NOT_INSTALLED",
+            ):
+                logger.info(
+                    "External GPU worker unavailable (%s); using in-process ONNX CPU VTON engine.",
+                    exc.code,
+                )
+                return await self._synthesize_in_process_cpu_engine(hydrated_req=hydrated_req)
             raise
         except asyncio.TimeoutError as exc:
             msg = f"Local self-hosted GPU worker timed out after {remaining:.1f}s."
@@ -402,6 +442,10 @@ class CompositeVtonRouter(BaseVtonProvider):
             if res is not None:
                 return res
 
+        # Non-CUDA macOS in-process ONNX + Photometric CPU engine (when opted in)
+        if self.allow_in_process_cpu_engine:
+            return await self._synthesize_in_process_cpu_engine(hydrated_req=hydrated_req)
+
         # STAGE 1 PERMANENT PURGE: NEVER fall back to 2D sticker/paste PhotometricInpaintWarpProvider!
         # Always raise honest retryable domain error so user's +1 quota rolls back cleanly.
         raise VtonUpstreamBusyError(
@@ -416,6 +460,7 @@ class CompositeVtonRouter(BaseVtonProvider):
             "router": "CompositeVtonRouter",
             "engineStrategy": self.engine_strategy,
             "selfHostedOnly": self_hosted_only,
+            "inProcessCpuEngine": self.allow_in_process_cpu_engine,
             "allowZeroGpuFallback": self.allow_zerogpu_fallback and not self_hosted_only,
             "allowPhotometricFallback": self.allow_photometric_fallback,
             "activeDefaultProviderType": self.provider_type,
@@ -473,14 +518,13 @@ class CompositeVtonRouter(BaseVtonProvider):
             "circuitBreaker": self.circuit_breaker.status_snapshot(),
         }
 
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        if self.engine_strategy == "self_hosted" and self.local_gpu_provider is not None:
-            return await self.local_gpu_provider._generate_legacy_preview(request)
-        return await self.photometric_provider._generate_legacy_preview(request)
-
     async def health_check(self) -> bool:
         if self.engine_strategy == "self_hosted":
-            return bool(self.local_gpu_provider and await self.local_gpu_provider.health_check())
+            if self.local_gpu_provider and await self.local_gpu_provider.health_check():
+                return True
+            if self.allow_in_process_cpu_engine:
+                return await self.photometric_provider.health_check()
+            return False
         return await self.photometric_provider.health_check()
 
 

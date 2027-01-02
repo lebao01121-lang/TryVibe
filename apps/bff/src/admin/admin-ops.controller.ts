@@ -32,9 +32,14 @@ import {
 import type { Request } from 'express';
 import { BffRedisService } from '../common/redis.service';
 import { isStage5RestrictedCostKey } from '../common/sanitize';
-import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import {
+  BFF_CONFIG_TOKEN,
+  isProductionRuntime,
+  type BffConfig,
+} from '../config/env';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { AuditLoggerService } from '../security/audit-logger.service';
+import { extractTrustedClientIp } from '../security/client-ip';
 import {
   CurrentUser,
   RequireAnyPermission,
@@ -326,6 +331,11 @@ export class AdminOpsController {
       { name: 'notify-review', baseUrl: this.config.upstreams.notifyReviewUrl, defaultPort: 4008 },
       { name: 'ai-tryon', baseUrl: this.config.upstreams.aiTryOnUrl, defaultPort: 4009 },
       { name: 'mcp-copilot', baseUrl: this.config.upstreams.mcpCopilotUrl, defaultPort: 4010 },
+      {
+        name: 'vton-gpu',
+        baseUrl: process.env.VTON_GPU_WORKER_URL || 'http://127.0.0.1:4019',
+        defaultPort: 4019,
+      },
     ];
 
     const [bffSelf, remoteServices, coreInfra, ollamaProbe] = await Promise.all([
@@ -559,66 +569,118 @@ export class AdminOpsController {
     const requestedMax = asNum(body?.maxCount, 50);
     const maxCount = Math.max(1, Math.min(500, Math.floor(requestedMax)));
 
-    const popped = await this.rabbitRequest<RabbitGetMessageApiItem[]>(
-      'POST',
-      `/api/queues/%2F/${encodeURIComponent(normalizedQueue)}/get`,
-      {
-        count: maxCount,
-        ackmode: 'ack_requeue_false',
-        encoding: 'auto',
-      },
-      correlationId,
-      parentTraceparent,
-    );
-
-    const items = Array.isArray(popped) ? popped : [];
+    let poppedCount = 0;
     let replayedCount = 0;
     let failedCount = 0;
+    let requeuedCount = 0;
     const replayedCorrelationIds: string[] = [];
 
-    for (const msg of items) {
-      const origProps = msg.properties ?? {};
-      const origHeaders =
-        origProps.headers && typeof origProps.headers === 'object' ? origProps.headers : {};
-      const msgCorrelationId =
-        asStr(origHeaders['x-correlation-id']) ||
-        asStr(origProps.correlation_id) ||
-        correlationId;
-
-      const publishBody = {
-        properties: {
-          ...origProps,
-          delivery_mode: origProps.delivery_mode ?? 2,
-          content_type: origProps.content_type ?? 'application/json',
-          correlation_id: msgCorrelationId,
-          headers: {
-            ...origHeaders,
-            'x-correlation-id': msgCorrelationId,
-            'x-replayed-from': normalizedQueue,
-            'x-replayed-by': user.sub,
-            'x-replayed-at': new Date().toISOString(),
-          },
+    while (poppedCount < maxCount) {
+      const popped = await this.rabbitRequest<RabbitGetMessageApiItem[]>(
+        'POST',
+        `/api/queues/%2F/${encodeURIComponent(normalizedQueue)}/get`,
+        {
+          count: 1,
+          ackmode: 'ack_requeue_false',
+          encoding: 'auto',
         },
-        routing_key: targetQueue,
-        payload:
-          typeof msg.payload === 'string' ? msg.payload : JSON.stringify(msg.payload ?? {}),
-        payload_encoding: msg.payload_encoding || 'string',
-      };
+        correlationId,
+        parentTraceparent,
+      );
+      const batch = Array.isArray(popped) ? popped : [];
+      if (batch.length === 0) {
+        break;
+      }
 
-      try {
-        await this.rabbitRequest<Record<string, unknown>>(
-          'POST',
-          '/api/exchanges/%2F/amq.default/publish',
-          publishBody,
-          correlationId,
-          parentTraceparent,
-        );
-        replayedCount += 1;
-        replayedCorrelationIds.push(msgCorrelationId);
-      } catch {
-        failedCount += 1;
+      let stopReplay = false;
+      for (const msg of batch) {
+        if (poppedCount >= maxCount) {
+          break;
+        }
+        poppedCount += 1;
+        const origProps = msg.properties ?? {};
+        const origHeaders =
+          origProps.headers && typeof origProps.headers === 'object' ? origProps.headers : {};
+        const msgCorrelationId =
+          asStr(origHeaders['x-correlation-id']) ||
+          asStr(origProps.correlation_id) ||
+          correlationId;
+        const serializedPayload =
+          typeof msg.payload === 'string' ? msg.payload : JSON.stringify(msg.payload ?? {});
+        const payloadEncoding = msg.payload_encoding || 'string';
+
+        const publishBody = {
+          properties: {
+            ...origProps,
+            delivery_mode: origProps.delivery_mode ?? 2,
+            content_type: origProps.content_type ?? 'application/json',
+            correlation_id: msgCorrelationId,
+            headers: {
+              ...origHeaders,
+              'x-correlation-id': msgCorrelationId,
+              'x-replayed-from': normalizedQueue,
+              'x-replayed-by': user.sub,
+              'x-replayed-at': new Date().toISOString(),
+            },
+          },
+          routing_key: targetQueue,
+          payload: serializedPayload,
+          payload_encoding: payloadEncoding,
+        };
+
+        try {
+          const publishRes = await this.rabbitRequest<Record<string, unknown>>(
+            'POST',
+            '/api/exchanges/%2F/amq.default/publish',
+            publishBody,
+            correlationId,
+            parentTraceparent,
+          );
+          if (publishRes && publishRes.routed === false) {
+            throw new Error(`Target queue ${targetQueue} did not accept routed message`);
+          }
+          replayedCount += 1;
+          replayedCorrelationIds.push(msgCorrelationId);
+        } catch {
+          failedCount += 1;
+          stopReplay = true;
+          try {
+            await this.rabbitRequest<Record<string, unknown>>(
+              'POST',
+              '/api/exchanges/%2F/amq.default/publish',
+              {
+                properties: {
+                  ...origProps,
+                  delivery_mode: origProps.delivery_mode ?? 2,
+                  content_type: origProps.content_type ?? 'application/json',
+                  correlation_id: msgCorrelationId,
+                  headers: {
+                    ...origHeaders,
+                    'x-correlation-id': msgCorrelationId,
+                    'x-replay-failed-at': new Date().toISOString(),
+                  },
+                },
+                routing_key: normalizedQueue,
+                payload: serializedPayload,
+                payload_encoding: payloadEncoding,
+              },
+              correlationId,
+              parentTraceparent,
+            );
+            requeuedCount += 1;
+          } catch {
+            // Best-effort DLQ re-enqueue if RabbitMQ HTTP API dropped mid-flight
+          }
+          break;
+        }
+      }
+
+      if (stopReplay || batch.length > 1) {
+        break;
       }
     }
+
+    const clientIp = extractTrustedClientIp(req, this.config.trustProxyCidrs ?? []);
 
     await this.audit.record({
       actorId: user.sub,
@@ -628,26 +690,28 @@ export class AdminOpsController {
       resourceId: normalizedQueue,
       beforeJsonb: {
         queue: normalizedQueue,
-        poppedCount: items.length,
+        poppedCount,
       },
       afterJsonb: {
         queue: normalizedQueue,
         targetQueue,
         replayedCount,
         failedCount,
+        requeuedCount,
         replayedCorrelationIds: replayedCorrelationIds.slice(0, 20),
       },
       correlationId,
-      ipAddress: req.ip,
+      ipAddress: clientIp,
     });
 
     return createApiResponse(
       {
         queue: normalizedQueue,
         targetQueue,
-        poppedCount: items.length,
+        poppedCount,
         replayedCount,
         failedCount,
+        requeuedCount,
         replayedCorrelationIds,
       },
       {
@@ -707,7 +771,7 @@ export class AdminOpsController {
         remainingMessageCount: 0,
       },
       correlationId,
-      ipAddress: req.ip,
+      ipAddress: extractTrustedClientIp(req, this.config.trustProxyCidrs ?? []),
     });
 
     return createApiResponse(
@@ -734,7 +798,7 @@ export class AdminOpsController {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const parentTraceparent = getOrCreateTraceparent(req.headers as HeaderBag);
 
-    if (this.config.nodeEnv === 'production') {
+    if (isProductionRuntime(this.config.nodeEnv, this.config.appEnv)) {
       throw new HttpException(
         createApiErrorResponse(
           ErrorCode.FORBIDDEN,
@@ -1102,7 +1166,7 @@ export class AdminOpsController {
         copilotSatisfaction: feedbackSummary,
         localAi: {
           provider: aiProvider,
-          badge: 'Local AI · Ollama Qwen 2.5 (0₫ / Offline Privacy)',
+          badge: 'TryVibe Fashion Store AI · Bảo mật nội bộ',
           reachable: ollamaProbe.reachable,
           baseUrl: ollamaProbe.baseUrl,
           activeMainModel,
@@ -1478,8 +1542,16 @@ export class AdminOpsController {
 
     if (healthProbe.ok) {
       const rec = unwrapDataRecord(healthProbe.body);
+      const fallbackStatus =
+        rec.status !== undefined
+          ? rec.status
+          : rec.ok === true
+            ? 'UP'
+            : rec.ok === false
+              ? 'DOWN'
+              : 'UP';
       const status: NodeHealthStatus =
-        readyProbe.httpStatus === 404 ? normalizeNodeStatus(rec.status ?? 'UP') : 'DEGRADED';
+        readyProbe.httpStatus === 404 ? normalizeNodeStatus(fallbackStatus) : 'DEGRADED';
       return {
         name,
         port,

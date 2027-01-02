@@ -715,6 +715,10 @@ class TestLocalWorkerContract:
             atr_pred, (14,), pose_landmarks=wrist_lms
         )
         assert int(np.count_nonzero(hands_prot_lm[450:498, 100:140])) > 1000
+        # The forearm stays paintable right down to the wrist joint, or long sleeves come out rolled up
+        assert int(np.count_nonzero(hands_prot_lm[:445])) == 0
+        # Fingers all count as hand; left over as arm they grow into a repainted blob around the fingertips
+        assert int(np.count_nonzero(_upper_lm[470:])) == 0
 
         # 3) Verify overall A-line skirt fills the inter-leg gap & absorbs contiguous hip Bag (16)
         generator._run_segformer_onnx = lambda _rgb, ct, **kw: (  # type: ignore[method-assign]

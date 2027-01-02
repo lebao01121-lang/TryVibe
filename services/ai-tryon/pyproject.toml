@@ -17,13 +17,19 @@ dependencies = [
     "scipy>=1.13.0",
     "aio-pika>=9.4.3",
     "redis>=5.2.0",
-    "minio>=7.2.0",
     "boto3>=1.35.0",
     "python-multipart>=0.0.17",
     "sqlalchemy[asyncio]>=2.0.36",
     "alembic>=1.14.0",
     "psycopg[binary]>=3.2.3",
     "aiosqlite>=0.20.0",
+    "rapidocr-onnxruntime>=1.4.0",
+    "cryptography>=43.0.0",
+]
+
+[project.optional-dependencies]
+forensics = [
+    "rapidocr-onnxruntime>=1.4.0",
 ]
 
 [dependency-groups]

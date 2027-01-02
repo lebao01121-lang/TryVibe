@@ -164,6 +164,94 @@ export class BffRedisService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Atomically increments `key` by `delta` and ensures an expiration TTL is set
+   * on creation or whenever the existing key lacks a TTL (`TTL < 0`).
+   * Returns `null` when Redis is offline so callers can fall back to in-memory state.
+   */
+  async incrByWithTtlSafe(
+    key: string,
+    delta: number,
+    ttlSeconds: number,
+  ): Promise<number | null> {
+    const safeDelta = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+    const safeTtl = Math.max(1, Math.ceil(ttlSeconds));
+    const script = `
+      local current = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
+      local ttl = redis.call('TTL', KEYS[1])
+      if ttl < 0 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+      end
+      return current
+    `;
+    try {
+      const ok = await this.client.connect();
+      if (!ok || !this.client.isConnected()) {
+        return null;
+      }
+      const rawResult = await this.client.raw.eval(script, 1, key, safeDelta, safeTtl);
+      const parsed =
+        typeof rawResult === 'number'
+          ? rawResult
+          : typeof rawResult === 'string'
+            ? Number.parseInt(rawResult, 10)
+            : Number.NaN;
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch (error) {
+      this.logger.warn(
+        { key, err: error instanceof Error ? error.message : String(error) },
+        'Redis atomic INCRBY+TTL failed; degrading to memory fallback',
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Atomically sets `key` only if it does not already exist (`SET key value EX ttl NX`).
+   * Returns `true` if set, `false` if already present, or `null` when Redis is offline.
+   */
+  async setNxWithTtlSafe(
+    key: string,
+    value: string,
+    ttlSeconds: number,
+  ): Promise<boolean | null> {
+    const safeTtl = Math.max(1, Math.ceil(ttlSeconds));
+    try {
+      const ok = await this.client.connect();
+      if (!ok || !this.client.isConnected()) {
+        return null;
+      }
+      const reply = await this.client.raw.set(key, value, 'EX', safeTtl, 'NX');
+      return reply === 'OK';
+    } catch (error) {
+      this.logger.warn(
+        { key, err: error instanceof Error ? error.message : String(error) },
+        'Redis SET NX EX failed; degrading to memory fallback',
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Returns remaining TTL in seconds for `key`, or `null` when Redis is offline.
+   */
+  async getTtlSecondsSafe(key: string): Promise<number | null> {
+    try {
+      const ok = await this.client.connect();
+      if (!ok || !this.client.isConnected()) {
+        return null;
+      }
+      const ttl = await this.client.raw.ttl(key);
+      return typeof ttl === 'number' && Number.isFinite(ttl) ? ttl : null;
+    } catch (error) {
+      this.logger.warn(
+        { key, err: error instanceof Error ? error.message : String(error) },
+        'Redis TTL read failed; degrading to memory fallback',
+      );
+      return null;
+    }
+  }
+
   private sanitizeUrl(raw: string): string {
     try {
       const parsed = new URL(raw);

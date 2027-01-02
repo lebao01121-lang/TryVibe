@@ -37,9 +37,7 @@ describe('Stage 4 MCP Copilot NHAP_AI Try-On Demand Tool (suggest_nhap_ai_from_t
     } as unknown as CopilotRagService;
 
     const executors = createLiveToolExecutors(bffClient, ragService, config);
-    const harness = new AiSecurityHarness({
-      defaultRole: Role.SUPER_ADMIN,
-    });
+    const harness = new AiSecurityHarness();
     const mcpServer = registerAtelierMcpTools(harness, bffClient, ragService, executors);
     return { config, executors, harness, mcpServer };
   }
@@ -55,17 +53,17 @@ describe('Stage 4 MCP Copilot NHAP_AI Try-On Demand Tool (suggest_nhap_ai_from_t
           draftPrefix: 'NHAP_AI',
           signals: [
             {
-              spuId: 'spu-aodai-01',
-              title: 'Áo Dài Lụa Bảo Lộc Cổ Đô',
-              skuCode: 'AT-AODAI-C1-M',
-              colorName: 'Xanh Cố Đô',
+              spuId: 'spu-oxford-01',
+              title: 'Áo Sơ Mi Nam Oxford Tay Dài',
+              skuCode: 'AT-AOSOMI-C1-M',
+              colorName: 'Xanh Navy',
               size: 'M',
               tryonCount: 54,
               stockQty: 2,
               demandRatio: 27,
               recommendedQty: 35,
               priority: 'CRITICAL',
-              draftCode: 'NHAP_AI-AODAI-M',
+              draftCode: 'NHAP_AI-AOSOMI-M',
             },
           ],
         }),
@@ -89,7 +87,7 @@ describe('Stage 4 MCP Copilot NHAP_AI Try-On Demand Tool (suggest_nhap_ai_from_t
     expect(result.createdByActorType).toBe('AI_COPILOT');
     expect(result.totalRecommendedUnits).toBe(35);
     expect(result.proposals).toHaveLength(1);
-    expect(result.proposals[0]?.draftCode).toBe('NHAP_AI-AODAI-M');
+    expect(result.proposals[0]?.draftCode).toBe('NHAP_AI-AOSOMI-M');
 
     // Verify tool is registered in AiSecurityHarness ToolRegistry
     expect(harness.toolRegistry.get(SUGGEST_NHAP_AI_TRYON_DEMAND_TOOL_NAME)).toBeDefined();

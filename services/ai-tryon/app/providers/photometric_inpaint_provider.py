@@ -7,11 +7,12 @@ import importlib.util
 import io
 import logging
 import math
+import platform
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +36,6 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
     normalize_cloth_type,
     normalize_lighting_preset,
 )
@@ -61,10 +60,23 @@ _REMBG_GENERAL_SESSION: Any | None = None
 _REMBG_GENERAL_FAILED: bool = False
 _REMBG_CLOTH_SESSION: Any | None = None
 _REMBG_CLOTH_FAILED: bool = False
+_SEGFORMER_B2_SESSION: Any | None = None
+_SEGFORMER_B2_INPUT_NAME: str = ""
+_SEGFORMER_B2_INPUT_HW: tuple[int, int] = (512, 512)
+_SEGFORMER_B2_PROVIDER_USED: str = "CPUExecutionProvider"
+_SEGFORMER_B2_FAILED: bool = False
+_SEGFORMER_B0_SESSION: Any | None = None
+_SEGFORMER_B0_INPUT_NAME: str = ""
+_SEGFORMER_B0_INPUT_HW: tuple[int, int] = (512, 384)
+_SEGFORMER_B0_PROVIDER_USED: str = "CPUExecutionProvider"
+_SEGFORMER_B0_FAILED: bool = False
 _YUNET_DETECTOR: Any | None = None
 _HAAR_CLASSIFIER: Any | None = None
 _MEDIAPIPE_POSE: Any | None = None
 _MEDIAPIPE_CHECKED: bool = False
+
+_SEGFORMER_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_SEGFORMER_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 # Fast thread-safe in-memory LRU caches (zero disk I/O) so switching color/garment
 # or running Step 2 on the same portrait drops latency from ~10s to < 0.5s!
@@ -98,61 +110,282 @@ def _is_onnxruntime_available() -> bool:
         return False
 
 
+def resolve_onnx_providers(use_coreml: bool = True) -> list[str]:
+    """
+    Prefer Apple Silicon CoreML ONNX Execution Provider on macOS arm64 when enabled
+    and present in `onnxruntime.get_available_providers()`, always keeping
+    `CPUExecutionProvider` as the safe fallback tail.
+    """
+    if not use_coreml:
+        return ["CPUExecutionProvider"]
+    if sys.platform != "darwin" or (platform.machine() or "").strip().lower() not in (
+        "arm64",
+        "aarch64",
+    ):
+        return ["CPUExecutionProvider"]
+    if not _is_onnxruntime_available():
+        return ["CPUExecutionProvider"]
+    try:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        available = list(ort.get_available_providers() or [])
+        if "CoreMLExecutionProvider" in available:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    except Exception:
+        pass
+    return ["CPUExecutionProvider"]
+
+
+def create_ort_session_with_fallback(
+    onnx_path: Path,
+    *,
+    sess_options: Any | None = None,
+    use_coreml: bool | None = None,
+) -> tuple[Any, list[str]]:
+    """
+    Create an `onnxruntime.InferenceSession` preferring CoreML on Apple Silicon arm64,
+    falling back cleanly to `["CPUExecutionProvider"]` if CoreML session init fails.
+    """
+    import onnxruntime as ort  # type: ignore[import-not-found]
+
+    if use_coreml is None:
+        from app.config import get_settings
+
+        use_coreml = bool(getattr(get_settings(), "tryon_onnx_use_coreml", True))
+
+    opts = sess_options
+    if opts is None:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 4
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    if hasattr(opts, "log_severity_level"):
+        opts.log_severity_level = 3
+
+    providers = resolve_onnx_providers(use_coreml=bool(use_coreml))
+    try:
+        sess = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=opts,
+            providers=providers,
+        )
+        active = list(sess.get_providers() or providers)
+        return sess, active
+    except Exception as exc:
+        if providers and providers[0] != "CPUExecutionProvider":
+            logger.warning(
+                "CoreML ONNX session init failed for %s (%s); falling back to CPUExecutionProvider",
+                onnx_path.name,
+                exc,
+            )
+            sess = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            return sess, ["CPUExecutionProvider"]
+        raise
+
+
+def _load_segformer_session_cached(
+    *,
+    cfg_attr: str,
+    default_path_attr: str,
+    default_hw: tuple[int, int],
+    label: str,
+) -> tuple[Any | None, str, tuple[int, int], str, bool]:
+    if not _is_onnxruntime_available():
+        return None, "", default_hw, "CPUExecutionProvider", True
+    try:
+        from app import config as cfg_mod
+
+        settings = cfg_mod.get_settings()
+        default_path: Path = getattr(cfg_mod, default_path_attr)
+        cfg_path = getattr(settings, cfg_attr, None)
+        onnx_path = Path(cfg_path) if cfg_path else default_path
+        if not onnx_path.is_file() and default_path.is_file():
+            onnx_path = default_path
+        if not onnx_path.is_file():
+            return None, "", default_hw, "CPUExecutionProvider", True
+
+        t0 = time.perf_counter()
+        sess, active_providers = create_ort_session_with_fallback(
+            onnx_path,
+            use_coreml=bool(getattr(settings, "tryon_onnx_use_coreml", True)),
+        )
+        inputs = sess.get_inputs()
+        if not inputs:
+            return None, "", default_hw, "CPUExecutionProvider", True
+        inp = inputs[0]
+        hw = default_hw
+        shape = inp.shape
+        if isinstance(shape, (list, tuple)) and len(shape) == 4:
+            h_d = int(shape[2]) if isinstance(shape[2], int) and shape[2] > 0 else default_hw[0]
+            w_d = int(shape[3]) if isinstance(shape[3], int) and shape[3] > 0 else default_hw[1]
+            hw = (h_d, w_d)
+        prov = active_providers[0] if active_providers else "CPUExecutionProvider"
+        logger.info(
+            "Loaded %s ONNX session from %s (provider=%s, input=%s) in %.2fs",
+            label,
+            onnx_path.name,
+            prov,
+            hw,
+            time.perf_counter() - t0,
+        )
+        return sess, inp.name, hw, prov, False
+    except Exception as exc:
+        logger.warning("%s ONNX unavailable (%s); falling back", label, exc)
+        return None, "", default_hw, "CPUExecutionProvider", True
+
+
+def _get_segformer_b2_session() -> tuple[Any, str, tuple[int, int]] | None:
+    """Lazy-load Zero-Torch SegFormer-B2 ONNX (ATR-18 clothes) on CoreML/CPU."""
+    global _SEGFORMER_B2_SESSION, _SEGFORMER_B2_INPUT_NAME, _SEGFORMER_B2_INPUT_HW, _SEGFORMER_B2_PROVIDER_USED, _SEGFORMER_B2_FAILED
+    with _MODEL_LOCK:
+        if _SEGFORMER_B2_SESSION is not None:
+            return _SEGFORMER_B2_SESSION, _SEGFORMER_B2_INPUT_NAME, _SEGFORMER_B2_INPUT_HW
+        if _SEGFORMER_B2_FAILED:
+            return None
+        (
+            _SEGFORMER_B2_SESSION,
+            _SEGFORMER_B2_INPUT_NAME,
+            _SEGFORMER_B2_INPUT_HW,
+            _SEGFORMER_B2_PROVIDER_USED,
+            _SEGFORMER_B2_FAILED,
+        ) = _load_segformer_session_cached(
+            cfg_attr="resolved_segformer_onnx_path",
+            default_path_attr="DEFAULT_SEGFORMER_ONNX_PATH",
+            default_hw=(512, 512),
+            label="SegFormer-B2",
+        )
+        return (
+            (_SEGFORMER_B2_SESSION, _SEGFORMER_B2_INPUT_NAME, _SEGFORMER_B2_INPUT_HW)
+            if _SEGFORMER_B2_SESSION is not None
+            else None
+        )
+
+
+def _get_segformer_b0_session() -> tuple[Any, str, tuple[int, int]] | None:
+    """Lazy-load ultra-fast SegFormer-B0 ONNX (14 MB TryVibe-8) on CoreML/CPU for live garment rig."""
+    global _SEGFORMER_B0_SESSION, _SEGFORMER_B0_INPUT_NAME, _SEGFORMER_B0_INPUT_HW, _SEGFORMER_B0_PROVIDER_USED, _SEGFORMER_B0_FAILED
+    with _MODEL_LOCK:
+        if _SEGFORMER_B0_SESSION is not None:
+            return _SEGFORMER_B0_SESSION, _SEGFORMER_B0_INPUT_NAME, _SEGFORMER_B0_INPUT_HW
+        if _SEGFORMER_B0_FAILED:
+            return None
+        (
+            _SEGFORMER_B0_SESSION,
+            _SEGFORMER_B0_INPUT_NAME,
+            _SEGFORMER_B0_INPUT_HW,
+            _SEGFORMER_B0_PROVIDER_USED,
+            _SEGFORMER_B0_FAILED,
+        ) = _load_segformer_session_cached(
+            cfg_attr="resolved_segformer_b0_onnx_path",
+            default_path_attr="DEFAULT_SEGFORMER_B0_ONNX_PATH",
+            default_hw=(512, 384),
+            label="SegFormer-B0",
+        )
+        return (
+            (_SEGFORMER_B0_SESSION, _SEGFORMER_B0_INPUT_NAME, _SEGFORMER_B0_INPUT_HW)
+            if _SEGFORMER_B0_SESSION is not None
+            else None
+        )
+
+
+def _infer_segformer_loaded(
+    loaded: tuple[Any, str, tuple[int, int]] | None,
+    rgb_img: Image.Image,
+) -> tuple[np.ndarray, int] | None:
+    if loaded is None:
+        return None
+    sess, input_name, (in_h, in_w) = loaded
+    try:
+        w, h = rgb_img.size
+        rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+        resized = cv2.resize(rgb_np, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+        tensor = (resized.astype(np.float32) / 255.0 - _SEGFORMER_IMAGENET_MEAN) / _SEGFORMER_IMAGENET_STD
+        tensor = np.transpose(tensor, (2, 0, 1))[None, :, :, :]
+        logits = np.asarray(sess.run(None, {input_name: tensor})[0], dtype=np.float32)
+        if logits.ndim != 4:
+            return None
+        num_cls = int(logits.shape[1])
+        logits_hwc = np.transpose(logits[0], (1, 2, 0))
+        up_hwc = (
+            cv2.resize(logits_hwc, (w, h), interpolation=cv2.INTER_LINEAR)
+            if (logits_hwc.shape[0] != h or logits_hwc.shape[1] != w)
+            else logits_hwc
+        )
+        if up_hwc.ndim == 2:
+            up_hwc = up_hwc[:, :, None]
+        up_hwc = cv2.GaussianBlur(up_hwc, (3, 3), sigmaX=0.6)
+        pred_full = np.argmax(up_hwc, axis=2).astype(np.uint8)
+        return pred_full, num_cls
+    except Exception as exc:
+        logger.debug("SegFormer ONNX inference failed (%s); falling back", exc)
+        return None
+
+
+def _run_segformer_b0_class_map(
+    rgb_img: Image.Image,
+) -> tuple[np.ndarray, int] | None:
+    """Run ultra-fast SegFormer-B0 ONNX (14 MB) and return `(class_map_u8, num_classes)`."""
+    return _infer_segformer_loaded(_get_segformer_b0_session(), rgb_img)
+
+
+def _run_segformer_class_map(
+    rgb_img: Image.Image,
+    person_hash: str = "",
+) -> tuple[np.ndarray, int] | None:
+    """Run SegFormer ONNX once per portrait and cache `(class_map_u8, num_classes)` in RAM."""
+    if person_hash:
+        cached = _lru_get(_PERSON_PARSE_CACHE, person_hash)
+        if cached is not None and "segformer_map" in cached:
+            return cached["segformer_map"]
+    result = _infer_segformer_loaded(_get_segformer_b2_session(), rgb_img)
+    if result is not None and person_hash:
+        entry = _lru_get(_PERSON_PARSE_CACHE, person_hash) or {}
+        entry["segformer_map"] = result
+        _lru_set(_PERSON_PARSE_CACHE, person_hash, entry, _MAX_PERSON_CACHE)
+    return result
+
+
+def _load_rembg_model_session(model_name: str, fallback_note: str) -> tuple[Any | None, bool]:
+    if not _is_onnxruntime_available():
+        logger.warning("onnxruntime backend not installed; skipping rembg %s (%s)", model_name, fallback_note)
+        return None, True
+    try:
+        from rembg import new_session
+
+        t0 = time.perf_counter()
+        sess = new_session(model_name)
+        logger.info("Loaded rembg %s session in %.2fs", model_name, time.perf_counter() - t0)
+        return sess, False
+    except (Exception, SystemExit) as exc:
+        logger.warning("rembg %s unavailable (%s); %s", model_name, exc, fallback_note)
+        return None, True
+
+
 def _get_rembg_general_session() -> Any | None:
     global _REMBG_GENERAL_SESSION, _REMBG_GENERAL_FAILED
     with _MODEL_LOCK:
-        if _REMBG_GENERAL_SESSION is not None:
+        if _REMBG_GENERAL_SESSION is not None or _REMBG_GENERAL_FAILED:
             return _REMBG_GENERAL_SESSION
-        if _REMBG_GENERAL_FAILED:
-            return None
-        if not _is_onnxruntime_available():
-            logger.warning(
-                "onnxruntime backend not installed; skipping rembg import to avoid SystemExit and using GrabCut fallback"
-            )
-            _REMBG_GENERAL_FAILED = True
-            return None
-        try:
-            from rembg import new_session
-
-            t0 = time.perf_counter()
-            _REMBG_GENERAL_SESSION = new_session("isnet-general-use")
-            logger.info(
-                "Loaded rembg isnet-general-use session from D: drive in %.2fs",
-                time.perf_counter() - t0,
-            )
-        except (Exception, SystemExit) as exc:
-            logger.warning("rembg isnet-general-use unavailable (%s); using GrabCut fallback", exc)
-            _REMBG_GENERAL_FAILED = True
-            _REMBG_GENERAL_SESSION = None
+        _REMBG_GENERAL_SESSION, _REMBG_GENERAL_FAILED = _load_rembg_model_session(
+            "isnet-general-use", "using GrabCut fallback"
+        )
         return _REMBG_GENERAL_SESSION
 
 
 def _get_rembg_cloth_session() -> Any | None:
     global _REMBG_CLOTH_SESSION, _REMBG_CLOTH_FAILED
     with _MODEL_LOCK:
-        if _REMBG_CLOTH_SESSION is not None:
+        if _REMBG_CLOTH_SESSION is not None or _REMBG_CLOTH_FAILED:
             return _REMBG_CLOTH_SESSION
-        if _REMBG_CLOTH_FAILED:
-            return None
-        if not _is_onnxruntime_available():
-            logger.warning(
-                "onnxruntime backend not installed; skipping rembg u2net_cloth_seg to avoid SystemExit and using skin/torso parser"
-            )
-            _REMBG_CLOTH_FAILED = True
-            return None
-        try:
-            from rembg import new_session
-
-            t0 = time.perf_counter()
-            _REMBG_CLOTH_SESSION = new_session("u2net_cloth_seg")
-            logger.info(
-                "Loaded rembg u2net_cloth_seg session from D: drive in %.2fs",
-                time.perf_counter() - t0,
-            )
-        except (Exception, SystemExit) as exc:
-            logger.warning("rembg u2net_cloth_seg unavailable (%s); using skin/torso parser", exc)
-            _REMBG_CLOTH_FAILED = True
-            _REMBG_CLOTH_SESSION = None
+        _REMBG_CLOTH_SESSION, _REMBG_CLOTH_FAILED = _load_rembg_model_session(
+            "u2net_cloth_seg", "using skin/torso parser"
+        )
         return _REMBG_CLOTH_SESSION
 
 
@@ -535,8 +768,16 @@ def _clean_inner_collar_cavity(
                 continue
             if comp_min_norm_y > 0.14 or comp_max_norm_y > 0.23:
                 continue
+            # The cavity spans the middle of the neck; a dark raglan shoulder, a fold or one collar leaf does not
+            mid_norm_x = (0.5 * gw - (zx0 - bx0)) / gw
+            if not c_left / gw < mid_norm_x - 0.03 or not c_right / gw > mid_norm_x + 0.03:
+                continue
 
             comp_mask = labels == cid
+            # and it is a filled patch, unlike the band of a contrast collar
+            hull = cv2.convexHull(np.argwhere(comp_mask)[:, ::-1].astype(np.int32))
+            if area < 0.55 * cv2.contourArea(hull):
+                continue
             comp_mean_luma = float(np.mean(z_luma[comp_mask]))
 
             # Surrounding collar wall contrast check
@@ -864,6 +1105,373 @@ def _detect_garment_anchors(rgba_arr: np.ndarray, cloth_type: ClothType) -> Garm
     )
 
 
+def _isolate_target_garment_only_rgba(
+    arr: np.ndarray,
+    *,
+    rgb_pil: Image.Image,
+    cloth_type: str,
+) -> tuple[np.ndarray, bool]:
+    """
+    Strip human models, non-target clothing, and accessories (head, hair, arms, legs, shoes,
+    tote bags, trousers on upper-garment photos, or shirts on lower-garment photos) using
+    SegFormer-B2 (`ATR-18`), and close exposed white inner undershirts on open-front shirts.
+    On pure flat-lay garments (`human_anatomy < 1.2%`), heals any interior pixels accidentally
+    bitten by `_strip_studio_white_border_floodfill` on cream/khaki/ivory fabrics.
+    """
+    seg_res = _run_segformer_class_map(rgb_pil)
+    if seg_res is None:
+        return arr, False
+    pred_map, num_classes = seg_res
+    if num_classes < 18 or pred_map.shape[:2] != arr.shape[:2]:
+        return arr, False
+
+    if cloth_type in ("upper", "outerwear"):
+        target_ids: tuple[int, ...] = (4, 7, 17)
+        distractor_ids: tuple[int, ...] = (1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+    elif cloth_type == "lower":
+        target_ids = (5, 6)
+        distractor_ids = (1, 2, 3, 4, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+    else:
+        target_ids = (4, 5, 6, 7, 8, 17)
+        distractor_ids = (1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16)
+
+    target_raw = np.isin(pred_map, target_ids)
+    distractor_raw = np.isin(pred_map, distractor_ids)
+    human_anatomy_raw = np.isin(pred_map, (1, 2, 3, 9, 10, 11, 12, 13, 14, 15))
+    gh, gw = arr.shape[:2]
+
+    # Pure flat-lay photo (`human_anatomy < 1.2%`): never chop clothing, and heal full interior
+    # silhouette (especially white-on-white shirts like `ao-so-mi-nam-oxford-tay-dai`)!
+    if float(human_anatomy_raw.mean()) < 0.012:
+        rgb_fl = np.asarray(rgb_pil, dtype=np.float32)
+        c_pts = ((2, 2), (max(0, gw - 3), 2), (2, max(0, gh - 3)), (max(0, gw - 3), max(0, gh - 3)))
+        c_rgb = np.array([rgb_fl[cy, cx] for cx, cy in c_pts], dtype=np.float32)
+        c_med = np.median(c_rgb, axis=0)
+        c_luma = float(0.299 * c_med[0] + 0.587 * c_med[1] + 0.114 * c_med[2])
+        c_chroma = float(np.max(c_med) - np.min(c_med))
+        cloth_any = np.isin(pred_map, (4, 5, 6, 7, 8, 17))
+        if c_luma > 220.0 and c_chroma < 22.0 and float(np.max(np.abs(c_rgb - c_med))) <= 14.0:
+            # Prefer SegFormer-B2 `cloth_any` on uniform white studio flat-lays so soft table drop-shadows
+            # around khaki shorts / white jeans are stripped 100%, while full white shirt sleeves stay solid!
+            if 0.12 <= float(cloth_any.mean()) <= 0.88:
+                tight_fg = cloth_any.copy()
+            else:
+                bg_cand = np.max(np.abs(rgb_fl - c_med[None, None, :]), axis=2) < 5.5
+                border = np.zeros((gh, gw), dtype=bool)
+                border[0, :], border[-1, :], border[:, 0], border[:, -1] = (
+                    bg_cand[0, :],
+                    bg_cand[-1, :],
+                    bg_cand[:, 0],
+                    bg_cand[:, -1],
+                )
+                if np.any(border):
+                    lbl_bg, _ = ndimage.label(bg_cand)
+                    bg_seeds = np.unique(lbl_bg[border])
+                    bg_seeds = bg_seeds[bg_seeds > 0]
+                    tight_fg = ~np.isin(lbl_bg, bg_seeds) if len(bg_seeds) > 0 else np.ones((gh, gw), dtype=bool)
+                else:
+                    tight_fg = np.ones((gh, gw), dtype=bool)
+                if 0.04 <= float(cloth_any.mean()) <= 0.88:
+                    tight_fg = tight_fg | cloth_any
+            fg_cov = float(tight_fg.mean())
+            # Guard against white-on-white floodfill eating the garment body down to rivets/buttons (`<12%`)
+            if fg_cov < 0.12:
+                sess_fl = _get_rembg_general_session()
+                if sess_fl is not None:
+                    try:
+                        from rembg import remove
+
+                        cut_fl = np.asarray(remove(rgb_pil, session=sess_fl, post_process_mask=True).convert("RGBA"))
+                        if float((cut_fl[:, :, 3] > 128).mean()) >= 0.12:
+                            tight_fg = tight_fg | (cut_fl[:, :, 3] > 128)
+                    except (Exception, SystemExit):
+                        pass
+                if float(tight_fg.mean()) < 0.12:
+                    bg_cand_ultra = np.max(np.abs(rgb_fl - c_med[None, None, :]), axis=2) < 1.8
+                    b_u = np.zeros((gh, gw), dtype=bool)
+                    b_u[0, :], b_u[-1, :], b_u[:, 0], b_u[:, -1] = (
+                        bg_cand_ultra[0, :],
+                        bg_cand_ultra[-1, :],
+                        bg_cand_ultra[:, 0],
+                        bg_cand_ultra[:, -1],
+                    )
+                    lbl_u, _ = ndimage.label(bg_cand_ultra)
+                    seeds_u = np.unique(lbl_u[b_u])
+                    seeds_u = seeds_u[seeds_u > 0]
+                    tight_fg = (~np.isin(lbl_u, seeds_u) if len(seeds_u) > 0 else np.ones((gh, gw), dtype=bool)) | cloth_any
+                fg_cov = float(tight_fg.mean())
+            if 0.05 <= fg_cov <= 0.92:
+                closed_fl = (
+                    cv2.morphologyEx(
+                        tight_fg.astype(np.uint8) * 255,
+                        cv2.MORPH_CLOSE,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                    )
+                    > 0
+                )
+                filled_fl = ndimage.binary_fill_holes(closed_fl)
+                healed = np.asarray(rgb_pil.convert("RGBA"), dtype=np.uint8).copy()
+                soft_fl = cv2.GaussianBlur(filled_fl.astype(np.uint8) * 255, (3, 3), sigmaX=0.7)
+                healed[:, :, 3] = np.where(filled_fl, np.uint8(255), soft_fl)
+                return healed, False
+        if 0.05 <= float(cloth_any.mean()) <= 0.85:
+            core_cloth = (
+                cv2.erode(
+                    cloth_any.astype(np.uint8) * 255,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                    iterations=1,
+                )
+                > 0
+            )
+            healed = arr.copy()
+            healed[:, :, 3] = np.where(core_cloth, np.uint8(255), healed[:, :, 3])
+            return healed, False
+        return arr, False
+
+    # Headless waist-down lower-body model photo (e.g. Bermuda/denim shorts where SegFormer labels
+    # the shorts legs as class 4 `Upper-clothes` and crew socks as class 6 `Pants`!)
+    headless_waist_down_lower = (
+        cloth_type == "lower"
+        and float(np.isin(pred_map, (2, 11)).mean()) < 0.003
+        and float(np.isin(pred_map, (9, 10, 12, 13)).mean()) >= 0.010
+        and float(np.isin(pred_map, (4, 5, 6, 7)).mean()) >= 0.12
+    )
+    if headless_waist_down_lower:
+        rgb_wd = np.asarray(rgb_pil, dtype=np.float32)
+        bare_legs = np.isin(pred_map, (12, 13))
+        shoes_wd = np.isin(pred_map, (9, 10))
+        leg_ys, leg_xs = np.where(bare_legs)
+        if len(leg_ys) >= 60:
+            y_hem_cut = int(np.percentile(leg_ys, 22)) + 6
+        elif np.any(shoes_wd):
+            y_hem_cut = max(int(0.55 * gh), int(np.percentile(np.where(shoes_wd)[0], 5)) - int(0.08 * gh))
+        else:
+            y_hem_cut = int(0.72 * gh)
+
+        cand_wd = np.isin(pred_map, (4, 5, 6, 7))
+        cand_wd[y_hem_cut:, :] = False
+
+        # Determine waist top line from Belt(8) or upper Pants(5,6) / white-tee bottom
+        belt_ys = np.where(pred_map[:y_hem_cut, :] == 8)[0]
+        p56_top = np.isin(pred_map[: int(0.55 * gh), :], (5, 6))
+        p56_ys = np.where(p56_top)[0]
+        if len(belt_ys) >= 80:
+            y_waist_cut = int(np.percentile(belt_ys, 82))
+        elif len(p56_ys) >= 80:
+            y_waist_cut = max(int(0.12 * gh), int(np.percentile(p56_ys, 3)))
+        else:
+            y_waist_cut = int(0.16 * gh)
+        cand_wd[:y_waist_cut, :] = False
+
+        # Filter out contrasting upper jacket flaps/white tee using mid-thigh shorts fabric reference
+        thigh_y0 = min(y_hem_cut - 8, max(y_waist_cut + 8, int(0.32 * gh)))
+        thigh_y1 = max(thigh_y0 + 8, min(y_hem_cut, int(0.58 * gh)))
+        thigh_sample = cand_wd[thigh_y0:thigh_y1, :]
+        if int(thigh_sample.sum()) >= 120:
+            th_px = rgb_wd[thigh_y0:thigh_y1, :][thigh_sample]
+            med_sh_rgb = np.median(th_px, axis=0)
+            med_luma = float(0.299 * med_sh_rgb[0] + 0.587 * med_sh_rgb[1] + 0.114 * med_sh_rgb[2])
+            med_hue = med_sh_rgb - med_luma
+            px_luma = 0.299 * rgb_wd[:, :, 0] + 0.587 * rgb_wd[:, :, 1] + 0.114 * rgb_wd[:, :, 2]
+            px_chroma = np.max(rgb_wd, axis=2) - np.min(rgb_wd, axis=2)
+            hue_dist = np.max(np.abs((rgb_wd - px_luma[:, :, None]) - med_hue[None, None, :]), axis=2)
+            col_dist = np.max(np.abs(rgb_wd - med_sh_rgb[None, None, :]), axis=2)
+            cand_wd = cand_wd & (col_dist <= 84.0) & (hue_dist <= 32.0)
+            if med_luma < 208.0:
+                cand_wd = cand_wd & ~((px_luma > 222.0) & (px_chroma < 16.0))
+
+            # Constrain lateral span to the shorts' own mid-thigh width so outer hanging jacket sleeves
+            # are sliced off without ever notching wide Bermuda shorts hips
+            th_xs = np.where(thigh_sample)[1]
+            sh_x0 = max(0, int(np.percentile(th_xs, 1)) - int(0.025 * gw))
+            sh_x1 = min(gw, int(np.percentile(th_xs, 99)) + int(0.025 * gw))
+            cand_wd[:, :sh_x0] = False
+            cand_wd[:, sh_x1:] = False
+            if len(belt_ys) < 80:
+                # Without a visible belt, trim open-jacket hem flaps hanging over outer left/right hips
+                sh_w_span = max(1, sh_x1 - sh_x0)
+                flap_y = min(y_hem_cut, y_waist_cut + int(0.055 * gh))
+                cand_wd[y_waist_cut:flap_y, : sh_x0 + int(0.24 * sh_w_span)] = False
+                cand_wd[y_waist_cut:flap_y, sh_x1 - int(0.24 * sh_w_span) :] = False
+
+        # Heal internal acid-wash denim highlights without bridging bare legs or bags (`ATR 16`)
+        if float(cand_wd.mean()) >= 0.04:
+            closed_wd = (
+                cv2.morphologyEx(
+                    cand_wd.astype(np.uint8) * 255,
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                )
+                > 0
+            )
+            filled_wd = ndimage.binary_fill_holes(closed_wd)
+            hole_only = filled_wd & (~closed_wd)
+            if np.any(hole_only):
+                lbl_h, n_h = ndimage.label(hole_only)
+                for hi in range(1, n_h + 1):
+                    hc = lbl_h == hi
+                    if int(hc.sum()) > int(0.018 * gh * gw) or np.any(hc & (bare_legs | (pred_map == 16))):
+                        filled_wd[hc] = False
+            filled_wd[y_hem_cut:, :] = False
+            filled_wd[:y_waist_cut, :] = False
+            target_raw = filled_wd & (~bare_legs) & (pred_map != 16)
+
+    if float(target_raw.mean()) < 0.025 or (not headless_waist_down_lower and float(distractor_raw.mean()) < 0.010):
+        return arr, False
+
+    target_u8 = target_raw.astype(np.uint8) * 255
+    n_cc, cc_lbl, cc_st, _ = cv2.connectedComponentsWithStats(target_u8, connectivity=8)
+    if n_cc <= 1:
+        return arr, False
+    max_area = int(cc_st[1:, cv2.CC_STAT_AREA].max())
+    keep_m = np.zeros_like(target_u8)
+    for idx in range(1, n_cc):
+        if int(cc_st[idx, cv2.CC_STAT_AREA]) >= max(64, int(0.08 * max_area)):
+            keep_m[cc_lbl == idx] = 255
+
+    keep_m = cv2.morphologyEx(
+        keep_m,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
+    # Shave 1px skin-contact fringe along face/arm boundaries so zero skin halo clings to sleeves
+    skin_adj = np.isin(pred_map, (11, 14, 15)).astype(np.uint8) * 255
+    if int(np.count_nonzero(skin_adj)) > 0:
+        skin_halo = cv2.dilate(skin_adj, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1) > 0
+        eroded_keep = cv2.erode(keep_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+        keep_m = np.where(skin_halo, eroded_keep, keep_m)
+
+    out = arr.copy()
+    keep_bool = keep_m > 0
+    if int(keep_bool.sum()) < 64:
+        return arr, False
+
+    harmonized_open_front = False
+    # Open-front shirt/jacket inner white T-shirt & lower high-waist trouser gap closer
+    if cloth_type in ("upper", "outerwear"):
+        rgb_f = out[:, :, :3].astype(np.float32)
+        luma = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+        chroma = np.max(rgb_f, axis=2) - np.min(rgb_f, axis=2)
+        white_cand = keep_bool & (luma > 196.0) & (chroma < 24.0)
+        non_white = keep_bool & (~white_cand)
+        if int(non_white.sum()) >= int(0.58 * float(keep_bool.sum())):
+            med_luma_body = float(np.median(luma[non_white]))
+            if med_luma_body < 185.0:
+                ys_k, xs_k = np.where(keep_bool)
+                y0, y1 = int(ys_k.min()), int(ys_k.max())
+                x0, x1 = int(xs_k.min()), int(xs_k.max())
+                bh, bw = max(1, y1 - y0 + 1), max(1, x1 - x0 + 1)
+                wn, wlbl, wst, wcent = cv2.connectedComponentsWithStats(
+                    white_cand.astype(np.uint8) * 255,
+                    connectivity=8,
+                )
+                inner_tee = np.zeros(keep_bool.shape, dtype=bool)
+                for wi in range(1, wn):
+                    if int(wst[wi, cv2.CC_STAT_AREA]) < max(80, int(0.008 * float(keep_bool.sum()))):
+                        continue
+                    wcx = float(wcent[wi, 0])
+                    wy0 = int(wst[wi, cv2.CC_STAT_TOP])
+                    comp = wlbl == wi
+                    sample_ys = np.unique(np.where(comp)[0])[::2]
+                    flanked = 0
+                    for ry in sample_ys:
+                        ox = np.where(non_white[ry])[0]
+                        wx = np.where(comp[ry])[0]
+                        if len(ox) >= 4 and len(wx) >= 1 and ox.min() < wx.min() and ox.max() > wx.max():
+                            flanked += 1
+                    flanked_ratio = flanked / float(max(1, len(sample_ys)))
+                    if (x0 + 0.25 * bw <= wcx <= x0 + 0.75 * bw and flanked_ratio >= 0.40) or (
+                        wy0 <= y0 + int(0.24 * bh) and flanked_ratio >= 0.30
+                    ):
+                        inner_tee |= comp
+
+                if np.any(inner_tee):
+                    harmonized_open_front = True
+                    placket_fill = (
+                        cv2.dilate(
+                            inner_tee.astype(np.uint8) * 255,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                        )
+                        > 0
+                    ) & keep_bool
+                    collar_cut_y = y0 + int(0.06 * bh)
+                    mid_x = (x0 + x1) // 2
+                    for ry in range(collar_cut_y, max(collar_cut_y, y1 - int(0.02 * bh))):
+                        ox = np.where(non_white[ry])[0]
+                        l_ox = ox[ox < mid_x]
+                        r_ox = ox[ox >= mid_x]
+                        if len(l_ox) >= 4 and len(r_ox) >= 4:
+                            gx0, gx1 = int(l_ox.max()), int(r_ox.min())
+                            if 0 < (gx1 - gx0) <= int(0.26 * bw):
+                                keep_m[ry, gx0 : gx1 + 1] = 255
+                                placket_fill[ry, gx0 : gx1 + 1] = True
+
+                    if np.any(placket_fill):
+                        # Copy real adjacent left/right fabric texture inward across the placket so shirt closes seamlessly
+                        filled_rgb = rgb_f.copy()
+                        med_rgb_body = np.median(rgb_f[non_white], axis=0)
+                        for ry in np.unique(np.where(placket_fill)[0]):
+                            p_xs = np.where(placket_fill[ry])[0]
+                            ox = np.where(non_white[ry] & (~placket_fill[ry]))[0]
+                            if len(ox) >= 6:
+                                l_src = ox[ox < p_xs.min()]
+                                r_src = ox[ox > p_xs.max()]
+                                l_col = np.median(rgb_f[ry, l_src[-min(12, len(l_src)) :]], axis=0) if len(l_src) else med_rgb_body
+                                r_col = np.median(rgb_f[ry, r_src[: min(12, len(r_src))]], axis=0) if len(r_src) else med_rgb_body
+                                span_p = max(1.0, float(p_xs.max() - p_xs.min()))
+                                t_row = ((p_xs - p_xs.min()) / span_p)[:, None]
+                                filled_rgb[ry, p_xs] = l_col[None, :] * (1.0 - t_row) + r_col[None, :] * t_row
+                            else:
+                                filled_rgb[ry, p_xs] = med_rgb_body
+                        blend_w = cv2.GaussianBlur(placket_fill.astype(np.float32), (9, 9), sigmaX=2.4)[:, :, None]
+                        out[:, :, :3] = np.clip(rgb_f * (1.0 - blend_w) + filled_rgb * blend_w, 0, 255).astype(np.uint8)
+
+    # Level diagonally T-shirt-occluded waistband on model-worn shorts (`cloth_type == "lower"`)
+    if cloth_type == "lower":
+        ys_l, xs_l = np.where(keep_bool)
+        if len(ys_l) >= 200:
+            ly0, ly1 = int(ys_l.min()), int(ys_l.max())
+            lx0, lx1 = int(xs_l.min()), int(xs_l.max())
+            lh, lw = max(1, ly1 - ly0 + 1), max(1, lx1 - lx0 + 1)
+            if (float(lh) / float(lw)) < 1.25 and lw >= 40:
+                l_quarter = keep_bool[:, lx0 + int(0.10 * lw) : lx0 + int(0.35 * lw)]
+                r_quarter = keep_bool[:, lx0 + int(0.65 * lw) : lx0 + int(0.90 * lw)]
+                if np.any(l_quarter) and np.any(r_quarter):
+                    lt_y = int(np.percentile(np.where(l_quarter)[0], 5))
+                    rt_y = int(np.percentile(np.where(r_quarter)[0], 5))
+                    if abs(lt_y - rt_y) > int(0.12 * lh):
+                        # Meet near mid-waist: trim sharp high pocket peak & smoothly extend lit lower fabric up
+                        target_top = max(0, int(round(0.45 * min(lt_y, rt_y) + 0.55 * max(lt_y, rt_y))) - int(0.03 * lh))
+                        keep_m[:target_top, :] = 0
+                        x_fill_0 = lx0 + int(0.06 * lw)
+                        x_fill_1 = lx1 - int(0.06 * lw)
+                        ext_mask = np.zeros(keep_m.shape, dtype=bool)
+                        for cx_col in range(x_fill_0, max(x_fill_0, x_fill_1)):
+                            col_ys = np.where(keep_m[:, cx_col] > 0)[0]
+                            if len(col_ys) >= 14 and int(col_ys[0]) > target_top:
+                                y_from = target_top
+                                y_to = int(col_ys[0])
+                                gap_h = y_to - y_from
+                                # Sample 8px below the T-shirt's dark hem cast-shadow for seamless fabric tone
+                                s0 = min(int(col_ys[-1]) - 6, y_to + 8)
+                                s1 = min(int(col_ys[-1]) + 1, s0 + max(12, gap_h))
+                                strip = out[s0:s1, cx_col : cx_col + 1, :3]
+                                if strip.shape[0] >= 2:
+                                    stretched = cv2.resize(strip, (1, gap_h + 6), interpolation=cv2.INTER_LINEAR)
+                                    out[y_from : min(gh, y_to + 6), cx_col, :3] = stretched[: min(gh, y_to + 6) - y_from, 0]
+                                    keep_m[y_from:y_to, cx_col] = 255
+                                    ext_mask[y_from : min(gh, y_to + 6), cx_col] = True
+                        if np.any(ext_mask):
+                            sm_rgb = cv2.GaussianBlur(out[:, :, :3], (7, 5), sigmaX=1.8)
+                            out[:, :, :3] = np.where(ext_mask[:, :, None], sm_rgb, out[:, :, :3])
+
+    soft_alpha = cv2.GaussianBlur(keep_m, (3, 3), sigmaX=0.8)
+    # Use fresh `rgba` RGB pixels inside `keep_m` when floodfill had erased parts of `out[:, :, 3]`
+    bridged_alpha = np.where(keep_m > 200, np.uint8(255), np.minimum(out[:, :, 3], soft_alpha))
+    out[:, :, 3] = bridged_alpha.astype(np.uint8)
+    return out, harmonized_open_front
+
+
 def prepare_clean_garment_rgba(
     garment_bytes: bytes,
     *,
@@ -891,7 +1499,7 @@ def prepare_clean_garment_rgba(
     )
     eff_hex = "" if skip_recolor else (color_hex or "").strip().lower()
     g_hash = hashlib.sha256(garment_bytes).hexdigest()[:24]
-    g_cache_key = f"{g_hash}|{ct}|{eff_hex}"
+    g_cache_key = f"v9iso|{g_hash}|{ct}|{eff_hex}"
     cached = _lru_get(_GARMENT_PREP_CACHE, g_cache_key)
     if cached is not None:
         return cached
@@ -938,6 +1546,11 @@ def prepare_clean_garment_rgba(
                 except (Exception, SystemExit) as exc:
                     logger.warning("rembg garment cleanup failed (%s); keeping floodfill result", exc)
 
+    arr, harmonized_open_front = _isolate_target_garment_only_rgba(
+        arr,
+        rgb_pil=rgba.convert("RGB"),
+        cloth_type=ct,
+    )
     arr = _decontaminate_edge_halos(arr)
 
     fg = arr[:, :, 3] >= 24
@@ -948,7 +1561,10 @@ def prepare_clean_garment_rgba(
     bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
     bodice = _measure_bodice_stats(arr, bbox)
 
-    arr, clean_collar_applied = _clean_inner_collar_cavity(arr, bbox, bodice, ct)
+    if harmonized_open_front:
+        clean_collar_applied = True
+    else:
+        arr, clean_collar_applied = _clean_inner_collar_cavity(arr, bbox, bodice, ct)
     arr = _apply_variant_color_recoloring(
         arr,
         bodice,
@@ -1011,11 +1627,25 @@ def composite_garment_studio_white(
         garment_category=garment_category,
     )
     garment_im = Image.fromarray(prepared.rgba, mode="RGBA")
-    fitted = ImageOps.contain(garment_im, (716, 968), method=Image.Resampling.LANCZOS)
+    norm_ct = normalize_cloth_type(cloth_type)
+    gh, gw = prepared.rgba.shape[:2]
+    # Keep short-pants (flat-lays and knee-length Bermuda shorts) at natural studio proportion (~60% width)
+    meta_low = f"{garment_name} {garment_category or ''} {garment_prompt}".lower()
+    is_short_hint = any(k in meta_low for k in ("short", "sooc", "bermuda", "quần đùi", "quan dui"))
+    contain_box = (
+        (460, 560)
+        if (norm_ct == "lower" and (is_short_hint or (float(gh) / float(max(1, gw))) < 1.56))
+        else (716, 968)
+    )
+    fitted = ImageOps.contain(garment_im, contain_box, method=Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), (255, 255, 255, 255))
+    paste_xy = ((CANVAS_W - fitted.width) // 2, (CANVAS_H - fitted.height) // 2)
+
+
+
     canvas.paste(
         fitted,
-        ((CANVAS_W - fitted.width) // 2, (CANVAS_H - fitted.height) // 2),
+        paste_xy,
         fitted,
     )
     out = io.BytesIO()
@@ -1054,58 +1684,22 @@ async def resolve_bytes_or_url(
     if raw_bytes:
         return raw_bytes
     if url:
-        from app.security.vton_security_shield import (
-            MAX_IMAGE_BYTES,
-            InvalidImageMagicBytesError,
-            OutboundUrlAndSsrfGuard,
-            SsrfUrlBlockedError,
-        )
+        from app.config import get_settings
+        from app.security.vton_security_shield import MAX_IMAGE_BYTES, OutboundUrlAndSsrfGuard
 
-        cleaned = url.strip()
-        lower = cleaned.lower()
-        if lower.startswith("data:"):
-            import base64
-
-            _, _, b64_part = cleaned.partition(",")
-            decoded = base64.b64decode(b64_part)
-            if len(decoded) > MAX_IMAGE_BYTES:
-                raise InvalidImageMagicBytesError(
-                    f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
-                )
-            return decoded
-        if lower.startswith("minio://"):
-            # Lock minio:// strictly to public/garment buckets (raises HTTP 403 on private bucket)
-            OutboundUrlAndSsrfGuard.validate_minio_garment_uri(cleaned)
-            raise RuntimeError("Direct minio:// URI must be resolved via MinIO storage client.")
-        if lower.startswith("http://") or lower.startswith("https://"):
-            return await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
-                cleaned,
-                allow_configured_minio=True,
-                max_bytes=MAX_IMAGE_BYTES,
-                timeout_seconds=timeout_seconds,
-                max_redirects=0,
-            )
-        # Allow ONLY safe relative web paths inside `apps/storefront/public/images/` (ZERO arbitrary LFI!)
-        if cleaned.startswith("/"):
-            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
-                cleaned,
-                allowed_prefixes=("/images/",),
-            )
-            storefront_public_dir = (REPO_ROOT / "apps" / "storefront" / "public").resolve()
-            storefront_images_dir = (storefront_public_dir / "images").resolve()
-            candidate = (storefront_public_dir / safe_rel.lstrip("/")).resolve()
-            if not candidate.is_relative_to(storefront_images_dir):
-                raise SsrfUrlBlockedError(
-                    f"Blocked path traversal outside storefront images directory: '{cleaned}'.",
-                    details={"path": cleaned},
-                )
-            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
-                return candidate.read_bytes()
-            raise RuntimeError(f"Storefront image asset not found: '{safe_rel}'.")
-        raise SsrfUrlBlockedError(
-            f"Blocked untrusted local filesystem path or unsupported URL '{cleaned}'.",
-            details={"url": cleaned},
+        cfg = get_settings()
+        resolved = await OutboundUrlAndSsrfGuard.resolve_public_or_garment_asset_bytes(
+            url,
+            minio_endpoint_url=cfg.minio_endpoint_url,
+            allowed_minio_buckets=(cfg.minio_bucket_garments, cfg.minio_bucket_public),
+            private_bucket=cfg.minio_bucket_private_tryon,
+            max_bytes=MAX_IMAGE_BYTES,
+            min_bytes=1,
+            timeout_seconds=timeout_seconds,
         )
+        if resolved:
+            return resolved
+        raise RuntimeError(f"Garment asset not reachable: '{url.strip()}'.")
     raise RuntimeError("Missing required image bytes or reachable URL.")
 
 
@@ -1122,21 +1716,31 @@ def _extract_person_silhouette(rgb_img: Image.Image, person_hash: str = "") -> n
             return cached_entry["person_mask"]
 
     w, h = rgb_img.size
-    sess = _get_rembg_general_session()
     mask: np.ndarray | None = None
-    if sess is not None:
-        try:
-            from rembg import remove
 
-            small = rgb_img.resize((256, 341), Image.Resampling.BILINEAR)
-            rgba_small = remove(small, session=sess, post_process_mask=True).convert("RGBA")
-            alpha_small = np.array(rgba_small.split()[3], dtype=np.uint8)
-            alpha_full = cv2.resize(alpha_small, (w, h), interpolation=cv2.INTER_LINEAR)
-            cand = ndimage.binary_fill_holes(alpha_full > 40)
-            if int(np.count_nonzero(cand)) > 500:
-                mask = cand
-        except (Exception, SystemExit) as exc:
-            logger.warning("rembg silhouette failed (%s); falling back to GrabCut", exc)
+    # Priority 1: Zero-Torch SegFormer-B2 ONNX human silhouette (fast on Apple Silicon CPU!)
+    seg_out = _run_segformer_class_map(rgb_img, person_hash=person_hash)
+    if seg_out is not None:
+        pred_map, _num_cls = seg_out
+        cand = ndimage.binary_fill_holes(pred_map > 0)
+        if int(np.count_nonzero(cand)) > max(500, int(h * w * 0.03)):
+            mask = cand
+
+    if mask is None:
+        sess = _get_rembg_general_session()
+        if sess is not None:
+            try:
+                from rembg import remove
+
+                small = rgb_img.resize((256, 341), Image.Resampling.BILINEAR)
+                rgba_small = remove(small, session=sess, post_process_mask=True).convert("RGBA")
+                alpha_small = np.array(rgba_small.split()[3], dtype=np.uint8)
+                alpha_full = cv2.resize(alpha_small, (w, h), interpolation=cv2.INTER_LINEAR)
+                cand = ndimage.binary_fill_holes(alpha_full > 40)
+                if int(np.count_nonzero(cand)) > 500:
+                    mask = cand
+            except (Exception, SystemExit) as exc:
+                logger.warning("rembg silhouette failed (%s); falling back to GrabCut", exc)
 
     if mask is None:
         # Fast GrabCut fallback on downscaled 192x256
@@ -1191,40 +1795,64 @@ def _extract_old_cloth_mask(
             return cached_entry[cache_field]
 
     w, h = rgb_img.size
-    sess = _get_rembg_cloth_session()
     full_mask: np.ndarray | None = None
-    if sess is not None:
-        try:
-            from rembg import remove
 
-            sw, sh = 256, 341
-            small = rgb_img.resize((sw, sh), Image.Resampling.BILINEAR)
-            category_arg = "lower" if cloth_type == "lower" else ("full" if cloth_type == "overall" else "upper")
+    # Priority 1: Zero-Torch SegFormer-B2 ONNX semantic cloth parser (reuses cached portrait map!)
+    seg_out = _run_segformer_class_map(rgb_img, person_hash=person_hash)
+    if seg_out is not None:
+        pred_map, num_cls = seg_out
+        if num_cls >= 18:
+            # ATR-18: 4=Upper-clothes, 5=Skirt, 6=Pants, 7=Dress, 17=Scarf
+            target_ids = (
+                (5, 6)
+                if cloth_type == "lower"
+                else ((4, 5, 6, 7) if cloth_type == "overall" else (4, 17))
+            )
+        else:
+            # TryVibe-8: 3=UPPER, 4=LOWER, 5=OVERALL, 6=OUTERWEAR, 7=AO_DAI
+            target_ids = (
+                (4,)
+                if cloth_type == "lower"
+                else ((3, 4, 5, 6, 7) if cloth_type == "overall" else (3, 6))
+            )
+        cand = np.isin(pred_map, target_ids) & person_mask
+        if int(np.count_nonzero(cand)) > 300:
+            full_mask = cand
+
+    if full_mask is None:
+        sess = _get_rembg_cloth_session()
+        if sess is not None:
             try:
-                mask_im = remove(
-                    small,
-                    session=sess,
-                    only_mask=True,
-                    cloth_category=category_arg,
-                )
-            except TypeError:
-                mask_im = remove(small, session=sess, only_mask=True)
+                from rembg import remove
 
-            m_arr = np.array(mask_im)
-            if m_arr.ndim == 3:
-                m_arr = m_arr[:, :, 0]
-            if m_arr.shape[0] == sh * 3:
-                band_idx = 1 if cloth_type == "lower" else (2 if cloth_type == "overall" else 0)
-                m_arr = m_arr[band_idx * sh : (band_idx + 1) * sh, :]
-            if m_arr.shape[:2] != (sh, sw):
-                m_arr = cv2.resize(m_arr, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                sw, sh = 256, 341
+                small = rgb_img.resize((sw, sh), Image.Resampling.BILINEAR)
+                category_arg = "lower" if cloth_type == "lower" else ("full" if cloth_type == "overall" else "upper")
+                try:
+                    mask_im = remove(
+                        small,
+                        session=sess,
+                        only_mask=True,
+                        cloth_category=category_arg,
+                    )
+                except TypeError:
+                    mask_im = remove(small, session=sess, only_mask=True)
 
-            cand = cv2.resize(m_arr.astype(np.uint8), (w, h), interpolation=cv2.INTER_LINEAR) > 80
-            cand = cand & person_mask
-            if int(np.count_nonzero(cand)) > 300:
-                full_mask = cand
-        except (Exception, SystemExit) as exc:
-            logger.debug("u2net_cloth_seg parse skipped (%s); using YCrCb skin-exclusion parser", exc)
+                m_arr = np.array(mask_im)
+                if m_arr.ndim == 3:
+                    m_arr = m_arr[:, :, 0]
+                if m_arr.shape[0] == sh * 3:
+                    band_idx = 1 if cloth_type == "lower" else (2 if cloth_type == "overall" else 0)
+                    m_arr = m_arr[band_idx * sh : (band_idx + 1) * sh, :]
+                if m_arr.shape[:2] != (sh, sw):
+                    m_arr = cv2.resize(m_arr, (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+                cand = cv2.resize(m_arr.astype(np.uint8), (w, h), interpolation=cv2.INTER_LINEAR) > 80
+                cand = cand & person_mask
+                if int(np.count_nonzero(cand)) > 300:
+                    full_mask = cand
+            except (Exception, SystemExit) as exc:
+                logger.debug("u2net_cloth_seg parse skipped (%s); using YCrCb skin-exclusion parser", exc)
 
     if full_mask is None:
         rgb_np = np.array(rgb_img, dtype=np.uint8)
@@ -1744,7 +2372,7 @@ def _is_high_neck_garment(garment_name: str, anchors: GarmentAnchors, cloth_type
     lower = (garment_name or "").lower()
     if any(
         tok in lower
-        for tok in ("cổ lọ", "co lo", "turtleneck", "cổ trụ", "áo dài", "ao dai", "mock neck")
+        for tok in ("cổ lọ", "co lo", "turtleneck", "cổ trụ", "co tru", "ao dai", "mock neck")
     ):
         return True
     collar_depth = anchors.collar_bottom_y - anchors.collar_top_y
@@ -2690,37 +3318,6 @@ class PhotometricInpaintWarpProvider(BaseVtonProvider):
             width=CANVAS_W,
             height=CANVAS_H,
             notes="Synthesized via Tier 4 Photometric Inpaint (INPAINT_TELEA + TPS Cage + CIE-LAB).",
-        )
-
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
-        digest = hashlib.sha256(
-            "|".join(
-                [
-                    self.name,
-                    request.user_id,
-                    request.garment_sku_id,
-                    request.person_image_fingerprint,
-                    request.garment_category,
-                    request.aspect_ratio,
-                ]
-            ).encode("utf-8")
-        ).hexdigest()[:20]
-        job_id = f"tryon_photometric_{digest}"
-        object_key = f"previews/{request.user_id}/{job_id}.webp"
-        return VTONResult(
-            job_id=job_id,
-            provider=self.name,
-            status="COMPLETED",
-            result_bucket=self.private_bucket,
-            result_object_key=object_key,
-            preview_url=f"minio://{self.private_bucket}/{object_key}",
-            aspect_ratio=request.aspect_ratio,
-            latency_ms=15,
-            created_at=now,
-            expires_at=expires_at,
-            notes="PhotometricInpaintWarpProvider ready.",
         )
 
     async def health_check(self) -> bool:

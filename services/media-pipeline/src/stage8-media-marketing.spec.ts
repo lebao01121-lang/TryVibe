@@ -52,13 +52,16 @@ function createTestConfig(): MediaPipelineConfig {
       minioAccessKey: 'test',
       minioSecretKey: 'test',
       minioConfigured: true,
+      bucketAssets: 'atelier-assets',
       buckets: {
         public: 'atelier-public',
-        assets: 'atelier-public',
+        assets: 'atelier-assets',
         garments: 'atelier-garments',
         privateTryOn: 'atelier-private-tryon',
+        privateDocuments: 'atelier-documents',
       },
       paymentPromoServiceUrl: 'http://127.0.0.1:4007',
+      catalogLookbookServiceUrl: 'http://127.0.0.1:4002',
       rabbitmqUrl: 'amqp://127.0.0.1:5672',
       rabbitmqConfigured: false,
     },
@@ -293,7 +296,7 @@ describe('Stage 8 Media-Pipeline — Video Magic Bytes (<=25MB), Reference Lock 
       return err instanceof MediaApiException && err.errorCode === ErrorCode.VALIDATION_ERROR;
     });
 
-    // 5. Direct upload of payment_advice (UNC), HERO_POSTER, and EDITORIAL_PHOTO images
+    // 5. Direct upload of payment_advice (UNC -> private atelier-documents), HERO_POSTER, and EDITORIAL_PHOTO images
     const realPng = await createRealPngBuffer(600, 400);
     const uncAsset = await mediaService.uploadAndFinalize(
       {
@@ -306,7 +309,13 @@ describe('Stage 8 Media-Pipeline — Video Magic Bytes (<=25MB), Reference Lock 
     );
     expect(uncAsset.status).toBe(MediaAssetStatus.READY);
     expect(uncAsset.assetType).toBe(MediaAssetType.PAYMENT_ADVICE);
-    expect(uncAsset.publicUrl).toContain('/v1/media/public/');
+    expect(uncAsset.bucketName).toBe('atelier-documents');
+    expect(uncAsset.publicUrl).toBeUndefined();
+    await expect(
+      mediaService.getPublicObject('atelier-documents', uncAsset.originalKey),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof MediaApiException && err.getStatus() === 403,
+    );
 
     const posterAsset = await mediaService.uploadAndFinalize(
       {
@@ -399,6 +408,24 @@ describe('Stage 8 Media-Pipeline — Video Magic Bytes (<=25MB), Reference Lock 
       );
     });
 
+    // 3b. SUPER_ADMIN passing force=true with x-mfa-verified header OMITTED (mfaHeaderProvided=false) -> MUST STILL throw 403 MFA_REQUIRED
+    const superAdminMissingMfaHeader: MediaActorContext = {
+      ...baseActor,
+      roles: ['SUPER_ADMIN'],
+      isSuperAdmin: true,
+      mfaHeaderProvided: false,
+      mfaVerified: false,
+    };
+    await expect(
+      mediaService.deleteAsset(video.id, superAdminMissingMfaHeader, { force: true }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof MediaApiException &&
+        err.getStatus() === 403 &&
+        err.errorCode === ErrorCode.MFA_REQUIRED
+      );
+    });
+
     // 4. SUPER_ADMIN with 2FA + force=true -> deletes MinIO + DB, triggers on-asset-deleted callback
     notifyAssetDeletedSpy.mockResolvedValueOnce({
       assetId: video.id,
@@ -432,6 +459,61 @@ describe('Stage 8 Media-Pipeline — Video Magic Bytes (<=25MB), Reference Lock 
     // Asset no longer exists in DB or MinIO
     expect(objectStore.has(`${video.bucketName}::${video.originalKey}`)).toBe(false);
     await expect(mediaService.getAssetById(video.id, superAdminWithMfa)).rejects.toThrow();
+
+    // 5. Phase 3C: Deleting LOOKBOOK_PHOTO (raw in atelier-assets) & TRYON_FLAT_3_4 (raw in atelier-garments)
+    // purges generated public WebP variants (960w, 1600w, 720w, flat_preview_768x1024) from atelier-public!
+    checkAssetUsageSpy.mockResolvedValue({
+      assetId: 'none',
+      inUse: false,
+      activeOrScheduledCount: 0,
+      slotIds: [],
+      campaignId: null,
+      campaignName: null,
+      endsAt: null,
+      slots: [],
+    });
+    const pngBuf = await createRealPngBuffer(800, 1200);
+    const lookbookAsset = await mediaService.uploadAndFinalize(
+      {
+        assetType: MediaAssetType.LOOKBOOK_PHOTO,
+        fileName: 'phase3c-lookbook.png',
+        mimeType: 'image/png',
+        buffer: pngBuf,
+      },
+      baseActor,
+    );
+    expect(objectStore.has(`atelier-public::variants/${lookbookAsset.id}/960w.webp`)).toBe(true);
+    expect(objectStore.has(`atelier-public::variants/${lookbookAsset.id}/1600w.webp`)).toBe(true);
+    await mediaService.deleteAsset(lookbookAsset.id, baseActor);
+    expect(objectStore.has(`${lookbookAsset.bucketName}::${lookbookAsset.originalKey}`)).toBe(false);
+    expect(objectStore.has(`atelier-public::variants/${lookbookAsset.id}/960w.webp`)).toBe(false);
+    expect(objectStore.has(`atelier-public::variants/${lookbookAsset.id}/1600w.webp`)).toBe(false);
+
+    const flatAsset = await mediaService.uploadAndFinalize(
+      {
+        assetType: MediaAssetType.TRYON_FLAT_3_4,
+        fileName: 'phase3c-flat.png',
+        mimeType: 'image/png',
+        buffer: pngBuf,
+      },
+      baseActor,
+    );
+    expect(objectStore.has(`atelier-garments::garments/${flatAsset.id}/flat_768x1024.webp`)).toBe(
+      true,
+    );
+    expect(objectStore.has(`atelier-public::variants/${flatAsset.id}/720w.webp`)).toBe(true);
+    expect(
+      objectStore.has(`atelier-public::variants/${flatAsset.id}/flat_preview_768x1024.webp`),
+    ).toBe(true);
+    await mediaService.deleteAsset(flatAsset.id, baseActor);
+    expect(objectStore.has(`${flatAsset.bucketName}::${flatAsset.originalKey}`)).toBe(false);
+    expect(objectStore.has(`atelier-garments::garments/${flatAsset.id}/flat_768x1024.webp`)).toBe(
+      false,
+    );
+    expect(objectStore.has(`atelier-public::variants/${flatAsset.id}/720w.webp`)).toBe(false);
+    expect(
+      objectStore.has(`atelier-public::variants/${flatAsset.id}/flat_preview_768x1024.webp`),
+    ).toBe(false);
   });
 
   it('generates framed TryVibe Promo Poster PNG with real ISO/IEC 18004 QR code and stores in MinIO', async () => {
@@ -464,7 +546,7 @@ describe('Stage 8 Media-Pipeline — Video Magic Bytes (<=25MB), Reference Lock 
     // 3. Generate Promo Poster
     const poster = await mediaService.generatePromoPoster(
       {
-        productName: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc 22 Momme',
+        productName: 'Áo Polo Nam Dệt Kim Pique Bông Ai Cập',
         imageUrl: prodAsset.publicUrl,
         originalPriceVnd: 2_450_000,
         salePriceVnd: 1_715_000,

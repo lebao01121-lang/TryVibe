@@ -37,6 +37,9 @@ from .gpu_probe import (
 )
 from .security import (
     MAX_IMAGE_BYTES,
+    MAX_IMAGE_HEIGHT,
+    MAX_IMAGE_PIXELS,
+    MAX_IMAGE_WIDTH,
     MAX_VIDEO_CLIP_BYTES,
     RemoteGpuInsufficientVramError,
     VideoWeightsNotInstalledError,
@@ -52,6 +55,7 @@ logger = logging.getLogger("atelier.ai_tryon_video_worker.motion_clip")
 
 MAX_CLIP_DURATION_SECONDS = 5.0
 MAX_CLIP_FRAMES = 120
+MAX_CLIP_TOTAL_PIXELS = 128_000_000  # Cumulative decoded frame-pixel budget (SEC-COM-05 OOM cap)
 MIN_CLIP_FPS = 8
 MAX_CLIP_FPS = 30
 
@@ -288,12 +292,27 @@ def _decode_video_clip_frames_in_memory(
                     code="INVALID_CLIP_DURATION",
                     details={"durationSeconds": round(est_dur, 2), "maxSeconds": max_duration_seconds},
                 )
+        cumulative_pixels = 0
         for frame in container.decode(video=0):
             if len(frames) >= max_frames:
                 raise WorkerValidationError(
                     f"Video clip exceeds maximum {max_frames} frames limit (5s @ 24fps).",
                     code="CLIP_FRAME_LIMIT_EXCEEDED",
                     details={"maxFrames": max_frames},
+                )
+            fw, fh = int(frame.width or 0), int(frame.height or 0)
+            if fw <= 0 or fh <= 0 or fw > MAX_IMAGE_WIDTH or fh > MAX_IMAGE_HEIGHT or (fw * fh) > MAX_IMAGE_PIXELS:
+                raise WorkerValidationError(
+                    f"Video frame dimensions ({fw}x{fh}) exceed maximum allowed limit ({MAX_IMAGE_WIDTH}x{MAX_IMAGE_HEIGHT}).",
+                    code="INVALID_IMAGE_MAGIC_BYTES",
+                    details={"width": fw, "height": fh, "maxWidth": MAX_IMAGE_WIDTH, "maxHeight": MAX_IMAGE_HEIGHT},
+                )
+            cumulative_pixels += fw * fh
+            if cumulative_pixels > MAX_CLIP_TOTAL_PIXELS:
+                raise WorkerValidationError(
+                    f"Decoded video clip exceeds cumulative pixel budget ({MAX_CLIP_TOTAL_PIXELS} px).",
+                    code="CLIP_PIXEL_BUDGET_EXCEEDED",
+                    details={"totalPixels": cumulative_pixels, "maxTotalPixels": MAX_CLIP_TOTAL_PIXELS},
                 )
             frames.append(frame.to_ndarray(format="rgb24"))
 
@@ -551,6 +570,7 @@ class MotionClipEngine:
                             "maxSeconds": MAX_CLIP_DURATION_SECONDS,
                         },
                     )
+                cumulative_frame_pixels = 0
                 for idx, raw_frame in enumerate(frames_b64):
                     f_buf = decode_base64_to_bytearray(
                         raw_frame,
@@ -561,6 +581,19 @@ class MotionClipEngine:
                     raw_frame_buffers.append(f_buf)
                     validate_image_magic_bytes(f_buf, label=f"framesB64[{idx}]")
                     with Image.open(io.BytesIO(bytes(f_buf))) as f_img:
+                        fw, fh = f_img.size
+                        cumulative_frame_pixels += fw * fh
+                        if cumulative_frame_pixels > MAX_CLIP_TOTAL_PIXELS:
+                            raise WorkerValidationError(
+                                f"framesB64 cumulative pixel count ({cumulative_frame_pixels} px) "
+                                f"exceeds maximum allowed budget ({MAX_CLIP_TOTAL_PIXELS} px).",
+                                code="CLIP_PIXEL_BUDGET_EXCEEDED",
+                                details={
+                                    "frameIndex": idx,
+                                    "totalPixels": cumulative_frame_pixels,
+                                    "maxTotalPixels": MAX_CLIP_TOTAL_PIXELS,
+                                },
+                            )
                         frames_rgb.append(np.array(f_img.convert("RGB"), dtype=np.uint8, copy=True))
             else:
                 raw_video_buf = decode_base64_to_bytearray(

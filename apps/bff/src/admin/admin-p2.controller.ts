@@ -7,6 +7,7 @@ import {
   HttpException,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -15,18 +16,15 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { canRolesReadCostFields } from '@atelier/ai-harness';
 import {
-  canReadCostPrice,
+  asRecord,
+  BatchCycleCountRequestDtoSchema,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
   Permission,
   Role,
   type JwtAccessPayload,
-  type PnlWaterfallDailyPointDto,
-  type PnlWaterfallResponse,
-  type PnlWaterfallTopSkuDto,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
@@ -49,12 +47,10 @@ import {
   RequirePermissions,
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
+import { projectChatProofAndOrderByRole } from '../common/pii-projection';
+import { RealtimeGateway, RootRealtimeGateway } from '../realtime/realtime.gateway';
+import { BiPnlWaterfallService } from './bi-pnl-waterfall.service';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
@@ -120,20 +116,6 @@ function toFiniteNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
-function toYmd(value: unknown): string | null {
-  if (value instanceof Date) {
-    return value.toISOString().slice(0, 10);
-  }
-  if (typeof value === 'string' && value.trim().length >= 10) {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return new Date(parsed).toISOString().slice(0, 10);
-    }
-    return value.trim().slice(0, 10);
-  }
-  return null;
-}
-
 function formatDayLabel(ymd: string): string {
   const parts = ymd.split('-');
   if (parts.length === 3) {
@@ -145,6 +127,8 @@ function formatDayLabel(ymd: string): string {
 @Controller(['api/v1/admin', 'bff/v1/admin'])
 @UseGuards(JwtAuthGuard, AdminPortalGuard)
 export class AdminP2Controller {
+  private readonly biPnlWaterfall: BiPnlWaterfallService;
+
   constructor(
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
@@ -152,7 +136,17 @@ export class AdminP2Controller {
     private readonly cacheInvalidation: CacheInvalidationService,
     @Inject(BffRedisService) private readonly redis: BffRedisService,
     @Inject(AuditLoggerService) private readonly audit: AuditLoggerService,
-  ) {}
+    @Optional()
+    @Inject(BiPnlWaterfallService)
+    biPnlWaterfall?: BiPnlWaterfallService,
+    @Optional() @Inject(RealtimeGateway) private readonly realtimeGateway?: RealtimeGateway,
+    @Optional()
+    @Inject(RootRealtimeGateway)
+    private readonly rootRealtimeGateway?: RootRealtimeGateway,
+  ) {
+    this.biPnlWaterfall =
+      biPnlWaterfall ?? new BiPnlWaterfallService(this.config, this.proxy);
+  }
 
   // ============================================================================
   // Shared Zero-Trust Security & Snapshot Helpers
@@ -193,6 +187,64 @@ export class AdminP2Controller {
       'x-user-email': user.email,
       'x-actor-roles': user.roles.join(','),
     };
+  }
+
+  private async fetchSingleResourceBefore(
+    url: string,
+    id: string,
+    req: Request,
+    correlationId: string,
+    user: JwtAccessPayload,
+    idKeys: readonly string[] = ['id', 'code', 'slug'],
+    includeInternalSecret = false,
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      const res = await this.proxy.request({
+        method: 'GET',
+        url,
+        req,
+        correlationId,
+        timeoutMs: 3000,
+        extraHeaders: {
+          ...this.buildActorHeaders(user),
+          ...(includeInternalSecret
+            ? { 'x-internal-secret': this.config.internalServiceSecret }
+            : {}),
+        },
+      });
+      if (!res.ok) return null;
+      const rootRec = asRecord(res.body);
+      const rawData = rootRec && rootRec.data !== undefined ? rootRec.data : res.body;
+      if (Array.isArray(rawData)) {
+        const items = extractDataList(res.body);
+        const targetLower = id.trim().toLowerCase();
+        return (
+          items.find((item) =>
+            idKeys.some((key) => {
+              const v = item[key];
+              return typeof v === 'string' && v.trim().toLowerCase() === targetLower;
+            }),
+          ) ?? null
+        );
+      }
+      const dataObj = extractDataObject(res.body);
+      if (!dataObj) return null;
+      if (Array.isArray(dataObj.items)) {
+        const items = extractDataList(res.body);
+        const targetLower = id.trim().toLowerCase();
+        return (
+          items.find((item) =>
+            idKeys.some((key) => {
+              const v = item[key];
+              return typeof v === 'string' && v.trim().toLowerCase() === targetLower;
+            }),
+          ) ?? null
+        );
+      }
+      return Object.keys(dataObj).length > 0 ? dataObj : null;
+    } catch {
+      return null;
+    }
   }
 
   private async findByIdFromListEndpoint(
@@ -340,8 +392,8 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const fallbackBefore = await this.findByIdFromListEndpoint(
-      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin?limit=200`,
+    const fallbackBefore = await this.fetchSingleResourceBefore(
+      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin/${encodeURIComponent(id)}`,
       id,
       req,
       correlationId,
@@ -401,8 +453,8 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const fallbackBefore = await this.findByIdFromListEndpoint(
-      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin?limit=200`,
+    const fallbackBefore = await this.fetchSingleResourceBefore(
+      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin/${encodeURIComponent(id)}`,
       id,
       req,
       correlationId,
@@ -451,11 +503,7 @@ export class AdminP2Controller {
 
   @Post('promotions/:id/approve-draft')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-    Permission.CATALOG_AI_APPROVE,
-    Permission.CATALOG_PRODUCT_WRITE,
-  )
+  @RequirePermissions(Permission.MARKETING_HITL_APPROVE)
   async approvePromotionDraft(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -464,12 +512,10 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    if (user.roles.includes(Role.SUPER_ADMIN)) {
-      this.assertMfaVerified(user, correlationId);
-    }
+    this.assertSuperAdminWithMfa(user, correlationId);
 
-    const fallbackBefore = await this.findByIdFromListEndpoint(
-      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin?limit=200`,
+    const fallbackBefore = await this.fetchSingleResourceBefore(
+      `${this.config.paymentPromoServiceUrl}/v1/promotions/admin/${encodeURIComponent(id)}`,
       id,
       req,
       correlationId,
@@ -482,6 +528,8 @@ export class AdminP2Controller {
       ...bodyObj,
       approvedBy: user.sub,
       approvedByEmail: user.email,
+      actorRole: Role.SUPER_ADMIN,
+      actorRoles: user.roles,
     };
 
     const upstream = await this.proxy.request({
@@ -589,7 +637,7 @@ export class AdminP2Controller {
 
   @Post('payments/sepay/sync')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(Permission.ORDER_READ, Permission.ORDER_REFUND_APPROVE)
+  @RequireAnyPermission(Permission.ORDER_MANAGE, Permission.ORDER_REFUND_APPROVE)
   async syncSePayTransactions(
     @Body() body: unknown,
     @Req() req: Request,
@@ -1794,10 +1842,10 @@ export class AdminP2Controller {
     );
   }
 
-  @Post('inventory/transfers')
+  @Post('inventory/cycle-count')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(Permission.INVENTORY_STOCK_WRITE)
-  async createInventoryTransfer(
+  async submitBatchCycleCount(
     @Body() body: unknown,
     @Req() req: Request,
     @Res() res: Response,
@@ -1806,47 +1854,44 @@ export class AdminP2Controller {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     this.assertMfaVerified(user, correlationId);
 
-    const bodyObj = asRecord(body) ?? {};
+    const parsed = BatchCycleCountRequestDtoSchema.safeParse(body);
+    if (!parsed.success) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          parsed.error.issues[0]?.message ??
+            'Dữ liệu kiểm kê kho hàng loạt (cycle-count) không hợp lệ.',
+          parsed.error.flatten(),
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
     const forwardedBody = {
-      ...bodyObj,
+      ...parsed.data,
       actorId: user.sub,
       actorEmail: user.email,
     };
 
     const upstream = await this.proxy.request({
       method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/inventory/transfers`,
+      url: `${this.config.inventoryServiceUrl}/v1/inventory/cycle-count`,
       req,
       body: forwardedBody,
       correlationId,
+      timeoutMs: 20_000,
       extraHeaders: this.buildActorHeaders(user),
     });
 
     let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
       const afterData = extractDataObject(upstream.body);
-      const beforeJsonb =
-        afterData?.fromBefore || afterData?.toBefore
-          ? {
-              from: afterData.fromBefore ?? null,
-              to: afterData.toBefore ?? null,
-            }
-          : asRecord(afterData?.before);
-      const afterJsonb =
-        afterData?.fromAfter || afterData?.toAfter
-          ? {
-              transferRef: afterData.transferRef ?? null,
-              from: afterData.fromAfter ?? null,
-              to: afterData.toAfter ?? null,
-            }
-          : afterData;
-
       const resourceId =
-        typeof afterData?.transferRef === 'string'
-          ? afterData.transferRef
-          : typeof bodyObj.sku === 'string'
-            ? bodyObj.sku
-            : null;
+        typeof afterData?.batchCode === 'string'
+          ? afterData.batchCode
+          : parsed.data.warehouseCode;
 
       const [revalResult] = await Promise.all([
         this.cacheInvalidation.invalidateAndRevalidate(
@@ -1857,11 +1902,11 @@ export class AdminP2Controller {
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
-          action: 'INVENTORY_STOCK_TRANSFERRED',
-          resourceType: 'inventory_transfer',
+          action: 'INVENTORY_BATCH_CYCLE_COUNT',
+          resourceType: 'inventory_cycle_count',
           resourceId,
-          beforeJsonb,
-          afterJsonb,
+          beforeJsonb: null,
+          afterJsonb: afterData,
           correlationId,
           ipAddress: this.proxy.extractClientIp(req),
         }),
@@ -1869,6 +1914,7 @@ export class AdminP2Controller {
       revalidation = revalResult;
     }
 
+    res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       attachRevalidationMeta(redactBffLayer5Fields(payload, user.roles), revalidation),
     );
@@ -1892,6 +1938,7 @@ export class AdminP2Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
 
+    let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
       const afterJsonb = extractDataObject(upstream.body);
       const resourceId =
@@ -1900,20 +1947,31 @@ export class AdminP2Controller {
           : typeof afterJsonb?.id === 'string'
             ? afterJsonb.id
             : null;
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'INVENTORY_WAREHOUSE_CREATED',
-        resourceType: 'warehouse',
-        resourceId,
-        beforeJsonb: null,
-        afterJsonb,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const [revalResult] = await Promise.all([
+        this.cacheInvalidation.invalidateAndRevalidate(
+          ['storefront', 'showrooms', 'products', 'bootstrap'],
+          ['/', '/cua-hang', '/bo-suu-tap'],
+          correlationId,
+          ['storefront:showrooms*'],
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'INVENTORY_WAREHOUSE_CREATED',
+          resourceType: 'warehouse',
+          resourceId,
+          beforeJsonb: null,
+          afterJsonb,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
+      revalidation = revalResult;
     }
 
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      attachRevalidationMeta(payload, revalidation),
+    );
   }
 
   @Patch('inventory/warehouses/:code')
@@ -1944,25 +2002,37 @@ export class AdminP2Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
 
+    let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
       const { beforeJsonb, afterJsonb } = this.extractBeforeAfter(
         upstream.body,
         fallbackBefore,
       );
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'INVENTORY_WAREHOUSE_UPDATED',
-        resourceType: 'warehouse',
-        resourceId: code,
-        beforeJsonb,
-        afterJsonb,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const [revalResult] = await Promise.all([
+        this.cacheInvalidation.invalidateAndRevalidate(
+          ['storefront', 'showrooms', 'products', 'bootstrap'],
+          ['/', '/cua-hang', '/bo-suu-tap'],
+          correlationId,
+          ['storefront:showrooms*'],
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'INVENTORY_WAREHOUSE_UPDATED',
+          resourceType: 'warehouse',
+          resourceId: code,
+          beforeJsonb,
+          afterJsonb,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
+      revalidation = revalResult;
     }
 
-    this.proxy.sendProxyResponse(res, upstream);
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      attachRevalidationMeta(payload, revalidation),
+    );
   }
 
   @Patch('inventory/stock/:sku/threshold')
@@ -2166,7 +2236,10 @@ export class AdminP2Controller {
 
   @Post('procurement/payables/:id/mark-paid')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(Permission.INVENTORY_PO_APPROVE, Permission.FINANCE_COST_PRICE_READ)
+  @RequireAnyPermission(
+    Permission.INVENTORY_PO_APPROVE,
+    Permission.PROCUREMENT_INBOUND_MANAGE,
+  )
   async markPayablePaid(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -2410,13 +2483,14 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const fallbackBefore = await this.findByIdFromListEndpoint(
-      `${this.config.orderRmaServiceUrl}/v1/admin/rma?limit=200`,
+    const fallbackBefore = await this.fetchSingleResourceBefore(
+      `${this.config.orderRmaServiceUrl}/v1/admin/rma/${encodeURIComponent(id)}`,
       id,
       req,
       correlationId,
       user,
-      ['id'],
+      ['id', 'rmaCode'],
+      true,
     );
 
     const bodyObj = asRecord(body) ?? {};
@@ -2565,6 +2639,8 @@ export class AdminP2Controller {
         correlationId,
         ipAddress: this.proxy.extractClientIp(req),
       });
+      this.realtimeGateway?.disconnectUserSockets(id, 'USER_DELETED');
+      this.rootRealtimeGateway?.disconnectUserSockets(id, 'USER_DELETED');
     }
 
     this.proxy.sendProxyResponse(res, upstream);
@@ -2619,6 +2695,8 @@ export class AdminP2Controller {
         correlationId,
         ipAddress: this.proxy.extractClientIp(req),
       });
+      this.realtimeGateway?.disconnectUserSockets(id, 'MFA_RESET');
+      this.rootRealtimeGateway?.disconnectUserSockets(id, 'MFA_RESET');
     }
 
     this.proxy.sendProxyResponse(res, upstream);
@@ -2631,7 +2709,6 @@ export class AdminP2Controller {
   @Get('customers')
   @RequireAnyPermission(
     Permission.ORDER_READ,
-    Permission.CATALOG_PRODUCT_READ,
     Permission.ADMIN_AUDIT_READ,
   )
   async listCustomersCrm(
@@ -2641,13 +2718,49 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const qs = buildCanonicalQueryString(query);
+    const userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
+    const canReadCrmCustomers =
+      user.roles.includes(Role.SUPER_ADMIN) ||
+      userPermissions.includes(Permission.ORDER_READ) ||
+      userPermissions.includes(Permission.ADMIN_AUDIT_READ);
+    if (!canReadCrmCustomers) {
+      throw new HttpException(
+        createApiErrorResponse(
+          ErrorCode.FORBIDDEN,
+          'Tài khoản không có quyền truy cập danh sách thông tin cá nhân khách hàng (yêu cầu order.read hoặc admin.audit.read).',
+          {
+            roles: user.roles,
+            requiredAnyPermission: [
+              Permission.ORDER_READ,
+              Permission.ADMIN_AUDIT_READ,
+            ],
+          },
+          { correlationId, service: this.config.serviceName },
+        ),
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    const rawRfmSegment =
+      typeof query.rfmSegment === 'string' && query.rfmSegment.trim().length > 0
+        ? query.rfmSegment.trim().toUpperCase()
+        : '';
+    const requestedRfmSegment = rawRfmSegment && rawRfmSegment !== 'ALL' ? rawRfmSegment : null;
+
+    const upstreamCustomerQuery = requestedRfmSegment
+      ? {
+          ...query,
+          rfmSegment: undefined,
+          page: 1,
+          limit: 1000,
+        }
+      : query;
+    const qs = buildCanonicalQueryString(upstreamCustomerQuery);
     const internalHeaders = {
       ...this.buildActorHeaders(user),
       'x-internal-secret': this.config.internalServiceSecret,
     };
 
-    const [customersPrimary, ordersRes, rmaRes] = await Promise.all([
+    const [customersPrimary, ordersRes, rmaRes, rfmRes] = await Promise.all([
       this.proxy.request({
         method: 'GET',
         url: `${this.config.upstreams.authCustomerUrl}/v1/customers${qs ? `?${qs}` : ''}`,
@@ -2670,12 +2783,24 @@ export class AdminP2Controller {
         timeoutMs: 4000,
         extraHeaders: internalHeaders,
       }),
+      requestedRfmSegment
+        ? this.proxy
+            .request({
+              method: 'GET',
+              url: `${this.config.upstreams.authCustomerUrl}/v1/admin/crm/rfm-segments`,
+              req,
+              correlationId,
+              timeoutMs: 4000,
+              extraHeaders: internalHeaders,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     let customersRes = customersPrimary;
     if (!customersRes.ok && (customersRes.status === 404 || customersRes.status === 403)) {
       const fallbackQs = buildCanonicalQueryString({
-        ...query,
+        ...upstreamCustomerQuery,
         role: Role.CUSTOMER,
       });
       customersRes = await this.proxy.request({
@@ -2810,8 +2935,30 @@ export class AdminP2Controller {
       }
     }
 
-    const enrichedItems = rawCustomers.map((customer) => {
-      const idKey = typeof customer.id === 'string' ? `id:${customer.id.trim()}` : '';
+    const rfmByUserId = new Map<string, string>();
+    if (rfmRes?.ok) {
+      for (const snap of extractDataList(rfmRes.body)) {
+        const uid =
+          typeof snap.userId === 'string' && snap.userId.trim()
+            ? snap.userId.trim()
+            : typeof snap.customerId === 'string' && snap.customerId.trim()
+              ? snap.customerId.trim()
+              : '';
+        const seg =
+          typeof snap.segment === 'string' && snap.segment.trim()
+            ? snap.segment.trim().toUpperCase()
+            : typeof snap.rfmSegment === 'string' && snap.rfmSegment.trim()
+              ? snap.rfmSegment.trim().toUpperCase()
+              : '';
+        if (uid && seg) {
+          rfmByUserId.set(uid, seg);
+        }
+      }
+    }
+
+    const allEnrichedItems = rawCustomers.map((customer) => {
+      const rawId = typeof customer.id === 'string' ? customer.id.trim() : '';
+      const idKey = rawId ? `id:${rawId}` : '';
       const emailKey =
         typeof customer.email === 'string'
           ? `email:${customer.email.trim().toLowerCase()}`
@@ -2828,11 +2975,17 @@ export class AdminP2Controller {
           recentOrders: [],
           recentRmas: [],
         };
+      const resolvedRfmSegment =
+        (rawId ? rfmByUserId.get(rawId) : undefined) ??
+        (typeof customer.rfmSegment === 'string' && customer.rfmSegment.trim()
+          ? customer.rfmSegment.trim().toUpperCase()
+          : undefined);
 
       return {
         ...customer,
         vipTier: customer.vipTier ?? customer.loyaltyTier ?? 'BRONZE',
         loyaltyTier: customer.loyaltyTier ?? customer.vipTier ?? 'BRONZE',
+        ...(resolvedRfmSegment ? { rfmSegment: resolvedRfmSegment } : {}),
         orderCount: agg.orderCount,
         completedOrderCount: agg.completedOrderCount,
         cancelledOrderCount: agg.cancelledOrderCount,
@@ -2848,11 +3001,25 @@ export class AdminP2Controller {
     const upstreamPagination = asRecord(upstreamData?.pagination);
     const page = Math.max(1, toFiniteNumber(query.page ?? upstreamPagination?.page, 1));
     const limit = Math.max(1, toFiniteNumber(query.limit ?? upstreamPagination?.limit, 50));
-    const total = toFiniteNumber(upstreamPagination?.total, enrichedItems.length);
-    const totalPages = Math.max(
+
+    let enrichedItems = allEnrichedItems;
+    let total = toFiniteNumber(upstreamPagination?.total, allEnrichedItems.length);
+    let totalPages = Math.max(
       1,
       toFiniteNumber(upstreamPagination?.totalPages, Math.ceil(total / limit)),
     );
+
+    if (requestedRfmSegment) {
+      const filteredByRfm = allEnrichedItems.filter((c) => {
+        const seg = (c as { rfmSegment?: string }).rfmSegment;
+        return seg === requestedRfmSegment;
+      });
+      total = filteredByRfm.length;
+      totalPages = Math.max(1, Math.ceil(total / limit));
+      const clampedPage = Math.min(page, totalPages);
+      const startIdx = (clampedPage - 1) * limit;
+      enrichedItems = filteredByRfm.slice(startIdx, startIdx + limit);
+    }
 
     const responseBody = createApiResponse(
       {
@@ -2869,7 +3036,13 @@ export class AdminP2Controller {
       { correlationId, service: this.config.serviceName },
     );
 
-    res.status(200).json(redactBffLayer5Fields(responseBody, user.roles));
+    res.status(200).json(
+      projectChatProofAndOrderByRole(
+        redactBffLayer5Fields(responseBody, user.roles),
+        user.roles,
+        { preserveRoleCostAccess: true },
+      ),
+    );
   }
 
   @Get('reviews')
@@ -3036,675 +3209,8 @@ export class AdminP2Controller {
 
   // ============================================================================
   // 10. Authoritative SQL 4-Layer P&L Waterfall & Unified BI Aggregator
-  //     (ZERO limit=200/1000 truncation + STRICT Layer 5 Cost/COGS/Margin Redaction)
+  //     (Delegated to shared BiPnlWaterfallService — ZERO pagination truncation)
   // ============================================================================
-
-  private async fetchMergedSqlPnlWaterfall(
-    query: Record<string, unknown>,
-    user: JwtAccessPayload,
-    correlationId: string,
-  ): Promise<{
-    canReadCosts: boolean;
-    dateFrom: string | undefined;
-    dateTo: string | undefined;
-    range: '7d' | '30d' | '90d';
-    rangeDays: number;
-    pnl: PnlWaterfallResponse;
-    highRmaSkusFromSql: Array<Record<string, unknown>>;
-    sources: {
-      orderPnlOk: boolean;
-      paymentPnlOk: boolean;
-      usedPaymentWaterfallFallback: boolean;
-    };
-  }> {
-    const now = new Date();
-    const rawRange =
-      typeof query.range === 'string' ? query.range.trim().toLowerCase() : '';
-    const range: '7d' | '30d' | '90d' =
-      rawRange === '7d' ? '7d' : rawRange === '90d' ? '90d' : '30d';
-    const rangeDays = range === '7d' ? 7 : range === '90d' ? 90 : 30;
-
-    let dateFrom =
-      typeof query.dateFrom === 'string' && query.dateFrom.trim().length > 0
-        ? query.dateFrom.trim()
-        : undefined;
-    let dateTo =
-      typeof query.dateTo === 'string' && query.dateTo.trim().length > 0
-        ? query.dateTo.trim()
-        : undefined;
-
-    if (!dateFrom && (rawRange === '7d' || rawRange === '30d' || rawRange === '90d')) {
-      dateFrom = new Date(now.getTime() - rangeDays * 86_400_000).toISOString();
-      dateTo = dateTo ?? now.toISOString();
-    }
-
-    const resolvedOrderChannel =
-      typeof query.orderChannel === 'string' && query.orderChannel.trim()
-        ? query.orderChannel.trim().toUpperCase()
-        : typeof query.channel === 'string' && query.channel.trim()
-          ? query.channel.trim().toUpperCase()
-          : undefined;
-
-    const filterQuery: Record<string, unknown> = {
-      ...(dateFrom ? { dateFrom } : {}),
-      ...(dateTo ? { dateTo } : {}),
-      ...(rawRange === '7d' || rawRange === '30d' || rawRange === '90d'
-        ? { range }
-        : {}),
-      ...(typeof query.skuId === 'string' && query.skuId.trim()
-        ? { skuId: query.skuId.trim() }
-        : {}),
-      ...(typeof query.categoryId === 'string' && query.categoryId.trim()
-        ? { categoryId: query.categoryId.trim() }
-        : {}),
-      ...(typeof query.seasonalCollectionId === 'string' &&
-      query.seasonalCollectionId.trim()
-        ? { seasonalCollectionId: query.seasonalCollectionId.trim() }
-        : {}),
-      ...(typeof query.supplierId === 'string' && query.supplierId.trim()
-        ? { supplierId: query.supplierId.trim() }
-        : {}),
-      ...(resolvedOrderChannel
-        ? { channel: resolvedOrderChannel, orderChannel: resolvedOrderChannel }
-        : {}),
-    };
-    const qs = buildCanonicalQueryString(filterQuery);
-
-    const canReadCosts =
-      canReadCostPrice(user.roles) && canRolesReadCostFields(user.roles);
-
-    const internalHeaders = {
-      ...this.buildActorHeaders(user),
-      'x-internal-secret': this.config.internalServiceSecret,
-    };
-
-    const hasPnlMetrics = (obj: Record<string, unknown> | null): boolean =>
-      Boolean(
-        obj &&
-          (obj.gmvVnd !== undefined ||
-            obj.gmv_vnd !== undefined ||
-            obj.netRevenueVnd !== undefined ||
-            obj.net_revenue_vnd !== undefined ||
-            obj.totalValidOrders !== undefined ||
-            obj.validOrderCount !== undefined),
-      );
-
-    const hasPaymentBiMetrics = (obj: Record<string, unknown> | null): boolean =>
-      Boolean(
-        obj &&
-          (obj.gatewayFeeVnd !== undefined ||
-            obj.gateway_fee_vnd !== undefined ||
-            obj.netSettledVnd !== undefined ||
-            obj.net_settled_vnd !== undefined ||
-            obj.einvoiceNetTotalVnd !== undefined ||
-            obj.einvoice_net_total_vnd !== undefined ||
-            obj.affiliateCommissionVnd !== undefined ||
-            obj.affiliate_commission_vnd !== undefined),
-      );
-
-    // Stage 9B Canonical SQL BI Engine (ZERO limit=200/1000 truncation)
-    const [orderBiRes, paymentBiRes] = await Promise.all([
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.orderRmaServiceUrl}/v1/internal/bi/pnl-waterfall${qs ? `?${qs}` : ''}`,
-        correlationId,
-        timeoutMs: 10_000,
-        extraHeaders: internalHeaders,
-      }),
-      this.proxy.request({
-        method: 'GET',
-        url: `${this.config.paymentPromoServiceUrl}/v1/internal/bi/payment-einvoice-summary${qs ? `?${qs}` : ''}`,
-        correlationId,
-        timeoutMs: 10_000,
-        extraHeaders: internalHeaders,
-      }),
-    ]);
-
-    let orderData = orderBiRes.ok ? extractDataObject(orderBiRes.body) : null;
-    let paymentData = paymentBiRes.ok ? extractDataObject(paymentBiRes.body) : null;
-    let orderPnlOk = hasPnlMetrics(orderData);
-    let paymentPnlOk = hasPaymentBiMetrics(paymentData);
-    let usedPaymentWaterfallFallback = false;
-
-    if (!orderPnlOk) {
-      orderData = null;
-    }
-    if (!paymentPnlOk) {
-      paymentData = null;
-    }
-
-    // Graceful fallback to Stage 5-8 SQL pnl-source endpoints if canonical BI endpoint is unavailable
-    if (!orderData || !paymentData) {
-      const [legacyOrderRes, legacyPayRes] = await Promise.all([
-        !orderData
-          ? this.proxy.request({
-              method: 'GET',
-              url: `${this.config.orderRmaServiceUrl}/v1/orders/reports/pnl-source${qs ? `?${qs}` : ''}`,
-              correlationId,
-              timeoutMs: 8000,
-              extraHeaders: internalHeaders,
-            })
-          : Promise.resolve(null),
-        !paymentData
-          ? this.proxy.request({
-              method: 'GET',
-              url: `${this.config.paymentPromoServiceUrl}/v1/payments/reports/pnl-source${qs ? `?${qs}` : ''}`,
-              correlationId,
-              timeoutMs: 8000,
-              extraHeaders: internalHeaders,
-            })
-          : Promise.resolve(null),
-      ]);
-
-      if (legacyOrderRes?.ok) {
-        const candidate = extractDataObject(legacyOrderRes.body);
-        if (hasPnlMetrics(candidate)) {
-          orderData = candidate;
-          orderPnlOk = true;
-        }
-      }
-      if (legacyPayRes?.ok) {
-        const candidate = extractDataObject(legacyPayRes.body);
-        if (hasPaymentBiMetrics(candidate)) {
-          paymentData = candidate;
-          paymentPnlOk = true;
-        }
-      }
-    }
-
-    if (!orderData && !paymentData) {
-      const waterfallRes = await this.proxy.request({
-        method: 'GET',
-        url: `${this.config.paymentPromoServiceUrl}/v1/payments/reports/pnl-waterfall${qs ? `?${qs}` : ''}`,
-        correlationId,
-        timeoutMs: 8000,
-        extraHeaders: internalHeaders,
-      });
-      if (waterfallRes.ok) {
-        const merged = extractDataObject(waterfallRes.body);
-        orderData = merged;
-        paymentData = merged;
-        usedPaymentWaterfallFallback = true;
-      }
-    }
-
-    const gmvVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(orderData?.gmvVnd, toFiniteNumber(paymentData?.gmvVnd, 0)),
-      ),
-    );
-    const stage9bCombinedDiscountVnd =
-      toFiniteNumber(orderData?.voucherDiscountVnd, 0) +
-      toFiniteNumber(orderData?.comboDiscountVnd, 0) +
-      toFiniteNumber(orderData?.loyaltyDiscountVnd, 0);
-    const voucherComboDiscountVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.voucherComboDiscountVnd,
-          stage9bCombinedDiscountVnd > 0
-            ? stage9bCombinedDiscountVnd
-            : toFiniteNumber(paymentData?.voucherComboDiscountVnd, 0),
-        ),
-      ),
-    );
-    const rmaRefundVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.rmaRefundVnd,
-          toFiniteNumber(
-            paymentData?.rmaRefundVnd ?? paymentData?.refundTotalVnd,
-            0,
-          ),
-        ),
-      ),
-    );
-    const netRevenueVnd =
-      orderData?.netRevenueVnd !== undefined
-        ? Math.round(toFiniteNumber(orderData.netRevenueVnd, 0))
-        : Math.max(0, gmvVnd - voucherComboDiscountVnd - rmaRefundVnd);
-
-    const realizedCogsVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.realizedCogsVnd ?? orderData?.cogsTotalVnd,
-          toFiniteNumber(paymentData?.realizedCogsVnd, 0),
-        ),
-      ),
-    );
-    const rmaRestockCogsReversalVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.rmaRestockCogsReversalVnd,
-          toFiniteNumber(paymentData?.rmaRestockCogsReversalVnd, 0),
-        ),
-      ),
-    );
-    const grossProfitVnd = netRevenueVnd - realizedCogsVnd;
-    const grossMarginPct =
-      netRevenueVnd > 0
-        ? Number(((grossProfitVnd / netRevenueVnd) * 100).toFixed(2))
-        : 0;
-
-    const shippingSubsidyVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.shippingSubsidyVnd,
-          toFiniteNumber(paymentData?.shippingSubsidyVnd, 0),
-        ),
-      ),
-    );
-    const gatewayFeeVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          paymentData?.gatewayFeeVnd,
-          toFiniteNumber(orderData?.gatewayFeeVnd, 0),
-        ),
-      ),
-    );
-    const netSettledVnd =
-      paymentData?.netSettledVnd !== undefined
-        ? Math.round(toFiniteNumber(paymentData.netSettledVnd, 0))
-        : Math.max(0, netRevenueVnd - gatewayFeeVnd);
-    const packagingCostVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.packagingCostTotalVnd ?? orderData?.packagingCostVnd,
-          toFiniteNumber(paymentData?.packagingCostVnd, 0),
-        ),
-      ),
-    );
-    const rmaShrinkageLossVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.rmaShrinkageLossVnd,
-          toFiniteNumber(paymentData?.rmaShrinkageLossVnd, 0),
-        ),
-      ),
-    );
-    const affiliateCommissionVnd = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          paymentData?.affiliateCommissionVnd ??
-            paymentData?.affiliateMarketingCostVnd,
-          toFiniteNumber(
-            orderData?.affiliateMarketingCostVnd ??
-              orderData?.affiliateCommissionVnd,
-            0,
-          ),
-        ),
-      ),
-    );
-    const contributionMarginVnd =
-      grossProfitVnd -
-      shippingSubsidyVnd -
-      gatewayFeeVnd -
-      packagingCostVnd -
-      rmaShrinkageLossVnd -
-      affiliateCommissionVnd;
-    const contributionMarginPct =
-      netRevenueVnd > 0
-        ? Number(((contributionMarginVnd / netRevenueVnd) * 100).toFixed(2))
-        : 0;
-
-    const validOrderCount = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.totalValidOrders ?? orderData?.validOrderCount,
-          toFiniteNumber(paymentData?.validOrderCount, 0),
-        ),
-      ),
-    );
-    const totalOrderCount = Math.max(
-      validOrderCount,
-      Math.round(
-        toFiniteNumber(
-          orderData?.totalOrderCount,
-          validOrderCount +
-            toFiniteNumber(orderData?.excludedNonRevenueOrders, 0),
-        ),
-      ),
-    );
-    const completedOrderCount = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.completedOrderCount,
-          toFiniteNumber(paymentData?.completedOrderCount, 0),
-        ),
-      ),
-    );
-    const cancelledOrderCount = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.cancelledOrderCount ?? orderData?.excludedNonRevenueOrders,
-          toFiniteNumber(paymentData?.cancelledOrderCount, 0),
-        ),
-      ),
-    );
-    const rmaCount = Math.max(
-      0,
-      Math.round(
-        toFiniteNumber(
-          orderData?.rmaCount,
-          toFiniteNumber(paymentData?.rmaCount, 0),
-        ),
-      ),
-    );
-
-    // Index payment daily gateway fees & affiliate commissions by YYYY-MM-DD
-    const paymentDailyByDate = new Map<
-      string,
-      { gatewayFeeVnd: number; affiliateCommissionVnd: number }
-    >();
-    const rawPaymentDaily = Array.isArray(paymentData?.dailySeries)
-      ? paymentData.dailySeries
-      : Array.isArray(paymentData?.dailyBreakdown)
-        ? paymentData.dailyBreakdown
-        : [];
-    for (const rawPt of rawPaymentDaily) {
-      const pt = asRecord(rawPt);
-      if (!pt) continue;
-      const ymd = toYmd(pt.date ?? pt.reportDate ?? pt.report_date);
-      if (!ymd) continue;
-      paymentDailyByDate.set(ymd, {
-        gatewayFeeVnd: Math.max(0, Math.round(toFiniteNumber(pt.gatewayFeeVnd, 0))),
-        affiliateCommissionVnd: Math.max(
-          0,
-          Math.round(
-            toFiniteNumber(
-              pt.affiliateCommissionVnd ?? pt.affiliateMarketingCostVnd,
-              0,
-            ),
-          ),
-        ),
-      });
-    }
-
-    const rawOrderDaily = Array.isArray(orderData?.dailySeries)
-      ? orderData.dailySeries
-      : [];
-    const dailyByDate = new Map<string, PnlWaterfallDailyPointDto>();
-
-    for (const rawPt of rawOrderDaily) {
-      const pt = asRecord(rawPt);
-      if (!pt) continue;
-      const ymd = toYmd(pt.date ?? pt.reportDate ?? pt.report_date);
-      if (!ymd) continue;
-      const dGmv = Math.max(0, Math.round(toFiniteNumber(pt.gmvVnd, 0)));
-      const dCombinedDisc =
-        toFiniteNumber(pt.voucherDiscountVnd, 0) +
-        toFiniteNumber(pt.comboDiscountVnd, 0) +
-        toFiniteNumber(pt.loyaltyDiscountVnd, 0);
-      const dDiscount = Math.max(
-        0,
-        Math.round(
-          toFiniteNumber(
-            pt.voucherComboDiscountVnd,
-            dCombinedDisc > 0 ? dCombinedDisc : 0,
-          ),
-        ),
-      );
-      const dRmaRefund = Math.max(0, Math.round(toFiniteNumber(pt.rmaRefundVnd, 0)));
-      const dNetRev =
-        pt.netRevenueVnd !== undefined
-          ? Math.round(toFiniteNumber(pt.netRevenueVnd, 0))
-          : Math.max(0, dGmv - dDiscount - dRmaRefund);
-      const dOrders = Math.max(
-        0,
-        Math.round(toFiniteNumber(pt.validOrderCount ?? pt.orderCount, 0)),
-      );
-
-      const point: PnlWaterfallDailyPointDto = {
-        date: ymd,
-        validOrderCount: dOrders,
-        gmvVnd: dGmv,
-        voucherComboDiscountVnd: dDiscount,
-        rmaRefundVnd: dRmaRefund,
-        netRevenueVnd: dNetRev,
-      };
-
-      if (canReadCosts) {
-        const dCogs = Math.max(
-          0,
-          Math.round(toFiniteNumber(pt.realizedCogsVnd ?? pt.cogsTotalVnd, 0)),
-        );
-        const dReversal = Math.max(
-          0,
-          Math.round(toFiniteNumber(pt.rmaRestockCogsReversalVnd, 0)),
-        );
-        const dGrossProfit = dNetRev - dCogs;
-        const dGrossMarginPct =
-          dNetRev > 0
-            ? Number(((dGrossProfit / dNetRev) * 100).toFixed(2))
-            : 0;
-        const dShipSub = Math.max(
-          0,
-          Math.round(toFiniteNumber(pt.shippingSubsidyVnd, 0)),
-        );
-        const paymentDay = paymentDailyByDate.get(ymd);
-        const dGwFee =
-          paymentDay?.gatewayFeeVnd ??
-          Math.max(0, Math.round(toFiniteNumber(pt.gatewayFeeVnd, 0)));
-        const dAffComm =
-          paymentDay?.affiliateCommissionVnd ??
-          Math.max(
-            0,
-            Math.round(
-              toFiniteNumber(
-                pt.affiliateCommissionVnd ?? pt.affiliateMarketingCostVnd,
-                0,
-              ),
-            ),
-          );
-        const dPkg = Math.max(
-          0,
-          Math.round(
-            toFiniteNumber(pt.packagingCostTotalVnd ?? pt.packagingCostVnd, 0),
-          ),
-        );
-        const dShrink = Math.max(
-          0,
-          Math.round(toFiniteNumber(pt.rmaShrinkageLossVnd, 0)),
-        );
-        const dCm = dGrossProfit - dShipSub - dGwFee - dPkg - dShrink - dAffComm;
-        const dCmPct =
-          dNetRev > 0 ? Number(((dCm / dNetRev) * 100).toFixed(2)) : 0;
-
-        point.realizedCogsVnd = dCogs;
-        point.rmaRestockCogsReversalVnd = dReversal;
-        point.grossProfitVnd = dGrossProfit;
-        point.grossMarginPct = dGrossMarginPct;
-        point.shippingSubsidyVnd = dShipSub;
-        point.gatewayFeeVnd = dGwFee;
-        point.packagingCostVnd = dPkg;
-        point.rmaShrinkageLossVnd = dShrink;
-        point.affiliateCommissionVnd = dAffComm;
-        point.contributionMarginVnd = dCm;
-        point.contributionMarginPct = dCmPct;
-      }
-
-      dailyByDate.set(ymd, point);
-    }
-
-    // Include any payment-only dates if order series did not have them
-    for (const [ymd, payDay] of paymentDailyByDate.entries()) {
-      if (dailyByDate.has(ymd)) continue;
-      const point: PnlWaterfallDailyPointDto = {
-        date: ymd,
-        validOrderCount: 0,
-        gmvVnd: 0,
-        voucherComboDiscountVnd: 0,
-        rmaRefundVnd: 0,
-        netRevenueVnd: 0,
-      };
-      if (canReadCosts) {
-        point.realizedCogsVnd = 0;
-        point.rmaRestockCogsReversalVnd = 0;
-        point.grossProfitVnd = 0;
-        point.grossMarginPct = 0;
-        point.shippingSubsidyVnd = 0;
-        point.gatewayFeeVnd = payDay.gatewayFeeVnd;
-        point.packagingCostVnd = 0;
-        point.rmaShrinkageLossVnd = 0;
-        point.affiliateCommissionVnd = payDay.affiliateCommissionVnd;
-        point.contributionMarginVnd =
-          -(payDay.gatewayFeeVnd + payDay.affiliateCommissionVnd);
-        point.contributionMarginPct = 0;
-      }
-      dailyByDate.set(ymd, point);
-    }
-
-    const dailySeries = Array.from(dailyByDate.values()).sort((a, b) =>
-      a.date.localeCompare(b.date),
-    );
-
-    const rawTopSkus = Array.isArray(orderData?.topSkus)
-      ? orderData.topSkus
-      : Array.isArray(paymentData?.topSkus)
-        ? paymentData.topSkus
-        : [];
-    const topSkus: PnlWaterfallTopSkuDto[] = [];
-
-    for (const rawSku of rawTopSkus) {
-      const s = asRecord(rawSku);
-      if (!s) continue;
-      const skuId =
-        typeof s.skuId === 'string' && s.skuId.trim()
-          ? s.skuId.trim()
-          : typeof s.skuCode === 'string' && s.skuCode.trim()
-            ? s.skuCode.trim()
-            : 'UNKNOWN-SKU';
-      const skuCode =
-        typeof s.skuCode === 'string' && s.skuCode.trim()
-          ? s.skuCode.trim()
-          : skuId;
-      const productId =
-        typeof s.productId === 'string' && s.productId.trim()
-          ? s.productId.trim()
-          : skuId;
-      const productName =
-        typeof s.productName === 'string' && s.productName.trim()
-          ? s.productName.trim()
-          : skuCode;
-      const unitsSold = Math.max(0, Math.round(toFiniteNumber(s.unitsSold, 0)));
-      const sGmv = Math.max(0, Math.round(toFiniteNumber(s.gmvVnd, 0)));
-      const sDiscount = Math.max(
-        0,
-        Math.round(toFiniteNumber(s.voucherComboDiscountVnd, 0)),
-      );
-      const sRmaRefund = Math.max(0, Math.round(toFiniteNumber(s.rmaRefundVnd, 0)));
-      const sNetRev = Math.round(
-        toFiniteNumber(s.netRevenueVnd, Math.max(0, sGmv - sDiscount - sRmaRefund)),
-      );
-
-      const entry: PnlWaterfallTopSkuDto = {
-        skuId,
-        skuCode,
-        productId,
-        productName,
-        categoryId: typeof s.categoryId === 'string' ? s.categoryId : null,
-        unitsSold,
-        gmvVnd: sGmv,
-        voucherComboDiscountVnd: sDiscount,
-        rmaRefundVnd: sRmaRefund,
-        netRevenueVnd: sNetRev,
-      };
-
-      if (canReadCosts) {
-        const sCogs = Math.max(0, Math.round(toFiniteNumber(s.realizedCogsVnd, 0)));
-        const sReversal = Math.max(
-          0,
-          Math.round(toFiniteNumber(s.rmaRestockCogsReversalVnd, 0)),
-        );
-        const sGrossProfit =
-          s.grossProfitVnd !== undefined
-            ? Math.round(toFiniteNumber(s.grossProfitVnd, sNetRev - sCogs))
-            : sNetRev - sCogs;
-        const sGrossMarginPct =
-          sNetRev > 0
-            ? Number(((sGrossProfit / sNetRev) * 100).toFixed(2))
-            : 0;
-        entry.realizedCogsVnd = sCogs;
-        entry.rmaRestockCogsReversalVnd = sReversal;
-        entry.grossProfitVnd = sGrossProfit;
-        entry.grossMarginPct = sGrossMarginPct;
-        if (s.contributionMarginVnd !== undefined) {
-          entry.contributionMarginVnd = Math.round(
-            toFiniteNumber(s.contributionMarginVnd, sGrossProfit),
-          );
-          entry.contributionMarginPct =
-            sNetRev > 0
-              ? Number(((entry.contributionMarginVnd / sNetRev) * 100).toFixed(2))
-              : 0;
-        }
-      }
-
-      topSkus.push(entry);
-    }
-
-    const pnl: PnlWaterfallResponse = {
-      ...(dateFrom ? { dateFrom } : {}),
-      ...(dateTo ? { dateTo } : {}),
-      gmvVnd,
-      voucherComboDiscountVnd,
-      rmaRefundVnd,
-      netRevenueVnd,
-      validOrderCount,
-      totalOrderCount,
-      completedOrderCount,
-      cancelledOrderCount,
-      rmaCount,
-      topSkus,
-      dailySeries,
-      generatedAt: now.toISOString(),
-    };
-
-    if (canReadCosts) {
-      pnl.realizedCogsVnd = realizedCogsVnd;
-      pnl.rmaRestockCogsReversalVnd = rmaRestockCogsReversalVnd;
-      pnl.grossProfitVnd = grossProfitVnd;
-      pnl.grossMarginPct = grossMarginPct;
-      pnl.shippingSubsidyVnd = shippingSubsidyVnd;
-      pnl.gatewayFeeVnd = gatewayFeeVnd;
-      pnl.packagingCostVnd = packagingCostVnd;
-      pnl.rmaShrinkageLossVnd = rmaShrinkageLossVnd;
-      pnl.affiliateCommissionVnd = affiliateCommissionVnd;
-      pnl.contributionMarginVnd = contributionMarginVnd;
-      pnl.contributionMarginPct = contributionMarginPct;
-      pnl.netSettledVnd = netSettledVnd;
-    }
-
-    const highRmaSkusFromSql = Array.isArray(orderData?.highRmaSkus)
-      ? orderData.highRmaSkus.filter((x): x is Record<string, unknown> => Boolean(asRecord(x)))
-      : [];
-
-    return {
-      canReadCosts,
-      dateFrom,
-      dateTo,
-      range,
-      rangeDays,
-      pnl,
-      highRmaSkusFromSql,
-      sources: {
-        orderPnlOk,
-        paymentPnlOk,
-        usedPaymentWaterfallFallback,
-      },
-    };
-  }
 
   @Get('reports/pnl-waterfall')
   @RequireAnyPermission(
@@ -3720,7 +3226,11 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const merged = await this.fetchMergedSqlPnlWaterfall(query, user, correlationId);
+    const merged = await this.biPnlWaterfall.fetchMergedSqlPnlWaterfall(
+      query,
+      user,
+      correlationId,
+    );
     const envelope = createApiResponse(merged.pnl, {
       correlationId,
       service: this.config.serviceName,
@@ -3742,13 +3252,36 @@ export class AdminP2Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const hasExplicitDateBounds = Boolean(
+      (typeof query.dateFrom === 'string' && query.dateFrom.trim()) ||
+        (typeof query.dateTo === 'string' && query.dateTo.trim()) ||
+        (typeof query.from === 'string' && query.from.trim()) ||
+        (typeof query.to === 'string' && query.to.trim()),
+    );
     const rangeParam =
       typeof query.range === 'string' && query.range.trim().length > 0
         ? query.range.trim().toLowerCase()
-        : '30d';
+        : hasExplicitDateBounds
+          ? undefined
+          : '30d';
+    const filterCategoryId =
+      typeof query.categoryId === 'string' && query.categoryId.trim()
+        ? query.categoryId.trim()
+        : undefined;
+    const filterOrderChannel =
+      typeof query.orderChannel === 'string' && query.orderChannel.trim()
+        ? query.orderChannel.trim().toUpperCase()
+        : typeof query.channel === 'string' && query.channel.trim()
+          ? query.channel.trim().toUpperCase()
+          : undefined;
 
-    const merged = await this.fetchMergedSqlPnlWaterfall(
-      { ...query, range: rangeParam },
+    const merged = await this.biPnlWaterfall.fetchMergedSqlPnlWaterfall(
+      {
+        ...query,
+        ...(rangeParam ? { range: rangeParam } : {}),
+        ...(filterCategoryId ? { categoryId: filterCategoryId } : {}),
+        ...(filterOrderChannel ? { orderChannel: filterOrderChannel } : {}),
+      },
       user,
       correlationId,
     );
@@ -3767,9 +3300,14 @@ export class AdminP2Controller {
         ...this.buildActorHeaders(user),
         'x-internal-secret': this.config.internalServiceSecret,
       };
+      const rmaQs = buildCanonicalQueryString({
+        from: fromIso,
+        to: toIso,
+        ...(filterOrderChannel ? { orderChannel: filterOrderChannel } : {}),
+      });
       const rmaRes = await this.proxy.request({
         method: 'GET',
-        url: `${this.config.orderRmaServiceUrl}/v1/admin/rma`,
+        url: `${this.config.orderRmaServiceUrl}/v1/admin/rma${rmaQs ? `?${rmaQs}` : ''}`,
         correlationId,
         timeoutMs: 4500,
         extraHeaders: internalHeaders,
@@ -3777,6 +3315,10 @@ export class AdminP2Controller {
       rmaOk = rmaRes.ok;
       const rmasAll = rmaRes.ok ? extractDataList(rmaRes.body) : [];
       const cutoffMs = Date.parse(fromIso);
+      const toNormalized = /^\d{4}-\d{2}-\d{2}$/.test(toIso)
+        ? `${toIso}T23:59:59.999Z`
+        : toIso;
+      const toCutoffMs = Date.parse(toNormalized);
       const soldBySku = new Map<string, number>();
       for (const s of pnl.topSkus) {
         soldBySku.set(s.skuCode.toUpperCase(), s.unitsSold);
@@ -3796,6 +3338,21 @@ export class AdminP2Controller {
           typeof rma.createdAt === 'string' ? Date.parse(rma.createdAt) : Number.NaN;
         if (Number.isFinite(cutoffMs) && Number.isFinite(createdMs) && createdMs < cutoffMs) {
           continue;
+        }
+        if (Number.isFinite(toCutoffMs) && Number.isFinite(createdMs) && createdMs > toCutoffMs) {
+          continue;
+        }
+        if (filterOrderChannel) {
+          const rmaCh = String(rma.orderChannel ?? rma.order_channel ?? '').trim().toUpperCase();
+          if (rmaCh && rmaCh !== filterOrderChannel) {
+            continue;
+          }
+        }
+        if (filterCategoryId) {
+          const rmaCat = String(rma.categoryId ?? rma.category_id ?? '').trim();
+          if (rmaCat && rmaCat !== filterCategoryId) {
+            continue;
+          }
         }
         const skuId =
           typeof rma.originalSkuId === 'string'
@@ -3929,6 +3486,10 @@ export class AdminP2Controller {
       rangeDays,
       from: fromIso,
       to: toIso,
+      dateFrom: fromIso,
+      dateTo: toIso,
+      ...(filterCategoryId ? { categoryId: filterCategoryId } : {}),
+      ...(filterOrderChannel ? { orderChannel: filterOrderChannel } : {}),
       generatedAt: pnl.generatedAt ?? now.toISOString(),
       costDataRedacted: !canReadCosts,
       ...(!canReadCosts

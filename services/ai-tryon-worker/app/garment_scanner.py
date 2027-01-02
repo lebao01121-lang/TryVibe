@@ -29,6 +29,9 @@ MIN_SCAN_COVERAGE_RATIO = 0.025
 MIN_SET_AUTO_COVERAGE_RATIO = 0.015
 MIN_FITTED_COVERAGE_RATIO = 0.005
 MAX_SCANNER_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_SCANNER_IMAGE_WIDTH = 4096
+MAX_SCANNER_IMAGE_HEIGHT = 4096
+MAX_SCANNER_IMAGE_PIXELS = 16_777_216  # 4096 x 4096 pre-decode OOM cap
 
 NO_GARMENT_DETECTED_MESSAGE = (
     "Chưa nhận diện rõ trang phục trong khung ngắm — hãy giơ phẳng áo/quần gần camera hơn."
@@ -140,33 +143,28 @@ def decode_ram_image_strip_exif(
     Strictly validate JPEG/PNG/WebP Magic Bytes in RAM, apply EXIF orientation transpose,
     and extract pure `(rgb_u8, optional_alpha_u8)` NumPy pixel arrays (0% EXIF retained, 0 disk I/O).
     """
-    if not raw_bytes or len(raw_bytes) < 12:
-        raise GarmentScannerValidationError(
-            f"{label} payload is empty or shorter than 12 bytes.",
-            details={"field": label},
-        )
-    if len(raw_bytes) > max_bytes:
-        raise GarmentScannerValidationError(
-            f"{label} exceeds maximum {max_bytes // (1024 * 1024)} MB limit ({len(raw_bytes)} bytes).",
-            code="FILE_TOO_LARGE",
-            details={"field": label, "sizeBytes": len(raw_bytes), "maxBytes": max_bytes},
-        )
+    from app.image_guard import verify_image_header_and_magic
 
-    is_jpeg = raw_bytes[:3] == b"\xff\xd8\xff"
-    is_png = raw_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    is_webp = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
-    if not (is_jpeg or is_png or is_webp):
-        raise GarmentScannerValidationError(
-            f"{label} has invalid Magic Bytes: only authentic JPEG, PNG, and WebP are accepted.",
-            details={"field": label, "headerHex": raw_bytes[:12].hex()},
-        )
+    mime, _, _, _ = verify_image_header_and_magic(
+        raw_bytes,
+        label=label,
+        max_bytes=max_bytes,
+        max_width=MAX_SCANNER_IMAGE_WIDTH,
+        max_height=MAX_SCANNER_IMAGE_HEIGHT,
+        max_pixels=MAX_SCANNER_IMAGE_PIXELS,
+        error_cls=GarmentScannerValidationError,
+        size_error_code="FILE_TOO_LARGE",
+        verify_structure=False,
+    )
+    is_jpeg = mime == "image/jpeg"
 
     try:
-        needs_pil_transpose = False
-        if is_jpeg and b"Exif\x00\x00" in raw_bytes[:65536]:
-            with Image.open(io.BytesIO(raw_bytes)) as hdr_img:
-                orientation = int(hdr_img.getexif().get(274, 1) or 1)
-                needs_pil_transpose = orientation != 1
+        with Image.open(io.BytesIO(raw_bytes)) as hdr_img:
+            needs_pil_transpose = (
+                is_jpeg
+                and b"Exif\x00\x00" in raw_bytes[:65536]
+                and int(hdr_img.getexif().get(274, 1) or 1) != 1
+            )
 
         if needs_pil_transpose:
             with Image.open(io.BytesIO(raw_bytes)) as src_img:
@@ -488,6 +486,8 @@ def _upscale_garment_from_logits(
     garment_small: np.ndarray,
     target_slot: GarmentSlot,
     target_hw: tuple[int, int],
+    *,
+    pred_small: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Smooth sub-pixel logit-margin upscaler (< 1.2 ms):
@@ -502,6 +502,12 @@ def _upscale_garment_from_logits(
     if int(np.count_nonzero(garment_small)) == 0:
         return np.zeros((th, tw), dtype=np.uint8)
 
+    is_pure_flatlay = (
+        pred_small is not None
+        and num_c > 10
+        and float(np.isin(pred_small, _ATR_EXCLUDED_BODY_ONLY).mean()) < 0.010
+    )
+
     biased = logits_chw.copy()
     if num_c <= 10:
         if target_slot in ("upper", "outerwear"):
@@ -513,6 +519,14 @@ def _upscale_garment_from_logits(
         else:
             cloth_ids = [3, 4, 5, 6, 7]
             bias_ids = [1, 2]
+    elif is_pure_flatlay:
+        # Pure flat-lay (`human_pct < 1.0%`): never strip cross-slot false-positives (e.g. Class 4 on flat-lay shorts)
+        cloth_ids = [4, 5, 6, 7]
+        if np.any(garment_small & (np.argmax(logits_chw, axis=0) == 8)):
+            cloth_ids.append(8)
+        if np.any(garment_small & (np.argmax(logits_chw, axis=0) == 17)):
+            cloth_ids.append(17)
+        bias_ids = [11, 12, 13, 14, 15]
     else:
         if target_slot in ("upper", "outerwear"):
             cloth_ids = [4, 7]
@@ -661,8 +675,11 @@ def _strip_adjacent_arm_and_waistband_bleed(
                 zy, zx = np.where(arm_zone)
                 out[zy[drop_arm], zx[drop_arm]] = 0
 
-    # 2) Cross-slot waistband bleed removal (dilated on small grid: < 0.1 ms!)
-    if target_slot in ("upper", "outerwear"):
+    # 2) Cross-slot waistband bleed removal (ONLY when a human model is present `human_pct >= 1.0%`)
+    has_human_model = float(np.isin(pred_small, _ATR_EXCLUDED_BODY_ONLY).mean()) >= 0.010
+    if not has_human_model:
+        adj_small = None
+    elif target_slot in ("upper", "outerwear"):
         adj_small = np.isin(pred_small, (5, 6, 8)).astype(np.uint8) * 255
     elif target_slot == "lower":
         adj_small = (pred_small == 4).astype(np.uint8) * 255
@@ -1122,6 +1139,11 @@ class GarmentScanner:
                 detected_slot = "lower"
                 primary = lower_mask
 
+        # Pure flat-lay (`human_pct < 1.0%`): unite all garment classes so SegFormer Class-4 false-positives
+        # on flat-lay shorts/trousers never chew holes out of the garment!
+        if float(excluded_body.mean()) < 0.010:
+            primary = upper_mask | lower_mask | dress_mask
+
         # Contiguous belt/scarf accessories (ATR 8=Belt, 17=Scarf, plus mid-torso 9/10 if above ankles)
         torso_9_10 = np.zeros((ph, pw), dtype=bool)
         torso_9_10[:ankle_cut, :] = np.isin(pred[:ankle_cut, :], (9, 10))
@@ -1178,6 +1200,7 @@ class GarmentScanner:
                 small_clean > 0,
                 detected_slot,
                 (h, w),
+                pred_small=pred_small,
             )
             excluded_u8 = self._upscale_mask_smooth(excluded_small, (h, w))
             if src_alpha is not None:

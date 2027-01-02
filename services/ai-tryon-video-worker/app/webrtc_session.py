@@ -22,6 +22,7 @@ import io
 import logging
 import secrets
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -52,6 +53,9 @@ from .security import (
 )
 
 logger = logging.getLogger("atelier.ai_tryon_video_worker.webrtc")
+
+
+MAX_CLOSED_SESSION_REASONS = 1024
 
 
 @runtime_checkable
@@ -301,7 +305,7 @@ class WebRTCLiveVideoManager:
         # Optional test-only override to fire the real asyncio circuit-breaker task rapidly
         self._timer_seconds_override = timer_seconds_override
         self._sessions: dict[str, ActiveWebRTCSession] = {}
-        self._closed_reasons: dict[str, str] = {}
+        self._closed_reasons: OrderedDict[str, str] = OrderedDict()
         self._manager_lock = asyncio.Lock()
 
     @property
@@ -350,24 +354,45 @@ class WebRTCLiveVideoManager:
 
         if garment_image_url and garment_image_url.strip():
             safe_url = validate_safe_garment_url(garment_image_url)
+            buf = bytearray()
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
-                    resp = await client.get(safe_url, follow_redirects=False)
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        raise WorkerValidationError(
-                            "Blocked HTTP redirect while fetching garmentImageUrl.",
-                            code="SSRF_URL_BLOCKED",
-                        )
-                    resp.raise_for_status()
-                    raw = resp.content
+                    async with client.stream("GET", safe_url, follow_redirects=False) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            raise WorkerValidationError(
+                                "Blocked HTTP redirect while fetching garmentImageUrl.",
+                                code="SSRF_URL_BLOCKED",
+                            )
+                        resp.raise_for_status()
+                        raw_cl = (resp.headers.get("content-length") or "").strip()
+                        if raw_cl.isdigit() and int(raw_cl) > MAX_IMAGE_BYTES:
+                            raise WorkerValidationError(
+                                f"garmentImageUrl exceeds maximum allowed size ({MAX_IMAGE_BYTES} bytes).",
+                                code="FILE_TOO_LARGE",
+                                status_code=413,
+                                details={"sizeBytes": int(raw_cl), "maxBytes": MAX_IMAGE_BYTES},
+                            )
+                        async for chunk in resp.aiter_bytes(65536):
+                            if not chunk:
+                                continue
+                            if len(buf) + len(chunk) > MAX_IMAGE_BYTES:
+                                zeroize_buffer(buf)
+                                raise WorkerValidationError(
+                                    f"garmentImageUrl exceeds maximum allowed size ({MAX_IMAGE_BYTES} bytes).",
+                                    code="FILE_TOO_LARGE",
+                                    status_code=413,
+                                    details={"maxBytes": MAX_IMAGE_BYTES},
+                                )
+                            buf.extend(chunk)
             except WorkerValidationError:
+                zeroize_buffer(buf)
                 raise
             except Exception as exc:
+                zeroize_buffer(buf)
                 raise WorkerValidationError(
                     f"Failed to download garmentImageUrl ({exc.__class__.__name__}).",
                     code="GARMENT_DOWNLOAD_FAILED",
                 ) from exc
-            buf = bytearray(raw)
             try:
                 validate_image_magic_bytes(buf, label="garmentImageUrl")
             except Exception:
@@ -652,6 +677,9 @@ class WebRTCLiveVideoManager:
         session.closed = True
         session.close_reason = reason
         self._closed_reasons[session_id] = reason
+        self._closed_reasons.move_to_end(session_id)
+        while len(self._closed_reasons) > MAX_CLOSED_SESSION_REASONS:
+            self._closed_reasons.popitem(last=False)
 
         if session.timer_task is not None and not from_timer:
             if not session.timer_task.done():

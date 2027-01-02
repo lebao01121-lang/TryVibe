@@ -9,6 +9,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from app.security.vton_security_shield import (
+    MAX_IMAGE_HEIGHT,
+    MAX_IMAGE_PIXELS,
+    MAX_IMAGE_WIDTH,
+    MagicBytesAndPillowSanitizer,
+)
+
 AspectRatioPreset = Literal["2:3", "3:4"]
 
 ASPECT_RATIO_SPECS: dict[AspectRatioPreset, dict[str, float | int]] = {
@@ -28,11 +35,6 @@ ASPECT_RATIO_SPECS: dict[AspectRatioPreset, dict[str, float | int]] = {
     },
 }
 
-ALLOWED_UPLOAD_CONTENT_TYPES: dict[str, str] = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/webp": "webp",
-}
 
 
 @dataclass(frozen=True)
@@ -83,62 +85,22 @@ class NormalizationPlan:
 
 def validate_magic_bytes(payload: bytes) -> MagicBytesCheckResult:
     """Strictly validate JPEG, PNG, or WebP magic bytes + Pillow structural integrity."""
-    if not payload or len(payload) < 12:
-        return MagicBytesCheckResult(
-            valid=False,
-            detected_mime=None,
-            extension=None,
-            error="Uploaded payload is empty or too short to be a valid image.",
-        )
-
-    detected_mime: str | None = None
-    extension: str | None = None
-
-    if payload[:3] == b"\xff\xd8\xff":
-        detected_mime = "image/jpeg"
-        extension = "jpg"
-    elif payload[:8] == b"\x89PNG\r\n\x1a\n":
-        detected_mime = "image/png"
-        extension = "png"
-    elif payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
-        detected_mime = "image/webp"
-        extension = "webp"
-    else:
-        return MagicBytesCheckResult(
-            valid=False,
-            detected_mime=None,
-            extension=None,
-            error=(
-                "Invalid image Magic Bytes: only authentic JPEG (FF D8 FF), "
-                "PNG (89 50 4E 47 0D 0A 1A 0A), and WebP (RIFF....WEBP) files are accepted."
-            ),
-        )
-
     try:
-        with Image.open(io.BytesIO(payload)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(payload)) as img:
-            width, height = img.size
-            if width <= 0 or height <= 0:
-                return MagicBytesCheckResult(
-                    valid=False,
-                    detected_mime=None,
-                    extension=None,
-                    error="Image dimensions must be positive.",
-                )
-            return MagicBytesCheckResult(
-                valid=True,
-                detected_mime=detected_mime,
-                extension=extension,
-                width=width,
-                height=height,
-            )
+        mime, ext = MagicBytesAndPillowSanitizer.validate_magic_bytes_strict(payload)
+        width, height = MagicBytesAndPillowSanitizer.check_header_dimensions(payload)
+        return MagicBytesCheckResult(
+            valid=True,
+            detected_mime=mime,
+            extension=ext,
+            width=width,
+            height=height,
+        )
     except Exception as exc:
         return MagicBytesCheckResult(
             valid=False,
             detected_mime=None,
             extension=None,
-            error=f"Corrupted or spoofed image payload ({exc.__class__.__name__}).",
+            error=str(exc) or exc.__class__.__name__,
         )
 
 
@@ -469,6 +431,7 @@ def normalize_user_portrait_3x4(
     enhance_webcam: bool = True,
 ) -> Image.Image:
     """Decode, EXIF-orient, center-fit `(0.5, 0.50)`, and adaptively dehaze hazy webcam portraits."""
+    MagicBytesAndPillowSanitizer.check_header_dimensions(payload)
     with Image.open(io.BytesIO(payload)) as raw_img:
         transposed = ImageOps.exif_transpose(raw_img)
         rgba = transposed.convert("RGBA")

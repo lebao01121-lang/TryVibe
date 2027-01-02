@@ -8,12 +8,13 @@ import io
 import json
 import logging
 import struct
+import sys
 import threading
 import time
 import urllib.request
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +23,7 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .config import WorkerSettings, get_worker_settings
+from .garment_guide import build_garment_guide
 from .mask_generator import (
     MaskGenerationResult,
     OfflineAgnosticMaskGenerator,
@@ -32,6 +34,11 @@ logger = logging.getLogger("atelier.ai_tryon_worker.catvton_engine")
 
 ENGINE_NAME = "SELF_HOSTED_CATVTON_LOCAL"
 LOW_VRAM_THRESHOLD_MB = 4608  # <= 4.5 GB VRAM (e.g. RTX 3050 Ti Laptop GPU 4 GB)
+MPS_STAGING_VRAM_CAP_MB = 4096  # Safe unified memory staging cap on Apple Silicon (16 GB RAM)
+MPS_DEFAULT_FAST_STEPS = 8
+MPS_DEFAULT_HD_STEPS = 16
+# Noise levels of a fast render that starts from a garment guide instead of pure noise
+GUIDED_FAST_TIMESTEPS = (680, 510, 340, 170)
 JOB_REGISTRY_MAX_ENTRIES = 64
 JOB_REGISTRY_TTL_SECONDS = 600.0
 OLLAMA_PS_TIMEOUT_SECONDS = 1.5
@@ -72,9 +79,14 @@ class LocalVtonWeightsNotInstalledError(LocalVtonWorkerError):
         *,
         message: str | None = None,
     ) -> None:
+        setup_hint = (
+            "./scripts/setup-macos-vton-worker.sh"
+            if sys.platform == "darwin"
+            else "scripts/setup-local-vton-worker.ps1"
+        )
         resolved_msg = message or (
-            "Self-hosted CatVTON local weights or CUDA runtime are not installed yet. "
-            "Run scripts/setup-local-vton-worker.ps1 to install local weights on D: drive."
+            "Self-hosted CatVTON local weights or GPU runtime (CUDA/MPS) are not installed yet. "
+            f"Run {setup_hint} to install local weights and runtime."
         )
         super().__init__(
             code="LOCAL_VTON_WEIGHTS_NOT_INSTALLED",
@@ -154,6 +166,15 @@ class WorkerReadinessSnapshot:
     depth_backend: str = "segformer_silhouette_2_5d"
     lora_enabled: bool = False
     lora_mode: str = "disabled_base_catvton"
+    mps_available: bool = False
+    device_backend: str = "cpu"
+
+    def __post_init__(self) -> None:
+        if self.device_backend == "cpu":
+            if self.cuda_available:
+                object.__setattr__(self, "device_backend", "cuda")
+            elif self.mps_available:
+                object.__setattr__(self, "device_backend", "mps")
 
     def to_health_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +184,8 @@ class WorkerReadinessSnapshot:
             "vramTotalMb": self.vram_total_mb,
             "vramFreeMb": self.vram_free_mb,
             "cudaAvailable": self.cuda_available,
+            "mpsAvailable": self.mps_available,
+            "deviceBackend": self.device_backend,
             "weightsReady": self.weights_ready,
             "pipelineLoaded": self.pipeline_loaded,
             "loraLoaded": self.lora_loaded,
@@ -176,6 +199,9 @@ class WorkerReadinessSnapshot:
             "upscalerBackend": self.upscaler_backend,
             "depthBackend": self.depth_backend,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.to_health_dict()
 
 
 @dataclass(frozen=True)
@@ -192,6 +218,7 @@ class SynthesisOutput:
     pose_too_close: bool = False
     pose_warning: str | None = None
     vram_reserved_peak_mb: int = 0
+    steps_used: int = 0
 
 
 def _configure_cuda_math_flags(torch_mod: Any) -> dict[str, bool]:
@@ -281,6 +308,25 @@ def _isolate_garment_white_and_tight_crop(
             np.uint8
         )
     else:
+        # Pre-composited 768x1024 neutral digital studio cards from `ai-tryon` (#FFFFFF or pearl-white
+        # `(240,240,242)` for white shirts, and `(460,560)` natural scaling for shorts): preserve 100%
+        # of white/light-grey fabrics and intentional shorts proportion without re-floodfilling!
+        b_rgb = max(4, min(h, w) // 24)
+        rgb_corners = np.stack(
+            [
+                np.median(arr[:b_rgb, :b_rgb].reshape(-1, 3), axis=0),
+                np.median(arr[:b_rgb, -b_rgb:].reshape(-1, 3), axis=0),
+                np.median(arr[-b_rgb:, :b_rgb].reshape(-1, 3), axis=0),
+                np.median(arr[-b_rgb:, -b_rgb:].reshape(-1, 3), axis=0),
+            ],
+            axis=0,
+        )
+        c_rgb_med = np.median(rgb_corners, axis=0)
+        c_rgb_spread = float(np.max(np.abs(rgb_corners - c_rgb_med[None, :])))
+        c_rgb_chroma = float(np.max(c_rgb_med) - np.min(c_rgb_med))
+        if (w, h) == (768, 1024) and c_rgb_spread <= 2.0 and c_rgb_chroma <= 6.0 and float(np.min(c_rgb_med)) >= 228.0:
+            return Image.fromarray(arr, mode="RGB")
+
         lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
         b = max(4, min(h, w) // 24)
         c_tl = np.median(lab[:b, :b].reshape(-1, 3), axis=0)
@@ -320,9 +366,9 @@ def _isolate_garment_white_and_tight_crop(
 
             outer_bg = _flood_outer_bg(18.0)
             fg_ratio = 1.0 - float(np.mean(outer_bg > 0))
-            # Safety fallback for bright white garments on cream/off-white studio backgrounds
-            if fg_ratio < 0.08:
-                outer_bg = _flood_outer_bg(10.0)
+            # Safety fallback when bright white or light-grey fabric gets eaten down to collar tag / zipper (<22%)
+            if fg_ratio < 0.22:
+                outer_bg = _flood_outer_bg(5.0)
                 fg_ratio = 1.0 - float(np.mean(outer_bg > 0))
 
             if 0.05 <= fg_ratio <= 0.995:
@@ -675,6 +721,18 @@ def unload_upscaler_onnx_session() -> bool:
     return was_loaded
 
 
+def _resolve_upscaler_ort_providers(ort_mod: Any) -> list[str]:
+    """Prefer CoreML + CPU on macOS Apple Silicon when available, else CPU."""
+    if sys.platform == "darwin":
+        try:
+            avail = list(ort_mod.get_available_providers())
+            if "CoreMLExecutionProvider" in avail:
+                return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        except Exception:
+            pass
+    return ["CPUExecutionProvider"]
+
+
 def _get_upscaler_ort_session(onnx_path: Path) -> tuple[Any, str] | None:
     global _UPSCALER_ORT_SESSION, _UPSCALER_ORT_PATH, _UPSCALER_ORT_INPUT_NAME, _UPSCALER_ORT_INPUT_DTYPE
     if importlib.util.find_spec("onnxruntime") is None:
@@ -693,11 +751,26 @@ def _get_upscaler_ort_session(onnx_path: Path) -> tuple[Any, str] | None:
             opts.intra_op_num_threads = min(6, max(2, _os.cpu_count() or 4))
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            session = ort.InferenceSession(
-                str(resolved),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
+            providers = _resolve_upscaler_ort_providers(ort)
+            try:
+                session = ort.InferenceSession(
+                    str(resolved),
+                    sess_options=opts,
+                    providers=providers,
+                )
+            except Exception as coreml_exc:
+                if "CoreMLExecutionProvider" in providers:
+                    logger.warning(
+                        "CoreML ONNX upscaler session init failed (%s); falling back to CPUExecutionProvider.",
+                        coreml_exc,
+                    )
+                    session = ort.InferenceSession(
+                        str(resolved),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                else:
+                    raise
             inputs = session.get_inputs()
             if not inputs:
                 return None
@@ -708,8 +781,9 @@ def _get_upscaler_ort_session(onnx_path: Path) -> tuple[Any, str] | None:
                 np.float16 if "float16" in str(getattr(inputs[0], "type", "")).lower() else np.float32
             )
             logger.info(
-                "Loaded optional CPU 2x ONNX upscaler from %s (input=%s, dtype=%s).",
+                "Loaded optional 2x ONNX upscaler from %s (providers=%s, input=%s, dtype=%s).",
                 resolved,
+                session.get_providers() if hasattr(session, "get_providers") else providers,
                 _UPSCALER_ORT_INPUT_NAME,
                 np.dtype(_UPSCALER_ORT_INPUT_DTYPE).name,
             )
@@ -1411,15 +1485,236 @@ class CatVtonLocal4GbEngine:
         except Exception as exc:
             return False, f"CUDA probe error ({exc.__class__.__name__})", 0, 0
 
+    @staticmethod
+    def _probe_mps_device() -> tuple[bool, str, int, int]:
+        """Return `(mps_available, gpu_name, vram_total_mb, vram_free_mb)` for Apple Silicon Metal (MPS)."""
+        if sys.platform != "darwin":
+            return False, "CPU (Apple Silicon MPS is macOS only)", 0, 0
+        if importlib.util.find_spec("torch") is None:
+            return False, "CPU (PyTorch MPS not installed in this venv)", 0, 0
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+            if mps_backend is None or not (
+                bool(mps_backend.is_available()) and bool(mps_backend.is_built())
+            ):
+                return False, "CPU (Apple Silicon MPS unavailable)", 0, 0
+
+            gpu_name = "Apple Silicon MPS (arm64 Unified Memory)"
+            rec_mb = MPS_STAGING_VRAM_CAP_MB
+            mps_mod = getattr(torch, "mps", None)
+            if mps_mod is not None and hasattr(mps_mod, "recommended_max_memory"):
+                try:
+                    rec_bytes = int(mps_mod.recommended_max_memory())
+                    if rec_bytes > 0:
+                        rec_mb = max(1024, int(rec_bytes // (1024 * 1024)))
+                except Exception:
+                    rec_mb = MPS_STAGING_VRAM_CAP_MB
+
+            # Cap reported staging budget at 4096 MB so explicit Stage A/B/C staging stays active on 16 GB RAM
+            safe_total_mb = min(rec_mb, MPS_STAGING_VRAM_CAP_MB)
+            allocated_mb = 0
+            if mps_mod is not None and hasattr(mps_mod, "current_allocated_memory"):
+                try:
+                    allocated_mb = int(mps_mod.current_allocated_memory() // (1024 * 1024))
+                except Exception:
+                    allocated_mb = 0
+            safe_free_mb = max(0, safe_total_mb - allocated_mb)
+            return True, gpu_name, safe_total_mb, safe_free_mb
+        except Exception as exc:
+            return False, f"MPS probe error ({exc.__class__.__name__})", 0, 0
+
+    @classmethod
+    def _probe_accelerator_device(
+        cls,
+        preferred_device: str = "auto",
+    ) -> tuple[bool, bool, str, str, int, int]:
+        """
+        Probe GPU accelerators in priority order: NVIDIA `cuda` -> Apple Silicon `mps` -> `cpu`.
+        Respects `LOCAL_VTON_DEVICE` (`auto|cuda|mps|cpu`) and delegates CUDA checks to
+        `_probe_cuda_device()` so existing unit test mocks stay 100% compatible.
+        Returns `(cuda_ok, mps_ok, device_backend, gpu_name, vram_total_mb, vram_free_mb)`.
+        """
+        pref = (preferred_device or "auto").strip().lower()
+        if pref not in ("auto", "cuda", "mps", "cpu"):
+            pref = "auto"
+
+        if pref == "cpu":
+            return False, False, "cpu", "CPU (forced via LOCAL_VTON_DEVICE=cpu)", 0, 0
+
+        if pref in ("auto", "cuda"):
+            cuda_ok, cuda_name, cuda_total_mb, cuda_free_mb = cls._probe_cuda_device()
+            if cuda_ok:
+                return True, False, "cuda", cuda_name, cuda_total_mb, cuda_free_mb
+            if pref == "cuda":
+                return False, False, "cpu", cuda_name, cuda_total_mb, cuda_free_mb
+
+        if pref in ("auto", "mps"):
+            mps_ok, mps_name, mps_total_mb, mps_free_mb = cls._probe_mps_device()
+            if mps_ok:
+                return False, True, "mps", mps_name, mps_total_mb, mps_free_mb
+            if pref == "mps":
+                return False, False, "cpu", mps_name, 0, 0
+
+        if importlib.util.find_spec("torch") is None:
+            return False, False, "cpu", "CPU (PyTorch not installed in this venv)", 0, 0
+        return False, False, "cpu", "CPU (CUDA/MPS device unavailable)", 0, 0
+
+    def _resolve_torch_device(
+        self,
+        torch_mod: Any,
+        readiness: WorkerReadinessSnapshot | None = None,
+    ) -> Any:
+        """Resolve runtime `torch.device` respecting `local_vton_device` and readiness snapshot."""
+        pref = (self.settings.local_vton_device or "auto").strip().lower()
+        if pref == "cpu":
+            return torch_mod.device("cpu")
+
+        mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        mps_ready = bool(
+            sys.platform == "darwin"
+            and mps_backend is not None
+            and mps_backend.is_available()
+            and mps_backend.is_built()
+        )
+        cuda_ready = bool(torch_mod.cuda.is_available())
+
+        if pref == "cuda":
+            return torch_mod.device("cuda" if cuda_ready else "cpu")
+        if pref == "mps":
+            return torch_mod.device("mps" if mps_ready else "cpu")
+
+        # Auto mode: honor explicit readiness backend first (preserves mocked CUDA tests on macOS)
+        if readiness is not None:
+            if readiness.cuda_available and not readiness.mps_available:
+                return torch_mod.device("cuda" if cuda_ready else "cpu")
+            if readiness.mps_available and not readiness.cuda_available:
+                return torch_mod.device("mps" if mps_ready else "cpu")
+
+        if cuda_ready:
+            return torch_mod.device("cuda")
+        if mps_ready:
+            return torch_mod.device("mps")
+        return torch_mod.device("cpu")
+
+    def _resolve_effective_steps(
+        self,
+        *,
+        device_type: str,
+        steps: int | None = None,
+        quality_mode: str | None = None,
+    ) -> int:
+        """
+        Resolve effective denoising steps:
+          - Explicit `steps` always wins.
+          - On Apple Silicon `mps`: `fast` -> 8 steps, `hd`/default -> 16 steps.
+          - On NVIDIA `cuda` / `cpu`: `fast` -> 8 steps, `hd`/default -> 20 steps.
+        """
+        if steps is not None and int(steps) > 0:
+            return int(steps)
+        qm = (quality_mode or "").strip().lower()
+        if device_type == "mps":
+            return MPS_DEFAULT_FAST_STEPS if qm == "fast" else MPS_DEFAULT_HD_STEPS
+        if qm == "fast":
+            return int(self.settings.local_vton_fast_steps)
+        if qm == "hd":
+            return int(self.settings.local_vton_hd_steps)
+        return int(self.settings.local_vton_steps)
+
+    @staticmethod
+    def _build_fast_guide(
+        *,
+        person: Image.Image,
+        garment: Image.Image,
+        mask_result: MaskGenerationResult,
+        pose_landmarks: list[dict[str, Any]] | dict[str, Any] | None,
+        scheduler: Any,
+    ) -> tuple[Image.Image, MaskGenerationResult] | None:
+        """Flat photo laid on the customer's pose, with the mask that goes with it, or None when in doubt."""
+        if (
+            not pose_landmarks
+            or mask_result.parse_map is None
+            or "timesteps" not in inspect.signature(scheduler.set_timesteps).parameters
+        ):
+            return None
+        try:
+            guide = build_garment_guide(
+                person=np.asarray(person),
+                garment=np.asarray(garment),
+                mask=mask_result.binary_mask,
+                parse=mask_result.parse_map,
+                pose=OfflineAgnosticMaskGenerator._parse_pose_landmarks_px(
+                    pose_landmarks, person.width, person.height
+                ),
+                cloth_type=mask_result.cloth_type,
+            )
+        except Exception as exc:
+            logger.warning("Garment guide failed (%s: %s); rendering without it.", exc.__class__.__name__, exc)
+            return None
+        if guide is None:
+            return None
+        picture, area = guide
+        edge = cv2.GaussianBlur(area.astype(np.float32) / 255.0, (0, 0), sigmaX=2.5)
+        mask_result = replace(
+            mask_result,
+            binary_mask=area,
+            soft_mask=np.minimum(mask_result.soft_mask, edge),
+            mask_pil=Image.fromarray(area, mode="L"),
+        )
+        return Image.fromarray(picture), mask_result
+
+    @staticmethod
+    def _empty_accelerator_cache(torch_mod: Any, device_type: str) -> None:
+        try:
+            if device_type == "cuda" and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+            elif device_type == "mps":
+                mps_mod = getattr(torch_mod, "mps", None)
+                if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+                    mps_mod.empty_cache()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sample_mps_memory_mb(torch_mod: Any) -> tuple[int, int]:
+        """Return `(current_allocated_mb, driver_allocated_mb)` on Apple Silicon MPS safely."""
+        alloc_mb = 0
+        driver_mb = 0
+        mps_mod = getattr(torch_mod, "mps", None)
+        if mps_mod is None:
+            return 0, 0
+        try:
+            if hasattr(mps_mod, "current_allocated_memory"):
+                alloc_mb = int(mps_mod.current_allocated_memory() // (1024 * 1024))
+        except Exception:
+            alloc_mb = 0
+        try:
+            if hasattr(mps_mod, "driver_allocated_memory"):
+                driver_mb = int(mps_mod.driver_allocated_memory() // (1024 * 1024))
+        except Exception:
+            driver_mb = 0
+        return alloc_mb, driver_mb
+
     def inspect_readiness(self) -> WorkerReadinessSnapshot:
-        """Inspect CUDA availability, VRAM budget, and local offline weights on D: drive."""
-        cuda_ok, gpu_name, vram_total_mb, vram_free_mb = self._probe_cuda_device()
+        """Inspect CUDA/MPS availability, memory budget, and local offline weights."""
+        (
+            cuda_ok,
+            mps_ok,
+            device_backend,
+            gpu_name,
+            vram_total_mb,
+            vram_free_mb,
+        ) = self._probe_accelerator_device(self.settings.local_vton_device)
         missing: list[str] = []
 
         if importlib.util.find_spec("torch") is None:
-            missing.append("python-package:torch+cuda (install in .project-data/vton-worker-venv)")
-        elif not cuda_ok:
-            missing.append("gpu-runtime:cuda (NVIDIA CUDA GPU unavailable)")
+            missing.append("python-package:torch (install in .project-data/vton-worker-venv)")
+        elif not (cuda_ok or mps_ok):
+            if sys.platform == "darwin":
+                missing.append("gpu-runtime:mps (Apple Silicon MPS unavailable)")
+            else:
+                missing.append("gpu-runtime:cuda (NVIDIA CUDA GPU unavailable)")
 
         if importlib.util.find_spec("diffusers") is None:
             missing.append("python-package:diffusers>=0.30.0")
@@ -1454,7 +1749,7 @@ class CatVtonLocal4GbEngine:
             missing.append(f"segformer-onnx(optional):{self.settings.resolved_segformer_onnx_path}")
 
         diffusers_ok = importlib.util.find_spec("diffusers") is not None
-        weights_ready = bool(cuda_ok and diffusers_ok and sd15_ok and catvton_ok)
+        weights_ready = bool((cuda_ok or mps_ok) and diffusers_ok and sd15_ok and catvton_ok)
         upscaler_backend, _ = self.resolve_upscaler_backend()
         depth_backend = self.resolve_depth_backend()
 
@@ -1465,6 +1760,8 @@ class CatVtonLocal4GbEngine:
             vram_total_mb=vram_total_mb,
             vram_free_mb=vram_free_mb,
             cuda_available=cuda_ok,
+            mps_available=mps_ok,
+            device_backend=device_backend,
             weights_ready=weights_ready,
             pipeline_loaded=self.pipeline_loaded,
             lora_loaded=self._lora_loaded,
@@ -1523,6 +1820,13 @@ class CatVtonLocal4GbEngine:
             )
 
             _configure_cuda_math_flags(torch)
+            device = self._resolve_torch_device(torch, readiness)
+            unet_dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
+            vae_dtype = (
+                torch.float32
+                if (device.type == "mps" and self.settings.local_vton_mps_vae_fp32)
+                else unet_dtype
+            )
 
             sd15_dir = self.settings.resolved_sd15_inpaint_dir
             vae_mse_dir = sd15_dir.parent / "sd-vae-ft-mse"
@@ -1530,15 +1834,18 @@ class CatVtonLocal4GbEngine:
             lora_path = self.settings.resolved_lora_path
 
             logger.info(
-                "Lazy-loading 100%% offline CatVTON 4GB pipeline from %s (GPU=%s, VRAM=%d MB).",
+                "Lazy-loading 100%% offline CatVTON pipeline from %s (backend=%s, GPU=%s, mem=%d MB, unet=%s, vae=%s).",
                 sd15_dir,
+                device.type,
                 readiness.gpu_name,
                 readiness.vram_total_mb,
+                unet_dtype,
+                vae_dtype,
             )
 
             # Skip unused 234.7 MB CLIP text_encoder/tokenizer/feature_extractor (CatVTON bypasses attn2)
             pipe_kwargs: dict[str, Any] = {
-                "torch_dtype": torch.float16,
+                "torch_dtype": unet_dtype,
                 "text_encoder": None,
                 "tokenizer": None,
                 "feature_extractor": None,
@@ -1546,29 +1853,49 @@ class CatVtonLocal4GbEngine:
                 "requires_safety_checker": False,
                 "local_files_only": True,
             }
+            loaded_external_vae = False
             if (vae_mse_dir / "config.json").is_file() and (
                 (vae_mse_dir / "diffusion_pytorch_model.safetensors").is_file()
                 or (vae_mse_dir / "diffusion_pytorch_model.bin").is_file()
             ):
                 pipe_kwargs["vae"] = AutoencoderKL.from_pretrained(
                     str(vae_mse_dir),
-                    torch_dtype=torch.float16,
+                    torch_dtype=vae_dtype,
                     local_files_only=True,
                 )
-                logger.info("Loaded local official CatVTON VAE (sd-vae-ft-mse) from %s.", vae_mse_dir)
+                loaded_external_vae = True
+                logger.info(
+                    "Loaded local official CatVTON VAE (sd-vae-ft-mse, dtype=%s) from %s.",
+                    vae_dtype,
+                    vae_mse_dir,
+                )
 
             pipe = StableDiffusionInpaintPipeline.from_pretrained(
                 str(sd15_dir),
                 **pipe_kwargs,
             )
+            if not loaded_external_vae and vae_dtype != unet_dtype and hasattr(pipe, "vae") and pipe.vae is not None:
+                pipe.vae.to(dtype=vae_dtype)
             sched_mode = (self.settings.local_vton_scheduler or "dpmpp_karras").strip().lower()
             if sched_mode == "dpmpp_karras":
-                pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-                    pipe.scheduler.config,
-                    algorithm_type="dpmsolver++",
-                    use_karras_sigmas=True,
-                )
-                logger.info("Configured DPMSolverMultistepScheduler (dpmsolver++ + Karras sigmas).")
+                if device.type == "mps":
+                    # On Apple Silicon Metal (`mps` fp16 UNet), 1st-order `dpmsolver++` (`solver_order=1`,
+                    # `use_karras_sigmas=False`) eliminates 2nd-order finite-difference black honeycomb dots
+                    # on shorts while keeping `dpmsolver++` data-prediction stability on bright white shirts!
+                    pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                        pipe.scheduler.config,
+                        algorithm_type="dpmsolver++",
+                        solver_order=1,
+                        use_karras_sigmas=False,
+                    )
+                    logger.info("Configured 1st-order DPMSolverMultistepScheduler (dpmsolver++, solver_order=1) for MPS.")
+                else:
+                    pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                        pipe.scheduler.config,
+                        algorithm_type="dpmsolver++",
+                        use_karras_sigmas=True,
+                    )
+                    logger.info("Configured DPMSolverMultistepScheduler (dpmsolver++ + Karras sigmas).")
             else:
                 pipe.scheduler = DDIMScheduler.from_config(pipe.scheduler.config)
                 logger.info("Configured deterministic DDIMScheduler (eta=0.0).")
@@ -1738,10 +2065,10 @@ class CatVtonLocal4GbEngine:
                 )
 
             # Keep pipeline lightweight on CPU between encode / denoise / decode stages
-            # (or enable_model_cpu_offload / enable_sequential_cpu_offload if invoked via diffusers)
-            if readiness.vram_total_mb <= LOW_VRAM_THRESHOLD_MB:
-                # Stage VAE -> UNet -> VAE explicitly on CUDA during _synthesize_sync so peak VRAM
-                # stays ~2.3 GB (< 4 GB) WITHOUT slow per-layer PCIe swapping!
+            # Always use explicit Stage A/B/C CPU staging on Apple Silicon MPS or <= 4.5 GB VRAM GPUs
+            if device.type == "mps" or readiness.vram_total_mb <= LOW_VRAM_THRESHOLD_MB:
+                # Stage VAE -> UNet -> VAE explicitly on CUDA/MPS during _synthesize_sync so peak memory
+                # stays ~2.3 GB WITHOUT slow per-layer swapping or unified memory spikes!
                 pipe.vae.to("cpu")
                 pipe.unet.to("cpu")
                 if hasattr(pipe, "text_encoder") and pipe.text_encoder is not None:
@@ -1751,7 +2078,7 @@ class CatVtonLocal4GbEngine:
             elif hasattr(pipe, "enable_sequential_cpu_offload"):
                 pipe.enable_sequential_cpu_offload()
             else:
-                pipe = pipe.to("cuda")
+                pipe = pipe.to(device)
 
             self._pipe = pipe
             self._lora_loaded = lora_loaded
@@ -1781,8 +2108,17 @@ class CatVtonLocal4GbEngine:
                     torch.cuda.empty_cache()
                     if hasattr(torch.cuda, "ipc_collect"):
                         torch.cuda.ipc_collect()
+                mps_mod = getattr(torch, "mps", None)
+                mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+                if (
+                    mps_mod is not None
+                    and mps_backend is not None
+                    and mps_backend.is_available()
+                    and hasattr(mps_mod, "empty_cache")
+                ):
+                    mps_mod.empty_cache()
             except Exception as exc:
-                logger.warning("torch.cuda.empty_cache() warning during unload: %s", exc)
+                logger.warning("GPU empty_cache() warning during unload: %s", exc)
 
         if was_loaded or onnx_unloaded or upscaler_unloaded:
             logger.info(
@@ -1793,7 +2129,7 @@ class CatVtonLocal4GbEngine:
                 upscaler_unloaded,
             )
 
-        _, _, _, vram_free_mb = self._probe_cuda_device()
+        _, _, _, _, _, vram_free_mb = self._probe_accelerator_device(self.settings.local_vton_device)
         return {
             "unloaded": True,
             "wasLoaded": was_loaded or onnx_unloaded or upscaler_unloaded,
@@ -2024,6 +2360,15 @@ class CatVtonLocal4GbEngine:
 
                 if _torch_handoff.cuda.is_available():
                     _torch_handoff.cuda.empty_cache()
+                mps_mod = getattr(_torch_handoff, "mps", None)
+                mps_backend = getattr(getattr(_torch_handoff, "backends", None), "mps", None)
+                if (
+                    mps_mod is not None
+                    and mps_backend is not None
+                    and mps_backend.is_available()
+                    and hasattr(mps_mod, "empty_cache")
+                ):
+                    mps_mod.empty_cache()
             except Exception:
                 pass
 
@@ -2055,15 +2400,27 @@ class CatVtonLocal4GbEngine:
         garment_bytes: bytes,
         cloth_type: str = "upper",
         steps: int | None = None,
+        quality_mode: str | None = None,
         guidance_scale: float | None = None,
         seed: int | None = None,
         pose_landmarks: list[dict[str, Any]] | dict[str, Any] | None = None,
         preserve_inner_top: bool = False,
         vision_hints: dict[str, Any] | None = None,
+        segformer_mask_url: str | None = None,
+        garment_slot: str | None = None,
+        is_short_bottom: bool | None = None,
+        max_lower_y: int | float | None = None,
         job_id: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> SynthesisOutput:
         started = time.perf_counter()
+        if segformer_mask_url or garment_slot:
+            logger.debug(
+                "Studio anchor hints received job=%s garment_slot=%s segformer_mask_url=%s",
+                job_id,
+                garment_slot,
+                segformer_mask_url,
+            )
         ct = normalize_cloth_type(cloth_type)
         num_steps = int(steps or self.settings.local_vton_steps)
         cfg_scale = float(
@@ -2077,11 +2434,16 @@ class CatVtonLocal4GbEngine:
                     cancel_event = pair[0]
 
         try:
-            # Fail honestly BEFORE touching image buffers if weights/CUDA aren't installed
+            # Fail honestly BEFORE touching image buffers if weights/GPU runtime aren't installed
             readiness = self.inspect_readiness()
             if not readiness.weights_ready:
                 raise LocalVtonWeightsNotInstalledError(readiness.missing_artifacts)
 
+            num_steps = self._resolve_effective_steps(
+                device_type=readiness.device_backend,
+                steps=steps,
+                quality_mode=quality_mode,
+            )
             infer_w, infer_h = self._resolve_infer_dimensions(readiness)
             out_w = int(self.settings.local_vton_output_width)
             out_h = int(self.settings.local_vton_output_height)
@@ -2111,14 +2473,47 @@ class CatVtonLocal4GbEngine:
             }
             if vision_hints:
                 mask_gen_kwargs["vision_hints"] = vision_hints
+            if is_short_bottom is not None:
+                mask_gen_kwargs["is_short_bottom"] = is_short_bottom
+            if max_lower_y is not None:
+                mask_gen_kwargs["max_lower_y"] = max_lower_y
             mask_result = self.mask_generator.generate(
                 person_infer,
                 **mask_gen_kwargs,
             )
 
-            # 3. Unconditional Ollama -> CatVTON 4 GB VRAM handoff RIGHT BEFORE CUDA staging
+            # Bright/cream/white lower-garment conditioning stabilization (both long trousers & shorts!):
+            # CatVTON's lower-body self-attention collapses on pale fabrics (`luma >= 196`, e.g. white jeans,
+            # cream flat-lay khaki shorts `59b9ff07`, oatmeal French-terry shorts `c5d9189a`) into dark rust
+            # honeycomb/rivet patterns. Conditioning in neutral silver-pearl (`~164`) with dark specks inpainted
+            # synthesizes clean 3D folds, restored to exact reference tint & luminance right after VAE decode.
+            garment_cond = garment_infer
+            white_lower_target_rgb: np.ndarray | None = None
+            if ct == "lower":
+                g_arr_u8 = np.asarray(garment_infer.convert("RGB"), dtype=np.uint8)
+                g_fg = np.any(g_arr_u8 < 252, axis=2)
+                if int(np.count_nonzero(g_fg)) >= int(0.06 * g_fg.size):
+                    g_f32 = g_arr_u8.astype(np.float32)
+                    g_luma = 0.299 * g_f32[:, :, 0] + 0.587 * g_f32[:, :, 1] + 0.114 * g_f32[:, :, 2]
+                    fg_med_l = float(np.median(g_luma[g_fg]))
+                    fg_chroma = float(np.median(np.max(g_f32[g_fg], axis=1) - np.min(g_f32[g_fg], axis=1)))
+                    if fg_med_l >= 196.0 and fg_chroma <= 28.0:
+                        rivets = (g_fg & (g_luma < fg_med_l - 24.0)).astype(np.uint8) * 255
+                        if int(np.count_nonzero(rivets)) > 0:
+                            rivets = cv2.dilate(rivets, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                            inp_f = cv2.inpaint(g_arr_u8, rivets, 5, cv2.INPAINT_TELEA).astype(np.float32)
+                        else:
+                            inp_f = g_f32.copy()
+                        fg_med_rgb = np.median(inp_f[g_fg], axis=0)
+                        toned_g = inp_f.copy()
+                        toned_g[g_fg] = np.clip(164.0 + (inp_f[g_fg] - fg_med_rgb[None, :]) * 1.45, 122.0, 204.0)
+                        garment_cond = Image.fromarray(np.clip(np.rint(toned_g), 0, 255).astype(np.uint8), mode="RGB")
+                        capped_l = float(np.clip(fg_med_l, 196.0, 225.0))
+                        white_lower_target_rgb = (fg_med_rgb * (capped_l / max(1.0, fg_med_l))).astype(np.float32)
+
+            # 3. Unconditional Ollama -> CatVTON memory handoff RIGHT BEFORE CUDA / Apple Silicon MPS staging
             self._check_cancelled(job_id, cancel_event, stage="vram_handoff")
-            if readiness.cuda_available:
+            if readiness.cuda_available or readiness.mps_available:
                 self._update_job_progress(
                     job_id,
                     status="running",
@@ -2126,7 +2521,11 @@ class CatVtonLocal4GbEngine:
                     progress_pct=48,
                     step=0,
                     total_steps=num_steps,
-                    message="Đang chuẩn bị bộ nhớ GPU 4GB...",
+                    message=(
+                        "Đang chuẩn bị bộ nhớ Apple Silicon MPS..."
+                        if readiness.mps_available
+                        else "Đang chuẩn bị bộ nhớ GPU 4GB..."
+                    ),
                 )
                 self._release_ollama_vram_if_needed(
                     ollama_base_url=self.settings.ollama_base_url,
@@ -2135,17 +2534,46 @@ class CatVtonLocal4GbEngine:
             self._check_cancelled(job_id, cancel_event, stage="cuda_staging")
 
             # 4. Run Official CatVTON Diffusion Loop (concat_dim = -2 vertical stacking + Garment CFG)
-            # Optimized for RTX 3050 Ti 4 GB VRAM: stage VAE -> UNet (channels_last + TF32) -> VAE
-            # with sequential bs=1 CFG (<= 2.1 GB peak VRAM, 0 MB WDDM spill!).
+            # Explicit Stage A (VAE) -> CPU -> Stage B (UNet) -> CPU -> Stage C (VAE) -> CPU
+            # CUDA: fp16 UNet + fp16 VAE + channels_last + TF32
+            # Apple Silicon MPS: fp16 UNet + fp32 VAE (prevents Metal NaN/black output!) + contiguous NCHW
             pipe = self._ensure_pipeline_loaded()
             import torch  # type: ignore[import-not-found]
             import torch.nn.functional as F  # type: ignore[import-not-found]
 
             _configure_cuda_math_flags(torch)
 
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            dtype = torch.float16 if device.type == "cuda" else torch.float32
+            device = self._resolve_torch_device(torch, readiness)
+            if guidance_scale is None and device.type == "mps" and ct == "lower":
+                cfg_scale = min(cfg_scale, 2.25)
+            unet_dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
+            vae_dtype = (
+                torch.float32
+                if (device.type == "mps" and self.settings.local_vton_mps_vae_fp32)
+                else unet_dtype
+            )
             use_channels_last = device.type == "cuda"
+
+            # shortcut: Apple Silicon only, the CUDA scheduler (Karras sigmas) takes no custom timesteps;
+            # extend it once a CUDA card is available to check the pictures on
+            guide_img: Image.Image | None = None
+            if (
+                (quality_mode or "").strip().lower() == "fast"
+                and device.type == "mps"
+                and num_steps == MPS_DEFAULT_FAST_STEPS
+                and white_lower_target_rgb is None
+                and not preserve_inner_top
+            ):
+                guide = self._build_fast_guide(
+                    person=person_infer,
+                    garment=garment_infer,
+                    mask_result=mask_result,
+                    pose_landmarks=pose_landmarks,
+                    scheduler=pipe.scheduler,
+                )
+                if guide is not None:
+                    guide_img, mask_result = guide
+                    num_steps = len(GUIDED_FAST_TIMESTEPS)
 
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
@@ -2158,6 +2586,16 @@ class CatVtonLocal4GbEngine:
 
             vram_peak_mb = 0
             vram_reserved_peak_mb = 0
+            mps_peak_alloc_mb = 0
+            mps_peak_driver_mb = 0
+
+            def _record_mps_peak() -> None:
+                nonlocal mps_peak_alloc_mb, mps_peak_driver_mb
+                if device.type == "mps":
+                    alloc_mb, drv_mb = self._sample_mps_memory_mb(torch)
+                    mps_peak_alloc_mb = max(mps_peak_alloc_mb, alloc_mb)
+                    mps_peak_driver_mb = max(mps_peak_driver_mb, drv_mb)
+
             try:
                 with torch.inference_mode():
                     self._check_cancelled(job_id, cancel_event, stage="vae_encode")
@@ -2171,21 +2609,32 @@ class CatVtonLocal4GbEngine:
                         message="Đang mã hóa đặc trưng hình ảnh...",
                     )
 
-                    person_t = _pil_to_norm_tensor(person_infer).to(device=device, dtype=dtype)
-                    garment_t = _pil_to_norm_tensor(garment_infer).to(device=device, dtype=dtype)
+                    person_t = _pil_to_norm_tensor(person_infer).to(device=device, dtype=vae_dtype)
+                    garment_t = _pil_to_norm_tensor(garment_cond).to(device=device, dtype=vae_dtype)
                     mask_np = (mask_result.binary_mask.astype(np.float32) / 255.0)[None, None, :, :]
-                    mask_t = torch.from_numpy(mask_np).to(device=device, dtype=dtype)
-                    masked_person_t = person_t * (mask_t < 0.5).to(dtype=dtype)
+                    mask_t_vae = torch.from_numpy(mask_np).to(device=device, dtype=vae_dtype)
+                    masked_person_t = person_t * (mask_t_vae < 0.5).to(dtype=vae_dtype)
 
-                    # Stage A: VAE Encode on GPU, then move VAE back to CPU
+                    # Stage A: VAE Encode on GPU/MPS (fp32 on MPS to avoid Metal NaNs), then move VAE back to CPU
                     pipe.unet.to("cpu")
-                    pipe.vae.to(device=device, dtype=dtype)
+                    pipe.vae.to(device=device, dtype=vae_dtype)
                     scaling = float(getattr(pipe.vae.config, "scaling_factor", 0.18215))
-                    masked_latent = pipe.vae.encode(masked_person_t).latent_dist.mode() * scaling
-                    condition_latent = pipe.vae.encode(garment_t).latent_dist.mode() * scaling
+                    masked_latent = (
+                        pipe.vae.encode(masked_person_t).latent_dist.mode() * scaling
+                    ).to(device=device, dtype=unet_dtype)
+                    condition_latent = (
+                        pipe.vae.encode(garment_t).latent_dist.mode() * scaling
+                    ).to(device=device, dtype=unet_dtype)
+                    guide_latent = None
+                    if guide_img is not None:
+                        guide_t = _pil_to_norm_tensor(guide_img).to(device=device, dtype=vae_dtype)
+                        guide_latent = (
+                            pipe.vae.encode(guide_t).latent_dist.mode() * scaling
+                        ).to(device=device, dtype=unet_dtype)
+                    mask_t = mask_t_vae.to(device=device, dtype=unet_dtype)
+                    _record_mps_peak()
                     pipe.vae.to("cpu")
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
+                    self._empty_accelerator_cache(torch, device.type)
 
                     # Official CatVTON vertical concatenation along concat_dim = -2 (Height axis)
                     concat_dim = -2
@@ -2200,21 +2649,32 @@ class CatVtonLocal4GbEngine:
 
                     # Prepare scheduler (DPM++ Karras or deterministic DDIM eta=0.0) & initial noise latents
                     scheduler = pipe.scheduler
-                    scheduler.set_timesteps(num_steps, device=device)
+                    if guide_latent is not None:
+                        scheduler.set_timesteps(timesteps=list(GUIDED_FAST_TIMESTEPS), device=device)
+                    else:
+                        scheduler.set_timesteps(num_steps, device=device)
                     latents = torch.randn(
                         masked_latent_concat.shape,
                         generator=generator,
                         dtype=torch.float32,
-                    ).to(device=device, dtype=dtype)
-                    latents = latents * float(scheduler.init_noise_sigma)
+                    ).to(device=device, dtype=unet_dtype)
+                    if guide_latent is not None:
+                        latents = scheduler.add_noise(
+                            torch.cat([guide_latent, condition_latent], dim=concat_dim),
+                            latents,
+                            scheduler.timesteps[:1],
+                        )
+                    else:
+                        latents = latents * float(scheduler.init_noise_sigma)
 
                     self._check_cancelled(job_id, cancel_event, stage="diffusion")
 
-                    # Stage B: UNet Denoising on GPU (channels_last + TF32, sequential bs=1 CFG)
+                    # Stage B: UNet Denoising on GPU/MPS (channels_last + TF32 on CUDA; contiguous NCHW fp16 on MPS)
                     if use_channels_last:
-                        pipe.unet.to(device=device, dtype=dtype, memory_format=torch.channels_last)
+                        pipe.unet.to(device=device, dtype=unet_dtype, memory_format=torch.channels_last)
                     else:
-                        pipe.unet.to(device=device, dtype=dtype)
+                        pipe.unet.to(device=device, dtype=unet_dtype)
+                    _record_mps_peak()
 
                     do_cfg = cfg_scale > 1.0
                     timesteps = list(scheduler.timesteps)
@@ -2275,10 +2735,11 @@ class CatVtonLocal4GbEngine:
                             latents,
                             generator=generator,
                         )
+                        if step_idx == 1 or step_idx == total_t:
+                            _record_mps_peak()
 
                     pipe.unet.to("cpu")
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
+                    self._empty_accelerator_cache(torch, device.type)
 
                     self._check_cancelled(job_id, cancel_event, stage="vae_decode")
                     self._update_job_progress(
@@ -2291,15 +2752,51 @@ class CatVtonLocal4GbEngine:
                         message="Đang tái tạo chi tiết ảnh thử đồ...",
                     )
 
-                    # Stage C: Slice synthesized top person half along concat_dim=-2 & VAE Decode on GPU
+                    # Stage C: Slice synthesized top person half along concat_dim=-2 & VAE Decode (fp32 on MPS!)
                     person_latents = latents.split(latents.shape[concat_dim] // 2, dim=concat_dim)[0]
-                    pipe.vae.to(device=device, dtype=dtype)
-                    decoded = pipe.vae.decode(person_latents / scaling, return_dict=False)[0]
+                    decode_input = (person_latents / scaling).to(device=device, dtype=vae_dtype)
+                    pipe.vae.to(device=device, dtype=vae_dtype)
+                    decoded = pipe.vae.decode(decode_input, return_dict=False)[0]
+                    _record_mps_peak()
                     pipe.vae.to("cpu")
+
+                    # Metal/fp16 NaN/Inf safety guard: retry VAE decode cleanly in float32 on CPU only if non-finite
+                    if not bool(torch.isfinite(decoded).all()):
+                        logger.warning(
+                            "Non-finite VAE decode output detected on device=%s (vae_dtype=%s); "
+                            "retrying VAE decode in float32 on CPU.",
+                            device.type,
+                            vae_dtype,
+                        )
+                        self._empty_accelerator_cache(torch, device.type)
+                        pipe.vae.to(device="cpu", dtype=torch.float32)
+                        cpu_decode_input = (person_latents / scaling).to(device="cpu", dtype=torch.float32)
+                        decoded = pipe.vae.decode(cpu_decode_input, return_dict=False)[0]
 
                     decoded_np = (
                         (decoded[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5
                     ).permute(1, 2, 0).cpu().numpy().astype(np.uint8)
+                    if white_lower_target_rgb is not None:
+                        s_f = decoded_np.astype(np.float32)
+                        s_l = 0.299 * s_f[:, :, 0] + 0.587 * s_f[:, :, 1] + 0.114 * s_f[:, :, 2]
+                        sm = np.clip(mask_result.soft_mask.astype(np.float32), 0.0, 1.0)
+                        # On shorts, exclude warm reddish bare-knee skin (`R - B >= 32`) inside bottom of mask
+                        not_skin = ~((s_f[:, :, 0] - s_f[:, :, 2] >= 32.0) & (s_f[:, :, 0] - s_f[:, :, 1] >= 16.0)) if bool(is_short_bottom) else np.ones_like(s_l, dtype=bool)
+                        core_tr = (sm > 0.70) & (s_l > 80.0) & (s_l < 228.0) & not_skin
+                        if int(np.count_nonzero(core_tr)) >= 64:
+                            cur_med = float(np.median(s_l[core_tr]))
+                            skin_gate = not_skin.astype(np.float32)
+                            if bool(is_short_bottom):
+                                skin_gate = cv2.GaussianBlur(skin_gate, (5, 5), sigmaX=1.2)
+                            fab_w = (
+                                np.clip((s_l - 72.0) / 24.0, 0.0, 1.0)
+                                * np.clip((236.0 - s_l) / 16.0, 0.0, 1.0)
+                                * sm
+                                * skin_gate
+                            )[:, :, None]
+                            fold_delta = (s_l - cur_med)[:, :, None] * 0.82
+                            restored_rgb = np.clip(white_lower_target_rgb[None, None, :] + fold_delta, 128.0, 233.0)
+                            decoded_np = np.clip(np.rint(s_f * (1.0 - fab_w) + restored_rgb * fab_w), 0, 255).astype(np.uint8)
                     synth_person_infer = Image.fromarray(decoded_np, mode="RGB")
             except TryOnJobCancelledError:
                 raise
@@ -2308,11 +2805,11 @@ class CatVtonLocal4GbEngine:
             except Exception as exc:
                 raise LocalVtonWorkerError(
                     code="LOCAL_VTON_INFERENCE_FAILED",
-                    message=f"Local 4GB CatVTON inference failed: {exc.__class__.__name__}: {exc}",
+                    message=f"Local CatVTON inference failed: {exc.__class__.__name__}: {exc}",
                     status_code=500,
                 ) from exc
             finally:
-                if torch.cuda.is_available():
+                if device.type == "cuda" and torch.cuda.is_available():
                     try:
                         vram_peak_mb = int(torch.cuda.max_memory_allocated() // (1024 * 1024))
                         if hasattr(torch.cuda, "max_memory_reserved"):
@@ -2321,6 +2818,10 @@ class CatVtonLocal4GbEngine:
                             )
                     except Exception:
                         pass
+                elif device.type == "mps":
+                    _record_mps_peak()
+                    vram_peak_mb = mps_peak_alloc_mb
+                    vram_reserved_peak_mb = mps_peak_driver_mb
                 try:
                     if hasattr(pipe, "unet") and pipe.unet is not None:
                         pipe.unet.to("cpu")
@@ -2331,11 +2832,7 @@ class CatVtonLocal4GbEngine:
                         pipe.vae.to("cpu")
                 except Exception:
                     pass
-                if torch.cuda.is_available():
-                    try:
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                self._empty_accelerator_cache(torch, device.type)
                 self._last_used_at = time.monotonic()
 
             self._check_cancelled(job_id, cancel_event, stage="postprocess")
@@ -2401,6 +2898,7 @@ class CatVtonLocal4GbEngine:
                 cloth_type=ct,
                 pose_too_close=mask_result.pose_too_close,
                 pose_warning=mask_result.pose_warning,
+                steps_used=total_t,
             )
         except TryOnJobCancelledError:
             self._update_job_progress(
@@ -2432,14 +2930,19 @@ class CatVtonLocal4GbEngine:
         garment_bytes: bytes,
         cloth_type: str = "upper",
         steps: int | None = None,
+        quality_mode: str | None = None,
         guidance_scale: float | None = None,
         seed: int | None = None,
         pose_landmarks: list[dict[str, Any]] | dict[str, Any] | None = None,
         preserve_inner_top: bool = False,
         vision_hints: dict[str, Any] | None = None,
+        segformer_mask_url: str | None = None,
+        garment_slot: str | None = None,
+        is_short_bottom: bool | None = None,
+        max_lower_y: int | float | None = None,
         job_id: str | None = None,
     ) -> SynthesisOutput:
-        """Async GPU-serialized synthesis entry point (1 concurrent job on 4 GB VRAM)."""
+        """Async GPU-serialized synthesis entry point (1 concurrent job on CUDA / Apple Silicon MPS)."""
         resolved_job_id = (job_id or "").strip() or str(uuid.uuid4())
         planned_steps = int(steps or self.settings.local_vton_steps)
         cancel_event = self._register_job(resolved_job_id, total_steps=planned_steps)
@@ -2495,11 +2998,16 @@ class CatVtonLocal4GbEngine:
                 garment_bytes=garment_bytes,
                 cloth_type=cloth_type,
                 steps=steps,
+                quality_mode=quality_mode,
                 guidance_scale=guidance_scale,
                 seed=seed,
                 pose_landmarks=pose_landmarks,
                 preserve_inner_top=preserve_inner_top,
                 vision_hints=vision_hints,
+                segformer_mask_url=segformer_mask_url,
+                garment_slot=garment_slot,
+                is_short_bottom=is_short_bottom,
+                max_lower_y=max_lower_y,
                 job_id=resolved_job_id,
                 cancel_event=cancel_event,
             )

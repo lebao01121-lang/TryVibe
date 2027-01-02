@@ -16,17 +16,24 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { redactRestrictedFields } from '@atelier/ai-harness';
 import {
   AddWishlistItemSchema,
+  ADMIN_PORTAL_ROLES,
+  asRecord,
   BackInStockSubscribeSchema,
   createApiErrorResponse,
   createApiResponse,
   CustomerChannelPreferencesSchema,
   ErrorCode,
+  escapeXml,
   HeroStageTrackEventSchema,
+  isMfaRequiredForRoles,
   NewsletterSubscribeSchema,
   PixelEventSchema,
   PriceDropSubscribeSchema,
+  resolveCanonicalYaMeLineSlug,
+  Role,
   TrackAttributionSchema,
   type JwtAccessPayload,
 } from '@atelier/contracts';
@@ -40,6 +47,7 @@ import { HttpProxyService } from '../common/http-proxy.service';
 import { BffRedisService } from '../common/redis.service';
 import {
   buildCanonicalQueryString,
+  redactBffLayer5Fields,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
@@ -104,12 +112,6 @@ interface FlashSaleOverlay {
   remainingQuota: number;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function extractList(body: unknown): Record<string, unknown>[] {
   if (Array.isArray(body)) {
     return body.filter((item): item is Record<string, unknown> => Boolean(asRecord(item)));
@@ -171,18 +173,13 @@ function isRecordActiveForFeed(rec: Record<string, unknown>): boolean {
   return true;
 }
 
-function escapeXml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
+const CSV_FORMULA_INJECTION_REGEX = /^(?:[\t\r]|[\s\t\r]*[=+\-@|])/;
 
-function escapeCsvField(raw: string): string {
-  const safe = raw.replace(/\r?\n/g, ' ');
-  if (/[",]/.test(safe)) {
+export function escapeCsvField(raw: string): string {
+  const str = String(raw ?? '');
+  const neutralized = CSV_FORMULA_INJECTION_REGEX.test(str) ? `'${str}` : str;
+  const safe = neutralized.replace(/\r\n|\n/g, ' ');
+  if (/[",\r\n]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }
   return safe;
@@ -257,6 +254,8 @@ function isPreviewHomeStageQuery(query: Record<string, unknown>): boolean {
     'previewSlotId',
     'at',
     'token',
+    'preview_token',
+    'previewToken',
     'slot_id',
     'slotId',
   ];
@@ -264,6 +263,15 @@ function isPreviewHomeStageQuery(query: Record<string, unknown>): boolean {
     const val = query[key];
     return typeof val === 'string' ? val.trim().length > 0 : val !== undefined && val !== null;
   });
+}
+
+const HMAC_PREVIEW_TOKEN_RE = /^[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{16,256}$/;
+
+function hasValidHmacPreviewTokenFormat(query: Record<string, unknown>): boolean {
+  const candidates = [query.token, query.preview_token, query.previewToken];
+  return candidates.some(
+    (val) => typeof val === 'string' && HMAC_PREVIEW_TOKEN_RE.test(val.trim()),
+  );
 }
 
 function sanitizeEndedCampaignPayload(
@@ -382,6 +390,91 @@ export class StorefrontStage8GrowthController {
     };
   }
 
+  // ---- Authenticated YaMe Dual-Axis VIP Wallet & Offer Wallet (Zero Phone Lookup!) ----
+
+  @Get('vip/wallet')
+  @UseGuards(JwtAuthGuard)
+  async getStorefrontVipWallet(
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const internalHeaders = {
+      'x-user-id': user.sub,
+      'x-user-email': user.email,
+      'x-actor-roles': user.roles.join(','),
+      'x-loyalty-tier': user.loyaltyTier,
+      'x-internal-secret': this.config.internalServiceSecret,
+      'x-correlation-id': correlationId,
+    };
+
+    const [loyaltyRes, offerRes] = await Promise.all([
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.upstreams.authCustomerUrl}/v1/customers/${encodeURIComponent(user.sub)}/loyalty`,
+        req,
+        correlationId,
+        extraHeaders: internalHeaders,
+      }),
+      this.proxy
+        .request({
+          method: 'GET',
+          url: `${this.config.paymentPromoServiceUrl}/v1/promotions/internal/offer-wallet/${encodeURIComponent(user.sub)}`,
+          req,
+          correlationId,
+          timeoutMs: 3000,
+          extraHeaders: internalHeaders,
+        })
+        .catch(() => null),
+    ]);
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!loyaltyRes.ok) {
+      this.proxy.sendProxyResponse(res, loyaltyRes, (p) => stripStorefrontSensitiveFields(p));
+      return;
+    }
+
+    const loyaltyData = asRecord(asRecord(loyaltyRes.body)?.data ?? loyaltyRes.body) ?? {};
+    const vouchers = offerRes?.ok ? extractList(offerRes.body) : [];
+    const merged = stripStorefrontSensitiveFields({
+      ...loyaltyData,
+      offerWallet: vouchers,
+      vouchers,
+      availableVouchers: vouchers.filter(
+        (v) => String(v.status ?? '').toUpperCase() === 'AVAILABLE',
+      ),
+    });
+    res.status(HttpStatus.OK).json(
+      createApiResponse(merged, { correlationId, service: this.config.serviceName }),
+    );
+  }
+
+  @Post('vip/birthday-claim')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard)
+  async claimStorefrontBirthdayOffer(
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.upstreams.authCustomerUrl}/v1/internal/loyalty/birthday-voucher/claim`,
+      req,
+      body: { userId: user.sub },
+      correlationId,
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-internal-secret': this.config.internalServiceSecret,
+        'x-correlation-id': correlationId,
+      },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (p) => stripStorefrontSensitiveFields(p));
+  }
+
   // ---- Dynamic Hero Stage (0s Lag Dynamic Redis TTL + Admin Time-Travel Preview) ----
 
   @Get('home-stage')
@@ -391,7 +484,25 @@ export class StorefrontStage8GrowthController {
     @Res() res: Response,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const previewMode = isPreviewHomeStageQuery(query);
+    let previewMode = false;
+    if (isPreviewHomeStageQuery(query)) {
+      if (hasValidHmacPreviewTokenFormat(query)) {
+        previewMode = true;
+      } else {
+        const optionalUser =
+          (await this.jwtVerifier.verifyRequestOptional(req)) ?? req.user ?? null;
+        if (
+          optionalUser &&
+          Array.isArray(optionalUser.roles) &&
+          ((!isMfaRequiredForRoles(optionalUser.roles) &&
+            optionalUser.mfaRequired !== true) ||
+            optionalUser.mfaVerified === true) &&
+          optionalUser.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role))
+        ) {
+          previewMode = true;
+        }
+      }
+    }
     const internalHeaders = {
       'x-internal-secret': this.config.internalServiceSecret,
       'x-correlation-id': correlationId,
@@ -596,7 +707,7 @@ export class StorefrontStage8GrowthController {
     @Res() res: Response,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
+    let upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/brands/${encodeURIComponent(brandSlug)}/lines/${encodeURIComponent(lineSlug)}`,
       req,
@@ -606,6 +717,22 @@ export class StorefrontStage8GrowthController {
         'x-internal-secret': this.config.internalServiceSecret,
       },
     });
+
+    if (!upstream.ok && upstream.status === HttpStatus.NOT_FOUND) {
+      const canonicalLine = resolveCanonicalYaMeLineSlug(lineSlug);
+      if (canonicalLine && canonicalLine !== lineSlug.trim().toLowerCase()) {
+        upstream = await this.proxy.request({
+          method: 'GET',
+          url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/brands/${encodeURIComponent(brandSlug)}/lines/${encodeURIComponent(canonicalLine)}`,
+          req,
+          correlationId,
+          timeoutMs: 6000,
+          extraHeaders: {
+            'x-internal-secret': this.config.internalServiceSecret,
+          },
+        });
+      }
+    }
 
     if (!upstream.ok) {
       res.setHeader('Cache-Control', 'no-store');
@@ -864,24 +991,6 @@ export class StorefrontStage8GrowthController {
     );
   }
 
-  @Get('lookbooks/:id/hotspots')
-  async getPublicLookbookHotspots(
-    @Param('id') id: string,
-    @Query() query: Record<string, unknown>,
-    @Req() req: AuthenticatedRequest,
-    @Res() res: Response,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/lookbooks/${encodeURIComponent(id)}/hotspots${qs ? `?${qs}` : ''}`,
-      req,
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
-    );
-  }
-
   @Get('products/:slug/similar')
   async getSimilarProducts(
     @Param('slug') slug: string,
@@ -910,8 +1019,47 @@ export class StorefrontStage8GrowthController {
     @Res() res: Response,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const parsed = BackInStockSubscribeSchema.safeParse(body);
+    const { user, headers } = await this.resolveOptionalCallerHeaders(
+      req,
+      correlationId,
+    );
+
+    const rawBody = asRecord(body) ?? {};
+    const bodyEmail =
+      typeof rawBody.email === 'string' && rawBody.email.trim().length > 0
+        ? rawBody.email.trim()
+        : undefined;
+    const resolvedEmail = bodyEmail ?? user?.email;
+
+    let sourceChannel: string | undefined;
+    if (rawBody.sourceChannel !== undefined && rawBody.sourceChannel !== null) {
+      if (
+        typeof rawBody.sourceChannel !== 'string' ||
+        rawBody.sourceChannel.trim().length === 0 ||
+        rawBody.sourceChannel.trim().length > 64
+      ) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(HttpStatus.BAD_REQUEST).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'sourceChannel không hợp lệ (cần chuỗi từ 1 đến 64 ký tự).',
+            undefined,
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      sourceChannel = rawBody.sourceChannel.trim();
+    }
+
+    const candidateBody: Record<string, unknown> = {
+      ...rawBody,
+      ...(resolvedEmail !== undefined ? { email: resolvedEmail } : {}),
+    };
+
+    const parsed = BackInStockSubscribeSchema.safeParse(candidateBody);
     if (!parsed.success) {
+      res.setHeader('Cache-Control', 'no-store');
       res.status(HttpStatus.BAD_REQUEST).json(
         createApiErrorResponse(
           ErrorCode.VALIDATION_ERROR,
@@ -924,24 +1072,24 @@ export class StorefrontStage8GrowthController {
       return;
     }
 
-    const { user, headers } = await this.resolveOptionalCallerHeaders(
-      req,
-      correlationId,
-    );
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.notifyReviewServiceUrl}/v1/alerts/back-in-stock`,
       req,
       body: {
         ...parsed.data,
+        ...(sourceChannel ? { sourceChannel } : {}),
         userId: user ? user.sub : null,
       },
       correlationId,
       extraHeaders: headers,
     });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
-    );
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) => {
+      const harnessRedacted = redactRestrictedFields(payload, [Role.CUSTOMER]);
+      const layer5Redacted = redactBffLayer5Fields(harnessRedacted, [Role.CUSTOMER]);
+      return stripStorefrontSensitiveFields(layer5Redacted);
+    });
   }
 
   @Post('alerts/price-drop')
@@ -1527,7 +1675,7 @@ export class StorefrontStage8GrowthController {
         sanitizedEntry.productSlug ?? sanitizedEntry.slug ?? productId,
       ).trim();
       const baseTitle = String(
-        sanitizedEntry.title ?? sanitizedEntry.name ?? sanitizedEntry.productName ?? 'TryVibe Atelier',
+        sanitizedEntry.title ?? sanitizedEntry.name ?? sanitizedEntry.productName ?? 'TryVibe Fashion Store',
       ).trim();
       const baseDescription = String(
         sanitizedEntry.seoDescription ??
@@ -1535,12 +1683,12 @@ export class StorefrontStage8GrowthController {
           sanitizedEntry.subtitle ??
           baseTitle,
       ).trim();
-      const brand = String(sanitizedEntry.brand ?? 'TryVibe Atelier').trim() || 'TryVibe Atelier';
+      const brand = String(sanitizedEntry.brand ?? 'TryVibe Fashion Store').trim() || 'TryVibe Fashion Store';
       const category = String(
         sanitizedEntry.categoryName ??
           sanitizedEntry.category ??
           sanitizedEntry.categorySlug ??
-          'Fashion Atelier',
+          'TryVibe Fashion Store',
       ).trim();
 
       const nestedVariants = Array.isArray(sanitizedEntry.variants)
@@ -1928,17 +2076,53 @@ export class CustomerStage8GrowthController {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.authCustomerUrl}/v1/customers/${encodeURIComponent(user.sub)}/loyalty`,
-      req,
-      correlationId,
-      extraHeaders: this.buildVerifiedCustomerHeaders(req, user, correlationId),
-    });
+    const headers = this.buildVerifiedCustomerHeaders(req, user, correlationId);
+    const [upstream, offerRes] = await Promise.all([
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.upstreams.authCustomerUrl}/v1/customers/${encodeURIComponent(user.sub)}/loyalty`,
+        req,
+        correlationId,
+        extraHeaders: headers,
+      }),
+      this.proxy
+        .request({
+          method: 'GET',
+          url: `${this.config.paymentPromoServiceUrl}/v1/promotions/internal/offer-wallet/${encodeURIComponent(user.sub)}`,
+          req,
+          correlationId,
+          timeoutMs: 3000,
+          extraHeaders: headers,
+        })
+        .catch(() => null),
+    ]);
     res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      stripStorefrontSensitiveFields(payload),
-    );
+    if (!upstream.ok) {
+      this.proxy.sendProxyResponse(res, upstream, (payload) =>
+        stripStorefrontSensitiveFields(payload),
+      );
+      return;
+    }
+    const vouchers = offerRes?.ok ? extractList(offerRes.body) : [];
+    this.proxy.sendProxyResponse(res, upstream, (payload) => {
+      const cleaned = stripStorefrontSensitiveFields(payload);
+      const root = asRecord(cleaned);
+      const dataObj = asRecord(root?.data);
+      if (root && dataObj) {
+        return {
+          ...root,
+          data: {
+            ...dataObj,
+            offerWallet: vouchers,
+            vouchers,
+            availableVouchers: vouchers.filter(
+              (v) => String(v.status ?? '').toUpperCase() === 'AVAILABLE',
+            ),
+          },
+        };
+      }
+      return cleaned;
+    });
   }
 
   @Get('referral')

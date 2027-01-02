@@ -44,6 +44,7 @@ from app.security.vton_security_shield import (
     ALLOWED_API_ORIGINS,
     ALLOWED_HF_SPACES,
     ALLOWED_LIVE_VIDEO_TOKEN_ORIGINS,
+    PROTECTED_CSKH_EVIDENCE_PREFIXES,
     ForbiddenMinioBucketError,
     InvalidImageMagicBytesError,
     MagicBytesAndPillowSanitizer,
@@ -55,6 +56,7 @@ from app.security.vton_security_shield import (
     StrictAutoPurge15Min,
     UntrustedAiProviderError,
     VerifiedEndpointAllowlist,
+    _is_protected_cskh_evidence_key,
     cleanup_gradio_temp_dir,
     purge_expired_private_tryon_objects,
     sanitize_and_reencode_image,
@@ -371,23 +373,6 @@ class TestShield3MagicBytesAndPillowSanitizer:
         assert b"iPhone 16 Pro GPS Leak" not in clean_webp
         assert b"GPS-Tracker-Software-v9" not in clean_webp
 
-    async def test_sanitize_and_upload_returns_only_minio_presigned_url(
-        self,
-        fake_minio: FakeMinioStorageClient,
-    ) -> None:
-        rgba_png = make_image_bytes(width=800, height=1066, mode="RGBA", fmt="PNG")
-        clean_bytes, presigned_url = await MagicBytesAndPillowSanitizer.sanitize_and_upload_to_private_minio(
-            rgba_png,
-            minio=fake_minio,
-            object_key="results/sanitized-test.webp",
-            presign_ttl_seconds=900,
-        )
-        assert clean_bytes[:4] == b"RIFF" and clean_bytes[8:12] == b"WEBP"
-        assert "127.0.0.1:9000/atelier-private-tryon/results/sanitized-test.webp" in presigned_url
-        assert "X-Amz-Expires=900" in presigned_url
-        assert await fake_minio.head_object(key="results/sanitized-test.webp") is True
-
-
 # =============================================================================
 # Shield 4 — PrivacyConsentAndRoomAuthGuard
 # =============================================================================
@@ -449,6 +434,24 @@ class TestShield4PrivacyConsentAndRoomAuth:
             caller_guest_session_id=None,
             is_privileged=True,
         )
+
+        # R2-L06a (V-30a): Ownerless job/session (empty user_id AND empty guest_session_id) fails closed (403)
+        with pytest.raises(RoomAuthorizationError) as ownerless_err:
+            PrivacyConsentAndRoomAuthGuard.assert_job_owner(
+                job_user_id=None,
+                job_guest_session_id=None,
+                caller_user_id=None,
+                caller_guest_session_id=None,
+            )
+        assert ownerless_err.value.status_code == 403
+        with pytest.raises(RoomAuthorizationError) as ownerless_ws_err:
+            PrivacyConsentAndRoomAuthGuard.assert_job_owner(
+                job_user_id="   ",
+                job_guest_session_id="",
+                caller_user_id="",
+                caller_guest_session_id="   ",
+            )
+        assert ownerless_ws_err.value.status_code == 403
 
 
 # =============================================================================
@@ -527,6 +530,102 @@ class TestShield5StrictAutoPurge15Min:
         )
         assert purger.status_summary()["shield"] == "StrictAutoPurge15Min"
         assert purger.status_summary()["retentionSeconds"] == 900
+
+    async def test_purge_expired_private_tryon_objects_preserves_protected_cskh_evidence(
+        self,
+        fake_minio: FakeMinioStorageClient,
+    ) -> None:
+        assert PROTECTED_CSKH_EVIDENCE_PREFIXES == ("chat-proofs/", "chat-receipts/")
+        assert _is_protected_cskh_evidence_key("chat-proofs/redacted/p1.png") is True
+        assert _is_protected_cskh_evidence_key("/chat-receipts/rec1.png") is True
+        assert _is_protected_cskh_evidence_key("uploads/u1.png") is False
+        assert _is_protected_cskh_evidence_key("results/r1.webp") is False
+
+        now = datetime.now(timezone.utc)
+        expired_ts = now - timedelta(seconds=1800)  # 30 min old (> 900s)
+
+        # Path A: Async MinioStorageClient
+        fake_minio.seed_object("uploads/u1.png", b"expired-upload", last_modified=expired_ts)
+        fake_minio.seed_object("results/r1.webp", b"expired-result", last_modified=expired_ts)
+        fake_minio.seed_object(
+            "chat-proofs/redacted/p1.png",
+            b"cskh-redacted-proof",
+            last_modified=expired_ts,
+        )
+        fake_minio.seed_object(
+            "chat-receipts/rec1.png",
+            b"cskh-masked-receipt",
+            last_modified=expired_ts,
+        )
+
+        deleted_async = await purge_expired_private_tryon_objects(
+            fake_minio,
+            "atelier-private-tryon",
+            retention_seconds=900,
+            now=now,
+        )
+        assert sorted(deleted_async) == ["results/r1.webp", "uploads/u1.png"]
+        assert await fake_minio.head_object(key="uploads/u1.png") is False
+        assert await fake_minio.head_object(key="results/r1.webp") is False
+        assert await fake_minio.head_object(key="chat-proofs/redacted/p1.png") is True
+        assert await fake_minio.head_object(key="chat-receipts/rec1.png") is True
+
+        # Path B: Official sync `minio.Minio` SDK client
+        removed_sdk: list[tuple[str, str]] = []
+        fake_sdk = MagicMock()
+        fake_sdk.list_objects = MagicMock(
+            return_value=[
+                SimpleNamespace(object_name="uploads/u1.png", last_modified=expired_ts),
+                SimpleNamespace(object_name="results/r1.webp", last_modified=expired_ts),
+                SimpleNamespace(object_name="chat-proofs/redacted/p1.png", last_modified=expired_ts),
+                SimpleNamespace(object_name="chat-receipts/rec1.png", last_modified=expired_ts),
+            ]
+        )
+        fake_sdk.remove_object = MagicMock(
+            side_effect=lambda b, k: removed_sdk.append((b, k))
+        )
+
+        deleted_sdk = await StrictAutoPurge15Min.purge_expired_private_tryon_objects(
+            fake_sdk,
+            "atelier-private-tryon",
+            retention_seconds=900,
+            now=now,
+        )
+        assert deleted_sdk == ["uploads/u1.png", "results/r1.webp"]
+        assert removed_sdk == [
+            ("atelier-private-tryon", "uploads/u1.png"),
+            ("atelier-private-tryon", "results/r1.webp"),
+        ]
+
+        # Path C: Raw `boto3` S3 client (`list_objects_v2` + `delete_object`)
+        removed_boto: list[tuple[str, str]] = []
+        fake_boto = MagicMock(spec=["list_objects_v2", "delete_object"])
+        fake_boto.list_objects_v2 = MagicMock(
+            return_value={
+                "Contents": [
+                    {"Key": "uploads/u1.png", "LastModified": expired_ts},
+                    {"Key": "results/r1.webp", "LastModified": expired_ts},
+                    {"Key": "chat-proofs/redacted/p1.png", "LastModified": expired_ts},
+                    {"Key": "chat-receipts/rec1.png", "LastModified": expired_ts},
+                ],
+                "IsTruncated": False,
+            }
+        )
+        fake_boto.delete_object = MagicMock(
+            side_effect=lambda Bucket, Key: removed_boto.append((Bucket, Key))
+        )
+
+        deleted_boto = await StrictAutoPurge15Min.purge_expired_private_tryon_objects(
+            fake_boto,
+            "atelier-private-tryon",
+            retention_seconds=900,
+            now=now,
+        )
+        assert deleted_boto == ["uploads/u1.png", "results/r1.webp"]
+        assert removed_boto == [
+            ("atelier-private-tryon", "uploads/u1.png"),
+            ("atelier-private-tryon", "results/r1.webp"),
+        ]
 
 
 # =============================================================================
@@ -648,7 +747,11 @@ class TestFastApiCapabilitiesAndShieldsIntegration:
         )
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"x-internal-secret": settings.internal_service_secret},
+        ) as client:
             # 1) GET /v1/tryon/capabilities
             cap_resp = await client.get("/v1/tryon/capabilities")
             assert cap_resp.status_code == 200
@@ -838,8 +941,8 @@ class TestSelfHostedVtonIsolationAndLocalWorker:
         assert cap_self["securityShieldsActive"] == list(ACTIVE_SECURITY_SHIELDS)
 
         # 1b) When DECART_API_KEY is configured with TRYON_LIVE_VIDEO_PROVIDER=auto in self_hosted mode:
-        #     HD image VTON stays 100% isolated (ZERO Fal/Fashn/ZeroGPU), while Live Video enables Decart Lucy!
-        self_hosted_with_decart = Settings(
+        #     strict 0đ self_hosted isolation NEVER silently enables cloud Decart Lucy!
+        self_hosted_with_decart_auto = Settings(
             _env_file=None,
             tryon_engine_strategy="self_hosted",
             tryon_allow_zerogpu_fallback=False,
@@ -848,11 +951,35 @@ class TestSelfHostedVtonIsolationAndLocalWorker:
             hf_vton_enabled=True,
             fal_key="must-stay-blocked",
             fashn_api_key="must-stay-blocked",
+            decart_api_key="decart-stale-env-key",
+            remote_stream_vton_url="",
+        )
+        cap_auto_isolated = build_tryon_capabilities(
+            self_hosted_with_decart_auto,
+            worker_health={"online": True, "weightsReady": True, "vramFreeMb": 3821},
+        )
+        assert cap_auto_isolated["liveVideoProvider"] == "none"
+        assert cap_auto_isolated["streamVtonAvailable"] is False
+        assert cap_auto_isolated["realtimeVideoAvailable"] is False
+        assert cap_auto_isolated["activeProviders"] == ["SELF_HOSTED_CATVTON_LOCAL"]
+        for blocked_cloud in ("hf_zerogpu", "fashn_vton", "fal_catvton", "decart_lucy"):
+            assert blocked_cloud not in cap_auto_isolated["activeProviders"]
+
+        # Explicit TRYON_LIVE_VIDEO_PROVIDER=decart_lucy opt-in still enables Decart Lucy while keeping HD image VTON isolated
+        self_hosted_explicit_decart = Settings(
+            _env_file=None,
+            tryon_engine_strategy="self_hosted",
+            tryon_allow_zerogpu_fallback=False,
+            tryon_live_video_provider="decart_lucy",
+            local_vton_endpoint="http://127.0.0.1:4019",
+            hf_vton_enabled=True,
+            fal_key="must-stay-blocked",
+            fashn_api_key="must-stay-blocked",
             decart_api_key="decart-opt-in-live-key",
             remote_stream_vton_url="",
         )
         cap_live = build_tryon_capabilities(
-            self_hosted_with_decart,
+            self_hosted_explicit_decart,
             worker_health={"online": True, "weightsReady": True, "vramFreeMb": 3821},
         )
         assert cap_live["liveVideoProvider"] == "decart_lucy"
@@ -1222,7 +1349,7 @@ class TestP0ToP2SecurityHardeningRegressions:
         app.state.worker_consumer.enqueue = AsyncMock()  # type: ignore[method-assign]
         return app
 
-    async def test_p0_bookmark_idor_returns_403_and_blocks_presigned_url_leak(
+    async def test_p0_bookmark_idor_returns_403_and_result_image_is_owner_only(
         self,
         isolated_db: Any,
         memory_cache_quota: Any,
@@ -1280,8 +1407,12 @@ class TestP0ToP2SecurityHardeningRegressions:
             await db_sess.commit()
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # Attacker user -> 403 FORBIDDEN (no presigned URL leaked)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"x-internal-secret": app.state.settings.internal_service_secret},
+        ) as client:
+            # Attacker user -> 403 FORBIDDEN (no result link leaked)
             r_other_user = await client.post(
                 "/v1/tryon/bookmarks",
                 headers={"x-user-id": "user-attacker"},
@@ -1306,7 +1437,21 @@ class TestP0ToP2SecurityHardeningRegressions:
                 json={"sessionId": "sess-victim-bm", "label": "My Look"},
             )
             assert r_owner.status_code == 201
-            assert "results/sess-victim-bm.webp" in r_owner.json()["data"]["resultUrl"]
+            result_url = r_owner.json()["data"]["resultUrl"]
+            assert result_url == "/bff/v1/tryon/jobs/sess-victim-bm/image"
+
+            # That route serves the picture to its owner only
+            image_path = result_url.removeprefix("/bff")
+            r_image = await client.get(image_path, headers={"x-user-id": "user-victim"})
+            assert r_image.status_code == 200
+            assert r_image.content == await fake_minio.get_object_bytes(key="results/sess-victim-bm.webp")
+            assert r_image.headers["cache-control"] == "private, no-store"
+            for stranger in ({"x-user-id": "user-attacker"}, {"x-guest-session-id": "guest-attacker"}, {}):
+                assert (await client.get(image_path, headers=stranger)).status_code == 403
+            assert (await client.get("/v1/tryon/jobs/unknown/image")).status_code == 404
+            await fake_minio.delete_object(key="results/sess-victim-bm.webp")
+            r_purged = await client.get(image_path, headers={"x-user-id": "user-victim"})
+            assert r_purged.status_code == 404
 
     async def test_p0_sessions_temp_image_idor_403_and_server_derived_owner_cache_key(
         self,
@@ -1400,7 +1545,11 @@ class TestP0ToP2SecurityHardeningRegressions:
             )
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"x-internal-secret": app.state.settings.internal_service_secret},
+        ) as client:
             # 1) TempUserImage IDOR: user-attacker tries to use temp-victim -> 403 FORBIDDEN
             r_idor = await client.post(
                 "/v1/tryon/sessions",
@@ -1465,7 +1614,8 @@ class TestP0ToP2SecurityHardeningRegressions:
             )
             assert r_victim_hit.status_code == 200
             assert r_victim_hit.json()["data"]["cacheHit"] is True
-            assert "results/victim-cached.webp" in r_victim_hit.json()["data"]["resultUrl"]
+            hit = r_victim_hit.json()["data"]
+            assert hit["resultUrl"] == f"/bff/v1/tryon/jobs/{hit['sessionId']}/image"
 
     async def test_p0_foreign_person_object_key_and_private_minio_garment_blocked_403(
         self,
@@ -1511,7 +1661,11 @@ class TestP0ToP2SecurityHardeningRegressions:
             await db_sess.commit()
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"x-internal-secret": app.state.settings.internal_service_secret},
+        ) as client:
             # 1) Foreign DB-owned personObjectKey on /synthesize and /jobs -> 403 FORBIDDEN
             for endpoint in ("/v1/tryon/synthesize", "/v1/tryon/jobs"):
                 r_foreign = await client.post(
@@ -1789,7 +1943,10 @@ class TestP0ToP2SecurityHardeningRegressions:
             # 4b) GET /v1/tryon/sessions/{session_id} exposes userId & guestSessionId for BFF fail-closed checks
             r_sess_owner = await client.get(
                 "/v1/tryon/sessions/job-priv-test",
-                headers={"x-user-id": "user-owner-1"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-owner-1",
+                },
             )
             assert r_sess_owner.status_code == 200
             sess_data = r_sess_owner.json()["data"]
@@ -1812,12 +1969,18 @@ class TestP0ToP2SecurityHardeningRegressions:
             )
             r_live_forbidden = await client.get(
                 "/v1/tryon/jobs/live-only-guest-job",
-                headers={"x-guest-session-id": "guest-attacker-99"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-guest-session-id": "guest-attacker-99",
+                },
             )
             assert r_live_forbidden.status_code == 403
             r_live_ok = await client.get(
                 "/v1/tryon/jobs/live-only-guest-job",
-                headers={"x-guest-session-id": "guest-live-42"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-guest-session-id": "guest-live-42",
+                },
             )
             assert r_live_ok.status_code == 200
             live_body = r_live_ok.json()
@@ -1828,7 +1991,10 @@ class TestP0ToP2SecurityHardeningRegressions:
             # 5) Hot-swap on unknown/unowned stream session -> fail-closed 403 FORBIDDEN
             r_hs_unknown = await client.post(
                 "/v1/tryon/stream/unknown-stream-999/hot-swap",
-                headers={"x-user-id": "user-attacker"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-attacker",
+                },
                 json={"privacyConsent": True, "garmentImageB64": garment_b64},
             )
             assert r_hs_unknown.status_code == 403
@@ -1836,7 +2002,10 @@ class TestP0ToP2SecurityHardeningRegressions:
             # 6) Hot-swap on another user's persisted TryOnSession -> 403 FORBIDDEN
             r_hs_db_idor = await client.post(
                 "/v1/tryon/stream/job-priv-test/hot-swap",
-                headers={"x-user-id": "user-attacker"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-attacker",
+                },
                 json={"privacyConsent": True, "garmentImageB64": garment_b64},
             )
             assert r_hs_db_idor.status_code == 403
@@ -1844,7 +2013,10 @@ class TestP0ToP2SecurityHardeningRegressions:
             # 7) Owner establishes WebRTC stream offer -> attacker hot-swap gets 403, owner gets 200
             r_offer = await client.post(
                 "/v1/tryon/stream/offer",
-                headers={"x-user-id": "user-owner-a"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-owner-a",
+                },
                 json={
                     "sessionId": "live-stream-owner-a",
                     "sdp": "v=0\r\n",
@@ -1855,14 +2027,20 @@ class TestP0ToP2SecurityHardeningRegressions:
 
             r_hs_other = await client.post(
                 "/v1/tryon/stream/live-stream-owner-a/hot-swap",
-                headers={"x-user-id": "user-attacker-b"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-attacker-b",
+                },
                 json={"privacyConsent": True, "garmentImageB64": garment_b64},
             )
             assert r_hs_other.status_code == 403
 
             r_hs_owner = await client.post(
                 "/v1/tryon/stream/live-stream-owner-a/hot-swap",
-                headers={"x-user-id": "user-owner-a"},
+                headers={
+                    "X-Internal-Service-Secret": internal_secret,
+                    "x-user-id": "user-owner-a",
+                },
                 json={"privacyConsent": True, "garmentImageB64": garment_b64},
             )
             assert r_hs_owner.status_code == 200
@@ -1939,7 +2117,18 @@ class TestP0ToP2SecurityHardeningRegressions:
         fake_sync_session.close.assert_called_once()
         assert threaded._sync_session is None
 
-        # 4) Settings fail-closed in production when dev default secrets remain
+        # 4) Settings fail-closed in production when dev default secrets remain (incl. V-24)
+        prod_base_kwargs = dict(
+            _env_file=None,
+            app_env="production",
+            internal_service_secret="strong-prod-internal-secret-999",
+            local_vton_worker_secret="strong-prod-local-worker-secret-999",
+            tryon_temp_encryption_key="strong-prod-temp-encryption-key-999",
+            tryon_database_url="postgresql://svc_tryon:ProdTryOnPass_987654!@10.0.0.10:5432/tryon_db",
+            minio_secret_key="ProdMinioSecret_987654!",
+            rabbitmq_url="amqp://atelier_mq:ProdMqPass_987654!@10.0.0.11:5672",
+            redis_url="redis://:ProdRedisPass_987654!@10.0.0.12:6379",
+        )
         with pytest.raises(ValueError, match="INTERNAL_SERVICE_SECRET"):
             Settings(_env_file=None, app_env="production")
 
@@ -1950,15 +2139,100 @@ class TestP0ToP2SecurityHardeningRegressions:
                 internal_service_secret="strong-prod-internal-secret-999",
             )
 
-        ok_prod = Settings(
-            _env_file=None,
-            app_env="production",
-            internal_service_secret="strong-prod-internal-secret-999",
-            local_vton_worker_secret="strong-prod-local-worker-secret-999",
-        )
+        with pytest.raises(ValueError, match="TRYON_TEMP_ENCRYPTION_KEY"):
+            Settings(
+                _env_file=None,
+                app_env="production",
+                internal_service_secret="strong-prod-internal-secret-999",
+                local_vton_worker_secret="strong-prod-local-worker-secret-999",
+            )
+
+        with pytest.raises(ValueError, match="TRYON_DATABASE_URL"):
+            Settings(**{**prod_base_kwargs, "tryon_database_url": "postgresql://svc_tryon:Atelier_TryOn2026!@127.0.0.1:5432/tryon_db"})
+        with pytest.raises(ValueError, match="MINIO_SECRET_KEY"):
+            Settings(**{**prod_base_kwargs, "minio_secret_key": "Atelier_Minio2026!"})
+        with pytest.raises(ValueError, match="RABBITMQ_URL"):
+            Settings(**{**prod_base_kwargs, "rabbitmq_url": "amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672"})
+        with pytest.raises(ValueError, match="REDIS_URL"):
+            Settings(**{**prod_base_kwargs, "redis_url": "redis://:Atelier_Redis2026!@127.0.0.1:6379"})
+
+        ok_prod = Settings(**prod_base_kwargs)
         assert ok_prod.app_env == "production"
 
-        # 5) Zero-Torch invariant across 100% of services/ai-tryon/app/**
+        # 5) V-20: safe_fetch_bytes pins validated IP in URL + sets Host header & TLS sni_hostname
+        captured_requests: list[httpx.Request] = []
+
+        def _pin_handler(req: httpx.Request) -> httpx.Response:
+            captured_requests.append(req)
+            return httpx.Response(200, content=b"OK-PINNED")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_pin_handler)) as pin_http:
+            data = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
+                "https://cdn.atelier.example.com/garments/shirt.webp",
+                allow_configured_minio=False,
+                client=pin_http,
+                resolver=MagicMock(return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            )
+        assert data == b"OK-PINNED"
+        assert len(captured_requests) == 1
+        assert captured_requests[0].url.host == "93.184.216.34"
+        assert captured_requests[0].headers.get("host") == "cdn.atelier.example.com"
+        assert captured_requests[0].extensions.get("sni_hostname") == b"cdn.atelier.example.com"
+
+        # 6) V-21 & R2-L07c: Heavy (2) and CPU Vision (4) semaphores reject overflow with 429 RATE_LIMITED
+        from types import SimpleNamespace
+        from app.api.tryon_v1 import (
+            TryOnApiError,
+            _acquire_cpu_vision_slot,
+            _acquire_heavy_endpoint_slot,
+            assert_privileged_tryon_admin_route,
+        )
+
+        fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+        lim_settings = Settings(_env_file=None, tryon_heavy_endpoint_max_concurrency=1)
+        held = await _acquire_heavy_endpoint_slot(fake_req, lim_settings, "animate-still")
+        try:
+            with pytest.raises(TryOnApiError) as sem_exc:
+                await _acquire_heavy_endpoint_slot(fake_req, lim_settings, "animate-still")
+            assert sem_exc.value.status_code == 429
+            assert sem_exc.value.code == "RATE_LIMITED"
+        finally:
+            held.release()
+
+        cpu_slots = [
+            await _acquire_cpu_vision_slot(fake_req, lim_settings, "garment/scan")
+            for _ in range(4)
+        ]
+        try:
+            with pytest.raises(TryOnApiError) as cpu_sem_exc:
+                await _acquire_cpu_vision_slot(fake_req, lim_settings, "garment/scan")
+            assert cpu_sem_exc.value.status_code == 429
+            assert cpu_sem_exc.value.code == "RATE_LIMITED"
+        finally:
+            for slot in cpu_slots:
+                slot.release()
+
+        # 6b) R2-L05a & R2-L06d: Production app hides /docs, /redoc, /openapi.json and blocks non-admin on privileged routes
+        from app.main import create_app
+
+        prod_app = create_app(settings=ok_prod)
+        assert prod_app.docs_url is None
+        assert prod_app.redoc_url is None
+        assert prod_app.openapi_url is None
+
+        unpriv_req = SimpleNamespace(
+            headers={
+                "x-internal-secret": ok_prod.internal_service_secret,
+                "x-user-id": "cust-01",
+                "x-actor-roles": "CUSTOMER",
+            },
+            app=SimpleNamespace(state=SimpleNamespace(settings=ok_prod)),
+        )
+        with pytest.raises(TryOnApiError) as unpriv_exc:
+            assert_privileged_tryon_admin_route(unpriv_req, ok_prod)
+        assert unpriv_exc.value.status_code == 403
+
+        # 7) Zero-Torch invariant across 100% of services/ai-tryon/app/**
         app_root = Path(__file__).resolve().parents[1] / "app"
         torch_imports: list[str] = []
         for py_file in sorted(app_root.rglob("*.py")):

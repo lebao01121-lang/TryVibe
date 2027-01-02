@@ -176,6 +176,29 @@ class TestStudioWhiteGarmentIsolation:
         assert 910 <= bbox_h <= 968
         assert bbox_w <= 716
 
+    def test_collar_cleaning_removes_only_the_cavity_inside_the_neck(self) -> None:
+        def clean(draw: Any) -> tuple[bytes, bytes]:
+            arr = np.array(Image.open(io.BytesIO(make_synthetic_garment_rgba_bytes(width=600, height=800))))
+            draw(arr)
+            fg = np.argwhere(arr[:, :, 3] > 0)
+            (y0, x0), (y1, x1) = fg.min(axis=0), fg.max(axis=0) + 1
+            bbox = (int(x0), int(y0), int(x1), int(y1))
+            out, _ = pip_mod._clean_inner_collar_cavity(arr, bbox, pip_mod._measure_bodice_stats(arr, bbox), "upper")
+            return arr[:, :, 3], out[:, :, 3]
+
+        def cavity(arr: np.ndarray) -> None:
+            cv2.ellipse(arr, (300, 80), (60, 45), 0, 0, 180, (20, 20, 22, 255), -1)
+
+        def raglan_and_contrast_collar(arr: np.ndarray) -> None:
+            for x in (200, 400):  # dark shoulders on both sides of the neck
+                cv2.ellipse(arr, (x, 80), (34, 60), 0, 0, 180, (20, 20, 22, 255), -1)
+            cv2.ellipse(arr, (300, 80), (56, 42), 0, 0, 180, (20, 20, 22, 255), 9)
+
+        before, after = clean(cavity)
+        assert before[90, 300] == 255 and after[90, 300] == 0
+        before, after = clean(raglan_and_contrast_collar)
+        assert np.array_equal(before, after)
+
 
 # =============================================================================
 # 3. End-to-End Pose & Category Forwarding (API -> Queue -> Worker -> Local GPU)
@@ -208,7 +231,7 @@ class TestEndToEndPoseAndCategoryForwarding:
                 "poseLandmarks": sparse_landmarks,
                 "garments": [
                     {
-                        "productId": "dam-du-tiec-satin",
+                        "productId": "ao-khoac-blazer-nam",
                         "slot": "onePiece",
                         "garmentCategory": "OVERALL",
                         "requiresFullBodyFraming": True,
@@ -491,10 +514,18 @@ class TestFashnStudioProV16Upgrade:
         f_post.json.return_value = {"id": "pred-v16"}
         f_st = MagicMock(status_code=200)
         f_st.json.return_value = {"status": "completed", "output": ["https://cdn.fashn.ai/v16.webp"]}
-        f_img = MagicMock(status_code=200, content=webp_out)
-        f_img.raise_for_status = MagicMock()
+
+        async def _iter_webp():
+            yield webp_out
+
+        f_stream_resp = MagicMock(status_code=200, headers={"content-length": str(len(webp_out))})
+        f_stream_resp.raise_for_status = MagicMock()
+        f_stream_resp.aiter_bytes = _iter_webp
+        f_stream_cm = AsyncMock()
+        f_stream_cm.__aenter__.return_value = f_stream_resp
         f_client.post = AsyncMock(return_value=f_post)
-        f_client.get = AsyncMock(side_effect=[f_st, f_img])
+        f_client.get = AsyncMock(return_value=f_st)
+        f_client.stream = MagicMock(return_value=f_stream_cm)
         f_cm = AsyncMock()
         f_cm.__aenter__.return_value = f_client
 
@@ -521,3 +552,365 @@ class TestFashnStudioProV16Upgrade:
         assert isinstance(isolated, CompositeVtonRouter)
         assert isolated.fashn_provider is None
         assert isolated.allow_photometric_fallback is False
+
+
+# =============================================================================
+# 5. Catalog Slot/Category Reconciliation & OUTFIT Lower Vision-Hint Isolation
+# =============================================================================
+
+
+class TestCatalogReconciliationAndOutfitVisionHints:
+    async def test_reconcile_catalog_garment_slot_overrides_client_and_stays_fail_soft(
+        self,
+        memory_cache_quota: Any,
+    ) -> None:
+        worker = TryOnWorkerConsumer(
+            rabbitmq_url="amqp://guest:guest@127.0.0.1:1",
+            provider=MagicMock(),
+            cache_quota=memory_cache_quota,
+            catalog_url="http://127.0.0.1:4002",
+        )
+
+        # 1) Offline catalog stays fail-soft for unknown and custom product IDs
+        offline_client = AsyncMock()
+        offline_client.get = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
+        offline_cm = AsyncMock()
+        offline_cm.__aenter__.return_value = offline_client
+        with patch("app.workers.consumer.httpx.AsyncClient", return_value=offline_cm):
+            assert await worker.reconcile_catalog_garment_slot(
+                "custom-garment-999", "lower", "LOWER"
+            ) == ("lower", "LOWER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "garment-lower", "lower", "LOWER"
+            ) == ("lower", "LOWER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "unknown-sku-offline", "lower", "LOWER"
+            ) == ("lower", "LOWER")
+        # Custom/garment prefixes must never trigger HTTP catalog refresh
+        assert offline_client.get.await_count == 2  # only unknown-sku-offline hit the 2 endpoints
+
+        # 2) Catalog refresh extracts tryonGarmentCategory & outfitSlot for id + slug
+        catalog_resp = MagicMock(status_code=200)
+        catalog_resp.json.return_value = {
+            "data": {
+                "items": [
+                    {
+                        "id": "27ada540-b4cf-490f-8ff1-4c0d6e324b75",
+                        "slug": "ao-so-mi-tay-ngan-kaki-xam",
+                        "tryonGarmentCategory": "UPPER",
+                        "outfitSlot": "TOP",
+                    },
+                    {
+                        "id": "jacket-jean-id",
+                        "slug": "ao-khoac-jean-trucker",
+                        "tryon_garment_category": "UPPER",
+                        "outfit_slot": "OUTERWEAR",
+                    },
+                    {
+                        "id": "trouser-non-branded-id",
+                        "slug": "quan-tay-non-branded-030",
+                        "tryonGarmentCategory": "LOWER",
+                        "outfitSlot": "BOTTOM",
+                    },
+                    {
+                        "id": "suit-overall-id",
+                        "slug": "set-suit-nam",
+                        "tryonGarmentCategory": "OVERALL",
+                        "outfitSlot": "ONE_PIECE",
+                    },
+                    {
+                        "id": "cap-acc-id",
+                        "slug": "non-luoi-trai",
+                        "tryonGarmentCategory": "NONE",
+                        "outfitSlot": "HEADWEAR",
+                    },
+                ]
+            }
+        }
+        ok_client = AsyncMock()
+        ok_client.get = AsyncMock(return_value=catalog_resp)
+        ok_cm = AsyncMock()
+        ok_cm.__aenter__.return_value = ok_client
+        with patch("app.workers.consumer.httpx.AsyncClient", return_value=ok_cm):
+            assert await worker.reconcile_catalog_garment_slot(
+                "27ada540-b4cf-490f-8ff1-4c0d6e324b75", "lower", "LOWER"
+            ) == ("upper", "UPPER")
+            # Cached hit by slug (no extra HTTP call within 90s TTL)
+            assert await worker.reconcile_catalog_garment_slot(
+                "ao-so-mi-tay-ngan-kaki-xam", "lower", "LOWER"
+            ) == ("upper", "UPPER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "jacket-jean-id", "lower", "LOWER"
+            ) == ("outerwear", "UPPER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "quan-tay-non-branded-030", "upper", "UPPER"
+            ) == ("lower", "LOWER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "suit-overall-id", "upper", "UPPER"
+            ) == ("onePiece", "OVERALL")
+            assert await worker.reconcile_catalog_garment_slot(
+                "cap-acc-id", "upper", "UPPER"
+            ) == ("upper", "NONE")
+            # Unknown & custom remain fail-soft even when catalog cache is populated
+            assert await worker.reconcile_catalog_garment_slot(
+                "custom-garment-abc", "lower", "LOWER"
+            ) == ("lower", "LOWER")
+            assert await worker.reconcile_catalog_garment_slot(
+                "not-in-catalog", "lower", "LOWER"
+            ) == ("lower", "LOWER")
+        assert ok_client.get.await_count == 2  # single _refresh_catalog_cache pass
+
+    async def test_api_synthesize_and_live_rig_reconcile_catalog_slot_and_reject_none(
+        self,
+        isolated_db: Any,
+        memory_cache_quota: Any,
+        fake_minio: FakeMinioStorageClient,
+        tmp_path: Any,
+    ) -> None:
+        from sqlalchemy import select
+        from app.db.models import TryOnJob, TryOnSession
+
+        settings = Settings(
+            _env_file=None,
+            tryon_enable_background_purge=False,
+            tryon_engine_strategy="self_hosted",
+            tryon_allow_zerogpu_fallback=False,
+            local_vton_endpoint="http://127.0.0.1:4019",
+            local_vton_worker_secret="tryvibe-local-vton-secret-dev",
+            tryon_tmp_dir=str(tmp_path / "tmp"),
+            gradio_temp_dir=str(tmp_path / "gradio-tmp"),
+        )
+        app = create_app(settings=settings)
+        app.state.db = isolated_db
+        app.state.minio = fake_minio
+        app.state.cache_quota = memory_cache_quota
+        local_provider = LocalGpuVtonProvider(
+            endpoint_url="http://127.0.0.1:4019",
+            worker_secret="tryvibe-local-vton-secret-dev",
+        )
+        app.state.provider = local_provider
+
+        enqueued_tasks: list[TryOnQueuedTask] = []
+        worker = TryOnWorkerConsumer(
+            rabbitmq_url="amqp://guest:guest@127.0.0.1:1",
+            provider=local_provider,
+            cache_quota=memory_cache_quota,
+            db=isolated_db,
+            minio=fake_minio,  # type: ignore[arg-type]
+        )
+        worker._catalog_meta_cache = {
+            "27ada540-b4cf-490f-8ff1-4c0d6e324b75": ("UPPER", "TOP"),
+            "catalog-acc-none-id": ("NONE", "ACCESSORY"),
+        }
+        worker._emit_realtime_event = AsyncMock()  # type: ignore[method-assign]
+
+        async def _capture_enqueue(item: TryOnQueuedTask) -> None:
+            enqueued_tasks.append(item)
+
+        worker.enqueue = _capture_enqueue  # type: ignore[method-assign]
+        app.state.worker_consumer = worker
+
+        person_b64 = "data:image/png;base64," + base64.b64encode(
+            make_synthetic_portrait_bytes()
+        ).decode("ascii")
+        garment_b64 = "data:image/png;base64," + base64.b64encode(
+            make_synthetic_garment_rgba_bytes()
+        ).decode("ascii")
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1) Client mistakenly sends slot="lower" + garmentCategory="LOWER" for khaki shirt
+            resp = await client.post(
+                "/v1/tryon/synthesize",
+                json={
+                    "personImageDataUrl": person_b64,
+                    "privacyConsent": True,
+                    "garmentCategory": "LOWER",
+                    "garments": [
+                        {
+                            "productId": "27ada540-b4cf-490f-8ff1-4c0d6e324b75",
+                            "variantId": "var-kaki-m",
+                            "slot": "lower",
+                            "garmentCategory": "LOWER",
+                            "name": "Áo Sơ Mi Tay Ngắn Vải Kaki",
+                            "garmentImageUrl": garment_b64,
+                        }
+                    ],
+                },
+            )
+            assert resp.status_code == 202
+            job_id = resp.json()["jobId"]
+
+            # 2) Catalog NONE SKU fails fast with 422 even when client sends slot="upper"
+            resp_none = await client.post(
+                "/v1/tryon/synthesize",
+                json={
+                    "personImageDataUrl": person_b64,
+                    "privacyConsent": True,
+                    "garments": [
+                        {
+                            "productId": "catalog-acc-none-id",
+                            "slot": "upper",
+                            "garmentCategory": "UPPER",
+                            "name": "Phụ Kiện Thời Trang",
+                            "garmentImageUrl": garment_b64,
+                        }
+                    ],
+                },
+            )
+            assert resp_none.status_code == 422
+            assert resp_none.json()["code"] == "TRYON_GARMENT_NOT_SUPPORTED"
+
+            # 3) Live 3D Mirror rig reconciles erroneous slot="lower" -> "upper" (zOrder=3)
+            resp_rig = await client.post(
+                "/v1/tryon/live-garment-rig",
+                json={
+                    "garments": [
+                        {
+                            "productId": "27ada540-b4cf-490f-8ff1-4c0d6e324b75",
+                            "variantId": "var-kaki-m",
+                            "slot": "lower",
+                            "name": "Áo Sơ Mi Tay Ngắn Vải Kaki",
+                            "garmentRgbaDataUrl": garment_b64,
+                        }
+                    ]
+                },
+            )
+            assert resp_rig.status_code == 200
+            rig_layer = resp_rig.json()["layers"][0]
+            assert rig_layer["slot"] == "upper"
+            assert rig_layer["zOrder"] == 3
+
+        assert len(enqueued_tasks) == 1
+        task = enqueued_tasks[0]
+        assert task.upper_product_id == "27ada540-b4cf-490f-8ff1-4c0d6e324b75"
+        assert task.lower_product_id is None
+        assert task.garment_category == "UPPER"
+        assert task.garments[0]["slot"] == "upper"
+        assert task.garments[0]["garmentCategory"] == "UPPER"
+
+        async with isolated_db.session() as db_sess:
+            sess_row = await db_sess.get(TryOnSession, job_id)
+            assert sess_row is not None
+            assert sess_row.upper_product_id == "27ada540-b4cf-490f-8ff1-4c0d6e324b75"
+            assert sess_row.lower_product_id is None
+            job_row = (
+                await db_sess.execute(select(TryOnJob).where(TryOnJob.session_id == job_id))
+            ).scalar_one()
+            assert job_row.garment_category == "UPPER"
+
+    async def test_outfit_pipeline_strips_sleeve_style_hint_only_on_lower_step(
+        self,
+        isolated_db: Any,
+        memory_cache_quota: Any,
+        fake_minio: FakeMinioStorageClient,
+    ) -> None:
+        local_provider = LocalGpuVtonProvider(
+            endpoint_url="http://127.0.0.1:4019",
+            worker_secret="tryvibe-local-vton-secret-dev",
+        )
+        worker = TryOnWorkerConsumer(
+            rabbitmq_url="amqp://guest:guest@127.0.0.1:1",
+            provider=local_provider,
+            cache_quota=memory_cache_quota,
+            db=isolated_db,
+            minio=fake_minio,  # type: ignore[arg-type]
+        )
+        worker._catalog_meta_cache = {
+            "shirt-short-sleeve-id": ("UPPER", "TOP"),
+            "trouser-long-id": ("LOWER", "BOTTOM"),
+        }
+        worker._emit_realtime_event = AsyncMock()  # type: ignore[method-assign]
+
+        person_key = "uploads/outfit-person.webp"
+        await fake_minio.put_object_bytes(
+            key=person_key,
+            data=make_synthetic_portrait_bytes(),
+            content_type="image/png",
+        )
+        garment_b64 = "data:image/png;base64," + base64.b64encode(
+            make_synthetic_garment_rgba_bytes()
+        ).decode("ascii")
+
+        original_hints = {
+            "sleeveStyleHint": "short_sleeve",
+            "severeBacklitDetected": True,
+        }
+        task = TryOnQueuedTask(
+            session_id="sess-outfit-sleeve-isolation",
+            temp_image_id="tmp-outfit-1",
+            object_key=person_key,
+            cache_hash="hash-outfit-1",
+            mode="OUTFIT",
+            upper_product_id="shirt-short-sleeve-id",
+            upper_variant_id="var-u1",
+            lower_product_id="trouser-long-id",
+            lower_variant_id="var-l1",
+            one_piece_product_id=None,
+            one_piece_variant_id=None,
+            user_id="user-1",
+            guest_session_id=None,
+            ip_address="127.0.0.1",
+            loyalty_tier=None,
+            correlation_id="corr-outfit-1",
+            vision_hints=original_hints,
+            is_stage2=True,
+            cache_key="tryon:v2:outfit-test",
+            person_frame_sha256="sha-outfit-1",
+            garments=(
+                {
+                    "productId": "shirt-short-sleeve-id",
+                    "variantId": "var-u1",
+                    "slot": "upper",
+                    "garmentCategory": "UPPER",
+                    "name": "Áo Sơ Mi Tay Ngắn",
+                    "garmentImageUrl": garment_b64,
+                },
+                {
+                    "productId": "trouser-long-id",
+                    "variantId": "var-l1",
+                    "slot": "lower",
+                    "garmentCategory": "LOWER",
+                    "name": "Quần Tây Dài Công Sở",
+                    "garmentImageUrl": garment_b64,
+                },
+            ),
+        )
+
+        webp_out = make_image_bytes(width=768, height=1024, fmt="WEBP")
+        sent_payloads: list[dict[str, Any]] = []
+
+        async def _capture_post(url: str, *args: Any, **kwargs: Any) -> MagicMock:
+            if url.endswith("/worker/synthesize-hd"):
+                sent_payloads.append(kwargs["json"])
+            return MagicMock(
+                status_code=200,
+                headers={"content-type": "image/webp", "x-tryon-engine": "SELF_HOSTED_CATVTON_LOCAL"},
+                content=webp_out,
+            )
+
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(side_effect=_capture_post)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=404))
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_client
+
+        with patch("app.providers.local_gpu_provider.httpx.AsyncClient", return_value=mock_cm):
+            await worker.execute_session(task)
+
+        assert len(sent_payloads) == 2
+        step1_payload, step2_payload = sent_payloads
+        assert step1_payload["cloth_type"] == "upper"
+        assert step1_payload["visionHints"] == {
+            "sleeveStyleHint": "short_sleeve",
+            "severeBacklitDetected": True,
+        }
+        assert step2_payload["cloth_type"] == "lower"
+        assert "sleeveStyleHint" not in step2_payload["visionHints"]
+        assert "sleeve_style_hint" not in step2_payload["visionHints"]
+        assert step2_payload["visionHints"] == {"severeBacklitDetected": True}
+        # Original task hints must not be mutated
+        assert task.vision_hints == {
+            "sleeveStyleHint": "short_sleeve",
+            "severeBacklitDetected": True,
+        }

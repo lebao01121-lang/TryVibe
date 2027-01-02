@@ -260,15 +260,6 @@ class FakeMinioStorageClient:
                 )
         return out
 
-    async def generate_presigned_get_url(
-        self,
-        *,
-        key: str,
-        bucket: str | None = None,
-        expires_in: int = 900,
-    ) -> str:
-        return f"http://127.0.0.1:9000/{bucket or self.private_bucket}/{key}?X-Amz-Expires={expires_in}"
-
 
 class StubSuccessVtonProvider(BaseVtonProvider):
     """Fast deterministic provider returning valid 768x1024 WebP bytes."""
@@ -319,6 +310,12 @@ class StubSuccessVtonProvider(BaseVtonProvider):
             created_at=now,
             expires_at=now,
         )
+
+
+@pytest.fixture(autouse=True)
+def _never_use_live_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default Settings point at the dev tryon_db; force every TryOnDatabase onto its SQLite path."""
+    monkeypatch.setattr("app.db.database.is_tcp_reachable", lambda *_a, **_k: False)
 
 
 @pytest.fixture

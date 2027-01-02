@@ -14,17 +14,25 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  AdminConfirmCodOrderDtoSchema,
+  asRecord,
+  createApiErrorResponse,
+  ErrorCode,
   Permission,
+  ZaloDocumentFormatQuerySchema,
   type JwtAccessPayload,
+  type ZaloDocumentFormat,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
 import { CacheInvalidationService } from '../common/cache-invalidation.service';
 import { HttpProxyService } from '../common/http-proxy.service';
+import { projectAdminOrderPiiByUser } from '../common/pii-projection';
 import {
   buildCanonicalQueryString,
   redactBffLayer5Fields,
 } from '../common/sanitize';
+import { isNestRouteMissing404 } from './admin-order-tax-enrichment.helper';
 import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
 import { AuditLoggerService } from '../security/audit-logger.service';
 import {
@@ -34,11 +42,6 @@ import {
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
@@ -64,6 +67,81 @@ export class AdminStage6Controller {
       'x-user-email': user.email,
       'x-actor-roles': user.roles.join(','),
     };
+  }
+
+  private resolveZaloDocumentFormat(
+    query: Record<string, unknown> | undefined,
+    req: Request,
+    res: Response,
+    correlationId: string,
+  ): ZaloDocumentFormat | null {
+    const reqQuery = asRecord((req as unknown as { query?: unknown })?.query);
+    let rawFormat: unknown = query?.format ?? reqQuery?.format;
+    if (rawFormat === undefined && typeof req?.url === 'string') {
+      const qIdx = req.url.indexOf('?');
+      if (qIdx >= 0) {
+        const params = new URLSearchParams(req.url.slice(qIdx + 1));
+        const urlFmt = params.get('format');
+        if (urlFmt !== null) {
+          rawFormat = urlFmt;
+        }
+      }
+    }
+    const normalizedInput: Record<string, unknown> = {};
+    if (rawFormat !== undefined && rawFormat !== null) {
+      normalizedInput.format =
+        typeof rawFormat === 'string' ? rawFormat.trim().toLowerCase() : rawFormat;
+      if (normalizedInput.format === '') {
+        delete normalizedInput.format;
+      }
+    }
+    const parsed = ZaloDocumentFormatQuerySchema.safeParse(normalizedInput);
+    if (!parsed.success) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Tham số format không hợp lệ (chỉ chấp nhận pdf hoặc png).',
+          { issues: parsed.error.issues },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return null;
+    }
+    return parsed.data.format;
+  }
+
+  private sendZaloBinaryOrJsonResponse(
+    res: Response,
+    upstream: Awaited<ReturnType<HttpProxyService['request']>>,
+    format: ZaloDocumentFormat,
+    fallbackFilenameStem: string,
+    roles: JwtAccessPayload['roles'],
+  ): void {
+    res.setHeader('Cache-Control', 'no-store');
+    if (upstream.ok && Buffer.isBuffer(upstream.body)) {
+      const expectedMime = format === 'png' ? 'image/png' : 'application/pdf';
+      const expectedExt = format === 'png' ? 'png' : 'pdf';
+      const resolvedMime =
+        upstream.contentType &&
+        !upstream.contentType.toLowerCase().includes('application/octet-stream')
+          ? upstream.contentType
+          : expectedMime;
+      const resolvedDisposition =
+        upstream.contentDisposition && upstream.contentDisposition.trim().length > 0
+          ? upstream.contentDisposition
+          : `inline; filename="${fallbackFilenameStem}.${expectedExt}"`;
+      res.setHeader('Content-Type', resolvedMime);
+      res.setHeader('Content-Disposition', resolvedDisposition);
+      this.proxy.sendProxyResponse(res, {
+        ...upstream,
+        contentType: resolvedMime,
+        contentDisposition: resolvedDisposition,
+      });
+      return;
+    }
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      redactBffLayer5Fields(payload, roles),
+    );
   }
 
   // ============================================================================
@@ -128,6 +206,92 @@ export class AdminStage6Controller {
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       redactBffLayer5Fields(payload, user.roles),
+    );
+  }
+
+  @Post('orders/:code/confirm-cod')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.ORDER_MANAGE)
+  async confirmCodOrder(
+    @Param('code') code: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedCode = (code ?? '').trim();
+    if (!trimmedCode) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã đơn hàng không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const parsed = AdminConfirmCodOrderDtoSchema.safeParse(body);
+    if (!parsed.success) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          parsed.error.issues[0]?.message ?? 'Dữ liệu xác nhận đơn COD không hợp lệ.',
+          parsed.error.flatten(),
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const forwardedBody = {
+      ...(parsed.data ?? {}),
+      confirmedBy: parsed.data?.confirmedBy ?? user.email ?? user.sub,
+      actorId: user.sub,
+      actorEmail: user.email,
+    };
+
+    let upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/admin/${encodeURIComponent(trimmedCode)}/confirm-cod`,
+      req,
+      body: forwardedBody,
+      correlationId,
+      timeoutMs: 15_000,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (isNestRouteMissing404(upstream)) {
+      upstream = await this.proxy.request({
+        method: 'POST',
+        url: `${this.config.orderRmaServiceUrl}/v1/admin/orders/${encodeURIComponent(trimmedCode)}/confirm-cod`,
+        req,
+        body: forwardedBody,
+        correlationId,
+        timeoutMs: 15_000,
+        extraHeaders: this.buildActorHeaders(user),
+      });
+    }
+
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_ORDER_COD_CONFIRMED',
+        resourceType: 'order',
+        resourceId: trimmedCode,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      projectAdminOrderPiiByUser(payload, user),
     );
   }
 
@@ -686,12 +850,14 @@ export class AdminStage6Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
 
+    let revalidation: unknown = null;
     if (upstream.ok) {
-      await Promise.all([
+      const [revalResult] = await Promise.all([
         this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'products', 'rack'],
-          ['/', '/bo-suu-tap'],
+          ['storefront', 'products', 'rack', 'showrooms', 'bootstrap'],
+          ['/', '/bo-suu-tap', '/cua-hang'],
           correlationId,
+          ['storefront:showrooms*'],
         ),
         this.audit.record({
           actorId: user.sub,
@@ -704,11 +870,16 @@ export class AdminStage6Controller {
           ipAddress: this.proxy.extractClientIp(req),
         }),
       ]);
+      revalidation = revalResult;
     }
 
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
+    this.proxy.sendProxyResponse(res, upstream, (payload) => {
+      const clean = redactBffLayer5Fields(payload, user.roles);
+      const rec = asRecord(clean);
+      return revalidation && rec
+        ? { ...rec, meta: { ...(asRecord(rec.meta) ?? {}), revalidation } }
+        : clean;
+    });
   }
 
   @Post('inventory/transfer-orders/:id/receive')
@@ -732,12 +903,14 @@ export class AdminStage6Controller {
       extraHeaders: this.buildActorHeaders(user),
     });
 
+    let revalidation: unknown = null;
     if (upstream.ok) {
-      await Promise.all([
+      const [revalResult] = await Promise.all([
         this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'products', 'rack'],
-          ['/', '/bo-suu-tap'],
+          ['storefront', 'products', 'rack', 'showrooms', 'bootstrap'],
+          ['/', '/bo-suu-tap', '/cua-hang'],
           correlationId,
+          ['storefront:showrooms*'],
         ),
         this.audit.record({
           actorId: user.sub,
@@ -750,11 +923,16 @@ export class AdminStage6Controller {
           ipAddress: this.proxy.extractClientIp(req),
         }),
       ]);
+      revalidation = revalResult;
     }
 
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
+    this.proxy.sendProxyResponse(res, upstream, (payload) => {
+      const clean = redactBffLayer5Fields(payload, user.roles);
+      const rec = asRecord(clean);
+      return revalidation && rec
+        ? { ...rec, meta: { ...(asRecord(rec.meta) ?? {}), revalidation } }
+        : clean;
+    });
   }
 
   @Post('inventory/transfer-orders/:id/cancel')
@@ -779,16 +957,23 @@ export class AdminStage6Controller {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'INVENTORY_TRANSFER_ORDER_CANCELLED',
-        resourceType: 'warehouse_transfer_order',
-        resourceId: id,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      await Promise.all([
+        this.cacheInvalidation.invalidateAndRevalidate(
+          ['storefront', 'products', 'rack', 'showrooms'],
+          ['/', '/bo-suu-tap', '/cua-hang'],
+          correlationId,
+        ),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'INVENTORY_TRANSFER_ORDER_CANCELLED',
+          resourceType: 'warehouse_transfer_order',
+          resourceId: id,
+          afterJsonb: extractDataObject(upstream.body),
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -959,198 +1144,6 @@ export class AdminStage6Controller {
     );
   }
 
-  @Get('procurement/rfqs')
-  @RequireAnyPermission(Permission.PROCUREMENT_RFQ_MANAGE, Permission.INVENTORY_PO_READ)
-  async listRfqs(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Post('procurement/rfqs')
-  @RequirePermissions(Permission.PROCUREMENT_RFQ_MANAGE)
-  async createRfq(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs`,
-      req,
-      body: { ...bodyObj, createdBy: user.sub, actorId: user.sub, actorEmail: user.email },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PROCUREMENT_RFQ_CREATED',
-        resourceType: 'rfq_request',
-        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
-        afterJsonb: afterObj,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/rfqs/:id')
-  @RequireAnyPermission(Permission.PROCUREMENT_RFQ_MANAGE, Permission.INVENTORY_PO_READ)
-  async getRfqById(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs/${encodeURIComponent(id)}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Post('procurement/rfqs/:id/publish')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.PROCUREMENT_RFQ_MANAGE)
-  async publishRfq(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs/${encodeURIComponent(id)}/publish`,
-      req,
-      body: body ?? {},
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PROCUREMENT_RFQ_PUBLISHED',
-        resourceType: 'rfq_request',
-        resourceId: id,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Post('procurement/rfqs/:id/award')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.PROCUREMENT_RFQ_MANAGE)
-  async awardRfq(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs/${encodeURIComponent(id)}/award`,
-      req,
-      body: { ...bodyObj, actorId: user.sub, actorEmail: user.email },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PROCUREMENT_RFQ_AWARDED',
-        resourceType: 'rfq_request',
-        resourceId: id,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Post('procurement/rfqs/:id/cancel')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.PROCUREMENT_RFQ_MANAGE)
-  async cancelRfq(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/rfqs/${encodeURIComponent(id)}/cancel`,
-      req,
-      body: body ?? {},
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PROCUREMENT_RFQ_CANCELLED',
-        resourceType: 'rfq_request',
-        resourceId: id,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
   @Get('procurement/purchase-orders/:id/revisions')
   @RequirePermissions(Permission.INVENTORY_PO_READ)
   async listPoRevisions(
@@ -1244,67 +1237,6 @@ export class AdminStage6Controller {
       });
     }
 
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/asns')
-  @RequirePermissions(Permission.INVENTORY_PO_READ)
-  async listAsns(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/asns${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/asns/:id')
-  @RequirePermissions(Permission.INVENTORY_PO_READ)
-  async getAsnById(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/asns/${encodeURIComponent(id)}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/asns/:id/packing-list-pdf')
-  @RequirePermissions(Permission.INVENTORY_PO_READ)
-  async getAsnPackingListPdf(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/asns/${encodeURIComponent(id)}/packing-list-pdf`,
-      req,
-      binary: true,
-      timeoutMs: 20_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       redactBffLayer5Fields(payload, user.roles),
     );
@@ -1590,7 +1522,10 @@ export class AdminStage6Controller {
   }
 
   @Post('procurement/payables/:id/installments')
-  @RequireAnyPermission(Permission.INVENTORY_PO_APPROVE, Permission.FINANCE_COST_PRICE_READ)
+  @RequireAnyPermission(
+    Permission.INVENTORY_PO_APPROVE,
+    Permission.PROCUREMENT_INBOUND_MANAGE,
+  )
   async recordPayableInstallment(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -1622,83 +1557,6 @@ export class AdminStage6Controller {
       });
     }
 
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/statements')
-  @RequireAnyPermission(Permission.INVENTORY_PO_READ, Permission.FINANCE_COST_PRICE_READ)
-  async listSupplierStatements(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/statements${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Post('procurement/statements/generate')
-  @RequireAnyPermission(Permission.INVENTORY_PO_APPROVE, Permission.FINANCE_COST_PRICE_READ)
-  async generateSupplierStatement(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/statements/generate`,
-      req,
-      body: { ...bodyObj, actorId: user.sub, actorEmail: user.email },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PROCUREMENT_STATEMENT_GENERATED',
-        resourceType: 'supplier_statement',
-        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
-        afterJsonb: afterObj,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
-    );
-  }
-
-  @Get('procurement/statements/:id')
-  @RequireAnyPermission(Permission.INVENTORY_PO_READ, Permission.FINANCE_COST_PRICE_READ)
-  async getSupplierStatementById(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/statements/${encodeURIComponent(id)}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       redactBffLayer5Fields(payload, user.roles),
     );
@@ -1739,21 +1597,31 @@ export class AdminStage6Controller {
   @RequireAnyPermission(Permission.PROCUREMENT_INBOUND_MANAGE, Permission.INVENTORY_PO_READ)
   async getPurchaseOrderZaloSheet(
     @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const format = this.resolveZaloDocumentFormat(query, req, res, correlationId);
+    if (!format) {
+      return;
+    }
     const upstream = await this.proxy.request({
       method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/purchase-orders/${encodeURIComponent(id)}/zalo-sheet`,
+      url: `${this.config.inventoryServiceUrl}/v1/procurement/purchase-orders/${encodeURIComponent(id)}/zalo-sheet?format=${encodeURIComponent(format)}`,
       req,
       binary: true,
+      correlationId,
       timeoutMs: 20_000,
       extraHeaders: this.buildActorHeaders(user),
     });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+    this.sendZaloBinaryOrJsonResponse(
+      res,
+      upstream,
+      format,
+      `${encodeURIComponent(id)}-zalo-sheet`,
+      user.roles,
     );
   }
 
@@ -1949,25 +1817,35 @@ export class AdminStage6Controller {
     );
   }
 
-  @Get('procurement/invoices/:id/statement-pdf')
+  @Get(['procurement/invoices/:id/statement-pdf', 'procurement/invoices/:id/internal-statement'])
   @RequireAnyPermission(Permission.PROCUREMENT_3WAY_MATCH, Permission.INVENTORY_PO_READ)
   async getInternalStatementPdf(
     @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const format = this.resolveZaloDocumentFormat(query, req, res, correlationId);
+    if (!format) {
+      return;
+    }
     const upstream = await this.proxy.request({
       method: 'GET',
-      url: `${this.config.inventoryServiceUrl}/v1/procurement/invoices/${encodeURIComponent(id)}/statement-pdf`,
+      url: `${this.config.inventoryServiceUrl}/v1/procurement/invoices/${encodeURIComponent(id)}/statement-pdf?format=${encodeURIComponent(format)}`,
       req,
       binary: true,
+      correlationId,
       timeoutMs: 20_000,
       extraHeaders: this.buildActorHeaders(user),
     });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+    this.sendZaloBinaryOrJsonResponse(
+      res,
+      upstream,
+      format,
+      `${encodeURIComponent(id)}-bang-ke-doi-soat`,
+      user.roles,
     );
   }
 
@@ -2021,7 +1899,6 @@ export class AdminStage6Controller {
   @RequireAnyPermission(
     Permission.PROCUREMENT_INBOUND_MANAGE,
     Permission.INVENTORY_PO_APPROVE,
-    Permission.FINANCE_COST_PRICE_READ,
   )
   async paySupplierPayable(
     @Param('id') id: string,
@@ -2031,11 +1908,26 @@ export class AdminStage6Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const bodyRec = asRecord(body) ?? {};
+    const forwardedBody: Record<string, unknown> = {
+      ...bodyRec,
+      ...(bodyRec.paymentProofImageUrl !== undefined
+        ? { paymentProofImageUrl: bodyRec.paymentProofImageUrl }
+        : {}),
+      ...(bodyRec.paymentAdviceUrl !== undefined
+        ? { paymentAdviceUrl: bodyRec.paymentAdviceUrl }
+        : {}),
+      ...(bodyRec.paymentProofObjectKey !== undefined
+        ? { paymentProofObjectKey: bodyRec.paymentProofObjectKey }
+        : {}),
+      actorId: user.sub,
+      actorEmail: user.email,
+    };
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.inventoryServiceUrl}/v1/procurement/payables/${encodeURIComponent(id)}/pay`,
       req,
-      body: { ...(asRecord(body) ?? {}), actorId: user.sub, actorEmail: user.email },
+      body: forwardedBody,
       correlationId,
       extraHeaders: this.buildActorHeaders(user),
     });

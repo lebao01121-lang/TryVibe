@@ -27,7 +27,7 @@ import { StorefrontStage8GrowthController } from '../storefront/storefront-stage
 import { StorefrontStage9aChatController } from '../storefront/storefront-stage9a-chat.controller';
 import type { AuditLoggerService } from './audit-logger.service';
 import type { AuthenticatedRequest } from './auth-types';
-import { CustomerAuthGuard } from './guards';
+import { CustomerAuthGuard, JwtAuthGuard } from './guards';
 import type { JwtVerifierService } from './jwt-verifier.service';
 
 function createMockConfig(): BffConfig {
@@ -194,7 +194,6 @@ describe('Zero-Trust Customer Auth Gate (DoD #3 & #5 — BFF Guards & Socket.io)
       'createTryOnJob',
       'getTryOnJob',
       'cancelTryOnJob',
-      'createTryOnUploadUrl',
       'uploadTryOnImage',
       'createTryOnSession',
       'getTryOnSession',
@@ -217,8 +216,12 @@ describe('Zero-Trust Customer Auth Gate (DoD #3 & #5 — BFF Guards & Socket.io)
       ).toContain(CustomerAuthGuard);
     }
 
-    // AI Stylist Chat controller, legacy /chat endpoint & /rag/query endpoint (100% locked)
-    expect(getGuards(StorefrontStage9aChatController)).toContain(CustomerAuthGuard);
+    // SafeCSKH Stage 9A Chat controller unlocks Guest CSKH sessions while keeping claim-guest JWT-locked;
+    // legacy /chat endpoint & /rag/query endpoint remain CustomerAuthGuard-locked.
+    expect(getGuards(StorefrontStage9aChatController)).not.toContain(CustomerAuthGuard);
+    expect(getGuards(StorefrontStage9aChatController.prototype.claimGuestSessions)).toContain(
+      JwtAuthGuard,
+    );
     expect(getGuards(StorefrontBffController.prototype.chatStorefront)).toContain(
       CustomerAuthGuard,
     );

@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 import {
   HttpException,
   HttpStatus,
@@ -14,22 +13,29 @@ import {
   AUTH_REQUIRED_FOR_SERVICE_MESSAGE,
   createApiErrorResponse,
   ErrorCode,
-  hasPermission,
+  HTTP_HEADERS,
   isLoginAllowedForRoles,
   isMfaRequiredForRoles,
+  isMobileClientPlatform,
+  readSingleHeader,
   Role,
   type Permission,
 } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import {
+  getOrCreateCorrelationId,
+  verifyInternalSecretToken,
+  type HeaderBag,
+} from '@atelier/observability';
 import type { Request } from 'express';
+import { isAllowedNonProdRemotePortalOrigin } from '../common/http-compression.middleware';
 import { collectRawRequestBody } from '../common/http-proxy.service';
-import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import { BFF_CONFIG_TOKEN, isProductionRuntime, type BffConfig } from '../config/env';
 import {
   REQUIRED_ANY_PERMISSIONS_METADATA_KEY,
   REQUIRED_PERMISSIONS_METADATA_KEY,
   type AuthenticatedRequest,
 } from './auth-types';
-import { JwtVerifierService } from './jwt-verifier.service';
+import { decodeNormalizedPathname, JwtVerifierService } from './jwt-verifier.service';
 
 function extractCookieValue(req: Request, cookieName: string): string | undefined {
   const cookies = (req as Request & { cookies?: Record<string, unknown> }).cookies;
@@ -53,14 +59,7 @@ function extractCookieValue(req: Request, cookieName: string): string | undefine
   return undefined;
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
+const timingSafeStringEqual = verifyInternalSecretToken;
 
 function extractRequestOrigin(req: Request): string | null {
   const originHeader = req.headers.origin;
@@ -78,6 +77,32 @@ function extractRequestOrigin(req: Request): string | null {
   return null;
 }
 
+const PENDING_MFA_ALLOWED_EXACT_PATHS: ReadonlySet<string> = new Set([
+  '/api/v1/auth/logout',
+  '/bff/v1/auth/logout',
+  '/bff/v1/storefront/auth/logout',
+  '/api/v1/auth/refresh',
+  '/bff/v1/auth/refresh',
+  '/bff/v1/storefront/auth/refresh',
+]);
+
+const PENDING_MFA_ALLOWED_PREFIXES: readonly string[] = [
+  '/api/v1/auth/2fa/',
+  '/bff/v1/auth/2fa/',
+  '/bff/v1/storefront/auth/2fa/',
+];
+
+function isPendingMfaAllowedPath(pathname: string | undefined): boolean {
+  if (!pathname) return false;
+  const decoded = decodeNormalizedPathname(pathname);
+  if (!decoded) return false;
+  const clean = decoded.replace(/\/+$/, '').toLowerCase();
+  return (
+    PENDING_MFA_ALLOWED_EXACT_PATHS.has(clean) ||
+    PENDING_MFA_ALLOWED_PREFIXES.some((prefix) => clean.startsWith(prefix))
+  );
+}
+
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
   constructor(
@@ -86,13 +111,30 @@ export class JwtAuthGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
-    const user = await this.jwtVerifier.verifyRequest(req);
+    const requestPath = req.originalUrl || req.url;
+    const user = await this.jwtVerifier.verifyRequest(req, { requestPath });
     if (!isLoginAllowedForRoles(user.roles)) {
       const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
       throw new HttpException(
         createApiErrorResponse(
           ErrorCode.FORBIDDEN,
           'Vai trò tài khoản này không còn được phép đăng nhập hoặc truy cập hệ thống (Kiến trúc 2 Portals).',
+          { roles: user.roles },
+          { correlationId, service: '@atelier/bff' },
+        ),
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    if (
+      user.mfaRequired === true &&
+      user.mfaVerified !== true &&
+      !isPendingMfaAllowedPath(requestPath)
+    ) {
+      const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+      throw new HttpException(
+        createApiErrorResponse(
+          ErrorCode.MFA_REQUIRED,
+          'Two-factor authentication (2FA) verification is required before accessing this endpoint.',
           { roles: user.roles },
           { correlationId, service: '@atelier/bff' },
         ),
@@ -143,7 +185,8 @@ export class CustomerAuthGuard implements CanActivate {
     const serviceName = this.config?.serviceName ?? '@atelier/bff';
 
     try {
-      const user = await this.jwtVerifier.verifyRequest(req);
+      const requestPath = req.originalUrl || req.url;
+      const user = await this.jwtVerifier.verifyRequest(req, { requestPath });
       if (!user || !user.sub) {
         throw buildAuthRequiredForServiceException(correlationId, serviceName);
       }
@@ -158,11 +201,22 @@ export class CustomerAuthGuard implements CanActivate {
           HttpStatus.FORBIDDEN,
         );
       }
+      if (user.mfaRequired === true && user.mfaVerified !== true) {
+        throw new HttpException(
+          createApiErrorResponse(
+            ErrorCode.MFA_REQUIRED,
+            'Tài khoản yêu cầu hoàn tất xác thực 2 lớp (2FA) trước khi truy cập dịch vụ này.',
+            { roles: user.roles },
+            { correlationId, service: serviceName },
+          ),
+          HttpStatus.FORBIDDEN,
+        );
+      }
       return true;
     } catch (err) {
       if (err instanceof HttpException) {
         const status = err.getStatus();
-        if (status === HttpStatus.FORBIDDEN) {
+        if (status === HttpStatus.FORBIDDEN || status === HttpStatus.SERVICE_UNAVAILABLE) {
           throw err;
         }
         if (status === HttpStatus.UNAUTHORIZED) {
@@ -183,13 +237,143 @@ const EXTERNAL_WEBHOOK_PATH_PREFIXES: readonly string[] = [
   '/bff/v1/payments/sepay/webhook',
   '/api/v1/payments/sepay/webhook',
   '/bff/v1/webhooks/shipping/',
+  '/webhooks/omnichannel/',
+  '/api/v1/webhooks/omnichannel/',
+  '/bff/v1/webhooks/omnichannel/',
 ];
 
 function isExternalWebhookPath(pathname: string): boolean {
-  const clean = (pathname || '').split('?')[0] ?? '';
+  const clean = decodeNormalizedPathname(pathname);
+  if (!clean) {
+    return false;
+  }
   return EXTERNAL_WEBHOOK_PATH_PREFIXES.some((prefix) =>
     prefix.endsWith('/') ? clean.startsWith(prefix) : clean === prefix,
   );
+}
+
+const MOBILE_REFRESH_AUTH_PATHS: ReadonlySet<string> = new Set([
+  '/bff/v1/auth/refresh',
+  '/api/v1/auth/refresh',
+]);
+
+const MOBILE_LOGOUT_AUTH_PATHS: ReadonlySet<string> = new Set([
+  '/bff/v1/auth/logout',
+  '/api/v1/auth/logout',
+]);
+
+function readSingleHeaderCaseInsensitive(
+  req: Request,
+  lowerHeaderName: string,
+): string | undefined {
+  const headers = req.headers ?? {};
+  for (const [key, val] of Object.entries(headers)) {
+    if (key.toLowerCase() !== lowerHeaderName) {
+      continue;
+    }
+    if (typeof val === 'string') {
+      return val;
+    }
+    // Reject duplicate multi-value headers to prevent header smuggling
+    if (Array.isArray(val) && val.length === 1 && typeof val[0] === 'string') {
+      return val[0];
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function hasNonEmptyOriginOrRefererHeader(req: Request): boolean {
+  const rawOrigin = readSingleHeaderCaseInsensitive(req, 'origin');
+  if (typeof rawOrigin === 'string' && rawOrigin.trim().length > 0) {
+    return true;
+  }
+  const rawReferer = readSingleHeaderCaseInsensitive(req, 'referer');
+  if (typeof rawReferer === 'string' && rawReferer.trim().length > 0) {
+    return true;
+  }
+  // Also guard against duplicate origin/referer arrays
+  if (Array.isArray(req.headers?.origin) || Array.isArray(req.headers?.referer)) {
+    return true;
+  }
+  return false;
+}
+
+export function isAllowedCsrfOrigin(
+  origin: string | null | undefined,
+  allowedOrigins: readonly string[],
+  effectiveNodeEnv: string = 'production',
+): boolean {
+  if (!origin) {
+    return false;
+  }
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized) {
+    return false;
+  }
+  if (allowedOrigins.includes(normalized)) {
+    return true;
+  }
+  // V-17: Remote dev origins (LAN/Dev Tunnels/Tailscale) are strictly limited to explicit development.
+  return (
+    effectiveNodeEnv.trim().toLowerCase() === 'development' &&
+    isAllowedNonProdRemotePortalOrigin(normalized, effectiveNodeEnv)
+  );
+}
+
+/**
+ * Zero-Trust Dual-Mode Mobile Bearer Auth detector for CsrfOriginGuard.
+ * Strictly limited to `/bff/v1/auth/{refresh,logout}` and `/api/v1/auth/{refresh,logout}`:
+ *  1. Requires `x-client-platform` in `MOBILE_CLIENT_PLATFORMS` (`mobile-capacitor` | `mobile-native`).
+ *  2. Requires either NO `Origin`/`Referer` (native HTTP client) OR an Origin inside `allowedOrigins`
+ *     (or an allowed non-prod Dev Tunnel origin). Hostile browser origins (e.g. `https://evil.com`)
+ *     are ALWAYS rejected.
+ *  3. On refresh, requires a non-empty JSON body `refreshToken` (length >= 16).
+ *     On logout, requires either body `refreshToken` (length >= 16) OR `Authorization: Bearer <token>`.
+ */
+export function isMobileBearerAuthRequest(
+  req: Request,
+  allowedOrigins: readonly string[],
+  effectiveNodeEnv: string = 'production',
+): boolean {
+  const decodedPath = decodeNormalizedPathname(req.originalUrl || req.url || '');
+  const cleanPath = decodedPath ? decodedPath.replace(/\/+$/, '') : '';
+  const isRefreshPath = MOBILE_REFRESH_AUTH_PATHS.has(cleanPath);
+  const isLogoutPath = MOBILE_LOGOUT_AUTH_PATHS.has(cleanPath);
+  if (!isRefreshPath && !isLogoutPath) {
+    return false;
+  }
+
+  const clientPlatform = readSingleHeaderCaseInsensitive(req, HTTP_HEADERS.CLIENT_PLATFORM);
+  if (!isMobileClientPlatform(clientPlatform)) {
+    return false;
+  }
+
+  // If browser/WebView sends Origin or Referer, it MUST be in the strict allowlist
+  if (hasNonEmptyOriginOrRefererHeader(req)) {
+    const origin = extractRequestOrigin(req);
+    if (!isAllowedCsrfOrigin(origin, allowedOrigins, effectiveNodeEnv)) {
+      return false;
+    }
+  }
+
+  const bodyObj =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : null;
+  const hasBodyRefreshToken =
+    typeof bodyObj?.refreshToken === 'string' && bodyObj.refreshToken.trim().length >= 16;
+
+  if (isRefreshPath) {
+    return hasBodyRefreshToken;
+  }
+
+  // Logout allows either body refreshToken OR non-empty Authorization: Bearer <token>
+  if (hasBodyRefreshToken) {
+    return true;
+  }
+  const authHeader = readSingleHeaderCaseInsensitive(req, 'authorization');
+  return Boolean(authHeader && /^Bearer\s+\S+$/i.test(authHeader.trim()));
 }
 
 @Injectable()
@@ -201,11 +385,22 @@ export class CsrfOriginGuard implements CanActivate {
     if (isExternalWebhookPath(req.originalUrl || req.url || '')) {
       return true;
     }
+    const appEnvLower = (this.config.appEnv ?? '').trim().toLowerCase();
+    const effectiveNodeEnv = isProductionRuntime(this.config.nodeEnv, this.config.appEnv)
+      ? 'production'
+      : appEnvLower === 'staging'
+        ? 'staging'
+        : this.config.nodeEnv;
+    if (
+      isMobileBearerAuthRequest(req, this.config.csrfAllowedOrigins, effectiveNodeEnv)
+    ) {
+      return true;
+    }
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
 
-    // 1. Validate Origin (or Referer origin) against strict allowlist
+    // 1. Validate Origin (or Referer origin) against strict allowlist (+ non-prod Dev Tunnel origin)
     const origin = extractRequestOrigin(req);
-    if (!origin || !this.config.csrfAllowedOrigins.includes(origin)) {
+    if (!isAllowedCsrfOrigin(origin, this.config.csrfAllowedOrigins, effectiveNodeEnv)) {
       throw new HttpException(
         createApiErrorResponse(
           ErrorCode.CSRF_INVALID,
@@ -304,8 +499,11 @@ export class AdminPortalGuard implements CanActivate {
       );
     }
 
-    // Mandatory 2FA enforcement for SUPER_ADMIN & WAREHOUSE_MANAGER
-    if (isMfaRequiredForRoles(user.roles) && user.mfaVerified !== true) {
+    // Mandatory 2FA enforcement for MFA-required roles AND opt-in MFA-enabled accounts (V-02)
+    if (
+      (isMfaRequiredForRoles(user.roles) || user.mfaRequired === true) &&
+      user.mfaVerified !== true
+    ) {
       throw new HttpException(
         createApiErrorResponse(
           ErrorCode.MFA_REQUIRED,
@@ -317,7 +515,9 @@ export class AdminPortalGuard implements CanActivate {
       );
     }
 
-    // Fine-grained per-route permission check (ALL required)
+    const userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
+
+    // Fine-grained per-route permission check (ALL required; dynamic JWT permissions only — V-03)
     const requiredPermissions =
       this.reflector.getAllAndOverride<Permission[] | undefined>(
         REQUIRED_PERMISSIONS_METADATA_KEY,
@@ -325,9 +525,7 @@ export class AdminPortalGuard implements CanActivate {
       ) ?? [];
 
     if (requiredPermissions.length > 0 && !user.roles.includes(Role.SUPER_ADMIN)) {
-      const missing = requiredPermissions.filter(
-        (perm) => !user.permissions.includes(perm) && !hasPermission(user.roles, perm),
-      );
+      const missing = requiredPermissions.filter((perm) => !userPermissions.includes(perm));
       if (missing.length > 0) {
         throw new HttpException(
           createApiErrorResponse(
@@ -341,7 +539,7 @@ export class AdminPortalGuard implements CanActivate {
       }
     }
 
-    // Fine-grained per-route OR-permission check (ANY one required)
+    // Fine-grained per-route OR-permission check (ANY one required; dynamic JWT permissions only — V-03)
     const requiredAnyPermissions =
       this.reflector.getAllAndOverride<Permission[] | undefined>(
         REQUIRED_ANY_PERMISSIONS_METADATA_KEY,
@@ -349,9 +547,7 @@ export class AdminPortalGuard implements CanActivate {
       ) ?? [];
 
     if (requiredAnyPermissions.length > 0 && !user.roles.includes(Role.SUPER_ADMIN)) {
-      const hasAny = requiredAnyPermissions.some(
-        (perm) => user.permissions.includes(perm) || hasPermission(user.roles, perm),
-      );
+      const hasAny = requiredAnyPermissions.some((perm) => userPermissions.includes(perm));
       if (!hasAny) {
         throw new HttpException(
           createApiErrorResponse(
@@ -377,20 +573,7 @@ export type BufferedTryOnRequest = AuthenticatedRequest & {
 const PRIVACY_CONSENT_FIELD_NAMES = ['privacyConsent', 'privacy_consent'] as const;
 
 function readHeaderString(req: Request, lowerHeaderName: string): string | undefined {
-  const direct = req.headers[lowerHeaderName];
-  if (typeof direct === 'string') {
-    return direct;
-  }
-  if (Array.isArray(direct) && typeof direct[0] === 'string') {
-    return direct[0];
-  }
-  for (const [key, val] of Object.entries(req.headers ?? {})) {
-    if (key.toLowerCase() === lowerHeaderName) {
-      if (typeof val === 'string') return val;
-      if (Array.isArray(val) && typeof val[0] === 'string') return val[0];
-    }
-  }
-  return undefined;
+  return readSingleHeader(req.headers, lowerHeaderName) ?? undefined;
 }
 
 /**

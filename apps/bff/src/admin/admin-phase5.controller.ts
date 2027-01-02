@@ -3,7 +3,10 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Inject,
+  Optional,
   Param,
   Post,
   Query,
@@ -12,14 +15,20 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
   createApiErrorResponse,
   createApiResponse,
+  CreateRmaRequestDtoSchema,
   ErrorCode,
   Permission,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Request, Response } from 'express';
+import {
+  enrichOrdersPayloadWithTaxBadges,
+  normalizeRmaForwardBody,
+} from './admin-order-tax-enrichment.helper';
 import {
   CacheInvalidationService,
   type RevalidationResult,
@@ -43,6 +52,9 @@ import {
   RequirePermissions,
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
+import { projectAdminOrderPiiByUser } from '../common/pii-projection';
+import { emitBffOrderUpdatedRealtimeNonFatal } from '../realtime/order-realtime-broadcaster.helper';
+import { RealtimeGateway, RootRealtimeGateway } from '../realtime/realtime.gateway';
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   if (!body || typeof body !== 'object') {
@@ -86,7 +98,17 @@ export class AdminPhase5Controller {
     private readonly cacheInvalidation: CacheInvalidationService,
     @Inject(BffRedisService) private readonly redis: BffRedisService,
     @Inject(AuditLoggerService) private readonly audit: AuditLoggerService,
+    @Optional()
+    @Inject(RealtimeGateway)
+    private readonly realtimeGateway?: RealtimeGateway,
+    @Optional()
+    @Inject(RootRealtimeGateway)
+    private readonly rootRealtimeGateway?: RootRealtimeGateway,
   ) {}
+
+  private projectAdminOrderResponse<T>(payload: T, user: JwtAccessPayload): T {
+    return projectAdminOrderPiiByUser(payload, user);
+  }
 
   // ============================================================================
   // Orders, Fulfillment, Late-Payment Refund & RMA (order-rma:4006)
@@ -100,19 +122,32 @@ export class AdminPhase5Controller {
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId((req.headers ?? {}) as HeaderBag);
     const qs = buildCanonicalQueryString(query);
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/orders${qs ? `?${qs}` : ''}`,
       req,
+      correlationId,
       extraHeaders: {
         'x-user-id': user.sub,
         'x-user-email': user.email,
         'x-actor-roles': user.roles.join(','),
       },
     });
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+    const enrichedBody = upstream.ok
+      ? await enrichOrdersPayloadWithTaxBadges(
+          upstream.body,
+          this.proxy,
+          this.config,
+          user,
+          correlationId,
+        )
+      : upstream.body;
+    this.proxy.sendProxyResponse(
+      res,
+      { ...upstream, body: enrichedBody },
+      (payload) => this.projectAdminOrderResponse(payload, user),
     );
   }
 
@@ -151,7 +186,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.projectAdminOrderResponse(payload, user),
     );
   }
 
@@ -190,7 +225,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.projectAdminOrderResponse(payload, user),
     );
   }
 
@@ -229,7 +264,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.projectAdminOrderResponse(payload, user),
     );
   }
 
@@ -268,7 +303,7 @@ export class AdminPhase5Controller {
       });
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.projectAdminOrderResponse(payload, user),
     );
   }
 
@@ -280,7 +315,15 @@ export class AdminPhase5Controller {
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
+    const normalizedQuery: Record<string, unknown> = { ...(query ?? {}) };
+    if (
+      normalizedQuery.rmaType === undefined &&
+      typeof normalizedQuery.type === 'string' &&
+      normalizedQuery.type.trim()
+    ) {
+      normalizedQuery.rmaType = normalizedQuery.type.trim();
+    }
+    const qs = buildCanonicalQueryString(normalizedQuery);
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma${qs ? `?${qs}` : ''}`,
@@ -292,8 +335,109 @@ export class AdminPhase5Controller {
       },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(payload, user.roles),
+      this.projectAdminOrderResponse(payload, user),
     );
+  }
+
+  @Post('orders/:orderCode/rma')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions(Permission.ORDER_RMA_MANAGE)
+  async createAdminOrderRma(
+    @Param('orderCode') orderCode: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId((req.headers ?? {}) as HeaderBag);
+    const trimmedOrderCode = (orderCode ?? '').trim();
+    if (!trimmedOrderCode) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã đơn hàng không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const normalizedInput = normalizeRmaForwardBody(body);
+    const parsed = CreateRmaRequestDtoSchema.safeParse(normalizedInput);
+    if (!parsed.success) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          parsed.error.issues[0]?.message ?? 'Dữ liệu tạo phiếu đổi trả / bảo hành không hợp lệ.',
+          parsed.error.flatten(),
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const forwardedBody = normalizeRmaForwardBody(parsed.data, {
+      createdByStaffId: user.sub,
+      createdByStaffEmail: user.email,
+    });
+
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/${encodeURIComponent(trimmedOrderCode)}/rma`,
+      req,
+      body: forwardedBody,
+      correlationId,
+      extraHeaders: {
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+        'x-actor-roles': user.roles.join(','),
+        'x-portal-scope': 'ADMIN_PORTAL',
+        'x-internal-secret': this.config.internalServiceSecret,
+      },
+    });
+
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_RMA_CREATED',
+        resourceType: 'rma_request',
+        resourceId:
+          typeof afterObj?.id === 'string'
+            ? afterObj.id
+            : typeof afterObj?.rmaCode === 'string'
+              ? afterObj.rmaCode
+              : trimmedOrderCode,
+        afterJsonb: afterObj,
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      this.projectAdminOrderResponse(payload, user),
+    );
+  }
+
+  @Post('rma')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions(Permission.ORDER_RMA_MANAGE)
+  async createAdminRma(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const rec = asRecord(body) ?? {};
+    const orderCode = typeof rec.orderCode === 'string' ? rec.orderCode.trim() : '';
+    const rest = { ...rec };
+    delete rest.orderCode;
+    return this.createAdminOrderRma(orderCode, rest, req, res, user);
   }
 
   @Get('rma/stats')
@@ -330,11 +474,20 @@ export class AdminPhase5Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const forwardedBody =
+      body === undefined || body === null
+        ? undefined
+        : normalizeRmaForwardBody(body, {
+            approvedBy:
+              typeof asRecord(body)?.approvedBy === 'string'
+                ? asRecord(body)!.approvedBy
+                : user.email ?? user.sub,
+          });
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma/${encodeURIComponent(rmaId)}/approve`,
       req,
-      body,
+      body: forwardedBody,
       correlationId,
       extraHeaders: {
         'x-user-id': user.sub,
@@ -369,14 +522,9 @@ export class AdminPhase5Controller {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj =
-      body && typeof body === 'object' && !Array.isArray(body)
-        ? (body as Record<string, unknown>)
-        : {};
-    const forwardedBody = {
-      ...bodyObj,
+    const forwardedBody = normalizeRmaForwardBody(body, {
       inspectorId: user.sub,
-    };
+    });
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.orderRmaServiceUrl}/v1/admin/rma/${encodeURIComponent(rmaId)}/qc-complete`,
@@ -476,19 +624,42 @@ export class AdminPhase5Controller {
         afterObj?.after && typeof afterObj.after === 'object' && !Array.isArray(afterObj.after)
           ? (afterObj.after as Record<string, unknown>)
           : afterObj;
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'PAYMENT_REFUND_CREATED',
-        resourceType: 'payment_transaction',
-        resourceId: String(
-          afterObj?.refundTxId ?? afterObj?.id ?? orderCode ?? '',
-        ),
-        beforeJsonb: resolvedBefore,
-        afterJsonb: resolvedAfter,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const resolvedOrderCode =
+        orderCode ??
+        (typeof resolvedAfter?.orderCode === 'string' && resolvedAfter.orderCode.trim()
+          ? resolvedAfter.orderCode.trim()
+          : typeof afterObj?.orderCode === 'string' && afterObj.orderCode.trim()
+            ? afterObj.orderCode.trim()
+            : null);
+      const resolvedOrderId =
+        typeof resolvedAfter?.orderId === 'string' && resolvedAfter.orderId.trim()
+          ? resolvedAfter.orderId.trim()
+          : typeof afterObj?.orderId === 'string' && afterObj.orderId.trim()
+            ? afterObj.orderId.trim()
+            : null;
+      await Promise.all([
+        emitBffOrderUpdatedRealtimeNonFatal({
+          orderCode: resolvedOrderCode,
+          orderId: resolvedOrderId,
+          payload: { source: 'payment-refund', paymentStatus: 'REFUNDED' },
+          redis: this.redis,
+          realtimeGateway: this.realtimeGateway,
+          rootRealtimeGateway: this.rootRealtimeGateway,
+        }),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'PAYMENT_REFUND_CREATED',
+          resourceType: 'payment_transaction',
+          resourceId: String(
+            afterObj?.refundTxId ?? afterObj?.id ?? orderCode ?? '',
+          ),
+          beforeJsonb: resolvedBefore,
+          afterJsonb: resolvedAfter,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       redactBffLayer5Fields(payload, user.roles),
@@ -943,7 +1114,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactBffLayer5Fields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles, user.permissions);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (Array.isArray(rec.data)) {
@@ -995,7 +1166,7 @@ export class AdminPhase5Controller {
       extraHeaders: { 'x-user-id': user.sub },
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactBffLayer5Fields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles, user.permissions);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {
@@ -1163,7 +1334,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactBffLayer5Fields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles, user.permissions);
       let enriched = redacted;
       if (prewarmInfo && redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
@@ -1415,7 +1586,7 @@ export class AdminPhase5Controller {
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) => {
-      const redacted = redactBffLayer5Fields(payload, user.roles);
+      const redacted = redactBffLayer5Fields(payload, user.roles, user.permissions);
       if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
         const rec = redacted as Record<string, unknown>;
         if (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {

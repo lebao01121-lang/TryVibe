@@ -748,17 +748,142 @@ def _find_weight_file(directory: Path, patterns: tuple[str, ...] = ("**/*.safete
     return None
 
 
+def _read_safetensors_peft_alpha(ckpt: Path) -> float | None:
+    """Read `.safetensors` JSON header (< 0.2 ms, zero tensor RAM) for PEFT `lora_alpha`."""
+    import json
+    import struct
+
+    if not ckpt.is_file() or ckpt.suffix.lower() != ".safetensors":
+        return None
+    try:
+        with ckpt.open("rb") as fh:
+            len_b = fh.read(8)
+            if len(len_b) < 8:
+                return None
+            hdr_len = int(struct.unpack("<Q", len_b)[0])
+            if hdr_len <= 0 or hdr_len > 16 * 1024 * 1024:
+                return None
+            raw_hdr = fh.read(hdr_len)
+            if len(raw_hdr) < hdr_len:
+                return None
+        meta = (json.loads(raw_hdr.decode("utf-8")) or {}).get("__metadata__") or {}
+        if not isinstance(meta, dict):
+            return None
+        raw_adapter = meta.get("lora_adapter_metadata")
+        adapter = json.loads(raw_adapter) if isinstance(raw_adapter, str) and raw_adapter else {}
+        for cand in (
+            adapter.get("unet.lora_alpha") if isinstance(adapter, dict) else None,
+            adapter.get("lora_alpha") if isinstance(adapter, dict) else None,
+            meta.get("lora_alpha"),
+            meta.get("alpha"),
+            meta.get("ss_network_alpha"),
+        ):
+            if cand is not None:
+                val = float(str(cand).strip())
+                if val > 0.0:
+                    return val
+    except Exception:
+        pass
+    return None
+
+
+def _fuse_lora_state_dict_into_unet(
+    unet: Any,
+    lora_sd: dict[str, Any],
+    *,
+    lora_scale: float,
+    map_numeric_attn1: bool = False,
+    header_alpha: float | None = None,
+) -> int:
+    """Shared pure-PyTorch LoRA key normalizer & matrix-delta UNet fuser (skips `attn2`)."""
+    import torch  # type: ignore[import-not-found]
+
+    attn1_names = (
+        [name for name, mod in unet.named_modules() if name.endswith(".attn1") and hasattr(mod, "to_q")]
+        if map_numeric_attn1
+        else []
+    )
+    down_map: dict[str, Any] = {}
+    up_map: dict[str, Any] = {}
+    alpha_map: dict[str, float] = {}
+
+    for raw_k, tensor in lora_sd.items():
+        k = raw_k
+        for prefix in ("base_model.model.unet.", "base_model.model.", "unet.", "attn."):
+            if k.startswith(prefix):
+                k = k[len(prefix) :]
+                break
+        if ".attn2." in k:
+            continue
+        if map_numeric_attn1:
+            head, sep, rest = k.partition(".")
+            if sep and head.isdigit() and 0 <= int(head) < len(attn1_names):
+                k = f"{attn1_names[int(head)]}.{rest}"
+
+        k_norm = (
+            k.replace(".processor.to_q_lora.", ".to_q.lora.")
+            .replace(".processor.to_k_lora.", ".to_k.lora.")
+            .replace(".processor.to_v_lora.", ".to_v.lora.")
+            .replace(".processor.to_out_lora.", ".to_out.0.lora.")
+            .replace("_lora.down.weight", ".lora.down.weight")
+            .replace("_lora.up.weight", ".lora.up.weight")
+            .replace(".lora_down.weight", ".lora.down.weight")
+            .replace(".lora_up.weight", ".lora.up.weight")
+            .replace(".lora_A.default.weight", ".lora.down.weight")
+            .replace(".lora_B.default.weight", ".lora.up.weight")
+            .replace(".lora_A.weight", ".lora.down.weight")
+            .replace(".lora_B.weight", ".lora.up.weight")
+            .replace(".lora_linear_layer.down.weight", ".lora.down.weight")
+            .replace(".lora_linear_layer.up.weight", ".lora.up.weight")
+        )
+        if k_norm.endswith(".lora.down.weight"):
+            down_map[k_norm[: -len(".lora.down.weight")]] = tensor
+        elif k_norm.endswith(".lora.up.weight"):
+            up_map[k_norm[: -len(".lora.up.weight")]] = tensor
+        elif k_norm.endswith(".alpha"):
+            alpha_map[k_norm[: -len(".alpha")]] = (
+                float(tensor.item()) if hasattr(tensor, "item") else float(tensor)
+            )
+
+    modules_by_name = dict(unet.named_modules())
+    fused_count = 0
+    with torch.no_grad():
+        for mod_path, down_w in down_map.items():
+            up_w = up_map.get(mod_path)
+            target_mod = modules_by_name.get(mod_path)
+            if up_w is None or target_mod is None or not hasattr(target_mod, "weight"):
+                continue
+            w_param = target_mod.weight
+            rank = max(1, int(down_w.shape[0]))
+            default_alpha = header_alpha if (header_alpha is not None and header_alpha > 0.0) else float(rank)
+            alpha = alpha_map.get(mod_path, default_alpha)
+            eff_scale = float(lora_scale) * (alpha / float(rank))
+            down_f = down_w.to(device=w_param.device, dtype=torch.float32)
+            up_f = up_w.to(device=w_param.device, dtype=torch.float32)
+
+            if down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 2:
+                delta = up_f @ down_f
+            elif down_f.ndim == 4 and up_f.ndim == 4 and w_param.ndim == 4:
+                if down_f.shape[2:] == (1, 1) and up_f.shape[2:] == (1, 1):
+                    delta = (up_f.squeeze(3).squeeze(2) @ down_f.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
+                else:
+                    delta = torch.nn.functional.conv2d(down_f.permute(1, 0, 2, 3), up_f).permute(1, 0, 2, 3)
+            elif down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 4 and w_param.shape[2:] == (1, 1):
+                delta = (up_f @ down_f).unsqueeze(2).unsqueeze(3)
+            else:
+                continue
+
+            if delta.shape == w_param.shape:
+                w_param.copy_((w_param.float() + eff_scale * delta).to(dtype=w_param.dtype))
+                fused_count += 1
+    return fused_count
+
+
 def _fuse_lcm_lora_into_unet(unet: Any, lcm_lora_dir: Path, lora_scale: float = 0.85) -> bool:
-    """
-    Fuse `latent-consistency/lcm-lora-sdv1-5` weights into `unet` (skipping `attn2` cross-attention
-    since CatVTON bypasses `attn2` with `encoder_hidden_states=None`).
-    Supports both Diffusers `load_lora_adapter` + `fuse_lora` (when `peft` is installed) and a
-    zero-overhead pure-PyTorch LoRA matrix delta fuser (`W += scale * (up @ down)`).
-    """
+    """Fuse `latent-consistency/lcm-lora-sdv1-5` weights into `unet` (skipping `attn2`)."""
     ckpt = _find_weight_file(lcm_lora_dir)
     if ckpt is None:
         return False
-
     try:
         import torch  # type: ignore[import-not-found]
 
@@ -768,83 +893,17 @@ def _fuse_lcm_lora_into_unet(unet: Any, lcm_lora_dir: Path, lora_scale: float = 
             lora_sd = load_safetensors(str(ckpt), device="cpu")
         else:
             lora_sd = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-
         if not isinstance(lora_sd, dict) or not lora_sd:
             return False
 
-        # Normalize diffusers / PEFT LoRA key pairs -> module path inside UNet
-        down_map: dict[str, Any] = {}
-        up_map: dict[str, Any] = {}
-        alpha_map: dict[str, float] = {}
-
-        for raw_k, tensor in lora_sd.items():
-            k = raw_k
-            for prefix in ("base_model.model.unet.", "base_model.model.", "unet."):
-                if k.startswith(prefix):
-                    k = k[len(prefix) :]
-                    break
-            if ".attn2." in k:
-                # CatVTON skips cross-attention (`attn2`), so skip `attn2` LoRA deltas cleanly
-                continue
-            k_norm = (
-                k.replace(".processor.to_q_lora.", ".to_q.lora.")
-                .replace(".processor.to_k_lora.", ".to_k.lora.")
-                .replace(".processor.to_v_lora.", ".to_v.lora.")
-                .replace(".processor.to_out_lora.", ".to_out.0.lora.")
-                .replace("_lora.down.weight", ".lora.down.weight")
-                .replace("_lora.up.weight", ".lora.up.weight")
-                .replace(".lora_down.weight", ".lora.down.weight")
-                .replace(".lora_up.weight", ".lora.up.weight")
-                .replace(".lora_A.weight", ".lora.down.weight")
-                .replace(".lora_B.weight", ".lora.up.weight")
-                .replace(".lora_linear_layer.down.weight", ".lora.down.weight")
-                .replace(".lora_linear_layer.up.weight", ".lora.up.weight")
-            )
-            if k_norm.endswith(".lora.down.weight"):
-                mod_path = k_norm[: -len(".lora.down.weight")]
-                down_map[mod_path] = tensor
-            elif k_norm.endswith(".lora.up.weight"):
-                mod_path = k_norm[: -len(".lora.up.weight")]
-                up_map[mod_path] = tensor
-            elif k_norm.endswith(".alpha"):
-                mod_path = k_norm[: -len(".alpha")]
-                alpha_map[mod_path] = float(tensor.item()) if hasattr(tensor, "item") else float(tensor)
-
-        modules_by_name = dict(unet.named_modules())
-        fused_count = 0
-        with torch.no_grad():
-            for mod_path, down_w in down_map.items():
-                up_w = up_map.get(mod_path)
-                target_mod = modules_by_name.get(mod_path)
-                if up_w is None or target_mod is None or not hasattr(target_mod, "weight"):
-                    continue
-                w_param = target_mod.weight
-                rank = max(1, int(down_w.shape[0]))
-                alpha = alpha_map.get(mod_path, float(rank))
-                eff_scale = float(lora_scale) * (alpha / float(rank))
-                down_f = down_w.to(device=w_param.device, dtype=torch.float32)
-                up_f = up_w.to(device=w_param.device, dtype=torch.float32)
-
-                if down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 2:
-                    delta = up_f @ down_f
-                elif down_f.ndim == 4 and up_f.ndim == 4 and w_param.ndim == 4:
-                    if down_f.shape[2:] == (1, 1) and up_f.shape[2:] == (1, 1):
-                        delta = (up_f.squeeze(3).squeeze(2) @ down_f.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
-                    else:
-                        delta = torch.nn.functional.conv2d(down_f.permute(1, 0, 2, 3), up_f).permute(1, 0, 2, 3)
-                elif down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 4 and w_param.shape[2:] == (1, 1):
-                    delta = (up_f @ down_f).unsqueeze(2).unsqueeze(3)
-                else:
-                    continue
-
-                if delta.shape == w_param.shape:
-                    w_param.copy_((w_param.float() + eff_scale * delta).to(dtype=w_param.dtype))
-                    fused_count += 1
-
-        if fused_count > 0:
+        if _fuse_lora_state_dict_into_unet(
+            unet,
+            lora_sd,
+            lora_scale=lora_scale,
+            header_alpha=_read_safetensors_peft_alpha(ckpt),
+        ) > 0:
             return True
 
-        # Fallback to Diffusers PEFT loader if unconventional key layout is supplied
         if hasattr(unet, "load_lora_adapter"):
             unet.load_lora_adapter(str(lcm_lora_dir), weight_name=ckpt.name, local_files_only=True)
             if hasattr(unet, "fuse_lora"):
@@ -860,13 +919,7 @@ def _fuse_tryvibe_lora_into_unet(
     lora_path: str | Path | None,
     lora_scale: float = 0.75,
 ) -> bool:
-    """
-    Optionally load & fuse TryVibe's domain-trained `tryvibe_catvton_lora.safetensors` onto the
-    CatVTON UNet (skipping `attn2` cross-attention). Supports both standard Diffusers/PEFT UNet
-    module keys AND CatVTON's numeric `0..15` self-attention block keys, composing safely on top
-    of LCM-LoRA via pure-PyTorch in-place delta fusion (`W += scale * (up @ down)`).
-    Always fails safely to `False` if the checkpoint is missing, invalid, or incompatible.
-    """
+    """Optionally load & fuse TryVibe's `tryvibe_catvton_lora.safetensors` onto CatVTON UNet."""
     if not lora_path:
         return False
     candidate = Path(lora_path)
@@ -877,114 +930,27 @@ def _fuse_tryvibe_lora_into_unet(
         )
     else:
         ckpt = candidate if candidate.is_file() and candidate.suffix.lower() == ".safetensors" else None
-
     if ckpt is None or not ckpt.is_file():
         return False
 
     try:
-        import torch  # type: ignore[import-not-found]
         from safetensors.torch import load_file as load_safetensors  # type: ignore[import-not-found]
 
         lora_sd = load_safetensors(str(ckpt), device="cpu")
         if not isinstance(lora_sd, dict) or not lora_sd:
             return False
 
-        attn1_names = [
-            name
-            for name, mod in unet.named_modules()
-            if name.endswith(".attn1") and hasattr(mod, "to_q")
-        ]
-
-        down_map: dict[str, Any] = {}
-        up_map: dict[str, Any] = {}
-        alpha_map: dict[str, float] = {}
-
-        for raw_k, tensor in lora_sd.items():
-            k = raw_k
-            for prefix in ("base_model.model.unet.", "base_model.model.", "unet.", "attn."):
-                if k.startswith(prefix):
-                    k = k[len(prefix) :]
-                    break
-            if ".attn2." in k:
-                continue
-
-            # Map CatVTON numeric attn1 prefixes (`0.to_q.lora_A.weight` -> `<attn1_name>.to_q...`)
-            head, sep, rest = k.partition(".")
-            if sep and head.isdigit():
-                idx = int(head)
-                if 0 <= idx < len(attn1_names):
-                    k = f"{attn1_names[idx]}.{rest}"
-
-            k_norm = (
-                k.replace(".processor.to_q_lora.", ".to_q.lora.")
-                .replace(".processor.to_k_lora.", ".to_k.lora.")
-                .replace(".processor.to_v_lora.", ".to_v.lora.")
-                .replace(".processor.to_out_lora.", ".to_out.0.lora.")
-                .replace("_lora.down.weight", ".lora.down.weight")
-                .replace("_lora.up.weight", ".lora.up.weight")
-                .replace(".lora_down.weight", ".lora.down.weight")
-                .replace(".lora_up.weight", ".lora.up.weight")
-                .replace(".lora_A.default.weight", ".lora.down.weight")
-                .replace(".lora_B.default.weight", ".lora.up.weight")
-                .replace(".lora_A.weight", ".lora.down.weight")
-                .replace(".lora_B.weight", ".lora.up.weight")
-                .replace(".lora_linear_layer.down.weight", ".lora.down.weight")
-                .replace(".lora_linear_layer.up.weight", ".lora.up.weight")
-            )
-            if k_norm.endswith(".lora.down.weight"):
-                down_map[k_norm[: -len(".lora.down.weight")]] = tensor
-            elif k_norm.endswith(".lora.up.weight"):
-                up_map[k_norm[: -len(".lora.up.weight")]] = tensor
-            elif k_norm.endswith(".alpha"):
-                alpha_map[k_norm[: -len(".alpha")]] = (
-                    float(tensor.item()) if hasattr(tensor, "item") else float(tensor)
-                )
-
-        modules_by_name = dict(unet.named_modules())
-        fused_count = 0
-        with torch.no_grad():
-            for mod_path, down_w in down_map.items():
-                up_w = up_map.get(mod_path)
-                target_mod = modules_by_name.get(mod_path)
-                if up_w is None or target_mod is None or not hasattr(target_mod, "weight"):
-                    continue
-                w_param = target_mod.weight
-                rank = max(1, int(down_w.shape[0]))
-                alpha = alpha_map.get(mod_path, float(rank))
-                eff_scale = float(lora_scale) * (alpha / float(rank))
-                down_f = down_w.to(device=w_param.device, dtype=torch.float32)
-                up_f = up_w.to(device=w_param.device, dtype=torch.float32)
-
-                if down_f.ndim == 2 and up_f.ndim == 2 and w_param.ndim == 2:
-                    delta = up_f @ down_f
-                elif down_f.ndim == 4 and up_f.ndim == 4 and w_param.ndim == 4:
-                    if down_f.shape[2:] == (1, 1) and up_f.shape[2:] == (1, 1):
-                        delta = (
-                            up_f.squeeze(3).squeeze(2) @ down_f.squeeze(3).squeeze(2)
-                        ).unsqueeze(2).unsqueeze(3)
-                    else:
-                        delta = torch.nn.functional.conv2d(
-                            down_f.permute(1, 0, 2, 3), up_f
-                        ).permute(1, 0, 2, 3)
-                elif (
-                    down_f.ndim == 2
-                    and up_f.ndim == 2
-                    and w_param.ndim == 4
-                    and w_param.shape[2:] == (1, 1)
-                ):
-                    delta = (up_f @ down_f).unsqueeze(2).unsqueeze(3)
-                else:
-                    continue
-
-                if delta.shape == w_param.shape:
-                    w_param.copy_((w_param.float() + eff_scale * delta).to(dtype=w_param.dtype))
-                    fused_count += 1
-
+        fused_count = _fuse_lora_state_dict_into_unet(
+            unet,
+            lora_sd,
+            lora_scale=lora_scale,
+            map_numeric_attn1=True,
+            header_alpha=_read_safetensors_peft_alpha(ckpt),
+        )
         if fused_count > 0:
             logger.info("Fused TryVibe CatVTON LoRA '%s' into %d UNet layer(s).", ckpt.name, fused_count)
             return True
 
-        # Safe PEFT fallback only when matrix-delta keys didn't match (caught if incompatible with LCM-LoRA)
         if hasattr(unet, "load_lora_adapter"):
             unet.load_lora_adapter(
                 str(ckpt.parent),

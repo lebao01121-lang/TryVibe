@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import {
@@ -24,6 +23,8 @@ import {
   createApiErrorResponse,
   createApiResponse,
   hasPermission,
+  isMfaRequiredForRoles,
+  readSingleHeader,
   type DependencyCheck,
 } from '@atelier/contracts';
 import {
@@ -33,9 +34,13 @@ import {
   createLogger,
   getOrCreateCorrelationId,
   getOrCreateTraceparent,
+  hasValidInternalSecret,
 } from '@atelier/observability';
+import { AdminBiHitlService } from './admin-bi-hitl-service.js';
 import { BffPassThroughClient } from './bff-client.js';
+import { ChatLifecycleScheduler } from './chat-lifecycle-scheduler.js';
 import {
+  ChatSessionError,
   ChatSessionService,
   type ChatSessionServiceOptions,
 } from './chat-session-service.js';
@@ -45,6 +50,14 @@ import {
   parseSafeConnectionTarget,
   probeTcpConnectivity,
 } from './config.js';
+import {
+  isRawSqlOrPgliteInternalError,
+  SAFE_CHATBOT_DB_RECOVERY_MESSAGE_VI,
+  sanitizeDbErrorForHttp,
+} from './db-error-sanitizer.js';
+import { FraudRingAndDossierService } from './fraud-ring-and-dossier.service.js';
+import { inspectRawJwtStructure, McpJwtVerifier } from './jwt-verifier.js';
+import { OmnichannelIdentityService } from './omnichannel-identity.service.js';
 import { CopilotOpsMetricsTracker } from './ops-metrics.js';
 import { RuleBasedMcpOrchestrator } from './orchestrator.js';
 import { CopilotRagService } from './rag-service.js';
@@ -132,36 +145,12 @@ const TestRetrievalBodySchema = z.object({
   query: z.string().trim().min(1).max(2000),
   domain: z.string().trim().max(64).optional(),
   category: z.string().trim().max(64).optional(),
+  channelScope: z.string().trim().max(32).optional(),
   limit: z.number().int().min(1).max(20).optional(),
 });
 
-function hasValidInternalSecret(
-  req: IncomingMessage,
-  expectedSecret: string,
-): boolean {
-  if (!expectedSecret) {
-    return false;
-  }
-  const rawHeader = req.headers['x-internal-secret'];
-  const provided = Array.isArray(rawHeader)
-    ? rawHeader[0]?.trim()
-    : typeof rawHeader === 'string'
-      ? rawHeader.trim()
-      : '';
-  if (!provided) {
-    return false;
-  }
-  const expectedDigest = createHash('sha256').update(expectedSecret, 'utf8').digest();
-  const providedDigest = createHash('sha256').update(provided, 'utf8').digest();
-  return timingSafeEqual(expectedDigest, providedDigest);
-}
-
 function getSingleHeader(req: IncomingMessage, name: string): string | undefined {
-  const val = req.headers[name.toLowerCase()];
-  if (Array.isArray(val)) {
-    return val[0]?.trim() || undefined;
-  }
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+  return readSingleHeader(req.headers, name) ?? undefined;
 }
 
 function normalizeIncomingChatBody(rawBody: unknown): unknown {
@@ -220,25 +209,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(raw) as unknown;
 }
 
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  const raw = token.replace(/^Bearer\s+/i, '').trim();
-  const segments = raw.split('.');
-  if (segments.length !== 3 || !segments[1]) {
-    return null;
-  }
-  try {
-    const base64 = segments[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
-    const json = Buffer.from(padded, 'base64').toString('utf8');
-    const parsed: unknown = JSON.parse(json);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+const VALID_PERMISSIONS: ReadonlySet<string> = new Set(Object.values(Permission));
 
 function extractRolesFromJwt(payload: Record<string, unknown> | null): Role[] {
   if (!payload) {
@@ -254,11 +225,48 @@ function extractRolesFromJwt(payload: Record<string, unknown> | null): Role[] {
     .filter((item): item is Role => VALID_ROLES.has(item));
 }
 
+function extractPermissionsFromJwtOrHeaders(
+  payload: Record<string, unknown> | null,
+  req: IncomingMessage,
+): Permission[] | undefined {
+  if (payload && Array.isArray(payload.permissions)) {
+    return payload.permissions
+      .map((item) => String(item).trim().toUpperCase())
+      .filter((item): item is Permission => VALID_PERMISSIONS.has(item));
+  }
+  const headerPermsRaw =
+    getSingleHeader(req, 'x-caller-permissions') ??
+    getSingleHeader(req, 'x-actor-permissions') ??
+    getSingleHeader(req, 'x-user-permissions');
+  if (typeof headerPermsRaw === 'string') {
+    return headerPermsRaw
+      .split(',')
+      .map((item) => item.trim().toUpperCase())
+      .filter((item): item is Permission => VALID_PERMISSIONS.has(item));
+  }
+  return undefined;
+}
+
+function hasEffectiveCallerPermission(
+  roles: readonly Role[],
+  grantedPermissions: readonly Permission[] | undefined,
+  requiredPermission: Permission,
+): boolean {
+  if (roles.includes(Role.SUPER_ADMIN)) {
+    return true;
+  }
+  if (Array.isArray(grantedPermissions)) {
+    return grantedPermissions.includes(requiredPermission);
+  }
+  return hasPermission(roles, requiredPermission);
+}
+
 function extractCallerFromRequest(
   req: IncomingMessage,
   bodyCaller: { userId: string; roles: Role[]; supplierId?: string } | undefined,
   correlationId: string,
   traceparent: string,
+  verifiedJwtPayload?: Record<string, unknown> | null,
 ): CallerAuthContext {
   const authHeaderRaw = req.headers.authorization;
   const bearerToken =
@@ -266,8 +274,11 @@ function extractCallerFromRequest(
       ? authHeaderRaw.trim()
       : '';
 
-  const jwtPayload = bearerToken ? decodeJwtPayload(bearerToken) : null;
+  // Never trust raw base64-decoded JWT claims; only consume payloads cryptographically
+  // verified by the server's JWKS verifier (or explicitly verified test harness).
+  const jwtPayload = verifiedJwtPayload ?? null;
   const jwtRoles = extractRolesFromJwt(jwtPayload);
+  const permissions = extractPermissionsFromJwtOrHeaders(jwtPayload, req);
   const jwtUserId =
     typeof jwtPayload?.sub === 'string' && jwtPayload.sub.trim()
       ? jwtPayload.sub.trim()
@@ -293,18 +304,23 @@ function extractCallerFromRequest(
 
   const headerUserId =
     getSingleHeader(req, 'x-caller-user-id') ??
+    getSingleHeader(req, 'x-actor-id') ??
     getSingleHeader(req, 'x-user-id');
+  const headerSupplierId = getSingleHeader(req, 'x-supplier-id');
 
   const roles: Role[] =
     jwtRoles.length > 0
       ? jwtRoles
-      : bodyCaller?.roles ?? (headerRoles.length > 0 ? headerRoles : [Role.CUSTOMER]);
+      : headerRoles.length > 0
+        ? headerRoles
+        : (bodyCaller?.roles ?? [Role.CUSTOMER]);
 
   return {
     bearerToken,
-    userId: jwtUserId ?? bodyCaller?.userId ?? headerUserId ?? 'anonymous-caller',
+    userId: jwtUserId ?? headerUserId ?? bodyCaller?.userId ?? 'anonymous-caller',
     roles,
-    supplierId: jwtSupplierId ?? bodyCaller?.supplierId,
+    ...(permissions !== undefined ? { permissions } : {}),
+    supplierId: jwtSupplierId ?? headerSupplierId ?? bodyCaller?.supplierId,
     correlationId,
     traceparent,
   };
@@ -315,10 +331,24 @@ export interface McpCopilotApp {
   harness: AiSecurityHarness;
   config: McpCopilotConfig;
   ragService: CopilotRagService;
+  redisCache: RedisSemanticCache;
   executors: LiveToolExecutors;
+  adminBiHitlService: AdminBiHitlService;
   orchestrator: RuleBasedMcpOrchestrator;
   chatSessionService: ChatSessionService;
+  omnichannelIdentityService: OmnichannelIdentityService;
+  fraudRingAndDossierService: FraudRingAndDossierService;
+  chatLifecycleScheduler: ChatLifecycleScheduler;
+  ensureHydrated: () => Promise<void>;
   close: () => Promise<void>;
+  prewarmLocalModels: () => Promise<PrewarmLocalModelsResult>;
+}
+
+export interface PrewarmLocalModelsResult {
+  skipped: boolean;
+  chat: { warmed: boolean; model: string; latencyMs: number } | null;
+  embed: { warmed: boolean; model: string; latencyMs: number } | null;
+  latencyMs: number;
 }
 
 export function createMcpCopilotServer(
@@ -336,6 +366,7 @@ export function createMcpCopilotServer(
     keepAlive: config.ollamaKeepAlive,
     timeoutMs: config.ollamaTimeoutMs,
     offlineMode: config.ollamaOfflineMode,
+    aiTryonServiceUrl: config.aiTryonServiceUrl,
   });
 
   const embeddingClient = new OllamaEmbeddingClient({
@@ -344,6 +375,7 @@ export function createMcpCopilotServer(
     dimension: config.ollamaEmbedDim,
     keepAlive: config.ollamaKeepAlive,
     offlineMode: config.ollamaOfflineMode,
+    numGpu: config.ollamaEmbedNumGpu,
   });
 
   const vtonClient = new VTONProviderClient({
@@ -393,8 +425,10 @@ export function createMcpCopilotServer(
     config.semanticCacheTtlSeconds,
   );
   const executors = createLiveToolExecutors(bffClient, ragService, config);
+  const adminBiHitlService =
+    executors.adminBiHitl ?? new AdminBiHitlService(bffClient, ragService);
 
-  // Registers all 4 Admin + 4 Customer Read-Only tools on McpToolRegistry & @modelcontextprotocol/sdk
+  // Registers all Admin + Customer Read-Only tools on McpToolRegistry & @modelcontextprotocol/sdk
   const mcpSdkServer = registerAtelierMcpTools(
     harness,
     bffClient,
@@ -410,6 +444,7 @@ export function createMcpCopilotServer(
     ragService,
     redisCache,
     config,
+    adminBiHitlService,
   );
   const chatSessionService = new ChatSessionService(
     ragService,
@@ -419,9 +454,36 @@ export function createMcpCopilotServer(
     logger,
     options,
   );
-  chatSessionService.startRetentionScheduler();
+  const omnichannelIdentityService = new OmnichannelIdentityService(
+    ragService,
+    chatSessionService.getChatCryptoEngine(),
+    logger,
+  );
+  const fraudRingAndDossierService = new FraudRingAndDossierService(
+    ragService,
+    chatSessionService,
+    omnichannelIdentityService,
+    logger,
+  );
+  chatSessionService.setFraudRingService(fraudRingAndDossierService);
+  const chatLifecycleScheduler = new ChatLifecycleScheduler(
+    ragService,
+    redisCache,
+    chatSessionService,
+    logger,
+    {
+      sweepIntervalMs:
+        options?.lifecycleSweepIntervalMs ??
+        (config.piiRetentionIntervalMs === 0 ? 0 : 30_000),
+    },
+  );
+  chatSessionService.setLifecycleScheduler(chatLifecycleScheduler);
 
-  // Wire Layer 8 persistent telemetry into rag_vector_db & hydrate startup counters asynchronously
+  // Wire Layer 8 persistent telemetry into rag_vector_db & run sequential startup:
+  // 1) initPersistence() + verifyAndHealChatbotTables()
+  // 2) auto-seed RAG corpus + write rag-documents-snapshot.json (non-ephemeral mode)
+  // 3) hydrate telemetry & feedback counters
+  // 4) start retention & lifecycle schedulers AFTER PGlite schema is ready
   telemetry.setPersistenceAdapter({
     persistTelemetryEvent: (entry) => ragService.persistTelemetryEvent(entry),
     loadTelemetryEvents: async (limit) => {
@@ -430,25 +492,62 @@ export function createMcpCopilotServer(
     },
   });
 
+  const isTestProcess =
+    process.env.VITEST === 'true' ||
+    Boolean(process.env.VITEST_WORKER_ID) ||
+    Boolean(process.env.VITEST_POOL_ID) ||
+    process.env.NODE_ENV === 'test';
+  const isProdRuntime =
+    (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production' ||
+    (process.env.APP_ENV ?? '').trim().toLowerCase() === 'production';
+  const jwtVerifier = new McpJwtVerifier({
+    authServiceUrl: config.authServiceUrl,
+  });
+  const verifiedJwtPayloads = new WeakMap<IncomingMessage, Record<string, unknown>>();
+  const extractVerifiedCallerFromRequest = (
+    req: IncomingMessage,
+    bodyCaller: { userId: string; roles: Role[]; supplierId?: string } | undefined,
+    correlationId: string,
+    traceparent: string,
+  ): CallerAuthContext =>
+    extractCallerFromRequest(
+      req,
+      bodyCaller,
+      correlationId,
+      traceparent,
+      verifiedJwtPayloads.get(req) ?? null,
+    );
+  const shouldAutoSeedRag =
+    config.autoSeedRagCorpus ??
+    (!isTestProcess && process.env.MCP_EPHEMERAL_TEST !== '1');
+
+  let isClosing = false;
   let hydratePromise: Promise<void> | null = null;
   const ensureHydrated = (): Promise<void> => {
     if (!hydratePromise) {
       hydratePromise = (async () => {
         try {
-          await ragService.initPersistence();
+          const hasPersistentStore = await ragService.initPersistence();
+          if (hasPersistentStore && shouldAutoSeedRag) {
+            await ragService.ensureCorpusSeeded();
+          }
           const [history, feedbackSummary] = await Promise.all([
             ragService.loadHistoricalTelemetry(500),
             ragService.getFeedbackSummary(),
           ]);
           telemetry.hydrateRecords(history.events);
           opsMetrics.hydrateFromPersistence(history.totals, feedbackSummary);
+          if (!isClosing) {
+            chatSessionService.startRetentionScheduler();
+            chatLifecycleScheduler.start();
+          }
           logger.info(
             {
               backend: ragService.getBackendMode(),
               hydratedTelemetryEvents: history.totals.totalEvents,
               hydratedFeedbackTotal: feedbackSummary.total,
             },
-            'Hydrated persistent AI telemetry & Copilot feedback from rag_vector_db',
+            'Sequential startup completed: PGlite verified/seeded -> telemetry hydrated -> schedulers started',
           );
         } catch (err) {
           logger.warn(
@@ -485,8 +584,11 @@ export function createMcpCopilotServer(
             ollamaBaseUrl: config.ollamaBaseUrl,
             activeMainModel: ollamaClient.getMainModel(),
             activeFastModel: ollamaClient.getFastModel(),
+            activeChatModel: ollamaClient.getChatModel(),
             activeEmbedModel: ollamaClient.getEmbedModel(),
             embedDim: config.ollamaEmbedDim,
+            embedNumGpu: embeddingClient.getNumGpu(),
+            chatNumPredict: config.ollamaChatNumPredict ?? ollamaClient.getChatNumPredict(),
             registeredTools: harness.toolRegistry.list().length,
             ragVectorDbConfigured: Boolean(config.ragVectorDatabaseUrl),
             ragBackend: ragService.getBackendMode(),
@@ -530,6 +632,23 @@ export function createMcpCopilotServer(
 
         const copilotFeedback = opsMetrics.getFeedbackSummary();
         const persistenceBackend = ragService.getBackendMode();
+        const ragSummary =
+          persistenceBackend !== 'in-memory'
+            ? await ragService.getCorpusSummary().catch(() => null)
+            : null;
+        const activeRagDocuments = ragSummary?.activeDocuments ?? 0;
+        const atomicRuleCards =
+          persistenceBackend !== 'in-memory'
+            ? await ragService
+                .listDocuments({ includeInactive: false })
+                .then((docs) =>
+                  docs
+                    .filter((d) => d.id.startsWith('RULE_'))
+                    .map((d) => d.id)
+                    .sort(),
+                )
+                .catch(() => [])
+            : [...ragService.getAllPolicyRuleCardIds()].sort();
 
         const checks: DependencyCheck[] = [
           {
@@ -597,6 +716,7 @@ export function createMcpCopilotServer(
         }
 
         const fallbackMode = !ollamaHealth.reachable;
+        const llmLoadStatus = orchestrator.getOmnichannelLoadStatus();
         const readiness = buildReadinessPayload(config.serviceName, checks, {
           port: config.port,
           startedAtMs: reqStartedAt,
@@ -614,7 +734,14 @@ export function createMcpCopilotServer(
             embedDim: config.ollamaEmbedDim,
             loadedModels: ollamaHealth.models,
             fallbackMode,
+            activeOllamaStreams: llmLoadStatus.activeOllamaStreams,
+            maxRecommendedConcurrentStreams:
+              llmLoadStatus.maxRecommendedConcurrentStreams,
+            backpressureRecommended: llmLoadStatus.backpressureRecommended,
+            localZeroCostMode: llmLoadStatus.localZeroCostMode,
             persistenceBackend,
+            ragDocumentsCount: activeRagDocuments,
+            atomicRuleCards,
             copilotFeedback,
           },
         });
@@ -632,8 +759,15 @@ export function createMcpCopilotServer(
             embedDim: config.ollamaEmbedDim,
             loadedModels: ollamaHealth.models,
             fallbackMode,
+            activeOllamaStreams: llmLoadStatus.activeOllamaStreams,
+            maxRecommendedConcurrentStreams:
+              llmLoadStatus.maxRecommendedConcurrentStreams,
+            backpressureRecommended: llmLoadStatus.backpressureRecommended,
+            localZeroCostMode: llmLoadStatus.localZeroCostMode,
             transactionalDbConnections: 0,
             ragStoreReady,
+            ragDocumentsCount: activeRagDocuments,
+            atomicRuleCards,
             bffReachable,
             persistenceBackend,
             copilotFeedback,
@@ -646,9 +780,11 @@ export function createMcpCopilotServer(
 
       // =======================================================================
       // Global Zero-Trust Internal Secret Lock for ALL non-probe routes on :4010
-      // Only GET /health and GET /ready remain open without x-internal-secret.
+      // Only GET /health and GET /ready remain open without x-internal-secret / x-internal-service-secret.
       // =======================================================================
-      const providedInternalSecret = getSingleHeader(req, 'x-internal-secret');
+      const providedInternalSecret =
+        getSingleHeader(req, 'x-internal-service-secret') ??
+        getSingleHeader(req, 'x-internal-secret');
       if (!providedInternalSecret) {
         sendJson(
           res,
@@ -682,12 +818,195 @@ export function createMcpCopilotServer(
       }
 
       // =======================================================================
+      // Global Cryptographic Bearer JWT Verification (SEC-AI-01)
+      // Verifies RS256 JWTs against AUTH_SERVICE_URL JWKS when configured and
+      // hard-rejects unsigned/forged/non-RS256 JWTs claiming privileged roles.
+      // =======================================================================
+      const rawAuthHeader = getSingleHeader(req, 'authorization');
+      if (rawAuthHeader && /^Bearer\s+/i.test(rawAuthHeader)) {
+        try {
+          assertNoSuperuserToken(rawAuthHeader);
+        } catch (err) {
+          opsMetrics.recordRbacDenial();
+          sendJson(
+            res,
+            403,
+            createApiErrorResponse(
+              ErrorCode.FORBIDDEN,
+              err instanceof SuperuserTokenRejectedError
+                ? err.message
+                : 'Superuser/bypass token rejected.',
+              undefined,
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return;
+        }
+
+        const inspected = inspectRawJwtStructure(rawAuthHeader);
+        if (inspected.isThreePartJwt) {
+          if (
+            !inspected.header ||
+            inspected.header.alg !== 'RS256' ||
+            !inspected.signatureSegment.trim() ||
+            !inspected.payload
+          ) {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              401,
+              createApiErrorResponse(
+                ErrorCode.UNAUTHORIZED,
+                'Invalid or unsigned Bearer JWT rejected (only RS256 signed JWTs are accepted).',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+
+          if (jwtVerifier.isConfigured()) {
+            const verified = await jwtVerifier.verifyBearerJwt(rawAuthHeader, correlationId);
+            if (!verified.valid || !verified.payload) {
+              opsMetrics.recordRbacDenial();
+              sendJson(
+                res,
+                401,
+                createApiErrorResponse(
+                  ErrorCode.UNAUTHORIZED,
+                  `Bearer JWT cryptographic verification failed (${verified.reason ?? 'INVALID_TOKEN'}).`,
+                  undefined,
+                  { correlationId, service: config.serviceName },
+                ),
+                correlationId,
+                traceparent,
+              );
+              return;
+            }
+            verifiedJwtPayloads.set(req, verified.payload);
+          } else {
+            if (isProdRuntime || !isTestProcess) {
+              opsMetrics.recordRbacDenial();
+              sendJson(
+                res,
+                401,
+                createApiErrorResponse(
+                  ErrorCode.UNAUTHORIZED,
+                  'Bearer JWT verification failed: AUTH_SERVICE_URL JWKS is required.',
+                  undefined,
+                  { correlationId, service: config.serviceName },
+                ),
+                correlationId,
+                traceparent,
+              );
+              return;
+            }
+
+            const allowUnsignedTestPrivileged = config.allowUnsignedTestJwt === true;
+            if (inspected.claimsPrivilegedRole && !allowUnsignedTestPrivileged) {
+              opsMetrics.recordRbacDenial();
+              sendJson(
+                res,
+                401,
+                createApiErrorResponse(
+                  ErrorCode.UNAUTHORIZED,
+                  'Unsigned or forged Bearer JWT cannot elevate privileged roles without JWKS verification.',
+                  undefined,
+                  { correlationId, service: config.serviceName },
+                ),
+                correlationId,
+                traceparent,
+              );
+              return;
+            }
+
+            verifiedJwtPayloads.set(req, inspected.payload);
+          }
+        } else if (isProdRuntime || jwtVerifier.isConfigured()) {
+          opsMetrics.recordRbacDenial();
+          sendJson(
+            res,
+            401,
+            createApiErrorResponse(
+              ErrorCode.UNAUTHORIZED,
+              'Malformed Bearer authorization token (expected RS256 JWT).',
+              undefined,
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return;
+        }
+      }
+
+      // =======================================================================
       // GET /v1/copilot/ops/metrics & GET /ops/metrics (Persistent AI Ops Telemetry + Feedback)
       // =======================================================================
       if (
         method === 'GET' &&
         (pathname === '/v1/copilot/ops/metrics' || pathname === '/ops/metrics')
       ) {
+        const hasExplicitActorIdentity = Boolean(
+          rawAuthHeader ||
+            getSingleHeader(req, 'x-caller-roles') ||
+            getSingleHeader(req, 'x-actor-roles') ||
+            getSingleHeader(req, 'x-user-roles') ||
+            getSingleHeader(req, 'x-actor-id') ||
+            getSingleHeader(req, 'x-caller-user-id') ||
+            getSingleHeader(req, 'x-user-id') ||
+            getSingleHeader(req, 'x-guest-session-id'),
+        );
+        if (hasExplicitActorIdentity) {
+          const metricsCaller = extractVerifiedCallerFromRequest(
+            req,
+            undefined,
+            correlationId,
+            traceparent,
+          );
+          const jwtPayload = verifiedJwtPayloads.get(req) ?? null;
+          if (!metricsCaller.roles.some((r) => ADMIN_PORTAL_ROLES.includes(r))) {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              403,
+              createApiErrorResponse(
+                ErrorCode.FORBIDDEN,
+                'Chỉ quản trị viên được phép truy cập chỉ số vận hành AI Copilot.',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+          if (
+            isMfaRequiredForRoles(metricsCaller.roles) &&
+            (metricsCaller.bearerToken
+              ? jwtPayload?.mfaVerified !== true
+              : getSingleHeader(req, 'x-mfa-verified') === 'false')
+          ) {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              403,
+              createApiErrorResponse(
+                ErrorCode.MFA_REQUIRED,
+                'Tài khoản quản trị yêu cầu xác thực 2FA trước khi xem chỉ số vận hành AI.',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+        }
         await ensureHydrated();
         const feedbackSummary = opsMetrics.getFeedbackSummary();
         const snapshot = opsMetrics.snapshot(telemetry, {
@@ -756,7 +1075,7 @@ export function createMcpCopilotServer(
           return;
         }
 
-        const caller = extractCallerFromRequest(
+        const caller = extractVerifiedCallerFromRequest(
           req,
           undefined,
           correlationId,
@@ -870,15 +1189,17 @@ export function createMcpCopilotServer(
           req,
           config.internalServiceSecret,
         );
-        const caller = extractCallerFromRequest(
+        const caller = extractVerifiedCallerFromRequest(
           req,
           undefined,
           correlationId,
           traceparent,
         );
+        const exportJwtPayload = verifiedJwtPayloads.get(req) ?? null;
         const isAdminJwt =
           Boolean(caller.bearerToken) &&
-          caller.roles.some((r) => ADMIN_PORTAL_ROLES.includes(r));
+          caller.roles.some((r) => ADMIN_PORTAL_ROLES.includes(r)) &&
+          (!isMfaRequiredForRoles(caller.roles) || exportJwtPayload?.mfaVerified === true);
 
         if (!internalSecretValid && !isAdminJwt) {
           sendJson(
@@ -961,7 +1282,9 @@ export function createMcpCopilotServer(
       // Strictly connects ONLY to rag_vector_db (transactionalDbConnections === 0)
       // =======================================================================
       if (pathname === '/internal/rag' || pathname.startsWith('/internal/rag/')) {
-        const providedSecret = getSingleHeader(req, 'x-internal-secret');
+        const providedSecret =
+          getSingleHeader(req, 'x-internal-service-secret') ??
+          getSingleHeader(req, 'x-internal-secret');
         if (!providedSecret) {
           sendJson(
             res,
@@ -1213,6 +1536,7 @@ export function createMcpCopilotServer(
             {
               domain: parsedTest.data.domain,
               category: parsedTest.data.category,
+              channelScope: parsedTest.data.channelScope,
               limit: parsedTest.data.limit,
             },
           );
@@ -1451,12 +1775,20 @@ export function createMcpCopilotServer(
         ragService,
         opsMetrics,
         chatSessionService,
+        omnichannelIdentityService,
+        fraudRingAndDossierService,
+        chatLifecycleScheduler,
+        bffClient,
+        adminBiHitlService,
+        orchestrator,
+        logger,
         ensureHydrated,
         hasValidInternalSecret,
         getSingleHeader,
         readJsonBody,
         sendJson,
-        extractCallerFromRequest,
+        extractCallerFromRequest: extractVerifiedCallerFromRequest,
+        getVerifiedJwtPayload: (incomingReq) => verifiedJwtPayloads.get(incomingReq) ?? null,
       });
       if (handledStage9a) {
         return;
@@ -1518,7 +1850,7 @@ export function createMcpCopilotServer(
           return;
         }
 
-        const rawCaller = extractCallerFromRequest(
+        const rawCaller = extractVerifiedCallerFromRequest(
           req,
           undefined,
           correlationId,
@@ -1630,7 +1962,7 @@ export function createMcpCopilotServer(
             return;
           }
 
-          const jwtPayload = decodeJwtPayload(rawCaller.bearerToken);
+          const jwtPayload = verifiedJwtPayloads.get(req) ?? null;
           const jwtRoles = extractRolesFromJwt(jwtPayload);
           const effectiveAdminRoles = jwtRoles.length > 0 ? jwtRoles : rawCaller.roles;
           const isAdminRole = effectiveAdminRoles.some((r) =>
@@ -1638,7 +1970,11 @@ export function createMcpCopilotServer(
           );
           if (
             !isAdminRole ||
-            !hasPermission(effectiveAdminRoles, Permission.COPILOT_ACCESS)
+            !hasEffectiveCallerPermission(
+              effectiveAdminRoles,
+              rawCaller.permissions,
+              Permission.COPILOT_ACCESS,
+            )
           ) {
             opsMetrics.recordRbacDenial();
             sendJson(
@@ -1656,6 +1992,23 @@ export function createMcpCopilotServer(
             return;
           }
 
+          if (isMfaRequiredForRoles(effectiveAdminRoles) && jwtPayload?.mfaVerified !== true) {
+            opsMetrics.recordRbacDenial();
+            sendJson(
+              res,
+              403,
+              createApiErrorResponse(
+                ErrorCode.MFA_REQUIRED,
+                'Tài khoản quản trị yêu cầu xác thực 2 lớp (2FA) trước khi truy cập Admin MCP Copilot.',
+                undefined,
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return;
+          }
+
           effectiveCaller = {
             ...rawCaller,
             roles: effectiveAdminRoles,
@@ -1663,6 +2016,55 @@ export function createMcpCopilotServer(
         }
 
         await ensureHydrated();
+        const isStorefrontPortal = parsed.data.portal === 'STOREFRONT';
+        const isStorefrontGuest = isStorefrontPortal && !effectiveCaller.bearerToken;
+        const legacyChannel = isStorefrontPortal
+          ? ChatChannel.STOREFRONT
+          : ChatChannel.ADMIN_MCP;
+        const legacyGuestSessionId = isStorefrontPortal
+          ? isStorefrontGuest
+            ? effectiveCaller.userId
+            : (getSingleHeader(req, 'x-guest-session-id') ?? parsed.data.guestSessionId)
+          : undefined;
+        const legacyOwnerUserId = isStorefrontGuest ? null : effectiveCaller.userId;
+        const legacyIsSuperAdmin =
+          legacyChannel === ChatChannel.ADMIN_MCP &&
+          effectiveCaller.roles.includes(Role.SUPER_ADMIN);
+
+        if (parsed.data.sessionId && ragService.getBackendMode() !== 'in-memory') {
+          try {
+            await chatSessionService.assertExistingSessionOwnership(
+              parsed.data.sessionId,
+              {
+                channel: legacyChannel,
+                userId: legacyOwnerUserId,
+                guestSessionId: legacyGuestSessionId ?? null,
+                supplierId: effectiveCaller.supplierId ?? null,
+                isSuperAdmin: legacyIsSuperAdmin,
+                requireOwner: true,
+              },
+            );
+          } catch (ownerErr) {
+            if (ownerErr instanceof ChatSessionError) {
+              opsMetrics.recordRbacDenial();
+              sendJson(
+                res,
+                ownerErr.statusCode,
+                createApiErrorResponse(
+                  ownerErr.code as ErrorCode,
+                  ownerErr.message,
+                  ownerErr.details,
+                  { correlationId, service: config.serviceName },
+                ),
+                correlationId,
+                traceparent,
+              );
+              return;
+            }
+            throw ownerErr;
+          }
+        }
+
         let hydratedHistory = parsed.data.history;
         if (
           (!hydratedHistory || hydratedHistory.length === 0) &&
@@ -1674,9 +2076,13 @@ export function createMcpCopilotServer(
             .catch(() => undefined);
         }
 
+        const headerGuestOrderToken = getSingleHeader(req, 'x-guest-order-token');
+        const headerVerifiedOrderCode = getSingleHeader(req, 'x-verified-order-code');
         const chatResult = await orchestrator.handleChat(
           {
             ...parsed.data,
+            ...(headerGuestOrderToken ? { guestOrderToken: headerGuestOrderToken } : {}),
+            ...(headerVerifiedOrderCode ? { verifiedOrderCode: headerVerifiedOrderCode } : {}),
             ...(hydratedHistory && hydratedHistory.length > 0
               ? { history: hydratedHistory }
               : {}),
@@ -1699,12 +2105,19 @@ export function createMcpCopilotServer(
             fallbackUsed: !ollamaClient.isLiveAvailable(),
           });
 
+          const safeChatErrMsg = isRawSqlOrPgliteInternalError(chatResult.message)
+            ? SAFE_CHATBOT_DB_RECOVERY_MESSAGE_VI
+            : chatResult.message;
+          const safeChatStatus = isRawSqlOrPgliteInternalError(chatResult.message)
+            ? 503
+            : chatResult.statusCode;
+
           sendJson(
             res,
-            chatResult.statusCode,
+            safeChatStatus,
             createApiErrorResponse(
               chatResult.code,
-              chatResult.message,
+              safeChatErrMsg,
               chatResult.details,
               { correlationId, service: config.serviceName },
             ),
@@ -1737,22 +2150,17 @@ export function createMcpCopilotServer(
         if (ragService.getBackendMode() !== 'in-memory') {
           await chatSessionService.persistLegacyChatTurn({
             sessionId: chatResult.data.sessionId,
-            channel:
-              parsed.data.portal === 'STOREFRONT'
-                ? ChatChannel.STOREFRONT
-                : ChatChannel.ADMIN_MCP,
+            channel: legacyChannel,
             userId: effectiveCaller.userId,
-            guestSessionId:
-              parsed.data.portal === 'STOREFRONT' && !effectiveCaller.bearerToken
-                ? effectiveCaller.userId
-                : parsed.data.guestSessionId,
-            actorRole:
-              parsed.data.portal === 'STOREFRONT'
-                ? effectiveCaller.bearerToken
-                  ? Role.CUSTOMER
-                  : 'GUEST_CUSTOMER'
-                : effectiveCaller.roles.join(','),
+            ownerUserId: legacyOwnerUserId,
+            guestSessionId: legacyGuestSessionId,
+            actorRole: isStorefrontPortal
+              ? effectiveCaller.bearerToken
+                ? Role.CUSTOMER
+                : 'GUEST_CUSTOMER'
+              : effectiveCaller.roles.join(','),
             supplierId: effectiveCaller.supplierId,
+            isSuperAdmin: legacyIsSuperAdmin,
             userMessageRaw: parsed.data.message,
             aiResponse: chatResult.data,
           });
@@ -1827,7 +2235,7 @@ export function createMcpCopilotServer(
           return;
         }
 
-        const rawCaller = extractCallerFromRequest(
+        const rawCaller = extractVerifiedCallerFromRequest(
           req,
           undefined,
           correlationId,
@@ -1877,10 +2285,28 @@ export function createMcpCopilotServer(
           }
         }
 
-        const jwtPayload = rawCaller.bearerToken
-          ? decodeJwtPayload(rawCaller.bearerToken)
-          : null;
+        const jwtPayload = verifiedJwtPayloads.get(req) ?? null;
         const jwtRoles = extractRolesFromJwt(jwtPayload);
+        if (
+          rawCaller.bearerToken &&
+          isMfaRequiredForRoles(jwtRoles) &&
+          jwtPayload?.mfaVerified !== true
+        ) {
+          opsMetrics.recordRbacDenial();
+          sendJson(
+            res,
+            403,
+            createApiErrorResponse(
+              ErrorCode.MFA_REQUIRED,
+              'Tài khoản quản trị yêu cầu xác thực 2 lớp (2FA) trước khi gọi /mcp/invoke.',
+              undefined,
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return;
+        }
         const caller: CallerAuthContext = rawCaller.bearerToken
           ? {
               ...rawCaller,
@@ -1961,21 +2387,30 @@ export function createMcpCopilotServer(
         traceparent,
       );
     } catch (error) {
+      const sanitizedErr = sanitizeDbErrorForHttp(error);
+      if (sanitizedErr.isCorruption) {
+        void ragService
+          .verifyAndHealChatbotTables({ triggerError: error })
+          .catch(() => undefined);
+      }
       logger.error(
         {
           correlationId,
           traceparent,
           pathname,
           err: error instanceof Error ? error.message : String(error),
+          sanitizedDbError: sanitizedErr.isInternalDbError,
         },
         'Unhandled error in mcp-copilot HTTP handler',
       );
       sendJson(
         res,
-        500,
+        sanitizedErr.statusCode,
         createApiErrorResponse(
-          ErrorCode.INTERNAL_ERROR,
-          error instanceof Error ? error.message : 'Internal server error',
+          sanitizedErr.isInternalDbError
+            ? ErrorCode.DEPENDENCY_UNAVAILABLE
+            : ErrorCode.INTERNAL_ERROR,
+          sanitizedErr.safeMessage,
           undefined,
           { correlationId, service: config.serviceName },
         ),
@@ -1985,9 +2420,45 @@ export function createMcpCopilotServer(
     }
   });
 
-  const close = async (): Promise<void> => {
+  server.once('close', () => {
+    isClosing = true;
+    chatLifecycleScheduler.stop();
     chatSessionService.stopRetentionScheduler();
+    redisCache.close();
+  });
+
+  const close = async (): Promise<void> => {
+    isClosing = true;
+    chatLifecycleScheduler.stop();
+    chatSessionService.stopRetentionScheduler();
+    redisCache.close();
     await ragService.close();
+  };
+
+  /**
+   * Non-blocking Local AI pre-warm: loads the fast chat model into Ollama memory (1-token request,
+   * keep_alive) and primes the CPU-only embedder so the first customer message skips cold-load.
+   * Fail-soft: never throws.
+   */
+  const prewarmLocalModels = async (): Promise<PrewarmLocalModelsResult> => {
+    const startedAt = Date.now();
+    if (config.ollamaOfflineMode || !ollamaClient.isLiveAvailable()) {
+      return {
+        skipped: true,
+        chat: null,
+        embed: null,
+        latencyMs: 0,
+      };
+    }
+    await ollamaClient.listModels().catch(() => []);
+    const [chat, embed] = await Promise.all([
+      ollamaClient.warmUpModel(ollamaClient.getChatModel()).catch(() => null),
+      embeddingClient
+        .embed('TryVibe Atelier warm-up')
+        .then((r) => ({ warmed: !r.usedFallback, model: r.model, latencyMs: r.latencyMs }))
+        .catch(() => null),
+    ]);
+    return { skipped: false, chat, embed, latencyMs: Date.now() - startedAt };
   };
 
   return {
@@ -1995,9 +2466,16 @@ export function createMcpCopilotServer(
     harness,
     config,
     ragService,
+    redisCache,
     executors,
+    adminBiHitlService,
     orchestrator,
     chatSessionService,
+    omnichannelIdentityService,
+    fraudRingAndDossierService,
+    chatLifecycleScheduler,
+    ensureHydrated,
     close,
+    prewarmLocalModels,
   };
 }

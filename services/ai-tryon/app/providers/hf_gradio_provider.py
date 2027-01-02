@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
 import logging
 import os
 import shutil
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +15,6 @@ from app.config import (
     DEFAULT_TRYON_TMP_DIR,
     bootstrap_d_drive_environment,
 )
-from app.preprocessing.normalizer import normalize_user_portrait_3x4
 from app.providers.base import (
     GENERATIVE_VTON_BADGE,
     BaseVtonProvider,
@@ -26,8 +23,7 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
+    normalize_person_png,
 )
 from app.providers.circuit_breaker import ProviderCircuitBreaker, is_quota_or_fatal_error
 from app.providers.photometric_inpaint_provider import (
@@ -69,13 +65,6 @@ CATVTON_CATEGORY_MAP: dict[ClothType, str] = {
     "lower": "lower",
     "overall": "overall",
 }
-
-
-def _normalize_person_png(person_bytes: bytes) -> bytes:
-    canvas = normalize_user_portrait_3x4(person_bytes, target_size=(CANVAS_W, CANVAS_H))
-    out = io.BytesIO()
-    canvas.convert("RGB").save(out, format="PNG")
-    return out.getvalue()
 
 
 def _extract_result_path(result: Any) -> str | None:
@@ -232,6 +221,7 @@ class HuggingFaceZeroGpuVtonProvider(BaseVtonProvider):
     """
 
     name: str = "hf_gradio"
+    legacy_preview_prefix: str = "hf"
     provider_type: VTONProviderType = "HF_GRADIO_VTON"
     capabilities: ProviderCapabilities = ProviderCapabilities(
         name="hf_gradio",
@@ -305,7 +295,7 @@ class HuggingFaceZeroGpuVtonProvider(BaseVtonProvider):
 
         try:
             dl_dir.mkdir(parents=True, exist_ok=True)
-            person_png = await asyncio.to_thread(_normalize_person_png, person_bytes)
+            person_png = await asyncio.to_thread(normalize_person_png, person_bytes)
             garment_png, clean_collar = await asyncio.to_thread(
                 composite_garment_studio_white,
                 garment_bytes,
@@ -411,23 +401,6 @@ class HuggingFaceZeroGpuVtonProvider(BaseVtonProvider):
             width=CANVAS_W,
             height=CANVAS_H,
             notes=f"Generated via HuggingFace ZeroGPU Space {used_space}.",
-        )
-
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
-        return VTONResult(
-            job_id=f"hf_preview_{request.garment_sku_id}",
-            provider=self.name,
-            status="COMPLETED",
-            result_bucket=self.private_bucket,
-            result_object_key=f"previews/{request.user_id}/hf_preview.webp",
-            preview_url=f"minio://{self.private_bucket}/previews/{request.user_id}/hf_preview.webp",
-            aspect_ratio=request.aspect_ratio,
-            latency_ms=0,
-            created_at=now,
-            expires_at=expires_at,
-            notes="HuggingFaceZeroGpuVtonProvider active.",
         )
 
     async def health_check(self) -> bool:

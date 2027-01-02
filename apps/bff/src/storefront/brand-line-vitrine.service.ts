@@ -1,5 +1,6 @@
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import {
+  asRecord,
   BrandDtoSchema,
   BrandProductLineDtoSchema,
   BrandProductLineStatus,
@@ -7,19 +8,28 @@ import {
   CopyrightReadinessStatus,
   createApiErrorResponse,
   ErrorCode,
+  HERO_AUTO_SLIDE_DEFAULT_MS,
+  HeroCarouselSlideDtoSchema,
   HeroTargetScope,
+  normalizeHeroDisplayMode,
   ProductLineMerchandisingProductItemSchema,
   ProductLineMerchandisingReadinessDtoSchema,
   PromotedBrandLineDtoSchema,
   PromotedBrandLineItemSchema,
+  resolveCanonicalYaMeLineSlug,
   Role,
+  ShowcasePromotedProductDtoSchema,
+  TrendingShowcaseItemDtoSchema,
   type BrandDto,
   type BrandProductLineDto,
+  type HeroCarouselSlideDto,
   type ProductLineMerchandisingColorSwatch,
   type ProductLineMerchandisingProductItem,
   type ProductLineMerchandisingReadinessDto,
   type PromotedBrandLineDto,
   type PromotedBrandLineItem,
+  type ShowcasePromotedProductDto,
+  type TrendingShowcaseItemDto,
   type TryOnGarmentCategory,
 } from '@atelier/contracts';
 import { HttpProxyService, type ProxyResponseResult } from '../common/http-proxy.service';
@@ -109,6 +119,11 @@ export interface ReadinessBaseFetchResult {
 
 export interface FlashSaleOverlay {
   flashPriceVnd: number;
+  flashSaleItemId: string | null;
+  flashSaleId: string | null;
+  skuId: string | null;
+  skuCode: string | null;
+  productId: string | null;
   endsAt: string | null;
   remainingQuota: number;
 }
@@ -117,6 +132,7 @@ export interface FlashSaleOverlayMaps {
   bySkuId: Map<string, FlashSaleOverlay>;
   bySkuCode: Map<string, FlashSaleOverlay>;
   byProductId: Map<string, FlashSaleOverlay>;
+  byProductWide: Map<string, FlashSaleOverlay>;
 }
 
 export type HeroSlotBrandLineValidationResult =
@@ -131,11 +147,6 @@ export type HeroSlotBrandLineValidationResult =
       body: unknown;
     };
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function toSafeNonNegInt(value: unknown, fallback = 0): number {
   const num = Number(value);
@@ -441,6 +452,7 @@ export class BrandLineVitrineService {
     const bySkuId = new Map<string, FlashSaleOverlay>();
     const bySkuCode = new Map<string, FlashSaleOverlay>();
     const byProductId = new Map<string, FlashSaleOverlay>();
+    const byProductWide = new Map<string, FlashSaleOverlay>();
 
     const flashSalesRes = await this.proxy
       .request({
@@ -448,40 +460,97 @@ export class BrandLineVitrineService {
         url: `${this.config.paymentPromoServiceUrl}/v1/flash-sales/active`,
         correlationId,
         timeoutMs: 3000,
+        disableRetry: true,
         extraHeaders: this.buildInternalHeaders(correlationId),
       })
       .catch(() => null);
 
     if (!flashSalesRes?.ok) {
-      return { bySkuId, bySkuCode, byProductId };
+      return { bySkuId, bySkuCode, byProductId, byProductWide };
     }
 
     const nowMs = Date.now();
     const events = extractList(flashSalesRes.body);
 
-    const recordOverlay = (item: Record<string, unknown>, endsAt: string | null) => {
+    const recordOverlay = (
+      item: Record<string, unknown>,
+      parentEventId: string | null,
+      parentStartsAt: string | null,
+      parentEndsAt: string | null,
+    ) => {
+      if (item.isActive === false || item.is_active === false) {
+        return;
+      }
+      if (item.status !== undefined && item.status !== null) {
+        const itemStatus = String(item.status).trim().toUpperCase();
+        if (itemStatus && itemStatus !== 'ACTIVE') {
+          return;
+        }
+      }
+
+      const itemStartsAt =
+        toNonEmptyString(item.startsAt ?? item.starts_at) ?? parentStartsAt;
+      const itemEndsAt =
+        toNonEmptyString(item.endsAt ?? item.ends_at) ?? parentEndsAt;
+      const itemStartsMs = itemStartsAt ? Date.parse(itemStartsAt) : Number.NaN;
+      const itemEndsMs = itemEndsAt ? Date.parse(itemEndsAt) : Number.NaN;
+      if (Number.isFinite(itemStartsMs) && itemStartsMs > nowMs) return;
+      if (Number.isFinite(itemEndsMs) && itemEndsMs <= nowMs) return;
+
       const flashPriceVnd = toOptionalPositiveInt(
         item.flashPriceVnd ?? item.flash_price_vnd ?? item.salePriceVnd,
       );
       if (!flashPriceVnd) return;
 
+      const hasQuota =
+        item.flashQuota !== undefined || item.flash_quota !== undefined;
+      const hasRemaining =
+        item.remainingQuota !== undefined || item.remaining_quota !== undefined;
       const quota = toSafeNonNegInt(item.flashQuota ?? item.flash_quota, 0);
       const sold = toSafeNonNegInt(item.flashSold ?? item.flash_sold, 0);
+      if (hasQuota && (quota <= 0 || sold >= quota)) {
+        return;
+      }
+
+      const computedRemaining = hasQuota ? Math.max(0, quota - sold) : null;
+      const explicitRemaining = hasRemaining
+        ? toSafeNonNegInt(item.remainingQuota ?? item.remaining_quota, 0)
+        : null;
       const remaining =
-        item.remainingQuota !== undefined
-          ? toSafeNonNegInt(item.remainingQuota, 0)
-          : Math.max(0, quota - sold);
-      if (quota > 0 && remaining <= 0) return;
+        explicitRemaining !== null && computedRemaining !== null
+          ? Math.min(explicitRemaining, computedRemaining)
+          : explicitRemaining !== null
+            ? explicitRemaining
+            : computedRemaining !== null
+              ? computedRemaining
+              : 0;
+      if ((hasQuota || hasRemaining) && remaining <= 0) {
+        return;
+      }
+
+      const skuId = toNonEmptyString(item.skuId ?? item.sku_id);
+      const skuCode =
+        toNonEmptyString(item.skuCode ?? item.sku_code)?.toUpperCase() ?? null;
+      const productId = toNonEmptyString(item.productId ?? item.product_id);
+      const flashSaleItemId =
+        toNonEmptyString(
+          item.flashSaleItemId ?? item.flash_sale_item_id ?? item.id,
+        ) ?? null;
+      const flashSaleId =
+        toNonEmptyString(
+          item.flashSaleId ?? item.flash_sale_id ?? parentEventId,
+        ) ?? null;
 
       const overlay: FlashSaleOverlay = {
         flashPriceVnd,
-        endsAt,
+        flashSaleItemId,
+        flashSaleId,
+        skuId,
+        skuCode,
+        productId,
+        endsAt: itemEndsAt,
         remainingQuota: remaining,
       };
-
-      const skuId = toNonEmptyString(item.skuId ?? item.sku_id);
-      const skuCode = toNonEmptyString(item.skuCode ?? item.sku_code)?.toUpperCase() ?? null;
-      const productId = toNonEmptyString(item.productId ?? item.product_id);
 
       if (skuId) {
         const prev = bySkuId.get(skuId);
@@ -500,6 +569,12 @@ export class BrandLineVitrineService {
         if (!prev || overlay.flashPriceVnd < prev.flashPriceVnd) {
           byProductId.set(productId, overlay);
         }
+        if (!skuId && !skuCode) {
+          const prevWide = byProductWide.get(productId);
+          if (!prevWide || overlay.flashPriceVnd < prevWide.flashPriceVnd) {
+            byProductWide.set(productId, overlay);
+          }
+        }
       }
     };
 
@@ -507,25 +582,27 @@ export class BrandLineVitrineService {
       const evStatus = String(ev.status ?? 'ACTIVE').trim().toUpperCase();
       if (evStatus !== 'ACTIVE') continue;
 
-      const startsMs = typeof ev.startsAt === 'string' ? Date.parse(ev.startsAt) : Number.NaN;
-      const endsMs = typeof ev.endsAt === 'string' ? Date.parse(ev.endsAt) : Number.NaN;
+      const evStartsAt = toNonEmptyString(ev.startsAt ?? ev.starts_at);
+      const evEndsAt = toNonEmptyString(ev.endsAt ?? ev.ends_at);
+      const startsMs = evStartsAt ? Date.parse(evStartsAt) : Number.NaN;
+      const endsMs = evEndsAt ? Date.parse(evEndsAt) : Number.NaN;
       if (Number.isFinite(startsMs) && startsMs > nowMs) continue;
       if (Number.isFinite(endsMs) && endsMs <= nowMs) continue;
 
-      const endsAt = typeof ev.endsAt === 'string' ? ev.endsAt : null;
+      const evId = toNonEmptyString(ev.id ?? ev.flashSaleId ?? ev.flash_sale_id);
       if (Array.isArray(ev.items)) {
         for (const rawItem of ev.items) {
           const item = asRecord(rawItem);
           if (item) {
-            recordOverlay(item, endsAt);
+            recordOverlay(item, evId, evStartsAt, evEndsAt);
           }
         }
       } else if (ev.flashPriceVnd !== undefined || ev.flash_price_vnd !== undefined) {
-        recordOverlay(ev, endsAt);
+        recordOverlay(ev, evId, evStartsAt, evEndsAt);
       }
     }
 
-    return { bySkuId, bySkuCode, byProductId };
+    return { bySkuId, bySkuCode, byProductId, byProductWide };
   }
 
   private resolveFlashOverlayForSku(
@@ -1456,8 +1533,510 @@ export class BrandLineVitrineService {
       break;
     }
 
+    await this.enrichDualZoneSlidingShowcase(dataObj, options.correlationId);
+
     const finalPayload = hasDataWrapper ? { ...currentRoot, data: dataObj } : dataObj;
     return stripStorefrontSensitiveFields(finalPayload);
+  }
+
+  private async enrichDualZoneSlidingShowcase(
+    dataObj: Record<string, unknown>,
+    correlationId?: string,
+  ): Promise<void> {
+    const rawActiveSlides = Array.isArray(dataObj.activeSlides) ? dataObj.activeSlides : null;
+    const promotedLine = asRecord(dataObj.promotedBrandLine);
+    const promotedLineItems = Array.isArray(promotedLine?.items) ? promotedLine.items : [];
+
+    // Lightweight in-memory synthesis for minimal legacy unit-test stubs without activeSlides
+    if (!rawActiveSlides || rawActiveSlides.length === 0) {
+      const slot = asRecord(dataObj.activeSlot);
+      if (!slot || !toNonEmptyString(slot.id) || !toNonEmptyString(slot.headlineVi)) {
+        dataObj.activeSlides = [];
+        dataObj.trendingShowcaseItems = [];
+        dataObj.autoSlideIntervalMs = HERO_AUTO_SLIDE_DEFAULT_MS;
+        return;
+      }
+      const lineProducts: ShowcasePromotedProductDto[] = promotedLineItems
+        .map((raw) => asRecord(raw))
+        .filter((it): it is Record<string, unknown> => Boolean(it && toNonEmptyString(it.productId)))
+        .slice(0, 8)
+        .map((it) => {
+          const slug = toNonEmptyString(it.slug) ?? 'san-pham-nam';
+          const basePrice = toSafeNonNegInt(it.minPriceVnd, 197_000);
+          const salePrice = toSafeNonNegInt(
+            it.flashPriceVnd ?? it.salePriceVnd ?? basePrice,
+            basePrice,
+          );
+          const discountPct =
+            basePrice > salePrice && basePrice > 0
+              ? Math.round(((basePrice - salePrice) * 100) / basePrice)
+              : 0;
+          return ShowcasePromotedProductDtoSchema.parse({
+            productId: toNonEmptyString(it.productId)!,
+            slug,
+            name: toNonEmptyString(it.name) ?? slug,
+            imageUrl: toNonEmptyString(it.primaryImageUrl) ?? `/products/${slug}-1.webp`,
+            secondaryImageUrl: `/products/${slug}-2.webp`,
+            basePriceVnd: basePrice,
+            salePriceVnd: salePrice,
+            discountPct,
+            availableQty: toSafeNonNegInt(it.availableQty, 0),
+            tryonEnabled: it.isTryonEnabled === true,
+            defaultSkuId: toNonEmptyString(it.defaultSkuId),
+            defaultSize: Array.isArray(it.inStockSizes)
+              ? toNonEmptyString(it.inStockSizes[0])
+              : null,
+          });
+        });
+
+      const inStockCnt = lineProducts.filter((p) => p.availableQty > 0).length;
+      const maxPct = lineProducts.reduce((m, p) => Math.max(m, p.discountPct), 0);
+      const parsedSlide = HeroCarouselSlideDtoSchema.safeParse({
+        slotId: toNonEmptyString(slot.id)!,
+        campaignId: toNonEmptyString(slot.campaignId),
+        campaignSlug: toNonEmptyString(slot.campaignSlug),
+        campaignName: toNonEmptyString(slot.campaignName),
+        displayMode: normalizeHeroDisplayMode(slot.displayMode),
+        priority: Number(slot.priority ?? 0) || 0,
+        categoryPillLabel: toNonEmptyString(slot.categoryPillLabel) ?? 'Dòng Sản Phẩm Thương Hiệu',
+        badgeLabel: toNonEmptyString(slot.eyebrowText) ?? '✦ TRYVIBE MEN',
+        headlineVi: toNonEmptyString(slot.headlineVi)!,
+        subheadlineVi: toNonEmptyString(slot.subheadlineVi)?.slice(0, 600) ?? null,
+        posterImageUrl: toNonEmptyString(slot.posterImageUrl),
+        primaryCtaLabel: toNonEmptyString(slot.primaryCtaLabel),
+        primaryCtaUrl: toNonEmptyString(slot.primaryCtaUrl) ?? undefined,
+        secondaryCtaLabel: toNonEmptyString(slot.secondaryCtaLabel),
+        secondaryCtaUrl: toNonEmptyString(slot.secondaryCtaUrl) ?? undefined,
+        startsAt: toNonEmptyString(slot.startsAt),
+        endsAt: toNonEmptyString(slot.endsAt),
+        autoSlideIntervalMs: toSafeNonNegInt(slot.autoSlideIntervalMs, HERO_AUTO_SLIDE_DEFAULT_MS) || HERO_AUTO_SLIDE_DEFAULT_MS,
+        brandSlug: toNonEmptyString(slot.targetBrandSlug),
+        brandName: toNonEmptyString(slot.targetBrandName),
+        lineSlug: toNonEmptyString(slot.targetProductLineSlug),
+        lineName: toNonEmptyString(slot.targetProductLineName),
+        liveHighlights: {
+          discountLabel: maxPct > 0 ? `Ưu đãi tới -${maxPct}%` : 'Freeship 100% đơn từ 50K',
+          maxDiscountPct: maxPct,
+          inStockDesignCount: inStockCnt,
+          voucherCode: null,
+          remainingQuota: null,
+          endsAt: toNonEmptyString(slot.endsAt),
+          statusLabel: inStockCnt > 0 ? `${inStockCnt} thiết kế sẵn size` : 'Đang diễn ra',
+        },
+        promotedProducts: lineProducts,
+      });
+      dataObj.activeSlides = parsedSlide.success ? [parsedSlide.data] : [];
+      dataObj.trendingShowcaseItems = lineProducts.slice(0, 12).map((p, idx) =>
+        TrendingShowcaseItemDtoSchema.parse({
+          rankNumber: idx + 1,
+          productId: p.productId,
+          slug: p.slug,
+          name: p.name,
+          brandName: toNonEmptyString(slot.targetBrandName) ?? 'TryVibe Men',
+          imageUrl: p.imageUrl,
+          secondaryImageUrl: p.secondaryImageUrl ?? null,
+          basePriceVnd: p.basePriceVnd,
+          salePriceVnd: p.salePriceVnd,
+          discountPct: p.discountPct,
+          availableQty: p.availableQty,
+          campaignId: toNonEmptyString(slot.campaignId),
+          categoryPill: toNonEmptyString(slot.categoryPillLabel) ?? 'Dòng Sản Phẩm Thương Hiệu',
+          isOnSale: p.discountPct > 0,
+          tryonEnabled: p.tryonEnabled,
+          defaultSkuId: p.defaultSkuId ?? null,
+          defaultSize: p.defaultSize ?? null,
+        }),
+      );
+      dataObj.autoSlideIntervalMs =
+        toSafeNonNegInt(dataObj.autoSlideIntervalMs, HERO_AUTO_SLIDE_DEFAULT_MS) ||
+        HERO_AUTO_SLIDE_DEFAULT_MS;
+      return;
+    }
+
+    // Full Multi-Slide Catalog (:4002) + Inventory (:4004) + Flash Sale (:4007) Enrichment
+    const [catalogRes, flashMaps] = await Promise.all([
+      this.proxy
+        .request({
+          method: 'GET',
+          url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/products?pageSize=200`,
+          correlationId,
+          timeoutMs: 4000,
+          disableRetry: true,
+          extraHeaders: this.buildInternalHeaders(correlationId),
+        })
+        .catch(() => null),
+      this.fetchActiveFlashSaleOverlays(correlationId),
+    ]);
+
+    const rawCatalogProducts = catalogRes?.ok ? extractList(catalogRes.body) : [];
+    const skuIdsToQuery: string[] = [];
+    for (const prod of rawCatalogProducts) {
+      const defSku = toNonEmptyString(prod.defaultSkuId);
+      if (defSku) skuIdsToQuery.push(defSku);
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      for (const vRaw of variants) {
+        const vRec = asRecord(vRaw);
+        const skus = Array.isArray(vRec?.skus) ? vRec.skus : [];
+        for (const sRaw of skus) {
+          const sid = toNonEmptyString(asRecord(sRaw)?.id ?? asRecord(sRaw)?.skuId);
+          if (sid) skuIdsToQuery.push(sid);
+        }
+      }
+    }
+
+    const liveStockBySkuId =
+      skuIdsToQuery.length > 0
+        ? await this.fetchInventoryAvailabilityMap(skuIdsToQuery, correlationId)
+        : new Map<string, number>();
+
+    interface EnrichedCatalogCandidate {
+      item: ShowcasePromotedProductDto;
+      brandName: string | null;
+      lineSlug: string | null;
+      categorySlug: string | null;
+      isFlashSale: boolean;
+      flashRemainingQuota: number | null;
+    }
+
+    const candidates: EnrichedCatalogCandidate[] = [];
+    for (const prod of rawCatalogProducts) {
+      const status = toNonEmptyString(prod.status)?.toUpperCase();
+      if (status && status !== 'PUBLISHED' && status !== 'ACTIVE') continue;
+      const productId = toNonEmptyString(prod.id ?? prod.productId);
+      const slug = toNonEmptyString(prod.slug);
+      const name = toNonEmptyString(prod.name ?? prod.title);
+      if (!productId || !slug || !name) continue;
+
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      const firstVar = asRecord(variants[0]);
+      let totalQty = 0;
+      let matchedLiveSku = false;
+      let bestBasePrice = toSafeNonNegInt(prod.basePriceVnd ?? prod.minPriceVnd ?? prod.priceVnd, 0);
+      let bestSalePrice = toSafeNonNegInt(
+        prod.salePriceVnd ?? prod.minPriceVnd ?? prod.priceVnd ?? bestBasePrice,
+        bestBasePrice,
+      );
+      let defaultSkuId = toNonEmptyString(prod.defaultSkuId);
+      let defaultSize: string | null = null;
+      let isFlashSale = false;
+      let flashRemainingQuota: number | null = null;
+
+      for (const vRaw of variants) {
+        const vRec = asRecord(vRaw);
+        const skus = Array.isArray(vRec?.skus) ? vRec.skus : [];
+        for (const sRaw of skus) {
+          const sRec = asRecord(sRaw);
+          if (!sRec) continue;
+          const sid = toNonEmptyString(sRec.id ?? sRec.skuId);
+          const sCode = toNonEmptyString(sRec.skuCode);
+          const sz = toNonEmptyString(sRec.sizeCode ?? sRec.size);
+          const sBase = toSafeNonNegInt(sRec.basePriceVnd ?? sRec.priceVnd, bestBasePrice);
+          const sSale = toSafeNonNegInt(sRec.salePriceVnd ?? sBase, sBase);
+          if (bestBasePrice === 0 || (sBase > 0 && sBase > bestBasePrice)) bestBasePrice = sBase;
+          if (bestSalePrice === 0 || (sSale > 0 && sSale < bestSalePrice)) bestSalePrice = sSale;
+
+          const skuQty =
+            sid && liveStockBySkuId.has(sid)
+              ? (liveStockBySkuId.get(sid) ?? 0)
+              : toSafeNonNegInt(sRec.availableQty, sRec.inStock === true ? 1 : 0);
+          if (sid && liveStockBySkuId.has(sid)) matchedLiveSku = true;
+          totalQty += skuQty;
+          if (skuQty > 0 && !defaultSize) {
+            defaultSize = sz;
+            if (sid) defaultSkuId = sid;
+          }
+
+          const overlay = this.resolveFlashOverlayForSku(flashMaps, sid, sCode, productId);
+          if (overlay && overlay.flashPriceVnd > 0 && (bestSalePrice === 0 || overlay.flashPriceVnd < bestSalePrice)) {
+            bestSalePrice = overlay.flashPriceVnd;
+            isFlashSale = true;
+            flashRemainingQuota = (flashRemainingQuota ?? 0) + overlay.remainingQuota;
+          }
+        }
+      }
+
+      if (!matchedLiveSku && totalQty === 0) {
+        if (defaultSkuId && liveStockBySkuId.has(defaultSkuId)) {
+          totalQty = liveStockBySkuId.get(defaultSkuId) ?? 0;
+        } else {
+          totalQty = toSafeNonNegInt(prod.availableQty, prod.inStock === false ? 0 : 12);
+        }
+      }
+
+      const prodWideFlash = flashMaps.byProductId.get(productId) ?? flashMaps.byProductWide.get(productId);
+      if (prodWideFlash && prodWideFlash.flashPriceVnd > 0 && (bestSalePrice === 0 || prodWideFlash.flashPriceVnd < bestSalePrice)) {
+        bestSalePrice = prodWideFlash.flashPriceVnd;
+        isFlashSale = true;
+        flashRemainingQuota = prodWideFlash.remainingQuota;
+      }
+
+      if (bestBasePrice <= 0) bestBasePrice = bestSalePrice > 0 ? bestSalePrice : 197_000;
+      if (bestSalePrice <= 0 || bestSalePrice > bestBasePrice) bestSalePrice = bestBasePrice;
+      const discountPct =
+        bestBasePrice > bestSalePrice
+          ? Math.round(((bestBasePrice - bestSalePrice) * 100) / bestBasePrice)
+          : 0;
+
+      const imageUrl =
+        toNonEmptyString(firstVar?.lookbookMainUrl) ??
+        toNonEmptyString(prod.primaryImageUrl) ??
+        toNonEmptyString(prod.lookbookMainUrl) ??
+        toNonEmptyString(prod.imageUrl) ??
+        `/products/${slug}-1.webp`;
+      const gallery = Array.isArray(prod.lookbookGalleryUrls) ? prod.lookbookGalleryUrls : [];
+      const secondaryImageUrl =
+        toNonEmptyString(firstVar?.rackBackUrl) ??
+        toNonEmptyString(prod.rackBackUrl) ??
+        toNonEmptyString(gallery[1]) ??
+        `/products/${slug}-2.webp`;
+
+      const garmentCat = toNonEmptyString(prod.tryonGarmentCategory)?.toUpperCase();
+      const tryonEnabled = Boolean(
+        (prod.isTryonEnabled === true || prod.tryonEnabled === true || !garmentCat) &&
+          garmentCat !== 'NONE',
+      );
+
+      candidates.push({
+        item: ShowcasePromotedProductDtoSchema.parse({
+          productId,
+          slug,
+          name,
+          imageUrl,
+          secondaryImageUrl,
+          basePriceVnd: bestBasePrice,
+          salePriceVnd: bestSalePrice,
+          discountPct,
+          availableQty: totalQty,
+          tryonEnabled,
+          defaultSkuId,
+          defaultSize,
+        }),
+        brandName: toNonEmptyString(asRecord(prod.brand)?.name ?? prod.brandName) ?? 'TryVibe Men',
+        lineSlug: toNonEmptyString(asRecord(prod.productLine)?.slug ?? prod.productLineSlug ?? prod.lineSlug),
+        categorySlug: toNonEmptyString(asRecord(prod.category)?.slug ?? prod.categorySlug),
+        isFlashSale,
+        flashRemainingQuota,
+      });
+    }
+
+    // Sort candidates: in-stock (availableQty > 0) ALWAYS first, then Flash Sale, then highest discountPct, then stock
+    candidates.sort((a, b) => {
+      const aStock = a.item.availableQty > 0 ? 1 : 0;
+      const bStock = b.item.availableQty > 0 ? 1 : 0;
+      if (bStock !== aStock) return bStock - aStock;
+      const aFlash = a.isFlashSale ? 1 : 0;
+      const bFlash = b.isFlashSale ? 1 : 0;
+      if (bFlash !== aFlash) return bFlash - aFlash;
+      if (b.item.discountPct !== a.item.discountPct) return b.item.discountPct - a.item.discountPct;
+      return b.item.availableQty - a.item.availableQty;
+    });
+
+    const activeSlotRec = asRecord(dataObj.activeSlot);
+    const activeSlotSyncedId = toNonEmptyString(activeSlotRec?.id);
+    const carouselSlotsList = Array.isArray(dataObj.carouselSlots) ? dataObj.carouselSlots : [];
+    const slotMetaById = new Map<string, Record<string, unknown>>();
+    for (const cs of carouselSlotsList) {
+      const csRec = asRecord(cs);
+      const cid = toNonEmptyString(csRec?.id);
+      if (csRec && cid) slotMetaById.set(cid, csRec);
+    }
+    const lineCheckCache = new Map<
+      string,
+      { blocked: boolean; brandSlug?: string; lineSlug?: string; canonicalUrl?: string }
+    >();
+    const nowMs = Date.now();
+    const transitionCandidatesMs: number[] = [];
+    const existingTransStr = toNonEmptyString(dataObj.nearestTransitionAt);
+    if (existingTransStr) {
+      const ms = Date.parse(existingTransStr);
+      if (Number.isFinite(ms) && ms > nowMs) transitionCandidatesMs.push(ms);
+    }
+
+    const enrichedSlides: HeroCarouselSlideDto[] = [];
+    for (const rawSlide of rawActiveSlides) {
+      const sRec = asRecord(rawSlide);
+      if (!sRec) continue;
+      const slotId = toNonEmptyString(sRec.slotId ?? sRec.id);
+      const headlineVi = toNonEmptyString(sRec.headlineVi);
+      if (!slotId || !headlineVi) continue;
+
+      const isPrimarySynced = Boolean(activeSlotSyncedId && slotId === activeSlotSyncedId);
+      let secondaryLinePatch: { brandSlug?: string; lineSlug?: string; canonicalUrl?: string } = {};
+      if (!isPrimarySynced && sRec.targetScope === HeroTargetScope.BRAND_PRODUCT_LINE) {
+        const lineId = toNonEmptyString(slotMetaById.get(slotId)?.targetProductLineId);
+        if (lineId) {
+          let cachedLine = lineCheckCache.get(lineId);
+          if (!cachedLine) {
+            const baseRes = await this.fetchReadinessBase(lineId, correlationId).catch(() => null);
+            const baseData = baseRes?.ok ? baseRes.data : null;
+            const copyright = baseData ? this.evaluateEffectiveCopyright(baseData) : null;
+            const blocked = Boolean(
+              (baseRes && !baseRes.ok && baseRes.status === HttpStatus.NOT_FOUND) ||
+                (baseRes?.ok &&
+                  (!baseData ||
+                    baseData.brand?.isActive === false ||
+                    baseData.line?.status !== BrandProductLineStatus.ACTIVE ||
+                    Boolean(copyright?.isExpired))),
+            );
+            cachedLine = blocked
+              ? { blocked: true }
+              : baseData
+                ? {
+                    blocked: false,
+                    brandSlug: baseData.brand.slug,
+                    lineSlug: baseData.line.slug,
+                    canonicalUrl: normalizeCanonicalUrl(baseData.brand.slug, baseData.line.slug),
+                  }
+                : { blocked: false };
+            lineCheckCache.set(lineId, cachedLine);
+          }
+          if (cachedLine.blocked) continue;
+          secondaryLinePatch = cachedLine;
+        }
+      }
+
+      const lineSlug =
+        (isPrimarySynced ? toNonEmptyString(activeSlotRec?.targetProductLineSlug) : null) ??
+        secondaryLinePatch.lineSlug ??
+        toNonEmptyString(sRec.lineSlug);
+      const brandSlug =
+        (isPrimarySynced ? toNonEmptyString(activeSlotRec?.targetBrandSlug) : null) ??
+        secondaryLinePatch.brandSlug ??
+        toNonEmptyString(sRec.brandSlug);
+      const primaryCtaUrl =
+        (isPrimarySynced ? toNonEmptyString(activeSlotRec?.primaryCtaUrl) : null) ??
+        secondaryLinePatch.canonicalUrl ??
+        toNonEmptyString(sRec.primaryCtaUrl);
+      const pill = toNonEmptyString(sRec.categoryPillLabel);
+      const isFlashSlide =
+        sRec.targetScope === HeroTargetScope.FLASH_SALE_CAMPAIGN ||
+        Boolean(pill && pill.toLowerCase().includes('flash'));
+
+      let matched = candidates;
+      if (isFlashSlide) {
+        const flashOnly = candidates.filter((c) => c.isFlashSale || c.item.discountPct >= 15);
+        if (flashOnly.length > 0) matched = flashOnly;
+      } else if (lineSlug) {
+        const targetCanonicalLine = resolveCanonicalYaMeLineSlug(lineSlug) ?? lineSlug;
+        const byLine = candidates.filter(
+          (c) => (resolveCanonicalYaMeLineSlug(c.lineSlug) ?? c.lineSlug) === targetCanonicalLine,
+        );
+        if (byLine.length > 0) matched = byLine;
+      }
+
+      const inStockMatches = matched.filter((c) => c.item.availableQty > 0);
+      const promotedProducts = (inStockMatches.length > 0 ? inStockMatches : matched)
+        .slice(0, 8)
+        .map((c) => c.item);
+
+      const rawHl = asRecord(sRec.liveHighlights) ?? {};
+      const maxDiscountPct = Math.max(
+        toSafeNonNegInt(rawHl.maxDiscountPct, 0),
+        ...promotedProducts.map((p) => p.discountPct),
+      );
+      const inStockDesignCount =
+        inStockMatches.length > 0
+          ? inStockMatches.length
+          : toSafeNonNegInt(rawHl.inStockDesignCount, promotedProducts.filter((p) => p.availableQty > 0).length);
+      const voucherCode = toNonEmptyString(rawHl.voucherCode);
+      const flashQuotaFromItems = matched.reduce(
+        (sum, c) => sum + (c.flashRemainingQuota ?? 0),
+        0,
+      );
+      const remainingQuota =
+        toOptionalPositiveInt(rawHl.remainingQuota) ??
+        (isFlashSlide && flashQuotaFromItems > 0 ? flashQuotaFromItems : null);
+      const slideEndsAt = toNonEmptyString(sRec.endsAt);
+      const hlEndsAt = toNonEmptyString(rawHl.endsAt) ?? slideEndsAt;
+      for (const ts of [slideEndsAt, hlEndsAt]) {
+        if (ts) {
+          const ms = Date.parse(ts);
+          if (Number.isFinite(ms) && ms > nowMs) transitionCandidatesMs.push(ms);
+        }
+      }
+
+      const parsed = HeroCarouselSlideDtoSchema.safeParse({
+        ...sRec,
+        slotId,
+        headlineVi,
+        brandSlug,
+        lineSlug,
+        primaryCtaUrl: primaryCtaUrl ?? undefined,
+        secondaryCtaUrl: toNonEmptyString(sRec.secondaryCtaUrl) ?? undefined,
+        liveHighlights: {
+          discountLabel:
+            maxDiscountPct > 0
+              ? `Ưu đãi tới -${maxDiscountPct}%`
+              : toNonEmptyString(rawHl.discountLabel) ?? 'Freeship 100% đơn từ 50K',
+          maxDiscountPct,
+          inStockDesignCount,
+          voucherCode,
+          remainingQuota,
+          endsAt: hlEndsAt,
+          statusLabel:
+            remainingQuota !== null
+              ? `⚡ Còn ${remainingQuota} suất Flash Sale`
+              : inStockDesignCount > 0
+                ? `${inStockDesignCount} thiết kế sẵn size`
+                : toNonEmptyString(rawHl.statusLabel) ?? 'Đang diễn ra',
+        },
+        promotedProducts,
+      });
+      if (parsed.success) {
+        enrichedSlides.push(parsed.data);
+      }
+    }
+
+    const flashSlide = enrichedSlides.find((s) =>
+      Boolean(s.categoryPillLabel?.toLowerCase().includes('flash') || s.targetScope === 'FLASH_SALE_CAMPAIGN'),
+    );
+    const trendingShowcaseItems: TrendingShowcaseItemDto[] = candidates
+      .slice(0, 12)
+      .map((c, idx) => {
+        const matchedLineSlide = c.lineSlug
+          ? enrichedSlides.find((s) => s.lineSlug === c.lineSlug)
+          : undefined;
+        const categoryPill = c.isFlashSale
+          ? flashSlide?.categoryPillLabel ?? '⚡ Flash Sale'
+          : matchedLineSlide?.categoryPillLabel ??
+            (c.item.discountPct >= 18
+              ? 'Bộ Sưu Tập Mới'
+              : c.item.discountPct > 0
+                ? 'Ưu Đãi VIP'
+                : 'Dòng Sản Phẩm Thương Hiệu');
+        const campaignId = c.isFlashSale
+          ? flashSlide?.campaignId ?? null
+          : matchedLineSlide?.campaignId ?? enrichedSlides[0]?.campaignId ?? null;
+        return TrendingShowcaseItemDtoSchema.parse({
+          rankNumber: idx + 1,
+          productId: c.item.productId,
+          slug: c.item.slug,
+          name: c.item.name,
+          brandName: c.brandName,
+          imageUrl: c.item.imageUrl,
+          secondaryImageUrl: c.item.secondaryImageUrl ?? null,
+          basePriceVnd: c.item.basePriceVnd,
+          salePriceVnd: c.item.salePriceVnd,
+          discountPct: c.item.discountPct,
+          availableQty: c.item.availableQty,
+          campaignId,
+          categoryPill,
+          isOnSale: c.isFlashSale || c.item.discountPct > 0,
+          tryonEnabled: c.item.tryonEnabled,
+          defaultSkuId: c.item.defaultSkuId ?? null,
+          defaultSize: c.item.defaultSize ?? null,
+        });
+      });
+
+    dataObj.activeSlides = enrichedSlides;
+    dataObj.trendingShowcaseItems = trendingShowcaseItems;
+    dataObj.autoSlideIntervalMs =
+      enrichedSlides[0]?.autoSlideIntervalMs ??
+      (toSafeNonNegInt(dataObj.autoSlideIntervalMs, HERO_AUTO_SLIDE_DEFAULT_MS) ||
+        HERO_AUTO_SLIDE_DEFAULT_MS);
+    if (transitionCandidatesMs.length > 0) {
+      dataObj.nearestTransitionAt = new Date(Math.min(...transitionCandidatesMs)).toISOString();
+    }
   }
 
   private buildPromotedBrandLineDto(

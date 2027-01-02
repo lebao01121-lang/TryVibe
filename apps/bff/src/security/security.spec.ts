@@ -10,6 +10,7 @@ import {
   Portal,
   ROLE_DISPLAY_LABELS_VI,
   Role,
+  SanitizedMinioPresignedUrlSchema,
   TRYON_ZERO_TRUST_SHIELDS,
   TryOnCapabilitiesSchema,
   TryOnGarmentCategory,
@@ -37,6 +38,11 @@ import {
 import {
   DEFAULT_CSRF_ORIGINS,
   DEV_DEFAULT_INTERNAL_SERVICE_SECRET,
+  DEV_DEFAULT_OMNICHANNEL_META_APP_SECRET,
+  DEV_DEFAULT_OMNICHANNEL_META_VERIFY_TOKEN,
+  DEV_DEFAULT_OMNICHANNEL_SHOPEE_PARTNER_KEY,
+  DEV_DEFAULT_OMNICHANNEL_TIKTOK_APP_SECRET,
+  DEV_DEFAULT_OMNICHANNEL_ZALO_OA_SECRET,
   DEV_DEFAULT_RABBITMQ_PASSWORD,
   DEV_DEFAULT_REVALIDATE_SECRET,
   assertProductionBffSecrets,
@@ -67,7 +73,7 @@ import {
   createRealtimeCorsOriginValidator,
   isAuthorizedForTryOnResource,
 } from '../realtime/realtime.gateway';
-import { StorefrontBffService } from '../storefront/storefront-bff.controller';
+import { StorefrontBffController, StorefrontBffService } from '../storefront/storefront-bff.controller';
 import { StorefrontCheckoutController } from '../storefront/storefront-checkout.controller';
 import { StorefrontCommerceTryOnController } from '../storefront/storefront-commerce-tryon.controller';
 import { StorefrontStage8GrowthController } from '../storefront/storefront-stage8-growth.controller';
@@ -76,12 +82,10 @@ import { redactDlqPayload } from '../admin/admin-ops.controller';
 import { AdminBffController } from '../admin/admin-bff.controller';
 import { AdminP2Controller } from '../admin/admin-p2.controller';
 import {
-  ApiPublicWebhooksController,
   extractWebhookForwardHeaders,
   PublicWebhooksController,
 } from '../webhooks/public-webhooks.controller';
 import {
-  ApiAuthBffController,
   AuthProxyService,
   StorefrontAuthBffController,
 } from '../auth/auth-bff.controller';
@@ -156,7 +160,7 @@ function makeJwtUser(overrides: Partial<JwtAccessPayload> = {}): JwtAccessPayloa
     roles: [Role.SUPER_ADMIN],
     permissions: [],
     supplierId: null,
-    loyaltyTier: 'BRONZE',
+    loyaltyTier: 'MEMBER',
     mfaVerified: true,
     permissionVersion: 1,
     jti: 'jti-001',
@@ -579,10 +583,21 @@ describe('HttpProxyService & Storefront Sanitization', () => {
     expect(capturedHeaders?.get('x-user-id')).toBe('verified-user-1');
     expect(capturedHeaders?.get('x-actor-roles')).toBeNull();
     expect(capturedHeaders?.get('x-supplier-id')).toBeNull();
-    expect(capturedHeaders?.get('x-internal-secret')).toBeNull();
+    // Client-supplied spoofed secret is scrubbed and replaced with configured secret ONLY for trusted internal upstreams
+    expect(capturedHeaders?.get('x-internal-secret')).not.toBe('spoofed-secret');
+    expect(capturedHeaders?.get('x-internal-secret')).toBe('internal-secret');
     // Without TRUST_PROXY_CIDRS configured, spoofed X-Forwarded-For is ignored in favor of peer IP
     expect(capturedHeaders?.get('x-forwarded-for')).toBe('127.0.0.1');
     expect(capturedHeaders?.get('traceparent')).toBeTruthy();
+
+    // Untrusted / non-internal URLs must never receive x-internal-secret (client-spoofed value stays scrubbed)
+    await proxy.request<{ ok: boolean }>({
+      method: 'POST',
+      url: 'https://untrusted.example.com/v1/webhook',
+      req: fakeReq,
+      body: { ping: true },
+    });
+    expect(capturedHeaders?.get('x-internal-secret')).toBeNull();
 
     // sendProxyResponse handles JSON, string, and null
     const resMock = {
@@ -633,18 +648,43 @@ describe('HttpProxyService & Storefront Sanitization', () => {
     );
   });
 
-  it('collects raw request body chunks and enforces maxBytes limit', async () => {
+  it('collects raw request body chunks, enforces maxBytes limit, handles stream aborts, and detaches listeners', async () => {
     const okStream = new EventEmitter() as unknown as Request;
     const promise = collectRawRequestBody(okStream, 64);
     okStream.emit('data', Buffer.from('hello '));
     okStream.emit('data', 'atelier');
     okStream.emit('end');
     expect((await promise).toString('utf8')).toBe('hello atelier');
+    expect(okStream.listenerCount('data')).toBe(0);
+    expect(okStream.listenerCount('end')).toBe(0);
+    expect(okStream.listenerCount('error')).toBe(0);
+    expect(okStream.listenerCount('aborted')).toBe(0);
+    expect(okStream.listenerCount('close')).toBe(0);
 
     const tooBigStream = Object.assign(new EventEmitter(), { pause: vi.fn() }) as unknown as Request;
     const failPromise = collectRawRequestBody(tooBigStream, 4);
     tooBigStream.emit('data', Buffer.from('123456'));
-    await expect(failPromise).rejects.toThrow(/exceeds maximum limit/);
+    await expect(failPromise).rejects.toMatchObject({
+      code: 'PAYLOAD_TOO_LARGE',
+      message: expect.stringMatching(/exceeds maximum limit/),
+    });
+    expect(tooBigStream.listenerCount('data')).toBe(0);
+    expect(tooBigStream.listenerCount('aborted')).toBe(0);
+    expect(tooBigStream.listenerCount('close')).toBe(0);
+
+    const abortedStream = new EventEmitter() as unknown as Request;
+    const abortPromise = collectRawRequestBody(abortedStream, 64);
+    abortedStream.emit('aborted');
+    await expect(abortPromise).rejects.toMatchObject({ code: 'UPLOAD_STREAM_ABORTED' });
+    expect(abortedStream.listenerCount('data')).toBe(0);
+    expect(abortedStream.listenerCount('close')).toBe(0);
+
+    const closedStream = new EventEmitter() as unknown as Request;
+    const closePromise = collectRawRequestBody(closedStream, 64);
+    closedStream.emit('close');
+    await expect(closePromise).rejects.toMatchObject({ code: 'UPLOAD_STREAM_ABORTED' });
+    expect(closedStream.listenerCount('data')).toBe(0);
+    expect(closedStream.listenerCount('aborted')).toBe(0);
   });
 
   it('strips sensitive storefront cost/supplier fields and builds canonical query strings', () => {
@@ -768,10 +808,12 @@ describe('HttpProxyService & Storefront Sanitization', () => {
     } as unknown as Response;
 
     const bffWebhookCtrl = new PublicWebhooksController(config, proxy);
+    expect(Reflect.getMetadata('path', PublicWebhooksController.prototype.sepayWebhookPost)).toEqual([
+      'bff/v1/payments/sepay/webhook',
+      'api/v1/payments/sepay/webhook',
+    ]);
     await bffWebhookCtrl.sepayWebhookPost(fakeReq, resMock);
-
-    const apiWebhookCtrl = new ApiPublicWebhooksController(config, proxy);
-    await apiWebhookCtrl.sepayWebhookAliasPost(
+    await bffWebhookCtrl.sepayWebhookPost(
       { ...fakeReq, originalUrl: '/api/v1/payments/sepay/webhook', url: '/api/v1/payments/sepay/webhook' } as unknown as Request & { rawBody?: Buffer },
       resMock,
     );
@@ -791,8 +833,19 @@ describe('HttpProxyService & Storefront Sanitization', () => {
     const config = createMockBffConfig();
     const proxy = new HttpProxyService(config);
     const authProxy = new AuthProxyService(config, proxy);
-    const storefrontCtrl = new StorefrontAuthBffController(authProxy);
-    const apiCtrl = new ApiAuthBffController(authProxy);
+    const authCtrl = new StorefrontAuthBffController(authProxy);
+    expect(Reflect.getMetadata('path', StorefrontAuthBffController)).toEqual([
+      'bff/v1/auth',
+      'api/v1/auth',
+    ]);
+    expect(Reflect.getMetadata('path', StorefrontBffController.prototype.getRackCollection)).toEqual([
+      'storefront/rack-collection',
+      'rack-collection',
+    ]);
+    expect(Reflect.getMetadata('path', StorefrontBffController.prototype.getProductBySlug)).toEqual([
+      'storefront/products/:slug',
+      'products/:slug',
+    ]);
 
     const calls: Array<{ url: string; redirect?: string }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -821,7 +874,7 @@ describe('HttpProxyService & Storefront Sanitization', () => {
       headers: {},
     } as unknown as Request;
 
-    await storefrontCtrl.oauthStart('google', startReq, resMock);
+    await authCtrl.oauthStart('google', startReq, resMock);
 
     const callbackReq = {
       originalUrl: '/api/v1/auth/oauth/google/callback?code=4%2Fabc&state=xyz999',
@@ -830,7 +883,7 @@ describe('HttpProxyService & Storefront Sanitization', () => {
       headers: {},
     } as unknown as Request;
 
-    await apiCtrl.oauthCallback('google', callbackReq, resMock);
+    await authCtrl.oauthCallback('google', callbackReq, resMock);
 
     expect(calls).toHaveLength(2);
     expect(calls[0]?.url).toBe(
@@ -897,6 +950,11 @@ describe('Tri-Engine Zero-Trust VTON Contracts, Capabilities Proxy & Shield 4 (P
     expect(isSanitizedTryOnResultUrl('https://v3.fal.media/files/leak.png')).toBe(false);
     expect(isSanitizedTryOnResultUrl('https://yisol-idm-vton.hf.space/file=tmp.png')).toBe(false);
     expect(isSanitizedTryOnResultUrl('https://cdn.fashn.ai/output.jpg')).toBe(false);
+
+    const accepts = (url: string) => SanitizedMinioPresignedUrlSchema.safeParse(url).success;
+    expect(accepts('/bff/v1/tryon/jobs/job-1/image')).toBe(true);
+    expect(accepts('https://v3.fal.media/files/leak.png')).toBe(false);
+    expect(accepts('//v3.fal.media/files/leak.png')).toBe(false);
   });
 
   it('proxies GET /bff/v1/storefront/tryon/capabilities and falls back to UNCONFIGURED (never OFFLINE_LOCAL_3D) when offline', async () => {
@@ -1341,6 +1399,14 @@ describe('P1-P2 BFF Security Hardening Regression Suite', () => {
     expect(isLoadTestBypassAllowed({ nodeEnv: 'production', allowLoadTestBypass: true })).toBe(
       false,
     );
+    expect(
+      isLoadTestBypassAllowed({
+        nodeEnv: 'development',
+        appEnv: 'production',
+        allowLoadTestBypass: true,
+      }),
+    ).toBe(false);
+    expect(isLoadTestBypassAllowed({ nodeEnv: 'test', appEnv: 'production' })).toBe(false);
     expect(isLoadTestBypassAllowed({ nodeEnv: 'test' })).toBe(true);
     expect(isLoadTestBypassAllowed({ nodeEnv: 'development', allowLoadTestBypass: true })).toBe(
       true,
@@ -1898,16 +1964,40 @@ describe('P1-P2 BFF Security Hardening Regression Suite', () => {
     expect(degradedParsed.data.featuredProducts).toEqual([]);
     expect(degradedBootRes.getHeader('cache-control')).toBe('no-store');
 
-    // Home-stage preview mode detects preview_slot_id & previewSlotId
+    // Home-stage preview mode requires non-empty preview token or ADMIN_PORTAL_ROLES JWT (SEC-13)
     const growthCtrl = new StorefrontStage8GrowthController(config, proxy, mockRedis, jwtVerifier);
-    const previewRes = createResMock();
+    const anonPreviewRes = createResMock();
     await growthCtrl.getStorefrontHomeStage(
       { preview_slot_id: 'slot-draft-1' },
       { headers: {} } as unknown as AuthenticatedRequest,
-      previewRes.res,
+      anonPreviewRes.res,
     );
-    expect(previewRes.getHeader('x-cache')).toBe('BYPASS');
-    expect(previewRes.getHeader('cache-control')).toBe('no-store');
+    expect(anonPreviewRes.getHeader('x-cache')).toBe('MISS');
+    expect(anonPreviewRes.getHeader('x-cache-key')).toBe('storefront:home-stage:live');
+
+    const tokenPreviewRes = createResMock();
+    await growthCtrl.getStorefrontHomeStage(
+      {
+        preview_slot_id: 'slot-draft-1',
+        token: 'eyJjYW1wYWlnbklkIjoiMSJ9.aG1hYy12YWxpZC1zaWduYXR1cmUtdG9rZW4',
+      },
+      { headers: {} } as unknown as AuthenticatedRequest,
+      tokenPreviewRes.res,
+    );
+    expect(tokenPreviewRes.getHeader('x-cache')).toBe('BYPASS');
+    expect(tokenPreviewRes.getHeader('cache-control')).toBe('no-store');
+
+    (jwtVerifier.verifyRequestOptional as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      makeJwtUser({ roles: [Role.CATALOG_AI_OPERATOR], mfaVerified: false }),
+    );
+    const adminPreviewRes = createResMock();
+    await growthCtrl.getStorefrontHomeStage(
+      { previewSlotId: 'slot-draft-2' },
+      { headers: { authorization: 'Bearer admin-op-jwt' } } as unknown as AuthenticatedRequest,
+      adminPreviewRes.res,
+    );
+    expect(adminPreviewRes.getHeader('x-cache')).toBe('BYPASS');
+    expect(adminPreviewRes.getHeader('cache-control')).toBe('no-store');
   });
 
   it('enforces security headers, production secret/CORS fail-closed checks, Redis outage fail-closed for Admin JWT, DLQ redaction, and removes duplicate DELETE media route', async () => {
@@ -1922,7 +2012,7 @@ describe('P1-P2 BFF Security Hardening Regression Suite', () => {
     expect(hdrRes.getHeader('referrer-policy')).toBe('strict-origin-when-cross-origin');
     expect(hdrRes.getHeader('strict-transport-security')).toContain('max-age=31536000');
 
-    // 2. Production fail-closed default secrets & CORS
+    // 2. Production fail-closed default secrets & CORS (both NODE_ENV=production and APP_ENV=production)
     expect(() =>
       assertProductionBffSecrets({
         nodeEnv: 'production',
@@ -1931,7 +2021,34 @@ describe('P1-P2 BFF Security Hardening Regression Suite', () => {
         rabbitmqPassword: DEV_DEFAULT_RABBITMQ_PASSWORD,
       }),
     ).toThrow(/INTERNAL_SERVICE_SECRET.*REVALIDATE_SECRET.*RABBITMQ_PASSWORD/);
+    expect(() =>
+      assertProductionBffSecrets({
+        nodeEnv: 'development',
+        appEnv: 'production',
+        internalServiceSecret: DEV_DEFAULT_INTERNAL_SERVICE_SECRET,
+        revalidateSecret: DEV_DEFAULT_REVALIDATE_SECRET,
+        rabbitmqPassword: DEV_DEFAULT_RABBITMQ_PASSWORD,
+      }),
+    ).toThrow(/INTERNAL_SERVICE_SECRET.*REVALIDATE_SECRET.*RABBITMQ_PASSWORD/);
+    expect(() =>
+      assertProductionBffSecrets({
+        nodeEnv: 'production',
+        internalServiceSecret: 'prod-strong-internal-secret-value-2026',
+        revalidateSecret: 'prod-strong-revalidate-secret-2026',
+        rabbitmqPassword: 'prod-strong-rabbit-pass-2026',
+        omnichannelMetaAppSecret: DEV_DEFAULT_OMNICHANNEL_META_APP_SECRET,
+        omnichannelMetaVerifyToken: DEV_DEFAULT_OMNICHANNEL_META_VERIFY_TOKEN,
+        omnichannelZaloOaSecret: DEV_DEFAULT_OMNICHANNEL_ZALO_OA_SECRET,
+        omnichannelShopeePartnerKey: DEV_DEFAULT_OMNICHANNEL_SHOPEE_PARTNER_KEY,
+        omnichannelTiktokAppSecret: DEV_DEFAULT_OMNICHANNEL_TIKTOK_APP_SECRET,
+      }),
+    ).toThrow(
+      /OMNICHANNEL_META_APP_SECRET.*OMNICHANNEL_META_VERIFY_TOKEN.*OMNICHANNEL_ZALO_OA_SECRET.*OMNICHANNEL_SHOPEE_PARTNER_KEY.*OMNICHANNEL_TIKTOK_APP_SECRET/,
+    );
     expect(resolveCorsAllowedOrigins(undefined, 'production')).toEqual([]);
+    expect(
+      resolveCorsAllowedOrigins(undefined, 'development', undefined, 'production'),
+    ).toEqual([]);
     expect(resolveCorsAllowedOrigins('https://tryvibe.vn, *', 'production')).toEqual([
       'https://tryvibe.vn',
     ]);

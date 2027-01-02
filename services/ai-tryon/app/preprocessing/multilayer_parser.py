@@ -31,10 +31,10 @@ ParserBackend = Literal["segformer_onnx", "opencv_grabcut"]
 
 LAYER_LABELS_VI: dict[GarmentLayerCategory, str] = {
     "UPPER": "Áo thân trên",
-    "LOWER": "Quần / Chân váy",
-    "OVERALL": "Đầm / Váy liền",
+    "LOWER": "Quần nam",
+    "OVERALL": "Nguyên bộ nam",
     "OUTERWEAR": "Áo khoác ngoài",
-    "AO_DAI": "Áo Dài TryVibe",
+    "AO_DAI": "Áo Dáng Dài Nam",
 }
 
 _LAYER_DISPLAY_ORDER: dict[GarmentLayerCategory, int] = {
@@ -187,14 +187,16 @@ def _infer_catalog_item_category(raw_item: dict[str, Any]) -> GarmentLayerCatego
     slug = str(raw_item.get("slug") or "").lower()
     combined = f"{title} {slug}"
 
-    if explicit == "AO_DAI" or "áo dài" in combined or "ao-dai" in combined or "ao dai" in combined:
+    if explicit == "AO_DAI" or "ao-dai" in combined or "ao dai" in combined:
         return "AO_DAI"
     if explicit == "OUTERWEAR" or any(
         tok in combined for tok in ("blazer", "khoác", "khoac", "coat", "jacket", "măng tô", "mang-to", "trench", "cardigan")
     ):
         return "OUTERWEAR"
+    if explicit in ("UPPER", "TOP", "TOPS"):
+        return "UPPER"
     if explicit in ("LOWER", "BOTTOM", "BOTTOMS") or any(
-        tok in combined for tok in ("quần", "quan-", "chân váy", "chan-vay", "trouser", "pants", "skirt", "culottes")
+        tok in combined for tok in ("quần", "quan-", "chan-vay", "trouser", "pants", "skirt", "culottes", "jeans", "short")
     ):
         return "LOWER"
     if explicit in ("OVERALL", "ONE_PIECE", "DRESS") or any(

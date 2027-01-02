@@ -1,12 +1,22 @@
 import { deflateRawSync } from 'node:zlib';
-import { canReadCostPrice, type Role } from '@atelier/contracts';
+import {
+  canReadCostPrice,
+  type Permission,
+  type Role,
+} from '@atelier/contracts';
 import {
   isStage5RestrictedCostKey,
   redactBffLayer5Fields,
 } from '../common/sanitize';
 
 export type BiExportFormat = 'csv' | 'xlsx' | 'pdf';
-export type BiExportScope = 'pnl' | 'inventory_health' | 'ap_payables' | 'einvoices';
+export type BiExportScope =
+  | 'pnl'
+  | 'inventory_health'
+  | 'ap_payables'
+  | 'einvoices'
+  | 'orders'
+  | 'inventory_ledger';
 
 export interface BiExportColumnSpec {
   key: string;
@@ -45,13 +55,14 @@ const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 export function prepareRedactedExportDataset(
   dataset: BiExportDataset,
   roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
 ): {
   canReadCosts: boolean;
   columns: BiExportColumnSpec[];
   rows: Record<string, unknown>[];
   summaryPairs: Array<{ label: string; value: string }>;
 } {
-  const canReadCosts = canReadCostPrice(roles);
+  const canReadCosts = canReadCostPrice(roles, grantedPermissions);
 
   // Filter out ALL cost/WAC/COGS/Gross Profit/CM/GMROI/aging-value columns for non-cost roles
   const visibleColumns = dataset.columns.filter((col) => {
@@ -65,7 +76,11 @@ export function prepareRedactedExportDataset(
   });
 
   // Defense-in-depth: run full recursive BFF Layer-5 redaction over all rows BEFORE projection
-  const redactedRows = redactBffLayer5Fields(dataset.rows, roles);
+  const redactedRows = redactBffLayer5Fields(
+    dataset.rows,
+    roles,
+    grantedPermissions,
+  );
 
   // Project strictly to visibleColumns so zero leaked keys survive into CSV / XLSX / PDF
   const projectedRows = redactedRows.map((row) => {
@@ -108,22 +123,27 @@ function formatCellString(value: unknown): string {
   return String(value);
 }
 
-function escapeCsvCell(value: unknown): string {
-  let raw = formatCellString(value).replace(/\r?\n/g, ' ');
-  // Guard against spreadsheet formula injection while keeping numeric negative values intact
+export function escapeCsvCell(value: unknown): string {
+  let raw = formatCellString(value);
+  // Guard against spreadsheet formula injection (including leading whitespace / bare CR)
+  // while keeping numeric negative values intact.
   if (typeof value === 'string' && raw.length > 0) {
-    const first = raw[0];
+    const trimmedStart = raw.replace(/^[\s\t\r\n]+/, '');
+    const first = trimmedStart[0];
+    const hasLeadingControl = raw[0] === '\t' || raw[0] === '\r' || raw[0] === '\n';
     if (
+      hasLeadingControl ||
       first === '=' ||
       first === '+' ||
       first === '@' ||
-      first === '\t' ||
-      (first === '-' && !/^-\d+(\.\d+)?$/.test(raw))
+      first === '|' ||
+      (first === '-' && !/^-\d+(\.\d+)?$/.test(trimmedStart))
     ) {
       raw = `'${raw}`;
     }
   }
-  if (/[",]/.test(raw)) {
+  raw = raw.replace(/\r\n|\r|\n/g, ' ');
+  if (/[",\r\n]/.test(raw)) {
     return `"${raw.replace(/"/g, '""')}"`;
   }
   return raw;
@@ -165,8 +185,31 @@ function computeCrc32(buf: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function escapeXmlText(raw: string): string {
-  return raw
+function stripIllegalXml10Chars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      (code >= 0x20 && code <= 0xd7ff) ||
+      (code >= 0xe000 && code <= 0xfffd)
+    ) {
+      out += input[i];
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const low = input.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        out += `${input[i]}${input[i + 1]}`;
+        i += 1;
+      }
+    }
+  }
+  return out;
+}
+
+export function escapeXmlText(raw: string): string {
+  return stripIllegalXml10Chars(raw)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -411,7 +454,7 @@ export function renderTabularReconciliationPdf(options: {
   const lineHeight = 14;
 
   const lines: Array<{ text: string; bold?: boolean; size?: number }> = [];
-  lines.push({ text: 'TRYVIBE FASHION ATELIER - CANONICAL SQL BI RECONCILIATION REPORT', bold: true, size: 13 });
+  lines.push({ text: 'TRYVIBE FASHION STORE - CANONICAL SQL BI RECONCILIATION REPORT', bold: true, size: 13 });
   lines.push({ text: options.title, bold: true, size: 11 });
   lines.push({ text: `${options.subtitle} | Generated: ${options.generatedAtIso}`, size: 9 });
   if (options.redacted) {
@@ -561,8 +604,13 @@ export function renderBiAccountingExport(
   dataset: BiExportDataset,
   format: BiExportFormat,
   roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
 ): RenderedBiExport {
-  const prepared = prepareRedactedExportDataset(dataset, roles);
+  const prepared = prepareRedactedExportDataset(
+    dataset,
+    roles,
+    grantedPermissions,
+  );
   const nowIso = new Date().toISOString();
   const dateStamp = nowIso.slice(0, 10).replace(/-/g, '');
   const baseFilename = `${dataset.filenamePrefix}-${dateStamp}`;

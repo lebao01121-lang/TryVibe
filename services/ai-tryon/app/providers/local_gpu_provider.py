@@ -4,16 +4,15 @@ import asyncio
 import base64
 import dataclasses
 import hashlib
-import io
 import json
+import logging
+import os
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote, urlparse
 
 import httpx
 
-from app.preprocessing.normalizer import normalize_user_portrait_3x4
 from app.providers.base import (
     GENERATIVE_VTON_BADGE,
     BaseVtonProvider,
@@ -22,8 +21,9 @@ from app.providers.base import (
     TryOnGenerationRequest,
     TryOnGenerationResult,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
+    normalize_person_png,
+    normalize_quality_mode,
+    resolve_quality_mode_steps,
 )
 from app.providers.photometric_inpaint_provider import (
     CANVAS_H,
@@ -46,6 +46,47 @@ DEFAULT_WORKER_CANCEL_PATH = "/worker/cancel"
 WORKER_SECRET_HEADER = "X-TryOn-Worker-Secret"
 WORKER_JOB_ID_HEADER = "X-TryOn-Job-Id"
 
+logger = logging.getLogger("atelier.ai_tryon.local_gpu")
+
+# GPU VRAM Handoff (CatVTON <-> local Ollama chatbot on a shared 4 GB GPU)
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+VRAM_HANDOFF_MIN_FREE_MB = 2600
+VRAM_HANDOFF_PROBE_TIMEOUT_SECONDS = 1.0
+VRAM_HANDOFF_EVICT_TIMEOUT_SECONDS = 1.5
+_ALLOWED_LOOPBACK_OLLAMA_HOSTS: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "host.docker.internal", "::1"}
+)
+
+
+def validate_loopback_ollama_url(raw_url: str | None) -> str | None:
+    """Return the normalized Ollama base URL only if it targets a loopback/docker-host origin."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return None
+    try:
+        parsed = urlparse(cleaned)
+        if (parsed.scheme or "").lower() not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if host not in _ALLOWED_LOOPBACK_OLLAMA_HOSTS:
+            return None
+        _ = parsed.port
+    except (ValueError, TypeError):
+        return None
+    return cleaned
+
+
+def _coerce_non_negative_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 0 else None
+
 _WORKER_CODE_STATUS_MAP: dict[str, int] = {
     "LOCAL_VTON_TIMEOUT": 504,
     "LOCAL_VTON_WORKER_BUSY": 503,
@@ -57,6 +98,16 @@ _WORKER_CODE_STATUS_MAP: dict[str, int] = {
 }
 
 
+def _dump_json_item(obj: Any) -> Any:
+    if hasattr(obj, "model_dump") and callable(obj.model_dump):
+        return obj.model_dump(by_alias=True, exclude_none=True)
+    if hasattr(obj, "dict") and callable(obj.dict):
+        return obj.dict(by_alias=True, exclude_none=True)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    return dict(obj) if isinstance(obj, dict) else obj
+
+
 def _serialize_pose_landmarks(raw: Any) -> list[Any] | dict[str, Any] | None:
     """Cleanly convert list/dict/Pydantic-model/dataclass/JSON pose landmarks into JSON-safe data."""
     if raw is None:
@@ -66,50 +117,17 @@ def _serialize_pose_landmarks(raw: Any) -> list[Any] | dict[str, Any] | None:
         if not stripped:
             return None
         try:
-            parsed = json.loads(stripped)
+            return _serialize_pose_landmarks(json.loads(stripped))
         except Exception:
             return None
-        return _serialize_pose_landmarks(parsed)
-    if hasattr(raw, "model_dump") and callable(raw.model_dump):
-        dumped = raw.model_dump(by_alias=True, exclude_none=True)
-        return dumped if dumped else None
-    if hasattr(raw, "dict") and callable(raw.dict):
-        dumped = raw.dict(by_alias=True, exclude_none=True)
-        return dumped if dumped else None
-    if dataclasses.is_dataclass(raw) and not isinstance(raw, type):
-        dumped = dataclasses.asdict(raw)
-        return dumped if dumped else None
     if isinstance(raw, (list, tuple)):
-        out_list: list[Any] = []
-        for item in raw:
-            if item is None:
-                continue
-            if hasattr(item, "model_dump") and callable(item.model_dump):
-                out_list.append(item.model_dump(by_alias=True, exclude_none=True))
-            elif hasattr(item, "dict") and callable(item.dict):
-                out_list.append(item.dict(by_alias=True, exclude_none=True))
-            elif dataclasses.is_dataclass(item) and not isinstance(item, type):
-                out_list.append(dataclasses.asdict(item))
-            elif isinstance(item, dict):
-                out_list.append(dict(item))
-            else:
-                out_list.append(item)
-        return out_list if out_list else None
+        out_list = [_dump_json_item(item) for item in raw if item is not None]
+        return out_list or None
     if isinstance(raw, dict):
-        out_dict: dict[str, Any] = {}
-        for k, v in raw.items():
-            if v is None:
-                continue
-            if hasattr(v, "model_dump") and callable(v.model_dump):
-                out_dict[str(k)] = v.model_dump(by_alias=True, exclude_none=True)
-            elif hasattr(v, "dict") and callable(v.dict):
-                out_dict[str(k)] = v.dict(by_alias=True, exclude_none=True)
-            elif dataclasses.is_dataclass(v) and not isinstance(v, type):
-                out_dict[str(k)] = dataclasses.asdict(v)
-            else:
-                out_dict[str(k)] = v
-        return out_dict if out_dict else None
-    return None
+        out_dict = {str(k): _dump_json_item(v) for k, v in raw.items() if v is not None}
+        return out_dict or None
+    dumped = _dump_json_item(raw)
+    return dumped if isinstance(dumped, (list, dict)) and dumped else None
 
 
 _VALID_SLEEVE_HINTS: frozenset[str] = frozenset({"sleeveless", "short_sleeve", "long_sleeve"})
@@ -170,6 +188,8 @@ class LocalGpuVtonProvider(BaseVtonProvider):
     """
 
     name: str = "local_gpu"
+    legacy_preview_prefix: str = "localgpu"
+    legacy_preview_provider: str = SELF_HOSTED_PROVIDER_ID
     provider_type: VTONProviderType = "LOCAL_GPU_VTON"
     capabilities: ProviderCapabilities = ProviderCapabilities(
         name="local_gpu",
@@ -190,6 +210,9 @@ class LocalGpuVtonProvider(BaseVtonProvider):
         private_bucket: str = "atelier-private-tryon",
         purge_ttl_minutes: int = 15,
         allowed_local_endpoint: str | None = None,
+        ollama_base_url: str | None = DEFAULT_OLLAMA_BASE_URL,
+        gpu_handoff_enabled: bool | None = None,
+        gpu_handoff_min_free_mb: int = VRAM_HANDOFF_MIN_FREE_MB,
     ) -> None:
         self.endpoint_url = (endpoint_url or "").strip().rstrip("/")
         self.worker_secret = (worker_secret or "").strip()
@@ -201,6 +224,138 @@ class LocalGpuVtonProvider(BaseVtonProvider):
             if allowed_local_endpoint is not None
             else self.endpoint_url
         )
+        self.ollama_base_url = (ollama_base_url or "").strip().rstrip("/")
+        # None = auto (enabled at runtime, disabled under pytest unless explicitly forced on)
+        self.gpu_handoff_enabled = gpu_handoff_enabled
+        self.gpu_handoff_min_free_mb = max(0, int(gpu_handoff_min_free_mb))
+
+    @property
+    def gpu_handoff_active(self) -> bool:
+        if self.gpu_handoff_enabled is not None:
+            return bool(self.gpu_handoff_enabled)
+        return not os.environ.get("PYTEST_CURRENT_TEST")
+
+    @property
+    def resolved_health_url(self) -> str:
+        origin = self.resolved_origin
+        return f"{origin}/health" if origin else ""
+
+    async def _probe_worker_vram_free_mb(self) -> tuple[bool, int | None]:
+        """
+        `GET {worker_origin}/health` (timeout 1.0s). Returns `(cuda_maybe_available, vram_free_mb)`.
+        Never raises: unknown health -> `(True, None)` so the caller stays conservative.
+        """
+        health_url = self.resolved_health_url
+        if not health_url:
+            return True, None
+        try:
+            VerifiedEndpointAllowlist.validate_provider_endpoint(
+                health_url,
+                local_vton_endpoint=self.allowed_local_endpoint,
+            )
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    VRAM_HANDOFF_PROBE_TIMEOUT_SECONDS,
+                    connect=VRAM_HANDOFF_PROBE_TIMEOUT_SECONDS,
+                )
+            ) as client:
+                resp = await client.get(health_url, headers={"Accept": "application/json"})
+            if resp.status_code != 200:
+                return True, None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return True, None
+            cuda_flag = data.get("cudaAvailable")
+            cuda_maybe = not (isinstance(cuda_flag, bool) and cuda_flag is False)
+            return cuda_maybe, _coerce_non_negative_int(data.get("vramFreeMb"))
+        except Exception:
+            return True, None
+
+    async def release_ollama_gpu_vram_best_effort(self) -> dict[str, Any]:
+        """
+        GPU VRAM Handoff (fail-safe, zero-crash): `GET {ollama}/api/ps` (timeout 1.0s, loopback only)
+        and evict every model with `size_vram > 0` via `POST {ollama}/api/generate`
+        `{"model": name, "keep_alive": 0}` (timeout 1.5s). CPU-only models (`size_vram == 0`, e.g.
+        `nomic-embed-text`) are left untouched. Never raises, even if Ollama is offline.
+        """
+        report: dict[str, Any] = {"evictedModels": [], "releasedMb": 0, "ollamaReachable": False}
+        safe_base = validate_loopback_ollama_url(self.ollama_base_url)
+        if safe_base is None:
+            report["skipped"] = "ollama_url_not_loopback"
+            return report
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    VRAM_HANDOFF_PROBE_TIMEOUT_SECONDS,
+                    connect=VRAM_HANDOFF_PROBE_TIMEOUT_SECONDS,
+                )
+            ) as client:
+                ps_resp = await client.get(f"{safe_base}/api/ps")
+                if ps_resp.status_code != 200:
+                    return report
+                report["ollamaReachable"] = True
+                ps_data = ps_resp.json()
+                raw_models = ps_data.get("models") if isinstance(ps_data, dict) else None
+                if not isinstance(raw_models, list):
+                    return report
+                released_bytes = 0
+                for entry in raw_models:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = str(entry.get("name") or entry.get("model") or "").strip()
+                    size_vram = _coerce_non_negative_int(entry.get("size_vram")) or 0
+                    if not name or size_vram <= 0:
+                        continue
+                    try:
+                        evict_resp = await client.post(
+                            f"{safe_base}/api/generate",
+                            json={"model": name, "keep_alive": 0},
+                            timeout=httpx.Timeout(
+                                VRAM_HANDOFF_EVICT_TIMEOUT_SECONDS,
+                                connect=VRAM_HANDOFF_EVICT_TIMEOUT_SECONDS,
+                            ),
+                        )
+                    except Exception:
+                        continue
+                    if evict_resp.status_code < 400:
+                        report["evictedModels"].append(name)
+                        released_bytes += size_vram
+                report["releasedMb"] = int(released_bytes // (1024 * 1024))
+        except Exception:
+            return report
+        return report
+
+    async def handoff_gpu_vram_if_needed(self) -> dict[str, Any]:
+        """
+        Before CatVTON inference: if worker `/health` reports `vramFreeMb < 2600` (or unknown),
+        ask local Ollama to release GPU-resident models. 100% fail-soft; never blocks try-on.
+        """
+        result: dict[str, Any] = {"attempted": False, "evictedModels": [], "releasedMb": 0}
+        try:
+            if not self.gpu_handoff_active:
+                result["skipped"] = "disabled"
+                return result
+            cuda_maybe, free_mb = await self._probe_worker_vram_free_mb()
+            result["vramFreeMb"] = free_mb
+            if not cuda_maybe:
+                result["skipped"] = "worker_cpu_only"
+                return result
+            if free_mb is not None and free_mb >= self.gpu_handoff_min_free_mb:
+                result["skipped"] = "enough_free_vram"
+                return result
+            result["attempted"] = True
+            report = await self.release_ollama_gpu_vram_best_effort()
+            result.update(report)
+            if report.get("evictedModels"):
+                logger.info(
+                    "GPU VRAM handoff: evicted Ollama models %s (~%d MB VRAM released; worker free=%s MB).",
+                    report["evictedModels"],
+                    int(report.get("releasedMb") or 0),
+                    free_mb if free_mb is not None else "unknown",
+                )
+        except Exception:
+            logger.debug("GPU VRAM handoff skipped due to unexpected error.", exc_info=True)
+        return result
 
     @property
     def resolved_synthesize_url(self) -> str:
@@ -298,13 +453,6 @@ class LocalGpuVtonProvider(BaseVtonProvider):
             return False
 
     @staticmethod
-    def _normalize_person_png(person_bytes: bytes) -> bytes:
-        canvas = normalize_user_portrait_3x4(person_bytes, target_size=(CANVAS_W, CANVAS_H))
-        out = io.BytesIO()
-        canvas.convert("RGB").save(out, format="PNG")
-        return out.getvalue()
-
-    @staticmethod
     def _sanitize_and_fit_output(raw_img_bytes: bytes) -> bytes:
         """
         Shield 3 enforcement on worker response:
@@ -337,7 +485,9 @@ class LocalGpuVtonProvider(BaseVtonProvider):
         garment_bytes = await resolve_bytes_or_url(request.garment_bytes, request.garment_image_url)
         cloth_type = request.normalized_cloth_type
 
-        person_png = await asyncio.to_thread(self._normalize_person_png, person_bytes)
+        person_png = await asyncio.to_thread(
+            normalize_person_png, person_bytes, enhance=not request.skip_person_enhance
+        )
         garment_png, clean_collar = await asyncio.to_thread(
             composite_garment_studio_white,
             garment_bytes,
@@ -376,6 +526,14 @@ class LocalGpuVtonProvider(BaseVtonProvider):
             payload["pose_landmarks"] = serialized_pose
         if request.garment_category and str(request.garment_category).strip():
             payload["garment_category"] = str(request.garment_category).strip()
+        segformer_mask_url = (getattr(request, "segformer_mask_url", None) or "").strip()
+        if segformer_mask_url:
+            payload["segformerMaskUrl"] = segformer_mask_url
+            payload["segformer_mask_url"] = segformer_mask_url
+        garment_slot = (getattr(request, "garment_slot", None) or "").strip()
+        if garment_slot:
+            payload["garmentSlot"] = garment_slot
+            payload["garment_slot"] = garment_slot
         if request.requires_full_body_framing:
             payload["requires_full_body_framing"] = True
         serialized_hints = _serialize_vision_hints(request.vision_hints)
@@ -384,6 +542,17 @@ class LocalGpuVtonProvider(BaseVtonProvider):
         job_id = (getattr(request, "job_id", "") or "").strip()
         if job_id:
             payload["job_id"] = job_id
+        quality_mode = normalize_quality_mode(getattr(request, "quality_mode", None))
+        explicit_steps = getattr(request, "steps", None)
+        resolved_steps = (
+            int(explicit_steps)
+            if isinstance(explicit_steps, int) and explicit_steps > 0
+            else resolve_quality_mode_steps(quality_mode)
+        )
+        if quality_mode is not None:
+            payload["qualityMode"] = quality_mode
+        if resolved_steps is not None:
+            payload["steps"] = resolved_steps
         headers: dict[str, str] = {
             "Accept": "image/webp, application/json",
         }
@@ -391,6 +560,9 @@ class LocalGpuVtonProvider(BaseVtonProvider):
             headers[WORKER_JOB_ID_HEADER] = job_id
         if self.worker_secret:
             headers[WORKER_SECRET_HEADER] = self.worker_secret
+
+        # GPU VRAM Handoff: release Ollama GPU models if the 4 GB card is too full (fail-soft)
+        await self.handoff_gpu_vram_if_needed()
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(budget, connect=5.0)) as client:
@@ -728,23 +900,6 @@ class LocalGpuVtonProvider(BaseVtonProvider):
                 parsed_json.get("faceLocked", parsed_json.get("face_locked", True))
             ),
         }
-
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
-        return VTONResult(
-            job_id=f"localgpu_preview_{request.garment_sku_id}",
-            provider=SELF_HOSTED_PROVIDER_ID,
-            status="COMPLETED",
-            result_bucket=self.private_bucket,
-            result_object_key=f"previews/{request.user_id}/localgpu_preview.webp",
-            preview_url=f"minio://{self.private_bucket}/previews/{request.user_id}/localgpu_preview.webp",
-            aspect_ratio=request.aspect_ratio,
-            latency_ms=0,
-            created_at=now,
-            expires_at=expires_at,
-            notes="LocalGpuVtonProvider active (SELF_HOSTED_CATVTON_LOCAL).",
-        )
 
     async def health_check(self) -> bool:
         return bool(self.endpoint_url)

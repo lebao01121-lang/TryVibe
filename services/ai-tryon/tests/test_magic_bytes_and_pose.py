@@ -20,7 +20,6 @@ from app.preprocessing.normalizer import (
 )
 from app.providers.base import PoseTooCloseError
 from app.providers import photometric_inpaint_provider as pip_mod
-from app.providers import smart_pose_warp_provider as spw_mod
 from app.workers.consumer import TryOnQueuedTask, TryOnWorkerConsumer
 
 from tests.conftest import (
@@ -150,7 +149,7 @@ class TestMagicBytesValidation:
 
 
 # =============================================================================
-# 2. POSE_TOO_CLOSE Detection (Photometric & SmartPoseWarp)
+# 2. POSE_TOO_CLOSE Detection (Photometric)
 # =============================================================================
 
 
@@ -259,14 +258,6 @@ class TestPoseTooCloseDetection:
             assert canvas2.size == (768, 1024)
             assert pose2.source == "silhouette_cv"
             assert pose2.shoulder_dist >= 0.14 * 768
-
-    def test_smart_pose_warp_closeup_gate(self) -> None:
-        portrait_bytes = make_synthetic_portrait_bytes()
-        landmarks = {"faceBox": {"x": 0.2, "y": 0.15, "w": 0.55, "h": 0.50}}
-        with patch.object(spw_mod, "_detect_primary_face", return_value=(None, None)):
-            with pytest.raises(PoseTooCloseError) as exc_info:
-                spw_mod.detect_pose_and_validate(portrait_bytes, pose_landmarks=landmarks)
-        assert exc_info.value.details.get("reason") == "face_closeup_gate"
 
 
 # =============================================================================

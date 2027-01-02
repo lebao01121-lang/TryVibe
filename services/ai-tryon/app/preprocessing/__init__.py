@@ -1,7 +1,6 @@
 """Garment preprocessing, Magic Bytes validation, and Pillow 3:4 portrait normalization."""
 
 from app.preprocessing.normalizer import (
-    ALLOWED_UPLOAD_CONTENT_TYPES,
     ASPECT_RATIO_SPECS,
     AspectRatioPreset,
     GarmentNormalizer,
@@ -16,7 +15,6 @@ from app.preprocessing.normalizer import (
 )
 
 __all__ = [
-    "ALLOWED_UPLOAD_CONTENT_TYPES",
     "ASPECT_RATIO_SPECS",
     "AspectRatioPreset",
     "GarmentNormalizer",

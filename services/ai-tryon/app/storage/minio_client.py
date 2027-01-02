@@ -1,15 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
 from datetime import datetime
 from typing import Any
 
 import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger("atelier.ai_tryon.storage")
+
+ENCRYPTED_MAGIC = b"TVE1"
+NONCE_BYTES = 12
+
+
+def result_image_url(session_id: str) -> str:
+    """Gateway route that checks the owner, then decrypts: a storage link would only return ciphertext."""
+    return f"/bff/v1/tryon/jobs/{session_id}/image"
 
 
 class MinioStorageClient:
@@ -21,18 +33,24 @@ class MinioStorageClient:
         endpoint_url: str,
         access_key: str,
         secret_key: str,
+        encryption_secret: str,
         region: str = "us-east-1",
         private_bucket: str = "atelier-private-tryon",
+        documents_bucket: str = "atelier-documents",
         garments_bucket: str = "atelier-garments",
         public_bucket: str = "atelier-public",
+        is_production: bool = False,
     ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
         self.access_key = access_key
         self.secret_key = secret_key
         self.region = region
         self.private_bucket = private_bucket
+        self.documents_bucket = documents_bucket
         self.garments_bucket = garments_bucket
         self.public_bucket = public_bucket
+        self.is_production = is_production
+        self._cipher = AESGCM(hashlib.sha256(encryption_secret.encode("utf-8")).digest())
         self._buckets_verified = False
         self._client: Any = boto3.client(
             "s3",
@@ -89,6 +107,7 @@ class MinioStorageClient:
         try:
             for bucket in (
                 self.private_bucket,
+                self.documents_bucket,
                 self.garments_bucket,
                 self.public_bucket,
             ):
@@ -117,68 +136,34 @@ class MinioStorageClient:
     async def ensure_buckets(self) -> bool:
         return await asyncio.to_thread(self._ensure_buckets_sync)
 
-    def _presign_put_sync(
-        self,
-        bucket: str,
-        key: str,
-        content_type: str,
-        expires_in: int,
-    ) -> str:
-        return str(
-            self._client.generate_presigned_url(
-                ClientMethod="put_object",
-                Params={
-                    "Bucket": bucket,
-                    "Key": key,
-                    "ContentType": content_type,
-                },
-                ExpiresIn=expires_in,
+    def _is_encrypted_bucket(self, bucket: str) -> bool:
+        return bucket in (self.private_bucket, self.documents_bucket)
+
+    def _seal(self, bucket: str, key: str, data: bytes) -> bytes:
+        """AES-256-GCM: magic + nonce + ciphertext, tied to the object's own location."""
+        if not self._is_encrypted_bucket(bucket):
+            return data
+        nonce = os.urandom(NONCE_BYTES)
+        return ENCRYPTED_MAGIC + nonce + self._cipher.encrypt(nonce, data, f"{bucket}/{key}".encode("utf-8"))
+
+    def _open(self, bucket: str, key: str, data: bytes) -> bytes | None:
+        if not data.startswith(ENCRYPTED_MAGIC):
+            if self.is_production and self._is_encrypted_bucket(bucket):
+                logger.error(
+                    "Rejected unencrypted object %s/%s in production (missing TVE1 header).",
+                    bucket,
+                    key,
+                )
+                return None
+            return data
+        body = data[len(ENCRYPTED_MAGIC):]
+        try:
+            return self._cipher.decrypt(
+                body[:NONCE_BYTES], body[NONCE_BYTES:], f"{bucket}/{key}".encode("utf-8")
             )
-        )
-
-    async def generate_presigned_put_url(
-        self,
-        *,
-        key: str,
-        content_type: str,
-        bucket: str | None = None,
-        expires_in: int = 180,
-    ) -> str:
-        target_bucket = bucket or self.private_bucket
-        return await asyncio.to_thread(
-            self._presign_put_sync,
-            target_bucket,
-            key,
-            content_type,
-            expires_in,
-        )
-
-    def _presign_get_sync(self, bucket: str, key: str, expires_in: int) -> str:
-        return str(
-            self._client.generate_presigned_url(
-                ClientMethod="get_object",
-                Params={
-                    "Bucket": bucket,
-                    "Key": key,
-                },
-                ExpiresIn=expires_in,
-            )
-        )
-
-    async def generate_presigned_get_url(
-        self,
-        *,
-        key: str,
-        bucket: str | None = None,
-        expires_in: int = 900,
-    ) -> str:
-        target_bucket = bucket or self.private_bucket
-        return await asyncio.to_thread(
-            self._presign_get_sync,
-            target_bucket,
-            key,
-            expires_in,
-        )
+        except (InvalidTag, ValueError):
+            logger.error("Cannot decrypt %s/%s: wrong key or altered object.", bucket, key)
+            return None
 
     def _head_object_sync(self, bucket: str, key: str) -> bool:
         try:
@@ -189,11 +174,9 @@ class MinioStorageClient:
             status_code = int(
                 exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
             )
-            if status_code == 404 or code in ("404", "NoSuchKey", "NotFound"):
+            if status_code == 404 or code in ("404", "NoSuchKey", "NotFound", "NoSuchBucket"):
                 return False
-            return False
-        except Exception:
-            return False
+            raise
 
     async def head_object(self, *, key: str, bucket: str | None = None) -> bool:
         return await asyncio.to_thread(
@@ -208,7 +191,7 @@ class MinioStorageClient:
             body = resp.get("Body")
             if body is None:
                 return None
-            return bytes(body.read())
+            return self._open(bucket, key, bytes(body.read()))
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
             status_code = int(
@@ -232,12 +215,26 @@ class MinioStorageClient:
         data: bytes,
         content_type: str,
     ) -> None:
-        self._client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=data,
-            ContentType=content_type,
-        )
+        data = self._seal(bucket, key, data)
+        try:
+            self._client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+            )
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code in ("NoSuchBucket", "404", "NotFound"):
+                self._client.create_bucket(Bucket=bucket)
+                self._client.put_object(
+                    Bucket=bucket,
+                    Key=key,
+                    Body=data,
+                    ContentType=content_type,
+                )
+            else:
+                raise
 
     async def put_object_bytes(
         self,
@@ -259,6 +256,21 @@ class MinioStorageClient:
         try:
             self._client.delete_object(Bucket=bucket, Key=key)
             return True
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            status_code = int(
+                exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            )
+            if status_code == 404 or code in ("404", "NoSuchKey", "NotFound", "NoSuchBucket"):
+                return True
+            logger.warning(
+                "MinIO delete_object failed for %s/%s (%s / HTTP %d)",
+                bucket,
+                key,
+                code,
+                status_code,
+            )
+            return False
         except Exception as exc:
             logger.warning(
                 "MinIO delete_object failed for %s/%s (%s)",

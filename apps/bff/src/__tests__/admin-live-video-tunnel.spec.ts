@@ -1,43 +1,24 @@
 import 'reflect-metadata';
-import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
-import { HttpException } from '@nestjs/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  AdminLiveVideoTunnelStatusSchema,
   ErrorCode,
-  Role,
   TRYON_ZERO_TRUST_SHIELDS,
   TryOnCapabilitiesSchema,
   TryOnMultiLayerScanResponseSchema,
   TryOnProviderTier,
   TryOnStreamTokenResponseSchema,
-  type JwtAccessPayload,
 } from '@atelier/contracts';
-import type { Request, Response } from 'express';
-import {
-  AdminLiveVideoTunnelController,
-  maskLiveVideoTunnelSecret,
-  parseRawLiveVideoEnvBlock,
-  validateLiveVideoTunnelUrl,
-} from '../admin/admin-live-video-tunnel.controller';
+import type { Response } from 'express';
 import { HttpProxyService } from '../common/http-proxy.service';
 import { DEFAULT_CSRF_ORIGINS, type BffConfig } from '../config/env';
-import type { AuditLoggerService } from '../security/audit-logger.service';
 import type { AuthenticatedRequest } from '../security/auth-types';
 import {
-  AdminPortalGuard,
   CustomerAuthGuard,
-  JwtAuthGuard,
   type BufferedTryOnRequest,
 } from '../security/guards';
 import type { JwtVerifierService } from '../security/jwt-verifier.service';
 import { StorefrontCommerceTryOnController } from '../storefront/storefront-commerce-tryon.controller';
-
-const PROJECT_TMP_ROOT = path.resolve(
-  __dirname,
-  '../../../../.project-data/tmp/bff-tunnel-tests',
-);
+import { validateLiveVideoTunnelUrl } from '../storefront/storefront-tryon.helper';
 
 const ENV_KEYS_TO_RESTORE = [
   'TRYON_LIVE_VIDEO_PROVIDER',
@@ -96,24 +77,6 @@ function createMockBffConfig(): BffConfig {
   };
 }
 
-function makeJwtUser(overrides: Partial<JwtAccessPayload> = {}): JwtAccessPayload {
-  const now = Math.floor(Date.now() / 1000);
-  return {
-    sub: '11111111-1111-4111-8111-111111111111',
-    email: 'ai-ops@atelier.vn',
-    roles: [Role.CATALOG_AI_OPERATOR],
-    permissions: [],
-    supplierId: null,
-    loyaltyTier: 'BRONZE',
-    mfaVerified: false,
-    permissionVersion: 1,
-    jti: 'jti-tunnel-001',
-    iat: now - 10,
-    exp: now + 900,
-    ...overrides,
-  };
-}
-
 function createResMock() {
   let statusCode = 200;
   let jsonPayload: unknown = null;
@@ -144,9 +107,8 @@ function createResMock() {
   };
 }
 
-describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smart remote_gpu Routing', () => {
+describe('Remote Stream VTON SSRF Validator, Multi-Layer Scan Proxy & Smart remote_gpu Routing', () => {
   const savedEnv = new Map<string, string | undefined>();
-  const createdTempFiles: string[] = [];
 
   beforeEach(() => {
     savedEnv.clear();
@@ -156,7 +118,7 @@ describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smar
     }
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     vi.restoreAllMocks();
     for (const key of ENV_KEYS_TO_RESTORE) {
       const prev = savedEnv.get(key);
@@ -166,36 +128,9 @@ describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smar
         process.env[key] = prev;
       }
     }
-    for (const filePath of createdTempFiles.splice(0, createdTempFiles.length)) {
-      await fs.rm(filePath, { force: true }).catch(() => undefined);
-    }
   });
 
-  it('parses rawEnvBlock cleanly while stripping quotes, whitespace, export prefixes, and # comments', () => {
-    const rawBlock = `
-      # Copy from Kaggle Dual-T4 Notebook output
-      export TRYON_LIVE_VIDEO_PROVIDER="remote_gpu"
-      REMOTE_STREAM_VTON_URL = 'https://atelier-dual-t4-demo.trycloudflare.com'
-      REMOTE_STREAM_VTON_SECRET=Kaggle_Super_Secret_9876 # inline comment
-      UNRELATED_KEY=ignored_value
-    `;
-    const parsed = parseRawLiveVideoEnvBlock(rawBlock);
-    expect(parsed.ok).toBe(true);
-    if (parsed.ok) {
-      expect(parsed.data).toEqual({
-        liveVideoProvider: 'remote_gpu',
-        remoteStreamVtonUrl: 'https://atelier-dual-t4-demo.trycloudflare.com',
-        remoteStreamVtonSecret: 'Kaggle_Super_Secret_9876',
-      });
-    }
-
-    const badProvider = parseRawLiveVideoEnvBlock(
-      'TRYON_LIVE_VIDEO_PROVIDER=invalid_engine_xyz',
-    );
-    expect(badProvider.ok).toBe(false);
-  });
-
-  it('enforces strict SSRF allowlist on validateLiveVideoTunnelUrl and rejects metadata, internal ports, private IPs, and arbitrary hosts with HTTP 400 SSRF_BLOCKED_TUNNEL_HOST', async () => {
+  it('enforces strict SSRF allowlist on validateLiveVideoTunnelUrl and rejects metadata, internal ports, private IPs, and arbitrary hosts', () => {
     // Allowed public tunnel domains & local dev video worker port 4029
     expect(
       validateLiveVideoTunnelUrl('https://kaggle-t4-stream.trycloudflare.com/'),
@@ -227,6 +162,28 @@ describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smar
       ok: true,
       normalizedUrl: 'http://localhost:4029',
     });
+    // APP_ENV=production with NODE_ENV=development MUST block HTTP loopback tunnel URLs
+    expect(
+      validateLiveVideoTunnelUrl('http://127.0.0.1:4029', {
+        nodeEnv: 'development',
+        appEnv: 'production',
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateLiveVideoTunnelUrl('http://localhost:4029', {
+        nodeEnv: 'development',
+        appEnv: 'production',
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateLiveVideoTunnelUrl('https://kaggle-t4-stream.trycloudflare.com', {
+        nodeEnv: 'development',
+        appEnv: 'production',
+      }),
+    ).toEqual({
+      ok: true,
+      normalizedUrl: 'https://kaggle-t4-stream.trycloudflare.com',
+    });
 
     // Blocked SSRF targets
     const blockedUrls = [
@@ -256,237 +213,15 @@ describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smar
         false,
       );
     }
-
-    // Controller PUT rejects SSRF hosts with HTTP 400 + code: SSRF_BLOCKED_TUNNEL_HOST without calling fetch
-    const config = createMockBffConfig();
-    const ctrl = new AdminLiveVideoTunnelController(config);
-    const fetchSpy = vi.spyOn(globalThis, 'fetch');
-    const operator = makeJwtUser({ roles: [Role.CATALOG_AI_OPERATOR] });
-
-    for (const ssrfTarget of [
-      'http://169.254.169.254',
-      'http://127.0.0.1:5432',
-      'https://attacker-controlled.io',
-    ]) {
-      let caught: unknown;
-      try {
-        await ctrl.updateLiveVideoTunnel(
-          { remoteStreamVtonUrl: ssrfTarget },
-          { headers: {} } as unknown as Request,
-          operator,
-        );
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(HttpException);
-      const httpErr = caught as HttpException;
-      expect(httpErr.getStatus()).toBe(400);
-      const body = httpErr.getResponse() as Record<string, unknown>;
-      expect(body.code).toBe('SSRF_BLOCKED_TUNNEL_HOST');
-      expect((body.error as Record<string, unknown>).code).toBe(
-        'SSRF_BLOCKED_TUNNEL_HOST',
-      );
-    }
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('enforces Admin RBAC (SUPER_ADMIN + MFA and CATALOG_AI_OPERATOR only), probes *.trycloudflare.com/health, masks secrets (0 leak), hot-reloads :4009, and persists safely to temp .env', async () => {
-    const classGuards = Reflect.getMetadata(
-      '__guards__',
-      AdminLiveVideoTunnelController,
-    );
-    expect(classGuards).toEqual([JwtAuthGuard, AdminPortalGuard]);
-
-    const config = createMockBffConfig();
-    const auditRecordFn = vi.fn().mockResolvedValue('audit-1');
-    const auditMock = {
-      record: auditRecordFn,
-    } as unknown as AuditLoggerService;
-
-    await fs.mkdir(PROJECT_TMP_ROOT, { recursive: true });
-    const tempEnvFile = path.join(
-      PROJECT_TMP_ROOT,
-      `temp-tunnel-${Date.now()}-${Math.random().toString(16).slice(2)}.env`,
-    );
-    createdTempFiles.push(tempEnvFile);
-
-    const initialEnvContent = [
-      '# Atelier Root Config Comment',
-      'DATABASE_URL=postgresql://atelier:pw@127.0.0.1:5432/atelier',
-      'TRYON_LIVE_VIDEO_PROVIDER=fal_lucy',
-      'FAL_KEY=dead_fal_key_403',
-      '',
-    ].join('\n');
-    await fs.writeFile(tempEnvFile, initialEnvContent, 'utf8');
-
-    const ctrl = new AdminLiveVideoTunnelController(config, auditMock, tempEnvFile);
-
-    // 1. Disallowed roles (WAREHOUSE_MANAGER, ORDER_STAFF, CUSTOMER) & SUPER_ADMIN without MFA -> 403
-    for (const forbiddenUser of [
-      makeJwtUser({ roles: [Role.WAREHOUSE_MANAGER] }),
-      makeJwtUser({ roles: [Role.ORDER_STAFF] }),
-      makeJwtUser({ roles: [Role.CUSTOMER] }),
-      makeJwtUser({ roles: [Role.SUPER_ADMIN], mfaVerified: false }),
-    ]) {
-      await expect(
-        ctrl.getLiveVideoTunnelStatus(
-          { headers: {} } as unknown as Request,
-          forbiddenUser,
-        ),
-      ).rejects.toMatchObject({ status: 403 });
-    }
-
-    // 2. Valid 1-click Kaggle rawEnvBlock hot-connect + :4009 internal push + /health probe + temp .env persist
-    const RAW_SECRET = 'Atelier_Kaggle_Secret_Token_Z9X8';
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async (input, init) => {
-        const url = String(input);
-        if (
-          url === 'http://127.0.0.1:4009/v1/internal/runtime-config/live-video-tunnel'
-        ) {
-          const headers = (init?.headers ?? {}) as Record<string, string>;
-          expect(headers['X-Internal-Service-Secret']).toBe(
-            'internal-svc-secret-4009',
-          );
-          return new globalThis.Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        if (url === 'https://kaggle-dual-t4-live.trycloudflare.com/health') {
-          return new globalThis.Response(
-            JSON.stringify({
-              ok: true,
-              gpuName: 'Tesla T4',
-              gpuCount: 2,
-              vramTotalGb: 30,
-              dualGpuActive: true,
-              occlusionMaskReady: true,
-              lcmLoraLoaded: true,
-              frameTunnelReady: true,
-            }),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
-        }
-        throw new Error(`Unexpected fetch URL: ${url}`);
-      });
-
-    const superAdmin = makeJwtUser({
-      roles: [Role.SUPER_ADMIN],
-      mfaVerified: true,
-    });
-    const putResp = await ctrl.updateLiveVideoTunnel(
-      {
-        rawEnvBlock: [
-          '# Paste from Kaggle cell',
-          'TRYON_LIVE_VIDEO_PROVIDER=remote_gpu',
-          'REMOTE_STREAM_VTON_URL=https://kaggle-dual-t4-live.trycloudflare.com/',
-          `REMOTE_STREAM_VTON_SECRET="${RAW_SECRET}"`,
-        ].join('\n'),
-        persistToEnv: true,
-      },
-      { headers: { 'x-correlation-id': 'corr-kaggle-1' } } as unknown as Request,
-      superAdmin,
-    );
-
-    expect(putResp.success).toBe(true);
-    const validatedStatus = AdminLiveVideoTunnelStatusSchema.parse(putResp.data);
-    expect(validatedStatus.ok).toBe(true);
-    expect(validatedStatus.configured).toBe(true);
-    expect(validatedStatus.liveVideoProvider).toBe('remote_gpu');
-    expect(validatedStatus.remoteStreamVtonUrl).toBe(
-      'https://kaggle-dual-t4-live.trycloudflare.com',
-    );
-    expect(validatedStatus.secretConfigured).toBe(true);
-    expect(validatedStatus.secretMasked).toBe('••••Z9X8');
-    expect(validatedStatus.healthy).toBe(true);
-    expect(validatedStatus.gpuName).toBe('Tesla T4');
-    expect(validatedStatus.gpuCount).toBe(2);
-    expect(validatedStatus.vramTotalGb).toBe(30);
-    expect(validatedStatus.dualGpuActive).toBe(true);
-    expect(validatedStatus.occlusionMaskReady).toBe(true);
-    expect(validatedStatus.lcmLoraLoaded).toBe(true);
-    expect(validatedStatus.frameTunnelReady).toBe(true);
-    expect(typeof validatedStatus.latencyMs).toBe('number');
-    expect(validatedStatus.persistedToEnv).toBe(true);
-
-    // Zero raw secret leak anywhere in response or audit log!
-    expect(JSON.stringify(putResp)).not.toContain(RAW_SECRET);
-    expect(auditRecordFn).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(auditRecordFn.mock.calls)).not.toContain(RAW_SECRET);
-    expect(maskLiveVideoTunnelSecret('ab')).toEqual({
-      secretConfigured: true,
-      secretMasked: '••••',
-    });
-
-    // BFF in-memory env updated immediately
-    expect(process.env.TRYON_LIVE_VIDEO_PROVIDER).toBe('remote_gpu');
-    expect(process.env.REMOTE_STREAM_VTON_URL).toBe(
-      'https://kaggle-dual-t4-live.trycloudflare.com',
-    );
-    expect(process.env.REMOTE_STREAM_VTON_SECRET).toBe(RAW_SECRET);
-
-    // Temp .env updated cleanly while preserving comments & unrelated keys
-    const updatedEnvText = await fs.readFile(tempEnvFile, 'utf8');
-    expect(updatedEnvText).toContain('# Atelier Root Config Comment');
-    expect(updatedEnvText).toContain(
-      'DATABASE_URL=postgresql://atelier:pw@127.0.0.1:5432/atelier',
-    );
-    expect(updatedEnvText).toContain('FAL_KEY=dead_fal_key_403');
-    expect(updatedEnvText).toContain('TRYON_LIVE_VIDEO_PROVIDER=remote_gpu');
-    expect(updatedEnvText).toContain(
-      'REMOTE_STREAM_VTON_URL=https://kaggle-dual-t4-live.trycloudflare.com',
-    );
-    expect(updatedEnvText).toContain(`REMOTE_STREAM_VTON_SECRET=${RAW_SECRET}`);
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-
-    // 3. Best-effort non-fatal when :4009 is offline during hot-reload
-    fetchSpy.mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes(':4009/')) {
-        throw new Error('connect ECONNREFUSED 127.0.0.1:4009');
-      }
-      return new globalThis.Response(
-        JSON.stringify({ ok: true, gpuName: 'Tesla T4', gpuCount: 2 }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    });
-    const catalogOp = makeJwtUser({ roles: [Role.CATALOG_AI_OPERATOR] });
-    const offline4009Resp = await ctrl.updateLiveVideoTunnel(
-      {
-        remoteStreamVtonUrl: 'https://kaggle-dual-t4-live.trycloudflare.com',
-        liveVideoProvider: 'remote_gpu',
-      },
-      { headers: {} } as unknown as Request,
-      catalogOp,
-    );
-    expect(offline4009Resp.success).toBe(true);
-    expect(
-      AdminLiveVideoTunnelStatusSchema.parse(offline4009Resp.data).healthy,
-    ).toBe(true);
-
-    // 4. Test-mode safety invariant: refuses to mutate real workspace .env if override is omitted
-    const ctrlWithoutTempOverride = new AdminLiveVideoTunnelController(config);
-    await expect(
-      ctrlWithoutTempOverride.updateLiveVideoTunnel(
-        {
-          remoteStreamVtonUrl: 'https://kaggle-dual-t4-live.trycloudflare.com',
-          persistToEnv: true,
-        },
-        { headers: {} } as unknown as Request,
-        catalogOp,
-      ),
-    ).rejects.toThrow(/Refusing to mutate workspace root \.env during tests/);
-  });
-
-  it('proxies POST /bff/v1/storefront/tryon/scan-garment-set for guests with Cache-Control: no-store, 20 req/60s rate limit, Zod validation, and secret scrubbing', async () => {
-    // Public/guest-accessible: must NOT require CustomerAuthGuard
+  it('proxies POST /bff/v1/storefront/tryon/scan-garment-set with CustomerAuthGuard (SEC-13), Cache-Control: no-store, 20 req/60s rate limit, Zod validation, and secret scrubbing', async () => {
+    // SEC-13: requires CustomerAuthGuard on scan-garment-set to protect GPU/Vision quota
     const methodGuards = Reflect.getMetadata(
       '__guards__',
       StorefrontCommerceTryOnController.prototype.scanMultiLayerGarmentSet,
     );
-    expect(methodGuards ?? []).not.toContain(CustomerAuthGuard);
+    expect(methodGuards ?? []).toContain(CustomerAuthGuard);
 
     const config = createMockBffConfig();
     const proxy = new HttpProxyService(config);
@@ -748,17 +483,6 @@ describe('Admin 1-Click Kaggle Tunnel Hot-Connect, Multi-Layer Scan Proxy & Smar
         nodeEnv: 'production',
       }).ok,
     ).toBe(true);
-
-    const prodConfig: BffConfig = { ...createMockBffConfig(), nodeEnv: 'production' };
-    const prodTunnelCtrl = new AdminLiveVideoTunnelController(prodConfig);
-    const operator = makeJwtUser({ roles: [Role.CATALOG_AI_OPERATOR] });
-    await expect(
-      prodTunnelCtrl.updateLiveVideoTunnel(
-        { remoteStreamVtonUrl: 'http://127.0.0.1:4029' },
-        { headers: {} } as unknown as Request,
-        operator,
-      ),
-    ).rejects.toMatchObject({ status: 400 });
 
     // 2. vision-inspect & scan-garment-set reject payloads > 10MB with HTTP 413
     const devConfig: BffConfig = {

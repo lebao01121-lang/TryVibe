@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import inspect
 import io
 import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlparse
+from typing import Any, Callable, Literal
+from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import httpx
@@ -44,18 +45,23 @@ from app.providers.base import (
     VtonUpstreamBusyError,
     get_provider_display_badge,
     normalize_cloth_type,
+    normalize_quality_mode,
+    resolve_quality_mode_steps,
 )
 from app.providers.local_gpu_provider import _serialize_vision_hints
 from app.security.vton_security_shield import (
     MAX_IMAGE_BYTES,
-    SAFE_STOREFRONT_STATIC_PREFIXES,
-    InvalidImageMagicBytesError,
     MagicBytesAndPillowSanitizer,
     OutboundUrlAndSsrfGuard,
-    SsrfUrlBlockedError,
-    VtonSecurityError,
 )
-from app.storage.minio_client import MinioStorageClient
+from app.services.vton_priority_scheduler import (
+    GpuRenderSlotMeta,
+    _frame_photo_for_shorts,
+    _harmonize_shorts_bare_knees,
+    _is_short_bottom_garment,
+    _prepare_person_bare_legs_for_shorts,
+)
+from app.storage.minio_client import MinioStorageClient, result_image_url
 
 try:
     import aio_pika
@@ -227,6 +233,8 @@ class TryOnQueuedTask:
     lighting_preset: str = "atelier"
     garments: tuple[dict[str, Any], ...] = ()
     storefront_url: str = "http://127.0.0.1:3000"
+    # Optional speed preset: "fast" (8 steps) | "hd" (20 steps) | None (worker default)
+    quality_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,6 +266,7 @@ class TryOnQueuedTask:
             "lighting_preset": self.lighting_preset,
             "garments": [dict(g) for g in self.garments],
             "storefront_url": self.storefront_url,
+            "quality_mode": self.quality_mode,
         }
 
     def to_wire_envelope(self) -> dict[str, Any]:
@@ -309,6 +318,11 @@ class TryOnQueuedTask:
             lighting_preset=str(data.get("lighting_preset") or "atelier"),
             garments=normalized_garments,
             storefront_url=str(data.get("storefront_url") or "http://127.0.0.1:3000"),
+            quality_mode=normalize_quality_mode(
+                data.get("quality_mode")
+                if data.get("quality_mode") is not None
+                else data.get("qualityMode")
+            ),
         )
 
     @classmethod
@@ -317,6 +331,18 @@ class TryOnQueuedTask:
         if isinstance(task_dict, dict):
             return cls.from_dict(task_dict)
         return cls.from_dict(payload)
+
+
+@asynccontextmanager
+async def _acquire_p1_gpu_slot(scheduler: Any | None, *, job_id: str = "") -> Any:
+    if scheduler is not None and hasattr(scheduler, "acquire_gpu_slot"):
+        async with scheduler.acquire_gpu_slot(
+            "P1_PRIVATE_USER_TRYON",
+            job_id=job_id or None,
+        ):
+            yield
+    else:
+        yield
 
 
 class TryOnWorkerConsumer:
@@ -336,6 +362,7 @@ class TryOnWorkerConsumer:
         purge_ttl_minutes: int = 15,
         presign_get_ttl_seconds: int = 900,
         prefetch_count: int = TRYON_PREFETCH_COUNT,
+        priority_scheduler: Any | None = None,
     ) -> None:
         self.rabbitmq_url = rabbitmq_url
         self.provider = provider
@@ -348,6 +375,7 @@ class TryOnWorkerConsumer:
         self.purge_ttl_minutes = purge_ttl_minutes
         self.presign_get_ttl_seconds = presign_get_ttl_seconds
         self.topology = RetryTopologySpec(prefetch_count=prefetch_count)
+        self.priority_scheduler = priority_scheduler
 
         self._connection: Any | None = None
         self._channel: Any | None = None
@@ -367,6 +395,7 @@ class TryOnWorkerConsumer:
         self._running = False
         self._catalog_image_cache: dict[str, str] = {}
         self._catalog_slug_by_id: dict[str, str] = {}
+        self._catalog_meta_cache: dict[str, tuple[str | None, str | None]] = {}
         self._catalog_cache_loaded_at: float = 0.0
 
     def _resolve_local_gpu_provider(self) -> Any | None:
@@ -594,6 +623,21 @@ class TryOnWorkerConsumer:
                 pass
         self._worker_tasks.clear()
 
+    @staticmethod
+    def _persistent_json_message(
+        body: bytes | dict[str, Any],
+        headers: dict[str, Any] | None = None,
+    ) -> Any:
+        raw = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+        kwargs: dict[str, Any] = {
+            "body": bytes(raw),
+            "delivery_mode": DeliveryMode.PERSISTENT,
+            "content_type": "application/json",
+        }
+        if headers is not None:
+            kwargs["headers"] = headers
+        return Message(**kwargs)
+
     async def enqueue(self, item: TryOnQueuedTask) -> None:
         """
         Publish full serialized `TryOnQueuedTask` with `DeliveryMode.PERSISTENT` to RabbitMQ
@@ -602,12 +646,9 @@ class TryOnWorkerConsumer:
         """
         if self.rabbitmq_connected and self._direct_exchange is not None and Message is not None:
             try:
-                body = json.dumps(item.to_wire_envelope()).encode("utf-8")
                 await self._direct_exchange.publish(
-                    Message(
-                        body=body,
-                        delivery_mode=DeliveryMode.PERSISTENT,
-                        content_type="application/json",
+                    self._persistent_json_message(
+                        item.to_wire_envelope(),
                         headers={
                             "x-retry-attempt": 0,
                             "x-retry-count": 0,
@@ -668,11 +709,7 @@ class TryOnWorkerConsumer:
                 and self._domain_exchange is not None
             ):
                 await self._domain_exchange.publish(
-                    Message(
-                        body=json.dumps(payload).encode("utf-8"),
-                        delivery_mode=DeliveryMode.PERSISTENT,
-                        content_type="application/json",
-                    ),
+                    self._persistent_json_message(payload),
                     routing_key=routing_key,
                 )
                 return
@@ -688,11 +725,7 @@ class TryOnWorkerConsumer:
                     durable=True,
                 )
                 await exchange.publish(
-                    Message(
-                        body=json.dumps(payload).encode("utf-8"),
-                        delivery_mode=DeliveryMode.PERSISTENT,
-                        content_type="application/json",
-                    ),
+                    self._persistent_json_message(payload),
                     routing_key=routing_key,
                 )
         except Exception:
@@ -781,10 +814,31 @@ class TryOnWorkerConsumer:
                 return cand.strip()
         return ""
 
+    @staticmethod
+    def _extract_catalog_meta(prod: dict[str, Any]) -> tuple[str | None, str | None]:
+        cat = (
+            str(
+                prod.get("tryonGarmentCategory")
+                or prod.get("tryon_garment_category")
+                or ""
+            )
+            .strip()
+            .upper()
+            or None
+        )
+        oslot = (
+            str(prod.get("outfitSlot") or prod.get("outfit_slot") or "")
+            .strip()
+            .upper()
+            or None
+        )
+        return cat, oslot
+
     async def _refresh_catalog_cache(self) -> None:
         now = time.monotonic()
         mapping: dict[str, str] = {}
         slug_map: dict[str, str] = {}
+        meta_map: dict[str, tuple[str | None, str | None]] = {}
         endpoints = (
             f"{self.catalog_url}/v1/catalog/admin/products",
             f"{self.catalog_url}/v1/catalog/products",
@@ -809,6 +863,12 @@ class TryOnWorkerConsumer:
                         slug = str(prod.get("slug") or "").strip()
                         if pid and slug:
                             slug_map[pid] = slug
+                        cat, oslot = self._extract_catalog_meta(prod)
+                        if cat or oslot:
+                            if pid and pid not in meta_map:
+                                meta_map[pid] = (cat, oslot)
+                            if slug and slug not in meta_map:
+                                meta_map[slug] = (cat, oslot)
 
                         variants = prod.get("variants") or []
                         first_var = variants[0] if isinstance(variants, list) and variants and isinstance(variants[0], dict) else None
@@ -832,10 +892,59 @@ class TryOnWorkerConsumer:
                 except Exception:
                     continue
 
-        if mapping:
-            self._catalog_image_cache = mapping
-            self._catalog_slug_by_id = slug_map
+        if mapping or meta_map:
+            if mapping:
+                self._catalog_image_cache = mapping
+            if slug_map:
+                self._catalog_slug_by_id = slug_map
+            if meta_map:
+                self._catalog_meta_cache = meta_map
             self._catalog_cache_loaded_at = now
+
+    async def reconcile_catalog_garment_slot(
+        self,
+        product_id: str | None,
+        requested_slot: str | None,
+        requested_category: str | None,
+    ) -> tuple[str, str | None]:
+        """Reconcile client slot/category against authoritative catalog metadata (fail-soft when offline/unknown)."""
+        norm_slot = normalize_garment_slot(requested_slot)
+        pid = (product_id or "").strip()
+        if not pid or pid.startswith("custom-garment-") or pid.startswith("garment-"):
+            return norm_slot, requested_category
+
+        now = time.monotonic()
+        is_stale = (
+            self._catalog_cache_loaded_at > 0.0
+            and now - self._catalog_cache_loaded_at > 90.0
+        )
+        if (not self._catalog_meta_cache and self._catalog_cache_loaded_at == 0.0) or is_stale:
+            try:
+                await self._refresh_catalog_cache()
+            except Exception:
+                pass
+
+        meta = self._catalog_meta_cache.get(pid)
+        if not meta:
+            return norm_slot, requested_category
+
+        cat = (meta[0] or "").strip().upper() or None
+        oslot = (meta[1] or "").strip().upper() or None
+        if cat == "NONE" or oslot in ("ACCESSORY", "FOOTWEAR", "HEADWEAR", "SOCKS", "COMPANION"):
+            return norm_slot, "NONE"
+        if cat == "OVERALL" or oslot == "ONE_PIECE":
+            return "onePiece", "OVERALL"
+        if cat == "LOWER" or oslot == "BOTTOM":
+            return "lower", "LOWER"
+        if cat == "UPPER" or oslot in ("TOP", "OUTERWEAR"):
+            return ("outerwear" if oslot == "OUTERWEAR" else "upper"), "UPPER"
+        return norm_slot, requested_category
+
+    def _garment_bucket_guard(self) -> tuple[tuple[str, str] | None, str | None]:
+        """`(allowed public/garment buckets, private bucket)` for Shield 2 MinIO bucket locks."""
+        if self.minio is None:
+            return None, None
+        return (self.minio.garments_bucket, self.minio.public_bucket), self.minio.private_bucket
 
     async def _fetch_url_or_minio_bytes(
         self,
@@ -845,144 +954,18 @@ class TryOnWorkerConsumer:
     ) -> bytes | None:
         if not image_url:
             return None
-
-        cleaned = image_url.strip()
-        lower = cleaned.lower()
-
-        # 0. Inline base64 data URL
-        if lower.startswith("data:") and "," in cleaned:
-            try:
-                b64_part = cleaned.split(",", 1)[1].strip()
-                raw = base64.b64decode(b64_part)
-                if len(raw) > MAX_IMAGE_BYTES:
-                    raise InvalidImageMagicBytesError(
-                        f"Inline data URL exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes."
-                    )
-                if raw and len(raw) > 128:
-                    return raw
-            except VtonSecurityError:
-                raise
-            except Exception:
-                return None
-
-        # 1. Handle relative storefront asset paths strictly under `/images/`, `/media/`
-        is_internal_storefront_path = False
-        if cleaned.startswith("/"):
-            safe_rel = OutboundUrlAndSsrfGuard.validate_safe_relative_static_path(
-                cleaned,
-                allowed_prefixes=SAFE_STOREFRONT_STATIC_PREFIXES,
-            )
-            public_dir = (REPO_ROOT / "apps" / "storefront" / "public").resolve()
-            rel_path = safe_rel.lstrip("/")
-            top_segment = rel_path.split("/", 1)[0]
-            allowed_root = (public_dir / top_segment).resolve()
-            candidate = (public_dir / rel_path).resolve()
-            if not candidate.is_relative_to(public_dir) or not candidate.is_relative_to(allowed_root):
-                raise SsrfUrlBlockedError(
-                    f"Blocked path traversal outside allowed static directory: '{cleaned}'.",
-                    details={"path": cleaned},
-                )
-            if candidate.is_file() and candidate.stat().st_size <= MAX_IMAGE_BYTES:
-                data = candidate.read_bytes()
-                if data and len(data) > 128:
-                    return data
-
-            # Fallback to live Storefront HTTP ONLY for validated safe static paths
-            sf_base = (storefront_url or "http://127.0.0.1:3000").rstrip("/").replace(
-                "http://localhost:", "http://127.0.0.1:"
-            )
-            cleaned = f"{sf_base}{safe_rel}"
-            lower = cleaned.lower()
-            is_internal_storefront_path = True
-
-        # 2. Handle minio://bucket/key strictly locked to public/garment buckets (403 on atelier-private-tryon!)
-        if lower.startswith("minio://"):
-            allowed_buckets = (
-                (self.minio.garments_bucket, self.minio.public_bucket)
-                if self.minio is not None
-                else None
-            )
-            private_bucket = self.minio.private_bucket if self.minio is not None else None
-            bucket, key = OutboundUrlAndSsrfGuard.validate_minio_garment_uri(
-                cleaned,
-                allowed_buckets=allowed_buckets,
-                private_bucket=private_bucket,
-            )
-            if self.minio is not None:
-                try:
-                    return await self.minio.get_object_bytes(bucket=bucket, key=key)
-                except Exception:
-                    pass
-            return None
-
-        # 3. Enforce Shield 2 (Anti-SSRF + MinIO public/garment bucket lock) on external HTTP(S) URLs
-        if lower.startswith("http://") or lower.startswith("https://"):
-            if is_internal_storefront_path:
-                try:
-                    async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
-                        async with client.stream("GET", cleaned, follow_redirects=False) as r:
-                            if r.status_code == 200:
-                                buf = bytearray()
-                                async for chunk in r.aiter_bytes():
-                                    if not chunk:
-                                        continue
-                                    if len(buf) + len(chunk) > MAX_IMAGE_BYTES:
-                                        raise InvalidImageMagicBytesError(
-                                            f"Downloaded storefront asset exceeds {MAX_IMAGE_BYTES} bytes."
-                                        )
-                                    buf.extend(chunk)
-                                if len(buf) > 128:
-                                    return bytes(buf)
-                except VtonSecurityError:
-                    raise
-                except Exception:
-                    pass
-                return None
-
-            allowed_buckets = (
-                (self.minio.garments_bucket, self.minio.public_bucket)
-                if self.minio is not None
-                else None
-            )
-            private_bucket = self.minio.private_bucket if self.minio is not None else None
-            validated_url = OutboundUrlAndSsrfGuard.validate_garment_source_url(
-                cleaned,
-                minio_endpoint_url=self.minio.endpoint_url if self.minio else None,
-                allowed_minio_buckets=allowed_buckets,
-                private_bucket=private_bucket,
-            )
-            try:
-                data = await OutboundUrlAndSsrfGuard.safe_fetch_bytes(
-                    validated_url,
-                    allow_configured_minio=True,
-                    minio_endpoint_url=self.minio.endpoint_url if self.minio else None,
-                    max_bytes=MAX_IMAGE_BYTES,
-                    timeout_seconds=6.0,
-                    max_redirects=0,
-                )
-                if data and len(data) > 128:
-                    return data
-            except VtonSecurityError:
-                raise
-            except Exception:
-                pass
-
-            # 4. Direct MinIO S3 fallback strictly restricted to public/garment buckets (NEVER private_bucket!)
-            if self.minio is not None:
-                parsed = urlparse(validated_url)
-                parts = [p for p in parsed.path.lstrip("/").split("/") if p]
-                if len(parts) >= 2 and parts[0] in (
-                    self.minio.garments_bucket,
-                    self.minio.public_bucket,
-                ):
-                    try:
-                        return await self.minio.get_object_bytes(
-                            bucket=parts[0],
-                            key="/".join(parts[1:]),
-                        )
-                    except Exception:
-                        pass
-        return None
+        allowed_buckets, private_bucket = self._garment_bucket_guard()
+        return await OutboundUrlAndSsrfGuard.resolve_public_or_garment_asset_bytes(
+            image_url,
+            minio=self.minio,
+            minio_endpoint_url=self.minio.endpoint_url if self.minio is not None else None,
+            allowed_minio_buckets=allowed_buckets,
+            private_bucket=private_bucket,
+            storefront_url=storefront_url or "http://127.0.0.1:3000",
+            max_bytes=MAX_IMAGE_BYTES,
+            min_bytes=129,
+            timeout_seconds=6.0,
+        )
 
     async def _resolve_garment_image(
         self,
@@ -1013,28 +996,45 @@ class TryOnWorkerConsumer:
             ) or self._catalog_image_cache.get(product_id)
 
         if not image_url:
-            try:
-                async with httpx.AsyncClient(timeout=2.5) as client:
-                    resp = await client.get(f"{self.catalog_url}/v1/catalog/products/{product_id}")
-                    if resp.status_code == 200:
-                        raw = resp.json()
-                        prod = raw.get("data") if isinstance(raw, dict) else raw
-                        if isinstance(prod, dict):
-                            slug = str(prod.get("slug") or "").strip()
-                            if slug:
-                                self._catalog_slug_by_id[product_id] = slug
-                            matched_var = None
-                            for v in prod.get("variants") or []:
-                                if isinstance(v, dict) and variant_id and str(v.get("id") or "") == variant_id:
-                                    matched_var = v
-                                    break
-                            if matched_var is None and prod.get("variants"):
-                                first_v = prod["variants"][0]
-                                if isinstance(first_v, dict):
-                                    matched_var = first_v
-                            image_url = self._pick_best_garment_url(prod, matched_var) or None
-            except Exception:
-                pass
+            cleaned_pid = str(product_id or "").strip()
+            if (
+                cleaned_pid
+                and "/" not in cleaned_pid
+                and "\\" not in cleaned_pid
+                and ".." not in cleaned_pid
+                and "\x00" not in cleaned_pid
+            ):
+                encoded_pid = quote(cleaned_pid, safe="")
+                try:
+                    async with httpx.AsyncClient(timeout=2.5) as client:
+                        resp = await client.get(f"{self.catalog_url}/v1/catalog/products/{encoded_pid}")
+                        if resp.status_code == 200:
+                            raw = resp.json()
+                            prod = raw.get("data") if isinstance(raw, dict) else raw
+                            if isinstance(prod, dict):
+                                slug = str(prod.get("slug") or "").strip()
+                                if slug:
+                                    self._catalog_slug_by_id[product_id] = slug
+                                cat, oslot = self._extract_catalog_meta(prod)
+                                if cat or oslot:
+                                    self._catalog_meta_cache[product_id] = (cat, oslot)
+                                    prod_pid = str(prod.get("id") or prod.get("productId") or "").strip()
+                                    if prod_pid:
+                                        self._catalog_meta_cache[prod_pid] = (cat, oslot)
+                                    if slug:
+                                        self._catalog_meta_cache[slug] = (cat, oslot)
+                                matched_var = None
+                                for v in prod.get("variants") or []:
+                                    if isinstance(v, dict) and variant_id and str(v.get("id") or "") == variant_id:
+                                        matched_var = v
+                                        break
+                                if matched_var is None and prod.get("variants"):
+                                    first_v = prod["variants"][0]
+                                    if isinstance(first_v, dict):
+                                        matched_var = first_v
+                                image_url = self._pick_best_garment_url(prod, matched_var) or None
+                except Exception:
+                    pass
 
         if image_url:
             fetched = await self._fetch_url_or_minio_bytes(image_url)
@@ -1062,14 +1062,16 @@ class TryOnWorkerConsumer:
         requires_full_body_framing: bool = False,
         vision_hints: dict[str, Any] | None = None,
         job_id: str = "",
+        quality_mode: str | None = None,
+        prefer_synthesize: bool = True,
+        skip_person_enhance: bool = False,
     ) -> tuple[bytes, str, str, str, str, float, int]:
         """
-        Invoke Stage 2 `provider.synthesize(TryOnGenerationRequest)` when supported,
-        with clean fallback to legacy `provider.render_step(...)`.
-        Returns (image_bytes, content_type, provider_used, provider_badge, external_job_id, cost_usd, latency_ms).
+        Invoke Stage 2 `provider.synthesize(TryOnGenerationRequest)` when `prefer_synthesize` and supported,
+        with clean fallback to `provider.render_step(...)`.
         """
         cloth_type = normalize_cloth_type(slot)
-        if hasattr(self.provider, "synthesize"):
+        if prefer_synthesize and hasattr(self.provider, "synthesize"):
             gen_req = TryOnGenerationRequest(
                 person_bytes=person_bytes,
                 garment_bytes=garment_bytes,
@@ -1084,12 +1086,16 @@ class TryOnWorkerConsumer:
                 requires_full_body_framing=requires_full_body_framing,
                 vision_hints=vision_hints,
                 preserve_inner_top=bool(cloth_type == "outerwear" and step_order >= 2),
+                skip_person_enhance=skip_person_enhance,
                 step_order=step_order,
                 total_steps=total_steps,
                 correlation_id=correlation_id,
                 job_id=job_id,
+                quality_mode=normalize_quality_mode(quality_mode),
+                steps=resolve_quality_mode_steps(quality_mode),
             )
-            gen_res = await self.provider.synthesize(gen_req)
+            async with _acquire_p1_gpu_slot(getattr(self, "priority_scheduler", None), job_id=job_id):
+                gen_res = await self.provider.synthesize(gen_req)
             provider_used = str(
                 getattr(gen_res, "provider_used", None)
                 or getattr(gen_res, "provider_type", None)
@@ -1114,18 +1120,28 @@ class TryOnWorkerConsumer:
             if cloth_type == "lower"
             else ("OVERALL" if cloth_type == "overall" else "UPPER")
         )
-        step_res = await self.provider.render_step(
-            person_image_bytes=person_bytes,
-            garment_image_bytes=garment_bytes,
-            garment_image_url=garment_url,
-            garment_category=category,
-            garment_label=garment_name,
-            step_order=step_order,
-            total_steps=total_steps,
-            pose_landmarks=pose_landmarks,
-        )
+        render_kwargs: dict[str, Any] = {
+            "person_image_bytes": person_bytes,
+            "garment_image_bytes": garment_bytes,
+            "garment_image_url": garment_url,
+            "garment_category": category,
+            "garment_label": garment_name,
+            "step_order": step_order,
+            "total_steps": total_steps,
+            "pose_landmarks": pose_landmarks,
+        }
+        render_sig = inspect.signature(self.provider.render_step)
+        if "semantic_garment_category" in render_sig.parameters:
+            render_kwargs["semantic_garment_category"] = garment_category
+        if "requires_full_body_framing" in render_sig.parameters:
+            render_kwargs["requires_full_body_framing"] = bool(requires_full_body_framing)
+        if "vision_hints" in render_sig.parameters and vision_hints is not None:
+            render_kwargs["vision_hints"] = vision_hints
+        async with _acquire_p1_gpu_slot(getattr(self, "priority_scheduler", None), job_id=job_id):
+            step_res = await self.provider.render_step(**render_kwargs)
         provider_used = str(
-            getattr(step_res, "provider_used", None) or step_res.provider_type
+            (getattr(step_res, "provider_used", None) if prefer_synthesize else None)
+            or step_res.provider_type
         )
         provider_badge = (
             step_res.provider_display_badge
@@ -1206,10 +1222,54 @@ class TryOnWorkerConsumer:
             payload=state_payload,
         )
 
-    async def _execute_stage2_session(
+    @staticmethod
+    def _build_legacy_garment_plan(task: TryOnQueuedTask) -> list[dict[str, Any]]:
+        if task.mode == "MIX_MATCH_OUTFIT":
+            return [
+                {
+                    "slot": "upper",
+                    "productId": task.upper_product_id or task.one_piece_product_id or "garment-upper",
+                    "variantId": task.upper_variant_id or task.one_piece_variant_id,
+                    "_pct": 45,
+                    "_label": "Bước 1/2: Đang ướm phom Áo (45%)",
+                },
+                {
+                    "slot": "lower",
+                    "productId": task.lower_product_id or "garment-lower",
+                    "variantId": task.lower_variant_id,
+                    "_pct": 85,
+                    "_label": "Bước 2/2: Đang hoàn thiện Quần nam (85%)",
+                },
+            ]
+        if task.one_piece_product_id:
+            return [{
+                "slot": "onePiece",
+                "productId": task.one_piece_product_id,
+                "variantId": task.one_piece_variant_id,
+                "_pct": 60,
+                "_label": "Bước 1/1: Đang dựng phom Trang phục nguyên bộ (60%)",
+            }]
+        if task.lower_product_id and not task.upper_product_id:
+            return [{
+                "slot": "lower",
+                "productId": task.lower_product_id,
+                "variantId": task.lower_variant_id,
+                "_pct": 60,
+                "_label": "Bước 1/1: Đang dựng phom Quần nam (60%)",
+            }]
+        return [{
+            "slot": "upper",
+            "productId": task.upper_product_id or "garment-upper",
+            "variantId": task.upper_variant_id,
+            "_pct": 60,
+            "_label": "Bước 1/1: Đang dựng phom Áo (60%)",
+        }]
+
+    async def _run_tryon_session_pipeline(
         self,
         task: TryOnQueuedTask,
         *,
+        stage2_mode: bool,
         defer_failure_finalization: bool = False,
         raise_on_transient_error: bool = False,
     ) -> None:
@@ -1223,84 +1283,131 @@ class TryOnWorkerConsumer:
             loyalty_tier=task.loyalty_tier,
         )
 
-        ordered_garments = sort_garments_physically([dict(g) for g in task.garments])
-        if not ordered_garments:
-            raise RuntimeError("No garments provided for Stage 2 try-on synthesis.")
+        if stage2_mode:
+            ordered_garments = sort_garments_physically([dict(g) for g in task.garments])
+            if not ordered_garments:
+                raise RuntimeError("No garments provided for Stage 2 try-on synthesis.")
+        else:
+            ordered_garments = self._build_legacy_garment_plan(task)
 
         total_steps = len(ordered_garments)
-        initial_expires_at = utcnow() + timedelta(minutes=self.purge_ttl_minutes)
-        initial_expires_iso = initial_expires_at.isoformat()
+        initial_expires_iso = (utcnow() + timedelta(minutes=self.purge_ttl_minutes)).isoformat()
 
         async def _check_cancelled() -> bool:
-            if await self.cache_quota.is_job_cancelled(task.session_id):
-                refunded = await self.cache_quota.refund_quota(
-                    task.user_id,
-                    task.ip_address,
-                    loyalty_tier=task.loyalty_tier,
-                    job_id=task.session_id,
+            if not await self.cache_quota.is_job_cancelled(task.session_id):
+                return False
+            refunded = await self.cache_quota.refund_quota(
+                task.user_id,
+                task.ip_address,
+                loyalty_tier=task.loyalty_tier,
+                job_id=task.session_id,
+            )
+            await self._finalize_session_rows(
+                task.session_id,
+                status="CANCELLED",
+                skip_terminal=True,
+                step_message="Đã hủy tác vụ thử đồ — Đã hoàn trả +1 lượt thử AI",
+                completed_at=utcnow(),
+            )
+            await self.cache_quota.set_job_state(
+                task.session_id,
+                {
+                    "jobId": task.session_id,
+                    "sessionId": task.session_id,
+                    "status": "CANCELLED",
+                    "progressPct": 0,
+                    "stageLabel": "Đã hủy tác vụ thử đồ",
+                    "stepCurrent": 0,
+                    "stepTotal": total_steps,
+                    "resultUrl": None,
+                    "providerUsed": None,
+                    "providerBadge": None,
+                    "cacheHit": False,
+                    "cacheKey": task.cache_key,
+                    "errorCode": "JOB_CANCELLED",
+                    "errorMessage": "Tác vụ thử đồ đã được người dùng hủy.",
+                    "expiresAt": initial_expires_iso,
+                    "expiresInSeconds": self.presign_get_ttl_seconds,
+                    "quotaRemaining": refunded.remaining_quota,
+                },
+                ttl_seconds=300,
+            )
+            return True
+
+        async def _emit_step_progress(
+            *,
+            db_status: str,
+            progress_pct: int,
+            stage_label: str,
+            step_current: int,
+            provider_used: str | None = None,
+            provider_badge: str | None = None,
+            job_status: str | None = None,
+        ) -> None:
+            if stage2_mode:
+                await self._sync_stage2_progress(
+                    task=task,
+                    status_val="PROCESSING",
+                    db_status=db_status,
+                    progress_pct=progress_pct,
+                    stage_label=stage_label,
+                    step_current=step_current,
+                    step_total=total_steps,
+                    quota_remaining=quota_snap.remaining_quota,
+                    expires_at_iso=initial_expires_iso,
+                    expires_in_seconds=self.presign_get_ttl_seconds,
+                    provider_used=provider_used,
+                    provider_badge=provider_badge,
+                    job_status=job_status,
                 )
-                now_c = utcnow()
-                async with self.db.session() as db_sess:
-                    srow = await db_sess.get(TryOnSession, task.session_id)
-                    if srow is not None and srow.status not in ("COMPLETED", "FAILED"):
-                        srow.status = "CANCELLED"
-                        srow.step_message = "Đã hủy tác vụ thử đồ — Đã hoàn trả +1 lượt thử AI"
-                        srow.completed_at = now_c
-                    jres = await db_sess.execute(
-                        select(TryOnJob).where(TryOnJob.session_id == task.session_id)
-                    )
-                    for job in jres.scalars().all():
-                        if job.status in ("QUEUED", "PROCESSING"):
-                            job.status = "CANCELLED"
-                    await db_sess.commit()
-                await self.cache_quota.set_job_state(
-                    task.session_id,
-                    {
-                        "jobId": task.session_id,
+            else:
+                await self._update_session_progress(
+                    session_id=task.session_id,
+                    status=db_status,
+                    progress_pct=progress_pct,
+                    step_order=step_current,
+                    step_message=stage_label,
+                    job_status=job_status,
+                )
+                await self._emit_realtime_event(
+                    event_name="tryon:progress",
+                    session_id=task.session_id,
+                    correlation_id=task.correlation_id,
+                    traceparent=task.traceparent,
+                    payload={
                         "sessionId": task.session_id,
-                        "status": "CANCELLED",
-                        "progressPct": 0,
-                        "stageLabel": "Đã hủy tác vụ thử đồ",
-                        "stepCurrent": 0,
-                        "stepTotal": total_steps,
-                        "resultUrl": None,
-                        "providerUsed": None,
-                        "providerBadge": None,
-                        "cacheHit": False,
-                        "cacheKey": task.cache_key,
-                        "errorCode": "JOB_CANCELLED",
-                        "errorMessage": "Tác vụ thử đồ đã được người dùng hủy.",
-                        "expiresAt": initial_expires_iso,
-                        "expiresInSeconds": self.presign_get_ttl_seconds,
-                        "quotaRemaining": refunded.remaining_quota,
+                        "status": db_status,
+                        "mode": task.mode,
+                        "providerUsed": provider_used or self.provider.provider_type,
+                        **(
+                            {"providerDisplayBadge": provider_badge}
+                            if provider_badge is not None
+                            else {}
+                        ),
+                        "progressPct": progress_pct,
+                        "stepOrder": step_current,
+                        "totalSteps": total_steps,
+                        "stepMessage": stage_label,
+                        "remainingQuota": quota_snap.remaining_quota,
                     },
-                    ttl_seconds=300,
                 )
-                return True
-            return False
 
         current_task = asyncio.current_task()
         if current_task is not None:
             self._inflight_tasks[task.session_id] = current_task
 
         try:
-            if await _check_cancelled():
+            if stage2_mode and await _check_cancelled():
                 return
 
-            # Milestone 15%: Load source portrait & analyze pose / old garment segmentation
-            await self._sync_stage2_progress(
-                task=task,
-                status_val="PROCESSING",
-                db_status="PROCESSING_STEP_1",
-                progress_pct=15,
-                stage_label="Đang phân tích khung dáng & tách lớp trang phục cũ...",
-                step_current=1,
-                step_total=total_steps,
-                quota_remaining=quota_snap.remaining_quota,
-                expires_at_iso=initial_expires_iso,
-                expires_in_seconds=self.presign_get_ttl_seconds,
-                job_status="PROCESSING",
-            )
+            if stage2_mode:
+                await _emit_step_progress(
+                    db_status="PROCESSING_STEP_1",
+                    progress_pct=15,
+                    stage_label="Đang phân tích khung dáng & tách lớp trang phục cũ...",
+                    step_current=1,
+                    job_status="PROCESSING",
+                )
 
             current_image_bytes = await self.minio.get_object_bytes(key=task.object_key)
             if not current_image_bytes:
@@ -1309,6 +1416,13 @@ class TryOnWorkerConsumer:
                 )
 
             if task.simulate_failure:
+                if not stage2_mode:
+                    await _emit_step_progress(
+                        db_status="PROCESSING_STEP_1",
+                        progress_pct=25,
+                        stage_label="Bước 1: Đang kết nối mô hình VTON...",
+                        step_current=1,
+                    )
                 await asyncio.sleep(0.08)
                 raise RuntimeError(
                     "Simulated VTON provider failure (simulateFailure=true) — automatic quota refund triggered."
@@ -1319,7 +1433,7 @@ class TryOnWorkerConsumer:
             actual_provider_badge = get_provider_display_badge(actual_provider_used)
 
             for idx, garment in enumerate(ordered_garments, start=1):
-                if await _check_cancelled():
+                if stage2_mode and await _check_cancelled():
                     return
 
                 slot_norm = normalize_garment_slot(str(garment.get("slot") or "upper"))
@@ -1335,30 +1449,31 @@ class TryOnWorkerConsumer:
                 color_hex = str(garment.get("colorHex") or garment.get("color_hex") or "").strip() or None
                 color_name = str(garment.get("colorName") or garment.get("color_name") or "").strip() or None
 
-                # Determine exact progress pct & Vietnamese stageLabel for this step
-                if idx == 1:
+                db_step_status = "PROCESSING_STEP_1" if idx == 1 else "PROCESSING_STEP_2"
+                if not stage2_mode:
+                    step_pct = int(garment.get("_pct", 60))
+                    step_label = str(garment.get("_label", ""))
+                elif idx == 1:
                     step_pct = 45
                     step_label = f"Đang ướm phom vải & xử lý cổ áo (Bước 1/{total_steps})..."
-                    db_step_status = "PROCESSING_STEP_1"
                 elif idx == 2:
                     step_pct = 72
-                    if slot_norm == "outerwear":
-                        step_label = f"Đang khoác thêm lớp áo ngoài (Bước 2/{total_steps})..."
-                    else:
-                        step_label = f"Đang phối tiếp trang phục thân dưới (Bước 2/{total_steps})..."
-                    db_step_status = "PROCESSING_STEP_2"
+                    step_label = (
+                        f"Đang khoác thêm lớp áo ngoài (Bước 2/{total_steps})..."
+                        if slot_norm == "outerwear"
+                        else f"Đang phối tiếp trang phục thân dưới (Bước 2/{total_steps})..."
+                    )
                 else:
                     step_pct = 80
                     step_label = f"Đang khoác thêm lớp áo ngoài (Bước {idx}/{total_steps})..."
-                    db_step_status = "PROCESSING_STEP_2"
 
-                # Step 1 Intermediate Cache check for OUTFIT mode (skip Step 1 when Top unchanged & Bottom changed!)
                 step1_cache_key = ""
-                if idx == 1 and total_steps >= 2 and task.person_frame_sha256:
+                if stage2_mode and idx == 1 and total_steps >= 2 and task.person_frame_sha256:
                     step1_cache_key = compute_v2_step1_cache_key(
                         person_frame_sha256=task.person_frame_sha256,
                         step1_garment=garment,
                         lighting_preset=task.lighting_preset,
+                        quality_mode=task.quality_mode,
                     )
                     cached_step1 = await self.cache_quota.get_cached(step1_cache_key)
                     cached_s1_key = (
@@ -1370,26 +1485,14 @@ class TryOnWorkerConsumer:
                         s1_bytes = await self.minio.get_object_bytes(key=cached_s1_key)
                         if s1_bytes:
                             current_image_bytes = s1_bytes
-                            final_content_type = str(
-                                cached_step1.get("contentType") or "image/webp"
-                            )
-                            actual_provider_used = str(
-                                cached_step1.get("providerUsed") or actual_provider_used
-                            )
-                            actual_provider_badge = str(
-                                cached_step1.get("providerBadge") or actual_provider_badge
-                            )
-                            await self._sync_stage2_progress(
-                                task=task,
-                                status_val="PROCESSING",
+                            final_content_type = str(cached_step1.get("contentType") or "image/webp")
+                            actual_provider_used = str(cached_step1.get("providerUsed") or actual_provider_used)
+                            actual_provider_badge = str(cached_step1.get("providerBadge") or actual_provider_badge)
+                            await _emit_step_progress(
                                 db_status=db_step_status,
                                 progress_pct=step_pct,
                                 stage_label=f"Tái sử dụng lớp áo từ bộ nhớ đệm (Bước 1/{total_steps})...",
                                 step_current=1,
-                                step_total=total_steps,
-                                quota_remaining=quota_snap.remaining_quota,
-                                expires_at_iso=initial_expires_iso,
-                                expires_in_seconds=self.presign_get_ttl_seconds,
                                 provider_used=actual_provider_used,
                                 provider_badge=actual_provider_badge,
                                 job_status="PROCESSING",
@@ -1403,23 +1506,16 @@ class TryOnWorkerConsumer:
                             )
                             continue
 
-                await self._sync_stage2_progress(
-                    task=task,
-                    status_val="PROCESSING",
+                await _emit_step_progress(
                     db_status=db_step_status,
                     progress_pct=step_pct,
                     stage_label=step_label,
                     step_current=idx,
-                    step_total=total_steps,
-                    quota_remaining=quota_snap.remaining_quota,
-                    expires_at_iso=initial_expires_iso,
-                    expires_in_seconds=self.presign_get_ttl_seconds,
                     provider_used=actual_provider_used,
                     provider_badge=actual_provider_badge,
                     job_status="PROCESSING",
                 )
 
-                # Fetch garment bytes cleanly (relative storefront /images, local public/, MinIO, HTTP, or catalog fallback)
                 garment_bytes: bytes | None = None
                 garment_url: str | None = raw_garment_url or None
                 if raw_garment_url:
@@ -1436,7 +1532,7 @@ class TryOnWorkerConsumer:
                         garment_bytes = resolved_bytes
                     if resolved_url and not garment_url:
                         garment_url = resolved_url
-                    if resolved_label and not garment_name:
+                    if resolved_label and (not stage2_mode or not garment_name):
                         garment_name = resolved_label
 
                 step_garment_category = (
@@ -1448,6 +1544,62 @@ class TryOnWorkerConsumer:
                     ).strip()
                     or None
                 )
+                slot_norm, step_garment_category = await self.reconcile_catalog_garment_slot(
+                    prod_id,
+                    slot_norm,
+                    step_garment_category,
+                )
+                step_vision_hints = task.vision_hints
+                if slot_norm == "lower" and isinstance(step_vision_hints, dict) and (
+                    "sleeveStyleHint" in step_vision_hints
+                    or "sleeve_style_hint" in step_vision_hints
+                ):
+                    # Avoid leaking upper-garment short_sleeve hint into lower-body mask truncation
+                    step_vision_hints = {
+                        k: v
+                        for k, v in step_vision_hints.items()
+                        if k not in ("sleeveStyleHint", "sleeve_style_hint")
+                    } or None
+                step_pose_landmarks = task.pose_landmarks
+                bare_leg_bytes: bytes | None = None
+                paste_back: Callable[[bytes], bytes] | None = None
+                if (
+                    slot_norm == "lower"
+                    and garment_bytes
+                    and await asyncio.to_thread(
+                        _is_short_bottom_garment,
+                        GpuRenderSlotMeta(
+                            slot="BOTTOM",
+                            product_id=prod_id,
+                            gender_affinity="",
+                            title=garment_name,
+                            garment_category=step_garment_category,
+                            # Base64 text can contain "short" by chance.
+                            image_url=None if (garment_url or "").startswith("data:") else garment_url,
+                        ),
+                        garment_bytes,
+                    )
+                ):
+                    framed = await asyncio.to_thread(
+                        _frame_photo_for_shorts, current_image_bytes, garment_bytes
+                    )
+                    if framed is not None:
+                        framed_bytes, paste_back = framed
+                        current_image_bytes, bare_leg_bytes = [
+                            await asyncio.to_thread(
+                                _prepare_person_bare_legs_for_shorts,
+                                framed_bytes,
+                                start_frac=start_frac,
+                            )
+                            for start_frac in (0.36, 0.22)
+                        ]
+                        if bare_leg_bytes is framed_bytes:
+                            # Already bare-legged, so there is nothing to blend back in.
+                            bare_leg_bytes = None
+                        # The renderer reads this hint as "stop the garment above the knee".
+                        step_vision_hints = {**(step_vision_hints or {}), "sleeveStyleHint": "short_sleeve"}
+                        # The landmarks belong to the photo, not to the re-framed picture.
+                        step_pose_landmarks = None
                 raw_g_full_body = garment.get("requiresFullBodyFraming")
                 if raw_g_full_body is None:
                     raw_g_full_body = garment.get("requires_full_body_framing")
@@ -1457,104 +1609,84 @@ class TryOnWorkerConsumer:
                     else bool(task.requires_full_body_framing)
                 )
 
-                band_start, band_end = self._compute_step_progress_band(idx, total_steps)
-                local_gpu_provider = self._resolve_local_gpu_provider()
                 poller_task: asyncio.Task[None] | None = None
-
-                if local_gpu_provider is not None and callable(
-                    getattr(local_gpu_provider, "fetch_job_progress", None)
-                ):
-
-                    async def _poll_worker_progress(
-                        *,
-                        _step_idx: int = idx,
-                        _db_step_status: str = db_step_status,
-                        _band_start: int = band_start,
-                        _band_end: int = band_end,
-                        _fallback_label: str = step_label,
-                    ) -> None:
-                        last_pct = _band_start
-                        last_label = _fallback_label
-                        interval = max(0.01, float(self.progress_poll_interval_seconds or 1.5))
-                        while True:
-                            await asyncio.sleep(interval)
-                            if await self.cache_quota.is_job_cancelled(task.session_id):
-                                if callable(getattr(local_gpu_provider, "cancel_job", None)):
-                                    try:
-                                        await local_gpu_provider.cancel_job(task.session_id)
-                                    except Exception:
-                                        pass
-                                return
-                            try:
-                                prog = await local_gpu_provider.fetch_job_progress(task.session_id)
-                            except Exception:
-                                continue
-                            if not isinstance(prog, dict):
-                                continue
-
-                            raw_pct_val = prog.get("progressPct")
-                            mapped_pct = last_pct
-                            if isinstance(raw_pct_val, (int, float)):
-                                clamped = max(0.0, min(100.0, float(raw_pct_val)))
-                                mapped_pct = int(
-                                    round(
-                                        _band_start
-                                        + (_band_end - _band_start) * (clamped / 100.0)
+                if stage2_mode:
+                    band_start, band_end = self._compute_step_progress_band(idx, total_steps)
+                    local_gpu_provider = self._resolve_local_gpu_provider()
+                    if local_gpu_provider is not None and callable(
+                        getattr(local_gpu_provider, "fetch_job_progress", None)
+                    ):
+                        async def _poll_worker_progress(
+                            *,
+                            _step_idx: int = idx,
+                            _db_step_status: str = db_step_status,
+                            _band_start: int = band_start,
+                            _band_end: int = band_end,
+                            _fallback_label: str = step_label,
+                        ) -> None:
+                            last_pct = _band_start
+                            last_label = _fallback_label
+                            interval = max(0.01, float(self.progress_poll_interval_seconds or 1.5))
+                            while True:
+                                await asyncio.sleep(interval)
+                                if await self.cache_quota.is_job_cancelled(task.session_id):
+                                    if callable(getattr(local_gpu_provider, "cancel_job", None)):
+                                        try:
+                                            await local_gpu_provider.cancel_job(task.session_id)
+                                        except Exception:
+                                            pass
+                                    return
+                                try:
+                                    prog = await local_gpu_provider.fetch_job_progress(task.session_id)
+                                except Exception:
+                                    continue
+                                if not isinstance(prog, dict):
+                                    continue
+                                raw_pct_val = prog.get("progressPct")
+                                mapped_pct = last_pct
+                                if isinstance(raw_pct_val, (int, float)):
+                                    clamped = max(0.0, min(100.0, float(raw_pct_val)))
+                                    mapped_pct = max(
+                                        _band_start,
+                                        min(
+                                            _band_end,
+                                            int(round(_band_start + (_band_end - _band_start) * (clamped / 100.0))),
+                                        ),
                                     )
-                                )
-                                mapped_pct = max(_band_start, min(_band_end, mapped_pct))
-
-                            raw_step = prog.get("step")
-                            raw_total = prog.get("totalSteps")
-                            worker_msg = str(prog.get("message") or "").strip()
-                            if (
-                                isinstance(raw_step, int)
-                                and isinstance(raw_total, int)
-                                and raw_total > 0
-                                and raw_step > 0
-                            ):
-                                if total_steps > 1:
+                                raw_step, raw_total = prog.get("step"), prog.get("totalSteps")
+                                worker_msg = str(prog.get("message") or "").strip()
+                                if (
+                                    isinstance(raw_step, int)
+                                    and isinstance(raw_total, int)
+                                    and raw_total > 0
+                                    and raw_step > 0
+                                ):
                                     live_label = (
-                                        f"Đang dệt phom vải AI "
-                                        f"(Bước {_step_idx}/{total_steps} · bước {raw_step}/{raw_total})..."
+                                        f"Đang dệt phom vải AI (Bước {_step_idx}/{total_steps} · bước {raw_step}/{raw_total})..."
+                                        if total_steps > 1
+                                        else f"Đang dệt phom vải AI (bước {raw_step}/{raw_total})..."
                                     )
                                 else:
-                                    live_label = (
-                                        f"Đang dệt phom vải AI (bước {raw_step}/{raw_total})..."
-                                    )
-                            elif worker_msg:
-                                live_label = worker_msg
-                            else:
-                                live_label = _fallback_label
+                                    live_label = worker_msg or _fallback_label
+                                if mapped_pct > last_pct or (live_label != last_label and mapped_pct >= last_pct):
+                                    last_pct, last_label = max(last_pct, mapped_pct), live_label
+                                    try:
+                                        await _emit_step_progress(
+                                            db_status=_db_step_status,
+                                            progress_pct=last_pct,
+                                            stage_label=last_label,
+                                            step_current=_step_idx,
+                                            provider_used=actual_provider_used,
+                                            provider_badge=actual_provider_badge,
+                                            job_status="PROCESSING",
+                                        )
+                                    except Exception:
+                                        pass
 
-                            if mapped_pct > last_pct or (
-                                live_label != last_label and mapped_pct >= last_pct
-                            ):
-                                last_pct = max(last_pct, mapped_pct)
-                                last_label = live_label
-                                try:
-                                    await self._sync_stage2_progress(
-                                        task=task,
-                                        status_val="PROCESSING",
-                                        db_status=_db_step_status,
-                                        progress_pct=last_pct,
-                                        stage_label=last_label,
-                                        step_current=_step_idx,
-                                        step_total=total_steps,
-                                        quota_remaining=quota_snap.remaining_quota,
-                                        expires_at_iso=initial_expires_iso,
-                                        expires_in_seconds=self.presign_get_ttl_seconds,
-                                        provider_used=actual_provider_used,
-                                        provider_badge=actual_provider_badge,
-                                        job_status="PROCESSING",
-                                    )
-                                except Exception:
-                                    pass
-
-                    poller_task = asyncio.create_task(
-                        _poll_worker_progress(),
-                        name=f"tryon-progress-{task.session_id[:8]}-{idx}",
-                    )
+                        poller_task = asyncio.create_task(
+                            _poll_worker_progress(),
+                            name=f"tryon-progress-{task.session_id[:8]}-{idx}",
+                        )
 
                 try:
                     (
@@ -1574,14 +1706,21 @@ class TryOnWorkerConsumer:
                         color_hex=color_hex,
                         color_name=color_name,
                         lighting_preset=task.lighting_preset,
-                        pose_landmarks=task.pose_landmarks,
+                        pose_landmarks=step_pose_landmarks,
                         step_order=idx,
                         total_steps=total_steps,
                         correlation_id=task.correlation_id,
                         garment_category=step_garment_category,
                         requires_full_body_framing=step_full_body,
-                        vision_hints=task.vision_hints,
+                        vision_hints=step_vision_hints,
                         job_id=task.session_id,
+                        prefer_synthesize=stage2_mode,
+                        skip_person_enhance=paste_back is not None,
+                        **(
+                            {"quality_mode": task.quality_mode}
+                            if task.quality_mode is not None
+                            else {}
+                        ),
                     )
                 finally:
                     if poller_task is not None:
@@ -1590,6 +1729,13 @@ class TryOnWorkerConsumer:
 
                 current_image_bytes = step_bytes
                 final_content_type = step_ct
+                if bare_leg_bytes is not None:
+                    current_image_bytes = await asyncio.to_thread(
+                        _harmonize_shorts_bare_knees, current_image_bytes, bare_leg_bytes
+                    )
+                if paste_back is not None:
+                    current_image_bytes = await asyncio.to_thread(paste_back, current_image_bytes)
+                    final_content_type = "image/webp"
                 actual_provider_used = step_provider_used
                 actual_provider_badge = step_provider_badge
 
@@ -1601,8 +1747,7 @@ class TryOnWorkerConsumer:
                     api_latency_ms=step_latency_ms,
                 )
 
-                # Cache intermediate Step 1 result for OUTFIT mode (TTL 900s)
-                if idx == 1 and total_steps >= 2 and step1_cache_key:
+                if stage2_mode and idx == 1 and total_steps >= 2 and step1_cache_key:
                     s1_ext = (
                         "png"
                         if final_content_type == "image/png"
@@ -1630,158 +1775,161 @@ class TryOnWorkerConsumer:
                     except Exception as cache_exc:
                         logger.debug("Step 1 intermediate cache store skipped: %s", cache_exc)
 
-            if await _check_cancelled():
-                return
+            if stage2_mode:
+                if await _check_cancelled():
+                    return
+                await _emit_step_progress(
+                    db_status="PROCESSING_STEP_2" if total_steps > 1 else "PROCESSING_STEP_1",
+                    progress_pct=85,
+                    stage_label="Đang dệt nếp gấp & cân bằng ánh sáng phòng...",
+                    step_current=total_steps,
+                    provider_used=actual_provider_used,
+                    provider_badge=actual_provider_badge,
+                )
 
-            # Milestone 85%: Final crease/fold harmonizing & 768x1024 output normalization
-            await self._sync_stage2_progress(
-                task=task,
-                status_val="PROCESSING",
-                db_status="PROCESSING_STEP_2" if total_steps > 1 else "PROCESSING_STEP_1",
-                progress_pct=85,
-                stage_label="Đang dệt nếp gấp & cân bằng ánh sáng phòng...",
-                step_current=total_steps,
-                step_total=total_steps,
-                quota_remaining=quota_snap.remaining_quota,
-                expires_at_iso=initial_expires_iso,
-                expires_in_seconds=self.presign_get_ttl_seconds,
-                provider_used=actual_provider_used,
-                provider_badge=actual_provider_badge,
-            )
-
-            # Shield 3: Strip 100% of EXIF/metadata & re-encode clean WebP before storing in private MinIO
-            current_image_bytes = await asyncio.to_thread(
-                MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+            result_object_key = await self._store_session_result(
+                task.session_id,
                 current_image_bytes,
+                fit_768x1024=stage2_mode,
             )
-            current_image_bytes, final_content_type = await asyncio.to_thread(
-                _normalize_output_768x1024,
-                current_image_bytes,
-                "image/webp",
-            )
-
-            result_object_key = f"results/{task.session_id}.webp"
-            await self.minio.put_object_bytes(
-                key=result_object_key,
-                data=current_image_bytes,
-                content_type="image/webp",
-            )
+            result_url = result_image_url(task.session_id)
 
             now = utcnow()
             expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
             expires_at_iso = expires_at.isoformat()
             total_duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-            result_url = await self.minio.generate_presigned_get_url(
-                key=result_object_key,
-                expires_in=self.presign_get_ttl_seconds,
+            done_msg = (
+                "Hoàn tất ướm thử"
+                if stage2_mode
+                else "Hoàn tất ướm thử AI — Ảnh tự động xóa sau 15 phút"
             )
+            cache_store_key = (task.cache_key or task.cache_hash) if stage2_mode else task.cache_hash
 
-            # Write Stage 2 `tryon:v2:` Redis cache (TTL = 900s) BEFORE marking DB COMPLETED
-            # so any immediate repeat request after polling/Socket.io completion is guaranteed a Cache HIT!
-            cache_store_key = task.cache_key or task.cache_hash
-            await self.cache_quota.set_cached(
-                cache_store_key,
-                {
-                    "resultObjectKey": result_object_key,
-                    "sessionId": task.session_id,
+            if stage2_mode:
+                await self.cache_quota.set_cached(
+                    cache_store_key,
+                    {
+                        "resultObjectKey": result_object_key,
+                        "sessionId": task.session_id,
+                        "jobId": task.session_id,
+                        "mode": task.mode,
+                        "stepTotal": total_steps,
+                        "providerUsed": actual_provider_used,
+                        "providerBadge": actual_provider_badge,
+                        "providerDisplayBadge": actual_provider_badge,
+                        "lightingPreset": task.lighting_preset,
+                        "createdAt": now.isoformat(),
+                        "expiresAt": expires_at_iso,
+                    },
+                    ttl_seconds=self.presign_get_ttl_seconds,
+                )
+                demand_signals: dict[str, str | None] = {}
+                for g in ordered_garments:
+                    pid = str(g.get("productId") or g.get("product_id") or "").strip()
+                    if pid and pid not in demand_signals:
+                        demand_signals[pid] = (
+                            str(g.get("variantId") or g.get("variant_id") or "").strip() or None
+                        )
+                completed_payload: dict[str, Any] = {
                     "jobId": task.session_id,
+                    "sessionId": task.session_id,
+                    "userId": task.user_id,
+                    "guestSessionId": task.guest_session_id,
+                    "status": "COMPLETED",
                     "mode": task.mode,
-                    "stepTotal": total_steps,
                     "providerUsed": actual_provider_used,
                     "providerBadge": actual_provider_badge,
                     "providerDisplayBadge": actual_provider_badge,
-                    "lightingPreset": task.lighting_preset,
-                    "createdAt": now.isoformat(),
+                    "cleanCollarApplied": True,
+                    "progressPct": 100,
+                    "stageLabel": done_msg,
+                    "stepMessage": done_msg,
+                    "stepCurrent": total_steps,
+                    "stepOrder": total_steps,
+                    "stepTotal": total_steps,
+                    "totalSteps": total_steps,
+                    "resultUrl": result_url,
+                    "resultImageUrl": result_url,
+                    "sanitizedMinioPresignedUrl": result_url,
+                    "cacheHit": False,
+                    "cacheKey": task.cache_key,
+                    "errorCode": None,
+                    "errorMessage": None,
                     "expiresAt": expires_at_iso,
-                },
-                ttl_seconds=self.presign_get_ttl_seconds,
-            )
-
-            completed_payload: dict[str, Any] = {
-                "jobId": task.session_id,
-                "sessionId": task.session_id,
-                "userId": task.user_id,
-                "guestSessionId": task.guest_session_id,
-                "status": "COMPLETED",
-                "mode": task.mode,
-                "providerUsed": actual_provider_used,
-                "providerBadge": actual_provider_badge,
-                "providerDisplayBadge": actual_provider_badge,
-                "cleanCollarApplied": True,
-                "progressPct": 100,
-                "stageLabel": "Hoàn tất ướm thử",
-                "stepMessage": "Hoàn tất ướm thử",
-                "stepCurrent": total_steps,
-                "stepOrder": total_steps,
-                "stepTotal": total_steps,
-                "totalSteps": total_steps,
-                "resultUrl": result_url,
-                "resultImageUrl": result_url,
-                "sanitizedMinioPresignedUrl": result_url,
-                "cacheHit": False,
-                "cacheKey": task.cache_key,
-                "errorCode": None,
-                "errorMessage": None,
-                "expiresAt": expires_at_iso,
-                "purgeAt": expires_at_iso,
-                "expiresInSeconds": self.presign_get_ttl_seconds,
-                "totalDurationMs": total_duration_ms,
-                "quotaRemaining": quota_snap.remaining_quota,
-                "remainingQuota": quota_snap.remaining_quota,
-                "isPurged": False,
-            }
-            await self.cache_quota.set_job_state(
-                task.session_id,
-                completed_payload,
-                ttl_seconds=self.presign_get_ttl_seconds,
-            )
-
-            # Persist TryOnResult, update TryOnSession=COMPLETED, record anonymous THU_THANH_CONG signal
-            async with self.db.session() as db_sess:
-                sess_row = await db_sess.get(TryOnSession, task.session_id)
-                if sess_row is not None:
-                    sess_row.status = "COMPLETED"
-                    sess_row.provider_used = actual_provider_used[:32]
-                    sess_row.provider_display_badge = actual_provider_badge[:96]
-                    sess_row.error_code = None
-                    sess_row.error_message = None
-                    sess_row.progress_pct = 100
-                    sess_row.step_order = total_steps
-                    sess_row.step_message = "Hoàn tất ướm thử"
-                    sess_row.total_duration_ms = total_duration_ms
-                    sess_row.expires_at = expires_at
-                    sess_row.completed_at = now
-
-                db_sess.add(
-                    TryOnResult(
-                        id=str(uuid4()),
-                        session_id=task.session_id,
-                        result_object_key=result_object_key,
-                        is_purged=False,
-                        satisfaction_rating=None,
-                        expires_at=expires_at,
-                        created_at=now,
-                    )
+                    "purgeAt": expires_at_iso,
+                    "expiresInSeconds": self.presign_get_ttl_seconds,
+                    "totalDurationMs": total_duration_ms,
+                    "quotaRemaining": quota_snap.remaining_quota,
+                    "remainingQuota": quota_snap.remaining_quota,
+                    "isPurged": False,
+                }
+                await self.cache_quota.set_job_state(
+                    task.session_id,
+                    completed_payload,
+                    ttl_seconds=self.presign_get_ttl_seconds,
                 )
-
-                seen_pids: set[str] = set()
-                for g in ordered_garments:
-                    pid = str(g.get("productId") or g.get("product_id") or "").strip()
-                    vid = str(g.get("variantId") or g.get("variant_id") or "").strip() or None
-                    if pid and pid not in seen_pids:
-                        seen_pids.add(pid)
-                        db_sess.add(
-                            TryOnDemandEvent(
-                                id=str(uuid4()),
-                                product_id=pid,
-                                sku_id=vid,
-                                session_id=task.session_id,
-                                user_id=task.user_id,
-                                signal_type="THU_THANH_CONG",
-                                created_at=now,
-                            )
-                        )
-                await db_sess.commit()
+                await self._persist_completed_session(
+                    task,
+                    result_object_key=result_object_key,
+                    now=now,
+                    result_expires_at=expires_at,
+                    demand_signals=demand_signals,
+                    signal_type="THU_THANH_CONG",
+                    provider_used=actual_provider_used[:32],
+                    provider_display_badge=actual_provider_badge[:96],
+                    step_order=total_steps,
+                    step_message=done_msg,
+                    total_duration_ms=total_duration_ms,
+                    expires_at=expires_at,
+                )
+            else:
+                product_ids = (task.upper_product_id, task.lower_product_id, task.one_piece_product_id)
+                await self._persist_completed_session(
+                    task,
+                    result_object_key=result_object_key,
+                    now=now,
+                    result_expires_at=expires_at,
+                    demand_signals={pid: None for pid in product_ids if pid},
+                    signal_type="TRYON_COMPLETED",
+                    provider_used=actual_provider_used,
+                    provider_display_badge=actual_provider_badge,
+                    step_order=total_steps,
+                    step_message=done_msg,
+                    total_duration_ms=total_duration_ms,
+                )
+                await self.cache_quota.set_cached(
+                    cache_store_key,
+                    {
+                        "resultObjectKey": result_object_key,
+                        "sessionId": task.session_id,
+                        "mode": task.mode,
+                        "providerUsed": actual_provider_used,
+                        "providerDisplayBadge": actual_provider_badge,
+                        "createdAt": now.isoformat(),
+                        "expiresAt": expires_at_iso,
+                    },
+                    ttl_seconds=self.presign_get_ttl_seconds,
+                )
+                completed_payload = {
+                    "sessionId": task.session_id,
+                    "status": "COMPLETED",
+                    "mode": task.mode,
+                    "providerUsed": actual_provider_used,
+                    "providerDisplayBadge": actual_provider_badge,
+                    "progressPct": 100,
+                    "stepOrder": total_steps,
+                    "totalSteps": total_steps,
+                    "stepMessage": done_msg,
+                    "resultUrl": result_url,
+                    "sanitizedMinioPresignedUrl": result_url,
+                    "errorCode": None,
+                    "errorMessage": None,
+                    "expiresAt": expires_at_iso,
+                    "purgeAt": expires_at_iso,
+                    "totalDurationMs": total_duration_ms,
+                    "remainingQuota": quota_snap.remaining_quota,
+                    "isPurged": False,
+                }
 
             await self._emit_realtime_event(
                 event_name="tryon:completed",
@@ -1792,7 +1940,7 @@ class TryOnWorkerConsumer:
             )
 
         except asyncio.CancelledError:
-            if await self.cache_quota.is_job_cancelled(task.session_id):
+            if stage2_mode and await self.cache_quota.is_job_cancelled(task.session_id):
                 local_gpu = self._resolve_local_gpu_provider()
                 if local_gpu is not None and callable(getattr(local_gpu, "cancel_job", None)):
                     try:
@@ -1804,7 +1952,7 @@ class TryOnWorkerConsumer:
             raise
 
         except Exception as exc:
-            if await self.cache_quota.is_job_cancelled(task.session_id):
+            if stage2_mode and await self.cache_quota.is_job_cancelled(task.session_id):
                 await _check_cancelled()
                 return
 
@@ -1815,102 +1963,115 @@ class TryOnWorkerConsumer:
             is_upstream_domain_err = isinstance(
                 exc, (LocalVtonWorkerOfflineError, VtonUpstreamBusyError)
             )
+            default_err_code = "VTON_SYNTHESIS_FAILED" if stage2_mode else "VTON_PROVIDER_ERROR"
             error_code = (
                 str(getattr(exc, "code", "") or "POSE_TOO_CLOSE")
                 if is_pose_err
                 else (
                     str(getattr(exc, "code", "") or "LOCAL_VTON_WORKER_OFFLINE")
-                    if is_upstream_domain_err
-                    else ("SIMULATED_FAILURE" if task.simulate_failure else "VTON_SYNTHESIS_FAILED")
+                    if (stage2_mode and is_upstream_domain_err)
+                    else ("SIMULATED_FAILURE" if task.simulate_failure else default_err_code)
                 )
             )
-            is_retryable_err = (
+            can_defer = (
                 (not is_pose_err)
                 and (not task.simulate_failure)
                 and _is_retryable_tryon_exception(exc)
+                if stage2_mode
+                else (not is_pose_err)
             )
-            if is_retryable_err and defer_failure_finalization:
+            if can_defer and defer_failure_finalization:
                 raise
 
-            error_msg = (
-                str(getattr(exc, "message", "") or exc)
-                if (is_pose_err or is_upstream_domain_err)
-                else (
-                    "Không thể xử lý ảnh thử đồ lúc này — Đã hoàn trả lại +1 lượt thử đồ AI."
+            if stage2_mode:
+                error_msg = (
+                    str(getattr(exc, "message", "") or exc)
+                    if (is_pose_err or is_upstream_domain_err)
+                    else "Không thể xử lý ảnh thử đồ lúc này — Đã hoàn trả lại +1 lượt thử đồ AI."
                 )
-            )
-            err_details = getattr(exc, "details", None)
+                stage_fail_label = _stage_failure_label_for_code(error_code, is_pose_err=is_pose_err)
+                refunded_snap = await self.cache_quota.refund_quota(
+                    task.user_id,
+                    task.ip_address,
+                    loyalty_tier=task.loyalty_tier,
+                    job_id=task.session_id,
+                )
+            else:
+                error_msg = (
+                    str(getattr(exc, "message", "") or exc)
+                    if is_pose_err
+                    else (str(exc) or exc.__class__.__name__)
+                )
+                stage_fail_label = (
+                    "Ảnh chụp quá gần khuôn mặt — Đã hoàn trả lại +1 lượt thử đồ AI"
+                    if is_pose_err
+                    else "Xử lý thất bại — Đã hoàn trả lại +1 lượt thử đồ AI"
+                )
+                refunded_snap = await self.cache_quota.refund_dual_quota(
+                    user_id=task.user_id,
+                    ip_address=task.ip_address,
+                    loyalty_tier=task.loyalty_tier,
+                )
+
             total_duration_ms = max(1, int((time.perf_counter() - started) * 1000))
             now = utcnow()
-
-            refunded_snap = await self.cache_quota.refund_quota(
-                task.user_id,
-                task.ip_address,
-                loyalty_tier=task.loyalty_tier,
-                job_id=task.session_id,
-            )
             default_badge = get_provider_display_badge(self.provider.provider_type)
-            stage_fail_label = _stage_failure_label_for_code(
-                error_code,
-                is_pose_err=is_pose_err,
+            await self._finalize_session_rows(
+                task.session_id,
+                status="FAILED",
+                error_code=error_code[:64],
+                error_message=error_msg,
+                provider_display_badge=default_badge,
+                step_message=stage_fail_label,
+                total_duration_ms=total_duration_ms,
+                completed_at=now,
             )
-
-            async with self.db.session() as db_sess:
-                sess_row = await db_sess.get(TryOnSession, task.session_id)
-                if sess_row is not None:
-                    sess_row.status = "FAILED"
-                    sess_row.error_code = error_code[:64]
-                    sess_row.error_message = error_msg
-                    sess_row.provider_display_badge = default_badge
-                    sess_row.step_message = stage_fail_label
-                    sess_row.total_duration_ms = total_duration_ms
-                    sess_row.completed_at = now
-                jobs_res = await db_sess.execute(
-                    select(TryOnJob).where(TryOnJob.session_id == task.session_id)
-                )
-                for job in jobs_res.scalars().all():
-                    if job.status in ("QUEUED", "PROCESSING"):
-                        job.status = "FAILED"
-                await db_sess.commit()
 
             failed_payload: dict[str, Any] = {
-                "jobId": task.session_id,
                 "sessionId": task.session_id,
-                "userId": task.user_id,
-                "guestSessionId": task.guest_session_id,
                 "status": "FAILED",
                 "mode": task.mode,
                 "providerUsed": str(self.provider.provider_type),
-                "providerBadge": default_badge,
                 "providerDisplayBadge": default_badge,
                 "progressPct": 0,
-                "stageLabel": stage_fail_label,
-                "stepMessage": stage_fail_label,
-                "stepCurrent": 0,
                 "stepOrder": 0,
-                "stepTotal": total_steps,
                 "totalSteps": total_steps,
+                "stepMessage": stage_fail_label,
                 "resultUrl": None,
-                "resultImageUrl": None,
-                "cacheHit": False,
-                "cacheKey": task.cache_key,
                 "errorCode": error_code,
                 "message": error_msg,
                 "errorMessage": error_msg,
-                "expiresAt": initial_expires_iso,
-                "expiresInSeconds": 0,
                 "totalDurationMs": total_duration_ms,
-                "quotaRemaining": refunded_snap.remaining_quota,
                 "remainingQuota": refunded_snap.remaining_quota,
                 "quotaRefunded": True,
             }
-            if isinstance(err_details, dict) and err_details:
-                failed_payload["errorDetails"] = err_details
-            await self.cache_quota.set_job_state(
-                task.session_id,
-                failed_payload,
-                ttl_seconds=300,
-            )
+            if stage2_mode:
+                err_details = getattr(exc, "details", None)
+                failed_payload.update(
+                    {
+                        "jobId": task.session_id,
+                        "userId": task.user_id,
+                        "guestSessionId": task.guest_session_id,
+                        "providerBadge": default_badge,
+                        "stageLabel": stage_fail_label,
+                        "stepCurrent": 0,
+                        "stepTotal": total_steps,
+                        "resultImageUrl": None,
+                        "cacheHit": False,
+                        "cacheKey": task.cache_key,
+                        "expiresAt": initial_expires_iso,
+                        "expiresInSeconds": 0,
+                        "quotaRemaining": refunded_snap.remaining_quota,
+                    }
+                )
+                if isinstance(err_details, dict) and err_details:
+                    failed_payload["errorDetails"] = err_details
+                await self.cache_quota.set_job_state(
+                    task.session_id,
+                    failed_payload,
+                    ttl_seconds=300,
+                )
+
             await self._emit_realtime_event(
                 event_name="tryon:failed",
                 session_id=task.session_id,
@@ -1931,6 +2092,20 @@ class TryOnWorkerConsumer:
             ):
                 self._inflight_tasks.pop(task.session_id, None)
 
+    async def _execute_stage2_session(
+        self,
+        task: TryOnQueuedTask,
+        *,
+        defer_failure_finalization: bool = False,
+        raise_on_transient_error: bool = False,
+    ) -> None:
+        await self._run_tryon_session_pipeline(
+            task,
+            stage2_mode=True,
+            defer_failure_finalization=defer_failure_finalization,
+            raise_on_transient_error=raise_on_transient_error,
+        )
+
     async def execute_session(
         self,
         task: TryOnQueuedTask,
@@ -1938,415 +2113,12 @@ class TryOnWorkerConsumer:
         defer_failure_finalization: bool = False,
         raise_on_transient_error: bool = False,
     ) -> None:
-        if task.is_stage2 and task.garments:
-            await self._execute_stage2_session(
-                task,
-                defer_failure_finalization=defer_failure_finalization,
-                raise_on_transient_error=raise_on_transient_error,
-            )
-            return
-
-        if self.db is None or self.minio is None:
-            raise RuntimeError("Worker requires initialized TryOnDatabase and MinioStorageClient.")
-
-        started = time.perf_counter()
-        quota_snap = await self.cache_quota.get_dual_quota(
-            user_id=task.user_id,
-            ip_address=task.ip_address,
-            loyalty_tier=task.loyalty_tier,
+        await self._run_tryon_session_pipeline(
+            task,
+            stage2_mode=bool(task.is_stage2 and task.garments),
+            defer_failure_finalization=defer_failure_finalization,
+            raise_on_transient_error=raise_on_transient_error,
         )
-
-        # Build step plan
-        steps: list[tuple[int, VTONStepCategory, str | None, str | None, int, str]] = []
-        if task.mode == "MIX_MATCH_OUTFIT":
-            steps.append(
-                (
-                    1,
-                    "UPPER",
-                    task.upper_product_id or task.one_piece_product_id or "garment-upper",
-                    task.upper_variant_id or task.one_piece_variant_id,
-                    45,
-                    "Bước 1/2: Đang ướm phom Áo (45%)",
-                )
-            )
-            steps.append(
-                (
-                    2,
-                    "LOWER",
-                    task.lower_product_id or "garment-lower",
-                    task.lower_variant_id,
-                    85,
-                    "Bước 2/2: Đang hoàn thiện Quần/Chân váy (85%)",
-                )
-            )
-        else:
-            if task.one_piece_product_id:
-                cat: VTONStepCategory = "OVERALL"
-                pid = task.one_piece_product_id
-                vid = task.one_piece_variant_id
-                msg = "Bước 1/1: Đang dựng phom Đầm nguyên bộ (60%)"
-            elif task.lower_product_id and not task.upper_product_id:
-                cat = "LOWER"
-                pid = task.lower_product_id
-                vid = task.lower_variant_id
-                msg = "Bước 1/1: Đang dựng phom Quần/Chân váy (60%)"
-            else:
-                cat = "UPPER"
-                pid = task.upper_product_id or "garment-upper"
-                vid = task.upper_variant_id
-                msg = "Bước 1/1: Đang dựng phom Áo (60%)"
-            steps.append((1, cat, pid, vid, 60, msg))
-
-        total_steps = len(steps)
-
-        try:
-            # 1. Fetch source user portrait from MinIO
-            current_image_bytes = await self.minio.get_object_bytes(key=task.object_key)
-            if not current_image_bytes:
-                raise RuntimeError(
-                    f"Source portrait object '{task.object_key}' not found in {self.minio.private_bucket}."
-                )
-
-            # 2. Handle dev/test simulated failure cleanly (after emitting step 1 start)
-            if task.simulate_failure:
-                await self._update_session_progress(
-                    session_id=task.session_id,
-                    status="PROCESSING_STEP_1",
-                    progress_pct=25,
-                    step_order=1,
-                    step_message="Bước 1: Đang kết nối mô hình VTON...",
-                )
-                await self._emit_realtime_event(
-                    event_name="tryon:progress",
-                    session_id=task.session_id,
-                    correlation_id=task.correlation_id,
-                    traceparent=task.traceparent,
-                    payload={
-                        "sessionId": task.session_id,
-                        "status": "PROCESSING_STEP_1",
-                        "mode": task.mode,
-                        "providerUsed": self.provider.provider_type,
-                        "progressPct": 25,
-                        "stepOrder": 1,
-                        "totalSteps": total_steps,
-                        "stepMessage": "Bước 1: Đang kết nối mô hình VTON...",
-                        "remainingQuota": quota_snap.remaining_quota,
-                    },
-                )
-                await asyncio.sleep(0.12)
-                raise RuntimeError(
-                    "Simulated VTON provider failure (simulateFailure=true) — automatic quota refund triggered."
-                )
-
-            # 3. Execute 1-step or 2-step sequential VTON compositing
-            final_content_type = "image/webp"
-            actual_provider_type = self.provider.provider_type
-            actual_provider_badge = get_provider_display_badge(actual_provider_type)
-            for step_order, category, prod_id, var_id, pct, step_msg in steps:
-                status_label = (
-                    "PROCESSING_STEP_1" if step_order == 1 else "PROCESSING_STEP_2"
-                )
-                await self._update_session_progress(
-                    session_id=task.session_id,
-                    status=status_label,
-                    progress_pct=pct,
-                    step_order=step_order,
-                    step_message=step_msg,
-                    job_status="PROCESSING",
-                )
-                await self._emit_realtime_event(
-                    event_name="tryon:progress",
-                    session_id=task.session_id,
-                    correlation_id=task.correlation_id,
-                    traceparent=task.traceparent,
-                    payload={
-                        "sessionId": task.session_id,
-                        "status": status_label,
-                        "mode": task.mode,
-                        "providerUsed": actual_provider_type,
-                        "providerDisplayBadge": actual_provider_badge,
-                        "progressPct": pct,
-                        "stepOrder": step_order,
-                        "totalSteps": total_steps,
-                        "stepMessage": step_msg,
-                        "remainingQuota": quota_snap.remaining_quota,
-                    },
-                )
-
-                garment_bytes, garment_url, garment_label = await self._resolve_garment_image(
-                    prod_id, var_id
-                )
-                render_kwargs: dict[str, Any] = {
-                    "person_image_bytes": current_image_bytes,
-                    "garment_image_bytes": garment_bytes,
-                    "garment_image_url": garment_url,
-                    "garment_category": category,
-                    "garment_label": garment_label,
-                    "step_order": step_order,
-                    "total_steps": total_steps,
-                    "pose_landmarks": task.pose_landmarks,
-                }
-                render_sig = inspect.signature(self.provider.render_step)
-                if "semantic_garment_category" in render_sig.parameters:
-                    render_kwargs["semantic_garment_category"] = task.garment_category
-                if "requires_full_body_framing" in render_sig.parameters:
-                    render_kwargs["requires_full_body_framing"] = bool(
-                        task.requires_full_body_framing
-                    )
-                if "vision_hints" in render_sig.parameters and task.vision_hints is not None:
-                    render_kwargs["vision_hints"] = task.vision_hints
-                step_result = await self.provider.render_step(**render_kwargs)
-                current_image_bytes = step_result.image_bytes
-                final_content_type = step_result.content_type
-                actual_provider_type = step_result.provider_type
-                actual_provider_badge = (
-                    step_result.provider_display_badge
-                    or get_provider_display_badge(step_result.provider_type)
-                )
-
-                await self._mark_job_completed(
-                    session_id=task.session_id,
-                    step_order=step_order,
-                    external_job_id=step_result.external_job_id,
-                    estimated_cost_usd=step_result.estimated_cost_usd,
-                    api_latency_ms=step_result.latency_ms,
-                )
-
-            # 4. Shield 3: Strip EXIF/metadata -> clean WebP & save into `atelier-private-tryon/results/{sessionId}.webp`
-            current_image_bytes = await asyncio.to_thread(
-                MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
-                current_image_bytes,
-            )
-            result_object_key = f"results/{task.session_id}.webp"
-            await self.minio.put_object_bytes(
-                key=result_object_key,
-                data=current_image_bytes,
-                content_type="image/webp",
-            )
-
-            now = utcnow()
-            expires_at = now + timedelta(minutes=self.purge_ttl_minutes)
-            total_duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-            result_url = await self.minio.generate_presigned_get_url(
-                key=result_object_key,
-                expires_in=self.presign_get_ttl_seconds,
-            )
-
-            # 5. Persist TryOnResult, update TryOnSession=COMPLETED, log TRYON_COMPLETED demand signals
-            async with self.db.session() as db_sess:
-                sess_row = await db_sess.get(TryOnSession, task.session_id)
-                if sess_row is not None:
-                    sess_row.status = "COMPLETED"
-                    sess_row.provider_used = actual_provider_type
-                    sess_row.provider_display_badge = actual_provider_badge
-                    sess_row.error_code = None
-                    sess_row.error_message = None
-                    sess_row.progress_pct = 100
-                    sess_row.step_order = total_steps
-                    sess_row.step_message = "Hoàn tất ướm thử AI — Ảnh tự động xóa sau 15 phút"
-                    sess_row.total_duration_ms = total_duration_ms
-                    sess_row.completed_at = now
-
-                db_sess.add(
-                    TryOnResult(
-                        id=str(uuid4()),
-                        session_id=task.session_id,
-                        result_object_key=result_object_key,
-                        is_purged=False,
-                        satisfaction_rating=None,
-                        expires_at=expires_at,
-                        created_at=now,
-                    )
-                )
-
-                product_ids = [
-                    p
-                    for p in (
-                        task.upper_product_id,
-                        task.lower_product_id,
-                        task.one_piece_product_id,
-                    )
-                    if p
-                ]
-                for pid in dict.fromkeys(product_ids):
-                    db_sess.add(
-                        TryOnDemandEvent(
-                            id=str(uuid4()),
-                            product_id=pid,
-                            sku_id=None,
-                            session_id=task.session_id,
-                            user_id=task.user_id,
-                            signal_type="TRYON_COMPLETED",
-                            created_at=now,
-                        )
-                    )
-                await db_sess.commit()
-
-            # 6. Save Redis SHA-256 Content-Hash Cache (TTL = 900s)
-            await self.cache_quota.set_cached(
-                task.cache_hash,
-                {
-                    "resultObjectKey": result_object_key,
-                    "sessionId": task.session_id,
-                    "mode": task.mode,
-                    "providerUsed": actual_provider_type,
-                    "providerDisplayBadge": actual_provider_badge,
-                    "createdAt": now.isoformat(),
-                    "expiresAt": expires_at.isoformat(),
-                },
-                ttl_seconds=self.presign_get_ttl_seconds,
-            )
-
-            # 7. Emit `tryon:completed` via Socket.io + RabbitMQ
-            await self._emit_realtime_event(
-                event_name="tryon:completed",
-                session_id=task.session_id,
-                correlation_id=task.correlation_id,
-                traceparent=task.traceparent,
-                payload={
-                    "sessionId": task.session_id,
-                    "status": "COMPLETED",
-                    "mode": task.mode,
-                    "providerUsed": actual_provider_type,
-                    "providerDisplayBadge": actual_provider_badge,
-                    "progressPct": 100,
-                    "stepOrder": total_steps,
-                    "totalSteps": total_steps,
-                    "stepMessage": "Hoàn tất ướm thử AI — Ảnh tự động xóa sau 15 phút",
-                    "resultUrl": result_url,
-                    "sanitizedMinioPresignedUrl": result_url,
-                    "errorCode": None,
-                    "errorMessage": None,
-                    "expiresAt": expires_at.isoformat(),
-                    "purgeAt": expires_at.isoformat(),
-                    "totalDurationMs": total_duration_ms,
-                    "remainingQuota": quota_snap.remaining_quota,
-                    "isPurged": False,
-                },
-            )
-
-        except PoseTooCloseError as pose_exc:
-            error_code = pose_exc.code or "POSE_TOO_CLOSE"
-            error_msg = pose_exc.message
-            total_duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-            now = utcnow()
-
-            # Immediate +1 quota refund on POSE_TOO_CLOSE!
-            refunded_snap = await self.cache_quota.refund_dual_quota(
-                user_id=task.user_id,
-                ip_address=task.ip_address,
-                loyalty_tier=task.loyalty_tier,
-            )
-            default_badge = get_provider_display_badge(self.provider.provider_type)
-
-            async with self.db.session() as db_sess:
-                sess_row = await db_sess.get(TryOnSession, task.session_id)
-                if sess_row is not None:
-                    sess_row.status = "FAILED"
-                    sess_row.error_code = error_code
-                    sess_row.error_message = error_msg
-                    sess_row.provider_display_badge = default_badge
-                    sess_row.step_message = (
-                        "Ảnh chụp quá gần khuôn mặt — Đã hoàn trả lại +1 lượt thử đồ AI"
-                    )
-                    sess_row.total_duration_ms = total_duration_ms
-                    sess_row.completed_at = now
-
-                jobs_res = await db_sess.execute(
-                    select(TryOnJob).where(TryOnJob.session_id == task.session_id)
-                )
-                for job in jobs_res.scalars().all():
-                    if job.status in ("QUEUED", "PROCESSING"):
-                        job.status = "FAILED"
-                await db_sess.commit()
-
-            await self._emit_realtime_event(
-                event_name="tryon:failed",
-                session_id=task.session_id,
-                correlation_id=task.correlation_id,
-                traceparent=task.traceparent,
-                payload={
-                    "sessionId": task.session_id,
-                    "status": "FAILED",
-                    "mode": task.mode,
-                    "providerUsed": self.provider.provider_type,
-                    "providerDisplayBadge": default_badge,
-                    "progressPct": 0,
-                    "stepOrder": 0,
-                    "totalSteps": total_steps,
-                    "stepMessage": "Ảnh chụp quá gần khuôn mặt — Đã hoàn trả lại +1 lượt thử đồ AI",
-                    "resultUrl": None,
-                    "errorCode": error_code,
-                    "message": error_msg,
-                    "errorMessage": error_msg,
-                    "totalDurationMs": total_duration_ms,
-                    "remainingQuota": refunded_snap.remaining_quota,
-                    "quotaRefunded": True,
-                },
-            )
-
-        except Exception as exc:
-            if defer_failure_finalization:
-                raise
-
-            error_code = "SIMULATED_FAILURE" if task.simulate_failure else "VTON_PROVIDER_ERROR"
-            error_msg = str(exc) or exc.__class__.__name__
-            total_duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-            now = utcnow()
-
-            # Automatic +1 quota refund on failure!
-            refunded_snap = await self.cache_quota.refund_dual_quota(
-                user_id=task.user_id,
-                ip_address=task.ip_address,
-                loyalty_tier=task.loyalty_tier,
-            )
-            default_badge = get_provider_display_badge(self.provider.provider_type)
-
-            async with self.db.session() as db_sess:
-                sess_row = await db_sess.get(TryOnSession, task.session_id)
-                if sess_row is not None:
-                    sess_row.status = "FAILED"
-                    sess_row.error_code = error_code
-                    sess_row.error_message = error_msg
-                    sess_row.provider_display_badge = default_badge
-                    sess_row.step_message = "Xử lý thất bại — Đã hoàn trả lại +1 lượt thử đồ AI"
-                    sess_row.total_duration_ms = total_duration_ms
-                    sess_row.completed_at = now
-
-                jobs_res = await db_sess.execute(
-                    select(TryOnJob).where(TryOnJob.session_id == task.session_id)
-                )
-                for job in jobs_res.scalars().all():
-                    if job.status in ("QUEUED", "PROCESSING"):
-                        job.status = "FAILED"
-                await db_sess.commit()
-
-            await self._emit_realtime_event(
-                event_name="tryon:failed",
-                session_id=task.session_id,
-                correlation_id=task.correlation_id,
-                traceparent=task.traceparent,
-                payload={
-                    "sessionId": task.session_id,
-                    "status": "FAILED",
-                    "mode": task.mode,
-                    "providerUsed": self.provider.provider_type,
-                    "providerDisplayBadge": default_badge,
-                    "progressPct": 0,
-                    "stepOrder": 0,
-                    "totalSteps": total_steps,
-                    "stepMessage": "Xử lý thất bại — Đã hoàn trả lại +1 lượt thử đồ AI",
-                    "resultUrl": None,
-                    "errorCode": error_code,
-                    "message": error_msg,
-                    "errorMessage": error_msg,
-                    "totalDurationMs": total_duration_ms,
-                    "remainingQuota": refunded_snap.remaining_quota,
-                    "quotaRefunded": True,
-                },
-            )
-            if raise_on_transient_error:
-                raise
 
     async def _update_session_progress(
         self,
@@ -2403,6 +2175,96 @@ class TryOnWorkerConsumer:
                 job.external_job_id = external_job_id
                 job.estimated_cost_usd = estimated_cost_usd
                 job.api_latency_ms = api_latency_ms
+            await db_sess.commit()
+
+    async def _finalize_session_rows(
+        self,
+        session_id: str,
+        *,
+        status: str,
+        skip_terminal: bool = False,
+        **fields: Any,
+    ) -> None:
+        """Set TryOnSession `status` + fields and flip its QUEUED/PROCESSING jobs to the same status."""
+        async with self.db.session() as db_sess:
+            sess_row = await db_sess.get(TryOnSession, session_id)
+            if sess_row is not None and not (
+                skip_terminal and sess_row.status in ("COMPLETED", "FAILED")
+            ):
+                sess_row.status = status
+                for attr, value in fields.items():
+                    setattr(sess_row, attr, value)
+            jobs_res = await db_sess.execute(
+                select(TryOnJob).where(TryOnJob.session_id == session_id)
+            )
+            for job in jobs_res.scalars().all():
+                if job.status in ("QUEUED", "PROCESSING"):
+                    job.status = status
+            await db_sess.commit()
+
+    async def _store_session_result(
+        self,
+        session_id: str,
+        image_bytes: bytes,
+        *,
+        fit_768x1024: bool,
+    ) -> str:
+        """Shield 3: strip EXIF -> clean WebP at private `results/{id}.webp`; returns the object key."""
+        clean = await asyncio.to_thread(
+            MagicBytesAndPillowSanitizer.sanitize_and_reencode_image,
+            image_bytes,
+        )
+        if fit_768x1024:
+            clean, _ = await asyncio.to_thread(_normalize_output_768x1024, clean, "image/webp")
+        object_key = f"results/{session_id}.webp"
+        await self.minio.put_object_bytes(key=object_key, data=clean, content_type="image/webp")
+        return object_key
+
+    async def _persist_completed_session(
+        self,
+        task: TryOnQueuedTask,
+        *,
+        result_object_key: str,
+        now: datetime,
+        result_expires_at: datetime,
+        demand_signals: dict[str, str | None],
+        signal_type: str,
+        **session_fields: Any,
+    ) -> None:
+        """One commit: TryOnSession=COMPLETED, TryOnResult (15-min purge) & anonymous `{productId: skuId}` demand signals."""
+        async with self.db.session() as db_sess:
+            sess_row = await db_sess.get(TryOnSession, task.session_id)
+            if sess_row is not None:
+                sess_row.status = "COMPLETED"
+                sess_row.error_code = None
+                sess_row.error_message = None
+                sess_row.progress_pct = 100
+                sess_row.completed_at = now
+                for attr, value in session_fields.items():
+                    setattr(sess_row, attr, value)
+            db_sess.add(
+                TryOnResult(
+                    id=str(uuid4()),
+                    session_id=task.session_id,
+                    result_object_key=result_object_key,
+                    is_purged=False,
+                    satisfaction_rating=None,
+                    expires_at=result_expires_at,
+                    created_at=now,
+                )
+            )
+            for pid, sku_id in demand_signals.items():
+                db_sess.add(
+                    TryOnDemandEvent(
+                        id=str(uuid4()),
+                        product_id=pid,
+                        sku_id=sku_id,
+                        session_id=task.session_id,
+                        user_id=task.user_id,
+                        signal_type=signal_type,
+                        created_at=now,
+                    )
+                )
             await db_sess.commit()
 
     # -------------------------------------------------------------------------
@@ -2467,92 +2329,58 @@ class TryOnWorkerConsumer:
     async def declare_topology(self, channel: Any) -> Any:
         await channel.set_qos(prefetch_count=self.topology.prefetch_count)
 
-        channel, direct_exchange = await self._declare_exchange_safe(
-            channel,
-            self.topology.exchange,
-            ExchangeType.DIRECT,
-            durable=True,
-        )
-        channel, dlx_exchange = await self._declare_exchange_safe(
-            channel,
-            self.topology.dlx,
-            ExchangeType.DIRECT,
-            durable=True,
-        )
-        channel, domain_exchange = await self._declare_exchange_safe(
-            channel,
-            self.topology.domain_exchange,
-            ExchangeType.TOPIC,
-            durable=True,
-        )
+        async def _declare_exchanges(ch: Any) -> tuple[Any, Any, Any, Any]:
+            ch, direct_ex = await self._declare_exchange_safe(
+                ch, self.topology.exchange, ExchangeType.DIRECT, durable=True
+            )
+            ch, dlx_ex = await self._declare_exchange_safe(
+                ch, self.topology.dlx, ExchangeType.DIRECT, durable=True
+            )
+            ch, domain_ex = await self._declare_exchange_safe(
+                ch, self.topology.domain_exchange, ExchangeType.TOPIC, durable=True
+            )
+            return ch, direct_ex, dlx_ex, domain_ex
+
+        channel, direct_exchange, dlx_exchange, domain_exchange = await _declare_exchanges(channel)
+
+        async def _declare_queue_rebind(
+            name: str,
+            *,
+            arguments: dict[str, Any] | None = None,
+        ) -> Any:
+            nonlocal channel, direct_exchange, dlx_exchange, domain_exchange
+            prev_ch = channel
+            channel, q = await self._declare_queue_safe(channel, name, durable=True, arguments=arguments)
+            if channel is not prev_ch:
+                channel, direct_exchange, dlx_exchange, domain_exchange = await _declare_exchanges(channel)
+            return q
 
         # Dead-Letter Queue bound to `atelier.tryon.dlx` with BOTH `atelier.tryon.dlq` AND `tryon.jobs`
-        prev_ch = channel
-        channel, dlq = await self._declare_queue_safe(
-            channel,
-            self.topology.dlq,
-            durable=True,
-        )
-        if channel is not prev_ch:
-            channel, direct_exchange = await self._declare_exchange_safe(
-                channel, self.topology.exchange, ExchangeType.DIRECT, durable=True
-            )
-            channel, dlx_exchange = await self._declare_exchange_safe(
-                channel, self.topology.dlx, ExchangeType.DIRECT, durable=True
-            )
-            channel, domain_exchange = await self._declare_exchange_safe(
-                channel, self.topology.domain_exchange, ExchangeType.TOPIC, durable=True
-            )
+        dlq = await _declare_queue_rebind(self.topology.dlq)
         await dlq.bind(dlx_exchange, routing_key=self.topology.dlq)
         await dlq.bind(dlx_exchange, routing_key=self.topology.routing_key)
 
         # 3 Durable Delayed Retry Queues (2s -> 10s -> 30s) -> dead-letter back to `tryon.jobs`
         for idx, ttl_ms in enumerate(self.topology.retry_tiers_ms, start=1):
             retry_queue_name = f"atelier.tryon.retry.{idx}"
-            prev_ch = channel
-            channel, retry_queue = await self._declare_queue_safe(
-                channel,
+            retry_queue = await _declare_queue_rebind(
                 retry_queue_name,
-                durable=True,
                 arguments={
                     "x-message-ttl": ttl_ms,
                     "x-dead-letter-exchange": self.topology.exchange,
                     "x-dead-letter-routing-key": self.topology.routing_key,
                 },
             )
-            if channel is not prev_ch:
-                channel, direct_exchange = await self._declare_exchange_safe(
-                    channel, self.topology.exchange, ExchangeType.DIRECT, durable=True
-                )
-                channel, dlx_exchange = await self._declare_exchange_safe(
-                    channel, self.topology.dlx, ExchangeType.DIRECT, durable=True
-                )
-                channel, domain_exchange = await self._declare_exchange_safe(
-                    channel, self.topology.domain_exchange, ExchangeType.TOPIC, durable=True
-                )
             await retry_queue.bind(direct_exchange, routing_key=retry_queue_name)
 
         # Primary durable queue `tryon.jobs` -> dead-letters rejected messages to `atelier.tryon.dlx` / `atelier.tryon.dlq`
-        prev_ch = channel
-        channel, main_queue = await self._declare_queue_safe(
-            channel,
+        main_queue = await _declare_queue_rebind(
             self.topology.queue,
-            durable=True,
             arguments={
                 "x-dead-letter-exchange": self.topology.dlx,
                 "x-dead-letter-routing-key": self.topology.dlq,
             },
         )
-        if channel is not prev_ch:
-            channel, direct_exchange = await self._declare_exchange_safe(
-                channel, self.topology.exchange, ExchangeType.DIRECT, durable=True
-            )
-            channel, dlx_exchange = await self._declare_exchange_safe(
-                channel, self.topology.dlx, ExchangeType.DIRECT, durable=True
-            )
-            channel, domain_exchange = await self._declare_exchange_safe(
-                channel, self.topology.domain_exchange, ExchangeType.TOPIC, durable=True
-            )
         await main_queue.bind(direct_exchange, routing_key=self.topology.routing_key)
 
         self._channel = channel
@@ -2600,12 +2428,7 @@ class TryOnWorkerConsumer:
             )
             if exchange is not None and Message is not None:
                 await exchange.publish(
-                    Message(
-                        body=original_body,
-                        delivery_mode=DeliveryMode.PERSISTENT,
-                        content_type="application/json",
-                        headers=next_headers,
-                    ),
+                    self._persistent_json_message(original_body, headers=next_headers),
                     routing_key=retry_routing_key,
                 )
             return retry_routing_key
@@ -2645,12 +2468,7 @@ class TryOnWorkerConsumer:
         )
         if dlx is not None and Message is not None:
             await dlx.publish(
-                Message(
-                    body=json.dumps(dlq_envelope).encode("utf-8"),
-                    delivery_mode=DeliveryMode.PERSISTENT,
-                    content_type="application/json",
-                    headers=dlq_headers,
-                ),
+                self._persistent_json_message(dlq_envelope, headers=dlq_headers),
                 routing_key=self.topology.dlq,
             )
         return self.topology.dlq
@@ -2845,12 +2663,7 @@ class TryOnWorkerConsumer:
             retry_routing_key = f"atelier.tryon.retry.{tier}"
             exchange = await channel.get_exchange(self.topology.exchange)
             await exchange.publish(
-                Message(
-                    body=body,
-                    delivery_mode=DeliveryMode.PERSISTENT,
-                    content_type="application/json",
-                    headers=next_headers,
-                ),
+                self._persistent_json_message(body, headers=next_headers),
                 routing_key=retry_routing_key,
             )
             return retry_routing_key
@@ -2860,12 +2673,7 @@ class TryOnWorkerConsumer:
         next_headers["x-retry-count"] = retry_count
         next_headers["x-dead-lettered"] = True
         await dlx.publish(
-            Message(
-                body=body,
-                delivery_mode=DeliveryMode.PERSISTENT,
-                content_type="application/json",
-                headers=next_headers,
-            ),
+            self._persistent_json_message(body, headers=next_headers),
             routing_key=self.topology.dlq,
         )
         return self.topology.dlq

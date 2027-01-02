@@ -52,6 +52,37 @@ from .security import (
 from .webrtc_session import LiveVideoPeerBackend, WebRTCLiveVideoManager
 
 
+async def _read_request_stream_capped(
+    request: Request,
+    *,
+    max_bytes: int,
+    field: str = "body",
+) -> bytearray:
+    """Stream HTTP request body in bounded chunks, aborting immediately with 413 if `> max_bytes`."""
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl.isdigit() and int(raw_cl) > max_bytes:
+        raise WorkerValidationError(
+            f"Request {field} exceeds maximum allowed size ({max_bytes} bytes).",
+            code="FILE_TOO_LARGE",
+            status_code=413,
+            details={"field": field, "sizeBytes": int(raw_cl), "maxBytes": max_bytes},
+        )
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            zeroize_buffer(buf)
+            raise WorkerValidationError(
+                f"Request {field} exceeds maximum allowed size ({max_bytes} bytes).",
+                code="FILE_TOO_LARGE",
+                status_code=413,
+                details={"field": field, "maxBytes": max_bytes},
+            )
+        buf.extend(chunk)
+    return buf
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     try:
@@ -91,6 +122,7 @@ def create_video_worker_app(
         pipeline=still_to_video_pipeline,
     )
 
+    is_prod = (resolved_settings.app_env or "").strip().lower() == "production"
     application = FastAPI(
         title="TryVibe Self-Hosted 24GB+ GPU Real-Time Video VTON Worker",
         version=resolved_settings.service_version,
@@ -100,6 +132,9 @@ def create_video_worker_app(
             "3–5s Motion Clip Try-On (CatV2TON / MagicTryOn-1.3B-Turbo)."
         ),
         lifespan=_lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     application.state.settings = resolved_settings
     application.state.gpu_probe = gpu_probe
@@ -300,20 +335,17 @@ def create_video_worker_app(
 
         try:
             if is_binary_upload:
-                raw_bytes = await request.body()
-                if not raw_bytes:
+                frame_buf = await _read_request_stream_capped(
+                    request,
+                    max_bytes=MAX_IMAGE_BYTES,
+                    field="frame",
+                )
+                if not frame_buf:
                     raise WorkerValidationError(
                         "Empty binary frame body.",
                         code="INVALID_IMAGE_MAGIC_BYTES",
                         details={"field": "frame"},
                     )
-                if len(raw_bytes) > MAX_IMAGE_BYTES:
-                    raise WorkerValidationError(
-                        f"Binary frame exceeds maximum allowed size ({MAX_IMAGE_BYTES} bytes).",
-                        code="INVALID_IMAGE_MAGIC_BYTES",
-                        details={"field": "frame", "sizeBytes": len(raw_bytes), "maxBytes": MAX_IMAGE_BYTES},
-                    )
-                frame_buf = bytearray(raw_bytes)
                 garment_b64 = (
                     request.headers.get("x-tryon-garment-b64")
                     or query.get("garmentImageB64")
@@ -328,13 +360,22 @@ def create_video_worker_app(
                 ).strip().lower()
                 quality = _parse_quality(query.get("quality"))
             else:
+                raw_json_buf = await _read_request_stream_capped(
+                    request,
+                    max_bytes=(MAX_IMAGE_BYTES * 3) + (256 * 1024),
+                    field="jsonBody",
+                )
                 try:
-                    payload = await request.json()
+                    import json as _json
+
+                    payload = _json.loads(raw_json_buf)
                 except Exception as exc:
                     raise WorkerValidationError(
                         "Stream frame request body must be valid JSON or binary image/*",
                         code="INVALID_REQUEST_BODY",
                     ) from exc
+                finally:
+                    zeroize_buffer(raw_json_buf)
                 if not isinstance(payload, dict):
                     raise WorkerValidationError(
                         "Stream frame JSON payload must be an object.",
@@ -518,13 +559,22 @@ def create_video_worker_app(
         verify_worker_secret(request, cfg.worker_secret)
         i2v: StillToVideoI2VEngine = request.app.state.still_to_video_engine
 
+        raw_i2v_buf = await _read_request_stream_capped(
+            request,
+            max_bytes=(MAX_IMAGE_BYTES * 2) + (256 * 1024),
+            field="jsonBody",
+        )
         try:
-            payload = await request.json()
+            import json as _json
+
+            payload = _json.loads(raw_i2v_buf)
         except Exception as exc:
             raise WorkerValidationError(
                 "Cloud I2V animate-still request body must be valid JSON.",
                 code="INVALID_REQUEST_BODY",
             ) from exc
+        finally:
+            zeroize_buffer(raw_i2v_buf)
         if not isinstance(payload, dict):
             raise WorkerValidationError(
                 "Cloud I2V animate-still payload must be a JSON object.",

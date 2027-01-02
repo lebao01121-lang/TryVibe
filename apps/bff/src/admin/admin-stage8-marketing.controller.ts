@@ -18,9 +18,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
   AdminAdjustLoyaltyPointsSchema,
   canApprovePromotionHitl,
   createApiErrorResponse,
+  createApiResponse,
   ErrorCode,
   MarketingAuditAction,
   Permission,
@@ -33,7 +35,13 @@ import {
   CacheInvalidationService,
   type RevalidationResult,
 } from '../common/cache-invalidation.service';
+import {
+  formatPromotionDiscountLabelVi,
+  resolveAndDispatchCskhSupportEmailNonFatal,
+} from '../common/cskh-support-email.helper';
 import { HttpProxyService } from '../common/http-proxy.service';
+import { BffRedisService } from '../common/redis.service';
+import { flushCustomerLoyaltyCaches } from '../realtime/order-realtime-broadcaster.helper';
 import {
   buildCanonicalQueryString,
   sanitizeMarginGuardResponse,
@@ -47,12 +55,8 @@ import {
 } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
 import { BrandLineVitrineService } from '../storefront/brand-line-vitrine.service';
+import { projectChatProofAndOrderByRole } from '../common/pii-projection';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
@@ -92,8 +96,118 @@ export class AdminStage8MarketingController {
     @Optional()
     @Inject(BrandLineVitrineService)
     vitrine?: BrandLineVitrineService,
+    @Optional()
+    @Inject(BffRedisService)
+    private readonly redis?: BffRedisService,
   ) {
     this.vitrine = vitrine ?? new BrandLineVitrineService(config, proxy);
+  }
+
+  private extractFlashSaleProductSlugs(...sources: unknown[]): string[] {
+    const slugs = new Set<string>();
+    for (const src of sources) {
+      const rec = asRecord(src);
+      const items = Array.isArray(rec?.items) ? rec!.items : [];
+      for (const rawItem of items) {
+        const item = asRecord(rawItem);
+        const slug =
+          (typeof item?.productSlug === 'string' && item.productSlug.trim()) ||
+          (typeof item?.slug === 'string' && item.slug.trim()) ||
+          '';
+        if (slug) slugs.add(slug);
+      }
+    }
+    return Array.from(slugs);
+  }
+
+  private async resolveFlashSaleProductSlugs(
+    user: JwtAccessPayload,
+    correlationId: string,
+    ...sources: unknown[]
+  ): Promise<string[]> {
+    const slugs = new Set<string>(this.extractFlashSaleProductSlugs(...sources));
+    const missingProductIds = new Set<string>();
+    for (const src of sources) {
+      const rec = asRecord(src);
+      const items = Array.isArray(rec?.items) ? rec!.items : [];
+      for (const rawItem of items) {
+        const item = asRecord(rawItem);
+        const hasSlug =
+          (typeof item?.productSlug === 'string' && item.productSlug.trim().length > 0) ||
+          (typeof item?.slug === 'string' && item.slug.trim().length > 0);
+        if (hasSlug) continue;
+        const pid =
+          (typeof item?.productId === 'string' && item.productId.trim()) ||
+          (typeof item?.product_id === 'string' && item.product_id.trim()) ||
+          '';
+        if (pid && missingProductIds.size < 8) {
+          missingProductIds.add(pid);
+        }
+      }
+    }
+
+    if (missingProductIds.size > 0) {
+      const headers = this.buildActorHeaders(user);
+      const resolved = await Promise.all(
+        Array.from(missingProductIds).map(async (pid) => {
+          const prodRes = await Promise.resolve(
+            this.proxy.request({
+              method: 'GET',
+              url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products/${encodeURIComponent(pid)}`,
+              correlationId,
+              timeoutMs: 2_500,
+              disableRetry: true,
+              extraHeaders: headers,
+            }),
+          ).catch(() => null);
+          const prodObj = prodRes?.ok ? extractDataObject(prodRes.body) : null;
+          return (
+            (typeof prodObj?.slug === 'string' && prodObj.slug.trim()) ||
+            (typeof prodObj?.productSlug === 'string' && prodObj.productSlug.trim()) ||
+            null
+          );
+        }),
+      );
+      for (const s of resolved) {
+        if (s) slugs.add(s);
+      }
+    }
+
+    return Array.from(slugs);
+  }
+
+  private invalidateFlashSaleCaches(
+    productSlugs: readonly string[],
+    correlationId: string,
+  ): Promise<RevalidationResult> {
+    return this.cacheInvalidation.invalidateAndRevalidate(
+      [
+        'storefront',
+        'promotions',
+        'flash-sales',
+        'products',
+        'bootstrap',
+        'home-stage',
+        ...productSlugs.map((s) => `product:${s}`),
+      ],
+      [
+        '/',
+        '/san-pham',
+        '/khuyen-mai',
+        '/bo-suu-tap',
+        ...productSlugs.map((s) => `/san-pham/${s}`),
+      ],
+      correlationId,
+      [
+        'promotions:*',
+        'promo:active*',
+        'atelier:promotions:*',
+        'payment:promo*',
+        'storefront:promotions*',
+        'bff:storefront:promotions*',
+        'flash-sale*',
+      ],
+    );
   }
 
   private buildActorHeaders(user: JwtAccessPayload): Record<string, string> {
@@ -160,24 +274,6 @@ export class AdminStage8MarketingController {
         createApiErrorResponse(
           ErrorCode.MFA_REQUIRED,
           `Thao tác ${actionLabel} yêu cầu xác thực 2 lớp (2FA) trước khi thực thi.`,
-          { roles: user.roles },
-          { correlationId, service: this.config.serviceName },
-        ),
-        HttpStatus.FORBIDDEN,
-      );
-    }
-  }
-
-  private assertMfaForSuperAdmin(
-    user: JwtAccessPayload,
-    correlationId: string,
-    actionLabel: string,
-  ): void {
-    if (user.roles.includes(Role.SUPER_ADMIN) && user.mfaVerified !== true) {
-      throw new HttpException(
-        createApiErrorResponse(
-          ErrorCode.MFA_REQUIRED,
-          `Thao tác ${actionLabel} yêu cầu xác thực 2 lớp (2FA) đối với tài khoản SUPER_ADMIN.`,
           { roles: user.roles },
           { correlationId, service: this.config.serviceName },
         ),
@@ -1051,53 +1147,178 @@ export class AdminStage8MarketingController {
     );
   }
 
-  // ============================================================================
-  // 1E. Promo Poster Generator (media-pipeline:4003), Shoppable Editorial CMS
-  //     (catalog-lookbook:4002) & Social Post Kit (payment-promo:4007)
-  // ============================================================================
-
-  @Post('marketing/promo-poster')
+  @Post('promotions/:id/notify-email')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async generatePromoPoster(
+  async notifyPromotionEmailBroadcast(
+    @Param('id') id: string,
     @Body() body: unknown,
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã chương trình khuyến mãi không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
     const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.upstreams.mediaPipelineUrl}/internal/media/promo-poster`,
+    const dryRunCountOnly = Boolean(bodyObj.dryRunCountOnly);
+    const bypassQuietHours =
+      typeof bodyObj.bypassQuietHours === 'boolean' ? bodyObj.bypassQuietHours : true;
+    const actorHeaders = {
+      ...this.buildActorHeaders(user),
+      'x-correlation-id': correlationId,
+    };
+
+    const promoObj = await this.fetchPromotionDetailForBroadcast(
+      trimmedId,
       req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
       correlationId,
-      timeoutMs: 30_000,
-      extraHeaders: this.buildActorHeaders(user),
+      actorHeaders,
+    );
+    if (!promoObj) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.NOT_FOUND).json(
+        createApiErrorResponse(
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy chương trình khuyến mãi cần gửi email thông báo.',
+          { promotionId: trimmedId },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const resolvedPromoId =
+      (typeof promoObj.id === 'string' && promoObj.id.trim()) || trimmedId;
+    const isPrivate = promoObj.isPrivate === true || promoObj.is_private === true;
+    if (isPrivate && !dryRunCountOnly) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã ưu đãi riêng tư (1-1) không gửi phát sóng hàng loạt.',
+          { promotionId: resolvedPromoId, isPrivate: true },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const discountLabelVi = formatPromotionDiscountLabelVi(promoObj);
+    const minOrderVndRaw = Number(promoObj.minOrderVnd ?? promoObj.min_order_vnd ?? 0);
+    const minOrderVnd =
+      Number.isFinite(minOrderVndRaw) && minOrderVndRaw > 0
+        ? Math.round(minOrderVndRaw)
+        : undefined;
+    const minLoyaltyTier =
+      typeof promoObj.minLoyaltyTier === 'string' && promoObj.minLoyaltyTier.trim()
+        ? promoObj.minLoyaltyTier.trim().toUpperCase()
+        : typeof promoObj.min_loyalty_tier === 'string' && promoObj.min_loyalty_tier.trim()
+          ? promoObj.min_loyalty_tier.trim().toUpperCase()
+          : undefined;
+    const startsAt =
+      typeof promoObj.startsAt === 'string' && promoObj.startsAt.trim()
+        ? promoObj.startsAt.trim()
+        : undefined;
+    const endsAt =
+      typeof promoObj.endsAt === 'string' && promoObj.endsAt.trim()
+        ? promoObj.endsAt.trim()
+        : undefined;
+    const description =
+      typeof promoObj.description === 'string' && promoObj.description.trim()
+        ? promoObj.description.trim()
+        : undefined;
+
+    const notifyBaseUrl =
+      this.config.notifyReviewServiceUrl || this.config.upstreams.notifyReviewUrl;
+    const notifyRes = await this.proxy.request({
+      method: 'POST',
+      url: `${notifyBaseUrl}/internal/notify/promotion-broadcast`,
+      req,
+      correlationId,
+      timeoutMs: 95_000,
+      disableRetry: true,
+      extraHeaders: actorHeaders,
+      body: {
+        promotionId: resolvedPromoId,
+        code: String(promoObj.code ?? resolvedPromoId).trim(),
+        name: String(promoObj.name ?? promoObj.code ?? 'Chương trình khuyến mãi TryVibe').trim(),
+        ...(description ? { description } : {}),
+        discountLabelVi,
+        ...(minOrderVnd !== undefined ? { minOrderVnd } : {}),
+        ...(minLoyaltyTier ? { minLoyaltyTier } : {}),
+        ...(startsAt ? { startsAt } : {}),
+        ...(endsAt ? { endsAt } : {}),
+        bypassQuietHours,
+        dryRunCountOnly,
+      },
     });
 
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
+    if (!notifyRes.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      this.proxy.sendProxyResponse(res, notifyRes, (payload) =>
+        sanitizeMarginGuardResponse(payload, user.roles),
+      );
+      return;
+    }
+
+    const notifyData = extractDataObject(notifyRes.body) ?? {};
+    const summary = {
+      promotionId:
+        typeof notifyData.promotionId === 'string' && notifyData.promotionId.trim()
+          ? notifyData.promotionId.trim()
+          : resolvedPromoId,
+      totalTargeted: Math.max(0, Math.round(Number(notifyData.totalTargeted ?? 0) || 0)),
+      sentCount: Math.max(0, Math.round(Number(notifyData.sentCount ?? 0) || 0)),
+      suppressedCount: Math.max(0, Math.round(Number(notifyData.suppressedCount ?? 0) || 0)),
+      scheduledQuietCount: Math.max(
+        0,
+        Math.round(Number(notifyData.scheduledQuietCount ?? 0) || 0),
+      ),
+    };
+
+    if (!dryRunCountOnly) {
       await this.audit.record({
         actorId: user.sub,
         actorEmail: user.email,
-        action: 'ADMIN_PROMO_POSTER_GENERATED',
-        resourceType: 'media_asset',
-        resourceId: typeof afterObj?.assetId === 'string' ? afterObj.assetId : null,
+        action: 'ADMIN_PROMOTION_EMAIL_NOTIFIED',
+        resourceType: 'promotion',
+        resourceId: resolvedPromoId,
         beforeJsonb: null,
-        afterJsonb: afterObj,
+        afterJsonb: {
+          ...summary,
+          code: String(promoObj.code ?? resolvedPromoId).trim(),
+          discountLabelVi,
+          bypassQuietHours,
+        },
         correlationId,
         ipAddress: this.proxy.extractClientIp(req),
       });
     }
 
-    this.proxy.sendProxyResponse(res, upstream);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(HttpStatus.OK).json(
+      createApiResponse(summary, {
+        correlationId,
+        service: this.config.serviceName,
+      }),
+    );
   }
+
+  // ============================================================================
+  // 1E. Shoppable Editorial CMS (catalog-lookbook:4002)
+  // ============================================================================
 
   @Get('editorial-articles')
   @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
@@ -1369,306 +1590,6 @@ export class AdminStage8MarketingController {
     );
   }
 
-  @Post('marketing/social-posts/generate-copy')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async generateSocialPostCopy(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/generate-copy`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 20_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/social-posts/test-webhook')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async testSocialPostWebhook(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/test-webhook`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 15_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Get('marketing/social-posts')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async listSocialPosts(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Get('marketing/social-posts/:id')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async getSocialPostById(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/${encodeURIComponent(id)}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/social-posts')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async createSocialPost(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts`,
-      req,
-      body: {
-        ...bodyObj,
-        createdBy: user.sub,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_SOCIAL_POST_CREATED',
-        resourceType: 'social_post',
-        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
-        beforeJsonb: null,
-        afterJsonb: afterObj,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Patch('marketing/social-posts/:id')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async updateSocialPost(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'PATCH',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/${encodeURIComponent(id)}`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_SOCIAL_POST_UPDATED',
-        resourceType: 'social_post',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Delete('marketing/social-posts/:id')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async deleteSocialPost(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'DELETE',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/${encodeURIComponent(id)}`,
-      req,
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_SOCIAL_POST_DELETED',
-        resourceType: 'social_post',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/social-posts/:id/publish')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async publishSocialPost(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/${encodeURIComponent(id)}/publish`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 25_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_SOCIAL_POST_PUBLISHED',
-        resourceType: 'social_post',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/social-posts/:id/test-webhook')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async testSocialPostWebhookById(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/social-posts/${encodeURIComponent(id)}/test-webhook`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 15_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
   @Get('flash-sales')
   @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
   async listFlashSales(
@@ -1718,12 +1639,14 @@ export class AdminStage8MarketingController {
     if (upstream.ok) {
       const afterObj = extractDataObject(upstream.body);
       const resourceId = typeof afterObj?.id === 'string' ? afterObj.id : null;
+      const productSlugs = await this.resolveFlashSaleProductSlugs(
+        user,
+        correlationId,
+        afterObj,
+        bodyObj,
+      );
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'flash-sales', 'products', 'bootstrap'],
-          ['/', '/khuyen-mai', '/bo-suu-tap'],
-          correlationId,
-        ),
+        this.invalidateFlashSaleCaches(productSlugs, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -1774,12 +1697,14 @@ export class AdminStage8MarketingController {
     let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
       const afterObj = extractDataObject(upstream.body);
+      const productSlugs = await this.resolveFlashSaleProductSlugs(
+        user,
+        correlationId,
+        afterObj,
+        bodyObj,
+      );
       const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'flash-sales', 'products', 'bootstrap'],
-          ['/', '/khuyen-mai', '/bo-suu-tap'],
-          correlationId,
-        ),
+        this.invalidateFlashSaleCaches(productSlugs, correlationId),
         this.audit.record({
           actorId: user.sub,
           actorEmail: user.email,
@@ -1801,6 +1726,394 @@ export class AdminStage8MarketingController {
         revalidation,
       ),
     );
+  }
+
+  @Post('flash-sales/:id/notify-email')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async notifyFlashSaleEmailBroadcast(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã sự kiện Flash Sale không hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const bodyObj = asRecord(body) ?? {};
+    const dryRunCountOnly = Boolean(bodyObj.dryRunCountOnly);
+    const bypassQuietHours =
+      typeof bodyObj.bypassQuietHours === 'boolean' ? bodyObj.bypassQuietHours : true;
+    const actorHeaders = {
+      ...this.buildActorHeaders(user),
+      'x-correlation-id': correlationId,
+    };
+
+    const flashSaleObj = await this.fetchFlashSaleDetailForBroadcast(
+      trimmedId,
+      req,
+      correlationId,
+      actorHeaders,
+    );
+    if (!flashSaleObj) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.NOT_FOUND).json(
+        createApiErrorResponse(
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy sự kiện Flash Sale cần gửi email thông báo.',
+          { flashSaleId: trimmedId },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const resolvedFlashSaleId =
+      (typeof flashSaleObj.id === 'string' && flashSaleObj.id.trim()) || trimmedId;
+    const hydratedItems = await this.hydrateFlashSaleBroadcastItems(
+      Array.isArray(flashSaleObj.items) ? flashSaleObj.items : [],
+      correlationId,
+      actorHeaders,
+    );
+    const description =
+      typeof flashSaleObj.description === 'string' && flashSaleObj.description.trim()
+        ? flashSaleObj.description.trim()
+        : undefined;
+
+    const notifyBaseUrl =
+      this.config.notifyReviewServiceUrl || this.config.upstreams.notifyReviewUrl;
+    const notifyRes = await this.proxy.request({
+      method: 'POST',
+      url: `${notifyBaseUrl}/internal/notify/flash-sale-broadcast`,
+      req,
+      correlationId,
+      timeoutMs: 95_000,
+      disableRetry: true,
+      extraHeaders: actorHeaders,
+      body: {
+        flashSaleId: resolvedFlashSaleId,
+        code:
+          (typeof flashSaleObj.code === 'string' && flashSaleObj.code.trim()) ||
+          resolvedFlashSaleId,
+        name: String(flashSaleObj.name ?? 'Sự kiện Flash Sale TryVibe').trim(),
+        ...(description ? { description } : {}),
+        startsAt: String(flashSaleObj.startsAt ?? new Date().toISOString()),
+        endsAt: String(flashSaleObj.endsAt ?? new Date().toISOString()),
+        bypassQuietHours,
+        dryRunCountOnly,
+        items: hydratedItems,
+      },
+    });
+
+    if (!notifyRes.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      this.proxy.sendProxyResponse(res, notifyRes, (payload) =>
+        sanitizeMarginGuardResponse(payload, user.roles),
+      );
+      return;
+    }
+
+    const notifyData = extractDataObject(notifyRes.body) ?? {};
+    const summary = {
+      flashSaleId:
+        typeof notifyData.flashSaleId === 'string' && notifyData.flashSaleId.trim()
+          ? notifyData.flashSaleId.trim()
+          : resolvedFlashSaleId,
+      totalTargeted: Math.max(0, Math.round(Number(notifyData.totalTargeted ?? 0) || 0)),
+      sentCount: Math.max(0, Math.round(Number(notifyData.sentCount ?? 0) || 0)),
+      suppressedCount: Math.max(0, Math.round(Number(notifyData.suppressedCount ?? 0) || 0)),
+      scheduledQuietCount: Math.max(
+        0,
+        Math.round(Number(notifyData.scheduledQuietCount ?? 0) || 0),
+      ),
+    };
+
+    if (!dryRunCountOnly) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_FLASH_SALE_EMAIL_NOTIFIED',
+        resourceType: 'flash_sale_event',
+        resourceId: resolvedFlashSaleId,
+        beforeJsonb: null,
+        afterJsonb: {
+          ...summary,
+          code:
+            (typeof flashSaleObj.code === 'string' && flashSaleObj.code.trim()) ||
+            resolvedFlashSaleId,
+          itemCount: hydratedItems.length,
+          bypassQuietHours,
+        },
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(HttpStatus.OK).json(
+      createApiResponse(summary, {
+        correlationId,
+        service: this.config.serviceName,
+      }),
+    );
+  }
+
+  private async fetchFlashSaleDetailForBroadcast(
+    id: string,
+    req: Request,
+    correlationId: string,
+    extraHeaders: Record<string, string>,
+  ): Promise<Record<string, unknown> | null> {
+    const directRes = await Promise.resolve(
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.paymentPromoServiceUrl}/v1/flash-sales/${encodeURIComponent(id)}`,
+        req,
+        correlationId,
+        timeoutMs: 8_000,
+        extraHeaders,
+      }),
+    ).catch(() => null);
+    if (directRes?.ok) {
+      const obj = extractDataObject(directRes.body);
+      if (obj && (typeof obj.id === 'string' || typeof obj.name === 'string')) {
+        return obj;
+      }
+    }
+
+    const listRes = await Promise.resolve(
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.paymentPromoServiceUrl}/v1/flash-sales`,
+        req,
+        correlationId,
+        timeoutMs: 8_000,
+        extraHeaders,
+      }),
+    ).catch(() => null);
+    if (!listRes?.ok) return null;
+
+    const listData = extractDataObject(listRes.body);
+    const items = Array.isArray(listData?.items)
+      ? listData.items
+      : Array.isArray((asRecord(listRes.body) ?? {}).data)
+        ? ((asRecord(listRes.body) ?? {}).data as unknown[])
+        : [];
+    for (const raw of items) {
+      const rec = asRecord(raw);
+      if (rec && (rec.id === id || rec.code === id)) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  private async fetchPromotionDetailForBroadcast(
+    id: string,
+    req: Request,
+    correlationId: string,
+    extraHeaders: Record<string, string>,
+  ): Promise<Record<string, unknown> | null> {
+    for (const path of [
+      `/v1/promotions/admin/${encodeURIComponent(id)}`,
+      `/v1/promotions/${encodeURIComponent(id)}`,
+    ]) {
+      const res = await Promise.resolve(
+        this.proxy.request({
+          method: 'GET',
+          url: `${this.config.paymentPromoServiceUrl}${path}`,
+          req,
+          correlationId,
+          timeoutMs: 8_000,
+          extraHeaders,
+        }),
+      ).catch(() => null);
+      if (res?.ok) {
+        const obj = extractDataObject(res.body);
+        if (obj && (typeof obj.id === 'string' || typeof obj.code === 'string')) {
+          return obj;
+        }
+      }
+    }
+
+    const listRes = await Promise.resolve(
+      this.proxy.request({
+        method: 'GET',
+        url: `${this.config.paymentPromoServiceUrl}/v1/promotions`,
+        req,
+        correlationId,
+        timeoutMs: 8_000,
+        extraHeaders,
+      }),
+    ).catch(() => null);
+    if (!listRes?.ok) return null;
+
+    const root = asRecord(listRes.body);
+    const listData = extractDataObject(listRes.body);
+    const items = Array.isArray(root?.data)
+      ? root.data
+      : Array.isArray(listData?.items)
+        ? listData.items
+        : [];
+    for (const raw of items) {
+      const rec = asRecord(raw);
+      if (rec && (rec.id === id || rec.code === id)) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  private async hydrateFlashSaleBroadcastItems(
+    rawItems: readonly unknown[],
+    correlationId: string,
+    extraHeaders: Record<string, string>,
+  ): Promise<
+    Array<{
+      productName: string;
+      skuCode?: string;
+      imageUrl?: string;
+      regularPriceVnd: number;
+      flashPriceVnd: number;
+    }>
+  > {
+    const missingProductIds = new Set<string>();
+    for (const entry of rawItems) {
+      const item = asRecord(entry);
+      if (!item) continue;
+      const hasName =
+        typeof item.productName === 'string' && item.productName.trim().length > 0;
+      const hasImage =
+        typeof item.imageUrl === 'string' && item.imageUrl.trim().length > 0;
+      if (hasName && hasImage) continue;
+      const pid =
+        (typeof item.productId === 'string' && item.productId.trim()) ||
+        (typeof item.product_id === 'string' && item.product_id.trim()) ||
+        (typeof item.productSlug === 'string' && item.productSlug.trim()) ||
+        '';
+      if (pid && missingProductIds.size < 24) {
+        missingProductIds.add(pid);
+      }
+    }
+
+    const catalogByPid = new Map<string, Record<string, unknown>>();
+    if (missingProductIds.size > 0) {
+      await Promise.all(
+        Array.from(missingProductIds).map(async (pid) => {
+          const prodRes = await Promise.resolve(
+            this.proxy.request({
+              method: 'GET',
+              url: `${this.config.upstreams.catalogLookbookUrl}/v1/catalog/admin/products/${encodeURIComponent(pid)}`,
+              correlationId,
+              timeoutMs: 3_500,
+              disableRetry: true,
+              extraHeaders,
+            }),
+          ).catch(() => null);
+          const prodObj = prodRes?.ok ? extractDataObject(prodRes.body) : null;
+          if (prodObj) {
+            catalogByPid.set(pid, prodObj);
+          }
+        }),
+      );
+    }
+
+    const result: Array<{
+      productName: string;
+      skuCode?: string;
+      imageUrl?: string;
+      regularPriceVnd: number;
+      flashPriceVnd: number;
+    }> = [];
+
+    for (const entry of rawItems) {
+      const item = asRecord(entry);
+      if (!item) continue;
+      const pid =
+        (typeof item.productId === 'string' && item.productId.trim()) ||
+        (typeof item.product_id === 'string' && item.product_id.trim()) ||
+        (typeof item.productSlug === 'string' && item.productSlug.trim()) ||
+        '';
+      const prodObj = pid ? catalogByPid.get(pid) : undefined;
+      const variants = Array.isArray(prodObj?.variants)
+        ? prodObj.variants
+        : Array.isArray(prodObj?.skus)
+          ? prodObj.skus
+          : [];
+      const itemSkuId = typeof item.skuId === 'string' ? item.skuId.trim() : '';
+      const matchedVariant = variants
+        .map((v) => asRecord(v))
+        .find((v) => v && (v.id === itemSkuId || v.skuId === itemSkuId)) ?? null;
+
+      const prodImages = Array.isArray(prodObj?.images) ? prodObj.images : [];
+      const firstProdImg =
+        typeof prodImages[0] === 'string'
+          ? prodImages[0]
+          : typeof asRecord(prodImages[0])?.url === 'string'
+            ? (asRecord(prodImages[0])?.url as string)
+            : typeof asRecord(prodImages[0])?.imageUrl === 'string'
+              ? (asRecord(prodImages[0])?.imageUrl as string)
+              : '';
+
+      const skuCode =
+        (typeof item.skuCode === 'string' && item.skuCode.trim()) ||
+        (typeof matchedVariant?.skuCode === 'string' && matchedVariant.skuCode.trim()) ||
+        undefined;
+      const productName =
+        (typeof item.productName === 'string' && item.productName.trim()) ||
+        (typeof prodObj?.name === 'string' && prodObj.name.trim()) ||
+        (typeof prodObj?.title === 'string' && prodObj.title.trim()) ||
+        skuCode ||
+        'Sản phẩm TryVibe';
+      const imageUrl =
+        (typeof item.imageUrl === 'string' && item.imageUrl.trim()) ||
+        (typeof matchedVariant?.imageUrl === 'string' && matchedVariant.imageUrl.trim()) ||
+        (typeof prodObj?.thumbnailUrl === 'string' && prodObj.thumbnailUrl.trim()) ||
+        (typeof prodObj?.primaryImageUrl === 'string' && prodObj.primaryImageUrl.trim()) ||
+        (typeof prodObj?.imageUrl === 'string' && prodObj.imageUrl.trim()) ||
+        firstProdImg.trim() ||
+        undefined;
+
+      const flashPriceVnd = Math.max(
+        0,
+        Math.round(Number(item.flashPriceVnd ?? item.flash_price_vnd ?? 0) || 0),
+      );
+      const regularCandidate = Number(
+        item.originalPriceVnd ??
+          item.regularPriceVnd ??
+          item.original_price_vnd ??
+          matchedVariant?.priceVnd ??
+          prodObj?.basePriceVnd ??
+          prodObj?.priceVnd ??
+          flashPriceVnd,
+      );
+      const regularPriceVnd = Math.max(
+        flashPriceVnd,
+        Math.round((Number.isFinite(regularCandidate) ? regularCandidate : flashPriceVnd) || 0),
+      );
+
+      result.push({
+        productName,
+        ...(skuCode ? { skuCode } : {}),
+        ...(imageUrl ? { imageUrl } : {}),
+        regularPriceVnd,
+        flashPriceVnd,
+      });
+    }
+
+    return result;
   }
 
   @Get('promo-banners')
@@ -2011,22 +2324,30 @@ export class AdminStage8MarketingController {
       extraHeaders: this.buildActorHeaders(user),
     });
 
+    let revalidation: RevalidationResult | null = null;
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_PROMOTION_CODES_GENERATED',
-        resourceType: 'promotion',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const [revalResult] = await Promise.all([
+        this.cacheInvalidation.invalidatePromotionsAndRevalidate(correlationId),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_PROMOTION_CODES_GENERATED',
+          resourceType: 'promotion',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: extractDataObject(upstream.body),
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
+      revalidation = revalResult;
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
+      attachRevalidationMeta(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        revalidation,
+      ),
     );
   }
 
@@ -2053,251 +2374,7 @@ export class AdminStage8MarketingController {
   }
 
   // ============================================================================
-  // 2. Remarketing Automations & Broadcasts (notify-review:4008)
-  // ============================================================================
-
-  @Get('marketing/automations')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async listMarketingAutomations(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/automations${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Get('marketing/automations/enrollments')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async listMarketingAutomationEnrollments(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/automations/enrollments${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/automations/run-tick')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async runMarketingAutomationTick(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/automations/run-tick`,
-      req,
-      body: {
-        ...bodyObj,
-        triggeredBy: user.sub,
-        actorId: user.sub,
-      },
-      correlationId,
-      timeoutMs: 25_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_AUTOMATION_TICK_TRIGGERED',
-        resourceType: 'automation_flow',
-        resourceId: 'run-tick',
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Patch('marketing/automations/:flowCode')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async updateMarketingAutomationFlow(
-    @Param('flowCode') flowCode: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'PATCH',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/automations/${encodeURIComponent(flowCode)}`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_AUTOMATION_FLOW_UPDATED',
-        resourceType: 'automation_flow',
-        resourceId: flowCode,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Get('marketing/broadcasts')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async listMarketingBroadcasts(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/broadcasts${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/broadcasts')
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async createMarketingBroadcast(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/broadcasts`,
-      req,
-      body: {
-        ...bodyObj,
-        createdBy: user.sub,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 20_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_MARKETING_BROADCAST_CREATED',
-        resourceType: 'marketing_broadcast',
-        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
-        beforeJsonb: null,
-        afterJsonb: afterObj,
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Post('marketing/broadcasts/:id/send')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
-  async sendMarketingBroadcast(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.notifyReviewServiceUrl}/v1/marketing/broadcasts/${encodeURIComponent(id)}/send`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      timeoutMs: 30_000,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_MARKETING_BROADCAST_SENT',
-        resourceType: 'marketing_broadcast',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
-    }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  // ============================================================================
-  // 3. Affiliate / KOL Directory, Commissions, Payouts (SUPER_ADMIN + 2FA) & ROAS
+  // 2. Affiliate / KOL Directory, Commissions, Payouts (SUPER_ADMIN + 2FA) & ROAS
   //    (payment-promo:4007)
   // ============================================================================
 
@@ -2533,7 +2610,7 @@ export class AdminStage8MarketingController {
     );
   }
 
-  @Get('affiliates/settlements')
+  @Get(['affiliates/settlements', 'kol-settlements'])
   @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
   async listKolPayoutSettlements(
     @Query() query: Record<string, unknown>,
@@ -2554,7 +2631,7 @@ export class AdminStage8MarketingController {
     );
   }
 
-  @Post('affiliates/settlements')
+  @Post(['affiliates/settlements', 'kol-settlements'])
   @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
   async createKolPayoutSettlement(
     @Body() body: unknown,
@@ -2604,7 +2681,7 @@ export class AdminStage8MarketingController {
     );
   }
 
-  @Post('affiliates/settlements/:id/approve')
+  @Post(['affiliates/settlements/:id/approve', 'kol-settlements/:id/approve'])
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(Permission.FINANCE_COST_PRICE_READ)
   async approveKolPayoutSettlement(
@@ -2655,7 +2732,7 @@ export class AdminStage8MarketingController {
     );
   }
 
-  @Post('affiliates/settlements/:id/mark-paid')
+  @Post(['affiliates/settlements/:id/mark-paid', 'kol-settlements/:id/mark-paid'])
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(Permission.FINANCE_COST_PRICE_READ)
   async markKolPayoutSettlementPaid(
@@ -2668,7 +2745,7 @@ export class AdminStage8MarketingController {
     await this.handleMarkKolSettlementPaid(id, body, req, res, user);
   }
 
-  @Post('affiliates/settlements/:id/pay')
+  @Post(['affiliates/settlements/:id/pay', 'kol-settlements/:id/pay'])
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(Permission.FINANCE_COST_PRICE_READ)
   async payKolPayoutSettlementAlias(
@@ -2876,7 +2953,7 @@ export class AdminStage8MarketingController {
 
   @Post('affiliates/:id/vip-perk')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  @RequirePermissions(Permission.MARKETING_HITL_APPROVE)
   async grantAffiliateDiamondVipPerk(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -2885,6 +2962,11 @@ export class AdminStage8MarketingController {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertSuperAdminWithMfa(
+      user,
+      correlationId,
+      'cấp đặc quyền VIP DIAMOND cho KOL / Affiliate',
+    );
     const bodyObj = asRecord(body) ?? {};
     const upstream = await this.proxy.request({
       method: 'POST',
@@ -2901,17 +2983,39 @@ export class AdminStage8MarketingController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_KOL_VIP_PERK_GRANTED',
-        resourceType: 'kol_affiliate',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const afterObj = extractDataObject(upstream.body);
+      const targetUserId = [
+        afterObj?.userId,
+        afterObj?.customerUserId,
+        afterObj?.customerId,
+        bodyObj.userId,
+        bodyObj.customerUserId,
+      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? null;
+      const resolvedNewTier = [
+        afterObj?.loyaltyTier,
+        afterObj?.tier,
+        afterObj?.vipTier,
+        bodyObj.loyaltyTier,
+        'DIAMOND',
+      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? 'DIAMOND';
+
+      await Promise.all([
+        flushCustomerLoyaltyCaches(this.redis, {
+          userId: targetUserId,
+          newTier: resolvedNewTier,
+        }),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_KOL_VIP_PERK_GRANTED',
+          resourceType: 'kol_affiliate',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -2960,6 +3064,480 @@ export class AdminStage8MarketingController {
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       sanitizeMarginGuardResponse(payload, user.roles),
     );
+  }
+
+  // ---- Stage 2 & Stage 3: KOL Product Volume KPI Contracts, Magic-Link Portal Tokens & Video View Anti-View-Bot ----
+
+  @Get('kol-kpi-contracts')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async listKolKpiContracts(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-kpi-contracts${qs ? `?${qs}` : ''}`,
+      req,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(payload, user.roles),
+    );
+  }
+
+  @Post('kol-kpi-contracts')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async createKolKpiContract(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const bodyObj = asRecord(body) ?? {};
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-kpi-contracts`,
+      req,
+      body: bodyObj,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_KPI_CONTRACT_CREATED',
+        resourceType: 'kol_product_kpi_contract',
+        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
+        beforeJsonb: null,
+        afterJsonb: afterObj,
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(payload, user.roles),
+    );
+  }
+
+  @Post('kol-kpi-contracts/reconcile')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async reconcileKolKpiContracts(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-kpi-contracts/reconcile`,
+      req,
+      body: asRecord(body) ?? {},
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(payload, user.roles),
+    );
+  }
+
+  @Patch('kol-kpi-contracts/:id')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async updateKolKpiContract(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const bodyObj = asRecord(body) ?? {};
+    const upstream = await this.proxy.request({
+      method: 'PATCH',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-kpi-contracts/${encodeURIComponent(id)}`,
+      req,
+      body: bodyObj,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_KPI_CONTRACT_UPDATED',
+        resourceType: 'kol_product_kpi_contract',
+        resourceId: id,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(payload, user.roles),
+    );
+  }
+
+  @Get(['kols/:id/portal-tokens', 'affiliates/:id/portal-tokens'])
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async listKolPortalTokens(
+    @Param('id') id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kols/${encodeURIComponent(id)}/portal-tokens`,
+      req,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Post(['kols/:id/portal-tokens', 'affiliates/:id/portal-tokens'])
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async issueKolPortalToken(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kols/${encodeURIComponent(id)}/portal-tokens`,
+      req,
+      body: asRecord(body) ?? {},
+      correlationId,
+      extraHeaders: {
+        ...this.buildActorHeaders(user),
+        'x-user-id': user.sub,
+        'x-user-email': user.email,
+      },
+    });
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      const { rawToken: _omitRaw, ...auditSafe } = afterObj ?? {};
+      void _omitRaw;
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_PORTAL_TOKEN_ISSUED',
+        resourceType: 'kol_portal_token',
+        resourceId: typeof afterObj?.tokenId === 'string' ? afterObj.tokenId : id,
+        beforeJsonb: null,
+        afterJsonb: auditSafe,
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) => {
+      const root = asRecord(payload);
+      const data = asRecord(root?.data);
+      if (!root || !data || typeof data.portalPath !== 'string') return payload;
+      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (originHeader && /^https?:\/\//i.test(originHeader)) {
+        return {
+          ...root,
+          data: {
+            ...data,
+            portalUrl: `${originHeader.replace(/\/+$/, '')}${data.portalPath}`,
+          },
+        };
+      }
+      return payload;
+    });
+  }
+
+  @Delete(['kols/:id/portal-tokens/:tokenId', 'affiliates/:id/portal-tokens/:tokenId'])
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async revokeKolPortalTokenById(
+    @Param('id') id: string,
+    @Param('tokenId') tokenId: string,
+    @Query('hardDelete') hardDelete: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const qs = hardDelete ? `?hardDelete=${encodeURIComponent(hardDelete)}` : '';
+    const upstream = await this.proxy.request({
+      method: 'DELETE',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kols/${encodeURIComponent(id)}/portal-tokens/${encodeURIComponent(tokenId)}${qs}`,
+      req,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_PORTAL_TOKEN_REVOKED',
+        resourceType: 'kol_portal_token',
+        resourceId: tokenId,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Delete(['kols/:id/portal-tokens', 'affiliates/:id/portal-tokens'])
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async revokeAllActiveKolPortalTokens(
+    @Param('id') id: string,
+    @Query('hardDelete') hardDelete: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const qs = hardDelete ? `?hardDelete=${encodeURIComponent(hardDelete)}` : '';
+    const upstream = await this.proxy.request({
+      method: 'DELETE',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kols/${encodeURIComponent(id)}/portal-tokens${qs}`,
+      req,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_PORTAL_TOKEN_REVOKED',
+        resourceType: 'kol_portal_token',
+        resourceId: id,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Get('kol-view-rules')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async listKolViewRules(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-view-rules${qs ? `?${qs}` : ''}`,
+      req,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Post('kol-view-rules')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async createKolViewRule(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-view-rules`,
+      req,
+      body: asRecord(body) ?? {},
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_VIEW_RULE_CREATED',
+        resourceType: 'kol_view_reward_rule',
+        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
+        beforeJsonb: null,
+        afterJsonb: afterObj,
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Patch('kol-view-rules/:id')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async updateKolViewRule(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'PATCH',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-view-rules/${encodeURIComponent(id)}`,
+      req,
+      body: asRecord(body) ?? {},
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_VIEW_RULE_UPDATED',
+        resourceType: 'kol_view_reward_rule',
+        resourceId: id,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Get('kol-videos')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async listKolVideos(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-videos${qs ? `?${qs}` : ''}`,
+      req,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Post('kol-videos')
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async createKolVideoAsAdmin(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-videos`,
+      req,
+      body: asRecord(body) ?? {},
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      const afterObj = extractDataObject(upstream.body);
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_VIDEO_RECORDED',
+        resourceType: 'kol_video_submission',
+        resourceId: typeof afterObj?.id === 'string' ? afterObj.id : null,
+        beforeJsonb: null,
+        afterJsonb: afterObj,
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Post('kol-videos/:id/review')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async reviewKolVideo(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const bodyObj = asRecord(body) ?? {};
+    const statusOrAction = String(
+      bodyObj.payoutStatus ?? bodyObj.action ?? '',
+    )
+      .trim()
+      .toUpperCase();
+    if (statusOrAction === 'APPROVED_FOR_PAYOUT' || statusOrAction === 'APPROVE' || statusOrAction === 'APPROVED') {
+      this.assertSuperAdminWithMfa(
+        user,
+        correlationId,
+        'phê duyệt mở khóa chi trả thưởng lượt xem video KOL',
+      );
+    }
+
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-videos/${encodeURIComponent(id)}/review`,
+      req,
+      body: bodyObj,
+      correlationId,
+      extraHeaders: {
+        ...this.buildActorHeaders(user),
+        'x-user-email': user.email,
+      },
+    });
+    if (upstream.ok) {
+      await this.audit.record({
+        actorId: user.sub,
+        actorEmail: user.email,
+        action: 'ADMIN_KOL_VIDEO_REVIEWED',
+        resourceType: 'kol_video_submission',
+        resourceId: id,
+        beforeJsonb: null,
+        afterJsonb: extractDataObject(upstream.body),
+        correlationId,
+        ipAddress: this.proxy.extractClientIp(req),
+      });
+    }
+    this.proxy.sendProxyResponse(res, upstream);
+  }
+
+  @Post('kol-videos/:id/sync-metrics')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  async syncKolVideoMetrics(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/internal/marketing/kol-videos/${encodeURIComponent(id)}/sync-metrics`,
+      req,
+      body: asRecord(body) ?? {},
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    this.proxy.sendProxyResponse(res, upstream);
   }
 
   @Get('analytics/attribution')
@@ -3037,100 +3615,41 @@ export class AdminStage8MarketingController {
   }
 
   // ============================================================================
-  // 4. Lookbook Hotspots (catalog-lookbook:4002) & CRM RFM / Loyalty (auth-customer:4001)
+  // 3. CRM RFM / Loyalty (auth-customer:4001)
   // ============================================================================
 
-  @Get('lookbooks/:id/hotspots')
-  @RequireAnyPermission(
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-    Permission.CATALOG_PRODUCT_WRITE,
-    Permission.CATALOG_PRODUCT_READ,
-  )
-  async getAdminLookbookHotspots(
-    @Param('id') id: string,
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/lookbooks/${encodeURIComponent(id)}/hotspots${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
-    );
-  }
-
-  @Put('lookbooks/:id/hotspots')
-  @RequireAnyPermission(
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-    Permission.CATALOG_PRODUCT_WRITE,
-  )
-  async upsertAdminLookbookHotspots(
-    @Param('id') id: string,
-    @Query() query: Record<string, unknown>,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const qs = buildCanonicalQueryString(query);
-    const bodyObj = asRecord(body) ?? {};
-    const upstream = await this.proxy.request({
-      method: 'PUT',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/lookbooks/${encodeURIComponent(id)}/hotspots${qs ? `?${qs}` : ''}`,
-      req,
-      body: {
-        ...bodyObj,
-        actorId: user.sub,
-        actorEmail: user.email,
-      },
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    let revalidation: RevalidationResult | null = null;
-    if (upstream.ok) {
-      const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateAndRevalidate(
-          ['storefront', 'seasons', 'occasions', 'hotspots', 'bootstrap'],
-          ['/', '/bo-suu-tap'],
-          correlationId,
+  private assertCrmCustomerReadAccess(
+    user: JwtAccessPayload,
+    correlationId: string,
+  ): void {
+    const userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
+    const allowed =
+      user.roles.includes(Role.SUPER_ADMIN) ||
+      userPermissions.includes(Permission.MARKETING_CAMPAIGN_MANAGE) ||
+      userPermissions.includes(Permission.ORDER_READ);
+    if (!allowed) {
+      throw new HttpException(
+        createApiErrorResponse(
+          ErrorCode.FORBIDDEN,
+          'Tài khoản không có quyền truy cập phân khúc CRM / hồ sơ Loyalty khách hàng (yêu cầu marketing.campaign.manage hoặc order.read).',
+          {
+            roles: user.roles,
+            requiredAnyPermission: [
+              Permission.MARKETING_CAMPAIGN_MANAGE,
+              Permission.ORDER_READ,
+            ],
+          },
+          { correlationId, service: this.config.serviceName },
         ),
-        this.audit.record({
-          actorId: user.sub,
-          actorEmail: user.email,
-          action: 'ADMIN_LOOKBOOK_HOTSPOTS_UPDATED',
-          resourceType: 'lookbook_hotspots',
-          resourceId: id,
-          beforeJsonb: null,
-          afterJsonb: extractDataObject(upstream.body),
-          correlationId,
-          ipAddress: this.proxy.extractClientIp(req),
-        }),
-      ]);
-      revalidation = revalResult;
+        HttpStatus.FORBIDDEN,
+      );
     }
-
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(
-        sanitizeMarginGuardResponse(payload, user.roles),
-        revalidation,
-      ),
-    );
   }
 
   @Get('crm/rfm-segments')
   @RequireAnyPermission(
     Permission.MARKETING_CAMPAIGN_MANAGE,
     Permission.ORDER_READ,
-    Permission.CATALOG_PRODUCT_READ,
   )
   async listCrmRfmSegments(
     @Query() query: Record<string, unknown>,
@@ -3138,25 +3657,28 @@ export class AdminStage8MarketingController {
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertCrmCustomerReadAccess(user, correlationId);
     const qs = buildCanonicalQueryString(query);
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.upstreams.authCustomerUrl}/v1/admin/crm/rfm-segments${qs ? `?${qs}` : ''}`,
       req,
+      correlationId,
       extraHeaders: this.buildActorHeaders(user),
     });
     res.setHeader('Cache-Control', 'no-store');
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      sanitizeMarginGuardResponse(payload, user.roles),
+      projectChatProofAndOrderByRole(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        user.roles,
+      ),
     );
   }
 
   @Post('crm/rfm-segments/recompute')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-    Permission.ORDER_MANAGE,
-  )
+  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
   async recomputeCrmRfmSegments(
     @Body() body: unknown,
     @Req() req: Request,
@@ -3165,33 +3687,36 @@ export class AdminStage8MarketingController {
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
     const bodyObj = asRecord(body) ?? {};
+    const {
+      metrics: _ignoredClientMetrics,
+      items: _ignoredClientItems,
+      ...safeBodyObj
+    } = bodyObj;
     const actorHeaders = this.buildActorHeaders(user);
 
     let forwardedBody: Record<string, unknown> = {
-      ...bodyObj,
+      ...safeBodyObj,
       actorId: user.sub,
       actorEmail: user.email,
     };
 
-    if (!Array.isArray(bodyObj.metrics) && !Array.isArray(bodyObj.items)) {
-      const orderMetricsRes = await this.proxy
-        .request({
-          method: 'GET',
-          url: `${this.config.orderRmaServiceUrl}/v1/orders/internal/rfm-metrics`,
-          correlationId,
-          timeoutMs: 8000,
-          extraHeaders: actorHeaders,
-        })
-        .catch(() => null);
+    const orderMetricsRes = await this.proxy
+      .request({
+        method: 'GET',
+        url: `${this.config.orderRmaServiceUrl}/v1/orders/internal/rfm-metrics`,
+        correlationId,
+        timeoutMs: 8000,
+        extraHeaders: actorHeaders,
+      })
+      .catch(() => null);
 
-      if (orderMetricsRes?.ok) {
-        const metricsData = extractDataObject(orderMetricsRes.body);
-        if (Array.isArray(metricsData?.items)) {
-          forwardedBody = {
-            ...forwardedBody,
-            metrics: metricsData.items,
-          };
-        }
+    if (orderMetricsRes?.ok) {
+      const metricsData = extractDataObject(orderMetricsRes.body);
+      if (Array.isArray(metricsData?.items)) {
+        forwardedBody = {
+          ...forwardedBody,
+          metrics: metricsData.items,
+        };
       }
     }
 
@@ -3206,17 +3731,21 @@ export class AdminStage8MarketingController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_CRM_RFM_RECOMPUTED',
-        resourceType: 'customer_rfm_snapshot',
-        resourceId: 'batch',
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const afterObj = extractDataObject(upstream.body);
+      await Promise.all([
+        flushCustomerLoyaltyCaches(this.redis, { markBatchRfmRecompute: true }),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_CRM_RFM_RECOMPUTED',
+          resourceType: 'customer_rfm_snapshot',
+          resourceId: 'batch',
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -3226,7 +3755,7 @@ export class AdminStage8MarketingController {
 
   @Post('crm/customers/:id/kol-vip-perk')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.MARKETING_CAMPAIGN_MANAGE)
+  @RequirePermissions(Permission.MARKETING_HITL_APPROVE)
   async grantCustomerKolDiamondVipPerk(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -3235,6 +3764,11 @@ export class AdminStage8MarketingController {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertSuperAdminWithMfa(
+      user,
+      correlationId,
+      'nâng hạng đặc quyền VIP DIAMOND cho khách hàng',
+    );
     const bodyObj = asRecord(body) ?? {};
     const upstream = await this.proxy.request({
       method: 'POST',
@@ -3250,17 +3784,31 @@ export class AdminStage8MarketingController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_KOL_VIP_PERK_GRANTED',
-        resourceType: 'customer_loyalty_tier',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-      });
+      const afterObj = extractDataObject(upstream.body);
+      const resolvedNewTier = [
+        afterObj?.loyaltyTier,
+        afterObj?.tier,
+        afterObj?.vipTier,
+        bodyObj.loyaltyTier,
+        'DIAMOND',
+      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      await Promise.all([
+        flushCustomerLoyaltyCaches(this.redis, {
+          userId: id,
+          newTier: resolvedNewTier ?? 'DIAMOND',
+        }),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_KOL_VIP_PERK_GRANTED',
+          resourceType: 'customer_loyalty_tier',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -3272,7 +3820,6 @@ export class AdminStage8MarketingController {
   @RequireAnyPermission(
     Permission.MARKETING_CAMPAIGN_MANAGE,
     Permission.ORDER_READ,
-    Permission.CATALOG_PRODUCT_READ,
   )
   async getAdminCustomerLoyalty(
     @Param('id') id: string,
@@ -3280,10 +3827,43 @@ export class AdminStage8MarketingController {
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertCrmCustomerReadAccess(user, correlationId);
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.upstreams.authCustomerUrl}/v1/admin/crm/customers/${encodeURIComponent(id)}/loyalty`,
       req,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      projectChatProofAndOrderByRole(
+        sanitizeMarginGuardResponse(payload, user.roles),
+        user.roles,
+      ),
+    );
+  }
+
+  @Get('crm/vip-lookup')
+  @RequireAnyPermission(
+    Permission.ORDER_MANAGE,
+    Permission.ORDER_CREATE_POS,
+    Permission.MARKETING_CAMPAIGN_MANAGE,
+  )
+  async lookupPosVipCustomer(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    const qs = buildCanonicalQueryString(query);
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.upstreams.authCustomerUrl}/v1/admin/crm/vip-lookup${qs ? `?${qs}` : ''}`,
+      req,
+      correlationId,
       extraHeaders: this.buildActorHeaders(user),
     });
     res.setHeader('Cache-Control', 'no-store');
@@ -3292,12 +3872,54 @@ export class AdminStage8MarketingController {
     );
   }
 
+  @Post('promotions/offer-wallet/mint')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(Permission.MARKETING_HITL_APPROVE)
+  async mintAdminCustomerOfferWalletVoucher(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+    @CurrentUser() user: JwtAccessPayload,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    this.assertSuperAdminWithMfa(
+      user,
+      correlationId,
+      'phát hành phiếu Ví ưu đãi tiền mặt / chiến dịch cho khách hàng',
+    );
+    const bodyObj = asRecord(body) ?? {};
+    const upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.paymentPromoServiceUrl}/v1/promotions/internal/offer-wallet/mint`,
+      req,
+      body: bodyObj,
+      correlationId,
+      extraHeaders: this.buildActorHeaders(user),
+    });
+    if (upstream.ok) {
+      await Promise.all([
+        this.cacheInvalidation.invalidatePromotionsAndRevalidate(correlationId),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_OFFER_WALLET_VOUCHER_MINTED',
+          resourceType: 'voucher_code_pool',
+          resourceId: typeof bodyObj.userId === 'string' ? bodyObj.userId : null,
+          beforeJsonb: null,
+          afterJsonb: extractDataObject(upstream.body),
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+        }),
+      ]);
+    }
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(payload, user.roles),
+    );
+  }
+
   @Post('crm/customers/:id/points-adjust')
   @HttpCode(HttpStatus.OK)
-  @RequireAnyPermission(
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-    Permission.ORDER_MANAGE,
-  )
+  @RequirePermissions(Permission.MARKETING_HITL_APPROVE)
   async adjustAdminCustomerLoyaltyPoints(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -3306,7 +3928,7 @@ export class AdminStage8MarketingController {
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
     const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    this.assertMfaForSuperAdmin(
+    this.assertSuperAdminWithMfa(
       user,
       correlationId,
       'điều chỉnh điểm Loyalty khách hàng',
@@ -3341,21 +3963,56 @@ export class AdminStage8MarketingController {
     });
 
     if (upstream.ok) {
-      await this.audit.record({
-        actorId: user.sub,
-        actorEmail: user.email,
-        action: 'ADMIN_LOYALTY_POINTS_ADJUSTED',
-        resourceType: 'loyalty_wallet',
-        resourceId: id,
-        beforeJsonb: null,
-        afterJsonb: extractDataObject(upstream.body),
-        correlationId,
-        ipAddress: this.proxy.extractClientIp(req),
-        extraMetadata: {
-          pointsDelta: parsed.data.pointsDelta,
-          reason: parsed.data.reason,
-        },
-      });
+      const afterObj = extractDataObject(upstream.body);
+      const rawBodyObj = asRecord(body);
+      const linkedSessionId =
+        typeof rawBodyObj?.sessionId === 'string' && rawBodyObj.sessionId.trim()
+          ? rawBodyObj.sessionId.trim()
+          : null;
+      const resolvedNewTier = [
+        afterObj?.loyaltyTier,
+        afterObj?.tier,
+        afterObj?.newTier,
+        afterObj?.vipTier,
+      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      await Promise.all([
+        flushCustomerLoyaltyCaches(this.redis, {
+          userId: id,
+          newTier: resolvedNewTier ?? null,
+        }),
+        this.audit.record({
+          actorId: user.sub,
+          actorEmail: user.email,
+          action: 'ADMIN_LOYALTY_POINTS_ADJUSTED',
+          resourceType: 'loyalty_wallet',
+          resourceId: id,
+          beforeJsonb: null,
+          afterJsonb: afterObj,
+          correlationId,
+          ipAddress: this.proxy.extractClientIp(req),
+          extraMetadata: {
+            pointsDelta: parsed.data.pointsDelta,
+            reason: parsed.data.reason,
+          },
+        }),
+        ...(linkedSessionId && parsed.data.pointsDelta > 0
+          ? [
+              resolveAndDispatchCskhSupportEmailNonFatal(
+                { config: this.config, proxy: this.proxy, redis: this.redis },
+                {
+                  sessionId: linkedSessionId,
+                  correlationId,
+                  eventType: 'COMPENSATION_GRANTED',
+                  customerUserId: id,
+                  agentName: user.email,
+                  loyaltyPoints: parsed.data.pointsDelta,
+                  discountLabel: `+${parsed.data.pointsDelta.toLocaleString('vi-VN')} điểm thưởng Loyalty`,
+                  messagePreview: parsed.data.reason.slice(0, 280),
+                },
+              ).then(() => undefined),
+            ]
+          : []),
+      ]);
     }
 
     this.proxy.sendProxyResponse(res, upstream, (payload) =>

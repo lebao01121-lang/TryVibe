@@ -15,6 +15,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
@@ -40,11 +41,6 @@ import { CurrentUser, RequireAnyPermission } from '../security/auth-types';
 import { AdminPortalGuard, JwtAuthGuard } from '../security/guards';
 import { BrandLineVitrineService } from '../storefront/brand-line-vitrine.service';
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function extractDataObject(body: unknown): Record<string, unknown> | null {
   const rec = asRecord(body);
@@ -277,143 +273,7 @@ export class AdminBrandLinesController {
   }
 
   // ============================================================================
-  // 2. Admin Copyrights / BanQuyen CRUD (catalog-lookbook:4002)
-  // ============================================================================
-
-  @Get('copyrights')
-  @RequireAnyPermission(
-    Permission.CATALOG_PRODUCT_READ,
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-  )
-  async listAdminCopyrights(
-    @Query() query: Record<string, unknown>,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const qs = buildCanonicalQueryString(query);
-    const upstream = await this.proxy.request({
-      method: 'GET',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/admin/copyrights${qs ? `?${qs}` : ''}`,
-      req,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      redactBffLayer5Fields(stripStorefrontSensitiveFields(payload), user.roles),
-    );
-  }
-
-  @Post('copyrights')
-  @RequireAnyPermission(
-    Permission.CATALOG_PRODUCT_WRITE,
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-  )
-  async createAdminCopyright(
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'POST',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/admin/copyrights`,
-      req,
-      body,
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    let revalidation: RevalidationResult | null = null;
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      const resourceId = typeof afterObj?.id === 'string' ? afterObj.id : null;
-      const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateHomeStageAndRevalidate(
-          ['/bo-suu-tap', '/thuong-hieu'],
-          correlationId,
-        ),
-        this.audit.record({
-          actorId: user.sub,
-          actorEmail: user.email,
-          action: 'ADMIN_COPYRIGHT_CREATED',
-          resourceType: 'brand_copyright',
-          resourceId,
-          beforeJsonb: null,
-          afterJsonb: afterObj,
-          correlationId,
-          ipAddress: this.proxy.extractClientIp(req),
-        }),
-      ]);
-      revalidation = revalResult;
-    }
-
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(
-        redactBffLayer5Fields(stripStorefrontSensitiveFields(payload), user.roles),
-        revalidation,
-      ),
-    );
-  }
-
-  @Patch('copyrights/:id')
-  @RequireAnyPermission(
-    Permission.CATALOG_PRODUCT_WRITE,
-    Permission.MARKETING_CAMPAIGN_MANAGE,
-  )
-  async updateAdminCopyright(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-    @Res() res: Response,
-    @CurrentUser() user: JwtAccessPayload,
-  ): Promise<void> {
-    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
-    const upstream = await this.proxy.request({
-      method: 'PATCH',
-      url: `${this.config.upstreams.catalogLookbookUrl}/v1/admin/copyrights/${encodeURIComponent(id)}`,
-      req,
-      body,
-      correlationId,
-      extraHeaders: this.buildActorHeaders(user),
-    });
-
-    let revalidation: RevalidationResult | null = null;
-    if (upstream.ok) {
-      const afterObj = extractDataObject(upstream.body);
-      const [revalResult] = await Promise.all([
-        this.cacheInvalidation.invalidateHomeStageAndRevalidate(
-          ['/bo-suu-tap', '/thuong-hieu'],
-          correlationId,
-        ),
-        this.audit.record({
-          actorId: user.sub,
-          actorEmail: user.email,
-          action: 'ADMIN_COPYRIGHT_UPDATED',
-          resourceType: 'brand_copyright',
-          resourceId: id,
-          beforeJsonb: null,
-          afterJsonb: afterObj,
-          correlationId,
-          ipAddress: this.proxy.extractClientIp(req),
-        }),
-      ]);
-      revalidation = revalResult;
-    }
-
-    res.setHeader('Cache-Control', 'no-store');
-    this.proxy.sendProxyResponse(res, upstream, (payload) =>
-      attachRevalidationMeta(
-        redactBffLayer5Fields(stripStorefrontSensitiveFields(payload), user.roles),
-        revalidation,
-      ),
-    );
-  }
-
-  // ============================================================================
-  // 3. Admin Product Lines CRUD, Assign & Merchandising Readiness Aggregation
+  // 2. Admin Product Lines CRUD, Assign & Merchandising Readiness Aggregation
   // ============================================================================
 
   @Get('product-lines')

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Protocol, overload, runtime_checkable
+
+from app.preprocessing.normalizer import normalize_user_portrait_3x4
 
 GarmentCategory = Literal["TOP", "BOTTOM", "ONE_PIECE", "OUTERWEAR"]
 VTONStepCategory = Literal["UPPER", "LOWER", "OVERALL"]
@@ -53,6 +56,14 @@ DEFAULT_POSE_TOO_CLOSE_MESSAGE = (
 )
 
 
+def normalize_person_png(person_bytes: bytes, *, enhance: bool = True) -> bytes:
+    """EXIF-safe 3:4 portrait normalization to a 768x1024 RGB PNG (shared VTON provider input)."""
+    canvas = normalize_user_portrait_3x4(person_bytes, target_size=(768, 1024), enhance_webcam=enhance)
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG")
+    return out.getvalue()
+
+
 def get_provider_display_badge(provider_type: str | None) -> str:
     if not provider_type:
         return PHOTOMETRIC_INPAINT_BADGE
@@ -92,6 +103,33 @@ def normalize_lighting_preset(raw: str | None) -> LightingPreset:
     return "atelier"
 
 
+QualityMode = Literal["fast", "hd"]
+QUALITY_MODE_FAST_STEPS = 8
+QUALITY_MODE_HD_STEPS = 20
+
+
+def normalize_quality_mode(raw: Any) -> QualityMode | None:
+    """Normalize optional `qualityMode`; unknown/empty values -> `None` (legacy default)."""
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val == "fast":
+        return "fast"
+    if val == "hd":
+        return "hd"
+    return None
+
+
+def resolve_quality_mode_steps(quality_mode: str | None) -> int | None:
+    """`fast` -> 8 denoising steps, `hd` -> 20, `None` -> let the worker use `LOCAL_VTON_STEPS`."""
+    normalized = normalize_quality_mode(quality_mode)
+    if normalized == "fast":
+        return QUALITY_MODE_FAST_STEPS
+    if normalized == "hd":
+        return QUALITY_MODE_HD_STEPS
+    return None
+
+
 _VI_COLOR_TO_EN: tuple[tuple[str, str], ...] = (
     ("kem cashmere", "ivory cream"),
     ("kem ngà", "warm ivory"),
@@ -116,39 +154,51 @@ _VI_COLOR_TO_EN: tuple[tuple[str, str], ...] = (
 )
 
 _VI_FABRIC_TO_EN: tuple[tuple[str, str], ...] = (
+    ("coolmax", "breathable coolmax cotton"),
+    ("pique", "pique cotton knit"),
+    ("oxford", "crisp oxford cotton"),
+    ("french terry", "heavyweight french terry cotton"),
+    ("ripstop", "durable ripstop cotton"),
+    ("denim", "structured selvedge denim"),
+    ("taslan", "water-repellent taslan nylon"),
     ("cashmere", "cashmere"),
-    ("lụa tơ tằm", "mulberry silk"),
-    ("lụa satin", "silk satin"),
-    ("lụa organza", "silk organza"),
-    ("lụa", "silk"),
-    ("tweed", "handwoven tweed"),
     ("linen", "organic linen"),
     ("wool blend", "tailored wool blend"),
     ("len merino", "merino wool knit"),
     ("len", "fine knit"),
     ("gabardine", "cotton gabardine"),
-    ("dệt kim", "fine knit"),
-    ("cotton", "cotton"),
+    ("dệt kim", "fine pique knit"),
+    ("kaki", "cotton twill chino"),
+    ("cotton", "compact cotton"),
 )
 
 _VI_SILHOUETTE_TO_EN: tuple[tuple[str, str], ...] = (
     ("cổ lọ", "turtleneck sweater"),
-    ("sơ mi", "tailored blouse"),
-    ("blazer", "tailored blazer"),
-    ("trench", "classic trench coat"),
-    ("cardigan", "button cardigan"),
-    ("áo khoác", "tailored jacket"),
-    ("áo kiểu", "draped blouse"),
-    ("polo", "knit polo top"),
-    ("chân váy", "pleated midi skirt"),
-    ("culottes", "wide-leg culottes"),
-    ("quần ống suông", "wide-leg tailored trousers"),
-    ("quần tây", "pleated tailored trousers"),
-    ("quần", "tailored trousers"),
-    ("đầm dự tiệc", "evening satin midi dress"),
-    ("đầm midi", "tailored midi dress"),
-    ("đầm", "tailored dress"),
-    ("áo dài", "vietnamese silk ao dai"),
+    ("tank top", "men's athletic tank top"),
+    ("ba lỗ", "men's athletic tank top"),
+    ("henley", "men's waffle henley shirt"),
+    ("áo thun", "men's crewneck t-shirt"),
+    ("áo phông", "men's crewneck t-shirt"),
+    ("polo", "men's knit polo shirt"),
+    ("cuban", "men's short-sleeve cuban collar shirt"),
+    ("sơ mi", "men's button-down dress shirt"),
+    ("khoác gió", "men's water-repellent windbreaker jacket"),
+    ("bomber", "men's zip bomber jacket"),
+    ("hoodie", "men's heavyweight zip hoodie"),
+    ("blazer", "men's tailored smart-casual blazer"),
+    ("trench", "men's classic trench coat"),
+    ("cardigan", "men's button cardigan"),
+    ("áo khoác", "men's tailored jacket"),
+    ("quần jeans", "men's denim jeans"),
+    ("quần bò", "men's denim jeans"),
+    ("jeans", "men's denim jeans"),
+    ("cargo", "men's ripstop cargo pants"),
+    ("jogger", "men's tech-flex jogger pants"),
+    ("quần short", "men's above-knee chino shorts"),
+    ("short", "men's tailored shorts"),
+    ("quần ống suông", "men's straight-leg tailored trousers"),
+    ("quần tây", "men's pleated tailored trousers"),
+    ("quần", "men's tailored trousers"),
 )
 
 
@@ -205,13 +255,13 @@ def build_english_garment_prompt(
 
     if not silhouette_en:
         if ct == "lower":
-            silhouette_en = "tailored wide-leg trousers"
+            silhouette_en = "men's tailored trousers"
         elif ct == "overall":
-            silhouette_en = "tailored midi dress"
+            silhouette_en = "men's tailored full outfit"
         elif ct == "outerwear":
-            silhouette_en = "tailored luxury jacket"
+            silhouette_en = "men's tailored jacket"
         else:
-            silhouette_en = "tailored luxury top"
+            silhouette_en = "men's tailored shirt"
 
     parts = [p for p in (color_en, fabric_en, silhouette_en) if p]
     # Deduplicate repeated tokens (e.g., "silk" in both fabric & silhouette)
@@ -224,7 +274,7 @@ def build_english_garment_prompt(
             seen_words.update(words)
 
     prompt = " ".join(deduped).strip()
-    return prompt or "tailored luxury quiet-luxury garment"
+    return prompt or "men's minimalist essential garment"
 
 
 class PoseTooCloseError(Exception):
@@ -370,11 +420,19 @@ class TryOnGenerationRequest:
     requires_full_body_framing: bool = False
     vision_hints: dict[str, Any] | None = None
     preserve_inner_top: bool = False
+    # Keep the person's pixels as they are, so the result can be pasted back into the same photo
+    skip_person_enhance: bool = False
     step_order: int = 1
     total_steps: int = 1
     correlation_id: str = ""
     job_id: str = ""
     timeout_seconds: float | None = None
+    # Optional speed/quality preset: "fast" (8 steps) | "hd" (20 steps) | None (worker default)
+    quality_mode: str | None = None
+    steps: int | None = None
+    # Optional Tier-2 studio-model anchor metadata forwarded to local worker (:4019)
+    segformer_mask_url: str | None = None
+    garment_slot: str | None = None
 
     @property
     def normalized_cloth_type(self) -> ClothType:
@@ -488,6 +546,11 @@ class BaseVtonProvider(ABC):
     """
 
     name: str = "base"
+    # Legacy Phase 0 preview metadata: `{prefix}_preview_{sku}` job id & `previews/{user}/{prefix}_preview.webp`
+    legacy_preview_prefix: str = "base"
+    legacy_preview_provider: str | None = None
+    private_bucket: str = "atelier-private-tryon"
+    purge_ttl_minutes: int = 15
     provider_type: VTONProviderType = "PHOTOMETRIC_INPAINT"
     capabilities: ProviderCapabilities = ProviderCapabilities(
         name="base",
@@ -504,10 +567,23 @@ class BaseVtonProvider(ABC):
         """Execute Stage 2 VTON synthesis and return a 768x1024 TryOnGenerationResult."""
         raise NotImplementedError
 
-    @abstractmethod
     async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        """Execute legacy Phase 0 deterministic preview metadata generation."""
-        raise NotImplementedError
+        """Legacy Phase 0 deterministic preview metadata (no pixels rendered)."""
+        now = datetime.now(timezone.utc)
+        object_key = f"previews/{request.user_id}/{self.legacy_preview_prefix}_preview.webp"
+        return VTONResult(
+            job_id=f"{self.legacy_preview_prefix}_preview_{request.garment_sku_id}",
+            provider=self.legacy_preview_provider or self.name,
+            status="COMPLETED",
+            result_bucket=self.private_bucket,
+            result_object_key=object_key,
+            preview_url=f"minio://{self.private_bucket}/{object_key}",
+            aspect_ratio=request.aspect_ratio,
+            latency_ms=0,
+            created_at=now,
+            expires_at=now + timedelta(minutes=self.purge_ttl_minutes),
+            notes=f"{type(self).__name__} active.",
+        )
 
     @overload
     async def generate(self, request: TryOnGenerationRequest) -> TryOnGenerationResult: ...

@@ -543,7 +543,10 @@ class TestConsumerPrefetchProgressSmartRetryAndCancel:
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             resp = await client.post(
                 f"/v1/tryon/jobs/{sid}/cancel",
-                headers={"x-user-id": "u-cancel-1"},
+                headers={
+                    "x-user-id": "u-cancel-1",
+                    "x-internal-secret": settings.internal_service_secret,
+                },
             )
         assert resp.status_code == 200
         body = resp.json()

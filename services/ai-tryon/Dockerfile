@@ -6,7 +6,7 @@
 # =============================================================================
 
 FROM python:3.12-slim AS builder
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.5.14 /uv /uvx /usr/local/bin/
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -19,13 +19,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY services/ai-tryon/pyproject.toml services/ai-tryon/uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project
+    uv sync --frozen --no-dev --extra forensics --no-install-project
 
 COPY services/ai-tryon/app ./app
 COPY services/ai-tryon/alembic ./alembic
 COPY services/ai-tryon/alembic.ini ./alembic.ini
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev --extra forensics
 
 FROM python:3.12-slim AS runner
 WORKDIR /app

@@ -69,7 +69,7 @@ class TestDelicateGarmentRecolorSkipAndOuterwearForwarding:
             "Đầm Dự Tiệc Ren Hoa",
             "Ivory Sheer Lace Chiffon Blouse",
             "Áo Mesh Phối Nơ Cổ",
-            "Chân Váy Họa Tiết Kẻ Plaid",
+            "Quần Tây Họa Tiết Kẻ Plaid",
             "Floral Striped Organza Top",
             "Áo Khoác Blazer Tweed",
         ],

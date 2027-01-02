@@ -5,6 +5,13 @@ import { HttpProxyService } from './http-proxy.service';
 import { BffRedisService } from './redis.service';
 
 export const STOREFRONT_BOOTSTRAP_CACHE_KEY = 'storefront:bootstrap:v1';
+export const STOREFRONT_BOOTSTRAP_COMPACT_CACHE_KEY =
+  'storefront:bootstrap:compact:v1';
+export const STOREFRONT_BOOTSTRAP_CACHE_PATTERN = 'storefront:bootstrap*';
+export const STOREFRONT_MODEL_STYLING_BOOTSTRAP_CACHE_PREFIX =
+  'atelier:bff:storefront:model-styling:bootstrap:';
+export const STOREFRONT_MODEL_STYLING_BOOTSTRAP_CACHE_PATTERN =
+  'atelier:bff:storefront:model-styling:bootstrap:*';
 export const STOREFRONT_HOME_STAGE_CACHE_KEY = 'storefront:home-stage:live';
 export const STOREFRONT_HOME_STAGE_CACHE_PATTERN = 'storefront:home-stage*';
 export const STOREFRONT_BRAND_CACHE_PATTERN = 'storefront:brand*';
@@ -48,15 +55,28 @@ export interface RevalidationResult {
   paths: string[];
 }
 
+export type LocalCacheInvalidationListener = (
+  tags: readonly string[],
+  patterns: readonly string[],
+) => void;
+
 @Injectable()
 export class CacheInvalidationService {
   private readonly logger: Logger = createLogger(BFF_SERVICE_NAME);
+  private readonly localInvalidators = new Set<LocalCacheInvalidationListener>();
 
   constructor(
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
     @Inject(BffRedisService) private readonly redis: BffRedisService,
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
   ) {}
+
+  registerLocalInvalidator(listener: LocalCacheInvalidationListener): () => void {
+    this.localInvalidators.add(listener);
+    return () => {
+      this.localInvalidators.delete(listener);
+    };
+  }
 
   async invalidateAndRevalidate(
     tags: string[],
@@ -67,11 +87,24 @@ export class CacheInvalidationService {
     const uniquePatterns = Array.from(
       new Set([
         'bff:storefront:*',
+        STOREFRONT_BOOTSTRAP_CACHE_PATTERN,
+        STOREFRONT_MODEL_STYLING_BOOTSTRAP_CACHE_PATTERN,
         STOREFRONT_HOME_STAGE_CACHE_PATTERN,
         STOREFRONT_BRAND_CACHE_PATTERN,
         ...extraPatterns.map((p) => p.trim()).filter((p) => p.length > 0),
       ]),
     );
+    const uniqueTags = Array.from(new Set(tags.filter((t) => t.trim().length > 0)));
+    const uniquePaths = Array.from(new Set(paths.filter((p) => p.trim().length > 0)));
+
+    for (const listener of this.localInvalidators) {
+      try {
+        listener(uniqueTags, uniquePatterns);
+      } catch {
+        // Non-fatal: local cache listener errors must never block Redis invalidation
+      }
+    }
+
     const patternDeletes = uniquePatterns.map((pattern) =>
       this.redis.delByPatternSafe(pattern),
     );
@@ -90,8 +123,6 @@ export class CacheInvalidationService {
     ]);
 
     const deletedKeys = fixedDeleted + patternCounts.reduce((acc, n) => acc + n, 0);
-    const uniqueTags = Array.from(new Set(tags.filter((t) => t.trim().length > 0)));
-    const uniquePaths = Array.from(new Set(paths.filter((p) => p.trim().length > 0)));
 
     let revalidated = false;
     let status: number | undefined;

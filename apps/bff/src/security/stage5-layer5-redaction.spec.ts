@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Role,
+  ROLE_PERMISSIONS,
   STAGE5_RESTRICTED_FIELD_KEYS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
@@ -13,7 +14,6 @@ import { HttpProxyService } from '../common/http-proxy.service';
 import type { BffRedisService } from '../common/redis.service';
 import {
   redactBffLayer5Fields,
-  stripPartnerRestrictedFields,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
 import { DEFAULT_CSRF_ORIGINS, type BffConfig } from '../config/env';
@@ -24,9 +24,6 @@ import { StorefrontCheckoutController } from '../storefront/storefront-checkout.
 
 const FORBIDDEN_KEY_PATTERN =
   /wac|cogs|landed_?cost|landed_?unit_?cost|margin|gateway_?fee|net_?settled|cost|gross_?profit|import_?duty|shrinkage_?loss|shipping_?subsidy|inventory_?value|total_?value|opening_?value|closing_?value|running_?value|remaining_?value|aging_?value|value_?variance|gianhap|gia_nhap/i;
-
-const FORBIDDEN_PARTNER_INTERNAL_KEY_PATTERN =
-  /wac|cogs|landed_?cost|landed_?unit_?cost|allocated_?landed_?cost|margin|gateway_?fee|net_?settled|cost_?price|wholesale_?cost|wholesale_?price|unit_?cost_?snapshot|last_?grn_?unit_?cost|effective_?unit_?cost|freight_?cost|packaging_?cost|other_?landed_?cost|gross_?profit|import_?duty|shrinkage_?loss|shipping_?subsidy|inventory_?value|total_?value|opening_?value|closing_?value|running_?value|remaining_?value|aging_?value|value_?variance|carrier_?fee_?variance|expected_?fee|actual_?fee|sale_?price|retail_?price|gianhap|gia_nhap/i;
 
 function findMatchingKeys(
   value: unknown,
@@ -61,10 +58,6 @@ function findForbiddenCostKeys(
   path = '',
 ): string[] {
   return findMatchingKeys(value, FORBIDDEN_KEY_PATTERN, options, path);
-}
-
-function findForbiddenPartnerInternalKeys(value: unknown): string[] {
-  return findMatchingKeys(value, FORBIDDEN_PARTNER_INTERNAL_KEY_PATTERN);
 }
 
 function createMockBffConfig(): BffConfig {
@@ -124,7 +117,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...ROLE_PERMISSIONS[role]],
     supplierId: role === Role.SUPPLIER ? 'sup-atelier-01' : null,
     loyaltyTier: 'GOLD',
     mfaVerified: true,
@@ -251,12 +244,9 @@ describe('Stage 5 DoD #5 — BFF Layer-5 Redaction & SQL P&L Proxies', () => {
       expect(redacted.availableQty).toBe(12);
     }
 
-    // Storefront & Partner unconditional strippers
+    // Storefront unconditional stripper
     expect(
       findForbiddenCostKeys(stripStorefrontSensitiveFields(nestedPayload)),
-    ).toEqual([]);
-    expect(
-      findForbiddenPartnerInternalKeys(stripPartnerRestrictedFields(nestedPayload)),
     ).toEqual([]);
 
     // Authorized finance / warehouse roles retain all cost/WAC/margin fields cleanly
@@ -677,39 +667,6 @@ describe('Stage 5 DoD #5 — BFF Layer-5 Redaction & SQL P&L Proxies', () => {
     }
   });
 
-  it('counts completed try-ons per Vietnamese day for the overview chart', async () => {
-    const config = createMockBffConfig();
-    const ctrl = new AdminPhase5Controller(
-      config,
-      new HttpProxyService(config),
-      {} as unknown as CacheInvalidationService,
-      {} as unknown as BffRedisService,
-      {} as unknown as AuditLoggerService,
-    );
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const items = String(input).includes('/v1/tryon/signals')
-        ? [
-            // 18:30 UTC is already the next morning in Vietnam
-            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T18:30:00.123456+00:00' },
-            { signalType: 'TRYON_COMPLETED', createdAt: '2027-01-01T03:00:00+00:00' },
-            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T10:00:00+00:00' },
-            { signalType: 'MO_PHONG_THU', createdAt: '2026-12-31T10:00:00+00:00' },
-          ]
-        : [];
-      return new Response(JSON.stringify({ success: true, data: { items } }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-
-    const cap = createCaptureRes();
-    await ctrl.getTryOnDemandSummary({}, createMockReq(), cap.res, makeUser(Role.SUPER_ADMIN));
-    expect((cap.getBody() as { data: { dailyTryOns: unknown } }).data.dailyTryOns).toEqual({
-      '2026-12-31': 1,
-      '2027-01-01': 2,
-    });
-  });
-
   it('enforces unconditional Layer-5 redaction across ALL Storefront (:3000) endpoints for CUSTOMER', async () => {
     const config = createMockBffConfig();
     const proxy = new HttpProxyService(config);
@@ -795,5 +752,38 @@ describe('Stage 5 DoD #5 — BFF Layer-5 Redaction & SQL P&L Proxies', () => {
     expect(
       (capturedPromoEvalBody?.items as Array<Record<string, unknown>>)[0]?.sizeCode,
     ).toBe('M');
+  });
+
+  it('counts completed try-ons per Vietnamese day for the overview chart', async () => {
+    const config = createMockBffConfig();
+    const ctrl = new AdminPhase5Controller(
+      config,
+      new HttpProxyService(config),
+      {} as unknown as CacheInvalidationService,
+      {} as unknown as BffRedisService,
+      {} as unknown as AuditLoggerService,
+    );
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const items = String(input).includes('/v1/tryon/signals')
+        ? [
+            // 18:30 UTC is already the next morning in Vietnam
+            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T18:30:00.123456+00:00' },
+            { signalType: 'TRYON_COMPLETED', createdAt: '2027-01-01T03:00:00+00:00' },
+            { signalType: 'THU_THANH_CONG', createdAt: '2026-12-31T10:00:00+00:00' },
+            { signalType: 'MO_PHONG_THU', createdAt: '2026-12-31T10:00:00+00:00' },
+          ]
+        : [];
+      return new Response(JSON.stringify({ success: true, data: { items } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const cap = createCaptureRes();
+    await ctrl.getTryOnDemandSummary({}, createMockReq(), cap.res, makeUser(Role.SUPER_ADMIN));
+    expect((cap.getBody() as { data: { dailyTryOns: unknown } }).data.dailyTryOns).toEqual({
+      '2026-12-31': 1,
+      '2027-01-01': 2,
+    });
   });
 });

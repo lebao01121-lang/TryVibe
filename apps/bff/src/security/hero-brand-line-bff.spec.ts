@@ -14,6 +14,7 @@ import {
   ProductLineMerchandisingReadinessDtoSchema,
   PromotedBrandLineDtoSchema,
   Role,
+  ROLE_PERMISSIONS,
   TryOnGarmentCategory,
   type JwtAccessPayload,
 } from '@atelier/contracts';
@@ -122,7 +123,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@tryvibe.vn`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId: null,
     loyaltyTier: 'GOLD',
     mfaVerified: role === Role.SUPER_ADMIN || role === Role.WAREHOUSE_MANAGER,
@@ -278,7 +279,7 @@ function buildReadinessBasePayload(options: {
       productId: pid,
       slug: `thiet-ke-lua-${n}`,
       name: `Thiết Kế Lụa Tơ Tằm #${n}`,
-      subtitle: 'Lụa Bảo Lộc 19mm',
+      subtitle: 'Cotton Oxford 175gsm',
       minPriceVnd: 2_200_000 + n * 100_000,
       salePriceVnd: 2_200_000 + n * 100_000,
       primaryImageUrl: `https://cdn.atelier.local/lookbook/silk-${n}.webp`,
@@ -885,7 +886,7 @@ describe('Hero Brand & Product Line Vitrine BFF — DoD 1, DoD 2, DoD 4 & DoD 5'
               sortOrder: 0,
               cueStartSec: 0,
               cueEndSec: 8.5,
-              highlightNoteVi: 'Cảnh mở đầu lụa Bảo Lộc',
+              highlightNoteVi: 'Cảnh mở đầu Oxford Nam',
             },
             {
               productId: 'prod-line-1',
@@ -977,7 +978,7 @@ describe('Hero Brand & Product Line Vitrine BFF — DoD 1, DoD 2, DoD 4 & DoD 5'
     expect(promotedBefore.items[0]?.productId).toBe('prod-line-3');
     expect(promotedBefore.items[0]?.cueStartSec).toBe(0);
     expect(promotedBefore.items[0]?.cueEndSec).toBe(8.5);
-    expect(promotedBefore.items[0]?.highlightNoteVi).toBe('Cảnh mở đầu lụa Bảo Lộc');
+    expect(promotedBefore.items[0]?.highlightNoteVi).toBe('Cảnh mở đầu Oxford Nam');
     expect(promotedBefore.items[1]?.productId).toBe('prod-line-1');
     expect(promotedBefore.items[1]?.cueStartSec).toBe(8.5);
     expect(promotedBefore.items[1]?.cueEndSec).toBe(17);

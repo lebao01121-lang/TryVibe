@@ -148,7 +148,14 @@ def format_garment_variant_pair(garment: dict[str, Any]) -> str:
 
 # Pipeline fidelity epoch included in Stage 2 SHA-256 digests so pre-P0 blurry/bodysuit
 # cache entries on external/persistent Redis instances can never be served as cache hits.
-TRYON_V2_CACHE_PIPELINE_EPOCH = "p0_v3"
+TRYON_V2_CACHE_PIPELINE_EPOCH = "p0_v4"
+
+
+def _quality_mode_cache_suffix(quality_mode: str | None) -> str:
+    """Only `fast` changes the cache hash; `None`/`hd` keep the legacy canonical string."""
+    if quality_mode is not None and str(quality_mode).strip().lower() == "fast":
+        return "|fast"
+    return ""
 
 
 def compute_v2_cache_key(
@@ -157,10 +164,14 @@ def compute_v2_cache_key(
     garments: list[dict[str, Any]],
     lighting_preset: str = "atelier",
     owner_key: str | None = None,
+    quality_mode: str | None = None,
 ) -> str:
     """
     Compute exact Stage 2 Redis cache key:
       tryon:v2:<sha256(epoch + "|" + ownerScope + personFrameSha256 + "|" + orderedVariantPairs + "|" + lightingPreset)>
+
+    `quality_mode == "fast"` appends a `|fast` suffix so fast previews never collide with
+    HD renders, while `None`/`"hd"` keep the exact legacy hash (backward compatible).
     """
     ordered = sort_garments_physically(garments)
     ordered_variant_pairs = ",".join(format_garment_variant_pair(g) for g in ordered)
@@ -171,6 +182,7 @@ def compute_v2_cache_key(
         f"{person_frame_sha256.strip().lower()}|"
         f"{ordered_variant_pairs}|"
         f"{(lighting_preset or 'atelier').strip().lower()}"
+        f"{_quality_mode_cache_suffix(quality_mode)}"
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"tryon:v2:{digest}"
@@ -181,6 +193,7 @@ def compute_v2_step1_cache_key(
     person_frame_sha256: str,
     step1_garment: dict[str, Any],
     lighting_preset: str = "atelier",
+    quality_mode: str | None = None,
 ) -> str:
     """Intermediate Step 1 cache key for OUTFIT mode so switching Bottom skips Step 1."""
     step1_pair = format_garment_variant_pair(step1_garment)
@@ -189,6 +202,7 @@ def compute_v2_step1_cache_key(
         f"{person_frame_sha256.strip().lower()}|"
         f"{step1_pair}|"
         f"{(lighting_preset or 'atelier').strip().lower()}"
+        f"{_quality_mode_cache_suffix(quality_mode)}"
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"tryon:v2:step1:{digest}"
@@ -267,6 +281,7 @@ class TryOnCacheQuota:
         cache_ttl_seconds: int = 900,
         is_production: bool = False,
         dev_loopback_ip_limit: int = 60,
+        max_memory_entries: int = 2048,
     ) -> None:
         self.redis_url = redis_url
         self.daily_limit = daily_limit
@@ -275,6 +290,7 @@ class TryOnCacheQuota:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.is_production = is_production
         self.dev_loopback_ip_limit = dev_loopback_ip_limit
+        self.max_memory_entries = max(32, int(max_memory_entries))
         self._redis_client: Any | None = None
         self._memory_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_quota: dict[str, int] = {}
@@ -282,6 +298,26 @@ class TryOnCacheQuota:
         self._memory_jobs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_cancelled: dict[str, float] = {}
         self._memory_refunded: dict[str, float] = {}
+
+    def _bound_ttl_tuple_map(self, store: dict[str, tuple[float, dict[str, Any]]]) -> None:
+        now = time.monotonic()
+        for k in [k for k, (exp, _) in store.items() if now >= exp]:
+            store.pop(k, None)
+        while len(store) >= self.max_memory_entries:
+            store.pop(next(iter(store)), None)
+
+    def _bound_ttl_float_map(self, store: dict[str, float]) -> None:
+        now = time.monotonic()
+        for k in [k for k, exp in store.items() if now >= exp]:
+            store.pop(k, None)
+        while len(store) >= self.max_memory_entries:
+            store.pop(next(iter(store)), None)
+
+    def _bound_day_counter_map(self, store: dict[str, int], today_suffix: str) -> None:
+        for k in [k for k in store if not k.endswith(today_suffix)]:
+            store.pop(k, None)
+        while len(store) >= self.max_memory_entries:
+            store.pop(next(iter(store)), None)
 
     @classmethod
     def resolve_user_limit(
@@ -410,6 +446,7 @@ class TryOnCacheQuota:
             except Exception:
                 pass
 
+        self._bound_ttl_tuple_map(self._memory_cache)
         self._memory_cache[key] = (time.monotonic() + ttl, payload)
         return "memory-fallback"
 
@@ -479,6 +516,7 @@ class TryOnCacheQuota:
         ttl_seconds: int = 900,
     ) -> None:
         key = f"{self.JOB_STATE_PREFIX}:{job_id}"
+        self._bound_ttl_tuple_map(self._memory_jobs)
         self._memory_jobs[key] = (time.monotonic() + ttl_seconds, dict(payload))
         client = await self._get_redis()
         if client is not None:
@@ -519,6 +557,7 @@ class TryOnCacheQuota:
 
     async def mark_job_cancelled(self, job_id: str, *, ttl_seconds: int = 1800) -> None:
         key = f"{self.CANCELLED_PREFIX}:{job_id}"
+        self._bound_ttl_float_map(self._memory_cancelled)
         self._memory_cancelled[key] = time.monotonic() + ttl_seconds
         client = await self._get_redis()
         if client is not None:
@@ -550,6 +589,7 @@ class TryOnCacheQuota:
         existing = self._memory_refunded.get(key)
         if existing is not None and now < existing:
             return False
+        self._bound_ttl_float_map(self._memory_refunded)
         self._memory_refunded[key] = now + 3600.0
         client = await self._get_redis()
         if client is not None:
@@ -736,6 +776,8 @@ class TryOnCacheQuota:
                 ip_used=ip_used,
                 backend="memory-fallback",
             )
+        today_suffix = f":{ip_key.rsplit(':', 1)[-1]}"
+        self._bound_day_counter_map(self._memory_quota, today_suffix)
         if has_user:
             user_used += 1
             self._memory_quota[user_key] = user_used
@@ -851,6 +893,8 @@ class TryOnCacheQuota:
         cur_mem = self._memory_stream_quota.get(key, 0)
         if cur_mem >= limit:
             return False, cur_mem, 0
+        today_suffix = f":{key.rsplit(':', 1)[-1]}"
+        self._bound_day_counter_map(self._memory_stream_quota, today_suffix)
         new_mem = cur_mem + 1
         self._memory_stream_quota[key] = new_mem
         return True, new_mem, max(0, limit - new_mem)

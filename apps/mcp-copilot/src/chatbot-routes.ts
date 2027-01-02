@@ -1,149 +1,64 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { z } from 'zod';
 import {
   SuperuserTokenRejectedError,
   assertNoSuperuserToken,
   detectStorefrontPromptInjection,
   maskPii,
-  type AiSecurityHarness,
   type CallerAuthContext,
 } from '@atelier/ai-harness';
 import {
   ADMIN_PORTAL_ROLES,
-  AdminAnnotateMessageSchema,
-  AdminChatbotSessionsQuerySchema,
-  AdminChatReplySchema,
-  AdminFlagAbuseSchema,
   ChatChannel,
-  ChatChannelSchema,
   ChatSessionStatus,
   ClaimGuestChatSessionsSchema,
   CreateChatSessionSchema,
+  CustomerConfirmResolvedSchema,
   ErrorCode,
-  Permission,
-  PromoteMessageToRagSchema,
-  RecordChatHitlDecisionSchema,
-  RequestChatHandoverSchema,
+  HTTP_HEADERS,
+  InternalAutoDispatchSessionRequestSchema,
   Role,
-  SendChatSessionMessageSchema,
   SubmitChatSessionFeedbackSchema,
+  computePhashLshBands,
   createApiErrorResponse,
   createApiResponse,
-  hasPermission,
+  normalizePhashHex64,
 } from '@atelier/contracts';
-import type { ChatSessionService } from './chat-session-service.js';
+import { createLogger } from '@atelier/observability';
+import { AdminAiProposalError } from './admin-bi-hitl-service.js';
 import { ChatSessionError } from './chat-session-service.js';
-import type { McpCopilotConfig } from './config.js';
-import type { CopilotOpsMetricsTracker } from './ops-metrics.js';
-import type { CopilotRagService } from './rag-service.js';
+import {
+  isRawSqlOrPgliteInternalError,
+  SAFE_CHATBOT_DB_RECOVERY_MESSAGE_VI,
+  sanitizeDbErrorForHttp,
+} from './db-error-sanitizer.js';
+import { FraudRingAndDossierService } from './fraud-ring-and-dossier.service.js';
+import { OmnichannelIdentityService } from './omnichannel-identity.service.js';
+import {
+  handleChatbotAdminAndCopilotRoutes,
+  handleChatbotAgentWorkloadAndSweepRoutes,
+} from './routes/chatbot-admin-copilot-routes.js';
+import {
+  InternalAbuseStateBodySchema,
+  InternalAttachReceiptBodySchema,
+  InternalCryptoShredBodySchema,
+  InternalFindOrCreateOmnichannelThreadSessionBodySchema,
+  InternalHandoverRequestSchema,
+  InternalPhashLshSearchBodySchema,
+  InternalRecordCompensationBodySchema,
+  InternalResolveOmnichannelIdentityBodySchema,
+  InternalResumeAiBodySchema,
+  InternalSizeExchangeContextBodySchema,
+  InternalStorefrontSendMessageSchema,
+  InternalVerifiedOrderContextBodySchema,
+  StorefrontRagQuerySchema,
+  asRecord,
+  normalizeMessagePayload,
+  parseAllowedChannels,
+  safeDecodeSegment,
+  type ChatbotRouteContext,
+} from './routes/chatbot-route-schemas.js';
 
-export interface ChatbotRouteContext {
-  req: IncomingMessage;
-  res: ServerResponse;
-  method: string;
-  pathname: string;
-  requestUrl: URL;
-  correlationId: string;
-  traceparent: string;
-  config: McpCopilotConfig;
-  harness: AiSecurityHarness;
-  ragService: CopilotRagService;
-  opsMetrics: CopilotOpsMetricsTracker;
-  chatSessionService: ChatSessionService;
-  ensureHydrated: () => Promise<void>;
-  hasValidInternalSecret: (req: IncomingMessage, secret: string) => boolean;
-  getSingleHeader: (req: IncomingMessage, name: string) => string | undefined;
-  readJsonBody: (req: IncomingMessage) => Promise<unknown>;
-  sendJson: (
-    res: ServerResponse,
-    statusCode: number,
-    body: unknown,
-    correlationId: string,
-    traceparent: string,
-  ) => void;
-  extractCallerFromRequest: (
-    req: IncomingMessage,
-    bodyCaller: { userId: string; roles: Role[]; supplierId?: string } | undefined,
-    correlationId: string,
-    traceparent: string,
-  ) => CallerAuthContext;
-}
-
-const StorefrontRagQuerySchema = z.object({
-  query: z.string().trim().min(1).max(2000),
-  limit: z.coerce.number().int().min(1).max(10).default(5),
-});
-
-const InternalUnmaskPiiBodySchema = z.object({
-  actorId: z.string().trim().min(1).optional(),
-  actorRoles: z.array(z.string().trim().min(1)).optional(),
-  mfaVerified: z.boolean(),
-  auditLogId: z.string().trim().min(1),
-  reason: z.string().trim().min(3).max(500),
-  messageIds: z.array(z.string().trim().min(1)).max(100).optional(),
-});
-
-const InternalHitlDecisionBodySchema = RecordChatHitlDecisionSchema.extend({
-  jobId: z.string().trim().min(1).optional(),
-  draftAssetId: z.string().trim().min(1).optional(),
-  auditLogId: z.string().trim().max(255).optional(),
-  decidedBy: z.string().trim().min(1).optional(),
-  decision: z.enum(['APPROVED', 'REJECTED']).default('APPROVED'),
-});
-
-function safeDecodeSegment(raw: string): string {
-  try {
-    return decodeURIComponent(raw).trim();
-  } catch {
-    return raw.trim();
-  }
-}
-
-function parseAllowedChannels(
-  rawList: string | undefined,
-  actorRoles: readonly Role[],
-): ChatChannel[] | undefined {
-  if (rawList && rawList.trim()) {
-    const parsed = rawList
-      .split(',')
-      .map((s) => s.trim().toUpperCase())
-      .filter((s): s is ChatChannel => ChatChannelSchema.safeParse(s).success);
-    if (parsed.length > 0) {
-      return parsed;
-    }
-  }
-  const hasBroadAdminRole = actorRoles.some(
-    (r) =>
-      r === Role.SUPER_ADMIN ||
-      r === Role.CATALOG_AI_OPERATOR ||
-      r === Role.WAREHOUSE_MANAGER,
-  );
-  if (!hasBroadAdminRole && actorRoles.includes(Role.ORDER_STAFF)) {
-    return [ChatChannel.STOREFRONT];
-  }
-  return undefined;
-}
-
-function normalizeMessagePayload(rawBody: unknown): unknown {
-  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-    return rawBody;
-  }
-  const rec = { ...(rawBody as Record<string, unknown>) };
-  if (
-    (typeof rec.message !== 'string' || !rec.message.trim()) &&
-    typeof rec.prompt === 'string' &&
-    rec.prompt.trim()
-  ) {
-    rec.message = rec.prompt.trim();
-  }
-  return rec;
-}
-
-function asRecord(raw: unknown): Record<string, unknown> {
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as Record<string, unknown>)
-    : {};
-}
+export type { ChatbotRouteContext };
+export * from './routes/chatbot-route-schemas.js';
 
 export async function handleStage9aChatbotRoutes(
   ctx: ChatbotRouteContext,
@@ -171,8 +86,12 @@ export async function handleStage9aChatbotRoutes(
 
   const isStage9aRoute =
     pathname.startsWith('/internal/chatbot/') ||
+    pathname.startsWith('/internal/chat/') ||
+    pathname.startsWith('/v1/chatbot/') ||
     pathname === '/internal/copilot' ||
     pathname.startsWith('/internal/copilot/') ||
+    pathname === '/internal/admin/ai-proposals' ||
+    pathname.startsWith('/internal/admin/ai-proposals/') ||
     pathname === '/internal/partner-copilot' ||
     pathname.startsWith('/internal/partner-copilot/');
 
@@ -245,6 +164,8 @@ export async function handleStage9aChatbotRoutes(
     getSingleHeader(req, 'x-user-id') ??
     (rawCaller.userId !== 'anonymous-caller' ? rawCaller.userId : undefined);
   const headerGuestId = getSingleHeader(req, 'x-guest-session-id');
+  const headerGuestOrderToken = getSingleHeader(req, HTTP_HEADERS.GUEST_ORDER_TOKEN);
+  const headerVerifiedOrderCode = getSingleHeader(req, HTTP_HEADERS.VERIFIED_ORDER_CODE);
   const headerSupplierId =
     rawCaller.supplierId ?? getSingleHeader(req, 'x-supplier-id');
 
@@ -288,6 +209,230 @@ export async function handleStage9aChatbotRoutes(
         res,
         200,
         createApiResponse(result, { correlationId, service: config.serviceName }),
+        correlationId,
+        traceparent,
+      );
+      return true;
+    }
+
+    // =========================================================================
+    // 0A. STAGE-U1 / STAGE-U2 OMNICHANNEL IDENTITY, 8-BAND LSH PHASH & LOAD ROUTES
+    //     - GET  /internal/chatbot/omnichannel/load-status        (CHK-10)
+    //     - POST /internal/chatbot/omnichannel/identities/resolve (CHK-02)
+    //     - POST /internal/chatbot/omnichannel/phash-lsh/search   (CHK-04)
+    //     - POST /internal/chatbot/omnichannel/threads/resolve-session (CHK-01)
+    // =========================================================================
+    if (pathname.startsWith('/internal/chatbot/omnichannel/')) {
+      if (
+        method === 'GET' &&
+        pathname === '/internal/chatbot/omnichannel/load-status'
+      ) {
+        const loadStatus = ctx.orchestrator
+          ? ctx.orchestrator.getOmnichannelLoadStatus()
+          : {
+              activeOllamaStreams: 0,
+              maxRecommendedConcurrentStreams: 6,
+              backpressureRecommended: false,
+              localZeroCostMode: true as const,
+            };
+        sendJson(
+          res,
+          200,
+          createApiResponse(loadStatus, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      const effectiveLogger = ctx.logger ?? createLogger(config.serviceName);
+      const identitySvc =
+        ctx.omnichannelIdentityService ??
+        new OmnichannelIdentityService(
+          ragService,
+          chatSessionService.getChatCryptoEngine(),
+          effectiveLogger,
+        );
+
+      if (
+        method === 'POST' &&
+        pathname === '/internal/chatbot/omnichannel/identities/resolve'
+      ) {
+        const rawBody = await readJsonBody(req);
+        const parsed = InternalResolveOmnichannelIdentityBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid cross-channel identity resolution payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+
+        const resolved = await identitySvc.resolveCrossChannelIdentity(parsed.data);
+        sendJson(
+          res,
+          200,
+          createApiResponse(resolved, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      if (
+        method === 'POST' &&
+        pathname === '/internal/chatbot/omnichannel/phash-lsh/search'
+      ) {
+        const rawBody = await readJsonBody(req);
+        const parsed = InternalPhashLshSearchBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid 8-Band LSH pHash near-duplicate search payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+
+        const startedAt = performance.now();
+        const matches = await identitySvc.findNearDuplicateAttachmentsByPhashLsh(
+          parsed.data,
+        );
+        const queryLatencyMs = Number((performance.now() - startedAt).toFixed(3));
+        const normalizedPhash =
+          normalizePhashHex64(parsed.data.phashHex) ??
+          parsed.data.phashHex.trim().toLowerCase();
+
+        sendJson(
+          res,
+          200,
+          createApiResponse(
+            {
+              phashHex: normalizedPhash,
+              phashLshBands: computePhashLshBands(normalizedPhash),
+              maxHammingDistance: parsed.data.maxHammingDistance,
+              matches,
+              items: matches,
+              total: matches.length,
+              queryLatencyMs,
+            },
+            { correlationId, service: config.serviceName },
+          ),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      if (
+        method === 'POST' &&
+        pathname === '/internal/chatbot/omnichannel/threads/resolve-session'
+      ) {
+        const rawBody = await readJsonBody(req);
+        const parsed =
+          InternalFindOrCreateOmnichannelThreadSessionBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid omnichannel thread session resolution payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+
+        const resolvedSession =
+          await chatSessionService.findOrCreateActiveOmnichannelThreadSession(
+            parsed.data,
+          );
+        const { wasCreated, ...session } = resolvedSession;
+        sendJson(
+          res,
+          wasCreated ? 201 : 200,
+          createApiResponse(
+            {
+              session,
+              id: session.id,
+              wasCreated,
+            },
+            { correlationId, service: config.serviceName },
+          ),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      sendJson(
+        res,
+        404,
+        createApiErrorResponse(
+          ErrorCode.NOT_FOUND,
+          `Internal omnichannel chatbot route not found: ${method} ${pathname}`,
+          undefined,
+          { correlationId, service: config.serviceName },
+        ),
+        correlationId,
+        traceparent,
+      );
+      return true;
+    }
+
+    // =========================================================================
+    // 0B. STAGE-U4 CROSS-PLATFORM ZERO-PII FRAUD RING CLUSTER (CHK-15)
+    //     - GET /internal/chatbot/sessions/:sessionId/fraud-cluster
+    // =========================================================================
+    const fraudClusterMatch =
+      /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/fraud-cluster$/.exec(
+        pathname,
+      );
+
+    if (method === 'GET' && fraudClusterMatch) {
+      const effectiveLogger = ctx.logger ?? createLogger(config.serviceName);
+      const identitySvc =
+        ctx.omnichannelIdentityService ??
+        new OmnichannelIdentityService(
+          ragService,
+          chatSessionService.getChatCryptoEngine(),
+          effectiveLogger,
+        );
+      const fraudAndDossierSvc =
+        ctx.fraudRingAndDossierService ??
+        new FraudRingAndDossierService(
+          ragService,
+          chatSessionService,
+          identitySvc,
+          effectiveLogger,
+        );
+
+      const sessionId = safeDecodeSegment(fraudClusterMatch[1]!);
+      const alert =
+        await fraudAndDossierSvc.evaluateSessionFraudRingCluster(sessionId);
+      sendJson(
+        res,
+        200,
+        createApiResponse(alert, { correlationId, service: config.serviceName }),
         correlationId,
         traceparent,
       );
@@ -469,13 +614,22 @@ export async function handleStage9aChatbotRoutes(
           userId: effectiveUserId,
           guestSessionId: effectiveGuestId,
           status: statusFilter,
+          includeInternalWhispers: false,
           limit: Number.isFinite(limit) ? limit : 30,
           offset: Number.isFinite(offset) ? offset : 0,
         });
         sendJson(
           res,
           200,
-          createApiResponse(result, { correlationId, service: config.serviceName }),
+          createApiResponse(
+            {
+              sessions: result.sessions,
+              items: result.items,
+              total: result.total,
+              escalatedCount: result.escalatedCount,
+            },
+            { correlationId, service: config.serviceName },
+          ),
           correlationId,
           traceparent,
         );
@@ -502,14 +656,21 @@ export async function handleStage9aChatbotRoutes(
           return true;
         }
 
-        const userId = parsed.data.userId ?? effectiveUserId ?? null;
+        const userId = effectiveUserId ?? parsed.data.userId ?? null;
         const guestSessionId =
-          parsed.data.guestSessionId ??
           effectiveGuestId ??
+          parsed.data.guestSessionId ??
           (userId ? null : `guest_${correlationId.slice(0, 12)}`);
 
         const session = await chatSessionService.createSession({
           channel: ChatChannel.STOREFRONT,
+          sourcePlatform: parsed.data.sourcePlatform,
+          externalThreadId: parsed.data.externalThreadId ?? null,
+          externalOrderSn: parsed.data.externalOrderSn ?? null,
+          replyWindowExpiresAt: parsed.data.replyWindowExpiresAt ?? null,
+          frustrationScore: parsed.data.frustrationScore ?? null,
+          frustrationLevel: parsed.data.frustrationLevel ?? null,
+          fraudClusterRisk: parsed.data.fraudClusterRisk ?? null,
           userId,
           guestSessionId,
           actorRole: userId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
@@ -539,8 +700,8 @@ export async function handleStage9aChatbotRoutes(
         const rawBody = asRecord(await readJsonBody(req));
         const parsed = ClaimGuestChatSessionsSchema.safeParse(rawBody);
         const targetUserId =
-          (typeof rawBody.userId === 'string' && rawBody.userId.trim()) ||
           effectiveUserId ||
+          (typeof rawBody.userId === 'string' && rawBody.userId.trim()) ||
           '';
         if (!parsed.success || !targetUserId) {
           sendJson(
@@ -574,7 +735,7 @@ export async function handleStage9aChatbotRoutes(
 
       // 1e. /internal/chatbot/storefront/sessions/:id[/:action]
       const sfMatch =
-        /^\/internal\/chatbot\/storefront\/sessions\/([^/]+)(?:\/(messages|feedback|handover))?$/.exec(
+        /^\/internal\/chatbot\/storefront\/sessions\/([^/]+)(?:\/(messages|feedback|handover|resume-ai|confirm-resolved))?$/.exec(
           pathname,
         );
       if (sfMatch) {
@@ -587,6 +748,7 @@ export async function handleStage9aChatbotRoutes(
             userId: effectiveUserId,
             guestSessionId: effectiveGuestId,
             requireOwner: true,
+            includeInternalWhispers: false,
           });
           sendJson(
             res,
@@ -623,7 +785,7 @@ export async function handleStage9aChatbotRoutes(
 
         if (action === 'messages' && method === 'POST') {
           const rawBody = normalizeMessagePayload(await readJsonBody(req));
-          const parsed = SendChatSessionMessageSchema.safeParse(rawBody);
+          const parsed = InternalStorefrontSendMessageSchema.safeParse(rawBody);
           if (!parsed.success) {
             sendJson(
               res,
@@ -641,6 +803,20 @@ export async function handleStage9aChatbotRoutes(
           }
 
           const guestId = parsed.data.guestSessionId ?? effectiveGuestId;
+          const rawHeaderCustomerName =
+            getSingleHeader(req, 'x-user-name') ??
+            getSingleHeader(req, 'x-caller-name') ??
+            undefined;
+          const headerCustomerName = rawHeaderCustomerName
+            ? safeDecodeSegment(rawHeaderCustomerName)
+            : undefined;
+          const resolvedCustomerDisplayName =
+            parsed.data.customerDisplayName?.trim() ||
+            headerCustomerName?.trim() ||
+            (typeof parsed.data.context?.customerDisplayName === 'string' &&
+            parsed.data.context.customerDisplayName.trim()
+              ? parsed.data.context.customerDisplayName.trim()
+              : undefined);
           const caller: CallerAuthContext = {
             bearerToken: rawCaller.bearerToken,
             userId: effectiveUserId ?? guestId ?? 'guest-customer',
@@ -651,7 +827,14 @@ export async function handleStage9aChatbotRoutes(
 
           const turn = await chatSessionService.sendMessage(
             sessionId,
-            parsed.data,
+            {
+              ...parsed.data,
+              ...(resolvedCustomerDisplayName
+                ? { customerDisplayName: resolvedCustomerDisplayName }
+                : {}),
+              ...(headerGuestOrderToken ? { guestOrderToken: headerGuestOrderToken } : {}),
+              ...(headerVerifiedOrderCode ? { verifiedOrderCode: headerVerifiedOrderCode } : {}),
+            },
             caller,
             {
               channel: ChatChannel.STOREFRONT,
@@ -714,6 +897,7 @@ export async function handleStage9aChatbotRoutes(
               actorRole: effectiveUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
             },
             {
+              channel: ChatChannel.STOREFRONT,
               userId: effectiveUserId,
               guestSessionId: guestId,
               requireOwner: true,
@@ -735,7 +919,7 @@ export async function handleStage9aChatbotRoutes(
 
         if (action === 'handover' && method === 'POST') {
           const rawBody = await readJsonBody(req);
-          const parsed = RequestChatHandoverSchema.safeParse(rawBody);
+          const parsed = InternalHandoverRequestSchema.safeParse(rawBody);
           if (!parsed.success) {
             sendJson(
               res,
@@ -759,9 +943,113 @@ export async function handleStage9aChatbotRoutes(
               actorId: effectiveUserId ?? guestId ?? 'guest-customer',
               actorRole: effectiveUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
               reason: parsed.data.reason,
+              complaintCategory: parsed.data.complaintCategory,
+              orderCode: parsed.data.orderCode,
+              orderStatus: parsed.data.orderStatus,
+              paymentStatus: parsed.data.paymentStatus,
+              orderTotalVnd: parsed.data.orderTotalVnd,
+              erpVerificationStatus: parsed.data.erpVerificationStatus,
+              erpContext: parsed.data.erpContext,
+              customerOrderProfile: parsed.data.customerOrderProfile ?? null,
+              legitimacyVerdict: parsed.data.legitimacyVerdict ?? null,
+              abuseStrikeSnapshot: parsed.data.abuseStrikeSnapshot ?? null,
+              suppressAdminEscalation: parsed.data.suppressAdminEscalation,
               correlationId,
             },
             {
+              channel: ChatChannel.STOREFRONT,
+              userId: effectiveUserId,
+              guestSessionId: guestId,
+              requireOwner: true,
+            },
+          );
+          sendJson(
+            res,
+            200,
+            createApiResponse(result, { correlationId, service: config.serviceName }),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+
+        if (action === 'resume-ai' && method === 'POST') {
+          const rawBody = asRecord(await readJsonBody(req));
+          const parsed = InternalResumeAiBodySchema.safeParse(rawBody);
+          if (!parsed.success) {
+            sendJson(
+              res,
+              400,
+              createApiErrorResponse(
+                ErrorCode.VALIDATION_ERROR,
+                'Invalid resume-ai payload.',
+                { issues: parsed.error.issues },
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return true;
+          }
+
+          const guestId = effectiveGuestId ?? parsed.data.guestSessionId;
+          const resolvedUserId = effectiveUserId ?? parsed.data.userId;
+          const result = await chatSessionService.resumeAiByCustomer(
+            sessionId,
+            {
+              actorId: resolvedUserId ?? guestId ?? 'guest-customer',
+              actorRole: resolvedUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
+              reason: parsed.data.reason,
+              correlationId,
+            },
+            {
+              channel: ChatChannel.STOREFRONT,
+              userId: resolvedUserId,
+              guestSessionId: guestId,
+              requireOwner: true,
+            },
+          );
+          sendJson(
+            res,
+            200,
+            createApiResponse(result, { correlationId, service: config.serviceName }),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+
+        if (action === 'confirm-resolved' && method === 'POST') {
+          const rawBody = await readJsonBody(req);
+          const parsed = CustomerConfirmResolvedSchema.safeParse(rawBody);
+          if (!parsed.success) {
+            sendJson(
+              res,
+              400,
+              createApiErrorResponse(
+                ErrorCode.VALIDATION_ERROR,
+                'Invalid confirm-resolved payload.',
+                { issues: parsed.error.issues },
+                { correlationId, service: config.serviceName },
+              ),
+              correlationId,
+              traceparent,
+            );
+            return true;
+          }
+
+          const guestId = parsed.data.guestSessionId ?? effectiveGuestId;
+          const result = await chatSessionService.confirmResolvedByCustomer(
+            sessionId,
+            {
+              actorId: effectiveUserId ?? guestId ?? 'guest-customer',
+              actorRole: effectiveUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
+              satisfied: parsed.data.satisfied,
+              note: parsed.data.note,
+              correlationId,
+            },
+            {
+              channel: ChatChannel.STOREFRONT,
               userId: effectiveUserId,
               guestSessionId: guestId,
               requireOwner: true,
@@ -779,55 +1067,151 @@ export async function handleStage9aChatbotRoutes(
       }
     }
 
-    // =========================================================================
-    // 2. ADMIN GOVERNANCE ROUTES (`/internal/chatbot/admin/*`)
-    // =========================================================================
-    if (pathname.startsWith('/internal/chatbot/admin/')) {
-      const actorId = headerActorId || 'admin';
-      const actorRoleStr = rawCaller.roles.join(',') || Role.SUPER_ADMIN;
-      const allowedChannels = parseAllowedChannels(
-        requestUrl.searchParams.get('allowedChannels') ??
-          getSingleHeader(req, 'x-allowed-channels'),
-        rawCaller.roles,
-      );
+    // 1A. P2.7 AGENT WORKLOAD BALANCING, CLAIM-NEXT & LIFECYCLE SWEEP ROUTES
+    if (
+      await handleChatbotAgentWorkloadAndSweepRoutes(
+        ctx,
+        rawCaller,
+        headerActorId,
+      )
+    ) {
+      return true;
+    }
 
-      // 2a. GET /internal/chatbot/admin/analytics/summary
-      if (
-        method === 'GET' &&
-        pathname === '/internal/chatbot/admin/analytics/summary'
-      ) {
-        const rawDays = Number(requestUrl.searchParams.get('days') ?? 30);
-        const channelParam = requestUrl.searchParams.get('channel')?.trim().toUpperCase();
-        const channelFilter =
-          channelParam && ChatChannelSchema.safeParse(channelParam).success
-            ? (channelParam as ChatChannel)
-            : undefined;
-        const summary = await chatSessionService.getAnalyticsSummary({
-          days: Number.isFinite(rawDays) ? rawDays : 30,
-          channel: channelFilter,
-          allowedChannels,
-        });
+    // =========================================================================
+    // 1B. SAFECSKH INTERNAL CHAT ROUTES (`/internal/{chat|chatbot}/sessions/:id/*` & `/v1/chatbot/sessions/:id/*`)
+    // =========================================================================
+    if (
+      pathname.startsWith('/internal/chat/') ||
+      pathname.startsWith('/v1/chatbot/') ||
+      /^\/internal\/chatbot\/messages\/[^/]+\/attachments\/[^/]+$/.test(pathname) ||
+      /^\/internal\/chatbot\/sessions\/[^/]+\/(?:attachments(?:\/[^/]+)?|abuse-state|auto-dispatch|crypto-shred|integrity-audit|policy-suggestions|confirm-resolved|record-compensation|resume-ai|verified-order-context|size-exchange-context)$/.test(
+        pathname,
+      )
+    ) {
+      const effectiveRoles = rawCaller.roles;
+      const isAdminCaller = effectiveRoles.some((r) => ADMIN_PORTAL_ROLES.includes(r));
+      const allowedChannels = isAdminCaller
+        ? parseAllowedChannels(
+            requestUrl.searchParams.get('allowedChannels') ??
+              getSingleHeader(req, 'x-allowed-channels'),
+            effectiveRoles,
+          )
+        : undefined;
+      const effectiveUserId =
+        requestUrl.searchParams.get('userId')?.trim() ||
+        (rawCaller.bearerToken ? rawCaller.userId : undefined) ||
+        headerActorId ||
+        undefined;
+      const effectiveGuestId =
+        requestUrl.searchParams.get('guestSessionId')?.trim() ||
+        headerGuestId ||
+        undefined;
+
+      // GET /internal/chat/sessions/:id & GET /v1/chatbot/sessions/:id
+      const directSessionMatch =
+        /^\/(?:internal\/chat|v1\/chatbot)\/sessions\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && directSessionMatch) {
+        const sessionId = safeDecodeSegment(directSessionMatch[1]);
+        const detail = await chatSessionService.getSessionDetail(
+          sessionId,
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+                includeInternalWhispers: true,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: effectiveUserId,
+                guestSessionId: effectiveGuestId,
+                requireOwner: true,
+                includeInternalWhispers: false,
+              },
+        );
         sendJson(
           res,
           200,
-          createApiResponse(summary, { correlationId, service: config.serviceName }),
+          createApiResponse(detail, { correlationId, service: config.serviceName }),
           correlationId,
           traceparent,
         );
         return true;
       }
 
-      // 2b. POST /internal/chatbot/admin/hitl/decision
-      if (method === 'POST' && pathname === '/internal/chatbot/admin/hitl/decision') {
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/confirm-resolved
+      const confirmResolvedMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/confirm-resolved$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && confirmResolvedMatch) {
+        const sessionId = safeDecodeSegment(confirmResolvedMatch[1]);
         const rawBody = asRecord(await readJsonBody(req));
-        const parsed = InternalHitlDecisionBodySchema.safeParse(rawBody);
+        const parsed = CustomerConfirmResolvedSchema.safeParse(rawBody);
         if (!parsed.success) {
           sendJson(
             res,
             400,
             createApiErrorResponse(
               ErrorCode.VALIDATION_ERROR,
-              'Invalid HITL decision payload.',
+              'Invalid confirm-resolved payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const guestId = parsed.data.guestSessionId ?? effectiveGuestId;
+        const result = await chatSessionService.confirmResolvedByCustomer(
+          sessionId,
+          {
+            actorId: effectiveUserId ?? guestId ?? 'guest-customer',
+            actorRole: effectiveUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
+            satisfied: parsed.data.satisfied,
+            note: parsed.data.note,
+            correlationId,
+          },
+          isAdminCaller
+            ? {
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: effectiveUserId,
+                guestSessionId: guestId,
+                requireOwner: true,
+              },
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/record-compensation
+      const recordCompMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/record-compensation$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && recordCompMatch) {
+        const sessionId = safeDecodeSegment(recordCompMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalRecordCompensationBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid record-compensation payload.',
               { issues: parsed.error.issues },
               { correlationId, service: config.serviceName },
             ),
@@ -837,26 +1221,19 @@ export async function handleStage9aChatbotRoutes(
           return true;
         }
 
-        const result = await chatSessionService.recordHitlDecision({
-          sessionId: parsed.data.sessionId ?? null,
-          messageId: parsed.data.messageId ?? null,
-          traceId: parsed.data.traceId ?? null,
-          cardId: parsed.data.cardId ?? null,
-          toolName: parsed.data.toolName ?? null,
-          entityId: parsed.data.entityId ?? parsed.data.draftAssetId ?? null,
-          jobId: parsed.data.jobId ?? parsed.data.draftAssetId ?? null,
-          decision: parsed.data.decision,
-          decidedBy: parsed.data.decidedBy ?? actorId,
-          auditLogId: parsed.data.hitlAuditLogId ?? parsed.data.auditLogId ?? null,
-          hitlTargetRef:
-            parsed.data.hitlTargetRef ??
-            parsed.data.entityId ??
-            parsed.data.draftAssetId ??
-            parsed.data.jobId ??
-            null,
+        const effectiveActorRole =
+          parsed.data.actorRole ?? (effectiveRoles.join(',') || Role.ORDER_STAFF);
+        const result = await chatSessionService.recordCompensationResolution(sessionId, {
+          compensationResult: parsed.data.compensationResult,
+          actorId:
+            parsed.data.actorId ??
+            headerActorId ??
+            parsed.data.compensationResult.executedBy,
+          actorRole: effectiveActorRole,
           note: parsed.data.note ?? null,
+          allowedChannels: isAdminCaller ? allowedChannels : undefined,
+          correlationId,
         });
-
         sendJson(
           res,
           200,
@@ -867,42 +1244,329 @@ export async function handleStage9aChatbotRoutes(
         return true;
       }
 
-      // 2c. POST /internal/chatbot/admin/retention/run
-      if (method === 'POST' && pathname === '/internal/chatbot/admin/retention/run') {
+      // POST /internal/{chat|chatbot}/sessions/:id/attachments
+      const attachPostMatch =
+        /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/attachments$/.exec(pathname);
+      if (method === 'POST' && attachPostMatch) {
+        const sessionId = safeDecodeSegment(attachPostMatch[1]);
         const rawBody = asRecord(await readJsonBody(req));
-        const nowOverride =
-          typeof rawBody.nowIso === 'string' && rawBody.nowIso.trim()
-            ? new Date(rawBody.nowIso.trim())
-            : undefined;
-        const result = await chatSessionService.runPiiRetentionJob(
-          nowOverride && !Number.isNaN(nowOverride.getTime())
-            ? nowOverride
-            : undefined,
-        );
-        sendJson(
-          res,
-          200,
-          createApiResponse(result, { correlationId, service: config.serviceName }),
-          correlationId,
-          traceparent,
-        );
-        return true;
-      }
-
-      // 2d. GET /internal/chatbot/admin/sessions
-      if (method === 'GET' && pathname === '/internal/chatbot/admin/sessions') {
-        const queryObj: Record<string, string> = {};
-        requestUrl.searchParams.forEach((v, k) => {
-          queryObj[k] = v;
-        });
-        const parsed = AdminChatbotSessionsQuerySchema.safeParse(queryObj);
+        const parsed = InternalAttachReceiptBodySchema.safeParse(rawBody);
         if (!parsed.success) {
           sendJson(
             res,
             400,
             createApiErrorResponse(
               ErrorCode.VALIDATION_ERROR,
-              'Invalid admin chatbot sessions query parameters.',
+              'Invalid receipt attachment payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const guestId = effectiveGuestId ?? parsed.data.guestSessionId;
+        const resolvedUserId = effectiveUserId ?? parsed.data.userId;
+        const result = await chatSessionService.attachReceiptToSession(
+          sessionId,
+          {
+            id: parsed.data.attachmentId ?? parsed.data.id,
+            attachmentType: parsed.data.attachmentType,
+            imageCategory: parsed.data.imageCategory ?? null,
+            piiRedacted: parsed.data.piiRedacted,
+            redactedRegions: parsed.data.redactedRegions,
+            detectedRotationDeg: parsed.data.detectedRotationDeg,
+            detectedQrPayloads: parsed.data.detectedQrPayloads,
+            extractedReferences: parsed.data.extractedReferences ?? null,
+            verifiedOrderContext: parsed.data.verifiedOrderContext ?? null,
+            customerOrderProfile: parsed.data.customerOrderProfile ?? null,
+            legitimacyVerdict: parsed.data.legitimacyVerdict ?? null,
+            orderCode: parsed.data.orderCode ?? null,
+            caption: parsed.data.caption ?? null,
+            minioBucket: parsed.data.minioBucket,
+            minioObjectKey: parsed.data.minioObjectKey,
+            redactedUrl: parsed.data.redactedUrl ?? null,
+            originalPrivateObjectKey: parsed.data.originalPrivateObjectKey ?? null,
+            originalPrivateBucket: parsed.data.originalPrivateBucket ?? null,
+            viewLevel: parsed.data.viewLevel ?? null,
+            isIncompleteOrCropped: parsed.data.isIncompleteOrCropped,
+            redactedFields: parsed.data.redactedFields,
+            ocrAmountVnd: parsed.data.ocrAmountVnd ?? null,
+            extractedOrderRefs: parsed.data.extractedOrderRefs,
+            matchedOrderCode: parsed.data.matchedOrderCode ?? null,
+            reconciliationDiffVnd:
+              parsed.data.reconciliationDiffVnd !== undefined
+                ? parsed.data.reconciliationDiffVnd
+                : undefined,
+            badgeLabelVi: parsed.data.badgeLabelVi ?? null,
+            mimeType: parsed.data.mimeType,
+            byteSize: parsed.data.byteSize,
+            phashHex: parsed.data.phashHex,
+            exifSuspicious: parsed.data.exifSuspicious,
+            exifFlags: parsed.data.exifFlags,
+            ocrMode: parsed.data.ocrMode,
+            damageProofForensics:
+              parsed.data.damageProofForensics ??
+              (parsed.data.ocrExtracted &&
+              typeof parsed.data.ocrExtracted === 'object' &&
+              'damageProofForensics' in parsed.data.ocrExtracted
+                ? (parsed.data.ocrExtracted.damageProofForensics as Record<
+                    string,
+                    unknown
+                  > | null)
+                : null),
+            ocrExtracted:
+              parsed.data.ocrExtracted ||
+              parsed.data.extractedAmountVnd !== undefined ||
+              parsed.data.extractedOrderCode !== undefined ||
+              parsed.data.extractedTxRef !== undefined ||
+              parsed.data.receiptExtraction
+                ? {
+                    ...(parsed.data.ocrExtracted ?? {}),
+                    detectedAmountVnd:
+                      parsed.data.ocrExtracted?.detectedAmountVnd ??
+                      parsed.data.extractedAmountVnd ??
+                      parsed.data.receiptExtraction?.extractedAmountVnd ??
+                      null,
+                    detectedOrderCode:
+                      parsed.data.ocrExtracted?.detectedOrderCode ??
+                      parsed.data.extractedOrderCode ??
+                      parsed.data.receiptExtraction?.extractedOrderCode ??
+                      null,
+                    detectedBankName:
+                      parsed.data.ocrExtracted?.detectedBankName ??
+                      parsed.data.receiptExtraction?.bankOrWalletName ??
+                      null,
+                    detectedTxRef:
+                      parsed.data.ocrExtracted?.detectedTxRef ??
+                      parsed.data.extractedTxRef ??
+                      parsed.data.receiptExtraction?.transactionRef ??
+                      null,
+                  }
+                : null,
+            receiptExtraction: parsed.data.receiptExtraction ?? null,
+            redactedBoxCount: parsed.data.redactedBoxCount,
+            expectedAmountVnd: parsed.data.expectedAmountVnd ?? null,
+            forensicsVerdict: parsed.data.forensicsVerdict ?? null,
+            qualityIssue: parsed.data.qualityIssue ?? null,
+            qualityScore: parsed.data.qualityScore ?? null,
+            complaintCategory: parsed.data.complaintCategory ?? null,
+            orderStatus: parsed.data.orderStatus ?? null,
+            paymentStatus: parsed.data.paymentStatus ?? null,
+            orderTotalVnd: parsed.data.orderTotalVnd ?? null,
+            erpVerificationStatus: parsed.data.erpVerificationStatus ?? null,
+            erpContext: parsed.data.erpContext ?? null,
+            erpReceiptCrossCheck: parsed.data.erpReceiptCrossCheck ?? null,
+            abuseStrikeSnapshot: parsed.data.abuseStrikeSnapshot ?? null,
+            suppressAdminEscalation: parsed.data.suppressAdminEscalation,
+            closeSessionAsAbuse: parsed.data.closeSessionAsAbuse,
+            stage2AbuseProtection: parsed.data.stage2AbuseProtection,
+            actorId: resolvedUserId ?? guestId ?? null,
+            actorRole: resolvedUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
+            correlationId,
+          },
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: resolvedUserId,
+                guestSessionId: guestId,
+                requireOwner: true,
+              },
+        );
+        sendJson(
+          res,
+          201,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/resume-ai
+      const resumeAiMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/resume-ai$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && resumeAiMatch) {
+        const sessionId = safeDecodeSegment(resumeAiMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalResumeAiBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid resume-ai payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const guestId = effectiveGuestId ?? parsed.data.guestSessionId;
+        const resolvedUserId = effectiveUserId ?? parsed.data.userId;
+        const result = await chatSessionService.resumeAiByCustomer(
+          sessionId,
+          {
+            actorId: resolvedUserId ?? guestId ?? 'guest-customer',
+            actorRole: resolvedUserId ? Role.CUSTOMER : 'GUEST_CUSTOMER',
+            reason: parsed.data.reason,
+            correlationId,
+          },
+          isAdminCaller
+            ? {
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: resolvedUserId,
+                guestSessionId: guestId,
+                requireOwner: true,
+              },
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/verified-order-context
+      const verifiedOrderCtxMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/verified-order-context$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && verifiedOrderCtxMatch) {
+        const sessionId = safeDecodeSegment(verifiedOrderCtxMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalVerifiedOrderContextBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid verified-order-context payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const guestId = effectiveGuestId ?? parsed.data.guestSessionId;
+        const resolvedUserId = effectiveUserId ?? parsed.data.userId;
+        const result = await chatSessionService.saveVerifiedOrderContext(
+          sessionId,
+          parsed.data.verifiedOrderContext,
+          { attachmentId: parsed.data.attachmentId ?? null },
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: resolvedUserId,
+                guestSessionId: guestId,
+                requireOwner: true,
+              },
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/size-exchange-context
+      const sizeExchangeCtxMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/size-exchange-context$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && sizeExchangeCtxMatch) {
+        const sessionId = safeDecodeSegment(sizeExchangeCtxMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalSizeExchangeContextBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid size-exchange-context payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const guestId = effectiveGuestId ?? parsed.data.guestSessionId;
+        const resolvedUserId = effectiveUserId ?? parsed.data.userId;
+        const result = await chatSessionService.saveSizeExchangeContext(
+          sessionId,
+          parsed.data.sizeExchangeContext,
+          { updateLatestCard: parsed.data.updateLatestCard ?? true },
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: resolvedUserId,
+                guestSessionId: guestId,
+                requireOwner: true,
+              },
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/auto-dispatch
+      const autoDispatchMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/auto-dispatch$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && autoDispatchMatch) {
+        const sessionId = safeDecodeSegment(autoDispatchMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalAutoDispatchSessionRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid auto-dispatch session payload.',
               { issues: parsed.error.issues },
               { correlationId, service: config.serviceName },
             ),
@@ -912,18 +1576,104 @@ export async function handleStage9aChatbotRoutes(
           return true;
         }
 
-        const q = parsed.data;
-        if (
-          q.channel &&
-          allowedChannels &&
-          !allowedChannels.includes(q.channel)
-        ) {
+        const dispatchRes = await chatSessionService.autoDispatchSessionToOnlineStaff(
+          sessionId,
+          {
+            ...parsed.data,
+            actorId: effectiveUserId ?? parsed.data.actorId ?? effectiveGuestId ?? null,
+            actorRole:
+              (effectiveRoles.length > 0 ? effectiveRoles.join(',') : null) ??
+              parsed.data.actorRole ??
+              null,
+          },
+          { correlationId },
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(dispatchRes, {
+            correlationId,
+            service: config.serviceName,
+          }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // POST /{v1/chatbot|internal/chat|internal/chatbot}/sessions/:id/abuse-state
+      const abuseStateMatch =
+        /^\/(?:v1\/chatbot|internal\/(?:chat|chatbot))\/sessions\/([^/]+)\/abuse-state$/.exec(
+          pathname,
+        );
+      if (method === 'POST' && abuseStateMatch) {
+        const sessionId = safeDecodeSegment(abuseStateMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const parsed = InternalAbuseStateBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
           sendJson(
             res,
-            403,
+            400,
             createApiErrorResponse(
-              ErrorCode.FORBIDDEN,
-              `Vai trò hiện tại không có quyền xem kênh ${q.channel}.`,
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid session abuse-state payload.',
+              { issues: parsed.error.issues },
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const resolvedActorId =
+          effectiveUserId ??
+          parsed.data.actorId ??
+          parsed.data.userId ??
+          effectiveGuestId ??
+          parsed.data.guestSessionId ??
+          'system-abuse-guard';
+        const resolvedActorRole =
+          (isAdminCaller ? effectiveRoles.join(',') : null) ??
+          parsed.data.actorRole ??
+          'SYSTEM';
+        const result = await chatSessionService.updateSessionAbuseState(
+          sessionId,
+          {
+            abuseStrikeSnapshot: parsed.data.abuseStrikeSnapshot,
+            closeSessionAsAbuse: parsed.data.closeSessionAsAbuse,
+            reason: parsed.data.reason ?? null,
+            actorId: resolvedActorId,
+            actorRole: resolvedActorRole,
+            correlationId,
+          },
+          isAdminCaller ? { allowedChannels } : {},
+        );
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
+      }
+
+      // GET /internal/{chat|chatbot}/messages/:messageId/attachments/:attachmentIdx
+      const msgAttachGetMatch =
+        /^\/internal\/(?:chat|chatbot)\/messages\/([^/]+)\/attachments\/([^/]+)$/.exec(
+          pathname,
+        );
+      if (method === 'GET' && msgAttachGetMatch) {
+        const messageId = safeDecodeSegment(msgAttachGetMatch[1]);
+        const attachmentIdxRaw = safeDecodeSegment(msgAttachGetMatch[2]);
+        const attachmentIdx = Number(attachmentIdxRaw);
+        if (!Number.isInteger(attachmentIdx) || attachmentIdx < 0) {
+          sendJson(
+            res,
+            400,
+            createApiErrorResponse(
+              ErrorCode.VALIDATION_ERROR,
+              'Invalid attachmentIdx parameter.',
               undefined,
               { correlationId, service: config.serviceName },
             ),
@@ -932,28 +1682,22 @@ export async function handleStage9aChatbotRoutes(
           );
           return true;
         }
-
-        const effectiveLimit = q.limit ?? q.pageSize;
-        const effectiveOffset = q.offset ?? (q.page - 1) * effectiveLimit;
-        const result = await chatSessionService.listSessions({
-          channel: q.channel,
-          allowedChannels,
-          status: q.status,
-          intent: q.intent,
-          csat: q.csat,
-          ragStatus: q.ragStatus,
-          model: q.model ?? q.modelName,
-          assignedAgentId: q.assignedAgentId,
-          search: q.search,
-          hasSecurityFlags: q.hasSecurityFlags,
-          minLatencyMs: q.minLatencyMs,
-          maxLatencyMs: q.maxLatencyMs,
-          includeArchived: q.status === ChatSessionStatus.ARCHIVED,
-          pinEscalatedFirst: true,
-          limit: effectiveLimit,
-          offset: effectiveOffset,
-        });
-
+        const result = await chatSessionService.getMessageAttachmentByIndex(
+          messageId,
+          attachmentIdx,
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: effectiveUserId,
+                guestSessionId: effectiveGuestId,
+                requireOwner: true,
+              },
+        );
         sendJson(
           res,
           200,
@@ -964,355 +1708,28 @@ export async function handleStage9aChatbotRoutes(
         return true;
       }
 
-      // 2e. /internal/chatbot/admin/messages/:msgId/(annotate|promote-to-rag)
-      const msgMatch =
-        /^\/internal\/chatbot\/admin\/messages\/([^/]+)\/(annotate|promote-to-rag)$/.exec(
-          pathname,
+      // GET /internal/{chat|chatbot}/sessions/:id/attachments/:attId
+      const attachGetMatch =
+        /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && attachGetMatch) {
+        const sessionId = safeDecodeSegment(attachGetMatch[1]);
+        const attId = safeDecodeSegment(attachGetMatch[2]);
+        const result = await chatSessionService.getSessionAttachment(
+          sessionId,
+          attId,
+          isAdminCaller
+            ? {
+                allowedChannels,
+                isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+                requireOwner: false,
+              }
+            : {
+                channel: ChatChannel.STOREFRONT,
+                userId: effectiveUserId,
+                guestSessionId: effectiveGuestId,
+                requireOwner: true,
+              },
         );
-      if (msgMatch && method === 'POST') {
-        const msgId = safeDecodeSegment(msgMatch[1]);
-        const msgAction = msgMatch[2];
-        const rawBody = await readJsonBody(req);
-
-        if (msgAction === 'annotate') {
-          const parsed = AdminAnnotateMessageSchema.safeParse(rawBody);
-          if (!parsed.success) {
-            sendJson(
-              res,
-              400,
-              createApiErrorResponse(
-                ErrorCode.VALIDATION_ERROR,
-                'Invalid QA annotation payload.',
-                { issues: parsed.error.issues },
-                { correlationId, service: config.serviceName },
-              ),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          const result = await chatSessionService.annotateMessage(msgId, {
-            qualityLabel: parsed.data.qualityLabel,
-            rating: parsed.data.rating ?? null,
-            reviewerId: actorId,
-            note: parsed.data.note ?? null,
-            suggestedAnswer: parsed.data.suggestedAnswer ?? null,
-          });
-          sendJson(
-            res,
-            200,
-            createApiResponse(result, { correlationId, service: config.serviceName }),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
-
-        if (msgAction === 'promote-to-rag') {
-          const parsed = PromoteMessageToRagSchema.safeParse(rawBody);
-          if (!parsed.success) {
-            sendJson(
-              res,
-              400,
-              createApiErrorResponse(
-                ErrorCode.VALIDATION_ERROR,
-                'Invalid promote-to-rag payload.',
-                { issues: parsed.error.issues },
-                { correlationId, service: config.serviceName },
-              ),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          const result = await chatSessionService.promoteMessageToRag(msgId, {
-            title: parsed.data.title,
-            content: parsed.data.content,
-            category: parsed.data.category,
-            tags: parsed.data.tags,
-            reviewerId: actorId,
-            qualityLabel: parsed.data.qualityLabel,
-            note: parsed.data.note ?? null,
-            sourceAnnotationId: parsed.data.sourceAnnotationId ?? null,
-          });
-          sendJson(
-            res,
-            201,
-            createApiResponse(result, { correlationId, service: config.serviceName }),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
-      }
-
-      // 2f. /internal/chatbot/admin/sessions/:id[/:action]
-      const adminSessMatch =
-        /^\/internal\/chatbot\/admin\/sessions\/([^/]+)(?:\/(takeover|reply|release-to-ai|close|flag-abuse|unmask-pii))?$/.exec(
-          pathname,
-        );
-      if (adminSessMatch) {
-        const sessionId = safeDecodeSegment(adminSessMatch[1]);
-        const action = adminSessMatch[2];
-
-        if (!action && method === 'GET') {
-          const detail = await chatSessionService.getSessionDetail(sessionId, {
-            allowedChannels,
-          });
-          sendJson(
-            res,
-            200,
-            createApiResponse(
-              { ...detail, annotations: detail.feedbackAnnotations },
-              { correlationId, service: config.serviceName },
-            ),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
-
-        if (action && method === 'POST') {
-          const rawBody = asRecord(await readJsonBody(req));
-
-          if (action === 'takeover') {
-            const result = await chatSessionService.takeoverSession(sessionId, {
-              agentId:
-                (typeof rawBody.agentId === 'string' && rawBody.agentId.trim()) ||
-                actorId,
-              agentName:
-                typeof rawBody.agentName === 'string'
-                  ? rawBody.agentName.trim()
-                  : getSingleHeader(req, 'x-user-name') ?? null,
-              actorRole:
-                (typeof rawBody.actorRole === 'string' && rawBody.actorRole.trim()) ||
-                actorRoleStr,
-              reason:
-                typeof rawBody.reason === 'string' ? rawBody.reason.trim() : null,
-              allowedChannels,
-              correlationId,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          if (action === 'reply') {
-            const parsed = AdminChatReplySchema.safeParse(rawBody);
-            if (!parsed.success) {
-              sendJson(
-                res,
-                400,
-                createApiErrorResponse(
-                  ErrorCode.VALIDATION_ERROR,
-                  'Invalid human agent reply payload.',
-                  { issues: parsed.error.issues },
-                  { correlationId, service: config.serviceName },
-                ),
-                correlationId,
-                traceparent,
-              );
-              return true;
-            }
-            const replyText = (parsed.data.content ?? parsed.data.message ?? '').trim();
-            const result = await chatSessionService.sendHumanAgentReply(sessionId, {
-              content: replyText,
-              agentId:
-                (typeof rawBody.agentId === 'string' && rawBody.agentId.trim()) ||
-                actorId,
-              agentName:
-                typeof rawBody.agentName === 'string'
-                  ? rawBody.agentName.trim()
-                  : getSingleHeader(req, 'x-user-name') ?? null,
-              actorRole:
-                (typeof rawBody.actorRole === 'string' && rawBody.actorRole.trim()) ||
-                actorRoleStr,
-              allowedChannels,
-              correlationId,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          if (action === 'release-to-ai') {
-            const result = await chatSessionService.releaseToAi(sessionId, {
-              actorId:
-                (typeof rawBody.agentId === 'string' && rawBody.agentId.trim()) ||
-                actorId,
-              actorRole:
-                (typeof rawBody.actorRole === 'string' && rawBody.actorRole.trim()) ||
-                actorRoleStr,
-              reason:
-                typeof rawBody.reason === 'string' ? rawBody.reason.trim() : null,
-              allowedChannels,
-              correlationId,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          if (action === 'close') {
-            const result = await chatSessionService.closeSession(sessionId, {
-              actorId:
-                (typeof rawBody.agentId === 'string' && rawBody.agentId.trim()) ||
-                actorId,
-              actorRole:
-                (typeof rawBody.actorRole === 'string' && rawBody.actorRole.trim()) ||
-                actorRoleStr,
-              reason:
-                typeof rawBody.reason === 'string' ? rawBody.reason.trim() : null,
-              forceClose: Boolean(rawBody.forceClose),
-              allowedChannels,
-              correlationId,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          if (action === 'flag-abuse') {
-            const parsed = AdminFlagAbuseSchema.safeParse(rawBody);
-            if (!parsed.success) {
-              sendJson(
-                res,
-                400,
-                createApiErrorResponse(
-                  ErrorCode.VALIDATION_ERROR,
-                  'Invalid flag-abuse payload.',
-                  { issues: parsed.error.issues },
-                  { correlationId, service: config.serviceName },
-                ),
-                correlationId,
-                traceparent,
-              );
-              return true;
-            }
-            const result = await chatSessionService.flagAbuse(sessionId, {
-              actorId:
-                (typeof rawBody.actorId === 'string' && rawBody.actorId.trim()) ||
-                actorId,
-              actorRole:
-                (typeof rawBody.actorRole === 'string' && rawBody.actorRole.trim()) ||
-                actorRoleStr,
-              reason: parsed.data.reason,
-              forceClose: parsed.data.forceClose,
-              correlationId,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          if (action === 'unmask-pii') {
-            const parsed = InternalUnmaskPiiBodySchema.safeParse({
-              ...rawBody,
-              mfaVerified:
-                rawBody.mfaVerified ??
-                (getSingleHeader(req, 'x-mfa-verified') === 'true'),
-            });
-            if (!parsed.success) {
-              sendJson(
-                res,
-                400,
-                createApiErrorResponse(
-                  ErrorCode.VALIDATION_ERROR,
-                  'Invalid unmask-pii payload (mfaVerified, auditLogId, and reason are required).',
-                  { issues: parsed.error.issues },
-                  { correlationId, service: config.serviceName },
-                ),
-                correlationId,
-                traceparent,
-              );
-              return true;
-            }
-
-            const result = await chatSessionService.unmaskSessionPii(sessionId, {
-              actorId: parsed.data.actorId ?? actorId,
-              actorRoles: parsed.data.actorRoles ?? rawCaller.roles,
-              mfaVerified: parsed.data.mfaVerified,
-              auditLogId: parsed.data.auditLogId,
-              reason: parsed.data.reason,
-              messageIds: parsed.data.messageIds,
-            });
-            sendJson(
-              res,
-              200,
-              createApiResponse(result, { correlationId, service: config.serviceName }),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-        }
-      }
-    }
-
-    // =========================================================================
-    // 3. ADMIN MCP COPILOT MULTI-SESSION ROUTES (`/internal/copilot/*`)
-    // =========================================================================
-    if (pathname.startsWith('/internal/copilot/')) {
-      const effectiveRoles = rawCaller.roles;
-      const isAdminRole = effectiveRoles.some((r) => ADMIN_PORTAL_ROLES.includes(r));
-      const isSuperAdmin = effectiveRoles.includes(Role.SUPER_ADMIN);
-      if (!isAdminRole || !hasPermission(effectiveRoles, Permission.COPILOT_ACCESS)) {
-        opsMetrics.recordRbacDenial();
-        sendJson(
-          res,
-          403,
-          createApiErrorResponse(
-            ErrorCode.FORBIDDEN,
-            `Vai trò [${effectiveRoles.join(', ')}] không có quyền truy cập Admin MCP Copilot.`,
-            undefined,
-            { correlationId, service: config.serviceName },
-          ),
-          correlationId,
-          traceparent,
-        );
-        return true;
-      }
-
-      const adminUserId = headerActorId || rawCaller.userId;
-
-      if (method === 'GET' && pathname === '/internal/copilot/sessions') {
-        const limit = Number(requestUrl.searchParams.get('limit') ?? 30);
-        const offset = Number(requestUrl.searchParams.get('offset') ?? 0);
-        const includeAll =
-          isSuperAdmin && requestUrl.searchParams.get('all') === 'true';
-        const result = await chatSessionService.listSessions({
-          channel: ChatChannel.ADMIN_MCP,
-          userId: includeAll ? undefined : adminUserId,
-          limit: Number.isFinite(limit) ? limit : 30,
-          offset: Number.isFinite(offset) ? offset : 0,
-        });
         sendJson(
           res,
           200,
@@ -1323,16 +1740,38 @@ export async function handleStage9aChatbotRoutes(
         return true;
       }
 
-      if (method === 'POST' && pathname === '/internal/copilot/sessions') {
-        const rawBody = await readJsonBody(req);
-        const parsed = CreateChatSessionSchema.safeParse(rawBody);
+      // POST /internal/{chat|chatbot}/sessions/:id/crypto-shred
+      const shredMatch =
+        /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/crypto-shred$/.exec(pathname);
+      if (method === 'POST' && shredMatch) {
+        const sessionId = safeDecodeSegment(shredMatch[1]);
+        const rawBody = asRecord(await readJsonBody(req));
+        const shredHeaderMfa = getSingleHeader(req, 'x-mfa-verified');
+        const verifiedMfa = rawCaller.bearerToken
+          ? ctx.getVerifiedJwtPayload?.(req)?.mfaVerified === true
+          : shredHeaderMfa !== undefined
+            ? shredHeaderMfa === 'true'
+            : rawBody.mfaVerified === true;
+        const hasExplicitShredRoles = Boolean(
+          rawCaller.bearerToken ||
+            getSingleHeader(req, 'x-caller-roles') ||
+            getSingleHeader(req, 'x-actor-roles') ||
+            getSingleHeader(req, 'x-user-roles'),
+        );
+        const parsed = InternalCryptoShredBodySchema.safeParse({
+          ...rawBody,
+          auditLogId:
+            getSingleHeader(req, 'x-audit-log-id') ||
+            (typeof rawBody.auditLogId === 'string' && rawBody.auditLogId.trim()),
+          mfaVerified: verifiedMfa,
+        });
         if (!parsed.success) {
           sendJson(
             res,
             400,
             createApiErrorResponse(
               ErrorCode.VALIDATION_ERROR,
-              'Invalid create Admin Copilot session payload.',
+              'Invalid crypto-shred payload (mfaVerified, auditLogId, and reason >= 5 chars are required).',
               { issues: parsed.error.issues },
               { correlationId, service: config.serviceName },
             ),
@@ -1341,45 +1780,77 @@ export async function handleStage9aChatbotRoutes(
           );
           return true;
         }
-        const session = await chatSessionService.createSession({
-          channel: ChatChannel.ADMIN_MCP,
-          userId: adminUserId,
-          actorRole: effectiveRoles.join(','),
-          title: parsed.data.title ?? null,
+        const result = await chatSessionService.shredSessionPiiDek(sessionId, {
+          actorId:
+            (rawCaller.bearerToken || headerActorId
+              ? (headerActorId ?? rawCaller.userId)
+              : undefined) ??
+            parsed.data.actorId ??
+            rawCaller.userId,
+          actorRoles: hasExplicitShredRoles
+            ? effectiveRoles
+            : ((parsed.data.actorRoles as Role[] | undefined) ?? effectiveRoles),
+          mfaVerified: verifiedMfa,
+          auditLogId: parsed.data.auditLogId,
+          reason: parsed.data.reason,
+          purgeReceiptImages: parsed.data.purgeReceiptImages,
         });
         sendJson(
           res,
-          201,
-          createApiResponse(
-            { session, id: session.id },
-            { correlationId, service: config.serviceName },
-          ),
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
           correlationId,
           traceparent,
         );
         return true;
       }
 
-      const copilotMatch =
-        /^\/internal\/copilot\/sessions\/([^/]+)(?:\/(messages|hitl-decision))?$/.exec(
-          pathname,
+      // GET /internal/{chat|chatbot}/sessions/:id/integrity-audit (SUPER_ADMIN ONLY)
+      const directIntegrityMatch =
+        /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/integrity-audit$/.exec(pathname);
+      if (method === 'GET' && directIntegrityMatch) {
+        const sessionId = safeDecodeSegment(directIntegrityMatch[1]);
+        if (!effectiveRoles.includes(Role.SUPER_ADMIN)) {
+          opsMetrics.recordRbacDenial();
+          sendJson(
+            res,
+            403,
+            createApiErrorResponse(
+              ErrorCode.FORBIDDEN,
+              'Chỉ SUPER_ADMIN mới được phép kiểm tra toàn vẹn chuỗi băm lưu trữ phiên trò chuyện.',
+              undefined,
+              { correlationId, service: config.serviceName },
+            ),
+            correlationId,
+            traceparent,
+          );
+          return true;
+        }
+        const auditResult = await chatSessionService.verifySessionIntegrity(sessionId);
+        sendJson(
+          res,
+          200,
+          createApiResponse(auditResult, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
         );
-      if (copilotMatch) {
-        const sessionId = safeDecodeSegment(copilotMatch[1]);
-        const action = copilotMatch[2];
+        return true;
+      }
 
-        if (!action && method === 'GET') {
-          const detail = await chatSessionService.getSessionDetail(sessionId, {
-            channel: ChatChannel.ADMIN_MCP,
-            userId: adminUserId,
-            isSuperAdmin,
-            requireOwner: true,
-          });
+      // GET /internal/{chat|chatbot}/sessions/:id/policy-suggestions
+      const policyMatch =
+        /^\/internal\/(?:chat|chatbot)\/sessions\/([^/]+)\/policy-suggestions$/.exec(pathname);
+      if (method === 'GET' && policyMatch) {
+        const sessionId = safeDecodeSegment(policyMatch[1]);
+        if (!isAdminCaller) {
+          opsMetrics.recordRbacDenial();
           sendJson(
             res,
-            200,
-            createApiResponse(
-              { ...detail, annotations: detail.feedbackAnnotations },
+            403,
+            createApiErrorResponse(
+              ErrorCode.FORBIDDEN,
+              'Chỉ nhân sự Admin/CSKH mới được phép truy xuất gợi ý chính sách.',
+              undefined,
               { correlationId, service: config.serviceName },
             ),
             correlationId,
@@ -1387,161 +1858,26 @@ export async function handleStage9aChatbotRoutes(
           );
           return true;
         }
-
-        if (!action && method === 'DELETE') {
-          const session = await chatSessionService.archiveSession(sessionId, {
-            channel: ChatChannel.ADMIN_MCP,
-            userId: adminUserId,
-            isSuperAdmin,
-            requireOwner: true,
-          });
-          sendJson(
-            res,
-            200,
-            createApiResponse(
-              { session, archived: true },
-              { correlationId, service: config.serviceName },
-            ),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
-
-        if (action === 'messages' && method === 'POST') {
-          const rawBody = normalizeMessagePayload(await readJsonBody(req));
-          const parsed = SendChatSessionMessageSchema.safeParse(rawBody);
-          if (!parsed.success) {
-            sendJson(
-              res,
-              400,
-              createApiErrorResponse(
-                ErrorCode.VALIDATION_ERROR,
-                'Invalid Admin Copilot message payload.',
-                { issues: parsed.error.issues },
-                { correlationId, service: config.serviceName },
-              ),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          const turn = await chatSessionService.sendMessage(
-            sessionId,
-            parsed.data,
-            {
-              ...rawCaller,
-              userId: adminUserId,
-              roles: effectiveRoles,
-            },
-            {
-              channel: ChatChannel.ADMIN_MCP,
-              userId: adminUserId,
-              isSuperAdmin,
-              requireOwner: true,
-            },
-          );
-
-          if (turn.chatResponse) {
-            opsMetrics.recordChatTurn({
-              toolNames: turn.chatResponse.toolTraces
-                .filter((t) => t.authorized)
-                .map((t) => t.toolName),
-              cacheHit: turn.chatResponse.cacheHit,
-              promptInjectionBlocked:
-                turn.chatResponse.guardrailBlocked ||
-                turn.chatResponse.promptInjectionDetected,
-              fallbackUsed: turn.chatResponse.fallbackUsed,
-              modelUsed: turn.chatResponse.modelUsed,
-              tokensPerSec: turn.chatResponse.tokensPerSec,
-            });
-          }
-
-          sendJson(
-            res,
-            200,
-            createApiResponse(turn, { correlationId, service: config.serviceName }),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
-
-        if (action === 'hitl-decision' && method === 'POST') {
-          const rawBody = asRecord(await readJsonBody(req));
-          const parsed = InternalHitlDecisionBodySchema.safeParse({
-            ...rawBody,
-            sessionId,
-          });
-          if (!parsed.success) {
-            sendJson(
-              res,
-              400,
-              createApiErrorResponse(
-                ErrorCode.VALIDATION_ERROR,
-                'Invalid HITL decision payload.',
-                { issues: parsed.error.issues },
-                { correlationId, service: config.serviceName },
-              ),
-              correlationId,
-              traceparent,
-            );
-            return true;
-          }
-
-          const result = await chatSessionService.recordHitlDecision({
-            sessionId,
-            messageId: parsed.data.messageId ?? null,
-            traceId: parsed.data.traceId ?? null,
-            cardId: parsed.data.cardId ?? null,
-            toolName: parsed.data.toolName ?? null,
-            entityId: parsed.data.entityId ?? parsed.data.draftAssetId ?? null,
-            jobId: parsed.data.jobId ?? parsed.data.draftAssetId ?? null,
-            decision: parsed.data.decision,
-            decidedBy: parsed.data.decidedBy ?? adminUserId,
-            auditLogId: parsed.data.hitlAuditLogId ?? parsed.data.auditLogId ?? null,
-            hitlTargetRef:
-              parsed.data.hitlTargetRef ??
-              parsed.data.entityId ??
-              parsed.data.draftAssetId ??
-              parsed.data.jobId ??
-              null,
-            note: parsed.data.note ?? null,
-          });
-          sendJson(
-            res,
-            200,
-            createApiResponse(result, { correlationId, service: config.serviceName }),
-            correlationId,
-            traceparent,
-          );
-          return true;
-        }
+        const result = await chatSessionService.getPolicySuggestions(sessionId, {
+          allowedChannels,
+          isSuperAdmin: effectiveRoles.includes(Role.SUPER_ADMIN),
+          requireOwner: false,
+        });
+        sendJson(
+          res,
+          200,
+          createApiResponse(result, { correlationId, service: config.serviceName }),
+          correlationId,
+          traceparent,
+        );
+        return true;
       }
     }
 
-    // =========================================================================
-    // 4. ARCHITECTURE v9.0 (2 Portals :3000 & :3001):
-    //    Partner Copilot (`/internal/partner-copilot/*`) is RETIRED (404).
-    //    Only 2 active chat channels remain: STOREFRONT and ADMIN_MCP.
-    // =========================================================================
+    // 2–4. ADMIN GOVERNANCE, ADMIN MCP COPILOT, AI PROPOSALS & RETIRED PARTNER ROUTES
     if (
-      pathname === '/internal/partner-copilot' ||
-      pathname.startsWith('/internal/partner-copilot/')
+      await handleChatbotAdminAndCopilotRoutes(ctx, rawCaller, headerActorId)
     ) {
-      sendJson(
-        res,
-        404,
-        createApiErrorResponse(
-          ErrorCode.NOT_FOUND,
-          'Kênh Partner Copilot (:3002) đã bị gỡ bỏ theo Kiến trúc v9.0 (chỉ còn 2 kênh STOREFRONT và ADMIN_MCP).',
-          { retiredChannel: 'PARTNER' },
-          { correlationId, service: config.serviceName },
-        ),
-        correlationId,
-        traceparent,
-      );
       return true;
     }
 
@@ -1559,14 +1895,77 @@ export async function handleStage9aChatbotRoutes(
     );
     return true;
   } catch (err) {
-    if (err instanceof ChatSessionError) {
+    if (err instanceof AdminAiProposalError) {
       sendJson(
         res,
         err.statusCode,
-        createApiErrorResponse(err.code, err.message, err.details, {
-          correlationId,
-          service: config.serviceName,
-        }),
+        createApiErrorResponse(
+          err.code,
+          err.message,
+          err.details,
+          {
+            correlationId,
+            service: config.serviceName,
+          },
+        ),
+        correlationId,
+        traceparent,
+      );
+      return true;
+    }
+
+    if (err instanceof ChatSessionError) {
+      const sanitizedSessionErr = sanitizeDbErrorForHttp(err);
+      if (sanitizedSessionErr.isCorruption) {
+        void ragService
+          .verifyAndHealChatbotTables({ triggerError: err })
+          .catch(() => undefined);
+      }
+      const safeMsg = isRawSqlOrPgliteInternalError(err.message)
+        ? SAFE_CHATBOT_DB_RECOVERY_MESSAGE_VI
+        : err.message;
+      const safeStatus = isRawSqlOrPgliteInternalError(err.message)
+        ? 503
+        : err.statusCode;
+      sendJson(
+        res,
+        safeStatus,
+        createApiErrorResponse(
+          (isRawSqlOrPgliteInternalError(err.message)
+            ? ErrorCode.DEPENDENCY_UNAVAILABLE
+            : err.code) as ErrorCode,
+          safeMsg,
+          err.details,
+          {
+            correlationId,
+            service: config.serviceName,
+          },
+        ),
+        correlationId,
+        traceparent,
+      );
+      return true;
+    }
+
+    const sanitizedRouteErr = sanitizeDbErrorForHttp(err);
+    if (sanitizedRouteErr.isInternalDbError) {
+      if (sanitizedRouteErr.isCorruption) {
+        void ragService
+          .verifyAndHealChatbotTables({ triggerError: err })
+          .catch(() => undefined);
+      }
+      sendJson(
+        res,
+        sanitizedRouteErr.statusCode,
+        createApiErrorResponse(
+          ErrorCode.DEPENDENCY_UNAVAILABLE,
+          sanitizedRouteErr.safeMessage,
+          undefined,
+          {
+            correlationId,
+            service: config.serviceName,
+          },
+        ),
         correlationId,
         traceparent,
       );

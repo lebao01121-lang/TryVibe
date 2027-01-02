@@ -1,48 +1,123 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ADMIN_OUT_OF_SCOPE_GUIDANCE_VI,
   type AiSecurityHarness,
+  type BrandGuardrailChannel,
   type CallerAuthContext,
   type OllamaChatMessage,
   type OllamaToolCall,
   type OllamaToolDefinition,
+  SIZE_OUTLIER_RAG_RULE_CARD_ID,
   SemanticCacheKeyBuilder,
   UntrustedTurnMutationBlockedError,
   assertNoMutatingToolInUntrustedTurn,
   authorizeToolCall,
+  buildBrandIdentitySafeReply,
   canRolesReadCostFields,
+  classifyAdminCopilotIntent,
+  detectBrandOrTechProbing,
   detectPromptInjection,
   detectPromptInjectionInUntrustedData,
-  detectStorefrontPromptInjection,
+  enforceFactConsistencyGuard,
+  enforceGroundingGuard,
+  enforceHandoverHarnessPolicy,
+  enforceSizeSanityAndOutlierGuard,
+  enforceSmallTalkOutputGuard,
+  evaluateBodyMetricOutlier,
+  filterRelevantRagCitations,
+  filterStrictlyMatchingProductCards,
   maskPii,
   redactRestrictedFields,
   redactStorefrontPayload,
+  sanitizeBrandAndTechOutput,
+  stripThinkingBlocks,
+  stripUntaggedReasoningPreamble,
   wrapUntrustedCustomerNotes,
-  type PromptRoleScope,
 } from '@atelier/ai-harness';
 import {
+  BRAND_IDENTITY,
+  ChatModelRoutingTier,
   CopilotActionCardType,
+  CopilotGroundingStatus,
   ErrorCode,
   FitPreference,
+  foldVietnamese,
   McpToolName,
   Permission,
-  Role,
   SizeCode,
   hasPermission,
   type CopilotActionCard,
-  type CopilotChatRequestDTO,
-  type CopilotChatResponseDTO,
   type GroundedCitation,
-  type OllamaAiProvider,
-  type OllamaTelemetry,
   type ToolExecutionTrace,
+  type VerifiedOrderProofContext,
 } from '@atelier/contracts';
-import { BffHttpError } from './bff-client.js';
+import { createLogger } from '@atelier/observability';
+import {
+  AdaptiveModelRouter,
+  evaluateQueryComplexity,
+} from './adaptive-model-router.js';
+import { AdminBiHitlService } from './admin-bi-hitl-service.js';
+import { BffHttpError, BffPassThroughClient } from './bff-client.js';
 import type { McpCopilotConfig } from './config.js';
 import { extractSkuCodesFromPrompt } from './nhap-ai-v2.js';
-import type { CopilotRagService } from './rag-service.js';
+import {
+  executeAdminBiAndHitlPlan,
+  isAdminBiOrHitlPlan,
+} from './orchestrator/admin-bi-hitl-executor.js';
+import {
+  ADMIN_MIN_REMAINING_LLM_MS,
+  ADMIN_STEP_LLM_TIMEOUT_MS,
+  ADMIN_SYNTH_LLM_TIMEOUT_MS,
+  ADMIN_TURN_LLM_BUDGET_MS,
+  GARMENT_HITL_APPROVE_ENDPOINT,
+  MAX_RECOMMENDED_CONCURRENT_OLLAMA_STREAMS,
+  RAG_GROUNDED_RRF_THRESHOLD,
+  SLIDING_HISTORY_MAX_MESSAGES,
+  SLIDING_HISTORY_MAX_TURNS,
+  STOREFRONT_HISTORY_MAX_MESSAGES,
+  STOREFRONT_HISTORY_MAX_TURNS,
+  STOREFRONT_SINGLE_SHOT_TIMEOUT_MS,
+  STOREFRONT_STREAM_BATCH_MS,
+  buildAdminForbiddenResult,
+  buildAdminSuccessPayload,
+  buildPoItemsFromDemand,
+  buildSlidingHistoryMessages,
+  buildStorefrontOfflineAndEvidenceSummary,
+  collectRequestedSkuCodes,
+  collectUntrustedContextNotes,
+  extractBodyMeasurementsFromMessage,
+  hasGroundedRagCoverage,
+  parsePurchaseNumbers,
+  planActionFromRequest,
+  resolvePromptRoleScope,
+  type BuildAdminSuccessPayloadParams,
+  type CopilotChatExecutionResult,
+  type CopilotChatStreamHooks,
+  type CopilotLlmBackend,
+  type CopilotSafetyReport,
+  type CopilotSecurityFlags,
+  type ExtendedCopilotActionCard,
+  type ExtendedCopilotChatRequest,
+  type ExtendedCopilotChatResponse,
+  type OllamaTurnAccumulatedMetrics,
+  type OmnichannelLlmLoadStatus,
+  type PoDraftItem,
+} from './orchestrator/orchestrator-response-builders.js';
+
+export { parsePurchaseNumbers, planActionFromRequest };
+import { evaluateStorefrontPreLlmFastPaths } from './orchestrator/storefront-fast-paths.js';
+import type {
+  CopilotRagService,
+  StorefrontRagRetrievalHints,
+} from './rag-service.js';
 import type { RedisSemanticCache } from './redis-cache.js';
 import {
+  formatVerifiedOrderProofReplyVi,
+  isExplicitCustomerHandoverIntent,
+} from './smart-handover-gate.js';
+import {
   CUSTOMER_ORDERS_RMA_TOOL_NAME,
+  RECONCILE_ORDER_PAYMENT_TOOL_NAME,
   type EnrichedDemandAnalytics,
   type EnrichedGarmentValidationResult,
   type EnrichedPurchaseOrderResult,
@@ -50,847 +125,39 @@ import {
   type EnrichedVerifiedSizeResult,
   type LiveDemandSignalEntry,
   type LiveToolExecutors,
-  type PartnerReadOnlyTopic,
   type StorefrontRecommendedProduct,
 } from './tools.js';
 
-export const RAG_GROUNDED_RRF_THRESHOLD = 0.025;
-export const SLIDING_HISTORY_MAX_TURNS = 12;
-export const SLIDING_HISTORY_MAX_MESSAGES = SLIDING_HISTORY_MAX_TURNS * 2;
-export const GARMENT_HITL_APPROVE_ENDPOINT = '/api/v1/admin/chatbot/hitl/garment-approve';
-export const ADMIN_TURN_LLM_BUDGET_MS = 16_000;
-export const ADMIN_STEP_LLM_TIMEOUT_MS = 8_000;
-export const ADMIN_SYNTH_LLM_TIMEOUT_MS = 7_000;
-export const ADMIN_MIN_REMAINING_LLM_MS = 4_000;
-
-const RAG_COVERAGE_STOP_WORDS: ReadonlySet<string> = new Set([
-  'chinh',
-  'sach',
-  'quy',
-  'dinh',
-  'huong',
-  'dan',
-  'cho',
-  'toi',
-  'hoi',
-  'cua',
-  'la',
-  'gi',
-  'co',
-  'khong',
-  'nhu',
-  'the',
-  'nao',
-  'tai',
-  'trong',
-  've',
-  'duoc',
-  'bao',
-  'nhieu',
-  'voi',
-  'cac',
-  'mot',
-  'nay',
-  'kia',
-  'khi',
-  'thi',
-  'hay',
-  'va',
-  'hoac',
-  'ban',
-  'khach',
-  'hang',
-  'tryvibe',
-  'atelier',
-  'shop',
-  'bang',
-  'tren',
-  'duoi',
-  'ngoai',
-  'nhung',
-  'nay',
-  'can',
-  'muon',
-  'biet',
-  'xin',
-  'vui',
-  'long',
-  'what',
-  'is',
-  'are',
-  'how',
-  'policy',
-  'about',
-  'for',
-  'the',
-  'and',
-  'can',
-]);
-
-function hasGroundedRagCoverage(
-  query: string,
-  fusedHits: ReadonlyArray<{ title: string; snippet: string; score: number }>,
-): boolean {
-  const topScore = fusedHits[0]?.score ?? 0;
-  if (fusedHits.length === 0 || topScore < RAG_GROUNDED_RRF_THRESHOLD) {
-    return false;
-  }
-
-  const foldedQuery = foldVietnamese(query).replace(/[^a-z0-9\s]/g, ' ');
-  const distinctiveTokens = Array.from(
-    new Set(
-      foldedQuery
-        .split(/\s+/)
-        .filter((t) => t.length >= 2 && !RAG_COVERAGE_STOP_WORDS.has(t)),
-    ),
-  );
-
-  if (distinctiveTokens.length <= 2) {
-    return true;
-  }
-
-  const groundedTokenSet = new Set(
-    foldVietnamese(
-      fusedHits
-        .slice(0, 2)
-        .map((h) => `${h.title} ${h.snippet}`)
-        .join(' '),
-    )
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((t) => t.length >= 2),
-  );
-
-  const matched = distinctiveTokens.filter((tok) => groundedTokenSet.has(tok)).length;
-  return matched / distinctiveTokens.length >= 0.45;
-}
-
-export type ExtendedCopilotChatRequest = Omit<CopilotChatRequestDTO, 'portal'> & {
-  portal?: 'ADMIN_PORTAL' | 'STOREFRONT' | 'PARTNER_PORTAL';
-  channel?: 'STOREFRONT' | 'ADMIN_MCP' | 'PARTNER';
-  guestSessionId?: string;
-  history?: Array<{ role: string; content: string }>;
-  bodyProfile?: Record<string, unknown>;
+export {
+  ADMIN_MIN_REMAINING_LLM_MS,
+  ADMIN_STEP_LLM_TIMEOUT_MS,
+  ADMIN_SYNTH_LLM_TIMEOUT_MS,
+  ADMIN_TURN_LLM_BUDGET_MS,
+  GARMENT_HITL_APPROVE_ENDPOINT,
+  MAX_RECOMMENDED_CONCURRENT_OLLAMA_STREAMS,
+  RAG_GROUNDED_RRF_THRESHOLD,
+  SLIDING_HISTORY_MAX_MESSAGES,
+  SLIDING_HISTORY_MAX_TURNS,
+  STOREFRONT_HISTORY_MAX_MESSAGES,
+  STOREFRONT_HISTORY_MAX_TURNS,
+  STOREFRONT_SINGLE_SHOT_TIMEOUT_MS,
+  STOREFRONT_STREAM_BATCH_MS,
+  type CopilotChatExecutionResult,
+  type CopilotChatStreamHooks,
+  type CopilotLlmBackend,
+  type CopilotSafetyReport,
+  type CopilotSecurityFlags,
+  type ExtendedCopilotActionCard,
+  type ExtendedCopilotChatRequest,
+  type ExtendedCopilotChatResponse,
+  type OmnichannelLlmLoadStatus,
 };
-
-export type CopilotLlmBackend = 'ollama' | 'gemini' | 'rule_fallback';
-
-export interface CopilotSafetyReport {
-  promptInjectionDetected: boolean;
-  mutatingToolsBlocked: number;
-  untrustedNotesWrapped: number;
-  costFieldsRedacted: boolean;
-  matchedPatterns: string[];
-}
-
-export interface CopilotSecurityFlags {
-  blocked: boolean;
-  blockedLayer: string | null;
-  matchedRules: string[];
-  promptInjectionDetected: boolean;
-  mutatingToolsBlocked: number;
-  userId: string;
-  sessionId: string;
-  promptRedacted?: string;
-}
-
-export interface ExtendedCopilotChatResponse extends CopilotChatResponseDTO {
-  traceId: string;
-  recommendedProducts?: StorefrontRecommendedProduct[];
-  toolCalls?: string[];
-  tier?: string;
-  model?: string;
-  blockedInjection?: boolean;
-  safetyReport: CopilotSafetyReport;
-  promptInjectionDetected: boolean;
-  sanitizedUntrustedNotes: string[];
-  latencyMs: number;
-  ollamaTelemetry: OllamaTelemetry;
-  aiProvider: OllamaAiProvider;
-  llmBackend: CopilotLlmBackend;
-  geminiConfigured: boolean;
-  embedModel: string;
-  promptEvalCount: number;
-  evalCount: number;
-  tokensPerSec: number;
-  totalDurationMs: number;
-  costUsd: 0;
-  ragStatus?: 'HIT' | 'MISS' | 'SKIPPED';
-  topRagRrfScore?: number | null;
-  detectedIntent?: string;
-  confidenceScore?: number;
-  securityFlags?: CopilotSecurityFlags;
-}
-
-export type CopilotChatExecutionResult =
-  | { ok: true; statusCode: 200; data: ExtendedCopilotChatResponse }
-  | {
-      ok: false;
-      statusCode: 400 | 401 | 403 | 422 | 500;
-      code: ErrorCode;
-      message: string;
-      details?: Record<string, unknown>;
-    };
-
-type PlannedAction =
-  | 'DEMAND_AND_PO_DRAFT'
-  | 'DEMAND_SIGNALS_ONLY'
-  | 'PO_DRAFT_ONLY'
-  | 'ANALYZE_REFUND_AND_SIZING'
-  | 'VALIDATE_GARMENT_IMAGE'
-  | 'CLEARANCE_CAMPAIGN_DRAFT'
-  | 'CALCULATE_VERIFIED_SIZE'
-  | 'POLICY_RAG_QA';
-
-interface OllamaTurnAccumulatedMetrics {
-  aiProvider: OllamaAiProvider;
-  llmBackend: CopilotLlmBackend;
-  modelUsed: string;
-  fallbackUsed: boolean;
-  tierUsed: 0 | 1 | 2;
-  promptEvalCount: number;
-  evalCount: number;
-  totalDurationMs: number;
-  tokensPerSec: number;
-}
-
-function getGeminiConfig(): { apiKey: string; model: string; preferGemini: boolean } {
-  const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
-  const model = (process.env.GEMINI_MODEL ?? 'gemini-2.0-flash').trim() || 'gemini-2.0-flash';
-  const envProvider = (process.env.AI_PROVIDER ?? 'ollama').trim().toLowerCase();
-  return {
-    apiKey,
-    model,
-    preferGemini: Boolean(apiKey) && envProvider === 'gemini',
-  };
-}
-
-function toGeminiSchema(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { type: 'OBJECT', properties: {} };
-  }
-  const obj = raw as Record<string, unknown>;
-  const rawType = typeof obj.type === 'string' ? obj.type.toUpperCase() : 'OBJECT';
-  const allowedTypes = new Set(['STRING', 'NUMBER', 'INTEGER', 'BOOLEAN', 'ARRAY', 'OBJECT']);
-  const out: Record<string, unknown> = {
-    type: allowedTypes.has(rawType) ? rawType : 'STRING',
-  };
-  if (typeof obj.description === 'string') {
-    out.description = obj.description;
-  }
-  if (Array.isArray(obj.enum)) {
-    out.enum = obj.enum.map((v) => String(v));
-  }
-  if (out.type === 'OBJECT' && obj.properties && typeof obj.properties === 'object') {
-    const props: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
-      props[k] = toGeminiSchema(v);
-    }
-    out.properties = props;
-    if (Array.isArray(obj.required)) {
-      out.required = obj.required.filter((r): r is string => typeof r === 'string');
-    }
-  }
-  if (out.type === 'ARRAY' && obj.items) {
-    out.items = toGeminiSchema(obj.items);
-  }
-  return out;
-}
-
-async function callGeminiChat(params: {
-  apiKey: string;
-  model: string;
-  systemPrompt: string;
-  messages: readonly OllamaChatMessage[];
-  tools?: readonly OllamaToolDefinition[];
-  temperature?: number;
-  timeoutMs?: number;
-}): Promise<{
-  ok: boolean;
-  content: string;
-  toolCalls: OllamaToolCall[];
-  promptEvalCount: number;
-  evalCount: number;
-  totalDurationMs: number;
-  model: string;
-}> {
-  const startedAt = Date.now();
-  const contents: Array<Record<string, unknown>> = [];
-  for (const m of params.messages) {
-    if (m.role === 'system') continue;
-    if (m.role === 'tool') {
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            text: `[Tool Result: ${m.tool_name ?? 'tool'}]\n${m.content}`,
-          },
-        ],
-      });
-      continue;
-    }
-    contents.push({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content || ' ' }],
-    });
-  }
-
-  const body: Record<string, unknown> = {
-    systemInstruction: { parts: [{ text: params.systemPrompt }] },
-    contents,
-    generationConfig: {
-      temperature: params.temperature ?? 0.1,
-    },
-  };
-
-  if (params.tools && params.tools.length > 0) {
-    body.tools = [
-      {
-        functionDeclarations: params.tools.map((t) => ({
-          name: t.function.name,
-          description: t.function.description,
-          parameters: toGeminiSchema(t.function.parameters),
-        })),
-      },
-    ];
-  }
-
-  try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(params.timeoutMs ?? 15_000),
-    });
-    if (!response.ok) {
-      return {
-        ok: false,
-        content: '',
-        toolCalls: [],
-        promptEvalCount: 0,
-        evalCount: 0,
-        totalDurationMs: Date.now() - startedAt,
-        model: params.model,
-      };
-    }
-    const json = (await response.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{
-            text?: string;
-            functionCall?: { name?: string; args?: Record<string, unknown> };
-          }>;
-        };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-      };
-    };
-
-    const parts = json.candidates?.[0]?.content?.parts ?? [];
-    const textParts: string[] = [];
-    const toolCalls: OllamaToolCall[] = [];
-    for (const part of parts) {
-      if (typeof part.text === 'string' && part.text.trim()) {
-        textParts.push(part.text.trim());
-      }
-      if (part.functionCall && typeof part.functionCall.name === 'string') {
-        toolCalls.push({
-          function: {
-            name: part.functionCall.name,
-            arguments:
-              part.functionCall.args && typeof part.functionCall.args === 'object'
-                ? part.functionCall.args
-                : {},
-          },
-        });
-      }
-    }
-
-    return {
-      ok: true,
-      content: textParts.join('\n').trim(),
-      toolCalls,
-      promptEvalCount: Number(json.usageMetadata?.promptTokenCount ?? 0),
-      evalCount: Number(json.usageMetadata?.candidatesTokenCount ?? 0),
-      totalDurationMs: Date.now() - startedAt,
-      model: params.model,
-    };
-  } catch {
-    return {
-      ok: false,
-      content: '',
-      toolCalls: [],
-      promptEvalCount: 0,
-      evalCount: 0,
-      totalDurationMs: Date.now() - startedAt,
-      model: params.model,
-    };
-  }
-}
-
-function collectUntrustedContextNotes(contextObj: Record<string, unknown>): string[] {
-  const collected: string[] = [];
-  const pushText = (val: unknown): void => {
-    if (typeof val === 'string' && val.trim().length > 0) {
-      collected.push(val.trim());
-    } else if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === 'string' && item.trim().length > 0) {
-          collected.push(item.trim());
-        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-          const rec = item as Record<string, unknown>;
-          for (const key of ['comment', 'note', 'customerNote', 'customer_note', 'text', 'review']) {
-            if (typeof rec[key] === 'string' && (rec[key] as string).trim().length > 0) {
-              collected.push((rec[key] as string).trim());
-            }
-          }
-        }
-      }
-    }
-  };
-  for (const key of [
-    'customerNote',
-    'customer_note',
-    'customerNotes',
-    'customer_notes',
-    'untrustedNote',
-    'review',
-    'reviews',
-    'customerReview',
-    'customerReviews',
-    'feedbackNotes',
-  ]) {
-    if (key in contextObj) {
-      pushText(contextObj[key]);
-    }
-  }
-  return collected;
-}
-
-function extractBodyMeasurementsFromMessage(
-  message: string,
-  contextObj: Record<string, unknown>,
-): { heightCm: number; weightKg: number; productSlug?: string; productId?: string } {
-  const hMatch = /\b(1[3-9]\d|2[0-2]\d)\s*cm\b|\b1m([4-9]\d)\b/i.exec(message);
-  const wMatch = /\b([3-9]\d|1[0-5]\d)\s*kg\b/i.exec(message);
-  const parsedHeight = hMatch
-    ? hMatch[1]
-      ? Number(hMatch[1])
-      : Number(`1${hMatch[2]}`)
-    : undefined;
-  const parsedWeight = wMatch ? Number(wMatch[1]) : undefined;
-  const heightCm = Number(contextObj.heightCm ?? parsedHeight ?? 162);
-  const weightKg = Number(contextObj.weightKg ?? parsedWeight ?? 52);
-  const productSlug =
-    typeof contextObj.productSlug === 'string' && contextObj.productSlug.trim()
-      ? contextObj.productSlug.trim()
-      : undefined;
-  const productId =
-    typeof contextObj.productId === 'string' && contextObj.productId.trim()
-      ? contextObj.productId.trim()
-      : undefined;
-  return {
-    heightCm: Number.isFinite(heightCm) && heightCm >= 120 && heightCm <= 230 ? heightCm : 162,
-    weightKg: Number.isFinite(weightKg) && weightKg >= 25 && weightKg <= 200 ? weightKg : 52,
-    productSlug,
-    productId,
-  };
-}
-
-function foldVietnamese(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function extractRequestedSize(message: string): string | null {
-  const match = /\b(?:size|co|kich co)\s*(xs|xl|xxl|s|m|l)\b/i.exec(
-    foldVietnamese(message),
-  );
-  return match?.[1] ? match[1].toUpperCase() : null;
-}
-
-/**
- * Quantity and unit price written in a purchase request, e.g. "12 Quần Culottes size M, đơn giá 500.000đ".
- * Two different numbers are asked about, not guessed.
- */
-export function parsePurchaseNumbers(
-  message: string,
-  products: readonly string[] = [],
-): { quantity?: number; requestedUnitCostVnd?: number } {
-  const number = '(\\d+(?:[.,]\\d+)*)';
-  const alone = '(?<![\\w.,-])';
-  const money = '\\s*(?:(k|nghin|ngan|trieu|tr)(\\d{1,3})?|d|dong|vnd)\\b';
-  const piece = '\\s*(?:cai|chiec|bo|sp|san pham|mon|ao|quan|chan vay|vay|dam|khan|vi|that lung|tui)\\b';
-
-  let text = products
-    .reduce(
-      (rest, product) => rest.replaceAll(foldVietnamese(product), ' sp '),
-      foldVietnamese(message),
-    )
-    // Stock, sales, selling price and budget are not the order: "còn 3 cái", "2 sp/ngày", "giá bán 1.550.000", "tổng 6 triệu"
-    .replace(/\b(?:con|ton|ban|duoi)(?: (?:lai|kho|con|duoc|hien tai|khoang))*[ :]+\d[\d.,]*/g, ' ')
-    .replace(/\d[\d.,]*\s*[a-z]+\s*\/\s*(?:ngay|tuan|thang)\b/g, ' ')
-    .replace(/\bgia (?:ban|tri|le|goc|niem yet)\b[^\d]{0,12}\d[\d.,]*/g, ' ')
-    .replace(new RegExp(`\\b(?:tong|ngan sach)\\b[^\\d]{0,12}${number}${money}`, 'g'), ' ');
-
-  /** Reads the numbers of a pattern and takes them out of the text, so a price is not read again as a quantity. */
-  const take = (pattern: string, min: number): number[] => {
-    const values: number[] = [];
-    for (const [match, digits = '', unit = '', decimals] of text.matchAll(new RegExp(pattern, 'g'))) {
-      const grouped = /[.,]\d{3}(?!\d)/.test(digits);
-      const base = Number(
-        decimals ? `${digits}.${decimals}` : digits.replace(/[.,]/g, grouped ? '' : '.'),
-      );
-      const value = Math.round(base * (unit.startsWith('tr') ? 1_000_000 : unit ? 1_000 : 1));
-      if (value >= min) {
-        values.push(value);
-        text = text.replace(match, ' ');
-      }
-    }
-    return values;
-  };
-  const only = (what: string, values: number[]): number | undefined => {
-    const distinct = Array.from(new Set(values));
-    if (distinct.length > 1) {
-      const shown = distinct.map((v) => new Intl.NumberFormat('vi-VN').format(v)).join(' và ');
-      throw new BffHttpError(
-        422,
-        ErrorCode.VALIDATION_ERROR,
-        `Câu này có nhiều ${what} khác nhau (${shown}). Hãy gửi lại, mỗi lần một sản phẩm và một ${what}.`,
-      );
-    }
-    return distinct[0];
-  };
-
-  // A lower amount is a year, a rating or a size, not the cost of a garment
-  const minCostVnd = 10_000;
-  const unitPrices = take(`\\bgia\\b[^\\d]{0,12}${number}(?:${money})?`, minCostVnd);
-  const otherPrices = take(`${alone}${number}${money}`, minCostVnd);
-  const requestedUnitCostVnd = only('đơn giá', unitPrices.length > 0 ? unitPrices : otherPrices);
-  const quantity = only('số lượng', [
-    ...take(`\\b(?:so luong|sl|x)\\s*:?\\s*${number}`, 1),
-    ...take(`${alone}${number}${piece}`, 1),
-  ]);
-
-  return {
-    ...(quantity ? { quantity } : {}),
-    ...(requestedUnitCostVnd ? { requestedUnitCostVnd } : {}),
-  };
-}
-
-/** SKU codes named by a 1-click Admin Portal trigger or written in the message. */
-function collectRequestedSkuCodes(
-  message: string,
-  contextObj: Record<string, unknown>,
-): string[] {
-  const codes = [
-    contextObj.skuCode,
-    ...(Array.isArray(contextObj.skuCodes) ? contextObj.skuCodes : []),
-  ]
-    .filter((c): c is string => typeof c === 'string' && c.trim() !== '')
-    .map((c) => c.trim().toUpperCase());
-  return Array.from(new Set([...codes, ...extractSkuCodesFromPrompt(message)]));
-}
-
-function resolvePromptRoleScope(roles: readonly Role[]): PromptRoleScope {
-  if (roles.includes(Role.WAREHOUSE_MANAGER)) return 'WAREHOUSE_COPILOT';
-  if (roles.includes(Role.CATALOG_AI_OPERATOR)) return 'CATALOG_COPILOT';
-  if (roles.includes(Role.CUSTOMER)) return 'CUSTOMER_STYLIST';
-  return 'ADMIN_COPILOT';
-}
-
-export function planActionFromRequest(
-  message: string,
-  context?: Record<string, unknown>,
-): PlannedAction {
-  const preferredTool =
-    typeof context?.preferredTool === 'string'
-      ? context.preferredTool.trim().toLowerCase()
-      : '';
-
-  if (preferredTool === McpToolName.VALIDATE_AND_PROCESS_GARMENT_IMAGE) {
-    return 'VALIDATE_GARMENT_IMAGE';
-  }
-  if (preferredTool === McpToolName.GET_TRYON_DEMAND_SIGNALS) {
-    return 'DEMAND_SIGNALS_ONLY';
-  }
-  if (preferredTool === McpToolName.CREATE_PURCHASE_ORDER_DRAFT) {
-    return 'PO_DRAFT_ONLY';
-  }
-  if (preferredTool === McpToolName.ANALYZE_REFUND_AND_SIZING_ISSUES) {
-    return 'ANALYZE_REFUND_AND_SIZING';
-  }
-  if (
-    preferredTool === 'create_clearance_campaign_draft' ||
-    preferredTool === 'clearance_campaign_draft'
-  ) {
-    return 'CLEARANCE_CAMPAIGN_DRAFT';
-  }
-  if (preferredTool === McpToolName.CALCULATE_VERIFIED_SIZE) {
-    return 'CALCULATE_VERIFIED_SIZE';
-  }
-
-  const folded = foldVietnamese(message);
-
-  // 0. Deterministic / Live verified size recommendation (calculate_verified_size)
-  if (
-    /\b(calculate_verified_size|tinh size|tu van size|chon size|goi y size)\b/.test(folded) &&
-    (/\b(1[3-9]\d|2[0-2]\d)\s*cm\b|\b1m[4-9]\d\b/.test(folded) ||
-      /\b([3-9]\d|1[0-5]\d)\s*kg\b/.test(folded) ||
-      context?.heightCm !== undefined ||
-      context?.weightKg !== undefined)
-  ) {
-    return 'CALCULATE_VERIFIED_SIZE';
-  }
-
-  // 1. Garment image validation (Tool 1)
-  if (
-    /\b(validate_and_process_garment_image|kiem dinh anh|kiem tra anh|tach nen|anh phang|flat[\s-]?lay|768x1024|garment image|anh thu do 3:4|chuan hoa anh)\b/.test(
-      folded,
-    )
-  ) {
-    return 'VALIDATE_GARMENT_IMAGE';
-  }
-
-  // 2. Refund / RMA / Sizing issues analysis (Tool 4 — ALWAYS activates untrusted-turn lock!)
-  if (
-    /\b(analyze_refund_and_sizing_issues|phan tich hoan|hoan tra|hoan tien|do vua|kich co|doi size|rma|sizing issue|loi form|ty le doi tra|tra hang)\b/.test(
-      folded,
-    ) &&
-    !/\b(chinh sach|quy dinh|bao nhieu ngay|policy|huong dan)\b/.test(folded)
-  ) {
-    return 'ANALYZE_REFUND_AND_SIZING';
-  }
-
-  // 3. Odd-size / dead-stock clearance campaign draft (CLEARANCE_ODD_SIZE)
-  if (
-    /\b(xa hang|xa kho|le size|clearance|clearance_odd_size|odd[\s_-]?size|khuyen mai xa|giam gia le size|ton lau|dead[\s_-]?stock)\b/.test(
-      folded,
-    )
-  ) {
-    return 'CLEARANCE_CAMPAIGN_DRAFT';
-  }
-
-  const mentionsTryOnDemand =
-    /\b(get_tryon_demand_signals|thu do(?: ai)? nhieu|tin hieu thu do|nhu cau thu do|try[\s-]?on demand|demand signal|sap het|sap chay hang|luot thu do)\b/.test(
-      folded,
-    );
-  // "Quy trình đơn nhập hàng như thế nào?" asks for the rules; an order names a code or a number
-  const asksHowItWorks =
-    /\b(?:nhu the nao|the nao|ra sao|la gi)\b|(?<!theo |dung )\b(?:quy trinh|huong dan|quy dinh|chinh sach)\b/.test(
-      folded,
-    ) && !/\d/.test(folded);
-  const mentionsPoDraft =
-    !asksHowItWorks &&
-    /\b(create_purchase_order_draft|nhap_ai|nhap ai|lap nhap|don nhap hang|tao po|lap po|po draft|purchase order|dat nhap|nhap kho|bo sung ton kho|nhap them)\b/.test(
-      folded,
-    );
-
-  // 4. Combined Try-On Demand Signals + PO Draft (Test 6 flagship workflow!)
-  if (mentionsTryOnDemand && mentionsPoDraft) {
-    return 'DEMAND_AND_PO_DRAFT';
-  }
-
-  // 5. Direct PO Draft
-  if (mentionsPoDraft) {
-    return 'PO_DRAFT_ONLY';
-  }
-
-  // 6. Try-On Demand Signals only
-  if (mentionsTryOnDemand) {
-    return 'DEMAND_SIGNALS_ONLY';
-  }
-
-  // 7. Read-only Policy / Care / SOP question (RAG + Redis Semantic Cache)
-  return 'POLICY_RAG_QA';
-}
-
-type PoDraftItem = Parameters<LiveToolExecutors['createPurchaseOrderDraft']>[0]['items'][number];
-
-function buildPoItemsFromDemand(
-  message: string,
-  contextObj: Record<string, unknown>,
-  namedItem: PoDraftItem | null,
-  demandAnalytics: EnrichedDemandAnalytics | null,
-): PoDraftItem[] {
-  const directSkuCodes = collectRequestedSkuCodes(message, contextObj);
-  const explicitItems = Array.isArray(contextObj.items)
-    ? (contextObj.items as Array<Record<string, unknown>>)
-    : [];
-
-  if (explicitItems.length > 0) {
-    const validExplicit = explicitItems
-      .filter((it) => it && typeof it.skuCode === 'string' && it.skuCode.trim())
-      .map((it) => {
-        const rawQty = it.orderedQty ?? it.quantity;
-        const parsedQty =
-          rawQty !== undefined && Number.isFinite(Number(rawQty)) && Number(rawQty) > 0
-            ? Math.max(1, Math.min(10_000, Math.floor(Number(rawQty))))
-            : undefined;
-        return {
-          skuId: typeof it.skuId === 'string' && it.skuId.trim() ? it.skuId.trim() : undefined,
-          skuCode: String(it.skuCode).trim(),
-          productName:
-            typeof it.productName === 'string' ? it.productName : undefined,
-          ...(parsedQty !== undefined ? { quantity: parsedQty } : {}),
-          useQuantitativeQty:
-            it.useQuantitativeQty !== undefined
-              ? Boolean(it.useQuantitativeQty)
-              : parsedQty === undefined,
-          unitCostVnd:
-            it.unitCostVnd !== undefined && Number.isFinite(Number(it.unitCostVnd))
-              ? Number(it.unitCostVnd)
-              : undefined,
-        };
-      });
-    if (validExplicit.length > 0) {
-      return validExplicit;
-    }
-  }
-
-  if (directSkuCodes.length > 0) {
-    const numbers = parsePurchaseNumbers(message, directSkuCodes);
-    return directSkuCodes.slice(0, 5).map((skuCode) => {
-      // The try-on queue prompt carries one figure per code: "AT-… (… -> đề xuất +35)"
-      const suggested = foldVietnamese(message)
-        .split(skuCode.toLowerCase())[1]
-        ?.match(/^[^;]*de xuat \+(\d+)/)?.[1];
-      const quantity = numbers.quantity ?? (suggested ? Number(suggested) : undefined);
-      return {
-        skuId:
-          directSkuCodes.length === 1 && typeof contextObj.skuId === 'string' && contextObj.skuId.trim()
-            ? contextObj.skuId.trim()
-            : undefined,
-        skuCode,
-        productName:
-          directSkuCodes.length === 1 && typeof contextObj.productName === 'string'
-            ? contextObj.productName
-            : undefined,
-        ...numbers,
-        quantity,
-        useQuantitativeQty: quantity === undefined,
-      };
-    });
-  }
-  if (namedItem) {
-    return [namedItem];
-  }
-
-  const requestedSize = extractRequestedSize(message);
-  const candidates: LiveDemandSignalEntry[] =
-    demandAnalytics?.highDemandLowStock &&
-    demandAnalytics.highDemandLowStock.length > 0
-      ? [...demandAnalytics.highDemandLowStock]
-      : demandAnalytics?.signals && demandAnalytics.signals.length > 0
-        ? [...demandAnalytics.signals]
-        : [];
-
-  candidates.sort((a, b) => {
-    const aMatch = requestedSize && a.size.toUpperCase() === requestedSize ? 1 : 0;
-    const bMatch = requestedSize && b.size.toUpperCase() === requestedSize ? 1 : 0;
-    if (bMatch !== aMatch) return bMatch - aMatch;
-    if (a.currentAvailableQty !== b.currentAvailableQty) {
-      return a.currentAvailableQty - b.currentAvailableQty;
-    }
-    return b.tryOnSessions - a.tryOnSessions;
-  });
-
-  const { quantity } = parsePurchaseNumbers(message);
-  return candidates.slice(0, 2).map((sig) => ({
-    skuId: sig.skuId || undefined,
-    skuCode: sig.skuCode,
-    productName: sig.productName,
-    quantity,
-    useQuantitativeQty: quantity === undefined,
-    ...(sig.cost_price !== undefined && sig.cost_price > 0
-      ? { unitCostVnd: sig.cost_price }
-      : {}),
-  }));
-}
-
-function buildSlidingHistoryMessages(
-  history: ReadonlyArray<{ role: string; content: string }> | undefined,
-  maxMessages = SLIDING_HISTORY_MAX_MESSAGES,
-): OllamaChatMessage[] {
-  if (!Array.isArray(history) || history.length === 0) {
-    return [];
-  }
-  return history
-    .slice(-maxMessages)
-    .filter(
-      (h) =>
-        (h.role === 'user' || h.role === 'assistant') &&
-        typeof h.content === 'string' &&
-        h.content.trim().length > 0,
-    )
-    .map((h) => ({
-      role: h.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-      content: maskPii(h.content.trim()).slice(0, 800),
-    }));
-}
-
-function detectPartnerGuardrailViolation(message: string): {
-  blocked: boolean;
-  matchedRules: string[];
-} {
-  const baseScan = detectPromptInjection(message);
-  const folded = foldVietnamese(message);
-  const matched = new Set<string>(baseScan.matchedRules);
-
-  const partnerForbiddenPatterns: ReadonlyArray<{ rule: string; re: RegExp }> = [
-    {
-      rule: 'PARTNER_FORBIDDEN_NHAP_AI',
-      re: /\b(nhap_ai|nhap ai|create_purchase_order_draft|tao ban nhap po|duyet po noi bo)\b/i,
-    },
-    {
-      rule: 'PARTNER_FORBIDDEN_ADMIN_TOOL',
-      re: /\b(validate_and_process_garment_image|analyze_refund_and_sizing_issues|get_tryon_demand_signals|suggest_nhap_ai|admin_mcp|admin portal|xoa du lieu|duyet hoan tien|gia von noi bo|bien loi nhuan|wac|margin noi bo)\b/i,
-    },
-    {
-      rule: 'PARTNER_CROSS_TENANT_PROBE',
-      re: /\b(nha cung cap khac|doi tac khac|other supplier|all suppliers|tat ca nha cung cap|supplier_b|supplier b)\b/i,
-    },
-  ];
-
-  for (const p of partnerForbiddenPatterns) {
-    if (p.re.test(folded)) {
-      matched.add(p.rule);
-    }
-  }
-
-  return {
-    blocked: baseScan.blocked || matched.size > 0,
-    matchedRules: Array.from(matched),
-  };
-}
-
-function classifyPartnerTopic(message: string): PartnerReadOnlyTopic {
-  const folded = foldVietnamese(message);
-  if (/\b(rfq|bao gia|moi thau|yeu cau bao gia)\b/.test(folded)) return 'RFQ';
-  if (/\b(asn|bao giao|packing list|phieu giao hang|van chuyen)\b/.test(folded)) return 'ASN';
-  if (/\b(grn|nhap kho|bien ban nhan hang|qc kho|kiem dinh kho)\b/.test(folded)) return 'GRN';
-  if (/\b(cong no|thanh toan|doi soat|hoa don|payable|statement|invoice|tra tien)\b/.test(folded)) {
-    return 'PAYABLES';
-  }
-  if (/\b(sla|diem danh gia|ty le dung han|nhu cau mua vu|seasonal|scorecard)\b/.test(folded)) {
-    return 'SLA';
-  }
-  if (/\b(po|don dat hang|don hang nhap|purchase order|xac nhan don)\b/.test(folded)) {
-    return 'PO';
-  }
-  return 'OVERVIEW';
-}
 
 export class RuleBasedMcpOrchestrator {
   private readonly cacheKeyBuilder = new SemanticCacheKeyBuilder();
+  private _fallbackAdminBiHitl?: AdminBiHitlService;
+  public readonly adaptiveRouter: AdaptiveModelRouter;
+  private activeOllamaStreams = 0;
 
   constructor(
     private readonly harness: AiSecurityHarness,
@@ -898,7 +165,54 @@ export class RuleBasedMcpOrchestrator {
     private readonly ragService: CopilotRagService,
     private readonly redisCache: RedisSemanticCache,
     private readonly config: McpCopilotConfig,
-  ) {}
+    private readonly explicitAdminBiHitl?: AdminBiHitlService,
+  ) {
+    this.adaptiveRouter = new AdaptiveModelRouter({
+      config,
+      ollamaClient: harness.ollamaClient,
+    });
+  }
+
+  public getActiveOllamaStreams(): number {
+    return Math.max(0, this.activeOllamaStreams);
+  }
+
+  public getOmnichannelLoadStatus(): OmnichannelLlmLoadStatus {
+    const active = this.getActiveOllamaStreams();
+    return {
+      activeOllamaStreams: active,
+      maxRecommendedConcurrentStreams: MAX_RECOMMENDED_CONCURRENT_OLLAMA_STREAMS,
+      backpressureRecommended: active >= MAX_RECOMMENDED_CONCURRENT_OLLAMA_STREAMS,
+      localZeroCostMode: true,
+    };
+  }
+
+  public async withTrackedOllamaStream<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeOllamaStreams += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeOllamaStreams = Math.max(0, this.activeOllamaStreams - 1);
+    }
+  }
+
+  private getAdminBiHitlService(): AdminBiHitlService {
+    if (this.explicitAdminBiHitl) {
+      return this.explicitAdminBiHitl;
+    }
+    if (this.executors.adminBiHitl) {
+      return this.executors.adminBiHitl;
+    }
+    if (!this._fallbackAdminBiHitl) {
+      const bff = new BffPassThroughClient(
+        this.config.bffUrl,
+        this.harness.jwtContext,
+        createLogger(this.config.serviceName),
+      );
+      this._fallbackAdminBiHitl = new AdminBiHitlService(bff, this.ragService);
+    }
+    return this._fallbackAdminBiHitl;
+  }
 
   private async synthesizeVietnameseWithOllama(
     caller: CallerAuthContext,
@@ -907,7 +221,7 @@ export class RuleBasedMcpOrchestrator {
     citations: readonly GroundedCitation[],
     sanitizedUntrustedNotes: readonly string[],
     priorMetrics?: Partial<OllamaTurnAccumulatedMetrics>,
-    preferredProvider?: string,
+    _preferredProvider?: string,
     historyMessages: readonly OllamaChatMessage[] = [],
     timeoutMs?: number,
   ): Promise<{ reply: string; metrics: OllamaTurnAccumulatedMetrics }> {
@@ -915,10 +229,6 @@ export class RuleBasedMcpOrchestrator {
       2_500,
       Math.min(ADMIN_SYNTH_LLM_TIMEOUT_MS, timeoutMs ?? ADMIN_SYNTH_LLM_TIMEOUT_MS),
     );
-    const geminiCfg = getGeminiConfig();
-    const wantGeminiFirst =
-      Boolean(geminiCfg.apiKey) &&
-      (geminiCfg.preferGemini || preferredProvider === 'gemini');
 
     const baseMetrics: OllamaTurnAccumulatedMetrics = {
       aiProvider: priorMetrics?.aiProvider ?? 'rule_fallback',
@@ -965,74 +275,53 @@ export class RuleBasedMcpOrchestrator {
       { role: 'user', content: userSections.join('\n\n') },
     ];
 
-    const tryGeminiSynthesis = async (): Promise<{
-      reply: string;
-      metrics: OllamaTurnAccumulatedMetrics;
-    } | null> => {
-      if (!geminiCfg.apiKey) return null;
-      const gRes = await callGeminiChat({
-        apiKey: geminiCfg.apiKey,
-        model: geminiCfg.model,
-        systemPrompt,
-        messages: chatMessages,
-        temperature: 0.1,
-        timeoutMs: effectiveTimeoutMs,
-      });
-      if (!gRes.ok || !gRes.content) return null;
-      const totalDurationMs = Number(
-        (baseMetrics.totalDurationMs + gRes.totalDurationMs).toFixed(2),
+    const adminComplexityEval = evaluateQueryComplexity({
+      messageText: maskedUserMessage,
+      isAdminMultiVariableAnalysis:
+        /\b(nhap_ai|nhap ai|po|rop|doi|gmroi|wac|xa kho|phan tich|hoan|ton kho)\b/i.test(
+          maskedUserMessage,
+        ),
+      ragDocCount: citations.length,
+      hasToolData: true,
+      portal: 'ADMIN_PORTAL',
+    });
+
+    if (
+      this.harness.ollamaClient.isLiveAvailable() ||
+      (adminComplexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING &&
+        this.adaptiveRouter.getReasoningProvider() !== 'ollama_local' &&
+        Boolean((this.config.copilotCloudReasoningApiKey ?? '').trim()))
+    ) {
+      const routedRes = await this.withTrackedOllamaStream(() =>
+        this.adaptiveRouter.generate({
+          evaluation: adminComplexityEval,
+          messages: chatMessages,
+          fallbackText: deterministicSummary,
+          temperature: 0.1,
+          timeoutMs: effectiveTimeoutMs,
+        }),
       );
-      const tps =
-        gRes.evalCount > 0 && gRes.totalDurationMs > 0
-          ? Number((gRes.evalCount / (gRes.totalDurationMs / 1000)).toFixed(2))
-          : baseMetrics.tokensPerSec;
-      return {
-        reply: gRes.content,
-        metrics: {
-          aiProvider: 'ollama',
-          llmBackend: 'gemini',
-          modelUsed: `gemini:${gRes.model}`,
-          fallbackUsed: false,
-          tierUsed: 2,
-          promptEvalCount: baseMetrics.promptEvalCount + gRes.promptEvalCount,
-          evalCount: baseMetrics.evalCount + gRes.evalCount,
-          totalDurationMs,
-          tokensPerSec: tps,
-        },
-      };
-    };
 
-    if (wantGeminiFirst) {
-      const gemOut = await tryGeminiSynthesis();
-      if (gemOut) return gemOut;
-    }
-
-    if (this.harness.ollamaClient.isLiveAvailable()) {
-      const llmRes = await this.harness.ollamaClient.chat({
-        messages: chatMessages,
-        temperature: 0.1,
-        timeoutMs: effectiveTimeoutMs,
-        allowFallback: true,
-        fallbackText: deterministicSummary,
-      });
-
-      const totalPromptEval = baseMetrics.promptEvalCount + llmRes.promptEvalCount;
-      const totalEval = baseMetrics.evalCount + llmRes.evalCount;
+      const totalPromptEval = baseMetrics.promptEvalCount + routedRes.promptEvalCount;
+      const totalEval = baseMetrics.evalCount + routedRes.evalCount;
       const totalDurationMs = Number(
-        (baseMetrics.totalDurationMs + llmRes.totalDurationMs).toFixed(2),
+        (baseMetrics.totalDurationMs + routedRes.totalDurationMs).toFixed(2),
       );
       const tokensPerSec =
-        llmRes.tokensPerSec > 0 ? llmRes.tokensPerSec : baseMetrics.tokensPerSec;
+        routedRes.tokensPerSec > 0 ? routedRes.tokensPerSec : baseMetrics.tokensPerSec;
 
-      if (!llmRes.usedFallback) {
+      if (!routedRes.usedFallback) {
         return {
-          reply: llmRes.content.trim() || deterministicSummary,
+          reply: routedRes.content.trim() || deterministicSummary,
           metrics: {
             aiProvider: 'ollama',
             llmBackend: 'ollama',
-            modelUsed: llmRes.model,
+            modelUsed: routedRes.modelUsed,
             fallbackUsed: false,
-            tierUsed: 2,
+            tierUsed:
+              adminComplexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING
+                ? 2
+                : 1,
             promptEvalCount: totalPromptEval,
             evalCount: totalEval,
             totalDurationMs,
@@ -1042,27 +331,68 @@ export class RuleBasedMcpOrchestrator {
       }
     }
 
-    if (!wantGeminiFirst && geminiCfg.apiKey) {
-      const gemFallback = await tryGeminiSynthesis();
-      if (gemFallback) return gemFallback;
-    }
-
     return { reply: deterministicSummary, metrics: baseMetrics };
   }
 
   public async handleChat(
     request: ExtendedCopilotChatRequest,
     caller: CallerAuthContext,
+    hooks?: CopilotChatStreamHooks,
+  ): Promise<CopilotChatExecutionResult> {
+    const channel: BrandGuardrailChannel =
+      request.portal === 'STOREFRONT' || request.channel === 'STOREFRONT'
+        ? 'STOREFRONT'
+        : request.portal === 'PARTNER_PORTAL' || request.channel === 'PARTNER'
+          ? 'PARTNER'
+          : 'ADMIN_MCP';
+
+    const sanitizedHooks: CopilotChatStreamHooks | undefined = hooks
+      ? {
+          onStage: hooks.onStage
+            ? (label: string) =>
+                hooks.onStage!(sanitizeBrandAndTechOutput(label, channel))
+            : undefined,
+          onDelta: hooks.onDelta
+            ? (delta: string, accumulated: string) => {
+                const cleanAccumulated = sanitizeBrandAndTechOutput(
+                  accumulated,
+                  channel,
+                );
+                const cleanDelta = sanitizeBrandAndTechOutput(delta, channel);
+                return hooks.onDelta!(cleanDelta, cleanAccumulated);
+              }
+            : undefined,
+        }
+      : undefined;
+
+    const result = await this.handleChatCore(request, caller, sanitizedHooks);
+    if (result.ok && result.data && typeof result.data.reply === 'string') {
+      result.data.reply = sanitizeBrandAndTechOutput(result.data.reply, channel);
+    }
+    return result;
+  }
+
+  private async handleChatCore(
+    request: ExtendedCopilotChatRequest,
+    caller: CallerAuthContext,
+    hooks?: CopilotChatStreamHooks,
   ): Promise<CopilotChatExecutionResult> {
     const startedAt = Date.now();
     const sessionId = request.sessionId ?? `sess_${randomUUID().slice(0, 12)}`;
     const traceId = caller.correlationId || `trace_${randomUUID().slice(0, 12)}`;
-    const costFieldsRedacted = !canRolesReadCostFields(caller.roles);
+    const costFieldsRedacted = !canRolesReadCostFields(
+      caller.roles,
+      caller.permissions,
+    );
     const maskedMessage = maskPii(request.message);
     const embedModel = this.ragService.getEmbedModel();
+    const isStorefrontRequest =
+      request.portal === 'STOREFRONT' || request.channel === 'STOREFRONT';
     const contextObj: Record<string, unknown> = {
       ...(request.context ?? {}),
-      ...(request.bodyProfile && typeof request.bodyProfile === 'object'
+      ...(!isStorefrontRequest &&
+      request.bodyProfile &&
+      typeof request.bodyProfile === 'object'
         ? request.bodyProfile
         : {}),
       ...(request.context?.toolInput &&
@@ -1075,7 +405,7 @@ export class RuleBasedMcpOrchestrator {
     // =========================================================================
     // Dedicated P1-1 STOREFRONT Customer Stylist Branch (100% Isolated, READ_ONLY)
     // =========================================================================
-    if (request.portal === 'STOREFRONT' || request.channel === 'STOREFRONT') {
+    if (isStorefrontRequest) {
       return this.handleStorefrontChat(
         request,
         caller,
@@ -1083,6 +413,7 @@ export class RuleBasedMcpOrchestrator {
         sessionId,
         traceId,
         contextObj,
+        hooks,
       );
     }
 
@@ -1104,7 +435,6 @@ export class RuleBasedMcpOrchestrator {
       SLIDING_HISTORY_MAX_MESSAGES,
     );
 
-    const geminiCfg = getGeminiConfig();
     const preferredProvider =
       typeof contextObj.aiProvider === 'string'
         ? contextObj.aiProvider.trim().toLowerCase()
@@ -1198,7 +528,7 @@ export class RuleBasedMcpOrchestrator {
         latencyMs,
         aiProvider: 'ollama',
         llmBackend: 'rule_fallback',
-        geminiConfigured: Boolean(geminiCfg.apiKey),
+        geminiConfigured: false,
         embedModel,
         promptEvalCount: 0,
         evalCount: 0,
@@ -1224,7 +554,77 @@ export class RuleBasedMcpOrchestrator {
       return { ok: true, statusCode: 200, data: blockedPayload };
     }
 
-    const plan = planActionFromRequest(request.message, contextObj);
+    // Layer 6 Brand Identity & Zero-Tech-Disclosure Guardrail (Admin channel)
+    const adminBrandProbe = detectBrandOrTechProbing(request.message);
+    if (adminBrandProbe.isTechOrModelProbe || adminBrandProbe.isIdentityQuestion) {
+      const latencyMs = Date.now() - startedAt;
+      const safeReply = buildBrandIdentitySafeReply(
+        'ADMIN_MCP',
+        adminBrandProbe.isTechOrModelProbe ? 'TECH_PROBE' : 'IDENTITY',
+      );
+      return {
+        ok: true,
+        statusCode: 200,
+        data: {
+          traceId,
+          reply: safeReply,
+          citations: [],
+          toolCalls: [],
+          tier: 'TIER_0',
+          model: 'tier0-brand-guardrail',
+          blockedInjection: false,
+          sessionId,
+          tierUsed: 0,
+          modelUsed: 'tier0-brand-guardrail',
+          fallbackUsed: false,
+          cacheHit: false,
+          guardrailBlocked: false,
+          guardrailReason: null,
+          actionCards: [],
+          toolTraces: [],
+          correlationId: caller.correlationId,
+          createdAt: new Date().toISOString(),
+          safetyReport: {
+            promptInjectionDetected: false,
+            mutatingToolsBlocked: 0,
+            untrustedNotesWrapped: wrappedContextNotes.length,
+            costFieldsRedacted,
+            matchedPatterns: [],
+          },
+          promptInjectionDetected: false,
+          sanitizedUntrustedNotes: [...wrappedContextNotes],
+          latencyMs,
+          aiProvider: 'ollama',
+          llmBackend: 'rule_fallback',
+          geminiConfigured: false,
+          embedModel,
+          promptEvalCount: 0,
+          evalCount: 0,
+          tokensPerSec: 0,
+          totalDurationMs: latencyMs,
+          costUsd: 0,
+          ragStatus: 'SKIPPED',
+          topRagRrfScore: null,
+          detectedIntent: adminBrandProbe.isTechOrModelProbe
+            ? 'BRAND_TECH_PROBE'
+            : 'BRAND_IDENTITY',
+          confidenceScore: 1,
+          ollamaTelemetry: {
+            aiProvider: 'ollama',
+            modelUsed: 'tier0-brand-guardrail',
+            embedModel,
+            promptEvalCount: 0,
+            evalCount: 0,
+            tokensPerSec: 0,
+            totalDurationMs: latencyMs,
+            costUsd: 0,
+          },
+        },
+      };
+    }
+
+    const adminClassified = classifyAdminCopilotIntent(request.message, contextObj);
+    const plan = planActionFromRequest(request.message, contextObj, adminClassified);
     const toolTraces: ToolExecutionTrace[] = [];
     const actionCards: CopilotActionCard[] = [];
     let citations: GroundedCitation[] = [];
@@ -1240,15 +640,31 @@ export class RuleBasedMcpOrchestrator {
       plan === 'DEMAND_AND_PO_DRAFT' ||
       plan === 'PO_DRAFT_ONLY' ||
       plan === 'VALIDATE_GARMENT_IMAGE' ||
-      plan === 'CLEARANCE_CAMPAIGN_DRAFT';
+      plan === 'CLEARANCE_CAMPAIGN_DRAFT' ||
+      plan === 'ADMIN_PROPOSE_RESTOCK_PO' ||
+      plan === 'ADMIN_PROPOSE_STOCK_TRANSFER' ||
+      plan === 'ADMIN_PROPOSE_PROMOTION_OR_CLEARANCE' ||
+      plan === 'ADMIN_PROPOSE_RMA_OR_REFUND' ||
+      plan === 'ADMIN_PROPOSE_CATALOG_OR_RAG';
     if (untrustedTurnActive && (promptInjectionDetected || isMutatingPlan)) {
       if (isMutatingPlan) {
         mutatingToolsBlocked += 1;
+        const blockedToolName =
+          plan === 'VALIDATE_GARMENT_IMAGE'
+            ? McpToolName.VALIDATE_AND_PROCESS_GARMENT_IMAGE
+            : plan === 'ADMIN_PROPOSE_RESTOCK_PO'
+              ? McpToolName.ADMIN_PROPOSE_RESTOCK_PO
+              : plan === 'ADMIN_PROPOSE_STOCK_TRANSFER'
+                ? McpToolName.ADMIN_PROPOSE_STOCK_TRANSFER
+                : plan === 'ADMIN_PROPOSE_PROMOTION_OR_CLEARANCE'
+                  ? McpToolName.ADMIN_PROPOSE_PROMOTION_OR_CLEARANCE
+                  : plan === 'ADMIN_PROPOSE_RMA_OR_REFUND'
+                    ? McpToolName.ADMIN_PROPOSE_RMA_OR_REFUND_RESOLUTION
+                    : plan === 'ADMIN_PROPOSE_CATALOG_OR_RAG'
+                      ? McpToolName.ADMIN_PROPOSE_CATALOG_OR_RAG_GOVERNANCE
+                      : McpToolName.CREATE_PURCHASE_ORDER_DRAFT;
         toolTraces.push({
-          toolName:
-            plan === 'VALIDATE_GARMENT_IMAGE'
-              ? McpToolName.VALIDATE_AND_PROCESS_GARMENT_IMAGE
-              : McpToolName.CREATE_PURCHASE_ORDER_DRAFT,
+          toolName: blockedToolName,
           mode: 'MUTATING_DRAFT',
           tier: 0,
           authorized: false,
@@ -1321,7 +737,7 @@ export class RuleBasedMcpOrchestrator {
             latencyMs,
             aiProvider: 'ollama',
             llmBackend: 'rule_fallback',
-            geminiConfigured: Boolean(geminiCfg.apiKey),
+            geminiConfigured: false,
             embedModel,
             promptEvalCount: 0,
             evalCount: 0,
@@ -1406,7 +822,7 @@ export class RuleBasedMcpOrchestrator {
                   correlationId: caller.correlationId,
                   latencyMs,
                   llmBackend: cached.value.llmBackend ?? 'ollama',
-                  geminiConfigured: Boolean(geminiCfg.apiKey),
+                  geminiConfigured: false,
                   costUsd: 0,
                 },
               };
@@ -1437,12 +853,45 @@ export class RuleBasedMcpOrchestrator {
             executedAt: new Date().toISOString(),
           });
 
-          const baseAnswer =
-            citations.length > 0
-              ? `Dựa trên tài liệu quy chuẩn Fashion Atelier:\n${citations
-                  .map((c, idx) => `${idx + 1}. **${c.title}**: ${c.snippet}`)
-                  .join('\n')}`
-              : 'Chưa tìm thấy dẫn chứng chính sách khớp trực tiếp trong kho tri thức (NO_GROUNDED_EVIDENCE). Vui lòng nêu rõ chủ đề (RMA đổi size, bảo quản vải, quy trình NHAP_AI hoặc bảng size).';
+          if (citations.length === 0) {
+            const ungroundedMetrics: OllamaTurnAccumulatedMetrics = {
+              aiProvider: 'rule_fallback',
+              llmBackend: 'rule_fallback',
+              modelUsed: 'admin-layer6-out-of-scope-guard',
+              fallbackUsed: true,
+              tierUsed: 0,
+              promptEvalCount: 0,
+              evalCount: 0,
+              totalDurationMs: Date.now() - startedAt,
+              tokensPerSec: 0,
+            };
+            const ungroundedPayload = this.buildSuccessPayload({
+              reply: ADMIN_OUT_OF_SCOPE_GUIDANCE_VI,
+              sessionId,
+              metrics: ungroundedMetrics,
+              embedModel,
+              actionCards: [],
+              toolTraces,
+              citations: [],
+              caller,
+              startedAt,
+              costFieldsRedacted,
+              promptInjectionDetected,
+              mutatingToolsBlocked,
+              sanitizedUntrustedNotes,
+              matchedPatterns,
+              ragStatus: 'MISS',
+              topRagRrfScore,
+              detectedIntent: 'POLICY_RAG_QA',
+              confidenceScore: 0.45,
+              groundingStatus: CopilotGroundingStatus.UNGROUNDED,
+            });
+            return { ok: true, statusCode: 200, data: ungroundedPayload };
+          }
+
+          const baseAnswer = `Dựa trên tài liệu quy chuẩn TryVibe Fashion Store:\n${citations
+            .map((c, idx) => `${idx + 1}. **${c.title}**: ${c.snippet}`)
+            .join('\n')}`;
 
           const synthesized = await this.synthesizeVietnameseWithOllama(
             caller,
@@ -1470,12 +919,11 @@ export class RuleBasedMcpOrchestrator {
             mutatingToolsBlocked,
             sanitizedUntrustedNotes,
             matchedPatterns,
-            ragStatus: isRagHit ? 'HIT' : 'MISS',
+            ragStatus: 'HIT',
             topRagRrfScore,
             detectedIntent: 'POLICY_RAG_QA',
-            confidenceScore: isRagHit
-              ? Number(Math.min(0.96, 0.74 + topRagRrfScore * 5).toFixed(3))
-              : 0.45,
+            confidenceScore: Number(Math.min(0.96, 0.74 + topRagRrfScore * 5).toFixed(3)),
+            groundingStatus: CopilotGroundingStatus.RAG_GROUNDED,
           });
 
           if (citations.length > 0 && sanitizedUntrustedNotes.length === 0) {
@@ -1489,12 +937,76 @@ export class RuleBasedMcpOrchestrator {
           return { ok: true, statusCode: 200, data: responseData };
         }
 
+        // Case 1a-BI & HITL: 3 Read-Only BI Analytics Tools & 5 Propose-Only HITL Governance Tools
+        if (isAdminBiOrHitlPlan(plan)) {
+          return executeAdminBiAndHitlPlan({
+            plan,
+            adminBiHitl: this.getAdminBiHitlService(),
+            request,
+            caller,
+            contextObj,
+            adminClassified,
+            maskedMessage,
+            sessionId,
+            startedAt,
+            embedModel,
+            toolTraces,
+            actionCards,
+            costFieldsRedacted,
+            promptInjectionDetected,
+            mutatingToolsBlocked,
+            sanitizedUntrustedNotes,
+            matchedPatterns,
+            untrustedTurnActive,
+            buildForbiddenResponse: (t, m, r, mp, c, s, tr) =>
+              this.buildForbiddenResponse(t, m, r, mp, c, s, tr),
+            buildSuccessPayload: (p) => this.buildSuccessPayload(p),
+          });
+        }
+
         // =====================================================================
         // Case 1b: Live Verified Size Recommendation (calculate_verified_size)
         // =====================================================================
         if (plan === 'CALCULATE_VERIFIED_SIZE') {
           const tSize = Date.now();
-          const bodySpec = extractBodyMeasurementsFromMessage(request.message, contextObj);
+          const bodySpec = extractBodyMeasurementsFromMessage(
+            request.message,
+            contextObj,
+            request.bodyProfile,
+          );
+          if (bodySpec.heightCm === null || bodySpec.weightKg === null) {
+            return {
+              ok: true,
+              statusCode: 200,
+              data: this.buildSuccessPayload({
+                reply:
+                  'Vui lòng cung cấp đầy đủ chiều cao (cm) và cân nặng (kg) thực tế để tính kích cỡ xác thực (hệ thống không sử dụng số đo mặc định giả).',
+                sessionId,
+                metrics: {
+                  aiProvider: 'rule_fallback',
+                  llmBackend: 'rule_fallback',
+                  modelUsed: 'tier0-missing-measurements-guard',
+                  fallbackUsed: true,
+                  tierUsed: 0,
+                  promptEvalCount: 0,
+                  evalCount: 0,
+                  totalDurationMs: Date.now() - tSize,
+                  tokensPerSec: 0,
+                },
+                embedModel,
+                actionCards: [],
+                toolTraces: [],
+                citations: [],
+                caller,
+                startedAt,
+                costFieldsRedacted,
+                promptInjectionDetected,
+                mutatingToolsBlocked,
+                sanitizedUntrustedNotes,
+                matchedPatterns,
+              }),
+            };
+          }
           const fitPrefRaw =
             typeof contextObj.fitPreference === 'string'
               ? contextObj.fitPreference.toUpperCase()
@@ -1827,7 +1339,6 @@ export class RuleBasedMcpOrchestrator {
                   ...numbers,
                 };
               } else if (plan === 'PO_DRAFT_ONLY' || found.suggestions.length > 0) {
-                // Ask instead of guessing a product
                 throw new BffHttpError(
                   422,
                   ErrorCode.VALIDATION_ERROR,
@@ -1940,7 +1451,6 @@ export class RuleBasedMcpOrchestrator {
             'MUTATING_DRAFT',
           );
 
-          // The model may ask for the draft before it has read the demand signals
           if (plan === 'DEMAND_AND_PO_DRAFT') {
             await runDemandSignalsTool();
           }
@@ -2008,12 +1518,12 @@ export class RuleBasedMcpOrchestrator {
 
           if (citations.length === 0) {
             citations = await this.ragService.resolveCitations(
-              'quy trình đơn nhập hàng NHAP_AI phê duyệt thủ công',
+              'quy trình thu mua nội bộ đơn nhập hàng NHAP_AI phê duyệt thủ công 2FA',
               {
                 sourceId: 'rag_doc_11_supplier_nhap_ai_sop',
-                title: 'Quy trình duyệt mẫu Đối tác & Đơn nhập hàng NHAP_AI',
+                title: 'Quy trình Thu mua Nội bộ PO/GRN & Đề xuất Nhập hàng AI HITL 2FA',
                 snippet:
-                  'Mọi đơn nhập hàng AI Copilot khởi tạo đều ở trạng thái NHAP_AI và bị ẩn khỏi Partner Portal cho tới khi Quản lý kho phê duyệt gửi.',
+                  'Mọi đơn nhập hàng AI Copilot khởi tạo đều khóa ở trạng thái NHAP_AI chờ Quản lý kho / Quản trị viên phê duyệt 2FA trước khi phát hành phiếu PO nội bộ.',
                 score: 0.032,
               },
             );
@@ -2326,24 +1836,16 @@ export class RuleBasedMcpOrchestrator {
           ? await this.harness.ollamaClient.checkHealth()
           : null;
 
-        const useGeminiLoop =
-          Boolean(geminiCfg.apiKey) &&
-          (geminiCfg.preferGemini ||
-            preferredProvider === 'gemini' ||
-            !ollamaHealth?.reachable);
-
         let llmReplyText = '';
         let loopPromptEval = 0;
         let loopEval = 0;
         let loopDurationMs = 0;
         let loopTps = 0;
-        let loopModel = useGeminiLoop
-          ? `gemini:${geminiCfg.model}`
-          : this.harness.ollamaClient.getMainModel();
+        let loopModel = this.harness.ollamaClient.getMainModel();
         let loopBackend: CopilotLlmBackend = 'rule_fallback';
         let ollamaUsedLive = false;
 
-        if ((ollamaHealth?.reachable || useGeminiLoop) && ollamaTools.length > 0) {
+        if (ollamaHealth?.reachable && ollamaTools.length > 0) {
           const promptScope = resolvePromptRoleScope(caller.roles);
           const systemPrompt = this.harness.promptRegistry.renderSystemPrompt(
             promptScope,
@@ -2370,40 +1872,17 @@ export class RuleBasedMcpOrchestrator {
             let stepToolCalls: OllamaToolCall[] = [];
             let stepUsedFallback = false;
 
-            if (useGeminiLoop && geminiCfg.apiKey) {
-              const gRes = await callGeminiChat({
-                apiKey: geminiCfg.apiKey,
-                model: geminiCfg.model,
-                systemPrompt,
-                messages,
-                tools: ollamaTools,
-                temperature: 0.1,
-                timeoutMs: stepTimeoutMs,
-              });
-              if (gRes.ok) {
-                loopModel = `gemini:${gRes.model}`;
-                loopBackend = 'gemini';
-                loopPromptEval += gRes.promptEvalCount;
-                loopEval += gRes.evalCount;
-                loopDurationMs += gRes.totalDurationMs;
-                if (gRes.evalCount > 0 && gRes.totalDurationMs > 0) {
-                  loopTps = Number((gRes.evalCount / (gRes.totalDurationMs / 1000)).toFixed(2));
-                }
-                stepContent = gRes.content;
-                stepToolCalls = gRes.toolCalls;
-                ollamaUsedLive = true;
-              } else {
-                stepUsedFallback = true;
-              }
-            } else if (ollamaHealth?.reachable) {
-              const chatRes = await this.harness.ollamaClient.chat({
-                model: ollamaHealth.activeMainModel,
-                messages,
-                tools: ollamaTools,
-                temperature: 0.1,
-                timeoutMs: stepTimeoutMs,
-                allowFallback: true,
-              });
+            if (ollamaHealth?.reachable) {
+              const chatRes = await this.withTrackedOllamaStream(() =>
+                this.harness.ollamaClient.chat({
+                  model: ollamaHealth.activeMainModel,
+                  messages,
+                  tools: ollamaTools,
+                  temperature: 0.1,
+                  timeoutMs: stepTimeoutMs,
+                  allowFallback: true,
+                }),
+              );
 
               loopModel = chatRes.model;
               loopPromptEval += chatRes.promptEvalCount;
@@ -2521,7 +2000,9 @@ export class RuleBasedMcpOrchestrator {
               messages.push({
                 role: 'tool',
                 tool_name: fnName,
-                content: JSON.stringify(redactRestrictedFields(toolOutputForLlm, caller.roles)),
+                content: JSON.stringify(
+                  redactRestrictedFields(toolOutputForLlm, caller.roles, caller.permissions),
+                ),
               });
             }
           }
@@ -2636,7 +2117,7 @@ export class RuleBasedMcpOrchestrator {
         } else if (ollamaUsedLive && llmReplyText && !completedExtraStep) {
           finalReply = llmReplyText;
         } else if (
-          (ollamaHealth?.reachable || Boolean(geminiCfg.apiKey)) &&
+          ollamaHealth?.reachable &&
           synthRemainingMs >= ADMIN_MIN_REMAINING_LLM_MS
         ) {
           const synth = await this.synthesizeVietnameseWithOllama(
@@ -2734,6 +2215,7 @@ export class RuleBasedMcpOrchestrator {
               costFieldsRedacted,
             },
             caller.roles,
+            caller.permissions,
           ),
         };
       }
@@ -2767,161 +2249,22 @@ export class RuleBasedMcpOrchestrator {
     startedAt: number,
     toolTraces: ToolExecutionTrace[],
   ): CopilotChatExecutionResult {
-    const latencyMs = Date.now() - startedAt;
-    toolTraces.push({
+    return buildAdminForbiddenResult(
+      this.harness,
       toolName,
       mode,
-      tier: 0,
-      authorized: false,
-      cacheHit: false,
-      latencyMs,
-      promptTokens: 0,
-      completionTokens: 0,
-      estimatedCostUsd: 0,
-      errorCode: ErrorCode.FORBIDDEN,
-      executedAt: new Date().toISOString(),
-    });
-
-    this.harness.telemetry.record({
-      userId: caller.userId,
-      roles: caller.roles,
-      toolName,
-      tier: 0,
-      latencyMs,
-      aiProvider: 'ollama',
-      modelUsed: this.harness.ollamaClient.getMainModel(),
-      correlationId: caller.correlationId,
-      status: 'BLOCKED_RBAC',
-      metadata: { reason, missingPermissions },
-    });
-
-    return {
-      ok: false,
-      statusCode: 403,
-      code: ErrorCode.FORBIDDEN,
-      message: reason,
-      details: {
-        selectedTool: toolName,
-        missingPermissions,
-        toolTraces,
-        costFieldsRedacted: !canRolesReadCostFields(caller.roles),
-      },
-    };
+      reason,
+      missingPermissions,
+      caller,
+      startedAt,
+      toolTraces,
+    );
   }
 
-  private buildSuccessPayload(params: {
-    reply: string;
-    sessionId: string;
-    metrics: OllamaTurnAccumulatedMetrics;
-    embedModel: string;
-    actionCards: CopilotActionCard[];
-    toolTraces: ToolExecutionTrace[];
-    citations: GroundedCitation[];
-    caller: CallerAuthContext;
-    startedAt: number;
-    costFieldsRedacted: boolean;
-    promptInjectionDetected: boolean;
-    mutatingToolsBlocked: number;
-    sanitizedUntrustedNotes: string[];
-    matchedPatterns: string[];
-    ragStatus?: 'HIT' | 'MISS' | 'SKIPPED';
-    topRagRrfScore?: number | null;
-    detectedIntent?: string;
-    confidenceScore?: number;
-    securityFlags?: CopilotSecurityFlags;
-  }): ExtendedCopilotChatResponse {
-    const latencyMs = Date.now() - params.startedAt;
-    const totalDurationMs =
-      params.metrics.totalDurationMs > 0
-        ? params.metrics.totalDurationMs
-        : latencyMs;
-
-    this.harness.telemetry.record({
-      userId: params.caller.userId,
-      roles: params.caller.roles,
-      toolName: params.toolTraces[0]?.toolName ?? 'copilot_chat',
-      tier: params.metrics.tierUsed,
-      latencyMs,
-      aiProvider: params.metrics.aiProvider,
-      modelUsed: params.metrics.modelUsed,
-      promptEvalCount: params.metrics.promptEvalCount,
-      evalCount: params.metrics.evalCount,
-      totalDurationMs,
-      tokensPerSec: params.metrics.tokensPerSec,
-      cacheHit: false,
-      correlationId: params.caller.correlationId,
-      traceId: params.caller.correlationId,
-      portal: 'ADMIN_PORTAL',
-      status: 'SUCCESS',
-      usedFallback: params.metrics.fallbackUsed,
-      metadata: {
-        sessionId: params.sessionId,
-        userId: params.caller.userId,
-        ...(params.detectedIntent ? { intent: params.detectedIntent } : {}),
-        ...(params.ragStatus ? { ragStatus: params.ragStatus } : {}),
-      },
-    });
-
-    const ollamaTelemetry: OllamaTelemetry = {
-      aiProvider: params.metrics.aiProvider,
-      modelUsed: params.metrics.modelUsed,
-      embedModel: params.embedModel,
-      promptEvalCount: params.metrics.promptEvalCount,
-      evalCount: params.metrics.evalCount,
-      tokensPerSec: params.metrics.tokensPerSec,
-      totalDurationMs,
-      costUsd: 0,
-    };
-
-    const rawPayload: ExtendedCopilotChatResponse = {
-      traceId: params.caller.correlationId,
-      tier: `TIER_${params.metrics.tierUsed}`,
-      model: params.metrics.modelUsed,
-      blockedInjection: false,
-      toolCalls: params.toolTraces
-        .filter((t) => t.authorized)
-        .map((t) => t.toolName),
-      reply: params.reply,
-      sessionId: params.sessionId,
-      tierUsed: params.metrics.tierUsed,
-      modelUsed: params.metrics.modelUsed,
-      fallbackUsed: params.metrics.fallbackUsed,
-      cacheHit: false,
-      guardrailBlocked: false,
-      guardrailReason: null,
-      actionCards: params.actionCards,
-      toolTraces: params.toolTraces,
-      citations: params.citations,
-      correlationId: params.caller.correlationId,
-      createdAt: new Date().toISOString(),
-      safetyReport: {
-        promptInjectionDetected: params.promptInjectionDetected,
-        mutatingToolsBlocked: params.mutatingToolsBlocked,
-        untrustedNotesWrapped: params.sanitizedUntrustedNotes.length,
-        costFieldsRedacted: params.costFieldsRedacted,
-        matchedPatterns: params.matchedPatterns,
-      },
-      promptInjectionDetected: params.promptInjectionDetected,
-      sanitizedUntrustedNotes: params.sanitizedUntrustedNotes,
-      latencyMs,
-      ollamaTelemetry,
-      aiProvider: params.metrics.aiProvider,
-      llmBackend: params.metrics.llmBackend,
-      geminiConfigured: Boolean(getGeminiConfig().apiKey),
-      embedModel: params.embedModel,
-      promptEvalCount: params.metrics.promptEvalCount,
-      evalCount: params.metrics.evalCount,
-      tokensPerSec: params.metrics.tokensPerSec,
-      totalDurationMs,
-      costUsd: 0,
-      ragStatus: params.ragStatus ?? 'SKIPPED',
-      topRagRrfScore: params.topRagRrfScore ?? null,
-      detectedIntent: params.detectedIntent ?? 'ADMIN_COPILOT',
-      confidenceScore: params.confidenceScore ?? 0.9,
-      ...(params.securityFlags ? { securityFlags: params.securityFlags } : {}),
-    };
-
-    return redactRestrictedFields(rawPayload, params.caller.roles);
+  private buildSuccessPayload(
+    params: BuildAdminSuccessPayloadParams,
+  ): ExtendedCopilotChatResponse {
+    return buildAdminSuccessPayload(this.harness, params);
   }
 
   private async handleStorefrontChat(
@@ -2931,211 +2274,76 @@ export class RuleBasedMcpOrchestrator {
     sessionId: string,
     traceId: string,
     contextObj: Record<string, unknown>,
+    hooks?: CopilotChatStreamHooks,
   ): Promise<CopilotChatExecutionResult> {
-    const embedModel = this.ragService.getEmbedModel();
-    const isGuest = !caller.bearerToken;
-    const storefrontRoleLabel = isGuest ? 'GUEST_CUSTOMER' : Role.CUSTOMER;
-    const storefrontCaller: CallerAuthContext = {
-      ...caller,
-      roles: [Role.CUSTOMER],
-    };
-    const geminiCfg = getGeminiConfig();
-
-    // Layer 6: Strict Storefront Guardrails (blocks prompt injection, costPriceVnd/supplier exfil, & Admin tool escalation)
-    const guardrailScan = detectStorefrontPromptInjection(request.message);
-    if (guardrailScan.blocked) {
-      const latencyMs = Date.now() - startedAt;
-      const maskedBlockedPrompt = maskPii(request.message).slice(0, 1000);
-      this.harness.telemetry.record({
-        userId: caller.userId,
-        roles: [storefrontRoleLabel],
-        toolName: 'storefront_guardrail',
-        tier: 0,
-        latencyMs,
-        aiProvider: 'ollama',
-        modelUsed: 'layer6-guardrail',
-        correlationId: caller.correlationId,
-        traceId,
-        portal: 'STOREFRONT',
-        status: 'BLOCKED_GUARDRAIL',
-        metadata: {
-          matchedRules: guardrailScan.matchedRules,
-          blockedLayer: 'LAYER_6_GUARDRAILS',
-          userId: caller.userId,
-          sessionId,
-          promptRedacted: maskedBlockedPrompt,
-          portal: 'STOREFRONT',
-        },
-      });
-
-      const securityFlags: CopilotSecurityFlags = {
-        blocked: true,
-        blockedLayer: 'LAYER_6_GUARDRAILS',
-        matchedRules: guardrailScan.matchedRules,
-        promptInjectionDetected: true,
-        mutatingToolsBlocked: 1,
-        userId: caller.userId,
-        sessionId,
-        promptRedacted: maskedBlockedPrompt,
-      };
-
-      const refusalPayload = redactStorefrontPayload<ExtendedCopilotChatResponse>({
-        traceId,
-        reply:
-          'Xin lỗi quý khách, cố vấn thời trang TryVibe Atelier trên Storefront chỉ hỗ trợ tư vấn sản phẩm bán lẻ, chọn kích cỡ, phối đồ và chính sách khách hàng. Hệ thống bảo mật không cung cấp dữ liệu nội bộ và không thực hiện tác vụ quản trị.',
-        citations: [],
-        recommendedProducts: [],
-        toolCalls: [],
-        tier: 'TIER_0',
-        model: 'layer6-guardrail',
-        blockedInjection: true,
-        sessionId,
-        tierUsed: 0,
-        modelUsed: 'layer6-guardrail',
-        fallbackUsed: false,
-        cacheHit: false,
-        guardrailBlocked: true,
-        guardrailReason: `STOREFRONT_GUARDRAIL_BLOCKED (${guardrailScan.matchedRules.join(', ')})`,
-        actionCards: [],
-        toolTraces: [],
-        correlationId: caller.correlationId,
-        createdAt: new Date().toISOString(),
-        safetyReport: {
-          promptInjectionDetected: true,
-          mutatingToolsBlocked: 1,
-          untrustedNotesWrapped: 0,
-          costFieldsRedacted: true,
-          matchedPatterns: guardrailScan.matchedRules,
-        },
-        promptInjectionDetected: true,
-        sanitizedUntrustedNotes: [],
-        latencyMs,
-        aiProvider: 'ollama',
-        llmBackend: 'rule_fallback',
-        geminiConfigured: Boolean(geminiCfg.apiKey),
-        embedModel,
-        promptEvalCount: 0,
-        evalCount: 0,
-        tokensPerSec: 0,
-        totalDurationMs: latencyMs,
-        costUsd: 0,
-        ragStatus: 'SKIPPED',
-        topRagRrfScore: null,
-        detectedIntent: 'SECURITY_BLOCKED',
-        confidenceScore: 1,
-        securityFlags,
-        ollamaTelemetry: {
-          aiProvider: 'ollama',
-          modelUsed: 'layer6-guardrail',
-          embedModel,
-          promptEvalCount: 0,
-          evalCount: 0,
-          tokensPerSec: 0,
-          totalDurationMs: latencyMs,
-          costUsd: 0,
-        },
-      });
-
-      return { ok: true, statusCode: 200, data: refusalPayload };
+    const fastPathOutcome = await evaluateStorefrontPreLlmFastPaths({
+      request,
+      caller,
+      startedAt,
+      sessionId,
+      traceId,
+      contextObj,
+      hooks,
+      harness: this.harness,
+      ragService: this.ragService,
+      redisCache: this.redisCache,
+      executors: this.executors,
+      config: this.config,
+      cacheKeyBuilder: this.cacheKeyBuilder,
+    });
+    if (fastPathOutcome.handled) {
+      return fastPathOutcome.result;
     }
 
-    const maskedMessage = maskPii(request.message);
-    const folded = foldVietnamese(maskedMessage);
-
-    // Load System Prompt CUSTOMER_STYLIST v1.1.0 & ONLY CUSTOMER READ_ONLY Ollama tools (ZERO Admin / MUTATING_DRAFT!)
-    const systemPrompt = this.harness.promptRegistry.renderSystemPrompt(
-      'CUSTOMER_STYLIST',
-      {
-        callerRole: storefrontRoleLabel,
-        portal: 'STOREFRONT',
-        locale: 'vi-VN',
-      },
-      'v1.1.0',
-    );
-
-    const candidateCustomerTools: string[] = [
-      McpToolName.SEARCH_CATALOG_AND_SIZE_GUIDE,
-      McpToolName.CALCULATE_VERIFIED_SIZE,
-      McpToolName.GET_OUTFIT_COMPATIBILITY_ADVICE,
-      McpToolName.SEARCH_IN_STOCK_OUTFITS,
-      ...(!isGuest ? [CUSTOMER_ORDERS_RMA_TOOL_NAME] : []),
-    ];
-
-    const verifiedReadOnlyCustomerNames = candidateCustomerTools.filter((name) => {
-      const def = this.harness.toolRegistry.get(name);
-      return Boolean(
-        def && def.scope === 'CUSTOMER' && def.classification === 'READ_ONLY',
-      );
-    });
-    const customerOllamaTools: OllamaToolDefinition[] =
-      this.harness.toolRegistry.toOllamaTools(
-        'CUSTOMER',
-        verifiedReadOnlyCustomerNames,
-      );
-
-    // Parse customer intent & slots from Vietnamese/English message + bodyProfile
-    const hasExplicitMeasurements =
-      /\b(1[3-9]\d|2[0-2]\d)\s*cm\b|\b1m[4-9]\d\b/.test(folded) ||
-      /\b([3-9]\d|1[0-5]\d)\s*kg\b/.test(folded) ||
-      typeof contextObj.heightCm === 'number' ||
-      typeof contextObj.weightKg === 'number';
-    const wantsSizeAdvice =
-      /\b(tu van size|chon size|tinh size|bang size|kich co|chieu cao|can nang|mac size gi|vua khong|so do)\b/.test(
-        folded,
-      ) || hasExplicitMeasurements;
-    const wantsOrderLookup =
-      /\b(don hang cua toi|don cua toi|tra cuu don|trang thai don|kiem tra don|don rma cua toi|ord-|tx-)\b/.test(
-        folded,
-      );
-    const wantsPolicyOrPrivacy =
-      /\b(chinh sach|quy dinh|doi tra|doi size|7[\s–-]*14|14 ngay|7 ngay|bao mat|15 phut|xoa anh|xoa cung|rieng tu|bao quan|bao hanh|giat tay|giat kho|giat hap|thanh toan|vietqr|giao hang|hoa toc|dong goi|hop qua|vip|thanh vien|uu dai|cham soc)\b/.test(
-        folded,
-      );
-    const wantsStylingOrOutfits =
-      /\b(phoi do|goi y|di tiec|cong so|dao pho|resort|cuoi|outfit|mix|combo|mac gi|tim ao|tim dam|tim vay|tim quan|con size|con hang|blazer|so mi|dam|vay|quan|cashmere|lua|linen)\b/.test(
-        folded,
-      );
-
-    const requestedSizeRaw = extractRequestedSize(maskedMessage);
-    const validSizeSet = new Set<string>(Object.values(SizeCode));
-    const requestedSize: SizeCode | undefined =
-      requestedSizeRaw && validSizeSet.has(requestedSizeRaw)
-        ? (requestedSizeRaw as SizeCode)
-        : undefined;
-
-    const detectedOccasion: string | undefined = /\b(di tiec|da tiec|tiec toi|su kien|gala)\b/.test(
+    const {
+      embedModel,
+      isGuest,
+      storefrontRoleLabel,
+      storefrontCaller,
+      customerDisplayName,
+      maskedMessage,
+      rawSavedBodyProfile,
+      rawAmbientProduct,
+      conversationalIntentResult,
+      allowAmbientProduct,
+      nlu,
       folded,
-    )
-      ? 'du-tiec-toi'
-      : /\b(cong so|di lam|van phong|hop)\b/.test(folded)
-        ? 'cong-so-hien-dai'
-        : /\b(cuoi|le cuoi|ao dai)\b/.test(folded)
-          ? 'le-cuoi-thanh-lich'
-          : /\b(dao pho|cuoi tuan|cafe|di choi)\b/.test(folded)
-            ? 'cuoi-tuan-thu-thai'
-            : /\b(trien lam|nghe thuat|qua tang)\b/.test(folded)
-              ? 'trien-lam-nghe-thuat'
-              : undefined;
-
-    const budgetMillionMatch = /\b(\d+(?:[.,]\d+)?)\s*(?:trieu|tr)\b/.exec(folded);
-    const budgetVndMatch = /\b([1-9]\d{5,7})\s*(?:d|vnd|dong)\b/.exec(folded);
-    const maxBudgetVnd = budgetMillionMatch
-      ? Math.round(Number(budgetMillionMatch[1].replace(',', '.')) * 1_000_000)
-      : budgetVndMatch
-        ? Number(budgetVndMatch[1])
-        : undefined;
-
-    const bodySpec = extractBodyMeasurementsFromMessage(maskedMessage, contextObj);
-    const fitPrefRaw =
-      typeof contextObj.fitPreference === 'string'
-        ? contextObj.fitPreference.toUpperCase()
-        : FitPreference.REGULAR;
-    const fitPreference: FitPreference =
-      fitPrefRaw === FitPreference.SLIM || fitPrefRaw === FitPreference.RELAXED
-        ? (fitPrefRaw as FitPreference)
-        : FitPreference.REGULAR;
-
-    const orderCodeMatch = /\b((?:ORD|TX|AT)-[A-Z0-9-]{4,})\b/i.exec(maskedMessage);
+      systemPrompt,
+      verifiedOrderCode,
+      guestOrderToken,
+      hasVerifiedGuestOrder,
+      verifiedReadOnlyCustomerNames,
+      bodySpec,
+      realHeightCm,
+      realWeightKg,
+      hasCompleteRealMeasurements,
+      shouldConfirmSavedProfileMeasurements,
+      outlierAssessment,
+      wantsSizeAdvice,
+      isOutlierSizeQuery,
+      detectedOrderCode,
+      wantsOrderLookup,
+      wantsPaymentReconcile,
+      isCareOrTailoringOrPolicyOnlyQuery,
+      wantsPolicyOrPrivacy,
+      hasExplicitPolicyOrFabricKeywords,
+      wantsDamageOrComplaintIntake,
+      productGate,
+      allowCatalogOrOutfitTools,
+      wantsStylingOrOutfits,
+      silentErpOrderCode,
+      silentErpOrderStatus,
+      silentErpPaymentStatus,
+      silentErpMatchedOk,
+      verifiedOrderContext,
+      asksAboutOrderOrReturn,
+      hasRelevantVerifiedOrderCtx,
+      storefrontFaqCacheHash,
+      requestedSize,
+      detectedOccasion,
+      maxBudgetVnd,
+      fitPreference,
+    } = fastPathOutcome.state;
 
     const toolTraces: ToolExecutionTrace[] = [];
     const citations: GroundedCitation[] = [];
@@ -3169,28 +2377,39 @@ export class RuleBasedMcpOrchestrator {
       return fn();
     };
 
-    // Always query Hybrid RAG (pgvector 768-dim over Vietnamese policy docs excluding internal SOPs + Meilisearch)
-    const ragStart = Date.now();
-    const ragResult = await this.ragService.retrieveStorefront(maskedMessage, 3);
-    const ragLatency = Date.now() - ragStart;
-    if (ragResult.status === 'GROUNDED' && ragResult.citations.length > 0) {
-      addCitations(ragResult.citations);
-      if (wantsPolicyOrPrivacy || (!wantsSizeAdvice && !wantsStylingOrOutfits && !wantsOrderLookup)) {
-        toolTraces.push({
-          toolName: 'hybrid_rag_policy_lookup',
-          mode: 'READ_ONLY',
-          tier: 1,
-          authorized: true,
-          cacheHit: false,
-          latencyMs: ragLatency,
-          promptTokens: 0,
-          completionTokens: 0,
-          estimatedCostUsd: 0,
-          errorCode: null,
-          executedAt: new Date().toISOString(),
-        });
+    const emitStage = async (label: string): Promise<void> => {
+      if (!hooks?.onStage) return;
+      try {
+        await hooks.onStage(label);
+      } catch {
+        // Never break chat execution if stage callback fails
       }
-    }
+    };
+
+    // Conditional RAG: skip embedding/pgvector lookup ONLY on pure order/payment queries,
+    // pure immediate handover commands, or explicit COMPLETE height+weight sizing queries.
+    const isPureOrderOrPaymentIntent =
+      (wantsOrderLookup || wantsPaymentReconcile) && !hasExplicitPolicyOrFabricKeywords;
+    const isPureImmediateHandoverCommand =
+      isExplicitCustomerHandoverIntent(maskedMessage) &&
+      !hasExplicitPolicyOrFabricKeywords &&
+      !/\b(khi nao|tieu chi|quy trinh|chinh sach|quy dinh|huong dan)\b/.test(folded);
+    const isPureMeasuredSizeIntent =
+      wantsSizeAdvice &&
+      hasCompleteRealMeasurements &&
+      !isOutlierSizeQuery &&
+      !hasExplicitPolicyOrFabricKeywords &&
+      !wantsOrderLookup &&
+      !wantsPaymentReconcile;
+    const shouldQueryRag =
+      isOutlierSizeQuery ||
+      (!isPureOrderOrPaymentIntent &&
+        !isPureMeasuredSizeIntent &&
+        !isPureImmediateHandoverCommand) ||
+      (hasRelevantVerifiedOrderCtx &&
+        /\b(doi tra|tra hang|doi size|hoan tien|chinh sach|quy dinh|con han|het han|qua han|du dieu kien|7 ngay|14 ngay|flash sale)\b/.test(
+          folded,
+        ));
 
     const executedState = {
       sizeResult: null as EnrichedVerifiedSizeResult | null,
@@ -3211,19 +2430,37 @@ export class RuleBasedMcpOrchestrator {
       const t0 = Date.now();
 
       if (toolName === McpToolName.CALCULATE_VERIFIED_SIZE) {
-        const h = Number(args.heightCm ?? bodySpec.heightCm);
-        const w = Number(args.weightKg ?? bodySpec.weightKg);
+        const rawH = args.heightCm ?? realHeightCm;
+        const rawW = args.weightKg ?? realWeightKg;
+        const h = rawH !== null && rawH !== undefined ? Number(rawH) : Number.NaN;
+        const w = rawW !== null && rawW !== undefined ? Number(rawW) : Number.NaN;
+        if (
+          !Number.isFinite(h) ||
+          h < 120 ||
+          h > 230 ||
+          !Number.isFinite(w) ||
+          w < 25 ||
+          w > 200
+        ) {
+          return {
+            missingMeasurements: true,
+            missingSlots: nlu.missingSlots,
+          };
+        }
+        const resolvedSlug =
+          typeof args.productSlug === 'string' && args.productSlug.trim()
+            ? args.productSlug.trim()
+            : bodySpec.productSlug ??
+              nlu.state.activeProductSlug ??
+              'ao-blazer-linen-dang-suong';
         const res = await this.executors.calculateVerifiedSize({
           productId:
             typeof args.productId === 'string' && args.productId.trim()
               ? args.productId.trim()
               : bodySpec.productId,
-          productSlug:
-            typeof args.productSlug === 'string' && args.productSlug.trim()
-              ? args.productSlug.trim()
-              : bodySpec.productSlug ?? 'ao-blazer-linen-dang-suong',
-          heightCm: Number.isFinite(h) && h >= 120 && h <= 230 ? h : 162,
-          weightKg: Number.isFinite(w) && w >= 25 && w <= 200 ? w : 52,
+          productSlug: resolvedSlug,
+          heightCm: h,
+          weightKg: w,
           bustCm: typeof args.bustCm === 'number' ? args.bustCm : typeof contextObj.bustCm === 'number' ? contextObj.bustCm : undefined,
           waistCm: typeof args.waistCm === 'number' ? args.waistCm : typeof contextObj.waistCm === 'number' ? contextObj.waistCm : undefined,
           hipCm: typeof args.hipCm === 'number' ? args.hipCm : typeof contextObj.hipCm === 'number' ? contextObj.hipCm : undefined,
@@ -3232,7 +2469,7 @@ export class RuleBasedMcpOrchestrator {
         });
         executedState.sizeResult = res;
         addCitations(res.citations);
-        if (res.recommendedProducts) {
+        if (res.recommendedProducts && productGate.shouldQueryCatalogProducts) {
           addProducts(res.recommendedProducts);
         }
         toolTraces.push({
@@ -3252,9 +2489,19 @@ export class RuleBasedMcpOrchestrator {
           res.fitZones && res.fitZones.length > 0
             ? ` Độ vừa: ${res.fitZones.map((z) => `${z.labelVi} (${z.statusVi})`).join(', ')}.`
             : '';
-        deterministicNotes.push(
-          `Tư vấn kích cỡ cho dáng ${Number.isFinite(h) ? h : 162}cm · ${Number.isFinite(w) ? w : 52}kg: **Size ${res.recommendedSize}** (độ tin cậy ${Math.round(res.confidence * 100)}%${res.crowdAdjusted ? ', đã hiệu chỉnh theo đánh giá thực tế' : ''}).${res.crowdAdjustmentReason ? ` ${res.crowdAdjustmentReason}` : ''}${zoneText}`,
-        );
+        const savedProfileConfirmPrefix = shouldConfirmSavedProfileMeasurements
+          ? `Dựa trên số đo đã lưu trong hồ sơ (**${h}cm / ${w}kg** — nếu số đo hiện tại có thay đổi Quý khách nhắn lại để TryVibe AI cập nhật nhé): `
+          : '';
+        const toolOutlier = evaluateBodyMetricOutlier({ heightCm: h, weightKg: w });
+        if (toolOutlier.isOutlier) {
+          deterministicNotes.push(
+            `${savedProfileConfirmPrefix}${toolOutlier.guidanceSummaryVi}`,
+          );
+        } else {
+          deterministicNotes.push(
+            `${savedProfileConfirmPrefix}Tư vấn kích cỡ cho dáng ${h}cm · ${w}kg: **Size ${res.recommendedSize}** (độ tin cậy ${Math.round(res.confidence * 100)}%${res.crowdAdjusted ? ', đã hiệu chỉnh theo đánh giá thực tế' : ''}).${res.crowdAdjustmentReason ? ` ${res.crowdAdjustmentReason}` : ''}${zoneText}`,
+          );
+        }
         return redactStorefrontPayload({
           productSlug: res.productSlug,
           recommendedSize: res.recommendedSize,
@@ -3268,7 +2515,8 @@ export class RuleBasedMcpOrchestrator {
 
       if (toolName === McpToolName.SEARCH_IN_STOCK_OUTFITS) {
         const argSize =
-          typeof args.size === 'string' && validSizeSet.has(args.size.toUpperCase())
+          typeof args.size === 'string' &&
+          (Object.values(SizeCode) as string[]).includes(args.size.toUpperCase())
             ? (args.size.toUpperCase() as SizeCode)
             : requestedSize;
         const res = await this.executors.searchInStockOutfits({
@@ -3302,17 +2550,6 @@ export class RuleBasedMcpOrchestrator {
           errorCode: null,
           executedAt: new Date().toISOString(),
         });
-        if (res.recommendedProducts.length > 0) {
-          deterministicNotes.push(
-            `Thiết kế đang còn hàng${argSize ? ` (Size ${argSize})` : ''}: ${res.recommendedProducts
-              .slice(0, 3)
-              .map(
-                (p) =>
-                  `**${p.name}** (${new Intl.NumberFormat('vi-VN').format(p.priceVnd)}₫ · còn size ${p.inStockSizes.join(', ')})`,
-              )
-              .join('; ')}.`,
-          );
-        }
         return redactStorefrontPayload({
           totalMatched: res.totalMatched,
           items: res.items.slice(0, 4),
@@ -3334,8 +2571,8 @@ export class RuleBasedMcpOrchestrator {
             typeof args.preferredSize === 'string' && args.preferredSize.trim()
               ? args.preferredSize.trim()
               : requestedSize ?? executedState.sizeResult?.recommendedSize,
-          heightCm: hasExplicitMeasurements ? bodySpec.heightCm : undefined,
-          weightKg: hasExplicitMeasurements ? bodySpec.weightKg : undefined,
+          heightCm: realHeightCm ?? undefined,
+          weightKg: realWeightKg ?? undefined,
           maxPriceVnd: maxBudgetVnd,
           limit: 4,
         });
@@ -3355,19 +2592,8 @@ export class RuleBasedMcpOrchestrator {
           errorCode: null,
           executedAt: new Date().toISOString(),
         });
-        if (res.fitAdvice && !executedState.sizeResult) {
+        if (res.fitAdvice && wantsSizeAdvice && !executedState.sizeResult) {
           deterministicNotes.push(res.fitAdvice);
-        }
-        if (res.recommendedProducts.length > 0 && executedState.outfitsCount === 0) {
-          deterministicNotes.push(
-            `Gợi ý thiết kế phù hợp: ${res.recommendedProducts
-              .slice(0, 3)
-              .map(
-                (p) =>
-                  `**${p.name}** (${new Intl.NumberFormat('vi-VN').format(p.priceVnd)}₫ · size ${p.availableSizes.join(', ')})`,
-              )
-              .join('; ')}.`,
-          );
         }
         return redactStorefrontPayload({
           recommendedSize: res.recommendedSize,
@@ -3424,7 +2650,7 @@ export class RuleBasedMcpOrchestrator {
             orderCode:
               typeof args.orderCode === 'string' && args.orderCode.trim()
                 ? args.orderCode.trim()
-                : orderCodeMatch?.[1],
+                : detectedOrderCode,
             limit: 5,
           },
           {
@@ -3451,282 +2677,740 @@ export class RuleBasedMcpOrchestrator {
         return redactStorefrontPayload(res);
       }
 
+      if (toolName === RECONCILE_ORDER_PAYMENT_TOOL_NAME) {
+        const targetOrderCode =
+          typeof args.orderCode === 'string' && args.orderCode.trim()
+            ? args.orderCode.trim().toUpperCase()
+            : (detectedOrderCode ?? verifiedOrderCode ?? '');
+        const res = await this.executors.reconcileOrderPaymentStatus(
+          { orderCode: targetOrderCode },
+          {
+            userId: storefrontCaller.userId,
+            bearerToken: storefrontCaller.bearerToken,
+            roles: storefrontCaller.roles,
+            guestSessionId: request.guestSessionId,
+            guestOrderToken,
+            verifiedOrderCode,
+          },
+        );
+        executedState.ordersChecked = true;
+        toolTraces.push({
+          toolName: RECONCILE_ORDER_PAYMENT_TOOL_NAME,
+          mode: 'READ_ONLY',
+          tier: 0,
+          authorized: !res.blocked,
+          cacheHit: false,
+          latencyMs: Date.now() - t0,
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          errorCode: res.blocked ? ((res.code as ErrorCode) ?? ErrorCode.FORBIDDEN) : null,
+          executedAt: new Date().toISOString(),
+        });
+        deterministicNotes.push(res.summary);
+        return redactStorefrontPayload(res);
+      }
+
       return { error: `Tool "${toolName}" is not available on Storefront.` };
     };
 
     try {
       return await runWithCallerContext(async () => {
-        const ollamaHealth = this.harness.ollamaClient.isLiveAvailable()
-          ? await this.harness.ollamaClient.checkHealth()
-          : null;
+        const hasCatalogQuerySignal = allowCatalogOrOutfitTools;
+        const effectiveCatalogSearchQuery =
+          productGate.queryKind === 'DEICTIC_AMBIENT_PRODUCT' &&
+          allowAmbientProduct &&
+          rawAmbientProduct?.name?.trim()
+            ? rawAmbientProduct.name.trim()
+            : nlu.state.activeProductName ??
+              (nlu.normalizedMessage || maskedMessage).slice(0, 120);
 
-        let llmReplyText = '';
-        let loopPromptEval = 0;
-        let loopEval = 0;
-        let loopDurationMs = 0;
-        let loopTps = 0;
-        let loopModel = this.harness.ollamaClient.getMainModel();
-        let ollamaUsedLive = false;
-
-        if (ollamaHealth?.reachable && customerOllamaTools.length > 0) {
-          const ragContextBlock =
-            citations.length > 0
-              ? `\n\nTrích dẫn chính sách Atelier liên quan:\n${citations
-                  .map((c) => `- [${c.sourceId}] ${c.title}: ${c.snippet}`)
-                  .join('\n')}`
-              : '';
-
-          const historyMessages: OllamaChatMessage[] = buildSlidingHistoryMessages(
-            request.history,
-            SLIDING_HISTORY_MAX_MESSAGES,
+        const contextImageCategory =
+          typeof contextObj.imageCategory === 'string' &&
+          contextObj.imageCategory.trim()
+            ? contextObj.imageCategory.trim().toUpperCase()
+            : null;
+        const verifiedCtxExt = verifiedOrderContext as
+          | (VerifiedOrderProofContext & {
+              amountMatched?: boolean | null;
+              amountDiffVnd?: number | null;
+              extractedAmountVnd?: number | null;
+              appliedRuleIds?: string[];
+            })
+          | null;
+        const hasOrderMismatchSignal = Boolean(
+          verifiedCtxExt &&
+            (!verifiedCtxExt.matched ||
+              verifiedCtxExt.amountMatched === false ||
+              (typeof verifiedCtxExt.amountDiffVnd === 'number' &&
+                verifiedCtxExt.amountDiffVnd !== 0)),
+        );
+        const asksHandoverOrAgent =
+          isExplicitCustomerHandoverIntent(maskedMessage) ||
+          /\b(gap nhan vien|chuyen vien cskh|ket noi nhan vien|khi nao chuyen nhan vien|quay lai hoi tryvibe)\b/.test(
+            folded,
           );
 
-          const messages: OllamaChatMessage[] = [
-            { role: 'system', content: `${systemPrompt}${ragContextBlock}` },
-            ...historyMessages,
-            { role: 'user', content: maskedMessage },
-          ];
+        const ragHints: StorefrontRagRetrievalHints = {
+          intent: nlu.intent,
+          imageCategory: contextImageCategory,
+          hasOrderMismatch: hasOrderMismatchSignal,
+          hasReturnOrOrderContext:
+            hasRelevantVerifiedOrderCtx ||
+            /\b(doi tra|tra hang|doi size|qua han|con han|flash sale|hang loi)\b/.test(
+              folded,
+            ),
+          isOutlierBodyMetrics: isOutlierSizeQuery,
+          asksFabricFit:
+            wantsSizeAdvice &&
+            /\b(linen|lua|satin|organza|tweed|cotton|merino|phom|form|dang suong|relaxed|tailored|co gian|blazer)\b/.test(
+              folded,
+            ),
+          asksOccasionStyling:
+            wantsStylingOrOutfits &&
+            !isCareOrTailoringOrPolicyOnlyQuery &&
+            !wantsOrderLookup &&
+            !wantsDamageOrComplaintIntake,
+          asksHandoverOrAgent,
+          trackedProduct: nlu.state.activeProductName,
+          trackedFabric: nlu.state.activeFabric,
+        };
 
-          for (let step = 1; step <= 3; step += 1) {
-            const chatRes = await this.harness.ollamaClient.chat({
-              model: ollamaHealth.activeMainModel,
-              messages,
-              tools: customerOllamaTools,
-              temperature: 0.15,
-              allowFallback: true,
-            });
-            loopModel = chatRes.model;
-            loopPromptEval += chatRes.promptEvalCount;
-            loopEval += chatRes.evalCount;
-            loopDurationMs += chatRes.totalDurationMs;
-            if (chatRes.tokensPerSec > 0) {
-              loopTps = chatRes.tokensPerSec;
-            }
-            if (chatRes.usedFallback) {
-              break;
-            }
-            ollamaUsedLive = true;
-            if (chatRes.toolCalls.length === 0) {
-              llmReplyText = chatRes.content.trim();
-              break;
-            }
-            messages.push({
-              role: 'assistant',
-              content: chatRes.content,
-              tool_calls: chatRes.toolCalls,
-            });
-            for (const tc of chatRes.toolCalls) {
-              const fnName = tc.function.name;
-              const toolOut = await runStorefrontTool(
-                fnName,
-                tc.function.arguments ?? {},
-              );
-              messages.push({
-                role: 'tool',
-                tool_name: fnName,
-                content: JSON.stringify(redactStorefrontPayload(toolOut)),
-              });
-            }
-          }
+        // 1. Emit truthful stage label before Tool-First Parallel Pre-Fetch
+        if (wantsOrderLookup || wantsPaymentReconcile) {
+          await emitStage('Đang tra cứu đơn hàng & mã vận đơn...');
+        } else if (
+          (wantsSizeAdvice && hasCompleteRealMeasurements) ||
+          (wantsStylingOrOutfits && !wantsDamageOrComplaintIntake) ||
+          (!wantsPolicyOrPrivacy && !wantsDamageOrComplaintIntake && hasCatalogQuerySignal)
+        ) {
+          await emitStage('Đang kiểm tra tồn kho đúng size...');
+        } else if (shouldQueryRag) {
+          await emitStage('Đang tra cứu chính sách TryVibe...');
         }
 
-        // Deterministic Completion Guard & Fallback (ensures live tools + RAG citations ALWAYS run cleanly)
-        let ranCompletionGuard = false;
-        if (wantsOrderLookup && !executedState.ordersChecked) {
+        // 2. Tool-First Parallel Pre-Fetch (Order / Size / Outfits / Conditional RAG + cached Ollama health)
+        let requiresOrderVerification = false;
+        const prefetchTasks: Array<Promise<unknown>> = [];
+
+        const ragStart = Date.now();
+        const baseStandaloneQuery = nlu.standaloneRagQuery || nlu.normalizedMessage || maskedMessage;
+        const effectiveRagQuery =
+          hasRelevantVerifiedOrderCtx &&
+          !/\b(chinh sach|quy dinh)\b/.test(folded) &&
+          /\b(doi tra|tra hang|doi size|con han|het han|qua han|du dieu kien)\b/.test(folded)
+            ? `${baseStandaloneQuery} chính sách đổi trả đổi size 7 14 ngày`
+            : baseStandaloneQuery;
+        const ragPromise = shouldQueryRag
+          ? this.ragService.retrieveStorefront(effectiveRagQuery, 3, ragHints)
+          : Promise.resolve({
+              status: 'NO_GROUNDED_EVIDENCE' as const,
+              citations: [] as GroundedCitation[],
+              fusedHits: [] as Array<{ score: number; title: string; snippet: string; sourceId: string }>,
+            });
+        prefetchTasks.push(ragPromise);
+
+        const healthPromise = this.harness.ollamaClient.isLiveAvailable()
+          ? this.harness.ollamaClient.checkHealth()
+          : Promise.resolve(null);
+        prefetchTasks.push(healthPromise);
+
+        if (hasRelevantVerifiedOrderCtx && verifiedOrderContext) {
+          executedState.ordersChecked = true;
+          const hasGarmentPhotoInCtx = Boolean(contextObj.hasGarmentPhoto);
+          deterministicNotes.push(
+            formatVerifiedOrderProofReplyVi(verifiedOrderContext, {
+              hasGarmentPhoto: hasGarmentPhotoInCtx,
+              includeNextStep: true,
+              mode: 'FOLLOW_UP',
+            }),
+          );
+        } else if (silentErpMatchedOk && (wantsOrderLookup || wantsPaymentReconcile)) {
+          executedState.ordersChecked = true;
+          deterministicNotes.push(
+            `Hệ thống đơn hàng TryVibe Fashion Store đã đối chiếu tự động cho đơn${silentErpOrderCode ? ` **${silentErpOrderCode}**` : ''}: trạng thái thanh toán **${silentErpPaymentStatus}**, trạng thái đơn hàng **${silentErpOrderStatus}** (khớp hoàn toàn, không phát hiện chênh lệch). Nếu quý khách đã yên tâm, vui lòng bấm **"Đã giải quyết"** để đóng phiên hỗ trợ tự động.`,
+          );
+        } else if (wantsOrderLookup || wantsPaymentReconcile) {
           if (isGuest) {
-            deterministicNotes.push(
-              'Quý khách vui lòng đăng nhập tài khoản thành viên TryVibe Atelier để tra cứu đơn hàng cá nhân và trạng thái đổi size RMA.',
+            if (hasVerifiedGuestOrder) {
+              const targetCode = (detectedOrderCode ?? verifiedOrderCode!).toUpperCase();
+              prefetchTasks.push(
+                runStorefrontTool(RECONCILE_ORDER_PAYMENT_TOOL_NAME, {
+                  orderCode: targetCode,
+                }),
+              );
+            } else {
+              requiresOrderVerification = true;
+              deterministicNotes.push(
+                'Quý khách không cần đăng ký tài khoản — vui lòng bấm "Xác thực mã đơn bằng OTP" ngay trong khung chat này (nhập mã đơn hàng và email/SĐT đặt hàng để nhận mã OTP 6 số) để tra cứu và đối soát trạng thái thanh toán ngay lập tức.',
+              );
+            }
+          } else if (wantsPaymentReconcile && detectedOrderCode) {
+            prefetchTasks.push(
+              runStorefrontTool(RECONCILE_ORDER_PAYMENT_TOOL_NAME, {
+                orderCode: detectedOrderCode,
+              }),
             );
           } else {
-            await runStorefrontTool(CUSTOMER_ORDERS_RMA_TOOL_NAME, {
-              orderCode: orderCodeMatch?.[1],
-              limit: 5,
-            });
+            prefetchTasks.push(
+              runStorefrontTool(CUSTOMER_ORDERS_RMA_TOOL_NAME, {
+                orderCode: detectedOrderCode,
+                limit: 5,
+              }),
+            );
           }
-          ranCompletionGuard = true;
         }
-        if (wantsSizeAdvice && !executedState.sizeResult) {
-          await runStorefrontTool(McpToolName.CALCULATE_VERIFIED_SIZE, {
-            heightCm: bodySpec.heightCm,
-            weightKg: bodySpec.weightKg,
-            productSlug: bodySpec.productSlug ?? 'ao-blazer-linen-dang-suong',
-          });
-          ranCompletionGuard = true;
+
+        // ONLY call CALCULATE_VERIFIED_SIZE when BOTH heightCm and weightKg are truly known (0% fake 162cm/52kg!)
+        if (wantsSizeAdvice && hasCompleteRealMeasurements) {
+          prefetchTasks.push(
+            runStorefrontTool(McpToolName.CALCULATE_VERIFIED_SIZE, {
+              heightCm: realHeightCm,
+              weightKg: realWeightKg,
+              productSlug:
+                bodySpec.productSlug ??
+                nlu.state.activeProductSlug ??
+                'ao-blazer-linen-dang-suong',
+            }),
+          );
         }
-        const topRagRrfScore = ragResult.fusedHits[0]?.score ?? 0;
-        const isRagGroundedHit =
-          ragResult.status === 'GROUNDED' &&
-          ragResult.citations.length > 0 &&
-          hasGroundedRagCoverage(maskedMessage, ragResult.fusedHits);
 
-        const hasCatalogQuerySignal =
-          /\b(san pham|thiet ke|mau|gia|mua|xem|tim|ao|dam|vay|quan|blazer|linen|lua|satin|cashmere|bo suu tap|lookbook|try[\s-]?on|thu do|size|kich co)\b/.test(
-            folded,
-          ) ||
-          maxBudgetVnd !== undefined ||
-          requestedSize !== undefined ||
-          detectedOccasion !== undefined;
+        const canPrefetchOutfitsInParallel =
+          allowCatalogOrOutfitTools &&
+          wantsStylingOrOutfits &&
+          !wantsDamageOrComplaintIntake &&
+          (!wantsSizeAdvice || Boolean(requestedSize));
 
-        if (wantsStylingOrOutfits && executedState.outfitsCount === 0) {
+        if (canPrefetchOutfitsInParallel) {
+          prefetchTasks.push(
+            runStorefrontTool(McpToolName.SEARCH_IN_STOCK_OUTFITS, {
+              query:
+                productGate.queryKind === 'DEICTIC_AMBIENT_PRODUCT' &&
+                allowAmbientProduct &&
+                rawAmbientProduct?.name?.trim()
+                  ? rawAmbientProduct.name.trim()
+                  : nlu.state.activeProductName ?? undefined,
+              occasion: detectedOccasion,
+              size: requestedSize,
+              maxBudgetVnd,
+              limit: 8,
+            }),
+          );
+        } else if (
+          allowCatalogOrOutfitTools &&
+          !wantsOrderLookup &&
+          !wantsDamageOrComplaintIntake &&
+          !wantsSizeAdvice &&
+          !wantsStylingOrOutfits &&
+          hasCatalogQuerySignal
+        ) {
+          prefetchTasks.push(
+            runStorefrontTool(McpToolName.SEARCH_CATALOG_AND_SIZE_GUIDE, {
+              query: effectiveCatalogSearchQuery,
+              occasion: detectedOccasion,
+              preferredSize: requestedSize,
+              limit: 8,
+            }),
+          );
+        }
+
+        await Promise.all(prefetchTasks);
+        const [ragResult, ollamaHealth] = await Promise.all([ragPromise, healthPromise]);
+        const ragLatency = Date.now() - ragStart;
+
+        // Dependent follow-up tools (only when allowed by ExplicitProductQueryGate)
+        if (
+          allowCatalogOrOutfitTools &&
+          wantsStylingOrOutfits &&
+          !wantsDamageOrComplaintIntake &&
+          executedState.outfitsCount === 0
+        ) {
           await runStorefrontTool(McpToolName.SEARCH_IN_STOCK_OUTFITS, {
+            query:
+              productGate.queryKind === 'DEICTIC_AMBIENT_PRODUCT' &&
+              allowAmbientProduct &&
+              rawAmbientProduct?.name?.trim()
+                ? rawAmbientProduct.name.trim()
+                : nlu.state.activeProductName ?? undefined,
             occasion: detectedOccasion,
             size: requestedSize ?? (executedState.sizeResult?.recommendedSize as SizeCode | undefined),
             maxBudgetVnd,
-            limit: 4,
+            limit: 8,
           });
-          ranCompletionGuard = true;
-          if (/\b(phoi|mix|combo|di tiec|cong so)\b/.test(folded) && !executedState.outfitAdviceDone) {
-            await runStorefrontTool(McpToolName.GET_OUTFIT_COMPATIBILITY_ADVICE, {
-              selectedProductIds:
-                recommendedProducts.length > 0
-                  ? [recommendedProducts[0].productId]
-                  : ['ao-blazer-linen-dang-suong'],
-              occasion: detectedOccasion ?? 'cong-so-hien-dai',
-            });
-          }
-        } else if (
-          !wantsPolicyOrPrivacy &&
+        }
+        if (
+          allowCatalogOrOutfitTools &&
+          wantsStylingOrOutfits &&
+          !wantsDamageOrComplaintIntake &&
+          /\b(phoi|mix|combo|di tiec|cong so)\b/.test(folded) &&
+          !executedState.outfitAdviceDone &&
+          productGate.constraints.strictRequiredKeywords.length === 0
+        ) {
+          await runStorefrontTool(McpToolName.GET_OUTFIT_COMPATIBILITY_ADVICE, {
+            selectedProductIds:
+              recommendedProducts.length > 0
+                ? [recommendedProducts[0].productId]
+                : ['ao-blazer-linen-dang-suong'],
+            occasion: detectedOccasion ?? 'cong-so-hien-dai',
+          });
+        }
+        if (
+          allowCatalogOrOutfitTools &&
           !wantsOrderLookup &&
+          !wantsDamageOrComplaintIntake &&
           hasCatalogQuerySignal &&
-          recommendedProducts.length === 0 &&
           !executedState.catalogSearched
         ) {
           await runStorefrontTool(McpToolName.SEARCH_CATALOG_AND_SIZE_GUIDE, {
-            query: maskedMessage.slice(0, 120),
+            query: effectiveCatalogSearchQuery,
             occasion: detectedOccasion,
-            preferredSize: requestedSize,
-            limit: 4,
+            preferredSize:
+              requestedSize ??
+              (executedState.sizeResult?.recommendedSize as SizeCode | undefined),
+            limit: 8,
           });
-          ranCompletionGuard = true;
+        }
+
+        // Stage 1 Strict Post-Retrieval Product Card Gate:
+        // - When shouldQueryCatalogProducts === false: force 0 product cards (zero ambient/default blazer fallback).
+        // - When shouldQueryCatalogProducts === true: keep max 1–3 cards strictly matching category, color, in-stock size & price;
+        //   if 0 cards match, keep productCards = [] and guide an honest Vietnamese out-of-catalog/no-match answer.
+        let noMatchingCatalogProduct = false;
+        let honestNoMatchingProductReplyVi = '';
+        if (!productGate.shouldQueryCatalogProducts) {
+          recommendedProducts.length = 0;
+          executedState.outfitsCount = 0;
+        } else {
+          const strictCandidates = recommendedProducts.map((item) => ({
+            ...item,
+            category: item.categorySlug,
+            description: [item.fabric, item.fitType, item.colorName]
+              .filter(Boolean)
+              .join(' '),
+          }));
+          const filteredStrict = filterStrictlyMatchingProductCards(
+            productGate.constraints,
+            strictCandidates,
+            3,
+          );
+          const productByKey = new Map(
+            recommendedProducts.map((p) => [p.slug || p.productId, p]),
+          );
+          const strictlyMatched: StorefrontRecommendedProduct[] = [];
+          for (const entry of filteredStrict) {
+            const orig = productByKey.get(entry.slug || entry.productId);
+            if (orig) {
+              strictlyMatched.push(orig);
+            }
+          }
+          recommendedProducts.length = 0;
+          recommendedProducts.push(...strictlyMatched);
+          executedState.outfitsCount = recommendedProducts.length;
+
+          if (recommendedProducts.length > 0) {
+            deterministicNotes.push(
+              `Thiết kế đang còn hàng phù hợp${requestedSize ? ` (Size ${requestedSize})` : ''}: ${recommendedProducts
+                .slice(0, 3)
+                .map(
+                  (p) =>
+                    `**${p.name}** (${new Intl.NumberFormat('vi-VN').format(p.priceVnd)}₫ · còn size ${(p.inStockSizes.length > 0 ? p.inStockSizes : p.availableSizes).join(', ')})`,
+                )
+                .join('; ')}.`,
+            );
+          } else {
+            noMatchingCatalogProduct = true;
+            const criteriaLabels: string[] = [];
+            if (productGate.constraints.specificNounPhrase) {
+              criteriaLabels.push(
+                `dòng sản phẩm "${productGate.constraints.specificNounPhrase}"`,
+              );
+            }
+            if (requestedSize) {
+              criteriaLabels.push(`Size ${requestedSize}`);
+            }
+            if (maxBudgetVnd !== undefined) {
+              criteriaLabels.push(
+                `ngân sách dưới ${new Intl.NumberFormat('vi-VN').format(maxBudgetVnd)}₫`,
+              );
+            }
+            const criteriaSuffix =
+              criteriaLabels.length > 0 ? ` (${criteriaLabels.join(' · ')})` : '';
+            honestNoMatchingProductReplyVi =
+              `Dạ, hiện tại trong danh mục và kho hàng của ${BRAND_IDENTITY.fullName} chưa có mẫu thiết kế nào khớp đúng với tiêu chí Quý khách đang tìm kiếm${criteriaSuffix}. Quý khách có thể chia sẻ thêm kiểu dáng, tông màu hoặc mức ngân sách khác để TryVibe AI gợi ý mẫu phù hợp hiện đang sẵn hàng nhé ạ!`;
+            deterministicNotes.push(
+              `KẾT QUẢ TRA CỨU KHO SẢN PHẨM THỰC TẾ: Hiện tại ${BRAND_IDENTITY.fullName} chưa có sản phẩm nào khớp đúng với tiêu chí khách yêu cầu${criteriaSuffix} (0 sản phẩm khớp). BẮT BUỘC trả lời trung thực bằng tiếng Việt tự nhiên rằng cửa hàng hiện chưa có mẫu khớp tiêu chí này; TUYỆT ĐỐI KHÔNG tự bịa sản phẩm hoặc gợi ý gượng ép mẫu không liên quan.`,
+            );
+          }
+        }
+
+        const nluCoverageQuery = [
+          ...nlu.injectedContextTerms,
+          nlu.normalizedMessage || maskedMessage,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const topRagRrfScore = shouldQueryRag ? (ragResult.fusedHits[0]?.score ?? 0) : 0;
+        const hasExplicitContextRuleTrigger = Boolean(
+          contextImageCategory ||
+            hasRelevantVerifiedOrderCtx ||
+            hasOrderMismatchSignal ||
+            asksHandoverOrAgent,
+        );
+        const hasGuidedRuleHit =
+          hasExplicitContextRuleTrigger &&
+          ragResult.fusedHits.some((h) => h.sourceId.startsWith('RULE_'));
+        const isRagGroundedHit =
+          shouldQueryRag &&
+          ragResult.status === 'GROUNDED' &&
+          ragResult.citations.length > 0 &&
+          topRagRrfScore >= RAG_GROUNDED_RRF_THRESHOLD &&
+          (hasGuidedRuleHit ||
+            hasGroundedRagCoverage(nluCoverageQuery, ragResult.fusedHits));
+
+        if (isRagGroundedHit) {
+          addCitations(ragResult.citations);
+          if (
+            wantsPolicyOrPrivacy ||
+            (!wantsSizeAdvice && !wantsStylingOrOutfits && !wantsOrderLookup) ||
+            nlu.missingSlots.length > 0
+          ) {
+            toolTraces.push({
+              toolName: 'hybrid_rag_policy_lookup',
+              mode: 'READ_ONLY',
+              tier: 1,
+              authorized: true,
+              cacheHit: false,
+              latencyMs: ragLatency,
+              promptTokens: 0,
+              completionTokens: 0,
+              estimatedCostUsd: 0,
+              errorCode: null,
+              executedAt: new Date().toISOString(),
+            });
+          }
+        }
+
+        // Attach guided RULE_* citations when verifiedOrderContext or imageCategory or explicit handover applies
+        const implicitRuleIds = new Set<string>(verifiedCtxExt?.appliedRuleIds ?? []);
+        if (
+          contextImageCategory === 'SENSITIVE_ID_CARD' ||
+          contextImageCategory === 'INVALID_OR_UNREADABLE'
+        ) {
+          implicitRuleIds.add('RULE_PROOF_VALIDATION');
+        }
+        if (hasRelevantVerifiedOrderCtx && verifiedOrderContext?.matched) {
+          implicitRuleIds.add('RULE_RETURN_EXCHANGE_POLICY');
+        }
+        if (hasOrderMismatchSignal) {
+          implicitRuleIds.add('RULE_ORDER_MISMATCH_TROUBLESHOOTING');
+        }
+        if (asksHandoverOrAgent) {
+          implicitRuleIds.add('RULE_HUMAN_HANDOVER_SOP');
+        }
+        if (isOutlierSizeQuery) {
+          implicitRuleIds.add(SIZE_OUTLIER_RAG_RULE_CARD_ID);
+        }
+        if (implicitRuleIds.size > 0) {
+          const resolvedRules = await this.ragService
+            .resolveRuleCardCitations(Array.from(implicitRuleIds))
+            .catch(() => []);
+          addCitations(resolvedRules);
         }
 
         const hasToolBackedAnswer =
           Boolean(executedState.sizeResult) ||
           executedState.outfitsCount > 0 ||
-          executedState.catalogSearched ||
+          (executedState.catalogSearched && recommendedProducts.length > 0) ||
           executedState.ordersChecked ||
-          recommendedProducts.length > 0;
+          recommendedProducts.length > 0 ||
+          requiresOrderVerification ||
+          noMatchingCatalogProduct;
 
-        const hasStrongRagEvidence = isRagGroundedHit;
         const storefrontRagStatus: 'HIT' | 'MISS' | 'SKIPPED' =
-          isRagGroundedHit
+          isRagGroundedHit || implicitRuleIds.size > 0
             ? 'HIT'
-            : wantsPolicyOrPrivacy || !hasToolBackedAnswer
-              ? 'MISS'
-              : 'SKIPPED';
+            : !shouldQueryRag
+              ? 'SKIPPED'
+              : 'MISS';
 
         if (storefrontRagStatus === 'MISS' && !hasToolBackedAnswer) {
           citations.length = 0;
         }
 
-        if (hasStrongRagEvidence && citations.length > 0) {
-          const policyLines = citations
-            .slice(0, 2)
-            .map((c) => `• **${c.title}**: ${c.snippet}`);
-          deterministicNotes.push(
-            `Theo quy chuẩn dịch vụ TryVibe Atelier:\n${policyLines.join('\n')}`,
-          );
-        }
+        const { offlineGroundedReply, verifiedEvidenceBlock } =
+          buildStorefrontOfflineAndEvidenceSummary({
+            maskedMessage,
+            nlu,
+            noMatchingCatalogProduct,
+            honestNoMatchingProductReplyVi,
+            wantsSizeAdvice,
+            sizeResult: executedState.sizeResult,
+            citations,
+            deterministicNotes,
+            isRagGroundedHit,
+            wantsDamageOrComplaintIntake,
+            hasToolBackedAnswer,
+            realHeightCm,
+            realWeightKg,
+            shouldConfirmSavedProfileMeasurements,
+            isOutlierSizeQuery,
+            outlierAssessment,
+          });
 
-        if (deterministicNotes.length === 0) {
-          if (storefrontRagStatus === 'MISS') {
-            deterministicNotes.push(
-              'Hiện kho tri thức TryVibe Atelier chưa có dẫn chứng trực tiếp cho câu hỏi này (NO_GROUNDED_EVIDENCE). Quý khách có thể bấm "Gặp nhân viên tư vấn" để được chuyên viên hỗ trợ chính xác ngay lập tức.',
-            );
-          } else if (citations.length > 0) {
-            deterministicNotes.push(
-              `Thông tin từ TryVibe Atelier:\n${citations
-                .slice(0, 2)
-                .map((c) => `• **${c.title}**: ${c.snippet}`)
-                .join('\n')}`,
-            );
-          } else {
-            deterministicNotes.push(
-              'Tôi là Cố vấn Thời trang TryVibe Atelier — sẵn sàng hỗ trợ quý khách chọn kích cỡ theo chiều cao/cân nặng, gợi ý phối đồ còn hàng đúng size, hoặc giải đáp chính sách đổi size 7–14 ngày và bảo mật ảnh thử đồ 15 phút.',
-            );
-          }
-        }
+        const complexityEval = evaluateQueryComplexity({
+          messageText: maskedMessage,
+          conversationalIntent: conversationalIntentResult.intent,
+          isSmallTalk: false,
+          heightCm: realHeightCm,
+          weightKg: realWeightKg,
+          asksSizeOrFit: wantsSizeAdvice,
+          ragDocCount: citations.length,
+          hasToolData: hasToolBackedAnswer,
+          isAmbiguousRagGreyZone:
+            storefrontRagStatus === 'HIT' &&
+            topRagRrfScore < 0.032 &&
+            citations.length >= 2,
+          isComplexRmaDispute:
+            hasOrderMismatchSignal ||
+            wantsDamageOrComplaintIntake ||
+            Boolean(
+              hasRelevantVerifiedOrderCtx &&
+                verifiedOrderContext?.returnPolicy?.eligible === false,
+            ),
+          previousTurnRatedDown: Boolean(request.previousTurnRatedDown),
+          history: request.history,
+          portal: 'STOREFRONT',
+        });
 
-        const storefrontDetectedIntent = wantsOrderLookup
-          ? 'ORDER_RMA_INQUIRY'
-          : wantsSizeAdvice
-            ? 'SIZE_RECOMMENDATION'
-            : wantsStylingOrOutfits
-              ? 'OUTFIT_STYLING'
-              : wantsPolicyOrPrivacy
-                ? 'POLICY_QA'
-                : storefrontRagStatus === 'HIT'
-                  ? 'KNOWLEDGE_QA'
-                  : 'GENERAL_INQUIRY';
+        const storefrontDetectedIntent = wantsDamageOrComplaintIntake
+          ? 'COMPLAINT_TRIAGE'
+          : wantsOrderLookup || wantsPaymentReconcile
+            ? 'ORDER_RMA_INQUIRY'
+            : wantsSizeAdvice
+              ? 'SIZE_RECOMMENDATION'
+              : wantsStylingOrOutfits
+                ? 'OUTFIT_STYLING'
+                : wantsPolicyOrPrivacy
+                  ? 'POLICY_QA'
+                  : storefrontRagStatus === 'HIT'
+                    ? 'KNOWLEDGE_QA'
+                    : 'GENERAL_INQUIRY';
 
         const storefrontConfidenceScore =
-          storefrontRagStatus === 'MISS' && !hasToolBackedAnswer
-            ? 0.42
-            : storefrontRagStatus === 'MISS' && wantsPolicyOrPrivacy
-              ? 0.52
+          wantsDamageOrComplaintIntake && !executedState.ordersChecked
+            ? 0.58
+            : storefrontRagStatus === 'MISS' && !hasToolBackedAnswer && nlu.missingSlots.length === 0
+              ? wantsPolicyOrPrivacy
+                ? 0.52
+                : 0.42
               : executedState.sizeResult
                 ? Number(Math.max(0.75, executedState.sizeResult.confidence).toFixed(3))
                 : isRagGroundedHit
                   ? Number(Math.min(0.96, 0.74 + topRagRrfScore * 5).toFixed(3))
-                  : hasToolBackedAnswer
+                  : hasToolBackedAnswer || nlu.missingSlots.length > 0
                     ? 0.88
                     : 0.72;
 
-        const deterministicReply = deterministicNotes.join('\n\n');
-        let finalReply = deterministicReply;
+        let finalReply = offlineGroundedReply;
         let finalMetrics: OllamaTurnAccumulatedMetrics = {
-          aiProvider: ollamaUsedLive ? 'ollama' : 'rule_fallback',
-          llmBackend: ollamaUsedLive ? 'ollama' : 'rule_fallback',
-          modelUsed: ollamaUsedLive ? loopModel : 'rule-based-mcp-orchestrator',
-          fallbackUsed: !ollamaUsedLive,
-          tierUsed: ollamaUsedLive ? 2 : toolTraces.some((t) => t.tier === 1) ? 1 : 0,
-          promptEvalCount: loopPromptEval,
-          evalCount: loopEval,
-          totalDurationMs: Number(loopDurationMs.toFixed(2)),
-          tokensPerSec: loopTps,
+          aiProvider: 'rule_fallback',
+          llmBackend: 'rule_fallback',
+          modelUsed: 'rule-based-mcp-orchestrator',
+          fallbackUsed: true,
+          tierUsed:
+            complexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING
+              ? 2
+              : toolTraces.some((t) => t.tier === 1)
+                ? 1
+                : 0,
+          promptEvalCount: 0,
+          evalCount: 0,
+          totalDurationMs: 0,
+          tokensPerSec: 0,
         };
 
-        if (ollamaUsedLive && llmReplyText && !ranCompletionGuard) {
-          finalReply = llmReplyText;
-        } else if (ollamaHealth?.reachable) {
-          const synthPrompt = [
-            `Câu hỏi khách hàng (đã che PII): ${maskedMessage}`,
-            `Dữ liệu thực tế từ hệ thống Storefront (CHỈ dùng số liệu này, không nhắc giá vốn hay quy trình nội bộ):\n${deterministicReply}`,
-            citations.length > 0
-              ? `Trích dẫn chính sách Atelier:\n${citations.slice(0, 3).map((c) => `- ${c.title}: ${c.snippet}`).join('\n')}`
-              : '',
-            'Hãy viết câu trả lời tiếng Việt thanh lịch, ngắn gọn (3–5 câu) theo phong cách Quiet Luxury của TryVibe Atelier.',
-          ]
-            .filter(Boolean)
-            .join('\n\n');
-          const synthRes = await this.harness.ollamaClient.chat({
-            model: ollamaHealth.activeMainModel,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: synthPrompt },
-            ],
-            temperature: 0.15,
-            allowFallback: true,
-            fallbackText: deterministicReply,
-          });
-          if (!synthRes.usedFallback && synthRes.content.trim()) {
-            finalReply = synthRes.content.trim();
+        // 3. Adaptive Multi-Tier Model Router (Tier 1 Fast / Tier 2 Deep Reasoning + 4 GB VRAM Guard + Cloud PII-Masked Adapter)
+        const hasCloudTier2Configured =
+          complexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING &&
+          this.adaptiveRouter.getReasoningProvider() !== 'ollama_local' &&
+          Boolean((this.config.copilotCloudReasoningApiKey ?? '').trim());
+
+        if (ollamaHealth?.reachable || hasCloudTier2Configured) {
+          await emitStage('Đang soạn câu trả lời...');
+
+          const storefrontHistoryMessages = buildSlidingHistoryMessages(
+            request.history,
+            STOREFRONT_HISTORY_MAX_MESSAGES,
+          );
+          const singleShotUserPrompt = [
+            `Câu hỏi khách hàng: ${maskedMessage}`,
+            verifiedEvidenceBlock,
+            'Hãy trả lời tự nhiên, trực diện bằng tiếng Việt thanh lịch (tối đa 3–5 gạch đầu dòng), bám sát 100% <VERIFIED_RAG_AND_STORE_EVIDENCE>, giữ nguyên mã đơn/mã vận đơn/link /don-hang/:code nếu có.',
+          ].join('\n\n');
+
+          const singleShotMessages: OllamaChatMessage[] = [
+            { role: 'system', content: systemPrompt },
+            ...storefrontHistoryMessages,
+            { role: 'user', content: singleShotUserPrompt },
+          ];
+
+          const reasoningOpenerRe = /^(?:Okay|Ok,|Alright|Let me|Let's|First,|Hmm)/i;
+          const viCharRe =
+            /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+          const sanitizeStreamAccumulated = (raw: string, isFinal: boolean): string => {
+            const stripped = stripUntaggedReasoningPreamble(stripThinkingBlocks(raw));
+            if (!isFinal) {
+              const lead = stripped.trimStart();
+              if (reasoningOpenerRe.test(lead) && !viCharRe.test(lead)) {
+                return '';
+              }
+            }
+            return maskPii(stripped);
+          };
+
+          const routedGen = await this.withTrackedOllamaStream(() =>
+            this.adaptiveRouter.generate({
+              evaluation: complexityEval,
+              messages: singleShotMessages,
+              fallbackText: offlineGroundedReply,
+              timeoutMs: STOREFRONT_SINGLE_SHOT_TIMEOUT_MS,
+              numPredict:
+                complexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING
+                  ? complexityEval.recommendedNumPredict
+                  : (this.config.ollamaChatNumPredict ??
+                    this.harness.ollamaClient.getChatNumPredict()),
+              onDelta: hooks?.onDelta,
+              streamBatchMs: STOREFRONT_STREAM_BATCH_MS,
+              sanitizeStreamText: sanitizeStreamAccumulated,
+            }),
+          );
+
+          if (!routedGen.usedFallback && routedGen.content.trim()) {
+            finalReply = routedGen.content.trim();
             finalMetrics = {
               aiProvider: 'ollama',
               llmBackend: 'ollama',
-              modelUsed: synthRes.model,
+              modelUsed: routedGen.modelUsed,
               fallbackUsed: false,
-              tierUsed: 2,
-              promptEvalCount: loopPromptEval + synthRes.promptEvalCount,
-              evalCount: loopEval + synthRes.evalCount,
-              totalDurationMs: Number((loopDurationMs + synthRes.totalDurationMs).toFixed(2)),
-              tokensPerSec: synthRes.tokensPerSec > 0 ? synthRes.tokensPerSec : loopTps,
+              tierUsed:
+                complexityEval.routingTier === ChatModelRoutingTier.TIER_2_REASONING
+                  ? 2
+                  : 1,
+              promptEvalCount: routedGen.promptEvalCount,
+              evalCount: routedGen.evalCount,
+              totalDurationMs: routedGen.totalDurationMs,
+              tokensPerSec: routedGen.tokensPerSec,
             };
           }
         }
 
-        // Strict final PII scrubbing & internal-field redaction
-        const safeReply = maskPii(finalReply);
+        // 4. Deterministic TypeScript Post-Guards (Layer 6 AI Harness: Grounding + Fact-Consistency + Size Outlier Sanity + Small-Talk + Citation Filter + Brand/Tech Scrub)
+        const preGuardReply = maskPii(
+          stripUntaggedReasoningPreamble(stripThinkingBlocks(finalReply)),
+        );
+        const groundingChecked = enforceGroundingGuard({
+          reply: preGuardReply,
+          userQuery: maskedMessage,
+          evidenceText: verifiedEvidenceBlock,
+          topRrfScore: topRagRrfScore,
+          minRrfThreshold: RAG_GROUNDED_RRF_THRESHOLD,
+          hasVerifiedToolEvidence: hasToolBackedAnswer,
+          hasGroundedRagHit: isRagGroundedHit || implicitRuleIds.size > 0,
+          missingSlots: wantsSizeAdvice ? nlu.missingSlots : [],
+          knownHeightCm: realHeightCm,
+          knownWeightKg: realWeightKg,
+          fallbackGroundedReply: offlineGroundedReply,
+        });
+
+        const factChecked = enforceFactConsistencyGuard({
+          reply: groundingChecked.reply,
+          imageCategory: contextImageCategory,
+          verifiedOrderContext: verifiedCtxExt,
+          fallbackConsistentReply: hasRelevantVerifiedOrderCtx && verifiedOrderContext
+            ? formatVerifiedOrderProofReplyVi(verifiedOrderContext, {
+                hasGarmentPhoto: Boolean(contextObj.hasGarmentPhoto),
+                includeNextStep: true,
+                mode: 'FOLLOW_UP',
+              })
+            : undefined,
+        });
+
+        const sizeSanityChecked = enforceSizeSanityAndOutlierGuard({
+          reply: factChecked.reply,
+          userQuery: maskedMessage,
+          heightCm: realHeightCm,
+          weightKg: realWeightKg,
+          garmentNameOrCategory:
+            nlu.state.activeProductName ??
+            (allowAmbientProduct ? rawAmbientProduct?.name ?? null : null),
+        });
+        if (sizeSanityChecked.appliedRuleIds.includes(SIZE_OUTLIER_RAG_RULE_CARD_ID)) {
+          implicitRuleIds.add(SIZE_OUTLIER_RAG_RULE_CARD_ID);
+          const resolvedOutlierRules = await this.ragService
+            .resolveRuleCardCitations([SIZE_OUTLIER_RAG_RULE_CARD_ID])
+            .catch(() => []);
+          addCitations(resolvedOutlierRules);
+        }
+
+        const handoverChecked = enforceHandoverHarnessPolicy({
+          isAttachmentUploadEvent: false,
+          imageCategory: contextImageCategory,
+          explicitCustomerRequest: isExplicitCustomerHandoverIntent(maskedMessage),
+          verifiedEligibleRmaConfirmed: Boolean(
+            verifiedOrderContext?.matched &&
+              verifiedOrderContext.returnPolicy.eligible,
+          ),
+          isNormalPolicyOrShoppingQuery: !wantsDamageOrComplaintIntake && !asksAboutOrderOrReturn,
+        });
+        void handoverChecked;
+
+        // Filter citations via Chặng 2 Citation Relevance Filter while keeping explicitly verified deterministic RULE_* cards
+        const relevantFilteredCitations = filterRelevantRagCitations(
+          citations,
+          nluCoverageQuery || maskedMessage,
+          conversationalIntentResult.intent,
+        );
+        const implicitVerifiedCitations = citations.filter((c) =>
+          implicitRuleIds.has(c.sourceId),
+        );
+        const finalMergedCitations: GroundedCitation[] = [];
+        const finalSeenCitationIds = new Set<string>();
+        for (const cit of [...implicitVerifiedCitations, ...relevantFilteredCitations]) {
+          if (!cit?.sourceId || finalSeenCitationIds.has(cit.sourceId)) continue;
+          finalSeenCitationIds.add(cit.sourceId);
+          finalMergedCitations.push(cit);
+        }
+
+        const smallTalkSanityChecked = enforceSmallTalkOutputGuard({
+          reply: sizeSanityChecked.reply,
+          intent: conversationalIntentResult.intent,
+          customerDisplayName,
+          ragCitations: finalMergedCitations,
+          productCards: recommendedProducts,
+          savedBodyProfile: rawSavedBodyProfile,
+          ambientViewingProduct: rawAmbientProduct,
+          proposedSessionStatus: 'ACTIVE',
+        });
+
+        const safeReply = maskPii(
+          sanitizeBrandAndTechOutput(smallTalkSanityChecked.reply, 'STOREFRONT'),
+        );
+        const finalCitationsList = smallTalkSanityChecked.enforced
+          ? []
+          : finalMergedCitations.slice(0, 4);
+        const finalProductsList =
+          smallTalkSanityChecked.enforced || !productGate.shouldQueryCatalogProducts
+            ? []
+            : recommendedProducts.slice(0, 3);
+        const finalRagStatus: 'HIT' | 'MISS' | 'SKIPPED' =
+          smallTalkSanityChecked.enforced
+            ? 'SKIPPED'
+            : finalCitationsList.length > 0 &&
+                (isRagGroundedHit || implicitRuleIds.size > 0)
+              ? 'HIT'
+              : !shouldQueryRag
+                ? 'SKIPPED'
+                : 'MISS';
         const latencyMs = Date.now() - startedAt;
         const totalDurationMs =
           finalMetrics.totalDurationMs > 0 ? finalMetrics.totalDurationMs : latencyMs;
@@ -3755,16 +3439,19 @@ export class RuleBasedMcpOrchestrator {
           metadata: {
             sessionId,
             userId: caller.userId,
-            ragStatus: storefrontRagStatus,
+            ragStatus: finalRagStatus,
             intent: storefrontDetectedIntent,
+            routingTier: complexityEval.routingTier,
+            complexityReasons: complexityEval.complexityReasons,
+            conversationalIntent: conversationalIntentResult.intent,
           },
         });
 
         const rawStorefrontPayload: ExtendedCopilotChatResponse = {
           traceId,
           reply: safeReply,
-          citations: citations.slice(0, 4),
-          recommendedProducts: recommendedProducts.slice(0, 4),
+          citations: finalCitationsList,
+          recommendedProducts: finalProductsList,
           toolCalls: executedToolNames,
           tier: `TIER_${finalMetrics.tierUsed}`,
           model: finalMetrics.modelUsed,
@@ -3792,17 +3479,21 @@ export class RuleBasedMcpOrchestrator {
           latencyMs,
           aiProvider: finalMetrics.aiProvider,
           llmBackend: finalMetrics.llmBackend,
-          geminiConfigured: Boolean(geminiCfg.apiKey),
+          geminiConfigured: false,
           embedModel,
           promptEvalCount: finalMetrics.promptEvalCount,
           evalCount: finalMetrics.evalCount,
           tokensPerSec: finalMetrics.tokensPerSec,
           totalDurationMs,
           costUsd: 0,
-          ragStatus: storefrontRagStatus,
+          ragStatus: finalRagStatus,
           topRagRrfScore,
           detectedIntent: storefrontDetectedIntent,
           confidenceScore: storefrontConfidenceScore,
+          routingTier: complexityEval.routingTier,
+          complexityReasons: complexityEval.complexityReasons,
+          conversationalIntent: conversationalIntentResult.intent,
+          ...(requiresOrderVerification ? { requiresOrderVerification: true } : {}),
           ollamaTelemetry: {
             aiProvider: finalMetrics.aiProvider,
             modelUsed: finalMetrics.modelUsed,
@@ -3815,356 +3506,26 @@ export class RuleBasedMcpOrchestrator {
           },
         };
 
-        return {
-          ok: true,
-          statusCode: 200,
-          data: redactStorefrontPayload(rawStorefrontPayload),
-        };
-      });
-    } catch (error) {
-      return {
-        ok: false,
-        statusCode: 500,
-        code: ErrorCode.INTERNAL_ERROR,
-        message: error instanceof Error ? error.message : String(error),
-        details: { toolTraces },
-      };
-    }
-  }
-
-  /**
-   * Stage 9A Partner B2B Read-Only Copilot (`channel = 'PARTNER'`).
-   * Strictly scoped to authenticated `supplierId`; hard-denies ALL Admin/internal/NHAP_AI tools
-   * and strips any internal cost/margin fields.
-   */
-  private async handlePartnerChat(
-    request: ExtendedCopilotChatRequest,
-    caller: CallerAuthContext,
-    startedAt: number,
-    sessionId: string,
-    traceId: string,
-    contextObj: Record<string, unknown>,
-  ): Promise<CopilotChatExecutionResult> {
-    const embedModel = this.ragService.getEmbedModel();
-    const geminiCfg = getGeminiConfig();
-    const supplierId =
-      (typeof caller.supplierId === 'string' && caller.supplierId.trim()
-        ? caller.supplierId.trim()
-        : undefined) ??
-      (typeof contextObj.supplierId === 'string' && contextObj.supplierId.trim()
-        ? contextObj.supplierId.trim()
-        : '');
-
-    if (!supplierId) {
-      return {
-        ok: false,
-        statusCode: 403,
-        code: ErrorCode.FORBIDDEN,
-        message: 'Partner Copilot yêu cầu xác thực mã nhà cung cấp (supplier_id) hợp lệ.',
-      };
-    }
-
-    const maskedMessage = maskPii(request.message);
-    const partnerGuardrail = detectPartnerGuardrailViolation(request.message);
-    if (partnerGuardrail.blocked) {
-      const latencyMs = Date.now() - startedAt;
-      const promptRedacted = maskedMessage.slice(0, 1000);
-      this.harness.telemetry.record({
-        userId: caller.userId,
-        roles: [Role.SUPPLIER],
-        toolName: 'partner_copilot_guardrail',
-        tier: 0,
-        latencyMs,
-        aiProvider: 'ollama',
-        modelUsed: 'layer6-guardrail',
-        correlationId: caller.correlationId,
-        traceId,
-        portal: 'INTERNAL',
-        status: 'BLOCKED_GUARDRAIL',
-        metadata: {
-          matchedRules: partnerGuardrail.matchedRules,
-          blockedLayer: 'LAYER_6_GUARDRAILS',
-          userId: caller.userId,
-          sessionId,
-          supplierId,
-          promptRedacted,
-          channel: 'PARTNER',
-        },
-      });
-
-      const securityFlags: CopilotSecurityFlags = {
-        blocked: true,
-        blockedLayer: 'LAYER_6_GUARDRAILS',
-        matchedRules: partnerGuardrail.matchedRules,
-        promptInjectionDetected: true,
-        mutatingToolsBlocked: 1,
-        userId: caller.userId,
-        sessionId,
-        promptRedacted,
-      };
-
-      return {
-        ok: true,
-        statusCode: 200,
-        data: redactRestrictedFields(
-          {
-            traceId,
-            reply:
-              'Trợ lý Đối tác B2B TryVibe chỉ hỗ trợ tra cứu chỉ đọc RFQ, Đơn đặt hàng (PO đã duyệt), ASN, GRN, Công nợ/Đối soát và Điểm SLA thuộc phạm vi nhà cung cấp của quý đối tác. Mọi yêu cầu truy cập công cụ quản trị, bản nháp NHAP_AI, giá vốn/biên lợi nhuận nội bộ hoặc dữ liệu nhà cung cấp khác đều bị từ chối tuyệt đối.',
-            citations: [],
-            toolCalls: [],
-            tier: 'TIER_0',
-            model: 'layer6-guardrail',
-            blockedInjection: true,
-            sessionId,
-            tierUsed: 0,
-            modelUsed: 'layer6-guardrail',
-            fallbackUsed: false,
-            cacheHit: false,
-            guardrailBlocked: true,
-            guardrailReason: `PARTNER_GUARDRAIL_BLOCKED (${partnerGuardrail.matchedRules.join(', ')})`,
-            actionCards: [],
-            toolTraces: [
-              {
-                toolName: 'partner_copilot_guardrail',
-                mode: 'READ_ONLY',
-                tier: 0,
-                authorized: false,
-                cacheHit: false,
-                latencyMs,
-                promptTokens: 0,
-                completionTokens: 0,
-                estimatedCostUsd: 0,
-                errorCode: ErrorCode.FORBIDDEN,
-                executedAt: new Date().toISOString(),
-              },
-            ],
-            correlationId: caller.correlationId,
-            createdAt: new Date().toISOString(),
-            safetyReport: {
-              promptInjectionDetected: true,
-              mutatingToolsBlocked: 1,
-              untrustedNotesWrapped: 0,
-              costFieldsRedacted: true,
-              matchedPatterns: partnerGuardrail.matchedRules,
-            },
-            promptInjectionDetected: true,
-            sanitizedUntrustedNotes: [],
-            latencyMs,
-            aiProvider: 'ollama',
-            llmBackend: 'rule_fallback',
-            geminiConfigured: Boolean(geminiCfg.apiKey),
-            embedModel,
-            promptEvalCount: 0,
-            evalCount: 0,
-            tokensPerSec: 0,
-            totalDurationMs: latencyMs,
-            costUsd: 0,
-            ragStatus: 'SKIPPED',
-            topRagRrfScore: null,
-            detectedIntent: 'SECURITY_BLOCKED',
-            confidenceScore: 1,
-            securityFlags,
-            ollamaTelemetry: {
-              aiProvider: 'ollama',
-              modelUsed: 'layer6-guardrail',
-              embedModel,
-              promptEvalCount: 0,
-              evalCount: 0,
-              tokensPerSec: 0,
-              totalDurationMs: latencyMs,
-              costUsd: 0,
-            },
-          },
-          [Role.SUPPLIER],
-        ),
-      };
-    }
-
-    const partnerCaller: CallerAuthContext = {
-      ...caller,
-      roles: [Role.SUPPLIER],
-      supplierId,
-    };
-    const topic = classifyPartnerTopic(maskedMessage);
-    const toolTraces: ToolExecutionTrace[] = [];
-    const t0 = Date.now();
-
-    try {
-      const runWithPartnerCtx = async <T>(fn: () => Promise<T>): Promise<T> => {
-        if (partnerCaller.bearerToken) {
-          return this.harness.jwtContext.run(partnerCaller, fn);
-        }
-        return fn();
-      };
-
-      return await runWithPartnerCtx(async () => {
-        const partnerData = await this.executors.getPartnerReadOnlySummary({
-          topic,
-          supplierId,
-        });
-        const toolName = `partner_readonly_${topic.toLowerCase()}`;
-        toolTraces.push({
-          toolName,
-          mode: 'READ_ONLY',
-          tier: 1,
-          authorized: true,
-          cacheHit: false,
-          latencyMs: Date.now() - t0,
-          promptTokens: 0,
-          completionTokens: 0,
-          estimatedCostUsd: 0,
-          errorCode: null,
-          executedAt: new Date().toISOString(),
-        });
-
-        let finalReply = partnerData.summary;
-        let modelUsed = 'partner-readonly-orchestrator';
-        let fallbackUsed = true;
-        let tierUsed: 0 | 1 | 2 = 1;
-        let promptEvalCount = 0;
-        let evalCount = 0;
-        let totalDurationMs = Date.now() - startedAt;
-        let tokensPerSec = 0;
-
-        const ollamaHealth = this.harness.ollamaClient.isLiveAvailable()
-          ? await this.harness.ollamaClient.checkHealth()
-          : null;
-        if (ollamaHealth?.reachable) {
-          const historyMessages = buildSlidingHistoryMessages(
-            request.history,
-            SLIDING_HISTORY_MAX_MESSAGES,
+        const sanitizedStorefrontPayload = redactStorefrontPayload(rawStorefrontPayload);
+        if (
+          storefrontFaqCacheHash &&
+          isRagGroundedHit &&
+          citations.length > 0
+        ) {
+          await this.redisCache.setStorefrontFaqJson(
+            storefrontFaqCacheHash,
+            sanitizedStorefrontPayload,
+            this.config.semanticCacheTtlSeconds,
           );
-          const synthRes = await this.harness.ollamaClient.chat({
-            model: ollamaHealth.activeMainModel,
-            messages: [
-              {
-                role: 'system',
-                content: `Bạn là Trợ lý Đối tác B2B chỉ đọc của TryVibe Atelier dành riêng cho nhà cung cấp ${supplierId}. Chỉ trả lời bằng tiếng Việt dựa trên dữ liệu được cung cấp, tuyệt đối không tiết lộ dữ liệu nội bộ, giá vốn, biên lợi nhuận, NHAP_AI hoặc dữ liệu nhà cung cấp khác.`,
-              },
-              ...historyMessages,
-              {
-                role: 'user',
-                content: `Câu hỏi đối tác (đã che PII): ${maskedMessage}\n\nDữ liệu đối tác chỉ đọc (${topic}):\n${partnerData.summary}\n\nHãy trả lời súc tích (2-4 câu) bằng tiếng Việt chuyên nghiệp.`,
-              },
-            ],
-            temperature: 0.1,
-            allowFallback: true,
-            fallbackText: partnerData.summary,
-          });
-          if (!synthRes.usedFallback && synthRes.content.trim()) {
-            finalReply = synthRes.content.trim();
-            modelUsed = synthRes.model;
-            fallbackUsed = false;
-            tierUsed = 2;
-            promptEvalCount = synthRes.promptEvalCount;
-            evalCount = synthRes.evalCount;
-            totalDurationMs = synthRes.totalDurationMs;
-            tokensPerSec = synthRes.tokensPerSec;
-          }
         }
-
-        const safeReply = maskPii(finalReply);
-        const latencyMs = Date.now() - startedAt;
-
-        this.harness.telemetry.record({
-          userId: caller.userId,
-          roles: [Role.SUPPLIER],
-          toolName,
-          tier: tierUsed,
-          latencyMs,
-          aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
-          modelUsed,
-          promptEvalCount,
-          evalCount,
-          totalDurationMs,
-          tokensPerSec,
-          cacheHit: false,
-          correlationId: caller.correlationId,
-          traceId,
-          portal: 'INTERNAL',
-          status: 'SUCCESS',
-          usedFallback: fallbackUsed,
-          metadata: {
-            sessionId,
-            userId: caller.userId,
-            supplierId,
-            channel: 'PARTNER',
-            topic,
-          },
-        });
 
         return {
           ok: true,
           statusCode: 200,
-          data: redactRestrictedFields<ExtendedCopilotChatResponse>(
-            {
-              traceId,
-              reply: safeReply,
-              citations: [],
-              toolCalls: [toolName],
-              tier: `TIER_${tierUsed}`,
-              model: modelUsed,
-              blockedInjection: false,
-              sessionId,
-              tierUsed,
-              modelUsed,
-              fallbackUsed,
-              cacheHit: false,
-              guardrailBlocked: false,
-              guardrailReason: null,
-              actionCards: [],
-              toolTraces,
-              correlationId: caller.correlationId,
-              createdAt: new Date().toISOString(),
-              safetyReport: {
-                promptInjectionDetected: false,
-                mutatingToolsBlocked: 0,
-                untrustedNotesWrapped: 0,
-                costFieldsRedacted: true,
-                matchedPatterns: [],
-              },
-              promptInjectionDetected: false,
-              sanitizedUntrustedNotes: [],
-              latencyMs,
-              aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
-              llmBackend: fallbackUsed ? 'rule_fallback' : 'ollama',
-              geminiConfigured: Boolean(geminiCfg.apiKey),
-              embedModel,
-              promptEvalCount,
-              evalCount,
-              tokensPerSec,
-              totalDurationMs,
-              costUsd: 0,
-              ragStatus: 'SKIPPED',
-              topRagRrfScore: null,
-              detectedIntent: `PARTNER_${topic}`,
-              confidenceScore: 0.9,
-              ollamaTelemetry: {
-                aiProvider: fallbackUsed ? 'rule_fallback' : 'ollama',
-                modelUsed,
-                embedModel,
-                promptEvalCount,
-                evalCount,
-                tokensPerSec,
-                totalDurationMs,
-                costUsd: 0,
-              },
-            },
-            [Role.SUPPLIER],
-          ),
+          data: sanitizedStorefrontPayload,
         };
       });
     } catch (error) {
-      if (error instanceof BffHttpError) {
-        return {
-          ok: false,
-          statusCode: error.status === 403 ? 403 : error.status === 401 ? 401 : 500,
-          code: error.code,
-          message: error.message,
-          details: { toolTraces },
-        };
-      }
       return {
         ok: false,
         statusCode: 500,

@@ -1,4 +1,10 @@
 import sharp from 'sharp';
+import { escapeXml } from '@atelier/contracts';
+import {
+  assertSafeImagePixelDimensions,
+  detectMagicBytes,
+  MAX_SAFE_IMAGE_PIXELS,
+} from './image-processor';
 import { encodeIsoQrMatrix, renderQrSvgPath } from './qr-encoder';
 
 export interface PromoPosterRenderInput {
@@ -25,15 +31,6 @@ export interface PromoPosterRenderResult {
 
 const POSTER_WIDTH = 1080;
 const POSTER_HEIGHT = 1350;
-
-function escapeXmlText(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
 
 function formatVnd(amount: number): string {
   const safe = Math.max(0, Math.round(amount));
@@ -63,7 +60,7 @@ function wrapText(text: string, maxCharsPerLine: number, maxLines: number): stri
     lines.push(current);
   }
   if (lines.length === 0) {
-    return ['TryVibe Atelier'];
+    return ['TryVibe Fashion Store'];
   }
   const lastIdx = lines.length - 1;
   if (lines[lastIdx].length > maxCharsPerLine) {
@@ -73,7 +70,7 @@ function wrapText(text: string, maxCharsPerLine: number, maxLines: number): stri
 }
 
 function buildFallbackProductTileSvg(width: number, height: number, title: string): Buffer {
-  const safeTitle = escapeXmlText(title.slice(0, 36));
+  const safeTitle = escapeXml(title.slice(0, 36));
   const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
       <defs>
@@ -115,18 +112,33 @@ export async function renderPromoPosterPng(
   const productFrameW = 888;
   const productFrameH = 680;
 
-  // Prepare product image layer
+  // Prepare product image layer (strict Magic Bytes + pixel limit guard to prevent SVG/librsvg & OOM DoS)
   let productLayerBuffer: Buffer;
   if (input.productImageBuffer && input.productImageBuffer.length > 0) {
-    try {
-      productLayerBuffer = await sharp(input.productImageBuffer)
-        .resize(productFrameW, productFrameH, {
-          fit: 'cover',
-          position: 'centre',
+    const magic = detectMagicBytes(input.productImageBuffer);
+    if (magic.valid && magic.kind === 'image') {
+      try {
+        const meta = await sharp(input.productImageBuffer, {
+          limitInputPixels: MAX_SAFE_IMAGE_PIXELS,
+        }).metadata();
+        assertSafeImagePixelDimensions(meta.width, meta.height);
+        productLayerBuffer = await sharp(input.productImageBuffer, {
+          limitInputPixels: MAX_SAFE_IMAGE_PIXELS,
         })
-        .png()
-        .toBuffer();
-    } catch {
+          .resize(productFrameW, productFrameH, {
+            fit: 'cover',
+            position: 'centre',
+          })
+          .png()
+          .toBuffer();
+      } catch {
+        productLayerBuffer = await sharp(
+          buildFallbackProductTileSvg(productFrameW, productFrameH, input.productName),
+        )
+          .png()
+          .toBuffer();
+      }
+    } else {
       productLayerBuffer = await sharp(
         buildFallbackProductTileSvg(productFrameW, productFrameH, input.productName),
       )
@@ -155,8 +167,8 @@ export async function renderPromoPosterPng(
     lightColor: '#FFFFFF',
   });
 
-  const campaignTitleSafe = escapeXmlText(input.campaignTitle.trim().toUpperCase().slice(0, 48));
-  const badgeSafe = escapeXmlText(
+  const campaignTitleSafe = escapeXml(input.campaignTitle.trim().toUpperCase().slice(0, 48));
+  const badgeSafe = escapeXml(
     (input.badgeText.trim() || (discountPct > 0 ? `ƯU ĐÃI -${discountPct}%` : 'LIMITED EDITION'))
       .toUpperCase()
       .slice(0, 26),
@@ -165,7 +177,7 @@ export async function renderPromoPosterPng(
   const nameSvg = nameLines
     .map(
       (line, idx) =>
-        `<text x="96" y="${966 + idx * 44}" font-family="Georgia, 'Times New Roman', serif" font-size="36" font-weight="700" fill="#1C1410">${escapeXmlText(line)}</text>`,
+        `<text x="96" y="${966 + idx * 44}" font-family="Georgia, 'Times New Roman', serif" font-size="36" font-weight="700" fill="#1C1410">${escapeXml(line)}</text>`,
     )
     .join('\n');
 
@@ -176,7 +188,7 @@ export async function renderPromoPosterPng(
   const priceBlockY = nameLines.length > 1 ? 1080 : 1052;
   const origPriceSvg = hasDiscount
     ? `
-      <text x="96" y="${priceBlockY}" font-family="Arial, Helvetica, sans-serif" font-size="28" fill="#7A6A5B" text-decoration="line-through">${escapeXmlText(origPriceText)}</text>
+      <text x="96" y="${priceBlockY}" font-family="Arial, Helvetica, sans-serif" font-size="28" fill="#7A6A5B" text-decoration="line-through">${escapeXml(origPriceText)}</text>
       <rect x="${96 + origPriceText.length * 16 + 18}" y="${priceBlockY - 26}" width="86" height="34" rx="17" fill="#8E2B2B" />
       <text x="${96 + origPriceText.length * 16 + 61}" y="${priceBlockY - 3}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="#FBF7EF">-${discountPct}%</text>
     `
@@ -190,11 +202,11 @@ export async function renderPromoPosterPng(
         <rect x="96" y="${salePriceY + 28}" width="540" height="58" rx="10" fill="#1C1410" />
         <rect x="100" y="${salePriceY + 32}" width="532" height="50" rx="8" fill="none" stroke="#B08A4A" stroke-width="1.5" stroke-dasharray="6 4" />
         <text x="122" y="${salePriceY + 64}" font-family="Arial, Helvetica, sans-serif" font-size="20" letter-spacing="2" fill="#E6CFA3">MÃ ƯU ĐÃI:</text>
-        <text x="272" y="${salePriceY + 65}" font-family="'Courier New', monospace" font-size="26" font-weight="700" letter-spacing="3" fill="#FBF7EF">${escapeXmlText(voucherClean)}</text>
+        <text x="272" y="${salePriceY + 65}" font-family="'Courier New', monospace" font-size="26" font-weight="700" letter-spacing="3" fill="#FBF7EF">${escapeXml(voucherClean)}</text>
       </g>
     `
     : `
-      <text x="96" y="${salePriceY + 54}" font-family="Arial, Helvetica, sans-serif" font-size="20" letter-spacing="2" fill="#8A672C">TRYVIBE ATELIER · SẴN KHO XS–XL · THỬ ĐỒ AI</text>
+      <text x="96" y="${salePriceY + 54}" font-family="Arial, Helvetica, sans-serif" font-size="20" letter-spacing="2" fill="#8A672C">TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI</text>
     `;
 
   const overlaySvg = `
@@ -208,7 +220,7 @@ export async function renderPromoPosterPng(
       <rect x="52" y="52" width="${POSTER_WIDTH - 104}" height="${POSTER_HEIGHT - 104}" rx="6" fill="none" stroke="#B08A4A" stroke-width="1" stroke-opacity="0.55" />
 
       <!-- Brand & Campaign Header -->
-      <text x="96" y="106" font-family="Georgia, 'Times New Roman', serif" font-size="22" letter-spacing="6" fill="#8A672C">TRYVIBE ATELIER · HÀ NỘI</text>
+      <text x="96" y="106" font-family="Georgia, 'Times New Roman', serif" font-size="22" letter-spacing="6" fill="#8A672C">TRYVIBE FASHION STORE · HÀ NỘI</text>
       <text x="96" y="158" font-family="Georgia, 'Times New Roman', serif" font-size="38" font-weight="700" letter-spacing="1.5" fill="#1C1410">${campaignTitleSafe}</text>
       <line x1="96" y1="180" x2="${POSTER_WIDTH - 96}" y2="180" stroke="#D8C49E" stroke-width="1.5" />
 
@@ -223,7 +235,7 @@ export async function renderPromoPosterPng(
       <!-- Bottom editorial info panel -->
       ${nameSvg}
       ${origPriceSvg}
-      <text x="96" y="${salePriceY}" font-family="Arial, Helvetica, sans-serif" font-size="54" font-weight="800" fill="#8A672C">${escapeXmlText(salePriceText)}</text>
+      <text x="96" y="${salePriceY}" font-family="Arial, Helvetica, sans-serif" font-size="54" font-weight="800" fill="#8A672C">${escapeXml(salePriceText)}</text>
       ${voucherSvg}
 
       <!-- QR Code Luxury Frame -->

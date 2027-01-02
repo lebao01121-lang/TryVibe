@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { HttpException, HttpStatus } from '@nestjs/common';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DECART_DEFAULT_VTON_MODEL,
@@ -46,7 +47,7 @@ import {
   RealtimeGateway,
   TRYON_STREAM_HARD_CAP_MS,
 } from '../realtime/realtime.gateway';
-import { StorefrontCommerceTryOnController } from './storefront-commerce-tryon.controller';
+import { StorefrontCommerceTryOnController, resolveTryOnQualityMode } from './storefront-commerce-tryon.controller';
 
 function createMockBffConfig(): BffConfig {
   return {
@@ -104,7 +105,7 @@ function makeJwtUser(overrides: Partial<JwtAccessPayload> = {}): JwtAccessPayloa
     roles: [Role.SUPER_ADMIN],
     permissions: [],
     supplierId: null,
-    loyaltyTier: 'BRONZE',
+    loyaltyTier: 'MEMBER',
     mfaVerified: true,
     permissionVersion: 1,
     jti: 'jti-001',
@@ -1514,6 +1515,48 @@ describe('Stage 2 & Stage 4 Try-On Contracts, BFF Proxies & 0:40 Stream Circuit 
     expect((cloudBody.data as Record<string, unknown>).contentType).toBe('video/mp4');
   });
 
+  it('streams a result picture as the verified caller, uncached, and passes a refusal through', async () => {
+    expect(
+      Reflect.getMetadata('__guards__', StorefrontCommerceTryOnController.prototype.getTryOnJobImage),
+    ).toEqual([CustomerAuthGuard]);
+
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const owner = makeJwtUser({ roles: [Role.CUSTOMER] });
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(owner),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+    const makeReq = () =>
+      ({ headers: { 'x-user-id': 'spoofed' }, ip: '127.0.0.1' }) as unknown as AuthenticatedRequest;
+
+    const picture = Buffer.from([0x52, 0x49, 0x46, 0x46, 0xff, 0x00]);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(picture, {
+        status: 200,
+        headers: { 'content-type': 'image/webp' },
+      }),
+    );
+    const okRes = createResMock();
+    await ctrl.getTryOnJobImage('job/1', makeReq(), okRes.res);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:4009/v1/tryon/jobs/job%2F1/image');
+    expect(new Headers(init?.headers).get('x-user-id')).toBe(owner.sub);
+    expect(okRes.getStatus()).toBe(200);
+    expect(okRes.getBody()).toEqual(picture);
+    expect(okRes.getHeader('cache-control')).toBe('private, no-store');
+
+    fetchSpy.mockResolvedValueOnce(
+      new globalThis.Response(JSON.stringify({ success: false, error: { code: 'FORBIDDEN' } }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const deniedRes = createResMock();
+    await ctrl.getTryOnJobImage('job-2', makeReq(), deniedRes.res);
+    expect(deniedRes.getStatus()).toBe(403);
+  });
+
   it('differentiates 504 UPSTREAM_TIMEOUT from 503 DEPENDENCY_UNAVAILABLE in HttpProxyService', async () => {
     const config = createMockBffConfig();
     const proxy = new HttpProxyService(config);
@@ -1586,7 +1629,7 @@ describe('Stage 2 & Stage 4 Try-On Contracts, BFF Proxies & 0:40 Stream Circuit 
     });
 
     await ctrl.synthesizeTryOn(synthReq.body, synthReq, createResMock().res);
-    expect(proxySpy.mock.calls[0]?.[0]?.timeoutMs).toBe(135_000);
+    expect(proxySpy.mock.calls[0]?.[0]?.timeoutMs).toBe(165_000);
 
     await ctrl.generateAdminTryOnLookbook(
       { seasonSlug: 'di-san-ao-dai', garmentCategory: 'AO_DAI', useTryVibeLora: true },
@@ -1594,7 +1637,7 @@ describe('Stage 2 & Stage 4 Try-On Contracts, BFF Proxies & 0:40 Stream Circuit 
       createResMock().res,
       adminUser,
     );
-    expect(proxySpy.mock.calls[1]?.[0]?.timeoutMs).toBe(135_000);
+    expect(proxySpy.mock.calls[1]?.[0]?.timeoutMs).toBe(165_000);
 
     await ctrl.getTryOnJob(
       'job-status-1',
@@ -1660,6 +1703,708 @@ describe('Stage 2 & Stage 4 Try-On Contracts, BFF Proxies & 0:40 Stream Circuit 
     expect(offlineRes.getStatus()).toBe(503);
     expect((offlineRes.getBody() as { error: { code: string } }).error.code).toBe(
       ErrorCode.DEPENDENCY_UNAVAILABLE,
+    );
+  });
+
+  it('forwards qualityMode fast|hd to ai-tryon, rejects other values, and only alters the fallback cache key for fast', async () => {
+    expect(resolveTryOnQualityMode({})).toEqual({ ok: true, value: undefined });
+    expect(resolveTryOnQualityMode({ qualityMode: ' FAST ' })).toEqual({ ok: true, value: 'fast' });
+    expect(resolveTryOnQualityMode({ quality_mode: 'hd' })).toEqual({ ok: true, value: 'hd' });
+    expect(resolveTryOnQualityMode({ qualityMode: 'ultra' })).toEqual({ ok: false });
+    expect(resolveTryOnQualityMode({ qualityMode: 12 })).toEqual({ ok: false });
+
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+    const baseBody = {
+      privacyConsent: true,
+      personFrameHash: 'hash-quality-1',
+      lightingPreset: 'atelier',
+      garments: [{ productId: 'p1', variantId: 'v1', slot: 'upper' }],
+    };
+    const makeReq = (body: Record<string, unknown>) =>
+      ({
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-quality-1' },
+        body,
+        ip: '127.0.0.1',
+      }) as unknown as BufferedTryOnRequest;
+
+    // Upstream unreachable -> BFF emits its own fallback X-Cache-Key we can compare
+    const proxySpy = vi.spyOn(proxy, 'request').mockResolvedValue({
+      ok: false,
+      status: 503,
+      rawText: '',
+      contentType: 'application/json',
+      setCookies: [],
+      body: { success: false, error: { code: ErrorCode.DEPENDENCY_UNAVAILABLE } },
+    });
+    const fallbackKeyFor = async (body: Record<string, unknown>) => {
+      const r = createResMock();
+      await ctrl.synthesizeTryOn(body, makeReq(body), r.res);
+      return { key: r.getHeader('x-cache-key'), status: r.getStatus() };
+    };
+
+    const legacy = await fallbackKeyFor(baseBody);
+    const hd = await fallbackKeyFor({ ...baseBody, qualityMode: 'hd' });
+    const fast = await fallbackKeyFor({ ...baseBody, qualityMode: 'fast' });
+    expect(typeof legacy.key).toBe('string');
+    expect(hd.key).toBe(legacy.key);
+    expect(fast.key).not.toBe(legacy.key);
+
+    const forwardedFast = proxySpy.mock.calls[2]?.[0]?.body as Record<string, unknown>;
+    expect(forwardedFast.qualityMode).toBe('fast');
+    const forwardedLegacy = proxySpy.mock.calls[0]?.[0]?.body as Record<string, unknown>;
+    expect('qualityMode' in forwardedLegacy).toBe(false);
+
+    const snake = await fallbackKeyFor({ ...baseBody, quality_mode: 'HD' });
+    expect(snake.key).toBe(legacy.key);
+    const forwardedSnake = proxySpy.mock.calls[3]?.[0]?.body as Record<string, unknown>;
+    expect(forwardedSnake.qualityMode).toBe('hd');
+    expect('quality_mode' in forwardedSnake).toBe(false);
+
+    // Invalid value -> 400 VALIDATION_ERROR, never proxied upstream
+    const callsBefore = proxySpy.mock.calls.length;
+    const badRes = createResMock();
+    const badBody = { ...baseBody, qualityMode: 'ultra' };
+    await ctrl.synthesizeTryOn(badBody, makeReq(badBody), badRes.res);
+    expect(badRes.getStatus()).toBe(400);
+    expect((badRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.VALIDATION_ERROR,
+    );
+    expect(proxySpy.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('guards POST /bff/v1/storefront/tryon/live-frame and preserves inProcessCpuEngine capabilities on macOS', async () => {
+    const guards = Reflect.getMetadata(
+      '__guards__',
+      StorefrontCommerceTryOnController.prototype.synthesizeTryOnLiveFrame,
+    );
+    expect(guards).toEqual([CustomerAuthGuard, PrivacyConsentAndRoomAuthGuard]);
+
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+
+    // 1. Capabilities preserves inProcessCpuEngine=true & localWorkerOnline=true on Apple Silicon macOS
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            activeTier: TryOnProviderTier.TIER2_CLOUD_HD_IMAGE,
+            realtimeVideoAvailable: false,
+            hdImageVtonAvailable: true,
+            activeProviders: ['SELF_HOSTED_ONNX_CPU'],
+            maxStreamSeconds: 40,
+            streamMaxSeconds: 40,
+            streamVtonAvailable: false,
+            liveVideoProvider: 'none',
+            retentionSeconds: 900,
+            requiresPrivacyConsent: true,
+            securityShieldsActive: [...TRYON_ZERO_TRUST_SHIELDS],
+            localWorkerOnline: true,
+            weightsReady: true,
+            offlineMotionReelReady: true,
+            inProcessCpuEngine: true,
+            gpuName: 'Apple Silicon (arm64 · ONNX CPU)',
+          },
+          error: null,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const capsRes = createResMock();
+    await ctrl.getTryOnCapabilities(
+      { headers: { 'x-guest-session-id': 'guest-macos-caps' }, ip: '127.0.0.1' } as unknown as AuthenticatedRequest,
+      capsRes.res,
+    );
+    expect(capsRes.getStatus()).toBe(200);
+    const capsBody = capsRes.getBody() as Record<string, unknown>;
+    expect(capsBody.localWorkerOnline).toBe(true);
+    expect(capsBody.hdImageVtonAvailable).toBe(true);
+    expect(capsBody.inProcessCpuEngine).toBe(true);
+    expect(capsBody.offlineMotionReelReady).toBe(true);
+
+    // 2. live-frame rejects missing privacyConsent -> 400 PRIVACY_CONSENT_REQUIRED
+    const noConsentRes = createResMock();
+    await ctrl.synthesizeTryOnLiveFrame(
+      {
+        privacyConsent: false,
+        personImageDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+        garments: [{ productId: 'p1', slot: 'upper' }],
+      },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-live-1' },
+        body: { privacyConsent: false },
+        ip: '10.0.9.1',
+      } as unknown as BufferedTryOnRequest,
+      noConsentRes.res,
+    );
+    expect(noConsentRes.getStatus()).toBe(400);
+    expect((noConsentRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.PRIVACY_CONSENT_REQUIRED,
+    );
+
+    // 3. live-frame proxies cleanly to :4009/v1/tryon/live-frame and scrubs internal secrets
+    const proxySpy = vi.spyOn(proxy, 'request').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      contentType: 'application/json',
+      setCookies: [],
+      correlationId: 'corr-live-macos',
+      isJson: true,
+      body: {
+        ok: true,
+        frameDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQ',
+        contentType: 'image/webp',
+        width: 576,
+        height: 768,
+        latencyMs: 320,
+        engine: 'SELF_HOSTED_ONNX_CPU_LIVE',
+        zeroPiiRamOnly: true,
+        workerSecret: 'MUST_BE_SCRUBBED',
+      },
+    } as unknown as Awaited<ReturnType<HttpProxyService['request']>>);
+
+    const okLiveRes = createResMock();
+    const livePayload = {
+      privacyConsent: true,
+      personImageDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+      garments: [
+        {
+          productId: 'ao-so-mi-bao-loc',
+          slot: 'upper',
+          garmentImageUrl: '/storage/atelier-garments/seed/ao-so-mi-lua-to-tam-bao-loc-flat-3x4.webp',
+        },
+      ],
+    };
+    await ctrl.synthesizeTryOnLiveFrame(
+      livePayload,
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-live-1' },
+        body: livePayload,
+        ip: '10.0.9.2',
+      } as unknown as BufferedTryOnRequest,
+      okLiveRes.res,
+    );
+    expect(okLiveRes.getStatus()).toBe(200);
+    expect(okLiveRes.getHeader('cache-control')).toBe('no-store');
+    expect(proxySpy.mock.calls[0]?.[0]?.url).toBe('http://127.0.0.1:4009/v1/tryon/live-frame');
+    const liveBody = okLiveRes.getBody() as Record<string, unknown>;
+    expect((liveBody.data as Record<string, unknown>).frameDataUrl).toBe(
+      'data:image/webp;base64,UklGRh4AAABXRUJQ',
+    );
+    expect((liveBody.data as Record<string, unknown>).workerSecret).toBeUndefined();
+  });
+
+  it('passes through smoothLiveMirror60Fps, depth3dVideoReady, and deviceBackend on capabilities and supports depth_orbit + 30 FPS on animate-still', async () => {
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+
+    // 1. Capabilities passthrough for Apple Silicon MPS + 60 FPS Live Mirror + 3D Depth Video
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            activeTier: TryOnProviderTier.TIER2_CLOUD_HD_IMAGE,
+            realtimeVideoAvailable: false,
+            hdImageVtonAvailable: true,
+            activeProviders: ['local_gpu_catvton'],
+            maxStreamSeconds: 40,
+            streamMaxSeconds: 40,
+            streamVtonAvailable: false,
+            liveVideoProvider: 'none',
+            retentionSeconds: 900,
+            requiresPrivacyConsent: true,
+            securityShieldsActive: [...TRYON_ZERO_TRUST_SHIELDS],
+            localWorkerOnline: true,
+            weightsReady: true,
+            offlineMotionReelReady: true,
+            gpuName: 'Apple Silicon MPS (arm64 Unified Memory)',
+            smoothLiveMirror60Fps: true,
+            depth3dVideoReady: true,
+            deviceBackend: 'mps',
+          },
+          error: null,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const capsRes = createResMock();
+    await ctrl.getTryOnCapabilities(
+      { headers: { 'x-guest-session-id': 'guest-mps-caps' }, ip: '127.0.0.1' } as unknown as AuthenticatedRequest,
+      capsRes.res,
+    );
+    expect(capsRes.getStatus()).toBe(200);
+    const capsBody = capsRes.getBody() as Record<string, unknown>;
+    const capsData = capsBody.data as Record<string, unknown>;
+    expect(capsBody.smoothLiveMirror60Fps).toBe(true);
+    expect(capsBody.depth3dVideoReady).toBe(true);
+    expect(capsBody.deviceBackend).toBe('mps');
+    expect(capsData.smoothLiveMirror60Fps).toBe(true);
+    expect(capsData.depth3dVideoReady).toBe(true);
+    expect(capsData.deviceBackend).toBe('mps');
+    expect(TryOnCapabilitiesSchema.parse(capsBody).deviceBackend).toBe('mps');
+
+    // 2. animate-still accepts preset='depth_orbit' and fps=30 cleanly, rejects fps=31
+    const proxySpy = vi.spyOn(proxy, 'request').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      rawText: '{}',
+      contentType: 'application/json',
+      setCookies: [],
+      body: {
+        ok: true,
+        motionDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQ',
+        contentType: 'image/webp',
+        format: 'webp',
+        width: 576,
+        height: 768,
+        frameCount: 90,
+        fps: 30,
+        durationSeconds: 3.0,
+        preset: 'depth_orbit',
+        depthBackend: 'depth_anything_v2_onnx',
+        latencyMs: 920,
+        zeroPiiRamOnly: true,
+      },
+    });
+    const orbitRes = createResMock();
+    await ctrl.animateStillMotionReel(
+      {
+        imageBase64: 'data:image/webp;base64,UklGRg==',
+        clothType: 'upper',
+        preset: 'depth_orbit',
+        durationSeconds: 3.0,
+        fps: 30,
+        outputFormat: 'webp',
+      },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-mps-orbit' },
+        ip: '10.0.10.1',
+      } as unknown as BufferedTryOnRequest,
+      orbitRes.res,
+    );
+    expect(orbitRes.getStatus()).toBe(200);
+    expect(proxySpy.mock.calls[0]?.[0]?.body).toMatchObject({
+      preset: 'depth_orbit',
+      fps: 30,
+    });
+
+    const tooFastFpsRes = createResMock();
+    await ctrl.animateStillMotionReel(
+      {
+        imageBase64: 'data:image/webp;base64,UklGRg==',
+        preset: 'depth_orbit',
+        fps: 31,
+      },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-mps-orbit' },
+        ip: '10.0.10.2',
+      } as unknown as BufferedTryOnRequest,
+      tooFastFpsRes.res,
+    );
+    expect(tooFastFpsRes.getStatus()).toBe(400);
+  });
+
+  it('requires CustomerAuthGuard + PrivacyConsentAndRoomAuthGuard while enforcing consent/payload-cap/rate-limit, forwarding x-internal-secret, and scrubbing secrets on POST /bff/v1/storefront/tryon/live-garment-rig', async () => {
+    const guards = Reflect.getMetadata(
+      '__guards__',
+      StorefrontCommerceTryOnController.prototype.extractTryOnLiveGarmentRig,
+    );
+    expect(guards).toEqual([CustomerAuthGuard, PrivacyConsentAndRoomAuthGuard]);
+
+    const config = createMockBffConfig();
+    const unauthCustomerGuard = new CustomerAuthGuard(
+      {
+        verifyRequest: vi.fn().mockRejectedValue(
+          new HttpException({ message: 'Missing token' }, HttpStatus.UNAUTHORIZED),
+        ),
+      } as unknown as JwtVerifierService,
+      config,
+    );
+    await expect(
+      unauthCustomerGuard.canActivate({
+        switchToHttp: () => ({
+          getRequest: () => ({
+            originalUrl: '/bff/v1/storefront/tryon/live-garment-rig',
+            headers: { 'content-type': 'application/json' },
+          }),
+        }),
+      } as never),
+    ).rejects.toMatchObject({ status: HttpStatus.UNAUTHORIZED });
+
+    const consentGuard = new PrivacyConsentAndRoomAuthGuard(config);
+    await expect(
+      consentGuard.canActivate({
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-3d-mirror' },
+            body: { privacyConsent: true, garments: [{ productId: 'p1', slot: 'upper' }] },
+          }),
+        }),
+      } as never),
+    ).resolves.toBe(true);
+    await expect(
+      consentGuard.canActivate({
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-3d-mirror' },
+            body: { privacyConsent: false, garments: [{ productId: 'p1', slot: 'upper' }] },
+          }),
+        }),
+      } as never),
+    ).rejects.toThrow();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+
+    // 1. Missing privacyConsent -> 400 PRIVACY_CONSENT_REQUIRED + Cache-Control: no-store
+    const noConsentRes = createResMock();
+    await ctrl.extractTryOnLiveGarmentRig(
+      {
+        privacyConsent: false,
+        garments: [{ productId: 'p1', slot: 'upper', garmentImageUrl: '/storage/atelier-garments/seed/top.webp' }],
+      },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-rig-1' },
+        body: { privacyConsent: false },
+        ip: '10.0.11.1',
+      } as unknown as BufferedTryOnRequest,
+      noConsentRes.res,
+    );
+    expect(noConsentRes.getStatus()).toBe(400);
+    expect(noConsentRes.getHeader('cache-control')).toBe('no-store');
+    expect((noConsentRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.PRIVACY_CONSENT_REQUIRED,
+    );
+
+    // 2. Payload > 12MB -> 413
+    const hugeRes = createResMock();
+    await ctrl.extractTryOnLiveGarmentRig(
+      {
+        privacyConsent: true,
+        garments: [{ productId: 'p1', slot: 'upper', garmentImageUrl: '/storage/atelier-garments/seed/top.webp' }],
+      },
+      {
+        headers: { 'content-type': 'application/json' },
+        rawBody: { byteLength: 13 * 1024 * 1024 } as Buffer,
+        ip: '10.0.11.2',
+      } as unknown as BufferedTryOnRequest,
+      hugeRes.res,
+    );
+    expect(hugeRes.getStatus()).toBe(413);
+    expect(hugeRes.getHeader('cache-control')).toBe('no-store');
+
+    // 3. Empty garments -> 400 VALIDATION_ERROR
+    const emptyGarmentsRes = createResMock();
+    await ctrl.extractTryOnLiveGarmentRig(
+      { privacyConsent: true, garments: [] },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-rig-1' },
+        body: { privacyConsent: true, garments: [] },
+        ip: '10.0.11.3',
+      } as unknown as BufferedTryOnRequest,
+      emptyGarmentsRes.res,
+    );
+    expect(emptyGarmentsRes.getStatus()).toBe(400);
+    expect((emptyGarmentsRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.VALIDATION_ERROR,
+    );
+
+    // 4. Valid request forwards x-internal-secret to :4009/v1/tryon/live-garment-rig (25s timeout) and scrubs secrets
+    const rigPayload = {
+      privacyConsent: true,
+      garments: [
+        {
+          productId: 'ao-so-mi-bao-loc',
+          variantId: 'var-ivory',
+          name: 'Áo Sơ Mi Nam Oxford',
+          slot: 'upper',
+          garmentImageUrl: '/storage/atelier-garments/seed/ao-so-mi-lua-to-tam-bao-loc-flat-3x4.webp',
+        },
+      ],
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(
+        JSON.stringify({
+          ok: true,
+          layers: [
+            {
+              productId: 'ao-so-mi-bao-loc',
+              variantId: 'var-ivory',
+              name: 'Áo Sơ Mi Nam Oxford',
+              slot: 'upper',
+              zOrder: 3,
+              sleeveStyle: 'long_sleeve',
+              garmentRgbaDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              anchorRig: {
+                shoulderLeft: { x: 0.3, y: 0.18 },
+                shoulderRight: { x: 0.7, y: 0.18 },
+                hipLeft: { x: 0.34, y: 0.74 },
+                hipRight: { x: 0.66, y: 0.74 },
+                neckCenter: { x: 0.5, y: 0.14 },
+                sleeveLeftTip: { x: 0.15, y: 0.48 },
+                sleeveRightTip: { x: 0.85, y: 0.48 },
+                garmentBounds: { x0: 0.12, y0: 0.1, x1: 0.88, y1: 0.92 },
+              },
+              meshGrid: { cols: 10, rows: 14 },
+              luminanceMean: 0.82,
+            },
+          ],
+          primaryRig: null,
+          latencyMs: 84,
+          engine: 'SELF_HOSTED_COREML_RIG',
+          zeroPiiRamOnly: true,
+          workerSecret: 'MUST_NOT_LEAK_RIG_SECRET',
+          internalSecret: 'MUST_NOT_LEAK_INTERNAL',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const proxySpy = vi.spyOn(proxy, 'request');
+
+    const okRes = createResMock();
+    await ctrl.extractTryOnLiveGarmentRig(
+      rigPayload,
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-rig-1' },
+        body: rigPayload,
+        ip: '10.0.11.4',
+      } as unknown as BufferedTryOnRequest,
+      okRes.res,
+    );
+    expect(okRes.getStatus()).toBe(200);
+    expect(okRes.getHeader('cache-control')).toBe('no-store');
+    expect(proxySpy.mock.calls[0]?.[0]?.timeoutMs).toBe(25_000);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
+      'http://127.0.0.1:4009/v1/tryon/live-garment-rig',
+    );
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Headers;
+    expect(sentHeaders.get('x-internal-secret')).toBe(config.internalServiceSecret);
+    const rigBody = okRes.getBody() as Record<string, unknown>;
+    const rigData = rigBody.data as Record<string, unknown>;
+    expect(rigData.engine).toBe('SELF_HOSTED_COREML_RIG');
+    expect(rigData.zeroPiiRamOnly).toBe(true);
+    expect(rigData.workerSecret).toBeUndefined();
+    expect(rigData.internalSecret).toBeUndefined();
+    expect(JSON.stringify(rigBody)).not.toContain('MUST_NOT_LEAK');
+
+    // 5. Rate limit enforces 30 requests / 60s window
+    proxySpy.mockResolvedValue({
+      ok: true,
+      status: 200,
+      rawText: '{}',
+      contentType: 'application/json',
+      setCookies: [],
+      body: { ok: true, layers: [], primaryRig: null, latencyMs: 10, engine: 'SELF_HOSTED_COREML_RIG', zeroPiiRamOnly: true },
+    });
+    for (let i = 0; i < 30; i += 1) {
+      const r = createResMock();
+      await ctrl.extractTryOnLiveGarmentRig(
+        rigPayload,
+        {
+          headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-rig-rl' },
+          body: rigPayload,
+          ip: '10.0.11.99',
+        } as unknown as BufferedTryOnRequest,
+        r.res,
+      );
+      expect(r.getStatus()).toBe(200);
+    }
+    const rlRes = createResMock();
+    await ctrl.extractTryOnLiveGarmentRig(
+      rigPayload,
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-rig-rl' },
+        body: rigPayload,
+        ip: '10.0.11.99',
+      } as unknown as BufferedTryOnRequest,
+      rlRes.res,
+    );
+    expect(rlRes.getStatus()).toBe(429);
+    expect((rlRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.RATE_LIMITED,
+    );
+  });
+
+  it('guards, enforces consent/payload-cap/rate-limit, forwards x-internal-secret, and scrubs secrets on POST /bff/v1/storefront/tryon/depth-map', async () => {
+    const guards = Reflect.getMetadata(
+      '__guards__',
+      StorefrontCommerceTryOnController.prototype.estimateTryOnDepthMap,
+    );
+    expect(guards).toEqual([CustomerAuthGuard, PrivacyConsentAndRoomAuthGuard]);
+
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn().mockResolvedValue(null),
+    } as unknown as JwtVerifierService;
+    const ctrl = new StorefrontCommerceTryOnController(config, proxy, jwtVerifier);
+
+    // 1. Missing privacyConsent -> 400 PRIVACY_CONSENT_REQUIRED + Cache-Control: no-store
+    const noConsentRes = createResMock();
+    await ctrl.estimateTryOnDepthMap(
+      {
+        privacyConsent: false,
+        imageDataUrl: 'data:image/webp;base64,UklGRg==',
+        clothType: 'upper',
+      },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-depth-1' },
+        body: { privacyConsent: false },
+        ip: '10.0.12.1',
+      } as unknown as BufferedTryOnRequest,
+      noConsentRes.res,
+    );
+    expect(noConsentRes.getStatus()).toBe(400);
+    expect(noConsentRes.getHeader('cache-control')).toBe('no-store');
+    expect((noConsentRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.PRIVACY_CONSENT_REQUIRED,
+    );
+
+    // 2. Payload > 12MB -> 413
+    const hugeRes = createResMock();
+    await ctrl.estimateTryOnDepthMap(
+      {
+        privacyConsent: true,
+        imageDataUrl: 'data:image/webp;base64,UklGRg==',
+      },
+      {
+        headers: { 'content-type': 'application/json' },
+        rawBody: { byteLength: 13 * 1024 * 1024 } as Buffer,
+        ip: '10.0.12.2',
+      } as unknown as BufferedTryOnRequest,
+      hugeRes.res,
+    );
+    expect(hugeRes.getStatus()).toBe(413);
+    expect(hugeRes.getHeader('cache-control')).toBe('no-store');
+
+    // 3. Missing image -> 400 VALIDATION_ERROR
+    const missingImgRes = createResMock();
+    await ctrl.estimateTryOnDepthMap(
+      { privacyConsent: true, imageBase64: '' },
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-depth-1' },
+        body: { privacyConsent: true, imageBase64: '' },
+        ip: '10.0.12.3',
+      } as unknown as BufferedTryOnRequest,
+      missingImgRes.res,
+    );
+    expect(missingImgRes.getStatus()).toBe(400);
+
+    // 4. Valid request forwards x-internal-secret to :4009/v1/tryon/depth-map (30s timeout) and scrubs secrets
+    const depthPayload = {
+      privacyConsent: true,
+      imageDataUrl: 'data:image/webp;base64,UklGRg==',
+      clothType: 'ao_dai',
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(
+        JSON.stringify({
+          ok: true,
+          depthMapDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          clothMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          personMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          width: 384,
+          height: 512,
+          depthBackend: 'depth_anything_v2_onnx',
+          latencyMs: 195,
+          zeroPiiRamOnly: true,
+          workerSecret: 'MUST_NOT_LEAK_DEPTH_SECRET',
+          internalSecret: 'MUST_NOT_LEAK_INTERNAL',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const proxySpy = vi.spyOn(proxy, 'request');
+
+    const okRes = createResMock();
+    await ctrl.estimateTryOnDepthMap(
+      depthPayload,
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-depth-1' },
+        body: depthPayload,
+        ip: '10.0.12.4',
+      } as unknown as BufferedTryOnRequest,
+      okRes.res,
+    );
+    expect(okRes.getStatus()).toBe(200);
+    expect(okRes.getHeader('cache-control')).toBe('no-store');
+    expect(proxySpy.mock.calls[0]?.[0]?.timeoutMs).toBe(30_000);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
+      'http://127.0.0.1:4009/v1/tryon/depth-map',
+    );
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Headers;
+    expect(sentHeaders.get('x-internal-secret')).toBe(config.internalServiceSecret);
+    const depthBody = okRes.getBody() as Record<string, unknown>;
+    const depthData = depthBody.data as Record<string, unknown>;
+    expect(depthData.depthBackend).toBe('depth_anything_v2_onnx');
+    expect(depthData.width).toBe(384);
+    expect(depthData.height).toBe(512);
+    expect(depthData.zeroPiiRamOnly).toBe(true);
+    expect(depthData.workerSecret).toBeUndefined();
+    expect(depthData.internalSecret).toBeUndefined();
+    expect(JSON.stringify(depthBody)).not.toContain('MUST_NOT_LEAK');
+
+    // 5. Rate limit enforces 20 requests / 60s window
+    proxySpy.mockResolvedValue({
+      ok: true,
+      status: 200,
+      rawText: '{}',
+      contentType: 'application/json',
+      setCookies: [],
+      body: {
+        ok: true,
+        depthMapDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        clothMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        personMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        width: 384,
+        height: 512,
+        depthBackend: 'depth_anything_v2_onnx',
+        latencyMs: 120,
+        zeroPiiRamOnly: true,
+      },
+    });
+    for (let i = 0; i < 20; i += 1) {
+      const r = createResMock();
+      await ctrl.estimateTryOnDepthMap(
+        depthPayload,
+        {
+          headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-depth-rl' },
+          body: depthPayload,
+          ip: '10.0.12.99',
+        } as unknown as BufferedTryOnRequest,
+        r.res,
+      );
+      expect(r.getStatus()).toBe(200);
+    }
+    const rlRes = createResMock();
+    await ctrl.estimateTryOnDepthMap(
+      depthPayload,
+      {
+        headers: { 'content-type': 'application/json', 'x-guest-session-id': 'guest-depth-rl' },
+        body: depthPayload,
+        ip: '10.0.12.99',
+      } as unknown as BufferedTryOnRequest,
+      rlRes.res,
+    );
+    expect(rlRes.getStatus()).toBe(429);
+    expect((rlRes.getBody() as { error: { code: string } }).error.code).toBe(
+      ErrorCode.RATE_LIMITED,
     );
   });
 });

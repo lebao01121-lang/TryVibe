@@ -3,6 +3,7 @@ import { Reflector } from '@nestjs/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Role,
+  ROLE_PERMISSIONS,
   STAGE6_RESTRICTED_FIELD_KEYS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
@@ -13,7 +14,6 @@ import { HttpProxyService } from '../common/http-proxy.service';
 import type { BffRedisService } from '../common/redis.service';
 import {
   redactBffLayer5Fields,
-  stripPartnerRestrictedFields,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
 import { DEFAULT_CSRF_ORIGINS, type BffConfig } from '../config/env';
@@ -26,9 +26,6 @@ import { StorefrontCheckoutController } from '../storefront/storefront-checkout.
 
 const FORBIDDEN_NON_COST_ADMIN_KEY_PATTERN =
   /wac|cogs|landed_?cost|landed_?unit_?cost|allocated_?landed_?cost|margin|gateway_?fee|net_?settled|cost|gross_?profit|import_?duty|shrinkage_?loss|shipping_?subsidy|inventory_?value|total_?value|opening_?value|closing_?value|running_?value|remaining_?value|aging_?value|value_?variance|debit_?offset|balance_?due|total_?return_?value|carrier_?fee_?variance|expected_?fee|actual_?fee|gianhap|gia_nhap/i;
-
-const FORBIDDEN_PARTNER_INTERNAL_KEY_PATTERN =
-  /wac|cogs|landed_?cost|landed_?unit_?cost|allocated_?landed_?cost|margin|gateway_?fee|net_?settled|cost_?price|wholesale_?cost|wholesale_?price|unit_?cost_?snapshot|last_?grn_?unit_?cost|effective_?unit_?cost|freight_?cost|packaging_?cost|other_?landed_?cost|gross_?profit|import_?duty|shrinkage_?loss|shipping_?subsidy|inventory_?value|total_?value|opening_?value|closing_?value|running_?value|remaining_?value|aging_?value|value_?variance|carrier_?fee_?variance|expected_?fee|actual_?fee|sale_?price|retail_?price|gianhap|gia_nhap/i;
 
 function findKeyHits(value: unknown, pattern: RegExp, path = ''): string[] {
   if (value === null || value === undefined || typeof value !== 'object') {
@@ -105,7 +102,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId: role === Role.SUPPLIER ? 'sup-alpha' : null,
     loyaltyTier: 'GOLD',
     mfaVerified: true,
@@ -395,22 +392,13 @@ describe('Stage 6 DoD #5 — BFF Security, OMS RBAC & Layer-5 Redaction', () => 
       adminGuard.canActivate(
         createGuardContext(
           orderStaff,
-          AdminStage6Controller.prototype.createRfq as (...args: unknown[]) => unknown,
+          AdminStage6Controller.prototype.matchSupplierInvoice3Way as (...args: unknown[]) => unknown,
           AdminStage6Controller,
         ),
       ),
     ).toThrow(HttpException);
 
-    // WAREHOUSE_MANAGER allowed B2B RFQ / 3-Way Match / RTV, blocked on COD reconcile
-    expect(
-      adminGuard.canActivate(
-        createGuardContext(
-          warehouseMgr,
-          AdminStage6Controller.prototype.createRfq as (...args: unknown[]) => unknown,
-          AdminStage6Controller,
-        ),
-      ),
-    ).toBe(true);
+    // WAREHOUSE_MANAGER allowed B2B 3-Way Match / RTV, blocked on COD reconcile
     expect(
       adminGuard.canActivate(
         createGuardContext(
@@ -513,15 +501,12 @@ describe('Stage 6 DoD #5 — BFF Security, OMS RBAC & Layer-5 Redaction', () => 
     expect(data.replacementOrderCode).toBe('ORD-EX-2026001');
     expect(Array.isArray(data.shipments)).toBe(true);
 
-    // Confirm helpers directly strip Stage 6 fields for CUSTOMER / Storefront and allow own B2B commercial keys for Partner
+    // Confirm helpers directly strip Stage 6 fields for CUSTOMER / Storefront
     expect(
       findKeyHits(redactBffLayer5Fields(STAGE6_LEAKY_PAYLOAD, [Role.CUSTOMER]), FORBIDDEN_NON_COST_ADMIN_KEY_PATTERN),
     ).toEqual([]);
     expect(
       findKeyHits(stripStorefrontSensitiveFields(STAGE6_LEAKY_PAYLOAD), FORBIDDEN_NON_COST_ADMIN_KEY_PATTERN),
-    ).toEqual([]);
-    expect(
-      findKeyHits(stripPartnerRestrictedFields(STAGE6_LEAKY_PAYLOAD), FORBIDDEN_PARTNER_INTERNAL_KEY_PATTERN),
     ).toEqual([]);
 
     // Verify public order lookup rate limit (30 req/min -> 31st returns 429)

@@ -6,12 +6,16 @@ import {
   CampaignType,
   Permission,
   Role,
+  ROLE_PERMISSIONS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import type { Request, Response } from 'express';
 import { AdminP2Controller } from '../admin/admin-p2.controller';
 import { AdminStage8MarketingController } from '../admin/admin-stage8-marketing.controller';
-import type { CacheInvalidationService } from '../common/cache-invalidation.service';
+import {
+  STOREFRONT_HOME_STAGE_CACHE_KEY,
+  type CacheInvalidationService,
+} from '../common/cache-invalidation.service';
 import { HttpProxyService } from '../common/http-proxy.service';
 import type { BffRedisService } from '../common/redis.service';
 import { DEFAULT_CSRF_ORIGINS, type BffConfig } from '../config/env';
@@ -144,7 +148,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId: role === Role.SUPPLIER ? 'sup-silk-001' : null,
     loyaltyTier: 'GOLD',
     mfaVerified: true,
@@ -284,9 +288,9 @@ describe('Stage 8 DoD #4 — Social Feeds, Marketing RBAC, Affiliate Payout 2FA,
                   skuId: 'sku-silk-s',
                   skuCode: 'TV-SILK-KEM-S',
                   productId: 'prod-silk-01',
-                  slug: 'dam-lua-bao-loc-kem-nga',
-                  title: 'Đầm Lụa Bảo Lộc "Kem Ngà" & Linen',
-                  description: 'May đo thủ công, lụa 22 momme & đường cắt chuẩn dáng Việt',
+                  slug: 'ao-so-mi-oxford-the-ceo',
+                  title: 'Áo Sơ Mi Oxford "The CEO" & Linen',
+                  description: 'May đo chuẩn phom F2 Regular Fit thoáng nhẹ',
                   priceVnd: 2_800_000,
                   status: 'ACTIVE',
                   imageUrl: 'http://127.0.0.1:9000/atelier-public/seed/silk-dress.webp',
@@ -568,10 +572,6 @@ describe('Stage 8 DoD #4 — Social Feeds, Marketing RBAC, Affiliate Payout 2FA,
       AdminStage8MarketingController.prototype.createPromoBanner,
       AdminStage8MarketingController.prototype.deletePromoBanner,
       AdminStage8MarketingController.prototype.generatePromotionVoucherCodes,
-      AdminStage8MarketingController.prototype.updateMarketingAutomationFlow,
-      AdminStage8MarketingController.prototype.runMarketingAutomationTick,
-      AdminStage8MarketingController.prototype.createMarketingBroadcast,
-      AdminStage8MarketingController.prototype.sendMarketingBroadcast,
       AdminStage8MarketingController.prototype.createAffiliate,
       AdminStage8MarketingController.prototype.listAffiliateCommissions,
       AdminStage8MarketingController.prototype.getAttributionAnalytics,
@@ -1000,7 +1000,9 @@ describe('Stage 8 DoD #4 — Social Feeds, Marketing RBAC, Affiliate Payout 2FA,
     );
     expect(evalCap.getStatus()).toBe(200);
     expect(findKeyHits(evalCap.getBody(), FORBIDDEN_LAYER5_COST_KEYS)).toEqual([]);
-    const evalForwarded = capturedRequests[0]?.body;
+    const evalForwarded = capturedRequests.find((r) =>
+      r.url.includes('/v1/promotions/evaluate'),
+    )?.body;
     expect(evalForwarded?.userId).toBe('cust-growth-01');
     expect(evalForwarded?.loyaltyTier).toBe('DIAMOND');
     expect(evalForwarded?.shippingPromoCode).toBe('FREESHIP50');
@@ -1023,7 +1025,7 @@ describe('Stage 8 DoD #4 — Social Feeds, Marketing RBAC, Affiliate Payout 2FA,
       orderCap.res,
     );
     expect(orderCap.getStatus()).toBe(200);
-    const orderForwarded = capturedRequests[1]?.body;
+    const orderForwarded = capturedRequests.find((r) => r.url.endsWith('/v1/orders'))?.body;
     expect(orderForwarded?.userId).toBe('cust-growth-01');
     expect(orderForwarded?.shippingPromoCode).toBe('FREESHIP50');
     expect(orderForwarded?.loyaltyPointsUsed).toBe(150);
@@ -1065,5 +1067,164 @@ describe('Stage 8 DoD #4 — Social Feeds, Marketing RBAC, Affiliate Payout 2FA,
     );
     expect(loyaltyCap.getStatus()).toBe(200);
     expect(findKeyHits(loyaltyCap.getBody(), FORBIDDEN_LAYER5_COST_KEYS)).toEqual([]);
+  });
+
+  it('DoD #8 YaMe Stage-2 Security: [F-01] SUPER_ADMIN+MFA on VIP perk & points-adjust, [F-03] promo evaluate anti-tamper, [F-06] home-stage preview cache DoS guard & JWT Offer Wallet', async () => {
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const redis = createMockRedis();
+    const cacheInv = createMockCacheInvalidation();
+    const audit = { record: vi.fn(async () => undefined) } as unknown as AuditLoggerService;
+    const adminCtrl = new AdminStage8MarketingController(config, proxy, cacheInv, audit);
+
+    // [F-01] Non-SUPER_ADMIN and SUPER_ADMIN without MFA are rejected 403 before any upstream call
+    const operatorNoMfa: JwtAccessPayload = {
+      sub: 'staff-01',
+      email: 'ops@tryvibe.vn',
+      roles: [Role.CATALOG_AI_OPERATOR],
+      mfaVerified: true,
+    } as JwtAccessPayload;
+    const superNoMfa: JwtAccessPayload = {
+      sub: 'founder-01',
+      email: 'founder@tryvibe.vn',
+      roles: [Role.SUPER_ADMIN],
+      mfaVerified: false,
+    } as JwtAccessPayload;
+    const superWithMfa: JwtAccessPayload = {
+      sub: 'founder-01',
+      email: 'founder@tryvibe.vn',
+      roles: [Role.SUPER_ADMIN],
+      mfaVerified: true,
+    } as JwtAccessPayload;
+
+    for (const actor of [operatorNoMfa, superNoMfa]) {
+      await expect(
+        adminCtrl.grantAffiliateDiamondVipPerk('aff-1', {}, createMockReq() as unknown as Request, createCaptureRes().res, actor),
+      ).rejects.toBeInstanceOf(HttpException);
+      await expect(
+        adminCtrl.grantCustomerKolDiamondVipPerk('cust-1', {}, createMockReq() as unknown as Request, createCaptureRes().res, actor),
+      ).rejects.toBeInstanceOf(HttpException);
+      await expect(
+        adminCtrl.adjustAdminCustomerLoyaltyPoints(
+          'cust-1',
+          { pointsDelta: 200, reason: 'Bù điểm CSKH hợp lệ' },
+          createMockReq() as unknown as Request,
+          createCaptureRes().res,
+          actor,
+        ),
+      ).rejects.toBeInstanceOf(HttpException);
+    }
+
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      fetchCalls.push({ url, body });
+      if (url.includes('/checkout-profile')) {
+        return new Response(
+          JSON.stringify({ success: true, data: { loyaltyTier: 'GOLD', vipDiscountPct: 12 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ success: true, data: { ok: true } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const mfaOkCap = createCaptureRes();
+    await adminCtrl.adjustAdminCustomerLoyaltyPoints(
+      'cust-1',
+      { pointsDelta: 200, reason: 'Bù điểm CSKH hợp lệ' },
+      createMockReq() as unknown as Request,
+      mfaOkCap.res,
+      superWithMfa,
+    );
+    expect(mfaOkCap.getStatus()).toBe(200);
+
+    // [F-03] Anonymous evaluatePromotions strips spoofed loyaltyTier/isFirstOrder/isNewCustomer/vipDiscountPct/unitCostVnd
+    const anonJwt = { verifyRequestOptional: vi.fn(async () => null) } as unknown as JwtVerifierService;
+    const anonCheckout = new StorefrontCheckoutController(config, proxy, anonJwt);
+    fetchCalls.length = 0;
+    await anonCheckout.evaluatePromotions(
+      {
+        userId: 'spoof-uid',
+        loyaltyTier: 'DIAMOND',
+        isFirstOrder: true,
+        isNewCustomer: true,
+        vipDiscountPct: 15,
+        items: [{ skuId: 'sku-1', unitPriceVnd: 197_000, unitCostVnd: 10_000, qty: 1 }],
+      },
+      createMockReq(),
+      createCaptureRes().res,
+    );
+    const anonEvalBody = fetchCalls.find((c) => c.url.includes('/v1/promotions/evaluate'))?.body;
+    expect(anonEvalBody?.userId).toBeUndefined();
+    expect(anonEvalBody?.loyaltyTier).toBeUndefined();
+    expect(anonEvalBody?.isFirstOrder).toBeUndefined();
+    expect(anonEvalBody?.isNewCustomer).toBeUndefined();
+    expect(anonEvalBody?.vipDiscountPct).toBeUndefined();
+    expect((anonEvalBody?.items as Array<Record<string, unknown>>)[0]?.unitCostVnd).toBeUndefined();
+
+    // Authenticated evaluatePromotions binds server-fetched vipDiscountPct (12) & GOLD tier
+    const authJwt = {
+      verifyRequestOptional: vi.fn(async () => ({
+        sub: 'cust-vip-12',
+        email: 'vip@yame.vn',
+        roles: [Role.CUSTOMER],
+        loyaltyTier: 'MEMBER',
+      })),
+    } as unknown as JwtVerifierService;
+    const authCheckout = new StorefrontCheckoutController(config, proxy, authJwt);
+    fetchCalls.length = 0;
+    await authCheckout.evaluatePromotions(
+      {
+        loyaltyTier: 'DIAMOND',
+        vipDiscountPct: 15,
+        items: [{ skuId: 'sku-1', unitPriceVnd: 197_000, qty: 1 }],
+      },
+      createMockReq(),
+      createCaptureRes().res,
+    );
+    const authEvalBody = fetchCalls.find((c) => c.url.includes('/v1/promotions/evaluate'))?.body;
+    expect(authEvalBody?.userId).toBe('cust-vip-12');
+    expect(authEvalBody?.loyaltyTier).toBe('GOLD');
+    expect(authEvalBody?.vipDiscountPct).toBe(12);
+
+    // [F-06] Garbage ?token=bypass123 + ?at=2099-01-01 MUST NOT bypass Redis cache (0 upstream fetch calls)
+    await redis.setSafe(
+      STOREFRONT_HOME_STAGE_CACHE_KEY,
+      JSON.stringify({ success: true, data: { isPreview: false, activeSlot: { id: 'cached-slot' } } }),
+      60,
+    );
+    const growthAnon = new StorefrontStage8GrowthController(config, proxy, redis, anonJwt);
+    fetchCalls.length = 0;
+    const cachedStageCap = createCaptureRes();
+    await growthAnon.getStorefrontHomeStage(
+      { at: '2099-01-01T00:00:00.000Z', token: 'garbage-short-token' },
+      createMockReq(),
+      cachedStageCap.res,
+    );
+    expect(cachedStageCap.getStatus()).toBe(200);
+    expect(fetchCalls).toHaveLength(0);
+
+    // JWT-only Offer Wallet endpoint binds strictly to user.sub (never query/phone)
+    fetchCalls.length = 0;
+    const walletCap = createCaptureRes();
+    await growthAnon.getStorefrontVipWallet(
+      createMockReq(),
+      walletCap.res,
+      {
+        sub: 'cust-vip-12',
+        email: 'vip@yame.vn',
+        roles: [Role.CUSTOMER],
+        loyaltyTier: 'GOLD',
+      } as JwtAccessPayload,
+    );
+    expect(walletCap.getStatus()).toBe(200);
+    expect(fetchCalls.some((c) => c.url.includes('/customers/cust-vip-12/loyalty'))).toBe(true);
+    expect(
+      fetchCalls.some((c) => c.url.includes('/promotions/internal/offer-wallet/cust-vip-12')),
+    ).toBe(true);
   });
 });

@@ -283,6 +283,19 @@ class TestOllamaVisionInspectorModes:
         assert res["vramReleased"] is False
         assert 0 <= res["portraitCheck"]["qualityScore"] <= 100
 
+    async def test_does_not_load_model_while_catvton_renders(self, tmp_path: Path) -> None:
+        inspector = OllamaVisionInspector(settings=_make_settings(tmp_path=tmp_path))
+
+        with patch("app.services.ollama_vision_inspector.httpx.AsyncClient") as mock_http_cls:
+            res = await inspector.inspect(
+                task="PORTRAIT_PREFLIGHT",
+                image_bytes=make_synthetic_portrait_bytes(),
+                gpu_busy=True,
+            )
+
+        mock_http_cls.assert_not_called()
+        assert res["aiProvider"] == "heuristic_fallback"
+
     async def test_returns_heuristic_fallback_when_ollama_offline(self, tmp_path: Path) -> None:
         settings = _make_settings(tmp_path=tmp_path)
         inspector = OllamaVisionInspector(settings=settings)

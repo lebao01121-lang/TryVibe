@@ -209,6 +209,29 @@ def normalize_vision_hints(
     return _as_bool(bare_raw), _as_bool(backlit_raw), normalize_sleeve_style_hint(sleeve_raw)
 
 
+def _extract_short_bottom_hints(
+    vision_hints: dict[str, Any] | None,
+    *,
+    is_short_bottom: bool | None = None,
+    max_lower_y: int | float | None = None,
+) -> tuple[bool | None, float | None]:
+    """Parse optional `isShortBottom` / `maxLowerY` flags from explicit args or `vision_hints`."""
+    resolved_short: bool | None = is_short_bottom
+    resolved_max_y: float | None = float(max_lower_y) if isinstance(max_lower_y, (int, float)) else None
+    if isinstance(vision_hints, dict) and vision_hints:
+        if resolved_short is None:
+            raw_sb = vision_hints.get("isShortBottom", vision_hints.get("is_short_bottom"))
+            if isinstance(raw_sb, bool):
+                resolved_short = raw_sb
+            elif isinstance(raw_sb, str) and raw_sb.strip():
+                resolved_short = raw_sb.strip().lower() in ("1", "true", "yes", "on")
+        if resolved_max_y is None:
+            raw_my = vision_hints.get("maxLowerY", vision_hints.get("max_lower_y"))
+            if isinstance(raw_my, (int, float)):
+                resolved_max_y = float(raw_my)
+    return resolved_short, resolved_max_y
+
+
 @dataclass(frozen=True)
 class MaskGenerationResult:
     """Structured output of the 100% offline garment/body agnostic mask generator."""
@@ -224,6 +247,7 @@ class MaskGenerationResult:
     pose_too_close: bool = False
     pose_warning: str | None = None
     sleeve_style: SleeveStyle | None = None
+    parse_map: np.ndarray | None = None  # uint8 (H, W) SegFormer ATR-18 labels of the person
 
 
 class OfflineAgnosticMaskGenerator:
@@ -883,7 +907,9 @@ class OfflineAgnosticMaskGenerator:
             )
             bg_med = np.median(corners, axis=0)
             dist = np.linalg.norm(lab - bg_med[None, None, :], axis=2)
-            bg_cand = (dist < 18.0).astype(np.uint8)
+            # Tight threshold on bright studio cards (`L > 228`) so white long-sleeve shirts aren't eaten!
+            lab_thresh = 5.5 if float(bg_med[0]) > 228.0 else 18.0
+            bg_cand = (dist < lab_thresh).astype(np.uint8)
             ff = bg_cand.copy()
             mask_ff = np.zeros((h + 2, w + 2), dtype=np.uint8)
             step_x = max(1, w // 24)
@@ -1030,8 +1056,8 @@ class OfflineAgnosticMaskGenerator:
 
         min_comp_area = max(16, int(h * w * 0.00015))
         frac = float(np.clip(hand_bottom_fraction, 0.08, 0.24))
-        waist_y_threshold = int(h * 0.55)
-        upper_shoulder_y_limit = int(h * 0.45)
+        waist_y_threshold = int(h * 0.46)
+        upper_shoulder_y_limit = int(h * 0.42)
 
         pose_pts = OfflineAgnosticMaskGenerator._parse_pose_landmarks_px(pose_landmarks, w, h)
         wrist_pts: list[tuple[float, float]] = []
@@ -1095,9 +1121,10 @@ class OfflineAgnosticMaskGenerator:
                     wx, wy = matched_wrist
                     hand_span_y = max(hand_h, int(round(y_max - wy + 6)))
                     cx_oval = int(round(0.55 * wx + 0.45 * float(cx_tip)))
-                    cy_oval = min(h - 1, int(round(wy + hand_span_y * 0.48)))
+                    # Starts just below the joint: a strip of bare wrist above it reads as a rolled-up sleeve
+                    cy_oval = min(h - 1, int(round(wy + hand_span_y * 0.68)))
                     rx_oval = max(12, int(round(max(tip_w, 22) * 0.72)))
-                    ry_oval = max(14, int(round(hand_span_y * 0.85)))
+                    ry_oval = max(14, int(round(hand_span_y * 0.58)))
                     cv2.ellipse(
                         hand_oval,
                         (cx_oval, cy_oval),
@@ -1108,12 +1135,14 @@ class OfflineAgnosticMaskGenerator:
                         255,
                         -1,
                     )
+                    fingers_y = int(wy + hand_span_y * 0.3)
                 else:
                     # Organic rounded wrist-cap ellipse covering the bottom ~14% of the forearm
                     # contour with a smooth arched wrist curve (zero hard horizontal guillotine cut!)
                     cy_oval = min(h - 1, y_max - int(round(hand_h * 0.25)))
                     rx_oval = max(12, int(round(max(tip_w, 20) * 0.74)))
                     ry_oval = max(14, int(round(hand_h * 0.96)))
+                    fingers_y = cy_oval
                     cv2.ellipse(
                         hand_oval,
                         (cx_tip, cy_oval),
@@ -1129,6 +1158,8 @@ class OfflineAgnosticMaskGenerator:
                 # Ensure organic rounded boundary inside arm contour
                 hand_region = cv2.morphologyEx(hand_region, cv2.MORPH_OPEN, round_k)
                 hand_region = cv2.bitwise_and(hand_region, comp_u8)
+                # Rounding drops stray fingertip pixels; as "arm" they would grow into a repainted blob
+                hand_region[fingers_y:, :] = comp_u8[fingers_y:, :]
 
                 hand_bool = hand_region > 0
                 hands_protect[hand_bool] = 255
@@ -1901,17 +1932,42 @@ class OfflineAgnosticMaskGenerator:
         frame_hw: tuple[int, int],
         inner_top_mask: np.ndarray,
         pose_pts: dict[int, tuple[float, float, float]],
+        garment_image: Image.Image | np.ndarray | None = None,
     ) -> np.ndarray:
         """
         Build a center V-lapel / sternum preservation strip for multi-layer `outerwear`
-        (`preserve_inner_top=True` when `inner_top_mask > 6%`), keeping Step 1's inner top
-        visible along the open front while outer shoulders, side torso, and sleeves are masked.
+        (`preserve_inner_top=True` when `inner_top_mask > 6%`). When `garment_image` is provided,
+        disables the V-wedge on closed/zipped outerwear (hoodies, bombers, sweaters, buttoned jackets)
+        and caps open-front outerwear strictly to a compact upper collar notch (`<= 0.18 * torso_h`).
         """
         h, w = frame_hw
         v_strip = np.zeros((h, w), dtype=np.uint8)
         ys, xs = np.where(inner_top_mask > 0)
         if len(ys) < int(h * w * 0.06):
             return v_strip
+
+        compact_collar_only = False
+        if garment_image is not None:
+            g_rgb = (
+                np.asarray(garment_image.convert("RGB"), dtype=np.uint8)
+                if isinstance(garment_image, Image.Image)
+                else np.asarray(garment_image, dtype=np.uint8)[:, :, :3]
+            )
+            gh_o, gw_o = g_rgb.shape[:2]
+            if gh_o >= 32 and gw_o >= 32:
+                c_band = g_rgb[int(0.24 * gh_o) : int(0.62 * gh_o), int(0.45 * gw_o) : int(0.55 * gw_o)]
+                l_band = g_rgb[int(0.24 * gh_o) : int(0.62 * gh_o), int(0.26 * gw_o) : int(0.40 * gw_o)]
+                r_band = g_rgb[int(0.24 * gh_o) : int(0.62 * gh_o), int(0.60 * gw_o) : int(0.74 * gw_o)]
+                # Closed/zipped center chest if center matches lateral jacket panels instead of #FFFFFF gap
+                c_white_gap = float(np.mean(np.min(c_band, axis=2) >= 246))
+                side_med = 0.5 * (
+                    np.median(l_band.reshape(-1, 3).astype(np.float32), axis=0)
+                    + np.median(r_band.reshape(-1, 3).astype(np.float32), axis=0)
+                )
+                c_med = np.median(c_band.reshape(-1, 3).astype(np.float32), axis=0)
+                if c_white_gap < 0.32 and float(np.linalg.norm(c_med - side_med)) < 42.0:
+                    return v_strip
+                compact_collar_only = True
 
         y_top = int(np.percentile(ys, 3))
         y_bot = int(np.percentile(ys, 95))
@@ -1931,9 +1987,10 @@ class OfflineAgnosticMaskGenerator:
         if 11 in pose_pts and 12 in pose_pts and pose_pts[11][2] >= 0.35 and pose_pts[12][2] >= 0.35:
             cx = int(round(0.5 * (pose_pts[11][0] + pose_pts[12][0])))
 
-        v_y0 = y_top + max(4, int(round(0.03 * float(torso_h))))
-        v_y1 = min(y_bot - 6, y_top + int(round(0.68 * float(torso_h))))
-        if v_y1 <= v_y0 + 16:
+        v_y0 = y_top + max(3, int(round(0.02 * float(torso_h))))
+        max_v_frac = 0.17 if compact_collar_only else 0.68
+        v_y1 = min(y_bot - 6, y_top + int(round(max_v_frac * float(torso_h))))
+        if v_y1 <= v_y0 + (8 if compact_collar_only else 16):
             return v_strip
 
         half_w_top = max(10, int(round(0.145 * float(torso_w))))
@@ -2277,8 +2334,25 @@ class OfflineAgnosticMaskGenerator:
                 cloth_mask = cv2.bitwise_or(cloth_mask, trimmed_neck_collar)
 
         # Merge exposed bare forearms (for sleeveless / short-sleeve garments) with organic hand protection
-        # so dilation & A-line skirt expansion preserve bare forearms & fingers cleanly.
+        # plus Side-Hand Skin Lock when rendering `lower` trousers/shorts so hanging hands at [0.42..0.64H]
+        # never get overwritten by 16px hip/pocket dilation!
         combined_arm_hand_protect = cv2.bitwise_or(hand_protect_mask, exposed_forearms_protect)
+        if cloth_type == "lower":
+            side_arm_ids = _TRYVIBE_8_ARM_CLASSES if num_classes <= 10 else _ATR_18_ARM_CLASSES
+            # Pure semantic forearm/hand lock strictly outside `base_cloth_mask`
+            side_arms = (np.isin(pred, side_arm_ids) & (base_cloth_mask == 0)).astype(np.uint8) * 255
+            hand_band = np.zeros((h, w), dtype=np.uint8)
+            hy0, hy1 = int(h * 0.28), min(h, int(h * 0.65))
+            hand_band[hy0:hy1, :] = side_arms[hy0:hy1, :]
+            if int(np.count_nonzero(hand_band)) > 0:
+                hand_band = cv2.dilate(
+                    hand_band,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                    iterations=1,
+                )
+                hand_band = cv2.bitwise_and(hand_band, cv2.bitwise_not(base_cloth_mask))
+                combined_arm_hand_protect = cv2.bitwise_or(combined_arm_hand_protect, hand_band)
+
         if int(np.count_nonzero(combined_arm_hand_protect)) > 0:
             cloth_mask = cv2.bitwise_and(cloth_mask, cv2.bitwise_not(combined_arm_hand_protect))
 
@@ -2391,14 +2465,24 @@ class OfflineAgnosticMaskGenerator:
             logits = np.asarray(outputs[0])
             if logits.ndim == 4:
                 num_classes = int(logits.shape[1])
-                pred_small = np.argmax(logits[0], axis=0).astype(np.uint8)
+                logits_hwc = np.transpose(logits[0].astype(np.float32, copy=False), (1, 2, 0))
+                up_hwc = (
+                    cv2.resize(logits_hwc, (w, h), interpolation=cv2.INTER_LINEAR)
+                    if (logits_hwc.shape[0] != h or logits_hwc.shape[1] != w)
+                    else logits_hwc
+                )
+                if up_hwc.ndim == 2:
+                    up_hwc = up_hwc[:, :, None]
+                up_hwc = cv2.GaussianBlur(up_hwc, (3, 3), sigmaX=0.6)
+                pred = np.argmax(up_hwc, axis=2).astype(np.uint8)
             elif logits.ndim == 3:
                 num_classes = int(logits.max()) + 1
                 pred_small = logits[0].astype(np.uint8)
+                pred = cv2.resize(pred_small, (w, h), interpolation=cv2.INTER_NEAREST)
             else:
                 return None
-
-            pred = cv2.resize(pred_small, (w, h), interpolation=cv2.INTER_NEAREST)
+            self._tls.last_seg_pred = pred
+            self._tls.last_seg_num_classes = num_classes
             built = self._build_segformer_masks_from_pred(
                 pred,
                 num_classes,
@@ -2762,6 +2846,39 @@ class OfflineAgnosticMaskGenerator:
 
         return zone
 
+    @staticmethod
+    def _detect_short_bottom_garment(garment_image: Image.Image | np.ndarray) -> bool:
+        """Fallback aspect check (`bbox_h / bbox_w < 1.14`) on isolated lower garment image."""
+        if isinstance(garment_image, Image.Image):
+            has_a = "A" in garment_image.getbands()
+            arr = np.asarray(garment_image.convert("RGBA" if has_a else "RGB"), dtype=np.uint8)
+        else:
+            arr = np.asarray(garment_image, dtype=np.uint8)
+        if arr.ndim < 2 or arr.shape[0] < 16 or arr.shape[1] < 16:
+            return False
+        if arr.ndim == 3 and arr.shape[2] == 4 and float(np.mean(arr[:, :, 3] < 20)) >= 0.05:
+            fg = arr[:, :, 3] >= 24
+        else:
+            rgb_g = arr[:, :, :3] if arr.ndim == 3 else np.repeat(arr[:, :, None], 3, axis=2)
+            b = max(2, min(rgb_g.shape[0], rgb_g.shape[1]) // 24)
+            corners = np.concatenate(
+                (
+                    rgb_g[:b, :b].reshape(-1, 3),
+                    rgb_g[:b, -b:].reshape(-1, 3),
+                    rgb_g[-b:, :b].reshape(-1, 3),
+                    rgb_g[-b:, -b:].reshape(-1, 3),
+                ),
+                axis=0,
+            ).astype(np.float32)
+            bg_med = np.median(corners, axis=0)
+            fg = np.max(np.abs(rgb_g.astype(np.float32) - bg_med[None, None, :]), axis=2) > 14.0
+        ys, xs = np.where(fg)
+        if len(ys) < 64:
+            return False
+        bh = int(ys.max()) - int(ys.min()) + 1
+        bw = max(1, int(xs.max()) - int(xs.min()) + 1)
+        return (float(bh) / float(bw)) < 1.14
+
     def generate(
         self,
         person_image: Image.Image | np.ndarray,
@@ -2776,6 +2893,8 @@ class OfflineAgnosticMaskGenerator:
         bare_skin_torso_detected: bool = False,
         severe_backlit_detected: bool = False,
         sleeve_style_hint: str | None = None,
+        is_short_bottom: bool | None = None,
+        max_lower_y: int | float | None = None,
     ) -> MaskGenerationResult:
         """
         Generate an agnostic inpainting mask (`binary_mask`, `soft_mask`, `face_protect_mask`)
@@ -2802,9 +2921,24 @@ class OfflineAgnosticMaskGenerator:
         dilate = self.dilation_px if dilation_px is None else max(0, int(dilation_px))
 
         hint_bare, hint_backlit, hint_sleeve = normalize_vision_hints(vision_hints)
+        hint_short_bottom, hint_max_lower_y = _extract_short_bottom_hints(
+            vision_hints,
+            is_short_bottom=is_short_bottom,
+            max_lower_y=max_lower_y,
+        )
         eff_bare_skin = bool(hint_bare or bare_skin_torso_detected)
         eff_backlit = bool(hint_backlit or severe_backlit_detected)
         eff_sleeve_hint = normalize_sleeve_style_hint(sleeve_style_hint) or hint_sleeve
+        eff_short_bottom = False
+        if ct == "lower":
+            if hint_short_bottom is not None:
+                eff_short_bottom = hint_short_bottom
+            elif hint_max_lower_y is not None:
+                eff_short_bottom = True
+            elif eff_sleeve_hint is not None:
+                eff_short_bottom = eff_sleeve_hint in ("short_sleeve", "sleeveless")
+            elif garment_image is not None:
+                eff_short_bottom = self._detect_short_bottom_garment(garment_image)
 
         # Apply gentle LAB L-channel CLAHE (clipLimit=2.2, tileGridSize=(8,8)) on a working copy
         # when severeBacklitDetected=True so dark/backlit silhouettes get crisp clothing boundaries
@@ -2832,6 +2966,8 @@ class OfflineAgnosticMaskGenerator:
         self._tls.last_base_cloth_ratio = 0.0
         self._tls.last_bare_torso = eff_bare_skin and ct in ("upper", "outerwear", "overall")
         self._tls.last_base_cloth_mask = None
+        self._tls.last_seg_pred = None
+        self._tls.last_seg_num_classes = 0
         self._tls.last_clahe_applied = eff_backlit
 
         backend: MaskBackend = "opencv_anatomical_skin_guard"
@@ -2929,6 +3065,76 @@ class OfflineAgnosticMaskGenerator:
         else:
             dilated_cloth = raw_cloth_mask.copy()
 
+        # Short-Pants Knee Mask Cap (`is_short_bottom`): restrict `lower` inpaint strictly above the knee!
+        knee_cap_y: int | None = None
+        if ct == "lower" and (eff_short_bottom or hint_max_lower_y is not None):
+            if hint_max_lower_y is not None:
+                knee_cap_y = (
+                    int(round(hint_max_lower_y * float(h)))
+                    if 0.0 < hint_max_lower_y <= 1.0
+                    else int(round(hint_max_lower_y))
+                )
+            else:
+                l_ys, l_xs = np.where(raw_cloth_mask > 0)
+                y_waist_s = int(np.percentile(l_ys, 4)) if len(l_ys) >= 32 else int(h * 0.40)
+                y_ankle_s = int(h * 0.82)
+                last_pred = getattr(self._tls, "last_seg_pred", None)
+                last_ncls = int(getattr(self._tls, "last_seg_num_classes", 0))
+                if isinstance(last_pred, np.ndarray) and last_ncls >= 18:
+                    sh_ys_s = np.where(np.isin(last_pred, (9, 10)))[0]
+                    if len(sh_ys_s) >= 24:
+                        y_ankle_s = int(np.percentile(sh_ys_s, 6))
+                leg_span_s = max(40, y_ankle_s - y_waist_s)
+                knee_cap_y = min(int(round(0.60 * float(h))), y_waist_s + int(round(0.49 * float(leg_span_s))))
+
+            knee_cap_y = int(np.clip(knee_cap_y, int(h * 0.46), int(h * 0.65)))
+            # Straight vertical outer thigh corridor strictly inside inner hand edges:
+            # eliminates C-shaped wrist indents AND rabbit-ear lateral bulges below fingertips!
+            u_ys, u_xs = np.where(raw_cloth_mask[: knee_cap_y + 1, :] > 0)
+            if len(u_xs) >= 24:
+                hip_x0 = max(0, int(np.percentile(u_xs, 2)) - 2)
+                hip_x1 = min(w - 1, int(np.percentile(u_xs, 98)) + 2)
+                hand_probe = face_protect[int(0.42 * h) : int(0.57 * h), :]
+                l_hxs = np.where(hand_probe[:, : int(0.45 * w)] > 0)[1]
+                r_hxs = np.where(hand_probe[:, int(0.55 * w) :] > 0)[1] + int(0.55 * w)
+                x_left_cap = max(hip_x0, int(l_hxs.max()) + 2) if len(l_hxs) >= 16 else hip_x0
+                x_right_cap = min(hip_x1, int(r_hxs.min()) - 2) if len(r_hxs) >= 16 else hip_x1
+                if x_right_cap > x_left_cap + 24:
+                    sy0 = int(u_ys.min())
+                    shorts_box = np.zeros((h, w), dtype=np.uint8)
+                    cv2.rectangle(shorts_box, (x_left_cap, sy0), (x_right_cap, knee_cap_y), 255, -1)
+                    dilated_cloth = cv2.bitwise_or(dilated_cloth, shorts_box)
+                    # Carve >=3-latent-cell wide inverted-V/trapezoid crotch split (`~24px` wide at 576x768)
+                    # so 8x nearest latent downsampling ALWAYS preserves two separated shorts legs (`Pants 6`)!
+                    crotch_cx = (x_left_cap + x_right_cap) // 2
+                    split_h = max(24, int(round(0.24 * float(max(24, knee_cap_y - sy0)))))
+                    split_hw = max(12, int(round(0.085 * float(x_right_cap - x_left_cap))))
+                    top_hw = max(5, split_hw // 2)
+                    apex_y = max(sy0 + 16, knee_cap_y - split_h)
+                    crotch_poly = np.array(
+                        [
+                            [crotch_cx - top_hw, apex_y],
+                            [crotch_cx + top_hw, apex_y],
+                            [crotch_cx + split_hw, knee_cap_y + 1],
+                            [crotch_cx - split_hw, knee_cap_y + 1],
+                        ],
+                        dtype=np.int32,
+                    )
+                    cv2.fillPoly(dilated_cloth, [crotch_poly], 0)
+                    dilated_cloth[:, :x_left_cap] = 0
+                    dilated_cloth[:, x_right_cap + 1 :] = 0
+            dilated_cloth[knee_cap_y + 1 :, :] = 0
+        elif ct == "lower":
+            # Full-length trousers: also absorb any bare-leg pixels (`ATR 12, 13`) above ankles so
+            # knee skin holes or prior shorts legs are 100% covered by long pants!
+            last_pred_l = getattr(self._tls, "last_seg_pred", None)
+            last_ncls_l = int(getattr(self._tls, "last_seg_num_classes", 0))
+            if isinstance(last_pred_l, np.ndarray) and last_ncls_l >= 18:
+                bare_l = np.isin(last_pred_l, (12, 13)).astype(np.uint8) * 255
+                if int(np.count_nonzero(bare_l)) > 0:
+                    bare_dil = cv2.dilate(bare_l, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
+                    dilated_cloth = cv2.bitwise_or(dilated_cloth, bare_dil)
+
         # Multi-layer `outerwear` mode: preserve feathered center V-lapel / sternum strip of Step 1's
         # inner top when `preserve_inner_top=True` and wearer has a real inner top (`> 6%`, NOT bare torso)
         inner_v_strip = np.zeros((h, w), dtype=np.uint8)
@@ -2949,6 +3155,7 @@ class OfflineAgnosticMaskGenerator:
                     frame_hw=(h, w),
                     inner_top_mask=inner_candidate,
                     pose_pts=pose_pts,
+                    garment_image=garment_image,
                 )
 
         # Strictly subtract protected face/hands AFTER dilation using a tight 3x3 ellipse
@@ -2993,6 +3200,14 @@ class OfflineAgnosticMaskGenerator:
         # Re-enforce strict hard-zero locks AFTER edge-aware refinement
         if v_core is not None:
             feather[v_core > 0] = 0.0
+        if knee_cap_y is not None:
+            binary_mask[knee_cap_y + 1 :, :] = 0
+            taper_y0 = max(0, knee_cap_y - 6)
+            taper_y1 = min(h, knee_cap_y + 6)
+            if taper_y1 > taper_y0:
+                taper = np.linspace(1.0, 0.0, taper_y1 - taper_y0, dtype=np.float32)[:, None]
+                feather[taper_y0:taper_y1, :] = np.minimum(feather[taper_y0:taper_y1, :], taper)
+            feather[taper_y1:, :] = 0.0
 
         # Feather foreground hand guard rim smoothly while locking palm/finger core to 0.0
         if int(np.count_nonzero(fg_hand_guard)) > 0:
@@ -3025,4 +3240,9 @@ class OfflineAgnosticMaskGenerator:
             pose_too_close=pose_too_close,
             pose_warning=pose_warning,
             sleeve_style=sleeve_style,
+            parse_map=(
+                self._tls.last_seg_pred
+                if int(getattr(self._tls, "last_seg_num_classes", 0)) >= 18
+                else None
+            ),
         )

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import platform
+import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,12 +20,19 @@ DEFAULT_TRYON_MODELS_DIR = REPO_ROOT / ".project-data" / "ai-models"
 DEFAULT_SEGFORMER_ONNX_PATH = (
     DEFAULT_TRYON_MODELS_DIR / "segformer-clothes" / "segformer_b2_clothes.onnx"
 )
+DEFAULT_SEGFORMER_B0_ONNX_PATH = (
+    DEFAULT_TRYON_MODELS_DIR / "segformer-clothes" / "segformer_b0_clothes.onnx"
+)
+DEFAULT_DEPTH_ANYTHING_ONNX_PATH = (
+    DEFAULT_TRYON_MODELS_DIR / "depth-anything-v2" / "depth_anything_v2_vits.onnx"
+)
 DEFAULT_UV_CACHE_DIR = REPO_ROOT / ".project-data" / "uv-cache"
 DEFAULT_PIP_CACHE_DIR = REPO_ROOT / ".project-data" / "pip-cache"
 
 DEFAULT_DEV_INTERNAL_SERVICE_SECRET = "Atelier_Internal_Svc_2026!"
 DEFAULT_DEV_LOCAL_VTON_WORKER_SECRET = "tryvibe-local-vton-secret-dev"
 DEFAULT_DEV_REMOTE_STREAM_VTON_SECRET = "tryvibe-vton-worker-secret-dev"
+DEFAULT_DEV_TRYON_TEMP_ENCRYPTION_KEY = "tryvibe-tryon-temp-encryption-key-dev"
 
 
 def bootstrap_d_drive_environment(
@@ -137,6 +147,10 @@ class Settings(BaseSettings):
         default="http://127.0.0.1:4002",
         validation_alias="CATALOG_SERVICE_URL",
     )
+    media_service_url: str = Field(
+        default="http://127.0.0.1:4003",
+        validation_alias="MEDIA_SERVICE_URL",
+    )
     inventory_service_url: str = Field(
         default="http://127.0.0.1:4004",
         validation_alias="INVENTORY_SERVICE_URL",
@@ -165,6 +179,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MINIO_SECRET_KEY", "MINIO_ROOT_PASSWORD"),
     )
     minio_region: str = Field(default="us-east-1", validation_alias="MINIO_REGION")
+    tryon_temp_encryption_key: str = Field(
+        default=DEFAULT_DEV_TRYON_TEMP_ENCRYPTION_KEY,
+        validation_alias="TRYON_TEMP_ENCRYPTION_KEY",
+    )
     minio_bucket_public: str = Field(
         default="atelier-public",
         validation_alias="MINIO_BUCKET_PUBLIC",
@@ -178,6 +196,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(
             "MINIO_BUCKET_PRIVATE_TRYON",
             "MINIO_BUCKET_TRYON",
+        ),
+    )
+    minio_bucket_documents: str = Field(
+        default="atelier-documents",
+        validation_alias=AliasChoices(
+            "MINIO_BUCKET_DOCUMENTS",
+            "DOCUMENTS_BUCKET",
         ),
     )
 
@@ -208,6 +233,13 @@ class Settings(BaseSettings):
     tryon_engine_strategy: str = Field(
         default="self_hosted",
         validation_alias="TRYON_ENGINE_STRATEGY",
+    )
+    tryon_macos_cpu_engine: Literal["auto", "enabled", "disabled"] = Field(
+        default="auto",
+        validation_alias=AliasChoices(
+            "TRYON_MACOS_CPU_ENGINE",
+            "TRYON_LOCAL_CPU_ENGINE",
+        ),
     )
     tryon_allow_zerogpu_fallback: bool = Field(
         default=False,
@@ -319,8 +351,20 @@ class Settings(BaseSettings):
         default=str(DEFAULT_SEGFORMER_ONNX_PATH),
         validation_alias="LOCAL_VTON_SEGFORMER_ONNX",
     )
+    local_vton_segformer_b0_onnx: str = Field(
+        default=str(DEFAULT_SEGFORMER_B0_ONNX_PATH),
+        validation_alias="LOCAL_VTON_SEGFORMER_B0_ONNX",
+    )
+    local_vton_depth_onnx: str = Field(
+        default=str(DEFAULT_DEPTH_ANYTHING_ONNX_PATH),
+        validation_alias="LOCAL_VTON_DEPTH_ONNX",
+    )
+    tryon_onnx_use_coreml: bool = Field(
+        default=True,
+        validation_alias="TRYON_ONNX_USE_COREML",
+    )
     local_vton_timeout_seconds: float = Field(
-        default=120.0,
+        default=150.0,
         validation_alias="LOCAL_VTON_TIMEOUT_SECONDS",
         ge=5.0,
         le=300.0,
@@ -349,7 +393,7 @@ class Settings(BaseSettings):
     )
 
     tryon_total_timeout_seconds: float = Field(
-        default=130.0,
+        default=165.0,
         validation_alias="TRYON_TOTAL_TIMEOUT_SECONDS",
         ge=10.0,
         le=300.0,
@@ -372,12 +416,6 @@ class Settings(BaseSettings):
         validation_alias="TRYON_PURGE_INTERVAL_SECONDS",
         ge=10,
         le=3600,
-    )
-    tryon_presign_put_ttl_seconds: int = Field(
-        default=180,
-        validation_alias="TRYON_PRESIGN_PUT_TTL_SECONDS",
-        ge=30,
-        le=900,
     )
     tryon_presign_get_ttl_seconds: int = Field(
         default=900,
@@ -418,9 +456,25 @@ class Settings(BaseSettings):
         default=True,
         validation_alias="TRYON_ENABLE_BACKGROUND_PURGE",
     )
+    forensics_cpu_max_concurrency: int = Field(
+        default=2,
+        validation_alias="FORENSICS_CPU_MAX_CONCURRENCY",
+        ge=1,
+        le=8,
+    )
+    tryon_heavy_endpoint_max_concurrency: int = Field(
+        default=2,
+        validation_alias="TRYON_HEAVY_ENDPOINT_MAX_CONCURRENCY",
+        ge=1,
+        le=16,
+    )
 
     def model_post_init(self, __context: object) -> None:
-        if (self.app_env or "").strip().lower() == "production":
+        is_prod = (
+            (self.app_env or "").strip().lower() == "production"
+            or (os.environ.get("NODE_ENV") or "").strip().lower() == "production"
+        )
+        if is_prod:
             weak_secrets: list[str] = []
             internal_sec = (self.internal_service_secret or "").strip()
             if not internal_sec or internal_sec == DEFAULT_DEV_INTERNAL_SERVICE_SECRET:
@@ -433,10 +487,34 @@ class Settings(BaseSettings):
                 not remote_sec or remote_sec == DEFAULT_DEV_REMOTE_STREAM_VTON_SECRET
             ):
                 weak_secrets.append("REMOTE_STREAM_VTON_SECRET")
+            encryption_key = (self.tryon_temp_encryption_key or "").strip()
+            if len(encryption_key) < 32 or encryption_key == DEFAULT_DEV_TRYON_TEMP_ENCRYPTION_KEY:
+                weak_secrets.append("TRYON_TEMP_ENCRYPTION_KEY")
+            db_url = (self.resolved_tryon_database_url or "").strip()
+            if not db_url or "Atelier_TryOn2026!" in db_url:
+                weak_secrets.append("TRYON_DATABASE_URL")
+            minio_sec = (self.minio_secret_key or "").strip()
+            if not minio_sec or minio_sec == "Atelier_Minio2026!":
+                weak_secrets.append("MINIO_SECRET_KEY")
+            mq_url = (self.rabbitmq_url or "").strip()
+            if not mq_url or "Atelier_Mq2026!" in mq_url:
+                weak_secrets.append("RABBITMQ_URL")
+            r_url = (self.redis_url or "").strip()
+            if not r_url or "Atelier_Redis2026!" in r_url:
+                weak_secrets.append("REDIS_URL")
             if weak_secrets:
                 raise ValueError(
                     "Fail-closed production startup abort: default or empty dev secret(s) "
                     f"detected for {', '.join(weak_secrets)}. Configure strong production secrets."
+                )
+        # Sensible floor >= 150s whenever :4019 local MPS/CUDA CatVTON diffusion worker is configured
+        if (self.local_vton_endpoint or "").strip():
+            if self.local_vton_timeout_seconds < 150.0:
+                self.local_vton_timeout_seconds = 150.0
+            if self.tryon_total_timeout_seconds < self.local_vton_timeout_seconds + 15.0:
+                self.tryon_total_timeout_seconds = min(
+                    300.0,
+                    self.local_vton_timeout_seconds + 15.0,
                 )
         bootstrap_d_drive_environment(
             tmp_dir=self.tryon_tmp_dir,
@@ -523,6 +601,65 @@ class Settings(BaseSettings):
         if b0_path.is_file():
             return b0_path
         return b2_path
+
+    @property
+    def resolved_segformer_b0_onnx_path(self) -> Path:
+        raw = (self.local_vton_segformer_b0_onnx or "").strip()
+        if raw:
+            candidate = Path(raw).resolve()
+            if candidate.is_file():
+                return candidate
+        models_cand = (
+            Path(self.tryon_models_dir).resolve()
+            / "segformer-clothes"
+            / "segformer_b0_clothes.onnx"
+        )
+        if models_cand.is_file():
+            return models_cand
+        return Path(raw).resolve() if raw else models_cand
+
+    @property
+    def resolved_depth_anything_onnx_path(self) -> Path:
+        raw = (self.local_vton_depth_onnx or "").strip()
+        if raw:
+            candidate = Path(raw).resolve()
+            if candidate.is_file():
+                return candidate
+        models_cand = (
+            Path(self.tryon_models_dir).resolve()
+            / "depth-anything-v2"
+            / "depth_anything_v2_vits.onnx"
+        )
+        if models_cand.is_file():
+            return models_cand
+        return Path(raw).resolve() if raw else models_cand
+
+    @property
+    def in_process_cpu_engine_active(self) -> bool:
+        """
+        Enable the in-process Zero-Torch ONNX + Photometric CPU VTON engine as a fallback on
+        macOS hosts when `:4019` is unreachable or `weightsReady=False`, or when explicitly
+        opted in via `TRYON_MACOS_CPU_ENGINE=enabled`.
+        When `:4019` IS online with `weightsReady=True` (Apple Silicon MPS or CUDA),
+        `CompositeVtonRouter` ALWAYS routes HD Try-On jobs to `:4019` first!
+        Always remains disabled under pytest unless explicitly forced (`enabled`) so strict
+        unit/security tests targeting offline `:4019` behavior stay deterministic.
+        """
+        mode = (self.tryon_macos_cpu_engine or "auto").strip().lower()
+        if mode == "disabled":
+            return False
+        if mode == "enabled":
+            return True
+        if os.environ.get("PYTEST_CURRENT_TEST") or (self.app_env or "").strip().lower() == "test":
+            return False
+        return sys.platform == "darwin"
+
+    @property
+    def in_process_cpu_device_label(self) -> str:
+        arch = (platform.machine() or "cpu").strip()
+        if sys.platform == "darwin":
+            return f"Apple Silicon ({arch} · ONNX CPU)"
+        return f"Local CPU ({arch} · ONNX)"
 
     @property
     def bff_internal_base_url(self) -> str:

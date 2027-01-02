@@ -52,7 +52,6 @@ from app.providers.mock_provider import (
     list_registered_providers,
 )
 from app.providers import photometric_inpaint_provider as pip_mod
-from app.providers import smart_pose_warp_provider as spw_mod
 
 from tests.conftest import (
     StubSuccessVtonProvider,
@@ -61,7 +60,6 @@ from tests.conftest import (
     make_synthetic_garment_rgba_bytes,
     make_synthetic_person_mask,
     make_synthetic_portrait_bytes,
-    make_valid_pose_landmarks,
 )
 
 
@@ -367,16 +365,7 @@ class TestCieLabHarmonizationAndProviders:
                 orig_lab[400:600, 300:460, 0].mean()
             )
 
-        # SmartPoseWarp LAB ambient luminance match
-        p_bright = np.full((256, 192, 3), 230, dtype=np.uint8)
-        g_dark = np.full((256, 192, 3), 100, dtype=np.uint8)
-        g_alpha = np.full((256, 192), 255, dtype=np.uint8)
-        pmask = np.ones((256, 192), dtype=bool)
-        matched = spw_mod._match_ambient_lighting_lab(p_bright, g_dark, g_alpha, pmask)
-        assert matched.shape == (256, 192, 3)
-        assert float(matched.mean()) > float(g_dark.mean())
-
-    async def test_garment_prep_and_full_photometric_and_smart_warp_renders(self) -> None:
+    async def test_garment_prep_and_full_photometric_renders(self) -> None:
         # 1) Garment prep with opaque white bg, dark collar cavity, and variant recoloring (dark + light)
         garment_white_cavity = make_synthetic_garment_rgba_bytes(
             rgb=(230, 222, 208),
@@ -455,39 +444,6 @@ class TestCieLabHarmonizationAndProviders:
             )
             assert legacy.status == "COMPLETED"
             assert await provider.health_check() is True
-
-        # 3) SmartPoseWarpVTONProvider render_step across UPPER, LOWER, OVERALL
-        spw = spw_mod.SmartPoseWarpVTONProvider()
-        with (
-            patch.object(spw_mod, "_extract_person_silhouette", return_value=person_mask),
-            patch.object(
-                spw_mod,
-                "_detect_primary_face",
-                return_value=((320, 90, 128, 145), 240),
-            ),
-            patch.object(spw_mod, "_detect_mediapipe_pose", return_value=None),
-        ):
-            for cat in ("UPPER", "LOWER", "OVERALL"):
-                step_out = await spw.render_step(
-                    person_image_bytes=portrait_bytes,
-                    garment_image_bytes=garment_rgba,
-                    garment_image_url=None,
-                    garment_category=cat,  # type: ignore[arg-type]
-                    pose_landmarks=make_valid_pose_landmarks(),
-                )
-                assert step_out.provider_type == "SMART_POSE_WARP"
-                with Image.open(io.BytesIO(step_out.image_bytes)) as im_spw:
-                    assert im_spw.size == (768, 1024)
-            assert await spw.health_check() is True
-            spw_prev = await spw.generate(
-                VTONRequest(
-                    user_id="u1",
-                    garment_sku_id="SKU-2",
-                    garment_image_url="",
-                    person_image_fingerprint="fp2",
-                )
-            )
-            assert spw_prev.status == "COMPLETED"
 
 
 # =============================================================================
@@ -659,10 +615,21 @@ class TestProviderRouterAndAdapters:
         res_r = MagicMock(status_code=200)
         res_r.raise_for_status = MagicMock()
         res_r.json.return_value = {"image": {"url": "https://fal.media/files/out.webp"}}
-        img_r = MagicMock(status_code=200, content=webp_out)
-        img_r.raise_for_status = MagicMock()
+
+        def _make_stream_cm(payload: bytes) -> AsyncMock:
+            async def _iter():
+                yield payload
+
+            resp = MagicMock(status_code=200, headers={"content-length": str(len(payload))})
+            resp.raise_for_status = MagicMock()
+            resp.aiter_bytes = _iter
+            cm = AsyncMock()
+            cm.__aenter__.return_value = resp
+            return cm
+
         mock_client.post = AsyncMock(return_value=post_r)
-        mock_client.get = AsyncMock(side_effect=[st_r, res_r, img_r])
+        mock_client.get = AsyncMock(side_effect=[st_r, res_r])
+        mock_client.stream = MagicMock(side_effect=lambda *a, **kw: _make_stream_cm(webp_out))
         mock_cm = AsyncMock()
         mock_cm.__aenter__.return_value = mock_client
 
@@ -682,10 +649,9 @@ class TestProviderRouterAndAdapters:
         f_post.json.return_value = {"id": "pred-42"}
         f_st = MagicMock(status_code=200)
         f_st.json.return_value = {"status": "completed", "output": ["https://cdn.fashn.ai/out.webp"]}
-        f_img = MagicMock(status_code=200, content=webp_out)
-        f_img.raise_for_status = MagicMock()
         f_client.post = AsyncMock(return_value=f_post)
-        f_client.get = AsyncMock(side_effect=[f_st, f_img])
+        f_client.get = AsyncMock(return_value=f_st)
+        f_client.stream = MagicMock(side_effect=lambda *a, **kw: _make_stream_cm(webp_out))
         f_cm = AsyncMock()
         f_cm.__aenter__.return_value = f_client
 

@@ -22,8 +22,8 @@ import socket
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
-from urllib.parse import unquote, urljoin, urlparse
+from typing import Any, Callable, Iterable, Literal
+from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 from PIL import Image, ImageOps
@@ -444,8 +444,11 @@ ALLOWED_PUBLIC_GARMENT_MINIO_BUCKETS: frozenset[str] = frozenset(
 )
 
 SAFE_STOREFRONT_STATIC_PREFIXES: tuple[str, ...] = (
+    "/products/",
+    "/campaigns/",
     "/images/",
     "/media/",
+    "/studio-looks/",
 )
 
 
@@ -469,6 +472,50 @@ def _resolve_allowed_public_garment_buckets(
             (cfg.minio_bucket_public or "").strip().lower(),
         }
     return frozenset(b for b in base if b and b not in blocked_private)
+
+
+def _has_unsafe_minio_path(raw_path: str) -> bool:
+    """Reject dot-segments, backslashes, null bytes, or encoded traversal tokens before bucket split."""
+    lower = raw_path.lower()
+    decoded = unquote(raw_path)
+    return (
+        ".." in raw_path
+        or ".." in decoded
+        or "\\" in raw_path
+        or "\\" in decoded
+        or "\x00" in raw_path
+        or "\x00" in decoded
+        or "%2e" in lower
+        or "%2f" in lower
+        or "%5c" in lower
+        or "%00" in lower
+    )
+
+
+def _assert_safe_minio_http_url(
+    url: str,
+    *,
+    allowed_minio_buckets: Iterable[str] | None = None,
+    private_bucket: str | None = None,
+) -> None:
+    parsed = urlparse(url)
+    raw_path = parsed.path or ""
+    if _has_unsafe_minio_path(raw_path):
+        raise ForbiddenMinioBucketError(
+            f"Rejected unsafe MinIO URL path with traversal or encoded separator: '{url}'.",
+            details={"url": url, "path": raw_path},
+        )
+    parts = [p for p in unquote(raw_path).lstrip("/").split("/") if p]
+    bucket = parts[0].lower() if parts else ""
+    permitted = _resolve_allowed_public_garment_buckets(
+        allowed_buckets=tuple(allowed_minio_buckets) if allowed_minio_buckets is not None else None,
+        private_bucket=private_bucket,
+    )
+    if not bucket or bucket not in permitted:
+        raise ForbiddenMinioBucketError(
+            f"Access denied: MinIO URL targets disallowed bucket '{bucket or '<empty>'}'.",
+            details={"url": url, "bucket": bucket, "allowedBuckets": sorted(permitted)},
+        )
 
 
 class OutboundUrlAndSsrfGuard:
@@ -506,18 +553,9 @@ class OutboundUrlAndSsrfGuard:
                 details={"uri": cleaned},
             )
         bucket = (parsed.netloc or "").strip().lower()
-        key = unquote(parsed.path or "").lstrip("/")
-        raw_key = (parsed.path or "").lstrip("/")
-        if (
-            not bucket
-            or not raw_key
-            or ".." in raw_key
-            or ".." in key
-            or "\\" in raw_key
-            or "\\" in key
-            or "\x00" in raw_key
-            or "\x00" in key
-        ):
+        raw_path = parsed.path or ""
+        raw_key = raw_path.lstrip("/")
+        if not bucket or not raw_key or _has_unsafe_minio_path(raw_path):
             raise ForbiddenMinioBucketError(
                 f"Rejected malformed or unsafe MinIO garment URI '{cleaned}'.",
                 details={"uri": cleaned, "bucket": bucket},
@@ -581,6 +619,61 @@ class OutboundUrlAndSsrfGuard:
         return path_only
 
     @classmethod
+    def validate_storage_proxy_garment_path(
+        cls,
+        raw_path: str,
+        *,
+        allowed_buckets: tuple[str, ...] | frozenset[str] | set[str] | None = None,
+        private_bucket: str | None = None,
+    ) -> tuple[str, str]:
+        """
+        Strictly validate a Storefront same-origin `/storage/<bucket>/<key>` MinIO proxy path.
+        ONLY public/garment buckets (`atelier-garments`, `atelier-public`) are permitted;
+        `atelier-private-tryon` or any disallowed bucket is explicitly rejected with HTTP 403.
+        """
+        cleaned = (raw_path or "").strip()
+        path_only = cleaned.split("?", 1)[0].split("#", 1)[0]
+        decoded = unquote(path_only)
+        if (
+            not path_only.startswith("/storage/")
+            or path_only.startswith("//")
+            or _has_unsafe_minio_path(path_only)
+        ):
+            raise SsrfUrlBlockedError(
+                f"Blocked unsafe storage proxy garment path '{cleaned}'.",
+                details={"path": cleaned},
+            )
+        rel = path_only[len("/storage/") :].lstrip("/")
+        parts = [p for p in rel.split("/") if p]
+        if len(parts) < 2:
+            raise SsrfUrlBlockedError(
+                f"Blocked malformed storage proxy garment path '{cleaned}'.",
+                details={"path": cleaned},
+            )
+        bucket = parts[0].strip().lower()
+        key = "/".join(parts[1:])
+        decoded_key = unquote(key)
+        if not bucket or not key or ".." in decoded_key or "\\" in decoded_key or "\x00" in decoded_key:
+            raise ForbiddenMinioBucketError(
+                f"Rejected malformed or unsafe storage proxy garment path '{cleaned}'.",
+                details={"path": cleaned, "bucket": bucket},
+            )
+        permitted = _resolve_allowed_public_garment_buckets(
+            allowed_buckets=allowed_buckets,
+            private_bucket=private_bucket,
+        )
+        if bucket not in permitted:
+            raise ForbiddenMinioBucketError(
+                f"Access denied: storage proxy path targets disallowed bucket '{bucket}'.",
+                details={
+                    "path": cleaned,
+                    "bucket": bucket,
+                    "allowedBuckets": sorted(permitted),
+                },
+            )
+        return bucket, decoded_key
+
+    @classmethod
     def validate_garment_source_url(
         cls,
         raw_url: str,
@@ -594,7 +687,8 @@ class OutboundUrlAndSsrfGuard:
         """
         Validate any untrusted garment/reference image URL across all supported schemes:
           - `data:` inline base64
-          - Safe relative static paths (`/images/`, `/media/`)
+          - Safe relative static paths (`/images/`, `/media/`, `/studio-looks/`)
+          - Safe Storefront same-origin MinIO proxy paths (`/storage/<public_or_garment_bucket>/<key>`)
           - `minio://` locked strictly to public/garment buckets (403 on private bucket)
           - `https://` public URLs or configured MinIO public/garment bucket URLs only
         Blocks arbitrary local filesystem paths, SSRF hosts, and private MinIO bucket reads.
@@ -607,6 +701,13 @@ class OutboundUrlAndSsrfGuard:
             return cleaned
         if lower.startswith("minio://"):
             cls.validate_minio_garment_uri(
+                cleaned,
+                allowed_buckets=allowed_minio_buckets,
+                private_bucket=private_bucket,
+            )
+            return cleaned
+        if cleaned.startswith("/storage/"):
+            cls.validate_storage_proxy_garment_path(
                 cleaned,
                 allowed_buckets=allowed_minio_buckets,
                 private_bucket=private_bucket,
@@ -627,22 +728,11 @@ class OutboundUrlAndSsrfGuard:
             )
             _origin, scheme, host, port = _normalize_origin(validated)
             if (scheme, host, port) in _configured_minio_origins(minio_endpoint_url):
-                parsed = urlparse(validated)
-                parts = [p for p in unquote(parsed.path or "").lstrip("/").split("/") if p]
-                bucket = parts[0].lower() if parts else ""
-                permitted = _resolve_allowed_public_garment_buckets(
-                    allowed_buckets=allowed_minio_buckets,
+                _assert_safe_minio_http_url(
+                    validated,
+                    allowed_minio_buckets=allowed_minio_buckets,
                     private_bucket=private_bucket,
                 )
-                if not bucket or bucket not in permitted:
-                    raise ForbiddenMinioBucketError(
-                        f"Access denied: MinIO URL targets disallowed bucket '{bucket or '<empty>'}'.",
-                        details={
-                            "url": cleaned,
-                            "bucket": bucket,
-                            "allowedBuckets": sorted(permitted),
-                        },
-                    )
             return validated
         raise SsrfUrlBlockedError(
             f"Blocked unsupported or local filesystem garment URL '{cleaned}'.",
@@ -659,14 +749,14 @@ class OutboundUrlAndSsrfGuard:
         return _is_ip_restricted(ip_obj)
 
     @classmethod
-    def validate_url(
+    def _validate_url_with_pinned_ip(
         cls,
         url: str,
         *,
         allow_configured_minio: bool = True,
         minio_endpoint_url: str | None = None,
         resolver: Callable[..., list[Any]] | None = None,
-    ) -> str:
+    ) -> tuple[str, str | None, str | None, int | None]:
         cleaned = (url or "").strip()
         if not cleaned:
             raise SsrfUrlBlockedError("Outbound URL cannot be empty.")
@@ -683,7 +773,7 @@ class OutboundUrlAndSsrfGuard:
         if allow_configured_minio:
             allowed_minio = _configured_minio_origins(minio_endpoint_url)
             if (scheme, host, port) in allowed_minio:
-                return cleaned
+                return cleaned, None, None, None
 
         # All other outbound URLs MUST use HTTPS (blocks http://127.0.0.1:4000, http://169.254.169.254, etc.)
         if scheme != "https":
@@ -711,7 +801,7 @@ class OutboundUrlAndSsrfGuard:
                     f"Blocked SSRF target IP '{literal_ip}' in URL '{cleaned}'.",
                     details={"url": cleaned, "ip": str(literal_ip)},
                 )
-            return cleaned
+            return cleaned, str(literal_ip), host, port
 
         # Resolve DNS and inspect EVERY returned address (IPv4 & IPv6)
         resolve_fn = resolver or socket.getaddrinfo
@@ -729,6 +819,7 @@ class OutboundUrlAndSsrfGuard:
                 details={"url": cleaned, "host": host},
             )
 
+        pinned_ip: str | None = None
         for info in addr_infos:
             sockaddr = info[4]
             if not sockaddr:
@@ -746,8 +837,59 @@ class OutboundUrlAndSsrfGuard:
                     f"Blocked SSRF: hostname '{host}' resolved to restricted IP '{resolved_ip}'.",
                     details={"url": cleaned, "host": host, "ip": str(resolved_ip)},
                 )
+            if pinned_ip is None:
+                pinned_ip = str(resolved_ip)
 
-        return cleaned
+        if pinned_ip is None:
+            raise SsrfUrlBlockedError(
+                f"Blocked outbound URL '{cleaned}': DNS returned no usable IP addresses.",
+                details={"url": cleaned, "host": host},
+            )
+
+        return cleaned, pinned_ip, host, port
+
+    @classmethod
+    def validate_url(
+        cls,
+        url: str,
+        *,
+        allow_configured_minio: bool = True,
+        minio_endpoint_url: str | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
+    ) -> str:
+        validated_url, _, _, _ = cls._validate_url_with_pinned_ip(
+            url,
+            allow_configured_minio=allow_configured_minio,
+            minio_endpoint_url=minio_endpoint_url,
+            resolver=resolver,
+        )
+        return validated_url
+
+    @staticmethod
+    def _build_pinned_stream_kwargs(
+        target_url: str,
+        pinned_ip: str | None,
+        orig_host: str | None,
+        orig_port: int | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Rewrite outbound URL to the validated pinned IP with Host + TLS SNI (blocks DNS rebinding TOCTOU)."""
+        if not pinned_ip or not orig_host or pinned_ip == orig_host:
+            return target_url, {}
+        parsed = urlsplit(target_url)
+        ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        default_port = 443 if parsed.scheme == "https" else 80
+        explicit_port = parsed.port if parsed.port is not None else orig_port
+        netloc = f"{ip_host}:{explicit_port}" if explicit_port and explicit_port != default_port else ip_host
+        pinned_url = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+        host_header = (
+            f"{orig_host}:{explicit_port}"
+            if explicit_port and explicit_port != default_port
+            else orig_host
+        )
+        kwargs: dict[str, Any] = {"headers": {"Host": host_header}}
+        if parsed.scheme == "https":
+            kwargs["extensions"] = {"sni_hostname": orig_host.encode("idna")}
+        return pinned_url, kwargs
 
     @classmethod
     async def safe_fetch_bytes(
@@ -756,22 +898,66 @@ class OutboundUrlAndSsrfGuard:
         *,
         allow_configured_minio: bool = True,
         minio_endpoint_url: str | None = None,
+        allowed_minio_buckets: Iterable[str] | None = None,
+        private_bucket: str | None = None,
         max_bytes: int = 10 * 1024 * 1024,
         timeout_seconds: float = 10.0,
         max_redirects: int = 3,
         client: httpx.AsyncClient | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
     ) -> bytes:
-        """Validate URL and every redirect hop with Anti-SSRF guard while enforcing a hard byte cap."""
-        current_url = cls.validate_url(
-            url,
-            allow_configured_minio=allow_configured_minio,
-            minio_endpoint_url=minio_endpoint_url,
-        )
+        """Validate URL and every redirect hop with Anti-SSRF IP-pinning guard while enforcing a hard byte cap."""
+        minio_origins = _configured_minio_origins(minio_endpoint_url)
+
+        def _is_minio_origin(candidate_url: str) -> bool:
+            try:
+                _o, scheme, host, port = _normalize_origin(candidate_url)
+            except ValueError:
+                return False
+            return (scheme, host, port) in minio_origins
+
+        initial_is_minio = allow_configured_minio and _is_minio_origin(url)
+
+        def _validate_hop(
+            candidate_url: str,
+            *,
+            is_redirect: bool,
+        ) -> tuple[str, str | None, str | None, int | None]:
+            # Never permit a non-MinIO external URL to redirect into internal MinIO
+            hop_allow_minio = allow_configured_minio and (initial_is_minio or not is_redirect)
+            validated, pinned_ip, orig_host, orig_port = cls._validate_url_with_pinned_ip(
+                candidate_url,
+                allow_configured_minio=hop_allow_minio,
+                minio_endpoint_url=minio_endpoint_url,
+                resolver=resolver,
+            )
+            if _is_minio_origin(validated):
+                if is_redirect and not initial_is_minio:
+                    raise SsrfUrlBlockedError(
+                        f"Blocked redirect from external URL to internal MinIO endpoint '{validated}'.",
+                        details={"url": url, "redirectTarget": validated},
+                    )
+                _assert_safe_minio_http_url(
+                    validated,
+                    allowed_minio_buckets=allowed_minio_buckets,
+                    private_bucket=private_bucket,
+                )
+            return validated, pinned_ip, orig_host, orig_port
+
+        current_hop = _validate_hop(url, is_redirect=False)
 
         async def _do_fetch(http_client: httpx.AsyncClient) -> bytes:
-            target = current_url
+            target, pinned_ip, orig_host, orig_port = current_hop
             for attempt in range(max_redirects + 1):
-                async with http_client.stream("GET", target, follow_redirects=False) as resp:
+                fetch_url, stream_kwargs = cls._build_pinned_stream_kwargs(
+                    target, pinned_ip, orig_host, orig_port
+                )
+                async with http_client.stream(
+                    "GET",
+                    fetch_url,
+                    follow_redirects=False,
+                    **stream_kwargs,
+                ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         if attempt >= max_redirects:
                             raise SsrfUrlBlockedError(
@@ -785,10 +971,8 @@ class OutboundUrlAndSsrfGuard:
                                 details={"url": url},
                             )
                         next_url = urljoin(target, location.strip())
-                        target = cls.validate_url(
-                            next_url,
-                            allow_configured_minio=allow_configured_minio,
-                            minio_endpoint_url=minio_endpoint_url,
+                        target, pinned_ip, orig_host, orig_port = _validate_hop(
+                            next_url, is_redirect=True
                         )
                         continue
                     resp.raise_for_status()
@@ -824,6 +1008,200 @@ class OutboundUrlAndSsrfGuard:
         async with httpx.AsyncClient(timeout=timeout_seconds) as own_client:
             return await _do_fetch(own_client)
 
+    @classmethod
+    async def resolve_public_or_garment_asset_bytes(
+        cls,
+        raw_source: str,
+        *,
+        minio: Any = None,
+        minio_endpoint_url: str | None = None,
+        allowed_minio_buckets: tuple[str, ...] | frozenset[str] | set[str] | None = None,
+        private_bucket: str | None = None,
+        allowed_relative_prefixes: tuple[str, ...] = SAFE_STOREFRONT_STATIC_PREFIXES,
+        storefront_url: str | None = None,
+        max_bytes: int = 10 * 1024 * 1024,
+        min_bytes: int = 1,
+        timeout_seconds: float = 6.0,
+        allow_local_minio_fallback: bool = True,
+    ) -> bytes | None:
+        """
+        Unified Zero-Trust loader for garment/public media bytes across `data:`, `/storage/<bucket>/<key>`,
+        jailed `apps/storefront/public` relative paths, `minio://`, and Anti-SSRF validated HTTP(S) URLs.
+        Propagates `VtonSecurityError` (`SsrfUrlBlockedError`, `ForbiddenMinioBucketError`, `InvalidImageMagicBytesError`).
+        """
+        import base64
+
+        from app.config import REPO_ROOT, get_settings
+
+        cleaned = (raw_source or "").strip()
+        if not cleaned:
+            return None
+        lower = cleaned.lower()
+
+        if lower.startswith("data:") and "," in cleaned:
+            try:
+                raw = base64.b64decode(cleaned.split(",", 1)[1].strip())
+            except Exception:
+                return None
+            if len(raw) > max_bytes:
+                raise InvalidImageMagicBytesError(
+                    f"Inline data URL exceeds maximum allowed size of {max_bytes} bytes."
+                )
+            return raw if len(raw) >= min_bytes else None
+
+        cfg = get_settings()
+        resolved_endpoint = (
+            minio_endpoint_url
+            or (getattr(minio, "endpoint_url", None) if minio is not None else None)
+            or cfg.minio_endpoint_url
+        )
+        permitted = _resolve_allowed_public_garment_buckets(
+            allowed_buckets=allowed_minio_buckets,
+            private_bucket=private_bucket,
+        )
+
+        def _read_local_minio(bkt: str, obj_key: str) -> bytes | None:
+            if not allow_local_minio_fallback or bkt not in permitted:
+                return None
+            local_root = (REPO_ROOT / ".local-minio" / bkt).resolve()
+            cand = (local_root / obj_key).resolve()
+            if cand.is_relative_to(local_root) and cand.is_file() and cand.stat().st_size <= max_bytes:
+                data = cand.read_bytes()
+                return data if len(data) >= min_bytes else None
+            return None
+
+        if cleaned.startswith("/storage/"):
+            bkt, obj_key = cls.validate_storage_proxy_garment_path(
+                cleaned,
+                allowed_buckets=permitted,
+                private_bucket=private_bucket,
+            )
+            if minio is not None:
+                try:
+                    data = await minio.get_object_bytes(bucket=bkt, key=obj_key)
+                    if data and len(data) >= min_bytes:
+                        return data
+                except Exception:
+                    pass
+            if resolved_endpoint:
+                minio_http_url = f"{resolved_endpoint.rstrip('/')}/{bkt}/{obj_key}"
+                try:
+                    data = await cls.safe_fetch_bytes(
+                        minio_http_url,
+                        allow_configured_minio=True,
+                        minio_endpoint_url=resolved_endpoint,
+                        allowed_minio_buckets=permitted,
+                        private_bucket=private_bucket,
+                        max_bytes=max_bytes,
+                        timeout_seconds=timeout_seconds,
+                        max_redirects=0,
+                    )
+                    if data and len(data) >= min_bytes:
+                        return data
+                except VtonSecurityError:
+                    raise
+                except Exception:
+                    pass
+            return _read_local_minio(bkt, obj_key)
+
+        if cleaned.startswith("/"):
+            safe_rel = cls.validate_safe_relative_static_path(
+                cleaned,
+                allowed_prefixes=allowed_relative_prefixes,
+            )
+            public_dir = (REPO_ROOT / "apps" / "storefront" / "public").resolve()
+            rel_path = safe_rel.lstrip("/")
+            top_dir = (public_dir / rel_path.split("/", 1)[0]).resolve()
+            candidate = (public_dir / rel_path).resolve()
+            if not candidate.is_relative_to(public_dir) or not candidate.is_relative_to(top_dir):
+                raise SsrfUrlBlockedError(
+                    f"Blocked path traversal outside allowed static directory: '{cleaned}'.",
+                    details={"path": cleaned},
+                )
+            if candidate.is_file() and candidate.stat().st_size <= max_bytes:
+                data = await asyncio.to_thread(candidate.read_bytes)
+                if data and len(data) >= min_bytes:
+                    return data
+            if storefront_url:
+                sf_base = storefront_url.rstrip("/").replace("http://localhost:", "http://127.0.0.1:")
+                try:
+                    async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as hc:
+                        async with hc.stream("GET", f"{sf_base}{safe_rel}", follow_redirects=False) as r:
+                            if r.status_code == 200:
+                                buf = bytearray()
+                                async for chunk in r.aiter_bytes():
+                                    if not chunk:
+                                        continue
+                                    if len(buf) + len(chunk) > max_bytes:
+                                        raise InvalidImageMagicBytesError(
+                                            f"Downloaded storefront asset exceeds {max_bytes} bytes."
+                                        )
+                                    buf.extend(chunk)
+                                if len(buf) >= min_bytes:
+                                    return bytes(buf)
+                except VtonSecurityError:
+                    raise
+                except Exception:
+                    pass
+            return None
+
+        if lower.startswith("minio://"):
+            bkt, obj_key = cls.validate_minio_garment_uri(
+                cleaned,
+                allowed_buckets=permitted,
+                private_bucket=private_bucket,
+            )
+            if minio is not None:
+                try:
+                    return await minio.get_object_bytes(bucket=bkt, key=obj_key)
+                except Exception:
+                    return None
+            raise RuntimeError("Direct minio:// URI must be resolved via MinIO storage client.")
+
+        if not lower.startswith(("http://", "https://")):
+            raise SsrfUrlBlockedError(
+                f"Blocked untrusted local filesystem path or unsupported URL '{cleaned}'.",
+                details={"url": cleaned},
+            )
+
+        validated_url = cls.validate_garment_source_url(
+            cleaned,
+            minio_endpoint_url=resolved_endpoint,
+            allowed_minio_buckets=permitted,
+            private_bucket=private_bucket,
+        )
+        try:
+            data = await cls.safe_fetch_bytes(
+                validated_url,
+                allow_configured_minio=True,
+                minio_endpoint_url=resolved_endpoint,
+                allowed_minio_buckets=permitted,
+                private_bucket=private_bucket,
+                max_bytes=max_bytes,
+                timeout_seconds=timeout_seconds,
+                max_redirects=0,
+            )
+            if data and len(data) >= min_bytes:
+                return data
+        except VtonSecurityError:
+            raise
+        except Exception:
+            pass
+
+        parsed = urlparse(validated_url)
+        parts = [p for p in parsed.path.lstrip("/").split("/") if p]
+        if len(parts) >= 2 and parts[0] in permitted:
+            bkt, obj_key = parts[0], "/".join(parts[1:])
+            if minio is not None:
+                try:
+                    data = await minio.get_object_bytes(bucket=bkt, key=obj_key)
+                    if data and len(data) >= min_bytes:
+                        return data
+                except Exception:
+                    pass
+            return _read_local_minio(bkt, obj_key)
+        return None
+
 
 def validate_outbound_url(
     url: str,
@@ -845,18 +1223,60 @@ def validate_outbound_url(
 # =============================================================================
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB hard cap
+MAX_IMAGE_WIDTH = 4096
+MAX_IMAGE_HEIGHT = 4096
+MAX_IMAGE_PIXELS = 16_777_216  # 4096 x 4096 pixel-count OOM cap (SEC-COM-05)
 DEFAULT_MAX_IMAGE_DIM: tuple[int, int] = (1024, 1365)
 
 
 class MagicBytesAndPillowSanitizer:
     """
     Shield 3: Strict Magic Bytes validator (JPEG / PNG / WebP) + 10 MB size cap +
+    header-only pixel-count OOM cap (<= 4096x4096 / 16,777,216 px BEFORE pixel decode) +
     Pillow pixel-buffer re-encoder that strips 100% of EXIF, GPS, ICC, XMP, comments,
     and polyglot trailing chunks, outputting clean WebP bytes.
     """
 
     MAX_BYTES: int = MAX_IMAGE_BYTES
+    MAX_WIDTH: int = MAX_IMAGE_WIDTH
+    MAX_HEIGHT: int = MAX_IMAGE_HEIGHT
+    MAX_PIXELS: int = MAX_IMAGE_PIXELS
     DEFAULT_MAX_DIM: tuple[int, int] = DEFAULT_MAX_IMAGE_DIM
+
+    @classmethod
+    def check_header_dimensions(
+        cls,
+        raw_bytes: bytes,
+        *,
+        max_width: int = MAX_IMAGE_WIDTH,
+        max_height: int = MAX_IMAGE_HEIGHT,
+        max_pixels: int = MAX_IMAGE_PIXELS,
+    ) -> tuple[int, int]:
+        """Header-only dimension & pixel-count OOM cap BEFORE verify()/load()/cv2.imdecode()."""
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                w, h = img.size
+        except Image.DecompressionBombError as exc:
+            raise InvalidImageMagicBytesError(
+                f"Image header exceeds decompression bomb limit ({max_width}x{max_height}, {max_pixels} px).",
+                details={"maxWidth": max_width, "maxHeight": max_height, "maxPixels": max_pixels},
+            ) from exc
+        if w <= 0 or h <= 0:
+            raise InvalidImageMagicBytesError("Image dimensions must be positive.")
+        if w > max_width or h > max_height or (w * h) > max_pixels:
+            raise InvalidImageMagicBytesError(
+                f"Image dimensions ({w}x{h}, {w * h} px) exceed maximum allowed limit "
+                f"({max_width}x{max_height}, {max_pixels} px).",
+                details={
+                    "width": w,
+                    "height": h,
+                    "pixels": w * h,
+                    "maxWidth": max_width,
+                    "maxHeight": max_height,
+                    "maxPixels": max_pixels,
+                },
+            )
+        return w, h
 
     @classmethod
     def validate_magic_bytes_strict(
@@ -864,6 +1284,9 @@ class MagicBytesAndPillowSanitizer:
         raw_bytes: bytes,
         *,
         max_bytes: int = MAX_IMAGE_BYTES,
+        max_width: int = MAX_IMAGE_WIDTH,
+        max_height: int = MAX_IMAGE_HEIGHT,
+        max_pixels: int = MAX_IMAGE_PIXELS,
     ) -> tuple[str, str]:
         if not raw_bytes or len(raw_bytes) < 12:
             raise InvalidImageMagicBytesError(
@@ -888,12 +1311,15 @@ class MagicBytesAndPillowSanitizer:
             )
 
         try:
+            # SEC-COM-05: Header-only dimension & pixel-count OOM cap BEFORE any pixel decode / verify
+            cls.check_header_dimensions(
+                raw_bytes,
+                max_width=max_width,
+                max_height=max_height,
+                max_pixels=max_pixels,
+            )
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 img.verify()
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                w, h = img.size
-                if w <= 0 or h <= 0:
-                    raise InvalidImageMagicBytesError("Image dimensions must be positive.")
         except InvalidImageMagicBytesError:
             raise
         except Exception as exc:
@@ -948,37 +1374,6 @@ class MagicBytesAndPillowSanitizer:
                 method=4,
             )
             return out.getvalue()
-
-    @classmethod
-    async def sanitize_and_upload_to_private_minio(
-        cls,
-        raw_bytes: bytes,
-        *,
-        minio: Any,
-        object_key: str,
-        max_dim: tuple[int, int] = DEFAULT_MAX_IMAGE_DIM,
-        presign_ttl_seconds: int = 900,
-    ) -> tuple[bytes, str]:
-        """
-        Sanitize raw image bytes into EXIF-free WebP, store in private TryVibe MinIO bucket,
-        and return `(clean_webp_bytes, sanitized_minio_presigned_url)`.
-        External AI provider URLs are NEVER returned directly to clients.
-        """
-        clean_webp = await asyncio.to_thread(
-            cls.sanitize_and_reencode_image,
-            raw_bytes,
-            max_dim,
-        )
-        await minio.put_object_bytes(
-            key=object_key,
-            data=clean_webp,
-            content_type="image/webp",
-        )
-        presigned_url = await minio.generate_presigned_get_url(
-            key=object_key,
-            expires_in=presign_ttl_seconds,
-        )
-        return clean_webp, presigned_url
 
 
 def sanitize_and_reencode_image(
@@ -1049,11 +1444,10 @@ class PrivacyConsentAndRoomAuthGuard:
                 )
             return
 
-        # Job has no recorded owner: deny if caller presents a different explicit identity
-        if req_user or req_guest:
-            raise RoomAuthorizationError(
-                "Access denied: requester identity does not match anonymous try-on job."
-            )
+        # Fail-closed when neither user_id nor guest_session_id was recorded on the resource
+        raise RoomAuthorizationError(
+            "Access denied: try-on job/session has no verifiable owner identity."
+        )
 
 
 # =============================================================================
@@ -1061,6 +1455,13 @@ class PrivacyConsentAndRoomAuthGuard:
 # =============================================================================
 
 DEFAULT_RETENTION_SECONDS = 900  # 15 minutes hard TTL
+
+PROTECTED_CSKH_EVIDENCE_PREFIXES: tuple[str, ...] = ("chat-proofs/", "chat-receipts/")
+
+
+def _is_protected_cskh_evidence_key(key: str) -> bool:
+    normalized = key.strip().lstrip("/")
+    return any(normalized.startswith(prefix) for prefix in PROTECTED_CSKH_EVIDENCE_PREFIXES)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -1077,6 +1478,7 @@ class StrictAutoPurge15Min:
     """
 
     RETENTION_SECONDS: int = DEFAULT_RETENTION_SECONDS
+    PROTECTED_CSKH_EVIDENCE_PREFIXES: tuple[str, ...] = PROTECTED_CSKH_EVIDENCE_PREFIXES
 
     @classmethod
     def cleanup_gradio_temp_dir(
@@ -1157,7 +1559,7 @@ class StrictAutoPurge15Min:
                     continue
                 key = str(obj.get("key") or obj.get("Key") or "")
                 last_mod = obj.get("last_modified") or obj.get("LastModified")
-                if not key or not isinstance(last_mod, datetime):
+                if not key or not isinstance(last_mod, datetime) or _is_protected_cskh_evidence_key(key):
                     continue
                 if _ensure_utc(last_mod) <= cutoff_utc:
                     ok = await delete_fn(bucket=bucket, key=key)
@@ -1173,7 +1575,7 @@ class StrictAutoPurge15Min:
                 for obj in list_fn(bucket, recursive=True):
                     key = str(getattr(obj, "object_name", "") or "")
                     last_mod = getattr(obj, "last_modified", None)
-                    if not key or not isinstance(last_mod, datetime):
+                    if not key or not isinstance(last_mod, datetime) or _is_protected_cskh_evidence_key(key):
                         continue
                     if _ensure_utc(last_mod) <= cutoff_utc:
                         remove_fn(bucket, key)
@@ -1196,7 +1598,7 @@ class StrictAutoPurge15Min:
                     for obj in page.get("Contents", []):
                         key = str(obj.get("Key") or "")
                         last_mod = obj.get("LastModified")
-                        if not key or not isinstance(last_mod, datetime):
+                        if not key or not isinstance(last_mod, datetime) or _is_protected_cskh_evidence_key(key):
                             continue
                         if _ensure_utc(last_mod) <= cutoff_utc:
                             delete_fn(Bucket=bucket, Key=key)

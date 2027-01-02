@@ -6,6 +6,7 @@ import io
 import logging
 import math
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -21,22 +22,23 @@ from .mask_generator import ClothType, OfflineAgnosticMaskGenerator, normalize_c
 
 logger = logging.getLogger("atelier.ai_tryon_worker.motion_reel")
 
-MotionPreset = Literal["editorial_sway", "runway_zoom", "gentle_breeze"]
+MotionPreset = Literal["editorial_sway", "runway_zoom", "gentle_breeze", "depth_orbit"]
 DepthBackend = Literal["depth_anything_v2_onnx", "segformer_silhouette_2_5d"]
 
 VALID_MOTION_PRESETS: tuple[MotionPreset, ...] = (
     "editorial_sway",
     "runway_zoom",
     "gentle_breeze",
+    "depth_orbit",
 )
 
 MAX_MOTION_IMAGE_BYTES = 10 * 1024 * 1024
 MIN_MOTION_FPS = 10
-MAX_MOTION_FPS = 24
+MAX_MOTION_FPS = 30
 MIN_MOTION_DURATION_SEC = 1.5
 MAX_MOTION_DURATION_SEC = 5.0
 MIN_MOTION_FRAMES = 16
-MAX_MOTION_FRAMES = 72
+MAX_MOTION_FRAMES = 96
 
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -117,13 +119,62 @@ class MotionReelOutput:
         }
 
 
+@dataclass(frozen=True)
+class DepthMapOutput:
+    depth_map_png_bytes: bytes
+    cloth_mask_png_bytes: bytes
+    person_mask_png_bytes: bytes
+    width: int
+    height: int
+    depth_backend: DepthBackend
+    latency_ms: int
+    zero_pii_ram_only: bool = True
+
+    def to_response_dict(self) -> dict[str, Any]:
+        depth_b64 = base64.b64encode(self.depth_map_png_bytes).decode("ascii")
+        cloth_b64 = base64.b64encode(self.cloth_mask_png_bytes).decode("ascii")
+        person_b64 = base64.b64encode(self.person_mask_png_bytes).decode("ascii")
+        return {
+            "ok": True,
+            "depthMapDataUrl": f"data:image/png;base64,{depth_b64}",
+            "clothMaskDataUrl": f"data:image/png;base64,{cloth_b64}",
+            "personMaskDataUrl": f"data:image/png;base64,{person_b64}",
+            "width": int(self.width),
+            "height": int(self.height),
+            "depthBackend": self.depth_backend,
+            "latencyMs": int(self.latency_ms),
+            "zeroPiiRamOnly": bool(self.zero_pii_ram_only),
+        }
+
+
+def _encode_grayscale_png_ram(arr_u8: np.ndarray) -> bytes:
+    """Encode 2D uint8 grayscale array into an EXIF-free PNG strictly in RAM."""
+    clean = Image.new("L", (int(arr_u8.shape[1]), int(arr_u8.shape[0])))
+    clean.frombytes(np.ascontiguousarray(arr_u8, dtype=np.uint8).tobytes())
+    buf = io.BytesIO()
+    clean.save(buf, format="PNG", optimize=False)
+    return buf.getvalue()
+
+
+def _resolve_depth_ort_providers(ort_mod: Any) -> list[str]:
+    """Prefer CoreMLExecutionProvider on macOS Apple Silicon with automatic CPU fallback."""
+    if sys.platform == "darwin":
+        try:
+            avail = list(ort_mod.get_available_providers())
+            if "CoreMLExecutionProvider" in avail:
+                return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        except Exception:
+            pass
+    return ["CPUExecutionProvider"]
+
+
 def normalize_motion_preset(raw: Any) -> MotionPreset:
-    """Normalize motion reel preset into `'editorial_sway' | 'runway_zoom' | 'gentle_breeze'`."""
+    """Normalize motion reel preset into `'editorial_sway' | 'runway_zoom' | 'gentle_breeze' | 'depth_orbit'`."""
     if raw is None:
         return "editorial_sway"
     if not isinstance(raw, str):
         raise MotionReelValidationError(
-            "Motion preset must be a string ('editorial_sway' | 'runway_zoom' | 'gentle_breeze').",
+            "Motion preset must be a string ('editorial_sway' | 'runway_zoom' | 'gentle_breeze' | 'depth_orbit').",
             code="INVALID_MOTION_PRESET",
             details={"field": "preset"},
         )
@@ -140,11 +191,16 @@ def normalize_motion_preset(raw: Any) -> MotionPreset:
         "gentle_breeze": "gentle_breeze",
         "gentlebreeze": "gentle_breeze",
         "breeze": "gentle_breeze",
+        "depth_orbit": "depth_orbit",
+        "depthorbit": "depth_orbit",
+        "orbit": "depth_orbit",
+        "3d_orbit": "depth_orbit",
+        "orbit_3d": "depth_orbit",
     }
     resolved = aliases.get(cleaned)
     if resolved is None:
         raise MotionReelValidationError(
-            f"Unsupported motion preset '{raw}'. Expected 'editorial_sway', 'runway_zoom', or 'gentle_breeze'.",
+            f"Unsupported motion preset '{raw}'. Expected 'editorial_sway', 'runway_zoom', 'gentle_breeze', or 'depth_orbit'.",
             code="INVALID_MOTION_PRESET",
             details={"field": "preset", "value": raw},
         )
@@ -161,41 +217,20 @@ def validate_and_decode_still_image(
     Strictly validate JPEG, PNG, or WebP magic bytes + 10 MB size cap + Pillow structural
     integrity strictly in RAM (0 disk I/O), apply EXIF orientation transpose, and return RGB PIL.
     """
-    if not raw_bytes or len(raw_bytes) < 12:
-        raise MotionReelValidationError(
-            f"{label} payload is empty or shorter than 12 bytes.",
-            code="INVALID_IMAGE_MAGIC_BYTES",
-            details={"field": label},
-        )
-    if len(raw_bytes) > max_bytes:
-        raise MotionReelValidationError(
-            f"{label} exceeds maximum {max_bytes // (1024 * 1024)} MB limit ({len(raw_bytes)} bytes).",
-            code="INVALID_IMAGE_MAGIC_BYTES",
-            details={"field": label, "sizeBytes": len(raw_bytes), "maxBytes": max_bytes},
-        )
+    from app.image_guard import verify_image_header_and_magic
 
-    is_jpeg = raw_bytes[:3] == b"\xff\xd8\xff"
-    is_png = raw_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    is_webp = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
-    if not (is_jpeg or is_png or is_webp):
-        raise MotionReelValidationError(
-            f"{label} has invalid Magic Bytes: only authentic JPEG, PNG, and WebP are accepted.",
-            code="INVALID_IMAGE_MAGIC_BYTES",
-            details={"field": label, "headerHex": raw_bytes[:12].hex()},
-        )
+    verify_image_header_and_magic(
+        raw_bytes,
+        label=label,
+        max_bytes=max_bytes,
+        error_cls=MotionReelValidationError,
+        size_error_code="INVALID_IMAGE_MAGIC_BYTES",
+        verify_structure=True,
+    )
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as probe:
-            probe.verify()
         with Image.open(io.BytesIO(raw_bytes)) as src:
             transposed = ImageOps.exif_transpose(src)
-            w, h = transposed.size
-            if w <= 0 or h <= 0:
-                raise MotionReelValidationError(
-                    f"{label} has non-positive dimensions.",
-                    code="INVALID_IMAGE_MAGIC_BYTES",
-                    details={"field": label},
-                )
             if transposed.mode in ("RGBA", "LA", "PA") or (
                 transposed.mode == "P" and "transparency" in transposed.info
             ):
@@ -336,11 +371,26 @@ class MotionReelEngine:
                 opts.intra_op_num_threads = min(6, max(2, os.cpu_count() or 4))
                 opts.inter_op_num_threads = 1
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                session = ort.InferenceSession(
-                    str(self.depth_onnx_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                providers = _resolve_depth_ort_providers(ort)
+                try:
+                    session = ort.InferenceSession(
+                        str(self.depth_onnx_path),
+                        sess_options=opts,
+                        providers=providers,
+                    )
+                except Exception as coreml_exc:
+                    if "CoreMLExecutionProvider" in providers:
+                        logger.warning(
+                            "CoreML Depth-Anything-V2 session init failed (%s); falling back to CPUExecutionProvider.",
+                            coreml_exc,
+                        )
+                        session = ort.InferenceSession(
+                            str(self.depth_onnx_path),
+                            sess_options=opts,
+                            providers=["CPUExecutionProvider"],
+                        )
+                    else:
+                        raise
                 inputs = session.get_inputs()
                 if not inputs:
                     return None
@@ -652,6 +702,14 @@ class MotionReelEngine:
             parallax_y_px = min(float(h) * 0.0045, 3.4)
             sway_amp_x = 1.15
             sway_amp_y = 0.40
+        elif preset == "depth_orbit":
+            # Gentle 15-degree 3D parallax orbit with safe 4.8% crop margin (zero black edges)
+            base_zoom = 1.048
+            zoom_amp = 0.012
+            parallax_x_px = min(float(w) * 0.026, 15.0)
+            parallax_y_px = min(float(h) * 0.008, 6.0)
+            sway_amp_x = 1.25
+            sway_amp_y = 0.45
         else:  # "gentle_breeze": anchored camera + delicate silk/linen ripple strictly in garment mask
             base_zoom = 1.0
             zoom_amp = 0.0
@@ -682,7 +740,12 @@ class MotionReelEngine:
                     px_shift = np.float32(parallax_x_px * math.sin(theta))
                     map_x = map_x - depth_centered * px_shift
                 if parallax_y_px > 0.0:
-                    py_shift = np.float32(parallax_y_px * math.sin(2.0 * theta))
+                    py_phase = (
+                        0.5 * (math.cos(theta) - 1.0)
+                        if preset == "depth_orbit"
+                        else math.sin(2.0 * theta)
+                    )
+                    py_shift = np.float32(parallax_y_px * py_phase)
                     map_y = map_y - depth_centered * py_shift
             else:
                 map_x = xx.copy()
@@ -788,7 +851,7 @@ class MotionReelEngine:
             )
         except (TypeError, ValueError) as exc:
             raise MotionReelValidationError(
-                "Invalid 'fps' value; expected integer in range 10..24.",
+                "Invalid 'fps' value; expected integer in range 10..30.",
                 code="INVALID_MOTION_REQUEST",
                 details={"field": "fps"},
             ) from exc
@@ -859,5 +922,60 @@ class MotionReelEngine:
             depth_backend=depth_backend,
             latency_ms=latency_ms,
             cloth_type=ct,
+            zero_pii_ram_only=True,
+        )
+
+    def extract_depth_and_masks(
+        self,
+        image_bytes: bytes,
+        *,
+        cloth_type: str = "upper",
+        max_width: int = 384,
+        max_height: int = 512,
+    ) -> DepthMapOutput:
+        """
+        100% Offline, `0₫`, Zero-PII RAM-only 3D depth map + cloth/person mask extraction
+        for real-time 60 FPS WebGL2 Displacement + Cloth-Only Breeze player.
+        """
+        started = time.perf_counter()
+        ct = normalize_cloth_type(cloth_type)
+
+        still_pil = validate_and_decode_still_image(image_bytes)
+        work_rgb = _normalize_working_frame(still_pil, max_width=max_width, max_height=max_height)
+        work_h, work_w = work_rgb.shape[:2]
+
+        person_sil, _garment_mask, face_lock, sway_weight = self.extract_motion_masks(work_rgb, ct)
+        depth_map, depth_backend = self.estimate_depth_map(work_rgb, person_sil, face_lock)
+
+        # Edge-preserving bilateral pass on 8-bit depth map for smooth WebGL2 displacement
+        depth_u8 = np.clip(np.rint(depth_map * 255.0), 0.0, 255.0).astype(np.uint8)
+        depth_u8 = cv2.bilateralFilter(depth_u8, d=5, sigmaColor=24.0, sigmaSpace=24.0)
+
+        # Cloth mask strictly zeroed on face/hair/hands (sway_weight guarantees face_lock == 0.0)
+        cloth_u8 = np.clip(np.rint(sway_weight * 255.0), 0.0, 255.0).astype(np.uint8)
+        cloth_u8[face_lock > 0] = 0
+
+        # Soft feathered foreground person mask separating subject from background
+        person_soft = cv2.GaussianBlur(
+            person_sil.astype(np.float32),
+            (0, 0),
+            sigmaX=2.0,
+            sigmaY=2.0,
+        )
+        person_u8 = np.clip(np.rint(person_soft), 0.0, 255.0).astype(np.uint8)
+
+        depth_png = _encode_grayscale_png_ram(depth_u8)
+        cloth_png = _encode_grayscale_png_ram(cloth_u8)
+        person_png = _encode_grayscale_png_ram(person_u8)
+        latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
+
+        return DepthMapOutput(
+            depth_map_png_bytes=depth_png,
+            cloth_mask_png_bytes=cloth_png,
+            person_mask_png_bytes=person_png,
+            width=work_w,
+            height=work_h,
+            depth_backend=depth_backend,
+            latency_ms=latency_ms,
             zero_pii_ram_only=True,
         )

@@ -14,7 +14,12 @@ import {
   TRACEPARENT_HEADER,
 } from '@atelier/observability';
 import { AppModule } from './app.module';
-import { loadBffConfig } from './config/env';
+import { BffGlobalExceptionFilter } from './common/bff-exception.filter';
+import {
+  createHttpCompressionMiddleware,
+  isAllowedNonProdRemotePortalOrigin,
+} from './common/http-compression.middleware';
+import { isProductionRuntime, loadBffConfig } from './config/env';
 import { createSecurityHeadersMiddleware } from './security/security-headers.middleware';
 
 async function bootstrap(): Promise<void> {
@@ -33,8 +38,14 @@ async function bootstrap(): Promise<void> {
     bodyParser: false,
   });
 
+  const isProd = isProductionRuntime(config.nodeEnv, config.appEnv);
+  const effectiveCorsNodeEnv = isProd ? 'production' : config.nodeEnv;
+
+  app.useGlobalFilters(
+    new BffGlobalExceptionFilter(config.serviceName, isProd, logger),
+  );
   app.disable('x-powered-by');
-  app.use(createSecurityHeadersMiddleware(config.nodeEnv));
+  app.use(createSecurityHeadersMiddleware(effectiveCorsNodeEnv));
 
   app.useBodyParser('json', {
     limit: '30mb',
@@ -50,6 +61,7 @@ async function bootstrap(): Promise<void> {
     },
   });
   app.use(cookieParser());
+  app.use(createHttpCompressionMiddleware());
   app.use(correlationIdMiddleware);
   app.use(createPrometheusHttpMiddleware('bff', metricsRegistry));
 
@@ -64,7 +76,15 @@ async function bootstrap(): Promise<void> {
       origin: string | undefined,
       callback: (err: Error | null, allow?: boolean) => void,
     ) => {
-      if (!origin || allowedOriginSet.has(origin.trim().replace(/\/+$/, ''))) {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+      if (
+        allowedOriginSet.has(normalizedOrigin) ||
+        isAllowedNonProdRemotePortalOrigin(normalizedOrigin, effectiveCorsNodeEnv)
+      ) {
         callback(null, true);
         return;
       }
@@ -83,7 +103,9 @@ async function bootstrap(): Promise<void> {
       HTTP_HEADERS.IDEMPOTENCY_KEY,
       HTTP_HEADERS.CSRF_TOKEN,
       HTTP_HEADERS.GUEST_SESSION_ID,
-      ...(config.nodeEnv !== 'production' ? ['x-load-test-bypass'] : []),
+      HTTP_HEADERS.GUEST_ORDER_TOKEN,
+      HTTP_HEADERS.CLIENT_PLATFORM,
+      ...(!isProductionRuntime(config.nodeEnv, config.appEnv) ? ['x-load-test-bypass'] : []),
     ],
     exposedHeaders: [
       HTTP_HEADERS.CORRELATION_ID,
@@ -107,7 +129,7 @@ async function bootstrap(): Promise<void> {
     void shutdownOpenTelemetry();
   });
 
-  await app.listen(config.port);
+  await app.listen(config.port, process.env.BIND_HOST || '127.0.0.1');
 
   logger.info(
     {

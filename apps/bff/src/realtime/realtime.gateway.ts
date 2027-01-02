@@ -12,44 +12,76 @@ import {
 } from '@nestjs/websockets';
 import { createAdapter } from '@socket.io/redis-adapter';
 import {
+  ADMIN_ONLY_CHAT_SOCKET_EVENTS,
   ADMIN_PORTAL_ROLES,
+  AUTH_PERMISSIONS_UPDATED_EVENT,
+  boundedMapSet,
   CHAT_ADMIN_QUEUE_ROOM,
   CHAT_SOCKET_EVENTS,
   ChatChannel,
+  ChatMessageVisibility,
   ChatSenderType,
   ChatTypingEventPayloadSchema,
+  getAdminUserRealtimeRoom,
   getChatSessionRoom,
-  hasPermission,
+  InternalStaffSocketPresenceRequestSchema,
   isLoginAllowedForRoles,
   isMfaRequiredForRoles,
+  ModelStylingSocketEvents,
   Permission,
   Role,
   TRYON_STREAM_MAX_SECONDS,
   TryOnStreamHotSwapSchema,
   TryOnStreamIceCandidateSchema,
   TryOnStreamOfferSchema,
+  type AuthPermissionsUpdatedEventPayload,
   type ChatBroadcastEventName,
   type ChatSubscribePayload,
   type ChatTypingEventPayload,
   type JwtAccessPayload,
+  type ModelStylingComboUpdatedEvent,
   type TryOnStreamHotSwap,
   type TryOnStreamIceCandidate,
   type TryOnStreamOffer,
 } from '@atelier/contracts';
-import { createLogger, type Logger } from '@atelier/observability';
+import {
+  createLogger,
+  verifyInternalSecretToken,
+  type Logger,
+} from '@atelier/observability';
 import Redis, { type RedisOptions } from 'ioredis';
 import { Server, Socket } from 'socket.io';
 import { HttpProxyService } from '../common/http-proxy.service';
+import {
+  ADMIN_RAW_STORAGE_STRIP_KEYS,
+  maskStaffAddressWardDistrictProvince,
+  maskStaffBankAccountLast4,
+  maskStaffPhoneMiddle,
+  PARTIAL_STAFF_ACCOUNT_KEYS,
+  PARTIAL_STAFF_ADDRESS_KEYS,
+  PARTIAL_STAFF_PHONE_KEYS,
+  UNMASKED_CRYPTO_PII_STRIP_KEYS,
+} from '../common/pii-projection';
+import { isAllowedNonProdRemotePortalOrigin } from '../common/http-compression.middleware';
 import { BffRedisService } from '../common/redis.service';
+import { stripStorefrontSensitiveFields } from '../common/sanitize';
 import {
   BFF_CONFIG_TOKEN,
   BFF_SERVICE_NAME,
   DEFAULT_CORS_ORIGINS,
+  isProductionRuntime,
   resolveCorsAllowedOrigins,
   type BffConfig,
 } from '../config/env';
 import { extractTrustedClientIp } from '../security/client-ip';
 import { JwtVerifierService } from '../security/jwt-verifier.service';
+import { sanitizePublicModelStylingPayload } from '../storefront/model-styling-inventory.service';
+
+export { getAdminUserRealtimeRoom };
+
+export function getUserRealtimeRoom(userId: string): string {
+  return `user:${userId.trim()}`;
+}
 
 export interface TryOnSubscribePayload {
   jobId?: string;
@@ -208,6 +240,7 @@ const REPLAY_TTL_MS = 60_000;
 const MAX_BUFFERED_EVENTS_PER_KEY = 10;
 const MAX_BUFFERED_CHAT_EVENTS_PER_KEY = 25;
 const UPSTREAM_AUTHZ_TIMEOUT_MS = 3_000;
+const STAFF_SOCKET_PRESENCE_TIMEOUT_MS = 2_500;
 const TRYON_REPLAY_KEY_PREFIX = 'atelier:ws:replay:tryon:';
 const ORDER_REPLAY_KEY_PREFIX = 'atelier:ws:replay:order:';
 export const CHAT_REPLAY_KEY_PREFIX = 'atelier:ws:replay:chat:';
@@ -339,20 +372,15 @@ function pushBufferedEvent(
   maxItems = MAX_BUFFERED_EVENTS_PER_KEY,
 ): void {
   const now = Date.now();
-  if (store.size > 150) {
-    for (const [k, list] of store.entries()) {
-      const last = list[list.length - 1];
-      if (!last || now - last.recordedAtMs > REPLAY_TTL_MS) {
-        store.delete(k);
-      }
-    }
-  }
   const existing = store.get(key) ?? [];
   existing.push({ event, data, recordedAtMs });
   if (existing.length > maxItems) {
     existing.splice(0, existing.length - maxItems);
   }
-  store.set(key, existing);
+  boundedMapSet(store, key, existing, 500, (list) => {
+    const last = list[list.length - 1];
+    return !last || now - last.recordedAtMs > REPLAY_TTL_MS;
+  });
 }
 
 function getFreshBufferedEvents(
@@ -464,50 +492,439 @@ export async function recordOrderEventForReplay(
   return data;
 }
 
+/**
+ * Transient chat events (token-level `chat:stream` chunks) are forwarded live to the
+ * `chat:<sessionId>` room ONLY. They are never written into the Redis/in-memory replay
+ * buffers (`atelier:ws:replay:chat:*` / admin queue), so reconnect replay only contains
+ * complete, persisted messages and chunk floods can never evict real `chat:message` entries.
+ */
+export function isTransientChatRealtimeEvent(event: string): boolean {
+  return event === CHAT_SOCKET_EVENTS.STREAM;
+}
+
+const SAFE_REALTIME_ORIGINAL_PROOF_KEY_RE =
+  /^chat-proofs\/original\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.(?:webp|png)$/;
+const REALTIME_RELATIVE_MEDIA_URL_KEYS: ReadonlySet<string> = new Set([
+  'imageurl',
+  'image_url',
+  'redactedurl',
+  'redacted_url',
+]);
+
+export function isSafeRelativeRealtimeMediaUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return true;
+  }
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return false;
+  }
+  if (/[\r\n\0\\]/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+function isRealtimeAttachmentCandidate(rec: Record<string, unknown>): boolean {
+  return Boolean(
+    (typeof rec.id === 'string' || typeof rec.attachmentId === 'string') &&
+      (rec.attachmentType !== undefined ||
+        rec.imageCategory !== undefined ||
+        rec.category !== undefined ||
+        rec.imageUrl !== undefined ||
+        rec.redactedUrl !== undefined ||
+        rec.originalPrivateObjectKey !== undefined ||
+        rec.original_private_object_key !== undefined ||
+        rec.hasOriginalProof !== undefined),
+  );
+}
+
+const REALTIME_CUSTOMER_STRIP_ADMIN_INBOX_KEYS: ReadonlySet<string> = new Set([
+  'unreadstaffcount',
+  'unread_staff_count',
+  'awaitingstaffreply',
+  'awaiting_staff_reply',
+  'laststaffreadat',
+  'last_staff_read_at',
+  'tabcounts',
+  'tab_counts',
+  'resolvedbyuserid',
+  'resolved_by_user_id',
+  'resolvedbyrole',
+  'resolved_by_role',
+  'haspendingmanualreconciliation',
+  'has_pending_manual_reconciliation',
+  'resolvedarchivedflags',
+  'resolved_archived_flags',
+]);
+
+const REALTIME_CUSTOMER_STRIP_CITATION_ARRAY_KEYS: ReadonlySet<string> = new Set([
+  'ragcitations',
+  'rag_citations',
+  'citations',
+  'appliedruleids',
+  'applied_rule_ids',
+]);
+
+function hasRagCitationsRealtimeMetadata(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): boolean {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.some((item) => hasRagCitationsRealtimeMetadata(item, seen));
+    }
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if (
+        (REALTIME_CUSTOMER_STRIP_CITATION_ARRAY_KEYS.has(lower) ||
+          lower === 'rag_citations_jsonb') &&
+        ((Array.isArray(entry) && entry.length > 0) ||
+          (entry !== undefined && entry !== null && !Array.isArray(entry)))
+      ) {
+        return true;
+      }
+      if (hasRagCitationsRealtimeMetadata(entry, seen)) {
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function isAdminOnlyChatSocketEvent(event: string): boolean {
+  const lower = typeof event === 'string' ? event.trim().toLowerCase() : '';
+  if (!lower) {
+    return false;
+  }
+  return (
+    lower === CHAT_SOCKET_EVENTS.SLA_WARNING ||
+    lower === CHAT_SOCKET_EVENTS.INTERNAL_WHISPER ||
+    lower === CHAT_SOCKET_EVENTS.SESSION_UNREAD_UPDATED ||
+    lower === CHAT_SOCKET_EVENTS.SESSION_RESOLVED ||
+    lower === CHAT_SOCKET_EVENTS.SESSION_AUTO_ASSIGNED ||
+    (ADMIN_ONLY_CHAT_SOCKET_EVENTS as readonly string[]).includes(lower)
+  );
+}
+
+function hasAdminInboxRealtimeMetadata(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): boolean {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.some((item) => hasAdminInboxRealtimeMetadata(item, seen));
+    }
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (
+        REALTIME_CUSTOMER_STRIP_ADMIN_INBOX_KEYS.has(key.toLowerCase()) &&
+        entry !== undefined
+      ) {
+        return true;
+      }
+      if (hasAdminInboxRealtimeMetadata(entry, seen)) {
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function isInternalWhisperChatPayload(
+  event: string,
+  data: Record<string, unknown> | null | undefined,
+): boolean {
+  const normalizedEvent = typeof event === 'string' ? event.trim() : '';
+  const lowerEvent = normalizedEvent.toLowerCase();
+  const upperEvent = normalizedEvent.toUpperCase();
+  if (
+    lowerEvent === CHAT_SOCKET_EVENTS.INTERNAL_WHISPER ||
+    lowerEvent === 'chat:internal_whisper' ||
+    lowerEvent === 'chat:whisper' ||
+    upperEvent === 'INTERNAL_WHISPER' ||
+    (ADMIN_ONLY_CHAT_SOCKET_EVENTS as readonly string[]).includes(lowerEvent)
+  ) {
+    return true;
+  }
+  if (!data || typeof data !== 'object') {
+    return false;
+  }
+  const checkRec = (rec: unknown): boolean => {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+    const obj = rec as Record<string, unknown>;
+    const vis = String(obj.visibility ?? '').trim().toUpperCase();
+    const mType = String(obj.messageType ?? obj.message_type ?? '').trim().toUpperCase();
+    const sType = String(obj.senderType ?? obj.sender_type ?? '').trim().toUpperCase();
+    return (
+      vis === ChatMessageVisibility.INTERNAL_WHISPER ||
+      mType === ChatMessageVisibility.INTERNAL_WHISPER ||
+      sType === ChatMessageVisibility.INTERNAL_WHISPER ||
+      obj.isInternalWhisper === true ||
+      obj.is_internal_whisper === true
+    );
+  };
+  if (
+    checkRec(data) ||
+    checkRec(data.message) ||
+    checkRec(data.payload) ||
+    checkRec(data.promptMessage) ||
+    checkRec(data.whisperMessage)
+  ) {
+    return true;
+  }
+  if (Array.isArray(data.messages) && data.messages.some((entry) => checkRec(entry))) {
+    return true;
+  }
+  return false;
+}
+
+function stripWhisperRawStorageKeys(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (seen.has(value)) {
+    return undefined;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => stripWhisperRawStorageKeys(item, seen));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if (
+        ADMIN_RAW_STORAGE_STRIP_KEYS.has(lower) ||
+        UNMASKED_CRYPTO_PII_STRIP_KEYS.has(lower)
+      ) {
+        continue;
+      }
+      out[key] = stripWhisperRawStorageKeys(val, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function sanitizeSharedChatRealtimePayload(
+  _sessionId: string,
+  rawPayload: Record<string, unknown>,
+  options?: {
+    stripInternalNote?: boolean;
+    stripAdminInboxMetadata?: boolean;
+    stripRagCitations?: boolean;
+  },
+): Record<string, unknown> {
+  const seen = new WeakSet<object>();
+  const stripInternalNote = options?.stripInternalNote === true;
+  const stripAdminInboxMetadata = options?.stripAdminInboxMetadata === true;
+  const stripRagCitations = options?.stripRagCitations === true;
+
+  const visit = (value: unknown): unknown => {
+    if (value === null || value === undefined || typeof value !== 'object') {
+      return value;
+    }
+    if (value instanceof Date) {
+      return new Date(value.getTime());
+    }
+    if (seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => visit(item));
+      }
+      const rec = value as Record<string, unknown>;
+      const isAtt = isRealtimeAttachmentCandidate(rec);
+      const rawCat = String(rec.imageCategory ?? rec.category ?? '')
+        .trim()
+        .toUpperCase();
+      const isSensitiveId = rawCat === 'SENSITIVE_ID_CARD';
+      const rawOrigKey =
+        (typeof rec.originalPrivateObjectKey === 'string' &&
+          rec.originalPrivateObjectKey.trim()) ||
+        (typeof rec.original_private_object_key === 'string' &&
+          rec.original_private_object_key.trim()) ||
+        '';
+      const isShredded =
+        rec.minioObjectKey === '__SHREDDED__' ||
+        rec.minio_object_key === '__SHREDDED__' ||
+        (typeof rec.imageUrl === 'string' && rec.imageUrl.trim() === '');
+      const hasValidOriginal =
+        isAtt &&
+        !isSensitiveId &&
+        !isShredded &&
+        (SAFE_REALTIME_ORIGINAL_PROOF_KEY_RE.test(rawOrigKey) ||
+          rec.hasOriginalProof === true ||
+          rec.hasOriginalForSuperAdmin === true);
+
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(rec)) {
+        const lower = key.toLowerCase();
+        if (
+          ADMIN_RAW_STORAGE_STRIP_KEYS.has(lower) ||
+          UNMASKED_CRYPTO_PII_STRIP_KEYS.has(lower) ||
+          lower === 'originalimageurl' ||
+          lower === 'original_image_url'
+        ) {
+          continue;
+        }
+        if (REALTIME_RELATIVE_MEDIA_URL_KEYS.has(lower)) {
+          if (typeof val === 'string') {
+            if (isSafeRelativeRealtimeMediaUrl(val)) {
+              out[key] = val.trim();
+            }
+          } else if (val === null) {
+            out[key] = null;
+          }
+          continue;
+        }
+        if (stripInternalNote && (lower === 'internalnote' || lower === 'internal_note')) {
+          continue;
+        }
+        if (stripAdminInboxMetadata && REALTIME_CUSTOMER_STRIP_ADMIN_INBOX_KEYS.has(lower)) {
+          continue;
+        }
+        if (stripRagCitations && lower === 'rag_citations_jsonb') {
+          continue;
+        }
+        if (stripRagCitations && REALTIME_CUSTOMER_STRIP_CITATION_ARRAY_KEYS.has(lower)) {
+          out[key] = [];
+          continue;
+        }
+        if (PARTIAL_STAFF_PHONE_KEYS.has(lower)) {
+          out[key] = maskStaffPhoneMiddle(val);
+          continue;
+        }
+        if (PARTIAL_STAFF_ADDRESS_KEYS.has(lower)) {
+          out[key] =
+            typeof val === 'string'
+              ? maskStaffAddressWardDistrictProvince(val)
+              : visit(val);
+          continue;
+        }
+        if (PARTIAL_STAFF_ACCOUNT_KEYS.has(lower)) {
+          out[key] = maskStaffBankAccountLast4(val);
+          continue;
+        }
+        out[key] = visit(val);
+      }
+
+      if (isAtt) {
+        if (isSensitiveId) {
+          out.hasOriginalProof = false;
+          delete out.hasOriginalForSuperAdmin;
+        } else if (hasValidOriginal) {
+          out.hasOriginalProof = true;
+        }
+        if (out.viewLevel === 'FULL_UNREDACTED') {
+          out.viewLevel = 'PARTIAL_STAFF_REDACTED';
+          out.isRedactedForViewer = true;
+        }
+      }
+
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  };
+
+  const visited = visit(rawPayload);
+  return stripStorefrontSensitiveFields(
+    visited && typeof visited === 'object' && !Array.isArray(visited)
+      ? (visited as Record<string, unknown>)
+      : {},
+  );
+}
+
 export async function recordChatEventForReplay(
   sessionId: string,
   event: ChatRealtimeEventName,
   payload: Record<string, unknown>,
   options?: {
     notifyAdminQueue?: boolean;
+    broadcastToSessionRoom?: boolean;
     redisOverride?: BffRedisService;
   },
 ): Promise<Record<string, unknown>> {
   const trimmedSessionId = sessionId.trim();
-  const data: Record<string, unknown> = {
+  const rawCombined: Record<string, unknown> = {
     sessionId: trimmedSessionId,
     event,
     ...payload,
   };
+  if (isTransientChatRealtimeEvent(event)) {
+    return rawCombined;
+  }
+  const isWhisper = isInternalWhisperChatPayload(event, rawCombined);
+  const isAdminOnly = isWhisper || isAdminOnlyChatSocketEvent(event);
+  const data = sanitizeSharedChatRealtimePayload(trimmedSessionId, rawCombined);
+  const sessionSafeData = sanitizeSharedChatRealtimePayload(trimmedSessionId, rawCombined, {
+    stripInternalNote: true,
+    stripAdminInboxMetadata: true,
+    stripRagCitations: true,
+  });
   const recordedAtMs = Date.now();
-  const entry: BufferedEvent = { event, data, recordedAtMs };
-  const serialized = JSON.stringify(entry);
+  const adminEntry: BufferedEvent = { event, data, recordedAtMs };
+  const sessionEntry: BufferedEvent = { event, data: sessionSafeData, recordedAtMs };
   const redis = options?.redisOverride ?? sharedRedisService;
+  const shouldRecordSessionReplay =
+    !isAdminOnly && options?.broadcastToSessionRoom !== false;
+  const shouldRecordAdminQueueReplay =
+    isAdminOnly || options?.notifyAdminQueue === true;
 
-  const sessionPersisted = redis
-    ? await redis.pushReplayEventSafe(
-        `${CHAT_REPLAY_KEY_PREFIX}${trimmedSessionId}`,
-        serialized,
+  if (shouldRecordSessionReplay) {
+    const sessionPersisted = redis
+      ? await redis.pushReplayEventSafe(
+          `${CHAT_REPLAY_KEY_PREFIX}${trimmedSessionId}`,
+          JSON.stringify(sessionEntry),
+          MAX_BUFFERED_CHAT_EVENTS_PER_KEY,
+          REPLAY_TTL_MS,
+        )
+      : false;
+    if (!sessionPersisted) {
+      pushBufferedEvent(
+        recentChatEvents,
+        trimmedSessionId,
+        event,
+        sessionSafeData,
+        recordedAtMs,
         MAX_BUFFERED_CHAT_EVENTS_PER_KEY,
-        REPLAY_TTL_MS,
-      )
-    : false;
-  if (!sessionPersisted) {
-    pushBufferedEvent(
-      recentChatEvents,
-      trimmedSessionId,
-      event,
-      data,
-      recordedAtMs,
-      MAX_BUFFERED_CHAT_EVENTS_PER_KEY,
-    );
+      );
+    }
   }
 
-  if (options?.notifyAdminQueue) {
+  if (shouldRecordAdminQueueReplay) {
     const queuePersisted = redis
       ? await redis.pushReplayEventSafe(
           CHAT_ADMIN_QUEUE_REPLAY_KEY,
-          serialized,
+          JSON.stringify(adminEntry),
           MAX_BUFFERED_CHAT_EVENTS_PER_KEY,
           REPLAY_TTL_MS,
         )
@@ -616,14 +1033,7 @@ function readHandshakeHeader(client: Socket, lowerName: string): string | null {
   return null;
 }
 
-function timingSafeOwnerMatch(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
+const timingSafeOwnerMatch = verifyInternalSecretToken;
 
 const VALID_TRYON_TARGET_ID_RE = /^[A-Za-z0-9._-]{3,128}$/;
 
@@ -648,34 +1058,112 @@ function extractBearerTokenFromHandshake(client: Socket): string | null {
   return null;
 }
 
-function extractGuestSessionFromHandshake(client: Socket): string | null {
+const REALTIME_GUEST_SESSION_HMAC_DOMAIN = 'atelier:guest_session:v1:';
+const REALTIME_VALID_GUEST_SESSION_ID_RE = /^[A-Za-z0-9_-]{4,96}$/;
+const REALTIME_VALID_ORDER_GUEST_SESSION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+function extractOrderGuestSessionCandidate(
+  client: Socket,
+  payload: OrderSubscribePayload | string | undefined,
+  verifiedGuestSessionId: string | null | undefined,
+  signingSecret?: string,
+): string | null {
+  if (
+    typeof verifiedGuestSessionId === 'string' &&
+    verifiedGuestSessionId.trim().length >= 8
+  ) {
+    return verifiedGuestSessionId.trim();
+  }
+
   const authRecord =
     client.handshake?.auth && typeof client.handshake.auth === 'object'
       ? (client.handshake.auth as Record<string, unknown>)
       : {};
+  const payloadRec =
+    payload && typeof payload === 'object'
+      ? (payload as Record<string, unknown>)
+      : {};
 
-  const fromAuth = normalizeGuestSessionId(
-    authRecord.guestSessionId ?? authRecord['x-guest-session-id'],
-  );
-  if (fromAuth) {
-    return fromAuth;
-  }
-
-  const fromHeader = normalizeGuestSessionId(
+  const candidates: unknown[] = [
+    authRecord.guestSessionId,
+    authRecord['x-guest-session-id'],
     readHandshakeHeader(client, 'x-guest-session-id'),
-  );
-  if (fromHeader) {
-    return fromHeader;
-  }
+    payloadRec.guestSessionId,
+  ];
 
+  for (const raw of candidates) {
+    const verified = verifySignedRealtimeGuestCookie(raw, signingSecret);
+    if (verified && REALTIME_VALID_ORDER_GUEST_SESSION_ID_RE.test(verified)) {
+      return verified;
+    }
+  }
+  return null;
+}
+
+function verifySignedRealtimeGuestCookie(
+  rawCookieValue: unknown,
+  signingSecret: string | undefined,
+): string | null {
+  if (typeof rawCookieValue !== 'string' || !signingSecret) {
+    return null;
+  }
+  const trimmed = rawCookieValue.trim();
+  const dotIdx = trimmed.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx >= trimmed.length - 1) {
+    return null;
+  }
+  const guestId = trimmed.slice(0, dotIdx);
+  const providedSig = trimmed.slice(dotIdx + 1);
+  if (
+    !REALTIME_VALID_GUEST_SESSION_ID_RE.test(guestId) ||
+    !/^[A-Za-z0-9_-]{32,64}$/.test(providedSig)
+  ) {
+    return null;
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', signingSecret)
+    .update(`${REALTIME_GUEST_SESSION_HMAC_DOMAIN}${guestId}`, 'utf8')
+    .digest('base64url');
+  if (!timingSafeOwnerMatch(providedSig, expectedSig)) {
+    return null;
+  }
+  return guestId;
+}
+
+function extractGuestSessionFromHandshake(
+  client: Socket,
+  signingSecret?: string,
+): string | null {
   const rawCookieHeader = client.handshake?.headers?.cookie;
   const cookieStr = Array.isArray(rawCookieHeader)
     ? rawCookieHeader.join('; ')
     : (rawCookieHeader ?? readHandshakeHeader(client, 'cookie') ?? undefined);
-  const fromCookie = normalizeGuestSessionId(
-    extractHandshakeCookie(cookieStr, ['atelier_guest_session', 'atelier_guest_session_id']),
+  const rawCookieVal = extractHandshakeCookie(cookieStr, [
+    'atelier_guest_session',
+    'atelier_guest_session_id',
+  ]);
+  const verifiedCookie = verifySignedRealtimeGuestCookie(rawCookieVal, signingSecret);
+  if (verifiedCookie) {
+    return verifiedCookie;
+  }
+
+  const authRecord =
+    client.handshake?.auth && typeof client.handshake.auth === 'object'
+      ? (client.handshake.auth as Record<string, unknown>)
+      : {};
+  const verifiedAuth = verifySignedRealtimeGuestCookie(
+    authRecord.guestSessionId ?? authRecord['x-guest-session-id'],
+    signingSecret,
   );
-  return fromCookie;
+  if (verifiedAuth) {
+    return verifiedAuth;
+  }
+
+  const verifiedHeader = verifySignedRealtimeGuestCookie(
+    readHandshakeHeader(client, 'x-guest-session-id'),
+    signingSecret,
+  );
+  return verifiedHeader;
 }
 
 function extractClientIpFromHandshake(
@@ -692,6 +1180,9 @@ function extractClientIpFromHandshake(
 }
 
 function isMfaSatisfiedForUser(user: JwtAccessPayload): boolean {
+  if (user.mfaRequired === true && user.mfaVerified !== true) {
+    return false;
+  }
   return !isMfaRequiredForRoles(user.roles) || user.mfaVerified === true;
 }
 
@@ -731,11 +1222,10 @@ export function isChatAdminUser(user: JwtAccessPayload | null): boolean {
   if (user.roles.includes(Role.SUPER_ADMIN)) {
     return true;
   }
+  const perms = Array.isArray(user.permissions) ? user.permissions : [];
   return (
-    user.permissions.includes(Permission.CHATBOT_SESSION_READ) ||
-    user.permissions.includes(Permission.CHATBOT_SESSION_HANDOVER) ||
-    hasPermission(user.roles, Permission.CHATBOT_SESSION_READ) ||
-    hasPermission(user.roles, Permission.CHATBOT_SESSION_HANDOVER)
+    perms.includes(Permission.CHATBOT_SESSION_READ) ||
+    perms.includes(Permission.CHATBOT_SESSION_HANDOVER)
   );
 }
 
@@ -782,22 +1272,13 @@ export function isAuthorizedForChatSession(
   access: ChatSessionAccessRecord | null,
   auth: RealtimeSocketAuthContext,
 ): boolean {
-  if (!access || access.exists === false || !auth.isAuthenticated || !auth.user) {
+  if (!access || access.exists === false) {
     return false;
   }
 
   const channel = String(access.channel ?? ChatChannel.STOREFRONT)
     .trim()
     .toUpperCase();
-
-  // Enforce ORDER_STAFF STOREFRONT-only boundary unconditionally
-  if (isOrderStaffStorefrontOnly(auth.user) && channel !== ChatChannel.STOREFRONT) {
-    return false;
-  }
-
-  if (isChatAdminUser(auth.user)) {
-    return true;
-  }
 
   const ownerUserId = readOptionalOwnerId(access, [
     'ownerUserId',
@@ -811,6 +1292,30 @@ export function isAuthorizedForChatSession(
     'guest_session_id',
     'owner_guest_session_id',
   ]);
+
+  // Guest Socket.io path (SafeCSKH): STRICTLY scoped to STOREFRONT sessions owned by
+  // matching guestSessionId with NO registered userId (claimed sessions reject guest sockets).
+  if (!auth.isAuthenticated || !auth.user) {
+    if (channel !== ChatChannel.STOREFRONT) {
+      return false;
+    }
+    if (!auth.guestSessionId || ownerUserId || !ownerGuestSessionId) {
+      return false;
+    }
+    if (access.authorized === false) {
+      return false;
+    }
+    return timingSafeOwnerMatch(auth.guestSessionId, ownerGuestSessionId);
+  }
+
+  // Enforce ORDER_STAFF STOREFRONT-only boundary unconditionally
+  if (isOrderStaffStorefrontOnly(auth.user) && channel !== ChatChannel.STOREFRONT) {
+    return false;
+  }
+
+  if (isChatAdminUser(auth.user)) {
+    return true;
+  }
 
   if (channel === ChatChannel.PARTNER) {
     // Architecture v9.0 (2 Portals :3000 & :3001): Partner Portal & PARTNER chat channel retired
@@ -828,7 +1333,7 @@ export function isAuthorizedForChatSession(
     return false;
   }
 
-  // STOREFRONT authenticated customer ownership verification (Zero-Trust: guest sockets rejected)
+  // STOREFRONT authenticated customer ownership verification
   if (ownerUserId) {
     return Boolean(
       auth.user &&
@@ -837,7 +1342,9 @@ export function isAuthorizedForChatSession(
   }
 
   if (ownerGuestSessionId) {
-    return false;
+    return Boolean(
+      auth.guestSessionId && timingSafeOwnerMatch(auth.guestSessionId, ownerGuestSessionId),
+    );
   }
 
   return Boolean(access.authorized === true && auth.user?.sub);
@@ -926,6 +1433,48 @@ export function isAuthorizedForTryOnResource(
   return Boolean(resourceId && auth.user?.sub);
 }
 
+interface TrackedStaffPresenceSocket {
+  staffUserId: string;
+  staffDisplayName: string;
+  staffRole: typeof Role.ORDER_STAFF | typeof Role.SUPER_ADMIN;
+}
+
+function resolveTrackableStaffPresenceRole(
+  auth: RealtimeSocketAuthContext,
+): typeof Role.SUPER_ADMIN | typeof Role.ORDER_STAFF | null {
+  if (!auth.isAuthenticated || !auth.isAdmin || !auth.user?.sub) {
+    return null;
+  }
+  if (auth.user.roles.includes(Role.SUPER_ADMIN)) {
+    return Role.SUPER_ADMIN;
+  }
+  if (auth.user.roles.includes(Role.ORDER_STAFF)) {
+    return Role.ORDER_STAFF;
+  }
+  return null;
+}
+
+function extractAssignedAgentIdForRealtimeTarget(
+  data: Record<string, unknown>,
+): string | null {
+  const candidates: unknown[] = [
+    data.assignedAgentId,
+    data.assigned_agent_id,
+    data.session && typeof data.session === 'object' && !Array.isArray(data.session)
+      ? (data.session as Record<string, unknown>).assignedAgentId
+      : undefined,
+    data.payload && typeof data.payload === 'object' && !Array.isArray(data.payload)
+      ? (data.payload as Record<string, unknown>).assignedAgentId
+      : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
 abstract class BaseRealtimeGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy
 {
@@ -936,6 +1485,8 @@ abstract class BaseRealtimeGateway
   protected abstract readonly namespaceLabel: string;
   protected readonly activeStreamSessions = new Map<string, ActiveTryOnStreamSession>();
   protected readonly socketStreamSessions = new Map<string, Set<string>>();
+  protected readonly trackedStaffPresenceSockets = new Map<string, TrackedStaffPresenceSocket>();
+  protected readonly socketExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     protected readonly config: BffConfig,
@@ -1043,6 +1594,11 @@ abstract class BaseRealtimeGateway
 
   async onModuleDestroy(): Promise<void> {
     this.clearAllActiveStreamSessions('GATEWAY_SHUTDOWN');
+    this.trackedStaffPresenceSockets.clear();
+    for (const timer of this.socketExpiryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.socketExpiryTimers.clear();
     if (sharedAdapterInitPromise) {
       await sharedAdapterInitPromise.catch(() => undefined);
     }
@@ -1097,8 +1653,210 @@ abstract class BaseRealtimeGateway
     return getFreshBufferedEvents(recentAdminChatQueueEvents, CHAT_ADMIN_QUEUE_ROOM);
   }
 
+  protected clearSocketExpiryTimer(socketId: string): void {
+    const existing = this.socketExpiryTimers.get(socketId);
+    if (existing) {
+      clearTimeout(existing);
+      this.socketExpiryTimers.delete(socketId);
+    }
+  }
+
+  protected scheduleSocketExpiryTimer(client: Socket, expSeconds: number): void {
+    this.clearSocketExpiryTimer(client.id);
+    const socketData =
+      client.data && typeof client.data === 'object'
+        ? (client.data as Record<string, unknown>)
+        : null;
+    if (client.disconnected === true || socketData?._disconnectedBeforePresence === true) {
+      return;
+    }
+    const delayMs = Math.min(2_147_483_647, Math.max(1_000, expSeconds * 1000 - Date.now()));
+    const timer = setTimeout(() => {
+      this.socketExpiryTimers.delete(client.id);
+      if (client.data && typeof client.data === 'object') {
+        const d = client.data as Record<string, unknown>;
+        delete d._authPromise;
+        d.user = null;
+        d.isAdmin = false;
+        d.isAuthenticated = false;
+        delete d.authorizedChatRooms;
+      }
+      this.logger.info(
+        { socketId: client.id, namespace: this.namespaceLabel },
+        'Disconnecting realtime socket due to JWT access token expiration',
+      );
+      if (typeof client.disconnect === 'function') {
+        client.disconnect(true);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.socketExpiryTimers.set(client.id, timer);
+    if (typeof client.once === 'function') {
+      client.once('disconnect', () => {
+        this.clearSocketExpiryTimer(client.id);
+      });
+    }
+  }
+
+  private async readLiveRedisKeySafe(key: string): Promise<string | null> {
+    if (!this.redis || typeof this.redis.getSafe !== 'function') {
+      return null;
+    }
+    try {
+      const value = await this.redis.getSafe(key);
+      return typeof value === 'string' ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async isLiveSocketUserRevokedOrLocked(user: JwtAccessPayload): Promise<boolean> {
+    const isProd =
+      isProductionRuntime(this.config.nodeEnv, this.config.appEnv) ||
+      isProductionRuntime('', process.env.APP_ENV);
+    const isAdminToken = user.roles.some((role) => ADMIN_PORTAL_ROLES.includes(role));
+    const requireStrictAdminCheck = isProd && isAdminToken;
+
+    if (!this.redis) {
+      return requireStrictAdminCheck;
+    }
+
+    const userRec = user as unknown as Record<string, unknown>;
+    const tokenFamilyId =
+      typeof userRec.tokenFamilyId === 'string' && userRec.tokenFamilyId.trim().length > 0
+        ? userRec.tokenFamilyId.trim()
+        : typeof userRec.familyId === 'string' && userRec.familyId.trim().length > 0
+          ? userRec.familyId.trim()
+          : typeof userRec.token_family_id === 'string' &&
+              userRec.token_family_id.trim().length > 0
+            ? userRec.token_family_id.trim()
+            : null;
+    const jti = typeof user.jti === 'string' && user.jti.trim().length > 0 ? user.jti.trim() : null;
+
+    let revokedJti: string | null;
+    let revokedFamily: string | null;
+    let lockedFlag: string | null;
+    let permVerRaw: string | null;
+
+    if (requireStrictAdminCheck) {
+      // V-14: Fail-closed for Admin sockets in production if Redis revocation store is unavailable.
+      try {
+        const readStrict = (key: string): Promise<string | null> => {
+          if (typeof this.redis.getStrict === 'function') {
+            return this.redis.getStrict(key);
+          }
+          if (typeof this.redis.isConnected === 'function' && !this.redis.isConnected()) {
+            throw new Error('Redis revocation store disconnected');
+          }
+          if (typeof this.redis.getSafe === 'function') {
+            return this.redis.getSafe(key);
+          }
+          throw new Error('Redis revocation reader unavailable');
+        };
+        [revokedJti, revokedFamily, lockedFlag, permVerRaw] = await Promise.all([
+          jti ? readStrict(`revoked_jti:${jti}`) : Promise.resolve(null),
+          tokenFamilyId ? readStrict(`revoked_family:${tokenFamilyId}`) : Promise.resolve(null),
+          readStrict(`user:locked:${user.sub}`),
+          readStrict(`user:perm_ver:${user.sub}`),
+        ]);
+      } catch (error) {
+        this.logger.error(
+          {
+            sub: user.sub,
+            roles: user.roles,
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'Redis revocation store unavailable in production — failing closed for Admin Socket.io session',
+        );
+        return true;
+      }
+    } else {
+      if (typeof this.redis.getSafe !== 'function') {
+        return false;
+      }
+      [revokedJti, revokedFamily, lockedFlag, permVerRaw] = await Promise.all([
+        jti ? this.readLiveRedisKeySafe(`revoked_jti:${jti}`) : Promise.resolve(null),
+        tokenFamilyId
+          ? this.readLiveRedisKeySafe(`revoked_family:${tokenFamilyId}`)
+          : Promise.resolve(null),
+        this.readLiveRedisKeySafe(`user:locked:${user.sub}`),
+        this.readLiveRedisKeySafe(`user:perm_ver:${user.sub}`),
+      ]);
+    }
+
+    if (revokedJti !== null && revokedJti !== '0' && revokedJti !== 'false') {
+      return true;
+    }
+    if (revokedFamily !== null && revokedFamily !== '0' && revokedFamily !== 'false') {
+      return true;
+    }
+    if (lockedFlag === '1' || lockedFlag === 'true') {
+      return true;
+    }
+    if (permVerRaw !== null) {
+      const redisPermVer = Number.parseInt(permVerRaw, 10);
+      if (Number.isFinite(redisPermVer) && redisPermVer !== user.permissionVersion) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   handleConnection(client: Socket): void {
-    void this.resolveSocketAuth(client).then((auth) => {
+    void this.resolveSocketAuth(client).then(async (auth) => {
+      if (!auth) {
+        return;
+      }
+      if (
+        auth.isAuthenticated &&
+        auth.user &&
+        typeof auth.user.exp === 'number' &&
+        Number.isFinite(auth.user.exp)
+      ) {
+        this.scheduleSocketExpiryTimer(client, auth.user.exp);
+      }
+      if (auth.isAuthenticated && auth.user?.sub && typeof client.join === 'function') {
+        try {
+          await client.join(getUserRealtimeRoom(auth.user.sub));
+          if (auth.isAdmin) {
+            await client.join(getAdminUserRealtimeRoom(auth.user.sub));
+          }
+        } catch (error) {
+          this.logger.warn(
+            {
+              socketId: client.id,
+              namespace: this.namespaceLabel,
+              userId: auth.user.sub,
+              isAdmin: auth.isAdmin,
+              err: error instanceof Error ? error.message : String(error),
+            },
+            'Failed to auto-join authenticated user realtime room',
+          );
+        }
+      }
+
+      const staffRole = resolveTrackableStaffPresenceRole(auth);
+      const socketData =
+        client.data && typeof client.data === 'object'
+          ? (client.data as Record<string, unknown>)
+          : null;
+      const alreadyDisconnected =
+        client.disconnected === true || socketData?._disconnectedBeforePresence === true;
+      if (
+        staffRole &&
+        auth.user?.sub &&
+        !alreadyDisconnected &&
+        !this.trackedStaffPresenceSockets.has(client.id)
+      ) {
+        const tracked: TrackedStaffPresenceSocket = {
+          staffUserId: auth.user.sub,
+          staffDisplayName: auth.user.email || auth.user.sub,
+          staffRole,
+        };
+        this.trackedStaffPresenceSockets.set(client.id, tracked);
+        void this.notifyStaffSocketPresenceNonFatal({ ...tracked, delta: 1 });
+      }
+
       this.logger.info(
         {
           socketId: client.id,
@@ -1114,6 +1872,15 @@ abstract class BaseRealtimeGateway
   }
 
   handleDisconnect(client: Socket): void {
+    this.clearSocketExpiryTimer(client.id);
+    if (client.data && typeof client.data === 'object') {
+      (client.data as Record<string, unknown>)._disconnectedBeforePresence = true;
+    }
+    const trackedStaff = this.trackedStaffPresenceSockets.get(client.id);
+    if (trackedStaff) {
+      this.trackedStaffPresenceSockets.delete(client.id);
+      void this.notifyStaffSocketPresenceNonFatal({ ...trackedStaff, delta: -1 });
+    }
     const ownedSessions = this.socketStreamSessions.get(client.id);
     if (ownedSessions && ownedSessions.size > 0) {
       for (const sessionId of Array.from(ownedSessions)) {
@@ -1127,7 +1894,46 @@ abstract class BaseRealtimeGateway
     );
   }
 
-  protected async resolveSocketAuth(client: Socket): Promise<RealtimeSocketAuthContext> {
+  protected async notifyStaffSocketPresenceNonFatal(
+    params: TrackedStaffPresenceSocket & { delta: 1 | -1 },
+  ): Promise<void> {
+    if (!this.proxy || typeof this.proxy.request !== 'function') {
+      return;
+    }
+    const mcpBaseUrl =
+      this.config.upstreams?.mcpCopilotUrl || this.config.mcpCopilotUrl;
+    if (!mcpBaseUrl) {
+      return;
+    }
+    try {
+      const body = InternalStaffSocketPresenceRequestSchema.parse({
+        staffUserId: params.staffUserId,
+        staffDisplayName: params.staffDisplayName,
+        staffRole: params.staffRole,
+        delta: params.delta,
+      });
+      await this.proxy.request({
+        method: 'POST',
+        url: `${mcpBaseUrl}/internal/chatbot/admin/agents/socket-presence`,
+        body,
+        timeoutMs: STAFF_SOCKET_PRESENCE_TIMEOUT_MS,
+        disableRetry: true,
+        extraHeaders: {
+          'x-internal-secret': this.config.internalServiceSecret,
+          'x-user-id': params.staffUserId,
+          'x-actor-id': params.staffUserId,
+          'x-actor-roles': params.staffRole,
+        },
+      });
+    } catch {
+      // Non-fatal: Socket.io connection/disconnection lifecycle must never block or throw
+    }
+  }
+
+  protected async resolveSocketAuth(client: Socket): Promise<RealtimeSocketAuthContext | null> {
+    if (!client.data || typeof client.data !== 'object') {
+      client.data = {};
+    }
     const data = client.data as Record<string, unknown>;
     let promise = data._authPromise as Promise<RealtimeSocketAuthContext> | undefined;
     if (!promise) {
@@ -1139,22 +1945,27 @@ abstract class BaseRealtimeGateway
     if (auth.user) {
       const nowSeconds = Math.floor(Date.now() / 1000);
       const tokenExpired =
-        typeof auth.user.exp === 'number' && Number.isFinite(auth.user.exp) && nowSeconds >= auth.user.exp;
+        typeof auth.user.exp === 'number' &&
+        Number.isFinite(auth.user.exp) &&
+        nowSeconds >= auth.user.exp;
       const roleBlocked = !isLoginAllowedForRoles(auth.user.roles);
-      if (tokenExpired || roleBlocked) {
-        const revokedContext: RealtimeSocketAuthContext = {
-          isAuthenticated: false,
-          user: null,
-          guestSessionId: auth.guestSessionId,
-          isAdmin: false,
-          clientIp: auth.clientIp,
-        };
-        data.auth = revokedContext;
+      const redisRevokedOrLocked =
+        tokenExpired || roleBlocked
+          ? false
+          : await this.isLiveSocketUserRevokedOrLocked(auth.user);
+
+      if (tokenExpired || roleBlocked || redisRevokedOrLocked) {
+        this.clearSocketExpiryTimer(client.id);
+        delete data._authPromise;
+        delete data.auth;
+        delete data.authorizedChatRooms;
         data.user = null;
         data.isAdmin = false;
         data.isAuthenticated = false;
-        data._authPromise = Promise.resolve(revokedContext);
-        return revokedContext;
+        if (typeof client.disconnect === 'function') {
+          client.disconnect(true);
+        }
+        return null;
       }
     }
 
@@ -1163,7 +1974,10 @@ abstract class BaseRealtimeGateway
 
   private async authenticateSocket(client: Socket): Promise<RealtimeSocketAuthContext> {
     const bearerToken = extractBearerTokenFromHandshake(client);
-    const guestSessionId = extractGuestSessionFromHandshake(client);
+    const guestSessionId = extractGuestSessionFromHandshake(
+      client,
+      this.config.guestOrderTokenSecret?.trim() || this.config.internalServiceSecret,
+    );
     const clientIp = extractClientIpFromHandshake(client, this.config.trustProxyCidrs);
 
     let user: JwtAccessPayload | null = null;
@@ -1179,6 +1993,17 @@ abstract class BaseRealtimeGateway
               roles: verified.roles,
             },
             'Rejected disallowed role during Socket.io handshake',
+          );
+          user = null;
+        } else if (verified.mfaRequired === true && verified.mfaVerified !== true) {
+          this.logger.warn(
+            {
+              socketId: client.id,
+              namespace: this.namespaceLabel,
+              sub: verified.sub,
+              roles: verified.roles,
+            },
+            'Rejected pre-MFA JWT (mfaRequired=true) during Socket.io handshake',
           );
           user = null;
         } else if (
@@ -1249,7 +2074,7 @@ abstract class BaseRealtimeGateway
     }
 
     const auth = await this.resolveSocketAuth(client);
-    if (!auth.isAuthenticated) {
+    if (!auth || !auth.isAuthenticated) {
       this.logger.warn(
         { socketId: client.id, namespace: this.namespaceLabel, targetId },
         'Blocked unauthenticated tryon:subscribe attempt',
@@ -1341,6 +2166,13 @@ abstract class BaseRealtimeGateway
     }
 
     const auth = await this.resolveSocketAuth(client);
+    if (!auth) {
+      return this.buildStreamErrorAck(
+        'FORBIDDEN: Unauthorized try-on stream signaling attempt.',
+        sessionId,
+        'FORBIDDEN',
+      );
+    }
     const ownership = await this.verifyTryOnStreamOwnership(sessionId, auth, true);
     if (!ownership.ok) {
       this.logger.warn(
@@ -1430,6 +2262,13 @@ abstract class BaseRealtimeGateway
 
     const { sessionId } = parsed.data;
     const auth = await this.resolveSocketAuth(client);
+    if (!auth) {
+      return this.buildStreamErrorAck(
+        'FORBIDDEN: Unauthorized try-on stream signaling attempt.',
+        sessionId,
+        'FORBIDDEN',
+      );
+    }
     const existingSession = this.activeStreamSessions.get(sessionId);
 
     if (!existingSession && parsed.data.privacyConsent !== true) {
@@ -1599,6 +2438,13 @@ abstract class BaseRealtimeGateway
     }
 
     const auth = await this.resolveSocketAuth(client);
+    if (!auth) {
+      return this.buildStreamErrorAck(
+        'FORBIDDEN: Unauthorized try-on stream signaling attempt.',
+        sessionId,
+        'FORBIDDEN',
+      );
+    }
     const ownership = await this.verifyTryOnStreamOwnership(sessionId, auth, false);
     if (!ownership.ok) {
       return this.buildStreamErrorAck(ownership.error, sessionId, 'FORBIDDEN');
@@ -1662,6 +2508,13 @@ abstract class BaseRealtimeGateway
 
     const { sessionId } = parsed.data;
     const auth = await this.resolveSocketAuth(client);
+    if (!auth) {
+      return this.buildStreamErrorAck(
+        'FORBIDDEN: Unauthorized try-on stream signaling attempt.',
+        sessionId,
+        'FORBIDDEN',
+      );
+    }
     const ownership = await this.verifyTryOnStreamOwnership(sessionId, auth, false);
     if (!ownership.ok) {
       return this.buildStreamErrorAck(ownership.error, sessionId, 'FORBIDDEN');
@@ -1732,6 +2585,13 @@ abstract class BaseRealtimeGateway
     }
 
     const auth = await this.resolveSocketAuth(client);
+    if (!auth) {
+      return this.buildStreamErrorAck(
+        'FORBIDDEN: Unauthorized try-on stream signaling attempt.',
+        sessionId,
+        'FORBIDDEN',
+      );
+    }
     const ownership = await this.verifyTryOnStreamOwnership(sessionId, auth, false);
     if (!ownership.ok) {
       return this.buildStreamErrorAck(ownership.error, sessionId, 'FORBIDDEN');
@@ -2067,7 +2927,15 @@ abstract class BaseRealtimeGateway
     }
 
     const auth = await this.resolveSocketAuth(client);
-    if (!auth.isAuthenticated) {
+    const orderGuestSessionId = extractOrderGuestSessionCandidate(
+      client,
+      payload,
+      auth?.guestSessionId,
+      this.config.guestOrderTokenSecret?.trim() || this.config.internalServiceSecret,
+    );
+    const hasValidGuestSession =
+      typeof orderGuestSessionId === 'string' && orderGuestSessionId.length >= 8;
+    if (!auth || (!auth.isAuthenticated && !hasValidGuestSession)) {
       this.logger.warn(
         { socketId: client.id, namespace: this.namespaceLabel, targetId },
         'Blocked unauthenticated order:subscribe attempt',
@@ -2081,6 +2949,10 @@ abstract class BaseRealtimeGateway
       };
     }
 
+    const orderAuth: RealtimeSocketAuthContext = orderGuestSessionId
+      ? { ...auth, guestSessionId: orderGuestSessionId }
+      : auth;
+
     const altTargetId =
       payload && typeof payload === 'object'
         ? extractTargetId(payload, ['orderId', 'orderCode'])
@@ -2092,7 +2964,7 @@ abstract class BaseRealtimeGateway
         : undefined,
     );
 
-    if (!order || !this.isAuthorizedForOrder(order, auth)) {
+    if (!order || !this.isAuthorizedForOrder(order, orderAuth)) {
       this.logger.warn(
         {
           socketId: client.id,
@@ -2171,21 +3043,23 @@ abstract class BaseRealtimeGateway
   ): Promise<Record<string, unknown> | null> {
     const candidates = fallbackId ? [primaryId, fallbackId] : [primaryId];
     for (const candidate of candidates) {
-      const res = await this.proxy.request({
-        method: 'GET',
-        url: `${this.config.orderRmaServiceUrl}/v1/orders/${encodeURIComponent(candidate)}`,
-        timeoutMs: UPSTREAM_AUTHZ_TIMEOUT_MS,
-        extraHeaders: {
-          'x-internal-secret': this.config.internalServiceSecret,
-        },
-      });
-      if (res.ok) {
+      const res = await Promise.resolve(
+        this.proxy.request({
+          method: 'GET',
+          url: `${this.config.orderRmaServiceUrl}/v1/orders/${encodeURIComponent(candidate)}`,
+          timeoutMs: UPSTREAM_AUTHZ_TIMEOUT_MS,
+          extraHeaders: {
+            'x-internal-secret': this.config.internalServiceSecret,
+          },
+        }),
+      ).catch(() => null);
+      if (res?.ok) {
         const orderObj = extractUpstreamDataObject(res.body);
         if (orderObj && (typeof orderObj.id === 'string' || typeof orderObj.orderCode === 'string')) {
           return orderObj;
         }
       }
-      if (res.status !== 404) {
+      if (res?.status !== 404) {
         return null;
       }
     }
@@ -2196,20 +3070,39 @@ abstract class BaseRealtimeGateway
     order: Record<string, unknown>,
     auth: RealtimeSocketAuthContext,
   ): boolean {
-    if (!auth.isAuthenticated || !auth.user) {
+    if (auth.isAuthenticated && auth.user) {
+      if (isOrderAdminOrStaff(auth.user)) {
+        return true;
+      }
+
+      const orderUserId =
+        typeof order.userId === 'string' && order.userId.trim().length > 0
+          ? order.userId.trim()
+          : null;
+
+      if (orderUserId) {
+        return auth.user.sub.toLowerCase() === orderUserId.toLowerCase();
+      }
+
       return false;
     }
-    if (isOrderAdminOrStaff(auth.user)) {
-      return true;
-    }
 
+    const socketGuestId =
+      typeof auth.guestSessionId === 'string' ? auth.guestSessionId.trim() : '';
+    const rawOrderGuestId = order.guestSessionId ?? order.guest_session_id;
+    const orderGuestId =
+      typeof rawOrderGuestId === 'string' ? rawOrderGuestId.trim() : '';
+    const rawOrderUserId = order.userId ?? order.user_id;
     const orderUserId =
-      typeof order.userId === 'string' && order.userId.trim().length > 0
-        ? order.userId.trim()
-        : null;
+      typeof rawOrderUserId === 'string' ? rawOrderUserId.trim() : '';
 
-    if (orderUserId) {
-      return auth.user.sub.toLowerCase() === orderUserId.toLowerCase();
+    if (
+      !orderUserId &&
+      socketGuestId.length >= 8 &&
+      orderGuestId.length >= 8 &&
+      timingSafeOwnerMatch(socketGuestId, orderGuestId)
+    ) {
+      return true;
     }
 
     return false;
@@ -2276,6 +3169,27 @@ abstract class BaseRealtimeGateway
     this.server.to(room).emit(event, data);
   }
 
+  /**
+   * Emits `model-styling:combo-updated` directly to the authenticated customer's
+   * `user:<userId>` room across `/realtime` and `/` namespaces.
+   * Deliberately NOT written into `atelier:ws:replay:*` buffers.
+   */
+  emitModelStylingComboUpdated(
+    userId: string,
+    payload: ModelStylingComboUpdatedEvent,
+  ): void {
+    const trimmedUserId = userId.trim();
+    if (!this.server || !trimmedUserId) {
+      return;
+    }
+    const room = getUserRealtimeRoom(trimmedUserId);
+    const sanitized = sanitizePublicModelStylingPayload({
+      ...payload,
+      event: ModelStylingSocketEvents.COMBO_UPDATED,
+    });
+    this.server.to(room).emit(ModelStylingSocketEvents.COMBO_UPDATED, sanitized);
+  }
+
   emitOrderEvent(
     keys: string[],
     event: OrderRealtimeEventName,
@@ -2298,10 +3212,10 @@ abstract class BaseRealtimeGateway
   }
 
   // ============================================================================
-  // Stage 9A: Chatbot Session Rooms (`chat:<sessionId>` & `admin:chat-queue`)
-  // and 7 Realtime Events (`chat:subscribe`, `chat:message`, `chat:typing`,
+  // Stage 9A + P2.7: Chatbot Session Rooms (`chat:<sessionId>` & `admin:chat-queue`)
+  // and 8 Realtime Events (`chat:subscribe`, `chat:message`, `chat:typing`,
   // `chat:handover:requested`, `chat:handover:taken`, `chat:handover:released`,
-  // `chat:session:closed`)
+  // `chat:session:closed`, `chat:sla:warning` [admin-queue-only])
   // ============================================================================
 
   @SubscribeMessage(CHAT_SOCKET_EVENTS.SUBSCRIBE)
@@ -2336,7 +3250,12 @@ abstract class BaseRealtimeGateway
       } else if (roomRaw.startsWith('chat:')) {
         sessionId = roomRaw.slice(5).trim();
       }
-      payloadGuestSessionId = normalizeGuestSessionId(payload.guestSessionId);
+      const signingSecret =
+        this.config.guestOrderTokenSecret?.trim() || this.config.internalServiceSecret;
+      payloadGuestSessionId = verifySignedRealtimeGuestCookie(
+        payload.guestSessionId,
+        signingSecret,
+      );
     }
 
     if (!requestedAdminQueue && (!sessionId || !VALID_TRYON_TARGET_ID_RE.test(sessionId))) {
@@ -2360,6 +3279,15 @@ abstract class BaseRealtimeGateway
     }
 
     const baseAuth = await this.resolveSocketAuth(client);
+    if (!baseAuth) {
+      return {
+        ok: false,
+        channel: 'chat',
+        ...(sessionId ? { targetId: sessionId } : {}),
+        error: 'FORBIDDEN: Revoked or expired socket authentication.',
+        timestamp: new Date().toISOString(),
+      };
+    }
     // Reject spoofed guestSessionId mismatch when handshake already bound a guest session
     if (
       !baseAuth.user &&
@@ -2431,7 +3359,9 @@ abstract class BaseRealtimeGateway
     }
 
     if (sessionId) {
-      if (!effectiveAuth.isAuthenticated || !effectiveAuth.user) {
+      const hasCustomerOrAdminAuth = Boolean(effectiveAuth.isAuthenticated && effectiveAuth.user);
+      const hasGuestChatIdentity = Boolean(effectiveAuth.guestSessionId);
+      if (!hasCustomerOrAdminAuth && !hasGuestChatIdentity) {
         this.logger.warn(
           { socketId: client.id, namespace: this.namespaceLabel, sessionId },
           'Blocked unauthenticated chat:subscribe attempt',
@@ -2440,7 +3370,7 @@ abstract class BaseRealtimeGateway
           ok: false,
           channel: 'chat',
           targetId: sessionId,
-          error: 'AUTH_REQUIRED_FOR_SERVICE: Authentication required for chat room.',
+          error: 'AUTH_REQUIRED_FOR_SERVICE: Authentication or guestSessionId required for chat room.',
           timestamp: new Date().toISOString(),
         };
       }
@@ -2483,8 +3413,24 @@ abstract class BaseRealtimeGateway
       }
 
       const sessionBuffered = await this.readChatReplayEvents(sessionId);
+      const isSubscriberChatAdmin = isChatAdminUser(effectiveAuth.user);
       for (const item of sessionBuffered) {
-        client.emit(item.event, item.data);
+        // Zero-Trust defense-in-depth: internal SLA warnings, INTERNAL_WHISPER,
+        // SESSION_UNREAD_UPDATED, and SESSION_RESOLVED must NEVER leak to customer session rooms
+        if (isAdminOnlyChatSocketEvent(item.event)) {
+          continue;
+        }
+        if (!isSubscriberChatAdmin && isInternalWhisperChatPayload(item.event, item.data)) {
+          continue;
+        }
+        client.emit(
+          item.event,
+          sanitizeSharedChatRealtimePayload(sessionId, item.data, {
+            stripInternalNote: !isSubscriberChatAdmin,
+            stripAdminInboxMetadata: !isSubscriberChatAdmin,
+            stripRagCitations: !isSubscriberChatAdmin,
+          }),
+        );
         replayedCount += 1;
       }
     }
@@ -2530,6 +3476,15 @@ abstract class BaseRealtimeGateway
     const sessionId = parsed.data.sessionId.trim();
     const room = getChatSessionRoom(sessionId);
     const baseAuth = await this.resolveSocketAuth(client);
+    if (!baseAuth) {
+      return {
+        ok: false,
+        event: CHAT_SOCKET_EVENTS.TYPING,
+        sessionId,
+        error: 'FORBIDDEN: Revoked or expired socket authentication.',
+        timestamp: new Date().toISOString(),
+      };
+    }
     const socketData = client.data as Record<string, unknown>;
     const authorizedRooms =
       socketData.authorizedChatRooms instanceof Set
@@ -2561,7 +3516,11 @@ abstract class BaseRealtimeGateway
 
     if (
       isChatAdminUser(effectiveAuth.user) &&
-      !hasPermission(effectiveAuth.user!.roles, Permission.CHATBOT_SESSION_HANDOVER)
+      !effectiveAuth.user!.roles.includes(Role.SUPER_ADMIN) &&
+      !(
+        Array.isArray(effectiveAuth.user!.permissions) &&
+        effectiveAuth.user!.permissions.includes(Permission.CHATBOT_SESSION_HANDOVER)
+      )
     ) {
       return {
         ok: false,
@@ -2610,7 +3569,7 @@ abstract class BaseRealtimeGateway
     sessionId: string,
     auth: RealtimeSocketAuthContext,
   ): Promise<{ authorized: boolean; channel?: string; error?: string }> {
-    if (!auth.isAuthenticated) {
+    if (!auth.isAuthenticated && !auth.guestSessionId) {
       return {
         authorized: false,
         error: 'FORBIDDEN: Unauthenticated chat subscription.',
@@ -2643,11 +3602,11 @@ abstract class BaseRealtimeGateway
       },
     });
 
-    if (!res.ok) {
+    if (!res || !res.ok) {
       return {
         authorized: false,
         error:
-          res.status === 404
+          res?.status === 404
             ? 'NOT_FOUND: Chat session not found.'
             : 'FORBIDDEN: Unauthorized chat room subscription.',
       };
@@ -2674,24 +3633,310 @@ abstract class BaseRealtimeGateway
     sessionId: string,
     event: ChatRealtimeEventName,
     data: Record<string, unknown>,
-    options?: { notifyAdminQueue?: boolean },
+    options?: { notifyAdminQueue?: boolean; broadcastToSessionRoom?: boolean },
   ): void {
     if (!this.server) {
       return;
     }
-    const sessionRoom = getChatSessionRoom(sessionId.trim());
-    if (options?.notifyAdminQueue) {
-      const normalizedChannel = String(data.channel ?? ChatChannel.STOREFRONT)
-        .trim()
-        .toUpperCase();
-      const targetAdminQueueRoom =
+    const trimmedSessionId = sessionId.trim();
+    if (isTransientChatRealtimeEvent(event)) {
+      // `chat:stream` token chunks: customer session room only (never admin queues).
+      this.server.to(getChatSessionRoom(trimmedSessionId)).emit(event, data);
+      return;
+    }
+    const isWhisper = isInternalWhisperChatPayload(event, data);
+    const isAdminOnly = isAdminOnlyChatSocketEvent(event);
+    const isAdminOnlyEvent =
+      isWhisper || isAdminOnly || options?.broadcastToSessionRoom === false;
+    const shouldNotifyAdminQueue =
+      isWhisper || isAdminOnly || options?.notifyAdminQueue === true;
+    const normalizedChannel = String(data.channel ?? ChatChannel.STOREFRONT)
+      .trim()
+      .toUpperCase();
+    const targetAdminQueueRoom =
+      normalizedChannel === ChatChannel.STOREFRONT
+        ? CHAT_ADMIN_QUEUE_ROOM
+        : CHAT_ADMIN_QUEUE_PRIVILEGED_ROOM;
+
+    const safeAdminQueueData = sanitizeSharedChatRealtimePayload(trimmedSessionId, data);
+
+    if (isAdminOnlyEvent) {
+      if (shouldNotifyAdminQueue) {
+        const targetedAssignedAgentId =
+          event === CHAT_SOCKET_EVENTS.SESSION_AUTO_ASSIGNED
+            ? extractAssignedAgentIdForRealtimeTarget(safeAdminQueueData)
+            : null;
+        if (targetedAssignedAgentId) {
+          this.server
+            .to(targetAdminQueueRoom)
+            .to(getAdminUserRealtimeRoom(targetedAssignedAgentId))
+            .emit(event, safeAdminQueueData);
+        } else {
+          this.server.to(targetAdminQueueRoom).emit(event, safeAdminQueueData);
+        }
+      }
+      return;
+    }
+
+    const safeSessionRoomData = sanitizeSharedChatRealtimePayload(trimmedSessionId, data, {
+      stripInternalNote: true,
+      stripAdminInboxMetadata: true,
+      stripRagCitations: true,
+    });
+    const sessionRoom = getChatSessionRoom(trimmedSessionId);
+    if (shouldNotifyAdminQueue) {
+      if (hasAdminInboxRealtimeMetadata(data) || hasRagCitationsRealtimeMetadata(data)) {
+        this.server.to(sessionRoom).emit(event, safeSessionRoomData);
+        this.server.to(targetAdminQueueRoom).emit(event, safeAdminQueueData);
+        return;
+      }
+      this.server.to(sessionRoom).to(targetAdminQueueRoom).emit(event, safeSessionRoomData);
+      return;
+    }
+    this.server.to(sessionRoom).emit(event, safeSessionRoomData);
+  }
+
+  /**
+   * Role-Isolated Internal Whisper Socket.io Emitter (`chat:internal_whisper`):
+   * - Emits full role-projected `actorPayload` ONLY to the requesting actor's authenticated
+   *   admin socket room (`admin:user:<actorId>`).
+   * - Emits a staff-safe, PII-redacted / metadata-only notification to `admin:chat-queue`
+   *   (STOREFRONT) or `admin:chat-queue:privileged` (non-STOREFRONT) so `SUPER_ADMIN`'s
+   *   unmasked PII NEVER leaks to an `ORDER_STAFF` socket.
+   * - NEVER emits to the customer room `chat:<sessionId>` under any circumstances!
+   */
+  emitAdminInternalWhisper(
+    actorId: string,
+    sessionId: string,
+    actorPayload: Record<string, unknown>,
+    staffSafeNotification?: Record<string, unknown> | null,
+    options?: { channel?: string; notifyAdminQueue?: boolean },
+  ): { actorRoom: string | null; adminQueueRoom: string | null } {
+    if (!this.server) {
+      return { actorRoom: null, adminQueueRoom: null };
+    }
+
+    const trimmedActorId = actorId.trim();
+    const trimmedSessionId = sessionId.trim();
+    if (!trimmedSessionId) {
+      return { actorRoom: null, adminQueueRoom: null };
+    }
+
+    const eventName = CHAT_SOCKET_EVENTS.INTERNAL_WHISPER;
+    const normalizedChannel = String(
+      options?.channel ??
+        actorPayload.channel ??
+        staffSafeNotification?.channel ??
+        ChatChannel.STOREFRONT,
+    )
+      .trim()
+      .toUpperCase();
+
+    let actorRoom: string | null = null;
+    if (trimmedActorId) {
+      actorRoom = getAdminUserRealtimeRoom(trimmedActorId);
+      const cleanedActorPayload = stripWhisperRawStorageKeys({
+        ...actorPayload,
+        event: eventName,
+        sessionId: trimmedSessionId,
+        channel: normalizedChannel,
+        visibility: ChatMessageVisibility.INTERNAL_WHISPER,
+        actorId: trimmedActorId,
+      }) as Record<string, unknown>;
+      this.server.to(actorRoom).emit(eventName, cleanedActorPayload);
+    }
+
+    let adminQueueRoom: string | null = null;
+    if (options?.notifyAdminQueue !== false && staffSafeNotification) {
+      adminQueueRoom =
         normalizedChannel === ChatChannel.STOREFRONT
           ? CHAT_ADMIN_QUEUE_ROOM
           : CHAT_ADMIN_QUEUE_PRIVILEGED_ROOM;
-      this.server.to(sessionRoom).to(targetAdminQueueRoom).emit(event, data);
+
+      const safeQueuePayload = sanitizeSharedChatRealtimePayload(
+        trimmedSessionId,
+        {
+          ...staffSafeNotification,
+          event: eventName,
+          sessionId: trimmedSessionId,
+          channel: normalizedChannel,
+          visibility: ChatMessageVisibility.INTERNAL_WHISPER,
+          notificationOnly: staffSafeNotification.notificationOnly ?? true,
+        },
+        { stripInternalNote: true },
+      );
+      this.server.to(adminQueueRoom).emit(eventName, safeQueuePayload);
+    }
+
+    return { actorRoom, adminQueueRoom };
+  }
+
+  private emitToRoomsSafe(
+    rooms: readonly string[],
+    event: string,
+    payload: unknown,
+  ): void {
+    if (!this.server || rooms.length === 0) {
       return;
     }
-    this.server.to(sessionRoom).emit(event, data);
+    type RoomOperator = {
+      to?: (r: string) => unknown;
+      emit: (ev: string, data: unknown) => unknown;
+    };
+    let operator: RoomOperator | undefined;
+    for (const room of rooms) {
+      if (!room) continue;
+      if (!operator) {
+        operator = this.server.to(room) as unknown as RoomOperator;
+      } else if (typeof operator.to === 'function') {
+        operator = operator.to(room) as RoomOperator;
+      } else {
+        this.server.to(room).emit(event, payload);
+      }
+    }
+    operator?.emit(event, payload);
+  }
+
+  private disconnectRoomsSafe(rooms: readonly string[], reason: string): void {
+    if (!this.server || rooms.length === 0) {
+      return;
+    }
+    const srv = this.server as unknown as {
+      in?: (room: string | readonly string[]) => {
+        disconnectSockets?: (close?: boolean) => void;
+      };
+      sockets?: unknown;
+    };
+    if (typeof srv.in === 'function') {
+      try {
+        srv.in(rooms)?.disconnectSockets?.(true);
+      } catch (error) {
+        this.logger.warn(
+          { rooms, reason, err: error instanceof Error ? error.message : String(error) },
+          'Failed to disconnect realtime sockets via server.in()',
+        );
+      }
+      return;
+    }
+
+    // Fallback for lightweight unit-test mock servers exposing only `sockets: Map<string, Socket>`
+    const rawSockets = srv.sockets;
+    const socketMap: Map<string, Socket> | null =
+      rawSockets instanceof Map
+        ? rawSockets
+        : rawSockets &&
+            typeof rawSockets === 'object' &&
+            (rawSockets as { sockets?: unknown }).sockets instanceof Map
+          ? (rawSockets as { sockets: Map<string, Socket> }).sockets
+          : null;
+    if (!socketMap) {
+      return;
+    }
+    const roomSet = new Set(rooms);
+    for (const sock of socketMap.values()) {
+      const data =
+        sock?.data && typeof sock.data === 'object'
+          ? (sock.data as Record<string, unknown>)
+          : null;
+      const sockUser =
+        data?.user && typeof data.user === 'object'
+          ? (data.user as { sub?: unknown; roles?: unknown })
+          : null;
+      const uid = typeof sockUser?.sub === 'string' ? sockUser.sub.trim() : '';
+      const matchesUserRoom =
+        uid.length > 0 &&
+        (roomSet.has(getUserRealtimeRoom(uid)) || roomSet.has(getAdminUserRealtimeRoom(uid)));
+      if (matchesUserRoom && typeof sock.disconnect === 'function') {
+        sock.disconnect(true);
+      }
+    }
+  }
+
+  disconnectUserSockets(userId: string, reason: string = 'SESSION_REVOKED'): void {
+    const trimmedUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!trimmedUserId || !this.server) {
+      return;
+    }
+    this.disconnectRoomsSafe(
+      [getUserRealtimeRoom(trimmedUserId), getAdminUserRealtimeRoom(trimmedUserId)],
+      reason,
+    );
+  }
+
+  emitAuthPermissionsUpdated(payload: AuthPermissionsUpdatedEventPayload): void {
+    if (!this.server) {
+      return;
+    }
+    const normalizedPayload: AuthPermissionsUpdatedEventPayload = {
+      ...payload,
+      updatedAt: payload.updatedAt || new Date().toISOString(),
+    };
+    const trimmedUserId =
+      typeof payload.userId === 'string' ? payload.userId.trim() : '';
+    if (trimmedUserId) {
+      const userRooms = [
+        getUserRealtimeRoom(trimmedUserId),
+        getAdminUserRealtimeRoom(trimmedUserId),
+      ];
+      this.emitToRoomsSafe(userRooms, AUTH_PERMISSIONS_UPDATED_EVENT, normalizedPayload);
+      // V-14: Immediately evict active sockets on lock/demotion/role change so passive listeners cannot keep receiving events.
+      const shouldDisconnect =
+        payload.reason === 'ROLES_UPDATED' ||
+        (payload.reason === 'STATUS_UPDATED' &&
+          String((payload as unknown as { status?: unknown }).status ?? '').toUpperCase() !==
+            'ACTIVE');
+      if (shouldDisconnect) {
+        this.disconnectRoomsSafe(userRooms, payload.reason);
+      }
+      return;
+    }
+
+    if (payload.reason === 'ROLE_PERMISSIONS_UPDATED') {
+      const targetRooms = new Set<string>([
+        CHAT_ADMIN_QUEUE_ROOM,
+        CHAT_ADMIN_QUEUE_PRIVILEGED_ROOM,
+      ]);
+      for (const tracked of this.trackedStaffPresenceSockets.values()) {
+        if (tracked.staffUserId) {
+          targetRooms.add(getUserRealtimeRoom(tracked.staffUserId));
+          targetRooms.add(getAdminUserRealtimeRoom(tracked.staffUserId));
+        }
+      }
+      const rawSockets = (this.server as unknown as { sockets?: unknown }).sockets;
+      const socketMap: Map<string, Socket> | null =
+        rawSockets instanceof Map
+          ? rawSockets
+          : rawSockets &&
+              typeof rawSockets === 'object' &&
+              (rawSockets as { sockets?: unknown }).sockets instanceof Map
+            ? ((rawSockets as { sockets: Map<string, Socket> }).sockets)
+            : null;
+      if (socketMap) {
+        for (const sock of socketMap.values()) {
+          const data =
+            sock?.data && typeof sock.data === 'object'
+              ? (sock.data as Record<string, unknown>)
+              : null;
+          const sockUser =
+            data?.user && typeof data.user === 'object'
+              ? (data.user as { sub?: unknown })
+              : null;
+          if (
+            data?.isAuthenticated === true &&
+            typeof sockUser?.sub === 'string' &&
+            sockUser.sub.trim().length > 0
+          ) {
+            targetRooms.add(getUserRealtimeRoom(sockUser.sub));
+            if (data.isAdmin === true) {
+              targetRooms.add(getAdminUserRealtimeRoom(sockUser.sub));
+            }
+          }
+        }
+      }
+      const rooms = Array.from(targetRooms);
+      this.emitToRoomsSafe(rooms, AUTH_PERMISSIONS_UPDATED_EVENT, normalizedPayload);
+      this.disconnectRoomsSafe(rooms, payload.reason);
+    }
   }
 }
 
@@ -2717,7 +3962,17 @@ export function createRealtimeCorsOriginValidator(
         .map((item) => item.trim().replace(/\/+$/, ''))
         .filter((item) => item.length > 0 && item !== '*'),
     );
-    callback(null, allowedSet.has(normalized));
+    const nodeEnvLower = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+    const appEnvLower = (process.env.APP_ENV ?? '').trim().toLowerCase();
+    const isExplicitDev =
+      nodeEnvLower === 'development' &&
+      !isProductionRuntime(process.env.NODE_ENV, process.env.APP_ENV) &&
+      appEnvLower !== 'staging';
+    callback(
+      null,
+      allowedSet.has(normalized) ||
+        (isExplicitDev && isAllowedNonProdRemotePortalOrigin(normalized, 'development')),
+    );
   };
 }
 

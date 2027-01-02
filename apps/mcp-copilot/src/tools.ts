@@ -3,6 +3,19 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   ADMIN_PORTAL_ROLES,
+  asStr as asString,
+  AdminAiProposalToolOutputSchema,
+  AdminGetOperationalBottlenecksInputSchema,
+  AdminGetOperationalBottlenecksOutputSchema,
+  AdminGetRevenuePnlChartInputSchema,
+  AdminGetRevenuePnlChartOutputSchema,
+  AdminGetTopSellingProductsInputSchema,
+  AdminGetTopSellingProductsOutputSchema,
+  AdminProposeCatalogOrRagInputSchema,
+  AdminProposePromotionOrClearanceInputSchema,
+  AdminProposeRestockPoInputSchema,
+  AdminProposeRmaOrRefundInputSchema,
+  AdminProposeStockTransferInputSchema,
   AnalyzeRefundAndSizingIssuesInputSchema,
   AnalyzeRefundAndSizingIssuesOutputSchema,
   CalculateVerifiedSizeInputSchema,
@@ -10,13 +23,19 @@ import {
   CreatePurchaseOrderDraftInputSchema,
   CreatePurchaseOrderDraftOutputSchema,
   ErrorCode,
+  EvaluateSizeExchangeRequestSchema,
+  EvaluateSizeExchangeResponseSchema,
   FitPreference,
+  foldVietnamese,
+  formatVnd,
   GetOutfitCompatibilityAdviceInputSchema,
   GetOutfitCompatibilityAdviceOutputSchema,
   GetTryOnDemandSignalsInputSchema,
   GetTryOnDemandSignalsOutputSchema,
+  HTTP_HEADERS,
   McpToolName,
   McpToolSchemas,
+  OrderPaymentReconciliationSchema,
   Permission,
   Role,
   SearchCatalogAndSizeGuideInputSchema,
@@ -24,6 +43,7 @@ import {
   SearchInStockOutfitsInputSchema,
   SearchInStockOutfitsOutputSchema,
   SizeCode,
+  SizeExchangeResolutionStatus,
   TryOnDemandSignalItemSchema,
   TryOnDemandSignalsResponseSchema,
   ValidateAndProcessGarmentImageInputSchema,
@@ -32,11 +52,14 @@ import {
   type CalculateVerifiedSizeInput,
   type CalculateVerifiedSizeOutput,
   type ClearanceOddSizeCandidate,
+  type EvaluateSizeExchangeRequest,
+  type EvaluateSizeExchangeResponse,
   type GetOutfitCompatibilityAdviceInput,
   type GroundedCitation,
   type NhapAiV2AppliedMoqTier,
   type NhapAiV2ItemRecommendation,
   type NhapAiV2PricingSource,
+  type OrderPaymentReconciliation,
   type ProductFitStatsDto,
   type SearchCatalogAndSizeGuideInput,
   type SearchInStockOutfitsInput,
@@ -57,6 +80,7 @@ import {
   registerPhase3CustomerTools,
   wrapUntrustedCustomerNotes,
 } from '@atelier/ai-harness';
+import { AdminBiHitlService } from './admin-bi-hitl-service.js';
 import { BffHttpError, type BffPassThroughClient } from './bff-client.js';
 import type { McpCopilotConfig } from './config.js';
 import {
@@ -71,8 +95,49 @@ import {
   type NhapAiV2SkuInputRow,
 } from './nhap-ai-v2.js';
 import type { CopilotRagService } from './rag-service.js';
+import {
+  CUSTOMER_ORDER_ITEMS_PREVIEW_LIMIT,
+  CustomerOrderItemPreviewSchema,
+  CustomerOrderShipmentEventPreviewSchema,
+  CustomerOrderShipmentPreviewSchema,
+  ORDER_STATUS_VI,
+  PAYMENT_STATUS_VI,
+  SHIPMENT_STATUS_VI,
+  buildCatalogSkuLookupMaps,
+  buildStockLookupMaps,
+  extractArrayFromBffData,
+  extractRetailPriceBySkuCode,
+  formatCustomerOrderSummaryLine,
+  hydrateStorefrontCustomerOrderRow,
+  localizeOrderStatusVi,
+  localizePaymentStatusVi,
+  localizeShipmentStatusVi,
+  warehouseLast,
+  type CustomerOrderItemPreview,
+  type CustomerOrderShipmentEventPreview,
+  type CustomerOrderShipmentPreview,
+} from './shared/bff-order-stock-hydrator.js';
+
+export {
+  CUSTOMER_ORDER_ITEMS_PREVIEW_LIMIT,
+  CustomerOrderItemPreviewSchema,
+  CustomerOrderShipmentEventPreviewSchema,
+  CustomerOrderShipmentPreviewSchema,
+  ORDER_STATUS_VI,
+  PAYMENT_STATUS_VI,
+  SHIPMENT_STATUS_VI,
+  localizeOrderStatusVi,
+  localizePaymentStatusVi,
+  localizeShipmentStatusVi,
+  type CustomerOrderItemPreview,
+  type CustomerOrderShipmentEventPreview,
+  type CustomerOrderShipmentPreview,
+};
 
 export const CUSTOMER_ORDERS_RMA_TOOL_NAME = 'get_customer_orders_and_rma_status' as const;
+export const EVALUATE_CUSTOMER_SIZE_EXCHANGE_TOOL_NAME =
+  McpToolName.EVALUATE_CUSTOMER_SIZE_EXCHANGE;
+export const RECONCILE_ORDER_PAYMENT_TOOL_NAME = 'reconcile_order_payment_status' as const;
 export const SUGGEST_NHAP_AI_TRYON_DEMAND_TOOL_NAME =
   'suggest_nhap_ai_from_tryon_demand' as const;
 
@@ -97,6 +162,8 @@ export const NhapAiReplenishmentLineSchema = z.object({
   colorName: z.string().min(1),
   size: z.string().min(1),
   tryonCount: z.number().int().nonnegative(),
+  modelStylingDemandCount: z.number().int().nonnegative().optional(),
+  tryonDemandCount: z.number().int().nonnegative().optional(),
   stockQty: z.number().int().nonnegative(),
   demandRatio: z.number().nonnegative(),
   recommendedQty: z.number().int().nonnegative(),
@@ -150,11 +217,35 @@ export const GetCustomerOrdersRmaOutputSchema = z.object({
       createdAt: z.string(),
       rmaStatus: z.string().nullable().optional(),
       rmaCount: z.number().int().nonnegative().optional(),
+      statusVi: z.string(),
+      paymentStatusVi: z.string(),
+      orderUrl: z.string(),
+      items: z.array(CustomerOrderItemPreviewSchema).max(CUSTOMER_ORDER_ITEMS_PREVIEW_LIMIT),
+      shipment: CustomerOrderShipmentPreviewSchema.nullable(),
     }),
   ),
   summary: z.string(),
 });
 export type GetCustomerOrdersRmaOutput = z.infer<typeof GetCustomerOrdersRmaOutputSchema>;
+
+export const ReconcileOrderPaymentInputSchema = z.object({
+  orderCode: z.string().trim().min(4).max(64),
+});
+export type ReconcileOrderPaymentInput = z.infer<typeof ReconcileOrderPaymentInputSchema>;
+
+export const ReconcileOrderPaymentOutputSchema = z.object({
+  ok: z.boolean(),
+  blocked: z.boolean().optional(),
+  code: z.string().optional(),
+  message: z.string().optional(),
+  reconciliation: OrderPaymentReconciliationSchema.nullable().optional(),
+  summary: z.string(),
+});
+export type ReconcileOrderPaymentOutput = z.infer<typeof ReconcileOrderPaymentOutputSchema>;
+
+export interface EnrichedOrderPaymentReconciliationResult extends ReconcileOrderPaymentOutput {
+  sourceMode: 'live-bff' | 'scope-blocked' | 'unauthenticated' | 'offline-fallback';
+}
 
 export interface StorefrontRecommendedProduct {
   productId: string;
@@ -233,6 +324,16 @@ export interface EnrichedCustomerOrdersRmaResult extends GetCustomerOrdersRmaOut
   sourceMode: 'live-bff' | 'unauthenticated' | 'offline-fallback';
 }
 
+export interface EnrichedEvaluateSizeExchangeResult {
+  authenticated: boolean;
+  ok: boolean;
+  statusCode: number;
+  evaluation: EvaluateSizeExchangeResponse | null;
+  errorCode?: string;
+  errorMessage?: string;
+  sourceMode: 'live-bff' | 'unauthenticated' | 'offline-fallback';
+}
+
 export interface LiveTryOnSignalCounts {
   MO_PHONG_THU: number;
   THU_THANH_CONG: number;
@@ -250,6 +351,8 @@ export interface LiveDemandSignalEntry {
   size: string;
   tryOnSessions: number;
   tryonCount7d?: number;
+  modelStylingDemandCount?: number;
+  tryonDemandCount?: number;
   addToCartCount: number;
   purchaseCount: number;
   currentAvailableQty: number;
@@ -348,6 +451,8 @@ export interface EnrichedPurchaseOrderResult {
     leadTimeDays?: number;
     strPct?: number;
     tryonCount7d?: number;
+    modelStylingDemandCount?: number;
+    tryonDemandCount?: number;
     tryonToCartRatePct?: number;
     tryonToOrderRatePct?: number;
     tryonVelocityMultiplier?: number;
@@ -461,41 +566,15 @@ export interface EnrichedInventoryHealthResult {
 
 const FLAGSHIP_PRODUCT_ID = 'abc8d089-785d-4562-89dc-e788ab683f30';
 const FLAGSHIP_SIZE_M_SKU_CODE = 'AT-AOBLLI-C1-M';
-/** Purchases are sent here unless the request names another warehouse. */
-const DEFAULT_RECEIVING_WAREHOUSE = 'CENTRAL_WH';
 
-/** Stock comes as one row per warehouse: with the wanted one last, a Map keyed by SKU keeps its row. */
-function warehouseLast<T extends { warehouseCode?: unknown }>(
-  rows: readonly T[],
-  warehouseCode: string,
-): T[] {
-  return [...rows].sort(
-    (a, b) => Number(a.warehouseCode === warehouseCode) - Number(b.warehouseCode === warehouseCode),
-  );
-}
-
-function asArray<T>(raw: unknown, nestedKeys: readonly string[] = ['items', 'data', 'rows']): T[] {
-  if (Array.isArray(raw)) {
-    return raw as T[];
-  }
-  if (raw && typeof raw === 'object') {
-    const rec = raw as Record<string, unknown>;
-    for (const key of nestedKeys) {
-      if (Array.isArray(rec[key])) {
-        return rec[key] as T[];
-      }
-    }
-  }
-  return [];
-}
+const asArray = <T = Record<string, unknown>>(
+  raw: unknown,
+  nestedKeys: readonly string[] = ['items', 'data', 'rows'],
+): T[] => extractArrayFromBffData(raw, nestedKeys) as unknown as T[];
 
 function asNumber(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
-}
-
-function asString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : fallback;
 }
 
 const VALID_SIZE_SET = new Set<string>(Object.values(SizeCode));
@@ -702,23 +781,6 @@ export interface EnrichedVerifiedSizeResult extends CalculateVerifiedSizeOutput 
   sourceMode: 'live-bff' | 'offline-fallback';
 }
 
-export type PartnerReadOnlyTopic =
-  | 'OVERVIEW'
-  | 'PO'
-  | 'RFQ'
-  | 'ASN'
-  | 'GRN'
-  | 'PAYABLES'
-  | 'SLA';
-
-export interface PartnerReadOnlySummaryResult {
-  supplierId: string;
-  topic: PartnerReadOnlyTopic;
-  summary: string;
-  data: Record<string, unknown>;
-  sourceMode: 'live-bff' | 'offline-fallback';
-}
-
 export interface LiveToolExecutors {
   validateGarmentImage: (
     input: {
@@ -762,13 +824,11 @@ export interface LiveToolExecutors {
         quantity?: number;
         useQuantitativeQty?: boolean;
         unitCostVnd?: number;
-        /** Unit price the person wrote in the request; unitCostVnd is only used when no price list has one. */
         requestedUnitCostVnd?: number;
       }>;
     },
     callerRoles: readonly Role[],
   ) => Promise<EnrichedPurchaseOrderResult>;
-  /** The SKU whose full product name is written in the message, or the closest names when there is none. */
   findSkuByProductName: (message: string) => Promise<{
     item: { skuId: string; skuCode: string; productName: string } | null;
     matchedName: string;
@@ -815,10 +875,22 @@ export interface LiveToolExecutors {
     input: GetCustomerOrdersRmaInput,
     caller: { userId: string; bearerToken: string; roles: readonly Role[] },
   ) => Promise<EnrichedCustomerOrdersRmaResult>;
-  getPartnerReadOnlySummary: (input: {
-    topic: PartnerReadOnlyTopic;
-    supplierId: string;
-  }) => Promise<PartnerReadOnlySummaryResult>;
+  evaluateCustomerSizeExchange: (
+    input: EvaluateSizeExchangeRequest,
+    caller: { userId: string; bearerToken: string; roles: readonly Role[] },
+  ) => Promise<EnrichedEvaluateSizeExchangeResult>;
+  reconcileOrderPaymentStatus: (
+    input: ReconcileOrderPaymentInput,
+    caller: {
+      userId: string;
+      bearerToken: string;
+      roles: readonly Role[];
+      guestSessionId?: string;
+      guestOrderToken?: string;
+      verifiedOrderCode?: string;
+    },
+  ) => Promise<EnrichedOrderPaymentReconciliationResult>;
+  adminBiHitl?: AdminBiHitlService;
 }
 
 export function createLiveToolExecutors(
@@ -826,6 +898,7 @@ export function createLiveToolExecutors(
   ragService: CopilotRagService,
   config: McpCopilotConfig,
 ): LiveToolExecutors {
+  const adminBiHitl = new AdminBiHitlService(bffClient, ragService);
   const validateGarmentImage: LiveToolExecutors['validateGarmentImage'] = async (
     input,
   ) => {
@@ -936,7 +1009,7 @@ export function createLiveToolExecutors(
         undefined,
         4_000,
       ),
-      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200', undefined, 4_000),
+      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels', undefined, 4_000),
       bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers', undefined, 4_000),
       bffClient
         .getJson<unknown>('/api/v1/admin/products?pageSize=100', undefined, 4_000)
@@ -948,6 +1021,7 @@ export function createLiveToolExecutors(
 
     throwIfAuthOrClientError(demandRes);
 
+    const DEFAULT_RECEIVING_WAREHOUSE = 'CENTRAL_WH';
     const nhapRows: NhapAiV2SkuInputRow[] =
       nhapInputsRes?.ok && nhapInputsRes.data
         ? parseNhapAiInputsResponse(nhapInputsRes.data)
@@ -964,9 +1038,6 @@ export function createLiveToolExecutors(
       'signals',
       'data',
     ]);
-    const stockRows = stockRes.ok
-      ? asArray<Record<string, unknown>>(stockRes.data, ['items', 'stockLevels', 'data'])
-      : [];
     const supplierRows = suppliersRes.ok
       ? asArray<Record<string, unknown>>(suppliersRes.data, ['items', 'suppliers', 'data'])
       : [];
@@ -974,45 +1045,11 @@ export function createLiveToolExecutors(
       ? asArray<Record<string, unknown>>(productsRes.data, ['items', 'products', 'data'])
       : [];
 
-    // Build lookup maps from live catalog for exact product names & color swatches
-    const catalogBySkuCode = new Map<
-      string,
-      { productId: string; productName: string; colorName?: string; colorHex?: string }
-    >();
-    const catalogBySkuId = new Map<
-      string,
-      { productId: string; productName: string; colorName?: string; colorHex?: string }
-    >();
-    const catalogByProductId = new Map<
-      string,
-      { productName: string; colorName?: string; colorHex?: string }
-    >();
-    for (const prod of productRows) {
-      const pid = asString(prod.id);
-      const pname = asString(prod.name);
-      const variants = Array.isArray(prod.variants)
-        ? (prod.variants as Array<Record<string, unknown>>)
-        : [];
-      if (pid && pname) {
-        catalogByProductId.set(pid, {
-          productName: pname,
-          colorName: asString(variants[0]?.colorName) || undefined,
-          colorHex: asString(variants[0]?.colorHex) || undefined,
-        });
-      }
-      for (const v of variants) {
-        const colorName = asString(v.colorName) || undefined;
-        const colorHex = asString(v.colorHex) || undefined;
-        const skus = Array.isArray(v.skus) ? (v.skus as Array<Record<string, unknown>>) : [];
-        for (const s of skus) {
-          const sid = asString(s.id);
-          const scode = asString(s.skuCode);
-          const info = { productId: pid, productName: pname, colorName, colorHex };
-          if (sid) catalogBySkuId.set(sid, info);
-          if (scode) catalogBySkuCode.set(scode.toUpperCase(), info);
-        }
-      }
-    }
+    const {
+      bySkuCode: catalogBySkuCode,
+      bySkuId: catalogBySkuId,
+      byProductId: catalogByProductId,
+    } = buildCatalogSkuLookupMaps(productRows);
 
     const suppliers: LiveSupplierEntry[] = supplierRows
       .filter((s) => Boolean(s.id))
@@ -1026,16 +1063,17 @@ export function createLiveToolExecutors(
         status: asString(s.status, 'ACTIVE'),
       }));
 
-    const stockBySkuId = new Map<string, Record<string, unknown>>();
-    const stockBySkuCode = new Map<string, Record<string, unknown>>();
-    for (const row of warehouseLast(stockRows, DEFAULT_RECEIVING_WAREHOUSE)) {
-      const sid = asString(row.skuId ?? row.sku_id);
-      const scode = asString(row.skuCode ?? row.sku_code);
-      if (sid) stockBySkuId.set(sid, row);
-      if (scode) stockBySkuCode.set(scode.toUpperCase(), row);
-    }
+    const { bySkuId: stockBySkuId, bySkuCode: stockBySkuCode } = stockRes.ok
+      ? buildStockLookupMaps(stockRes.data, DEFAULT_RECEIVING_WAREHOUSE)
+      : {
+          bySkuId: new Map<string, Record<string, unknown>>(),
+          bySkuCode: new Map<string, Record<string, unknown>>(),
+        };
 
-    const canSeeCost = canRolesReadCostFields(callerRoles);
+    const canSeeCost = canRolesReadCostFields(
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
     const mergedSignals: LiveDemandSignalEntry[] = [];
     const seenSkuCodes = new Set<string>();
 
@@ -1110,10 +1148,25 @@ export function createLiveToolExecutors(
             : 'LOW';
 
       const rawCost = matchedStock?.costPriceVnd ?? matchedStock?.unitCostVnd ?? matchedStock?.cost_price;
+      const modelStylingDemandCount = asNumber(
+        d.modelStylingDemandCount ??
+          d.model_styling_demand_count ??
+          nhapMatch?.modelStylingDemandCount,
+        0,
+      );
       const tryonCount7d = asNumber(
         d.tryonCount7d ?? d.tryon_count_7d ?? nhapMatch?.tryonCount7d,
         tryOnSessions,
       );
+      const tryonDemandCount = Math.max(tryOnSessions, tryonCount7d) + modelStylingDemandCount;
+      const stockoutRiskWithModelStyling: 'LOW' | 'MEDIUM' | 'HIGH' =
+        stockoutRisk === 'HIGH' ||
+        (currentAvailableQty <= safetyThreshold && modelStylingDemandCount >= 5)
+          ? 'HIGH'
+          : stockoutRisk === 'MEDIUM' ||
+              (currentAvailableQty <= 12 && (tryonDemandCount >= 10 || modelStylingDemandCount >= 3))
+            ? 'MEDIUM'
+            : 'LOW';
       const tryonToOrderRatePct =
         d.tryonToOrderRatePct !== undefined
           ? asNumber(d.tryonToOrderRatePct, 0)
@@ -1124,15 +1177,19 @@ export function createLiveToolExecutors(
         d.unmetDemandCount ?? d.unmet_demand_count ?? nhapMatch?.unmetDemandCount,
         0,
       );
+      const computedMult = computeTryOnVelocityMultiplier({
+        tryonCount7d,
+        modelStylingDemandCount,
+        tryonToCartRatePct: tryOnToCartRatePct,
+        tryonToOrderRatePct,
+        unmetDemandCount,
+      });
       const tryonVelocityMultiplier =
         d.tryonVelocityMultiplier !== undefined
-          ? asNumber(d.tryonVelocityMultiplier, 1)
-          : computeTryOnVelocityMultiplier({
-              tryonCount7d,
-              tryonToCartRatePct: tryOnToCartRatePct,
-              tryonToOrderRatePct,
-              unmetDemandCount,
-            });
+          ? modelStylingDemandCount > 0
+            ? Math.max(asNumber(d.tryonVelocityMultiplier, 1), computedMult)
+            : asNumber(d.tryonVelocityMultiplier, 1)
+          : computedMult;
       const preferredSup = nhapMatch?.suppliers[0];
 
       const entry: LiveDemandSignalEntry = {
@@ -1145,6 +1202,8 @@ export function createLiveToolExecutors(
         size,
         tryOnSessions,
         tryonCount7d,
+        modelStylingDemandCount,
+        tryonDemandCount,
         addToCartCount,
         purchaseCount,
         currentAvailableQty,
@@ -1160,7 +1219,7 @@ export function createLiveToolExecutors(
         ...(preferredSup ? { moq: preferredSup.moq, supplierSlaTier: preferredSup.slaTier ?? null, supplierOtifPct: preferredSup.onTimeInFullPct ?? null } : {}),
         ...(canSeeCost && nhapMatch?.gmroi !== undefined ? { gmroi: nhapMatch.gmroi } : {}),
         ...(canSeeCost && nhapMatch?.weightedAvgCostVnd !== undefined ? { weightedAvgCostVnd: nhapMatch.weightedAvgCostVnd } : {}),
-        stockoutRisk,
+        stockoutRisk: stockoutRiskWithModelStyling,
         ...(canSeeCost && rawCost !== undefined ? { cost_price: asNumber(rawCost) } : {}),
       };
 
@@ -1230,26 +1289,32 @@ export function createLiveToolExecutors(
         : 0;
     const overallTryOnToCartRate = Number((overallTryOnToCartRatePct / 100).toFixed(4));
     const topTriedProducts = [...finalSignals]
-      .sort((a, b) => b.tryOnSessions - a.tryOnSessions)
+      .sort(
+        (a, b) =>
+          (b.tryonDemandCount ?? b.tryOnSessions) - (a.tryonDemandCount ?? a.tryOnSessions),
+      )
       .slice(0, 5);
 
     const highDemandLowStock = finalSignals.filter(
       (s) =>
-        s.tryOnSessions > 0 &&
+        (s.tryOnSessions > 0 || (s.modelStylingDemandCount ?? 0) >= 3) &&
         s.currentAvailableQty <= s.safetyThreshold &&
-        (s.stockoutRisk === 'HIGH' || s.tryOnToCartRatePct >= 15 || s.currentAvailableQty <= 5),
+        (s.stockoutRisk === 'HIGH' ||
+          s.tryOnToCartRatePct >= 15 ||
+          (s.modelStylingDemandCount ?? 0) >= 3 ||
+          s.currentAvailableQty <= 5),
     );
     const highDemandLowConversion = finalSignals.filter(
       (s) => s.tryOnSessions >= 10 && s.tryOnToCartRatePct < 15,
     );
 
     const citations = await ragService.resolveCitations(
-      'quy trình đơn nhập hàng NHAP_AI tín hiệu thử đồ AI',
+      'quy trình thu mua nội bộ đơn nhập hàng NHAP_AI tín hiệu thử đồ AI',
       {
         sourceId: 'rag_doc_11_supplier_nhap_ai_sop',
-        title: 'Quy trình duyệt mẫu Đối tác & Đơn nhập hàng NHAP_AI',
+        title: 'Quy trình Thu mua Nội bộ PO/GRN & Đề xuất Nhập hàng AI HITL 2FA',
         snippet:
-          'Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn bị khóa ở trạng thái NHAP_AI chờ Quản lý kho duyệt.',
+          'Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn bị khóa ở trạng thái NHAP_AI chờ Quản lý kho duyệt kèm 2FA.',
         score: 0.031,
       },
     );
@@ -1282,14 +1347,127 @@ export function createLiveToolExecutors(
       sourceMode: demandRes.ok ? 'live-bff' : 'offline-fallback',
     };
 
-    return redactRestrictedFields(result, callerRoles);
+    return redactRestrictedFields(
+      result,
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
+  };
+
+  type CatalogRow = Record<string, unknown>;
+
+  const listCatalogProducts = async (): Promise<CatalogRow[]> => {
+    const products: CatalogRow[] = [];
+    for (let page = 1, full = true; full; page += 1) {
+      const res = await bffClient.getJson<unknown>(
+        `/api/v1/admin/products?pageSize=100&page=${page}`,
+        undefined,
+        4_000,
+      );
+      throwIfAuthOrClientError(res);
+      if (!res.ok) {
+        throw new BffHttpError(
+          422,
+          ErrorCode.VALIDATION_ERROR,
+          'Danh mục sản phẩm chưa trả lời. Hãy thử lại sau ít phút.',
+        );
+      }
+      const rows = asArray<CatalogRow>(res.data, ['items', 'products', 'data']);
+      products.push(...rows);
+      full = rows.length === 100;
+    }
+    return products;
+  };
+
+  const toCatalogSku = (product: CatalogRow, variant: CatalogRow, sku: CatalogRow) => ({
+    skuId: asString(sku.id),
+    skuCode: asString(sku.skuCode),
+    productName: `${asString(product.name)} (${asString(variant.colorName)} · Size ${asString(sku.sizeCode)})`,
+  });
+
+  const findSkuByProductName: LiveToolExecutors['findSkuByProductName'] = async (message) => {
+    const fold = (value: unknown) =>
+      foldViSearch(asString(value)).split(/[\s-]+/).filter(Boolean).join(' ');
+    const text = ` ${fold(message)} `;
+    const has = (phrase: string) => phrase !== '' && text.includes(` ${phrase} `);
+    const named = (rows: CatalogRow[], key: string) => {
+      const found = rows.filter((row) => has(fold(row[key])));
+      return found.filter(
+        (row) =>
+          !found.some(
+            (other) =>
+              fold(other[key]) !== fold(row[key]) &&
+              ` ${fold(other[key])} `.includes(` ${fold(row[key])} `),
+          ),
+      );
+    };
+    const list = (rows: CatalogRow[], key: string) =>
+      rows.map((row) => asString(row[key])).join(', ');
+    const ask = (question: string) =>
+      new BffHttpError(422, ErrorCode.VALIDATION_ERROR, question);
+
+    const products = await listCatalogProducts();
+    const hits = named(products, 'name');
+    const product = hits[0];
+    if (!product) {
+      const closeness = (row: CatalogRow) => {
+        const words = fold(row.name).split(' ');
+        return words.filter((word, i) => i > 0 && has(`${words[i - 1]} ${word}`)).length;
+      };
+      const suggestions = products
+        .filter((row) => closeness(row) > 0)
+        .sort((a, b) => closeness(b) - closeness(a))
+        .slice(0, 3)
+        .map((row) => asString(row.name));
+      return { item: null, matchedName: '', suggestions };
+    }
+    const name = asString(product.name);
+    if (hits.length > 1) {
+      throw ask(
+        `Mỗi lần mình lập nháp cho một sản phẩm, câu này có: ${list(hits, 'name')}. Hãy gửi từng sản phẩm một.`,
+      );
+    }
+
+    const variants = asArray<CatalogRow>(product.variants);
+    const colors = variants.length === 1 ? variants : named(variants, 'colorName');
+    const variant = colors[0];
+    if (!variant || colors.length > 1) {
+      throw ask(
+        `${name} có các màu: ${list(variants, 'colorName')}. Hãy gửi lại cả câu và ghi rõ một màu.`,
+      );
+    }
+
+    const skus = asArray<CatalogRow>(variant.skus);
+    const codes = skus.map((row) => fold(row.sizeCode));
+    const askedSizes = Array.from(
+      text.matchAll(
+        new RegExp(` (?:size|co)((?: (?:size|co|va|${codes.join('|')}))+)(?= )`, 'g'),
+      ),
+      (match) => match[1]!.split(' '),
+    ).flat();
+    const sizes =
+      skus.length === 1 ? skus : skus.filter((_, i) => askedSizes.includes(codes[i]!));
+    const sku = sizes[0];
+    if (!sku || sizes.length > 1) {
+      throw ask(
+        `${name} có các size: ${list(skus, 'sizeCode')}. Hãy gửi lại cả câu và ghi rõ một size.`,
+      );
+    }
+    return {
+      item: toCatalogSku(product, variant, sku),
+      matchedName: name,
+      suggestions: [],
+    };
   };
 
   const getInventoryHealth: LiveToolExecutors['getInventoryHealth'] = async (
     input,
     callerRoles,
   ) => {
-    const canSeeCost = canRolesReadCostFields(callerRoles);
+    const canSeeCost = canRolesReadCostFields(
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
     const params = new URLSearchParams();
     if (input.warehouseCode) params.set('warehouseCode', input.warehouseCode);
     if (input.skuId) params.set('skuId', input.skuId);
@@ -1334,120 +1512,22 @@ export function createLiveToolExecutors(
       sourceMode: healthRes.ok ? 'live-bff' : 'offline-fallback',
     };
 
-    return redactRestrictedFields(result, callerRoles);
-  };
-
-  type CatalogRow = Record<string, unknown>;
-
-  const listCatalogProducts = async (): Promise<CatalogRow[]> => {
-    const products: CatalogRow[] = [];
-    for (let page = 1, full = true; full; page += 1) {
-      const res = await bffClient.getJson<unknown>(
-        `/api/v1/admin/products?pageSize=100&page=${page}`,
-        undefined,
-        4_000,
-      );
-      throwIfAuthOrClientError(res);
-      if (!res.ok) {
-        throw new BffHttpError(
-          422,
-          ErrorCode.VALIDATION_ERROR,
-          'Danh mục sản phẩm chưa trả lời. Hãy thử lại sau ít phút.',
-        );
-      }
-      const rows = asArray<CatalogRow>(res.data, ['items', 'products', 'data']);
-      products.push(...rows);
-      full = rows.length === 100;
-    }
-    return products;
-  };
-
-  const toCatalogSku = (product: CatalogRow, variant: CatalogRow, sku: CatalogRow) => ({
-    skuId: asString(sku.id),
-    skuCode: asString(sku.skuCode),
-    productName: `${asString(product.name)} (${asString(variant.colorName)} · Size ${asString(sku.sizeCode)})`,
-  });
-
-  const findSkuByProductName: LiveToolExecutors['findSkuByProductName'] = async (message) => {
-    const fold = (value: unknown) =>
-      foldViSearch(asString(value)).split(/[\s-]+/).filter(Boolean).join(' ');
-    const text = ` ${fold(message)} `;
-    const has = (phrase: string) => phrase !== '' && text.includes(` ${phrase} `);
-    const named = (rows: CatalogRow[], key: string) => {
-      const found = rows.filter((row) => has(fold(row[key])));
-      // "Kem" is also written inside "Kem Sữa": keep the longer name only
-      return found.filter(
-        (row) =>
-          !found.some(
-            (other) =>
-              fold(other[key]) !== fold(row[key]) &&
-              ` ${fold(other[key])} `.includes(` ${fold(row[key])} `),
-          ),
-      );
-    };
-    const list = (rows: CatalogRow[], key: string) => rows.map((row) => asString(row[key])).join(', ');
-    const ask = (question: string) =>
-      new BffHttpError(422, ErrorCode.VALIDATION_ERROR, question);
-
-    const products = await listCatalogProducts();
-    const hits = named(products, 'name');
-    const product = hits[0];
-    if (!product) {
-      // Two words of a name next to each other ("quần culottes") are close enough to suggest it
-      const closeness = (row: CatalogRow) => {
-        const words = fold(row.name).split(' ');
-        return words.filter((word, i) => i > 0 && has(`${words[i - 1]} ${word}`)).length;
-      };
-      const suggestions = products
-        .filter((row) => closeness(row) > 0)
-        .sort((a, b) => closeness(b) - closeness(a))
-        .slice(0, 3)
-        .map((row) => asString(row.name));
-      return { item: null, matchedName: '', suggestions };
-    }
-    const name = asString(product.name);
-    if (hits.length > 1) {
-      throw ask(
-        `Mỗi lần mình lập nháp cho một sản phẩm, câu này có: ${list(hits, 'name')}. Hãy gửi từng sản phẩm một.`,
-      );
-    }
-
-    const variants = asArray<CatalogRow>(product.variants);
-    const colors = variants.length === 1 ? variants : named(variants, 'colorName');
-    const variant = colors[0];
-    if (!variant || colors.length > 1) {
-      throw ask(
-        `${name} có các màu: ${list(variants, 'colorName')}. Hãy gửi lại cả câu và ghi rõ một màu.`,
-      );
-    }
-
-    const skus = asArray<CatalogRow>(variant.skus);
-    const codes = skus.map((row) => fold(row.sizeCode));
-    // "size S, M": read every size in the list, so the second one is not dropped silently
-    const askedSizes = Array.from(
-      text.matchAll(new RegExp(` (?:size|co)((?: (?:size|co|va|${codes.join('|')}))+)(?= )`, 'g')),
-      (match) => match[1]!.split(' '),
-    ).flat();
-    const sizes = skus.length === 1 ? skus : skus.filter((_, i) => askedSizes.includes(codes[i]!));
-    const sku = sizes[0];
-    if (!sku || sizes.length > 1) {
-      throw ask(
-        `${name} có các size: ${list(skus, 'sizeCode')}. Hãy gửi lại cả câu và ghi rõ một size.`,
-      );
-    }
-    return {
-      item: toCatalogSku(product, variant, sku),
-      matchedName: name,
-      suggestions: [],
-    };
+    return redactRestrictedFields(
+      result,
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
   };
 
   const createPurchaseOrderDraft: LiveToolExecutors['createPurchaseOrderDraft'] = async (
     input,
     callerRoles,
   ) => {
-    const canSeeCost = canRolesReadCostFields(callerRoles);
-    const warehouseCode = input.warehouseCode || DEFAULT_RECEIVING_WAREHOUSE;
+    const canSeeCost = canRolesReadCostFields(
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
+    const warehouseCode = input.warehouseCode || 'CENTRAL_WH';
 
     const explicitSupplierId = input.supplierId?.trim() || '';
     const requestedSkuCodes = input.items
@@ -1460,7 +1540,7 @@ export function createLiveToolExecutors(
 
     const [nhapInputsRes, stockRes, suppliersRes, demandRes] = await Promise.all([
       bffClient.getJson<unknown>(nhapInputsPath, undefined, 4_000),
-      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels?limit=200', undefined, 4_000),
+      bffClient.getJson<unknown>('/api/v1/admin/inventory/stock-levels', undefined, 4_000),
       !explicitSupplierId
         ? bffClient.getJson<unknown>('/api/v1/admin/procurement/suppliers', undefined, 4_000)
         : Promise.resolve(null),
@@ -1488,39 +1568,43 @@ export function createLiveToolExecutors(
       if (nr.skuId) nhapBySkuId.set(nr.skuId, nr);
     }
 
-    const stockBySkuCode = new Map<string, Record<string, unknown>>();
-    const stockBySkuId = new Map<string, Record<string, unknown>>();
-    if (stockRes?.ok) {
-      for (const row of warehouseLast(
-        asArray<Record<string, unknown>>(stockRes.data, ['items', 'stockLevels']),
-        warehouseCode,
-      )) {
-        const scode = asString(row.skuCode ?? row.sku_code);
-        const sid = asString(row.skuId ?? row.sku_id);
-        if (scode) stockBySkuCode.set(scode.toUpperCase(), row);
-        if (sid) stockBySkuId.set(sid, row);
-      }
-    }
+    const { bySkuCode: stockBySkuCode, bySkuId: stockBySkuId } = stockRes?.ok
+      ? buildStockLookupMaps(stockRes.data, warehouseCode)
+      : {
+          bySkuCode: new Map<string, Record<string, unknown>>(),
+          bySkuId: new Map<string, Record<string, unknown>>(),
+        };
 
-    const tryonBySkuCode = new Map<
-      string,
-      {
-        tryonCount7d?: number;
-        tryonToCartRatePct?: number;
-        tryonToOrderRatePct?: number;
-        tryonVelocityMultiplier?: number;
-        unmetDemandCount?: number;
-      }
-    >();
+    type TryOnDemandSignalSnapshot = {
+      tryonCount7d?: number;
+      modelStylingDemandCount?: number;
+      tryonDemandCount?: number;
+      tryonToCartRatePct?: number;
+      tryonToOrderRatePct?: number;
+      tryonVelocityMultiplier?: number;
+      unmetDemandCount?: number;
+      chatbotDemandCount?: number;
+    };
+    const tryonBySkuCode = new Map<string, TryOnDemandSignalSnapshot>();
+    const tryonBySkuId = new Map<string, TryOnDemandSignalSnapshot>();
+    const tryonByProductId = new Map<string, TryOnDemandSignalSnapshot>();
     if (demandRes?.ok && demandRes.data) {
       for (const d of asArray<Record<string, unknown>>(demandRes.data, ['items', 'signals', 'data'])) {
         const scode = asString(d.skuCode ?? d.sku_code);
-        if (!scode) continue;
-        const sessions = asNumber(d.tryOnSessions ?? d.try_on_sessions, 0);
+        const sid = asString(d.skuId ?? d.sku_id);
+        const pid = asString(d.productId ?? d.product_id ?? d.spuId ?? d.spu_id);
+        if (!scode && !sid && !pid) continue;
+        const sessions = asNumber(d.tryOnSessions ?? d.try_on_sessions ?? d.tryonCount, 0);
         const atc = asNumber(d.addToCartCount ?? d.add_to_cart_count, 0);
         const purchases = asNumber(d.purchaseCount ?? d.purchase_count, 0);
-        tryonBySkuCode.set(scode.toUpperCase(), {
-          tryonCount7d: asNumber(d.tryonCount7d ?? d.tryon_count_7d, sessions),
+        const modelStylingDemandCount = asNumber(
+          d.modelStylingDemandCount ?? d.model_styling_demand_count,
+          0,
+        );
+        const tryonCount7d = asNumber(d.tryonCount7d ?? d.tryon_count_7d, sessions);
+        const snapshot: TryOnDemandSignalSnapshot = {
+          tryonCount7d,
+          modelStylingDemandCount,
           tryonToCartRatePct:
             d.tryonToCartRatePct !== undefined || d.tryOnToCartRatePct !== undefined
               ? asNumber(d.tryonToCartRatePct ?? d.tryOnToCartRatePct, 0)
@@ -1538,13 +1622,22 @@ export function createLiveToolExecutors(
               ? asNumber(d.tryonVelocityMultiplier, 1)
               : undefined,
           unmetDemandCount: asNumber(d.unmetDemandCount ?? d.unmet_demand_count, 0),
-        });
+          chatbotDemandCount: asNumber(
+            d.chatbotDemandCount ??
+              d.chatbot_demand_count ??
+              d.chatUnmetDemandCount ??
+              d.chat_unmet_demand_count,
+            0,
+          ),
+        };
+        if (scode) tryonBySkuCode.set(scode.toUpperCase(), snapshot);
+        if (sid) tryonBySkuId.set(sid, snapshot);
+        if (pid && !tryonByProductId.has(pid)) tryonByProductId.set(pid, snapshot);
       }
     }
 
     const maskedCallerRationale = maskPii(input.rationale);
 
-    // A product that was never in stock has no inventory row yet: look its code up in the catalogue
     const codesWithoutStock = input.items
       .filter((item) => !item.skuId)
       .map((item) => item.skuCode.trim().toUpperCase())
@@ -1553,7 +1646,11 @@ export function createLiveToolExecutors(
       (codesWithoutStock.length > 0 ? await listCatalogProducts() : []).flatMap((product) =>
         asArray<CatalogRow>(product.variants).flatMap((variant) =>
           asArray<CatalogRow>(variant.skus).map(
-            (sku) => [asString(sku.skuCode).toUpperCase(), toCatalogSku(product, variant, sku)] as const,
+            (sku) =>
+              [
+                asString(sku.skuCode).toUpperCase(),
+                toCatalogSku(product, variant, sku),
+              ] as const,
           ),
         ),
       ),
@@ -1575,7 +1672,11 @@ export function createLiveToolExecutors(
       const stockRow =
         (item.skuId ? stockBySkuId.get(item.skuId) : undefined) ??
         stockBySkuCode.get(upperCode);
-      const tryonSig = tryonBySkuCode.get(upperCode);
+      const tryonSig =
+        tryonBySkuCode.get(upperCode) ??
+        (item.skuId ? tryonBySkuId.get(item.skuId) : undefined) ??
+        (nhapRow?.skuId ? tryonBySkuId.get(nhapRow.skuId) : undefined) ??
+        (nhapRow?.productId ? tryonByProductId.get(nhapRow.productId) : undefined);
 
       return resolveNhapAiV2Line({
         skuId:
@@ -1761,6 +1862,8 @@ export function createLiveToolExecutors(
               leadTimeDays: rec.leadTimeDays,
               strPct: rec.strPct,
               tryonCount7d: rec.tryonCount7d,
+              modelStylingDemandCount: rec.modelStylingDemandCount,
+              tryonDemandCount: rec.tryonDemandCount,
               tryonToCartRatePct: rec.tryonToCartRatePct,
               tryonToOrderRatePct: rec.tryonToOrderRatePct,
               tryonVelocityMultiplier: rec.tryonVelocityMultiplier,
@@ -1858,7 +1961,11 @@ export function createLiveToolExecutors(
       sourceMode: enforced.sourceMode,
     };
 
-    return redactRestrictedFields(output, callerRoles);
+    return redactRestrictedFields(
+      output,
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
   };
 
   const analyzeRefundAndSizing: LiveToolExecutors['analyzeRefundAndSizing'] = async (
@@ -2027,14 +2134,21 @@ export function createLiveToolExecutors(
       sourceMode: rmaRes.ok ? 'live-bff' : 'offline-fallback',
     };
 
-    return redactRestrictedFields(output, callerRoles);
+    return redactRestrictedFields(
+      output,
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
   };
 
   const createClearanceCampaignDraft: LiveToolExecutors['createClearanceCampaignDraft'] = async (
     input,
     callerRoles = [Role.SUPER_ADMIN],
   ) => {
-    const canSeeCost = canRolesReadCostFields(callerRoles);
+    const canSeeCost = canRolesReadCostFields(
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
     const minMarginGuardPct = Math.max(
       0,
       Math.min(80, Number(input.minMarginGuardPct ?? DEFAULT_MIN_MARGIN_GUARD_PCT)),
@@ -2048,24 +2162,12 @@ export function createLiveToolExecutors(
     ]);
     throwIfAuthOrClientError(healthRes);
 
-    const retailPriceBySkuCode = new Map<string, number>();
-    if (productsRes?.ok && productsRes.data) {
-      for (const prod of asArray<Record<string, unknown>>(productsRes.data, ['items', 'products', 'data'])) {
-        const variants = Array.isArray(prod.variants)
-          ? (prod.variants as Array<Record<string, unknown>>)
-          : [];
-        for (const v of variants) {
-          const skus = Array.isArray(v.skus) ? (v.skus as Array<Record<string, unknown>>) : [];
-          for (const s of skus) {
-            const scode = asString(s.skuCode ?? s.sku_code);
-            const price = asNumber(s.salePriceVnd ?? s.basePriceVnd ?? s.priceVnd, 0);
-            if (scode && price > 0) {
-              retailPriceBySkuCode.set(scode.toUpperCase(), price);
-            }
-          }
-        }
-      }
-    }
+    const retailPriceBySkuCode =
+      productsRes?.ok && productsRes.data
+        ? extractRetailPriceBySkuCode(
+            asArray<Record<string, unknown>>(productsRes.data, ['items', 'products', 'data']),
+          )
+        : new Map<string, number>();
 
     const healthRows =
       healthRes.ok && healthRes.data ? parseInventoryHealthResponse(healthRes.data) : [];
@@ -2202,15 +2304,15 @@ export function createLiveToolExecutors(
       sourceMode: bffRes.ok || healthRes.ok ? 'live-bff' : 'offline-fallback',
     };
 
-    return redactRestrictedFields(output, callerRoles);
+    return redactRestrictedFields(
+      output,
+      callerRoles,
+      bffClient.getCurrentCallerPermissions?.(),
+    );
   };
 
   function foldViSearch(text: string): string {
-    return text
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[đĐ]/g, 'd')
-      .toLowerCase()
+    return foldVietnamese(text)
       .replace(/[^a-z0-9\s-]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -2223,19 +2325,23 @@ export function createLiveToolExecutors(
       `${item.tryonGarmentCategory ?? ''} ${item.categorySlug} ${item.slug} ${item.name}`,
     );
     if (
-      hint.includes('overall') ||
-      hint.includes('dam') ||
-      hint.includes('ao dai') ||
-      hint.includes('one piece')
+      hint.includes('none') ||
+      hint.includes('nuoc hoa') ||
+      hint.includes('balo') ||
+      hint.includes('vi da') ||
+      hint.includes('that lung') ||
+      hint.includes('boxer') ||
+      hint.includes('tat') ||
+      hint.includes('non') ||
+      hint.includes('giay') ||
+      hint.includes('dep')
     ) {
+      return 'ACCESSORY';
+    }
+    if (hint.includes('overall') || hint.includes('one piece')) {
       return 'ONE_PIECE';
     }
-    if (
-      hint.includes('lower') ||
-      hint.includes('quan') ||
-      hint.includes('chan vay') ||
-      hint.includes('skirt')
-    ) {
+    if (hint.includes('lower') || hint.includes('quan') || hint.includes('jeans') || hint.includes('short')) {
       return 'BOTTOM';
     }
     if (
@@ -2721,7 +2827,7 @@ export function createLiveToolExecutors(
           authenticated: false,
           orders: [],
           summary:
-            'Quý khách vui lòng đăng nhập tài khoản thành viên TryVibe Atelier để tra cứu đơn hàng cá nhân và trạng thái yêu cầu đổi size RMA.',
+            'Quý khách vui lòng đăng nhập tài khoản thành viên TryVibe Fashion Store để tra cứu đơn hàng cá nhân và trạng thái yêu cầu đổi size RMA.',
           sourceMode: 'unauthenticated',
         };
       }
@@ -2760,31 +2866,14 @@ export function createLiveToolExecutors(
           : []
         : asArray<Record<string, unknown>>(bffRes.data, ['items', 'orders', 'data']);
 
-      const orders = rawList.slice(0, input.limit ?? 5).map((raw) => {
-        const clean = redactStorefrontPayload(raw);
-        const itemsArr = Array.isArray(clean.items) ? clean.items : [];
-        const rmasArr = Array.isArray(clean.rmaRequests)
-          ? (clean.rmaRequests as Array<Record<string, unknown>>)
-          : [];
-        return {
-          orderCode: asString(clean.orderCode ?? clean.code, 'ORD-ATELIER'),
-          status: asString(clean.status, 'PENDING'),
-          paymentStatus: asString(clean.paymentStatus, 'UNPAID'),
-          totalVnd: asNumber(clean.totalVnd ?? clean.grandTotalVnd, 0),
-          itemCount: asNumber(clean.itemCount, itemsArr.length),
-          createdAt: asString(clean.createdAt, new Date().toISOString()),
-          rmaStatus: rmasArr[0] ? asString(rmasArr[0].status) || null : null,
-          rmaCount: rmasArr.length,
-        };
-      });
+      const orders = rawList
+        .slice(0, input.limit ?? 5)
+        .map((raw) => hydrateStorefrontCustomerOrderRow(redactStorefrontPayload(raw)));
 
       const summary =
         orders.length > 0
           ? `Tìm thấy ${orders.length} đơn hàng của quý khách: ${orders
-              .map(
-                (o) =>
-                  `${o.orderCode} (${o.status} · thanh toán ${o.paymentStatus} · ${new Intl.NumberFormat('vi-VN').format(o.totalVnd)}₫${o.rmaStatus ? ` · RMA ${o.rmaStatus}` : ''})`,
-              )
+              .map((o) => formatCustomerOrderSummaryLine(o))
               .join('; ')}.`
           : input.orderCode
             ? `Không tìm thấy đơn hàng mang mã ${input.orderCode} thuộc tài khoản hiện tại.`
@@ -2794,6 +2883,228 @@ export function createLiveToolExecutors(
         authenticated: true,
         orders,
         summary,
+        sourceMode: 'live-bff' as const,
+      });
+    };
+
+  const evaluateCustomerSizeExchange: LiveToolExecutors['evaluateCustomerSizeExchange'] =
+    async (rawInput, caller) => {
+      if (!caller.bearerToken) {
+        return {
+          authenticated: false,
+          ok: false,
+          statusCode: 401,
+          evaluation: null,
+          errorCode: ErrorCode.UNAUTHORIZED,
+          errorMessage: 'Quý khách cần đăng nhập để tra cứu tự động đơn hàng và tồn kho đổi size.',
+          sourceMode: 'unauthenticated',
+        };
+      }
+
+      const parsedInput = EvaluateSizeExchangeRequestSchema.safeParse(rawInput);
+      const sanitizedPayload: EvaluateSizeExchangeRequest = parsedInput.success
+        ? parsedInput.data
+        : {};
+
+      const bffRes = await bffClient.postStorefrontJson<unknown>(
+        '/bff/v1/storefront/chat/evaluate-size-exchange',
+        sanitizedPayload,
+        { 'x-portal-scope': 'STOREFRONT' },
+        6_000,
+      );
+
+      if (!bffRes.ok) {
+        if (bffRes.status === 401) {
+          return {
+            authenticated: false,
+            ok: false,
+            statusCode: 401,
+            evaluation: null,
+            errorCode: bffRes.errorCode ?? ErrorCode.UNAUTHORIZED,
+            errorMessage:
+              bffRes.errorMessage ??
+              'Phiên đăng nhập chưa hợp lệ hoặc đã hết hạn. Quý khách vui lòng đăng nhập lại để kiểm tra đổi size.',
+            sourceMode: 'unauthenticated',
+          };
+        }
+        if (bffRes.status === 403 || bffRes.status === 404) {
+          return {
+            authenticated: true,
+            ok: false,
+            statusCode: bffRes.status,
+            evaluation: null,
+            errorCode: bffRes.errorCode ?? ErrorCode.NOT_FOUND,
+            errorMessage: bffRes.errorMessage,
+            sourceMode: 'live-bff',
+          };
+        }
+        return {
+          authenticated: true,
+          ok: false,
+          statusCode: bffRes.status || 503,
+          evaluation: null,
+          errorCode: bffRes.errorCode ?? ErrorCode.DEPENDENCY_UNAVAILABLE,
+          errorMessage: bffRes.errorMessage,
+          sourceMode: 'offline-fallback',
+        };
+      }
+
+      const cleanData = redactStorefrontPayload(bffRes.data);
+      const validated = EvaluateSizeExchangeResponseSchema.safeParse(cleanData);
+      if (!validated.success) {
+        return {
+          authenticated: true,
+          ok: false,
+          statusCode: 502,
+          evaluation: null,
+          errorCode: ErrorCode.INTERNAL_ERROR,
+          errorMessage: 'Dữ liệu đánh giá đổi size từ hệ thống không đúng định dạng chuẩn.',
+          sourceMode: 'offline-fallback',
+        };
+      }
+
+      return redactStorefrontPayload({
+        authenticated: true,
+        ok: true,
+        statusCode: 200,
+        evaluation: validated.data,
+        sourceMode: 'live-bff' as const,
+      });
+    };
+
+  const reconcileOrderPaymentStatus: LiveToolExecutors['reconcileOrderPaymentStatus'] =
+    async (rawInput, caller) => {
+      const parsed = ReconcileOrderPaymentInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          blocked: false,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Mã đơn hàng không hợp lệ để đối soát thanh toán.',
+          reconciliation: null,
+          summary: 'Vui lòng cung cấp mã đơn hàng hợp lệ (ví dụ ORD-2026-000001) để đối soát.',
+          sourceMode: 'offline-fallback',
+        };
+      }
+
+      const normalizedOrderCode = parsed.data.orderCode.trim().toUpperCase();
+      const isGuestCaller = !caller.bearerToken;
+
+      // Defense-in-Depth Guest Scope Lock: NEVER invoke BFF on missing or mismatched verifiedOrderCode!
+      if (isGuestCaller) {
+        const guestToken = caller.guestOrderToken?.trim() ?? '';
+        const verifiedCode = caller.verifiedOrderCode?.trim().toUpperCase() ?? '';
+        if (!guestToken || !verifiedCode) {
+          return {
+            ok: false,
+            blocked: true,
+            code: 'GUEST_ORDER_VERIFICATION_REQUIRED',
+            message:
+              'Vui lòng xác thực mã OTP 6 số gửi tới email đơn hàng ngay trong khung chat để đối soát trạng thái thanh toán.',
+            reconciliation: null,
+            summary:
+              'Quý khách không cần đăng ký tài khoản — chỉ cần xác thực mã OTP 6 số cho đơn hàng ngay trong khung chat để đối soát thanh toán.',
+            sourceMode: 'unauthenticated',
+          };
+        }
+        if (normalizedOrderCode !== verifiedCode) {
+          return {
+            ok: false,
+            blocked: true,
+            code: 'GUEST_ORDER_SCOPE_MISMATCH',
+            message: 'Phiên khách vãng lai chỉ được đối soát đúng mã đơn đã xác thực OTP.',
+            reconciliation: null,
+            summary: 'Phiên khách vãng lai chỉ được đối soát đúng mã đơn đã xác thực OTP.',
+            sourceMode: 'scope-blocked',
+          };
+        }
+      }
+
+      const extraHeaders: Record<string, string> = {
+        'x-portal-scope': 'STOREFRONT',
+      };
+      if (isGuestCaller) {
+        if (caller.guestOrderToken) {
+          extraHeaders[HTTP_HEADERS.GUEST_ORDER_TOKEN] = caller.guestOrderToken.trim();
+        }
+        if (caller.guestSessionId) {
+          extraHeaders[HTTP_HEADERS.GUEST_SESSION_ID] = caller.guestSessionId.trim();
+        }
+        if (caller.verifiedOrderCode) {
+          extraHeaders[HTTP_HEADERS.VERIFIED_ORDER_CODE] =
+            caller.verifiedOrderCode.trim().toUpperCase();
+        }
+      }
+
+      const bffRes = await bffClient.getStorefrontJson<OrderPaymentReconciliation>(
+        `/bff/v1/storefront/chat/orders/${encodeURIComponent(normalizedOrderCode)}/reconcile`,
+        extraHeaders,
+        5_000,
+      );
+
+      if (!bffRes.ok || !bffRes.data) {
+        if (bffRes.errorCode === 'GUEST_ORDER_SCOPE_MISMATCH') {
+          return {
+            ok: false,
+            blocked: true,
+            code: 'GUEST_ORDER_SCOPE_MISMATCH',
+            message: 'Phiên khách vãng lai chỉ được đối soát đúng mã đơn đã xác thực OTP.',
+            reconciliation: null,
+            summary: 'Phiên khách vãng lai chỉ được đối soát đúng mã đơn đã xác thực OTP.',
+            sourceMode: 'scope-blocked',
+          };
+        }
+        if (bffRes.status === 401 || bffRes.status === 403) {
+          return {
+            ok: false,
+            blocked: true,
+            code: bffRes.errorCode ?? ErrorCode.FORBIDDEN,
+            message:
+              bffRes.errorMessage ??
+              'Phiên xác thực đơn hàng đã hết hạn hoặc không khớp chủ sở hữu.',
+            reconciliation: null,
+            summary:
+              'Phiên xác thực đơn hàng đã hết hạn hoặc không hợp lệ. Quý khách vui lòng xác thực lại OTP hoặc đăng nhập để tiếp tục.',
+            sourceMode: 'unauthenticated',
+          };
+        }
+        return {
+          ok: false,
+          blocked: false,
+          code: bffRes.errorCode ?? ErrorCode.DEPENDENCY_UNAVAILABLE,
+          message:
+            bffRes.errorMessage ??
+            'Hệ thống đối soát thanh toán đang tạm bận.',
+          reconciliation: null,
+          summary: `Hiện chưa thể kết nối đối soát trực tuyến cho đơn ${normalizedOrderCode}. Quý khách có thể tải biên lai chuyển khoản lên khung chat để chuyên viên CSKH kiểm tra ngay.`,
+          sourceMode: 'offline-fallback',
+        };
+      }
+
+      const clean = redactStorefrontPayload(bffRes.data);
+      const summaryParts = [
+        `Kết quả đối soát đơn **${clean.orderCode}**: trạng thái đơn **${clean.orderStatus}**, thanh toán **${clean.paymentStatus}**${clean.paymentMethod ? ` (${clean.paymentMethod})` : ''}.`,
+        `Số tiền cần thanh toán: ${formatVnd(clean.expectedAmountVnd)} · Đã ghi nhận: ${formatVnd(clean.paidAmountVnd)}${clean.discrepancyVnd !== 0 ? ` (chênh lệch ${formatVnd(clean.discrepancyVnd)})` : ''}.`,
+      ];
+      if (clean.isLatePaymentNeedsRefund) {
+        summaryParts.push(
+          'Hệ thống ghi nhận thanh toán trễ sau khi đơn đã hủy — cần CSKH & Kế toán hỗ trợ hoàn tiền.',
+        );
+      }
+      if (clean.rmaSummary && clean.rmaSummary.count > 0) {
+        summaryParts.push(
+          `RMA hiện có ${clean.rmaSummary.count} yêu cầu (trạng thái mới nhất: ${clean.rmaSummary.latestStatus ?? 'N/A'}).`,
+        );
+      }
+      if (clean.recommendedAction) {
+        summaryParts.push(`Khuyến nghị: ${clean.recommendedAction}`);
+      }
+
+      return redactStorefrontPayload({
+        ok: true,
+        blocked: false,
+        reconciliation: clean,
+        summary: summaryParts.join(' '),
         sourceMode: 'live-bff' as const,
       });
     };
@@ -2809,6 +3120,7 @@ export function createLiveToolExecutors(
       let sourceMode: 'live-ai-tryon' | 'offline-fallback' = 'offline-fallback';
       let generatedAt = nowIso;
       let signals: TryOnDemandSignalItem[] = [];
+      const modelStylingCountBySku = new Map<string, number>();
 
       try {
         const targetUrl = `${config.aiTryonServiceUrl}/v1/tryon/demand-signals?limit=${encodeURIComponent(String(limit))}`;
@@ -2833,6 +3145,25 @@ export function createLiveToolExecutors(
             typeof (json as Record<string, unknown>).data === 'object'
               ? (json as Record<string, unknown>).data
               : json;
+          if (
+            candidate &&
+            typeof candidate === 'object' &&
+            Array.isArray((candidate as Record<string, unknown>).signals)
+          ) {
+            for (const rawSig of (candidate as Record<string, unknown>).signals as Array<
+              Record<string, unknown>
+            >) {
+              if (!rawSig || typeof rawSig !== 'object') continue;
+              const sc = asString(rawSig.skuCode ?? rawSig.sku_code);
+              const msc = asNumber(
+                rawSig.modelStylingDemandCount ?? rawSig.model_styling_demand_count,
+                0,
+              );
+              if (sc && msc > 0) {
+                modelStylingCountBySku.set(sc.toUpperCase(), msc);
+              }
+            }
+          }
           const validated = TryOnDemandSignalsResponseSchema.safeParse(candidate);
           if (validated.success) {
             sourceMode = 'live-ai-tryon';
@@ -2861,16 +3192,16 @@ export function createLiveToolExecutors(
           },
           {
             spuId: '50863e07-0006-47a0-8bc9-4f076498f5c3',
-            title: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-            skuCode: 'AT-DAMDT-DO-S',
-            colorName: 'Đỏ Rượu Vang',
-            size: 'S',
+            title: 'Áo Polo Nam Dệt Kim Bông Ai Cập',
+            skuCode: 'AT-AOPODE-C1-M',
+            colorName: 'Xanh Navy',
+            size: 'M',
             tryonCount: 29,
             stockQty: 4,
             demandRatio: 7.25,
             recommendedQty: 20,
             priority: 'HIGH',
-            draftCode: 'NHAP_AI-DAMDT-S',
+            draftCode: 'NHAP_AI-AOPODE-M',
           },
         ];
       }
@@ -2895,6 +3226,13 @@ export function createLiveToolExecutors(
         const normalizedDraftCode = sig.draftCode.startsWith('NHAP_AI')
           ? sig.draftCode
           : `NHAP_AI-${sig.skuCode}`;
+        const modelStylingDemandCount =
+          modelStylingCountBySku.get(sig.skuCode.trim().toUpperCase()) ?? 0;
+        const tryonDemandCount = sig.tryonCount + modelStylingDemandCount;
+        const modelStylingNote =
+          modelStylingDemandCount > 0
+            ? ` (Nhu cầu cao từ Phối đồ trên Người mẫu & Thử đồ AI: ${modelStylingDemandCount} lượt phối đồ mẫu)`
+            : '';
         const noteSuffix = parsedInput.operatorNote
           ? ` · Ghi chú: ${maskPii(parsedInput.operatorNote)}`
           : '';
@@ -2906,11 +3244,13 @@ export function createLiveToolExecutors(
           colorName: sig.colorName,
           size: sig.size,
           tryonCount: sig.tryonCount,
+          modelStylingDemandCount,
+          tryonDemandCount,
           stockQty: sig.stockQty,
           demandRatio: sig.demandRatio,
           recommendedQty: sig.recommendedQty,
           priority: sig.priority,
-          rationale: `${sig.title} (${sig.colorName} · Size ${sig.size}) ghi nhận ${sig.tryonCount} lượt thử đồ AI nhưng tồn kho chỉ còn ${sig.stockQty} sản phẩm (tỷ lệ cầu/tồn ${sig.demandRatio}x). Đề xuất nhập bổ sung ${sig.recommendedQty} chiếc dưới trạng thái NHAP_AI chờ duyệt${noteSuffix}.`,
+          rationale: `${sig.title} (${sig.colorName} · Size ${sig.size}) ghi nhận ${sig.tryonCount} lượt thử đồ AI${modelStylingNote} nhưng tồn kho chỉ còn ${sig.stockQty} sản phẩm (tỷ lệ cầu/tồn ${sig.demandRatio}x). Đề xuất nhập bổ sung ${sig.recommendedQty} chiếc dưới trạng thái NHAP_AI chờ duyệt${noteSuffix}.`,
         };
       });
 
@@ -2956,213 +3296,6 @@ export function createLiveToolExecutors(
       return enforced;
     };
 
-  const getPartnerReadOnlySummary: LiveToolExecutors['getPartnerReadOnlySummary'] =
-    async (input) => {
-      const supplierId = input.supplierId.trim();
-      const topic = input.topic;
-
-      const sanitizePartnerRows = (raw: unknown): Record<string, unknown>[] => {
-        const rows = asArray<Record<string, unknown>>(raw, [
-          'items',
-          'purchaseOrders',
-          'rfqs',
-          'asns',
-          'goodsReceipts',
-          'payables',
-          'statements',
-          'signals',
-          'data',
-        ]);
-        return rows
-          .filter((row) => {
-            const st = String(
-              row.status ?? row.poStatus ?? row.draftStatus ?? '',
-            )
-              .trim()
-              .toUpperCase();
-            if (st === 'NHAP_AI') return false;
-            const sid = asString(row.supplierId ?? row.supplier_id);
-            if (sid && sid !== supplierId) return false;
-            return true;
-          })
-          .map((row) => redactRestrictedFields(row, [Role.SUPPLIER]));
-      };
-
-      const fetchReadOnlyPartnerPath = async (
-        path: string,
-      ): Promise<{ ok: boolean; data: unknown }> => {
-        if (!path.startsWith('/api/v1/partner/')) {
-          throw new BffHttpError(
-            403,
-            ErrorCode.FORBIDDEN,
-            'Partner Copilot strictly permits read-only /api/v1/partner/* endpoints.',
-          );
-        }
-        const res = await bffClient.getJson<unknown>(path);
-        throwIfAuthOrClientError(res);
-        return { ok: res.ok, data: res.data };
-      };
-
-      let sourceMode: 'live-bff' | 'offline-fallback' = 'offline-fallback';
-      const data: Record<string, unknown> = { supplierId, topic };
-      const lines: string[] = [];
-
-      if (topic === 'PO') {
-        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/purchase-orders');
-        if (res.ok) {
-          sourceMode = 'live-bff';
-          const items = sanitizePartnerRows(res.data);
-          data.purchaseOrders = items.slice(0, 10);
-          data.total = items.length;
-          lines.push(
-            items.length > 0
-              ? `Nhà cung cấp (${supplierId}) hiện có **${items.length} đơn đặt hàng (PO)** đã được TryVibe duyệt gửi: ${items
-                  .slice(0, 4)
-                  .map(
-                    (po) =>
-                      `${asString(po.poNumber ?? po.po_number ?? po.id, 'PO')} (${asString(po.status, 'SENT')})`,
-                  )
-                  .join('; ')}.`
-              : `Hiện chưa có đơn đặt hàng (PO) đã phát hành nào cho nhà cung cấp ${supplierId}.`,
-          );
-        }
-      } else if (topic === 'RFQ') {
-        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/rfqs');
-        if (res.ok) {
-          sourceMode = 'live-bff';
-          const items = sanitizePartnerRows(res.data);
-          data.rfqs = items.slice(0, 10);
-          data.total = items.length;
-          lines.push(
-            items.length > 0
-              ? `Hiện có **${items.length} yêu cầu báo giá (RFQ)** được mời tham gia: ${items
-                  .slice(0, 4)
-                  .map(
-                    (r) =>
-                      `${asString(r.rfqCode ?? r.code ?? r.id, 'RFQ')} (${asString(r.status, 'OPEN')})`,
-                  )
-                  .join('; ')}.`
-              : `Hiện chưa có yêu cầu báo giá (RFQ) nào đang mở cho nhà cung cấp ${supplierId}.`,
-          );
-        }
-      } else if (topic === 'ASN') {
-        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/asns');
-        if (res.ok) {
-          sourceMode = 'live-bff';
-          const items = sanitizePartnerRows(res.data);
-          data.asns = items.slice(0, 10);
-          data.total = items.length;
-          lines.push(
-            items.length > 0
-              ? `Hiện có **${items.length} phiếu báo giao hàng (ASN)**: ${items
-                  .slice(0, 4)
-                  .map(
-                    (a) =>
-                      `${asString(a.asnCode ?? a.code ?? a.id, 'ASN')} (${asString(a.status, 'DRAFT')})`,
-                  )
-                  .join('; ')}.`
-              : `Chưa có phiếu báo giao hàng (ASN) nào được ghi nhận cho nhà cung cấp ${supplierId}.`,
-          );
-        }
-      } else if (topic === 'GRN') {
-        const res = await fetchReadOnlyPartnerPath('/api/v1/partner/goods-receipts');
-        if (res.ok) {
-          sourceMode = 'live-bff';
-          const items = sanitizePartnerRows(res.data);
-          data.goodsReceipts = items.slice(0, 10);
-          data.total = items.length;
-          lines.push(
-            items.length > 0
-              ? `Có **${items.length} biên bản nhập kho & QC (GRN)** cho nhà cung cấp ${supplierId}: ${items
-                  .slice(0, 4)
-                  .map(
-                    (g) =>
-                      `${asString(g.grnCode ?? g.code ?? g.id, 'GRN')} (${asString(g.status, 'COMPLETED')})`,
-                  )
-                  .join('; ')}.`
-              : `Chưa có biên bản nhập kho (GRN) nào hoàn tất cho nhà cung cấp ${supplierId}.`,
-          );
-        }
-      } else if (topic === 'PAYABLES') {
-        const [payRes, stmtRes] = await Promise.all([
-          fetchReadOnlyPartnerPath('/api/v1/partner/payables'),
-          fetchReadOnlyPartnerPath('/api/v1/partner/statements'),
-        ]);
-        if (payRes.ok || stmtRes.ok) {
-          sourceMode = 'live-bff';
-          const payables = payRes.ok ? sanitizePartnerRows(payRes.data) : [];
-          const statements = stmtRes.ok ? sanitizePartnerRows(stmtRes.data) : [];
-          data.payables = payables.slice(0, 10);
-          data.statements = statements.slice(0, 10);
-          lines.push(
-            `Công nợ & đối soát của nhà cung cấp (${supplierId}): **${payables.length} lịch thanh toán công nợ** và **${statements.length} bảng đối soát định kỳ**.`,
-          );
-        }
-      } else if (topic === 'SLA') {
-        const [slaRes, demandRes] = await Promise.all([
-          fetchReadOnlyPartnerPath('/api/v1/partner/sla-scorecard'),
-          fetchReadOnlyPartnerPath('/api/v1/partner/seasonal-demand-signals'),
-        ]);
-        if (slaRes.ok || demandRes.ok) {
-          sourceMode = 'live-bff';
-          if (slaRes.ok && slaRes.data) {
-            data.slaScorecard = redactRestrictedFields(slaRes.data, [Role.SUPPLIER]);
-          }
-          if (demandRes.ok) {
-            data.seasonalSignals = sanitizePartnerRows(demandRes.data).slice(0, 6);
-          }
-          lines.push(
-            `Điểm SLA & tín hiệu nhu cầu mùa vụ của nhà cung cấp (${supplierId}) đã được tổng hợp chỉ đọc theo phạm vi hợp đồng của quý đối tác.`,
-          );
-        }
-      } else {
-        const [ovRes, slaRes] = await Promise.all([
-          fetchReadOnlyPartnerPath('/api/v1/partner/overview'),
-          fetchReadOnlyPartnerPath('/api/v1/partner/sla-scorecard'),
-        ]);
-        if (ovRes.ok || slaRes.ok) {
-          sourceMode = 'live-bff';
-          if (ovRes.ok && ovRes.data) {
-            data.overview = redactRestrictedFields(ovRes.data, [Role.SUPPLIER]);
-          }
-          if (slaRes.ok && slaRes.data) {
-            data.slaScorecard = redactRestrictedFields(slaRes.data, [Role.SUPPLIER]);
-          }
-          const ovRec =
-            ovRes.ok && ovRes.data && typeof ovRes.data === 'object'
-              ? (ovRes.data as Record<string, unknown>)
-              : null;
-          const b2b =
-            ovRec?.b2bSummary && typeof ovRec.b2bSummary === 'object'
-              ? (ovRec.b2bSummary as Record<string, unknown>)
-              : null;
-          if (b2b) {
-            lines.push(
-              `Tổng quan Cổng Đối tác (${supplierId}): **${asNumber(b2b.purchaseOrdersAwaitingConfirmation, 0)} PO chờ xác nhận**, **${asNumber(b2b.scheduledGrnDeliveries, 0)} lịch giao GRN**, **${asNumber(b2b.submissionsTotal, 0)} mẫu đề xuất**, tỷ lệ giao hàng đúng hạn SLA đạt **${asNumber(b2b.onTimeFulfillmentSlaPct, 98)}%**.`,
-            );
-          } else {
-            lines.push(
-              `Đã tải dữ liệu tổng quan B2B chỉ đọc cho nhà cung cấp ${supplierId}.`,
-            );
-          }
-        }
-      }
-
-      if (lines.length === 0) {
-        lines.push(
-          `Trợ lý Đối tác B2B (${supplierId}) hoạt động ở chế độ chỉ đọc an toàn cho RFQ, PO đã duyệt, ASN, GRN, Công nợ/Đối soát và Điểm SLA. Hiện kết nối dữ liệu BFF đang ở chế độ dự phòng ngoại tuyến.`,
-        );
-      }
-
-      return {
-        supplierId,
-        topic,
-        summary: lines.join('\n'),
-        data: redactRestrictedFields(data, [Role.SUPPLIER]),
-        sourceMode,
-      };
-    };
-
   return {
     validateGarmentImage,
     getTryOnDemandAnalytics,
@@ -3178,7 +3311,9 @@ export function createLiveToolExecutors(
     searchInStockOutfits,
     getOutfitCompatibilityAdvice,
     getCustomerOrdersAndRmaStatus,
-    getPartnerReadOnlySummary,
+    evaluateCustomerSizeExchange,
+    reconcileOrderPaymentStatus,
+    adminBiHitl,
   };
 }
 
@@ -3390,6 +3525,203 @@ export function registerAtelierMcpTools(
   );
 
   // --------------------------------------------------------------------------
+  // 8 New Admin Copilot BI Read-Only & 100% HITL Propose-Only Tools
+  // --------------------------------------------------------------------------
+  const adminBiHitl =
+    executors.adminBiHitl ?? new AdminBiHitlService(bffClient, ragService);
+
+  const topSellingSchema = McpToolSchemas[McpToolName.ADMIN_GET_TOP_SELLING_PRODUCTS];
+  toolRegistry.register(
+    {
+      name: topSellingSchema.name,
+      description: topSellingSchema.description,
+      classification: topSellingSchema.mode,
+      scope: topSellingSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: topSellingSchema.requiredPermissions,
+      inputSchema: AdminGetTopSellingProductsInputSchema,
+      outputSchema: AdminGetTopSellingProductsOutputSchema,
+      handler: async (input, ctx) =>
+        adminBiHitl.executeAdminGetTopSellingProducts(input, {
+          bearerToken: ctx.jwtToken ?? '',
+          userId: ctx.userId,
+          roles: ctx.roles as readonly Role[],
+          correlationId: ctx.correlationId,
+        }),
+    },
+    { override: true },
+  );
+
+  const revPnlSchema = McpToolSchemas[McpToolName.ADMIN_GET_REVENUE_PNL_CHART];
+  toolRegistry.register(
+    {
+      name: revPnlSchema.name,
+      description: revPnlSchema.description,
+      classification: revPnlSchema.mode,
+      scope: revPnlSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: revPnlSchema.requiredPermissions,
+      inputSchema: AdminGetRevenuePnlChartInputSchema,
+      outputSchema: AdminGetRevenuePnlChartOutputSchema,
+      handler: async (input, ctx) =>
+        adminBiHitl.executeAdminGetRevenuePnlChart(input, {
+          bearerToken: ctx.jwtToken ?? '',
+          userId: ctx.userId,
+          roles: ctx.roles as readonly Role[],
+          correlationId: ctx.correlationId,
+        }),
+    },
+    { override: true },
+  );
+
+  const bottlenecksSchema =
+    McpToolSchemas[McpToolName.ADMIN_GET_OPERATIONAL_BOTTLENECKS_DIGEST];
+  toolRegistry.register(
+    {
+      name: bottlenecksSchema.name,
+      description: bottlenecksSchema.description,
+      classification: bottlenecksSchema.mode,
+      scope: bottlenecksSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: bottlenecksSchema.requiredPermissions,
+      inputSchema: AdminGetOperationalBottlenecksInputSchema,
+      outputSchema: AdminGetOperationalBottlenecksOutputSchema,
+      handler: async (input, ctx) =>
+        adminBiHitl.executeAdminGetOperationalBottlenecks(input, {
+          bearerToken: ctx.jwtToken ?? '',
+          userId: ctx.userId,
+          roles: ctx.roles as readonly Role[],
+          correlationId: ctx.correlationId,
+        }),
+    },
+    { override: true },
+  );
+
+  const proposeRestockSchema = McpToolSchemas[McpToolName.ADMIN_PROPOSE_RESTOCK_PO];
+  toolRegistry.register(
+    {
+      name: proposeRestockSchema.name,
+      description: proposeRestockSchema.description,
+      classification: proposeRestockSchema.mode,
+      scope: proposeRestockSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: proposeRestockSchema.requiredPermissions,
+      inputSchema: AdminProposeRestockPoInputSchema,
+      outputSchema: AdminAiProposalToolOutputSchema,
+      handler: async (input, ctx) =>
+        (
+          await adminBiHitl.executeAdminProposeRestockPo(input, {
+            bearerToken: ctx.jwtToken ?? '',
+            userId: ctx.userId,
+            roles: ctx.roles as readonly Role[],
+            correlationId: ctx.correlationId,
+          })
+        ).proposal,
+    },
+    { override: true },
+  );
+
+  const proposeTransferSchema =
+    McpToolSchemas[McpToolName.ADMIN_PROPOSE_STOCK_TRANSFER];
+  toolRegistry.register(
+    {
+      name: proposeTransferSchema.name,
+      description: proposeTransferSchema.description,
+      classification: proposeTransferSchema.mode,
+      scope: proposeTransferSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: proposeTransferSchema.requiredPermissions,
+      inputSchema: AdminProposeStockTransferInputSchema,
+      outputSchema: AdminAiProposalToolOutputSchema,
+      handler: async (input, ctx) =>
+        (
+          await adminBiHitl.executeAdminProposeStockTransfer(input, {
+            bearerToken: ctx.jwtToken ?? '',
+            userId: ctx.userId,
+            roles: ctx.roles as readonly Role[],
+            correlationId: ctx.correlationId,
+          })
+        ).proposal,
+    },
+    { override: true },
+  );
+
+  const proposePromoSchema =
+    McpToolSchemas[McpToolName.ADMIN_PROPOSE_PROMOTION_OR_CLEARANCE];
+  toolRegistry.register(
+    {
+      name: proposePromoSchema.name,
+      description: proposePromoSchema.description,
+      classification: proposePromoSchema.mode,
+      scope: proposePromoSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: proposePromoSchema.requiredPermissions,
+      inputSchema: AdminProposePromotionOrClearanceInputSchema,
+      outputSchema: AdminAiProposalToolOutputSchema,
+      handler: async (input, ctx) =>
+        (
+          await adminBiHitl.executeAdminProposePromotionOrClearance(input, {
+            bearerToken: ctx.jwtToken ?? '',
+            userId: ctx.userId,
+            roles: ctx.roles as readonly Role[],
+            correlationId: ctx.correlationId,
+          })
+        ).proposal,
+    },
+    { override: true },
+  );
+
+  const proposeRmaSchema =
+    McpToolSchemas[McpToolName.ADMIN_PROPOSE_RMA_OR_REFUND_RESOLUTION];
+  toolRegistry.register(
+    {
+      name: proposeRmaSchema.name,
+      description: proposeRmaSchema.description,
+      classification: proposeRmaSchema.mode,
+      scope: proposeRmaSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: proposeRmaSchema.requiredPermissions,
+      inputSchema: AdminProposeRmaOrRefundInputSchema,
+      outputSchema: AdminAiProposalToolOutputSchema,
+      handler: async (input, ctx) =>
+        (
+          await adminBiHitl.executeAdminProposeRmaOrRefundResolution(input, {
+            bearerToken: ctx.jwtToken ?? '',
+            userId: ctx.userId,
+            roles: ctx.roles as readonly Role[],
+            correlationId: ctx.correlationId,
+          })
+        ).proposal,
+    },
+    { override: true },
+  );
+
+  const proposeCatalogRagSchema =
+    McpToolSchemas[McpToolName.ADMIN_PROPOSE_CATALOG_OR_RAG_GOVERNANCE];
+  toolRegistry.register(
+    {
+      name: proposeCatalogRagSchema.name,
+      description: proposeCatalogRagSchema.description,
+      classification: proposeCatalogRagSchema.mode,
+      scope: proposeCatalogRagSchema.audience,
+      allowedRoles: [...ADMIN_PORTAL_ROLES],
+      requiredPermissions: proposeCatalogRagSchema.requiredPermissions,
+      inputSchema: AdminProposeCatalogOrRagInputSchema,
+      outputSchema: AdminAiProposalToolOutputSchema,
+      handler: async (input, ctx) =>
+        (
+          await adminBiHitl.executeAdminProposeCatalogOrRagGovernance(input, {
+            bearerToken: ctx.jwtToken ?? '',
+            userId: ctx.userId,
+            roles: ctx.roles as readonly Role[],
+            correlationId: ctx.correlationId,
+          })
+        ).proposal,
+    },
+    { override: true },
+  );
+
+  // --------------------------------------------------------------------------
   // Customer Read-Only Tools (Phase 0 + Phase 3 Tier-0 + Live BFF Storefront)
   // --------------------------------------------------------------------------
   const catalogSchema = McpToolSchemas[McpToolName.SEARCH_CATALOG_AND_SIZE_GUIDE];
@@ -3529,6 +3861,92 @@ export function registerAtelierMcpTools(
     { override: true },
   );
 
+  // Customer Read-Only Post-Delivery Size Exchange Evaluation (strictly via BFF JWT Pass-Through)
+  const evaluateSizeExchangeSchema =
+    McpToolSchemas[McpToolName.EVALUATE_CUSTOMER_SIZE_EXCHANGE];
+  toolRegistry.register(
+    {
+      name: evaluateSizeExchangeSchema.name,
+      description: evaluateSizeExchangeSchema.description,
+      classification: evaluateSizeExchangeSchema.mode,
+      scope: evaluateSizeExchangeSchema.audience,
+      allowedRoles: [Role.CUSTOMER, ...ADMIN_PORTAL_ROLES],
+      requiredPermissions: evaluateSizeExchangeSchema.requiredPermissions,
+      inputSchema: EvaluateSizeExchangeRequestSchema,
+      outputSchema: EvaluateSizeExchangeResponseSchema,
+      handler: async (input, ctx) => {
+        const res = await executors.evaluateCustomerSizeExchange(input, {
+          userId: ctx.userId,
+          bearerToken: ctx.jwtToken ?? '',
+          roles: ctx.roles as readonly Role[],
+        });
+        if (res.ok && res.evaluation) {
+          return res.evaluation;
+        }
+        return {
+          resolutionStatus: SizeExchangeResolutionStatus.NO_DELIVERED_ORDERS,
+          card: {
+            type: 'SIZE_EXCHANGE_CARD' as const,
+            resolutionStatus: SizeExchangeResolutionStatus.NO_DELIVERED_ORDERS,
+            availableQty: 0,
+            sameColorInStock: false,
+            isFreeSize: false,
+            boundaryReached: false,
+            boundaryDirection: null,
+            remainingReturnDays: null,
+            daysSinceDelivery: null,
+            exchangeWindowDays: 7,
+            remainingExchangeableQty: 0,
+            priceDifferenceVnd: 0,
+            fitDirection: input.fitDirection ?? null,
+            selectableItems: [],
+            alternativeSizesInStock: [],
+            alternativeColorsInStock: [],
+            policySummaryVi:
+              res.errorMessage ??
+              'Hiện chưa tìm thấy đơn hàng đã giao đủ điều kiện đổi size.',
+          },
+          reasonCode: res.errorCode ?? 'NO_DELIVERED_ORDERS',
+          summaryVi:
+            res.errorMessage ??
+            'Hiện chưa tìm thấy đơn hàng đã giao đủ điều kiện đổi size.',
+        };
+      },
+    },
+    { override: true },
+  );
+
+  // Customer Read-Only Order & Payment Reconciliation (supports auth CUSTOMER + OTP-verified Guest)
+  toolRegistry.register(
+    {
+      name: RECONCILE_ORDER_PAYMENT_TOOL_NAME,
+      description:
+        'Read-only reconciliation of order status, SePay/VietQR payment status, paid vs expected VND amount, and RMA summary for the authenticated customer or OTP-verified guest order code.',
+      classification: 'READ_ONLY',
+      scope: 'CUSTOMER',
+      allowedRoles: [Role.CUSTOMER, ...ADMIN_PORTAL_ROLES],
+      requiredPermissions: [],
+      inputSchema: ReconcileOrderPaymentInputSchema,
+      outputSchema: ReconcileOrderPaymentOutputSchema,
+      handler: async (input, ctx) => {
+        const res = await executors.reconcileOrderPaymentStatus(input, {
+          userId: ctx.userId,
+          bearerToken: ctx.jwtToken ?? '',
+          roles: ctx.roles as readonly Role[],
+        });
+        return {
+          ok: res.ok,
+          blocked: res.blocked,
+          code: res.code,
+          message: res.message,
+          reconciliation: res.reconciliation,
+          summary: res.summary,
+        };
+      },
+    },
+    { override: true },
+  );
+
   void bffClient;
   void ragService;
 
@@ -3610,6 +4028,54 @@ export function registerAtelierMcpTools(
     'ADMIN',
   );
   registerSdkTool(
+    McpToolName.ADMIN_GET_TOP_SELLING_PRODUCTS,
+    topSellingSchema.description,
+    AdminGetTopSellingProductsInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_GET_REVENUE_PNL_CHART,
+    revPnlSchema.description,
+    AdminGetRevenuePnlChartInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_GET_OPERATIONAL_BOTTLENECKS_DIGEST,
+    bottlenecksSchema.description,
+    AdminGetOperationalBottlenecksInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_PROPOSE_RESTOCK_PO,
+    proposeRestockSchema.description,
+    AdminProposeRestockPoInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_PROPOSE_STOCK_TRANSFER,
+    proposeTransferSchema.description,
+    AdminProposeStockTransferInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_PROPOSE_PROMOTION_OR_CLEARANCE,
+    proposePromoSchema.description,
+    AdminProposePromotionOrClearanceInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_PROPOSE_RMA_OR_REFUND_RESOLUTION,
+    proposeRmaSchema.description,
+    AdminProposeRmaOrRefundInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
+    McpToolName.ADMIN_PROPOSE_CATALOG_OR_RAG_GOVERNANCE,
+    proposeCatalogRagSchema.description,
+    AdminProposeCatalogOrRagInputSchema.shape,
+    'ADMIN',
+  );
+  registerSdkTool(
     McpToolName.SEARCH_CATALOG_AND_SIZE_GUIDE,
     catalogSchema.description,
     SearchCatalogAndSizeGuideInputSchema.shape,
@@ -3631,6 +4097,18 @@ export function registerAtelierMcpTools(
     McpToolName.SEARCH_IN_STOCK_OUTFITS,
     McpToolSchemas[McpToolName.SEARCH_IN_STOCK_OUTFITS].description,
     SearchInStockOutfitsInputSchema.shape,
+    'CUSTOMER',
+  );
+  registerSdkTool(
+    RECONCILE_ORDER_PAYMENT_TOOL_NAME,
+    'Read-only reconciliation of order status, payment status, expected vs paid amount, and RMA summary.',
+    ReconcileOrderPaymentInputSchema.shape,
+    'CUSTOMER',
+  );
+  registerSdkTool(
+    McpToolName.EVALUATE_CUSTOMER_SIZE_EXCHANGE,
+    evaluateSizeExchangeSchema.description,
+    EvaluateSizeExchangeRequestSchema.shape,
     'CUSTOMER',
   );
 

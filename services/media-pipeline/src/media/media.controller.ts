@@ -1,4 +1,4 @@
-import * as crypto from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 import {
   Body,
   Controller,
@@ -24,10 +24,17 @@ import type { Request, Response } from 'express';
 import {
   createApiResponse,
   ErrorCode,
+  parseOptionalBoolean,
   type ApiResponse,
   type MediaAssetDto,
 } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import {
+  assertValidInternalSecret,
+  getOrCreateCorrelationId,
+  hasValidInternalSecret,
+  verifyInternalSecretToken,
+  type HeaderBag,
+} from '@atelier/observability';
 import { MediaApiException } from '../common/media-api.exception';
 import {
   isAllowedCorsOrigin,
@@ -89,12 +96,7 @@ export function extractActorContext(
   const mfaHeaderProvided = rawMfa !== null;
   const mfaVerified =
     rawMfa !== null && (rawMfa.toLowerCase() === 'true' || rawMfa === '1');
-  const providedSecret = readSingleHeader(headers, 'x-internal-secret');
-  const hasInternalSecret = Boolean(
-    expectedInternalSecret &&
-      providedSecret &&
-      timingSafeSecretEquals(providedSecret, expectedInternalSecret),
-  );
+  const hasInternalSecret = hasValidInternalSecret(headers, expectedInternalSecret);
 
   const userId = rawUserId && UUID_REGEX.test(rawUserId) ? rawUserId : null;
 
@@ -120,12 +122,6 @@ export function extractActorContext(
     mfaHeaderProvided,
     hasInternalSecret,
   };
-}
-
-function parseForceFlag(raw: string | undefined): boolean {
-  if (!raw) return false;
-  const v = raw.trim().toLowerCase();
-  return v === 'true' || v === '1' || v === 'yes';
 }
 
 function parseOptionalNumber(raw: unknown): number | undefined {
@@ -167,6 +163,7 @@ function inferMimeTypeFromFileName(fileName: string): string {
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.glb')) return 'model/gltf-binary';
   return 'application/octet-stream';
 }
 
@@ -188,20 +185,18 @@ function decodeBase64Upload(rawBase64: string): { buffer: Buffer; dataUriMimeTyp
 }
 
 export function timingSafeSecretEquals(provided: string, expected: string): boolean {
-  const hashA = crypto.createHash('sha256').update(provided, 'utf8').digest();
-  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  return crypto.timingSafeEqual(hashA, hashB);
+  return verifyInternalSecretToken(provided, expected);
 }
 
 export function assertTimingSafeInternalSecret(headers: HeaderBag, expected: string): void {
-  const provided = readSingleHeader(headers, 'x-internal-secret');
-  if (!provided || !expected || !timingSafeSecretEquals(provided, expected)) {
-    throw new MediaApiException(
-      HttpStatus.FORBIDDEN,
-      ErrorCode.FORBIDDEN,
-      'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret). / Invalid or missing x-internal-secret header.',
-    );
-  }
+  assertValidInternalSecret(headers, expected, {
+    createError: () =>
+      new MediaApiException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-service-secret / x-internal-secret). / Invalid or missing internal service secret header.',
+      ),
+  });
 }
 
 @Controller('v1/media')
@@ -370,7 +365,8 @@ export class MediaController {
     @Req() req: Request,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ValidateGarmentServiceResult>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
 
     const multipartFile =
       Array.isArray(files) && files.length > 0
@@ -479,7 +475,12 @@ export class MediaController {
       );
     }
 
-    const stored = await this.mediaService.getPublicObject(bucket, objectKey);
+    const rangeHeader = readSingleHeader(headers, 'range') ?? undefined;
+    const opened = await this.mediaService.openPublicObjectStream(
+      bucket,
+      objectKey,
+      rangeHeader,
+    );
 
     const origin = readSingleHeader(headers, 'origin');
     if (origin && isAllowedCorsOrigin(origin, this.config.corsAllowedOrigins)) {
@@ -491,16 +492,49 @@ export class MediaController {
     }
 
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Accept-Ranges, Content-Range, Content-Length, ETag',
+    );
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', stored.contentType);
-    res.setHeader('Content-Length', String(stored.buffer.length));
+    res.setHeader('Content-Type', opened.contentType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    if (stored.etag) {
-      res.setHeader('ETag', stored.etag);
+    if (opened.etag) {
+      res.setHeader('ETag', opened.etag);
     }
 
-    res.status(HttpStatus.OK).send(stored.buffer);
+    if (opened.kind === 'unsatisfiable') {
+      res.setHeader('Content-Range', `bytes */${opened.totalLength}`);
+      res.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE).end();
+      return;
+    }
+
+    res.setHeader('Content-Length', String(opened.contentLength));
+    if (opened.kind === 'partial') {
+      res.setHeader('Content-Range', opened.contentRange);
+      res.status(HttpStatus.PARTIAL_CONTENT);
+    } else {
+      res.status(HttpStatus.OK);
+    }
+
+    res.on('close', () => {
+      if (!opened.stream.destroyed) {
+        opened.stream.destroy();
+      }
+    });
+
+    try {
+      await pipeline(opened.stream, res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(HttpStatus.INTERNAL_SERVER_ERROR).end();
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
   }
 
   @Get()
@@ -513,7 +547,8 @@ export class MediaController {
     @Query('limit') limit: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ListMediaResult>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const rawLimit = pageSize ?? limit;
     const data = await this.mediaService.listAssets(
       {
@@ -536,7 +571,8 @@ export class MediaController {
     @Param('assetId') assetId: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<MediaAssetDto>> {
-    const actor = extractActorContext(headers);
+    this.assertInternalSecret(headers);
+    const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const data = await this.mediaService.getAssetById(assetId, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
@@ -568,7 +604,7 @@ export class MediaController {
     this.assertInternalSecret(headers);
     const actor = extractActorContext(headers, this.config.internalServiceSecret);
     const data = await this.mediaService.deleteAsset(assetId, actor, {
-      force: parseForceFlag(forceRaw),
+      force: parseOptionalBoolean(forceRaw, false),
     });
     return createApiResponse(data, {
       correlationId: actor.correlationId,

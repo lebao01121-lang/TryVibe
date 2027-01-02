@@ -7,7 +7,9 @@ import {
   BiSupplierProfitabilityResponseDtoSchema,
   PersonalizedRecommendationsResponseSchema,
   PersonalizedSignalTag,
+  Permission,
   Role,
+  ROLE_PERMISSIONS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import type { Response } from 'express';
@@ -129,7 +131,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId:
       role === Role.SUPPLIER ? '11111111-1111-4111-8111-111111111101' : null,
     loyaltyTier: 'GOLD',
@@ -318,7 +320,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
                   skuId: 'sku-silk-m',
                   skuCode: 'AT-SILK-M',
                   productId: 'prod-silk',
-                  productName: 'Áo Sơ Mi Lụa Bảo Lộc',
+                  productName: 'Áo Sơ Mi Nam Oxford',
                   warehouseCode: 'WH_HN_CENTRAL',
                   strPct: 78.5,
                   inventoryTurnover: 6.4,
@@ -388,7 +390,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
                 {
                   supplierId: 'sup-a',
                   supplierCode: 'SUP-A-SILK',
-                  supplierName: 'Xưởng Lụa Bảo Lộc',
+                  supplierName: 'Nhà Máy Dệt Kim Nam Việt',
                   slaTier: 'A',
                   totalPos: 12,
                   totalGrnCount: 12,
@@ -426,7 +428,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
                 {
                   skuId: 'sku-silk-m',
                   skuCode: 'AT-SILK-M',
-                  productName: 'Áo Sơ Mi Lụa Bảo Lộc',
+                  productName: 'Áo Sơ Mi Nam Oxford',
                   warehouseCode: 'WH_HN_CENTRAL',
                   availableQty: 10,
                   inTransitQty: 0,
@@ -445,7 +447,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
                   suppliers: [
                     {
                       supplierId: 'sup-a',
-                      supplierName: 'Xưởng Lụa Bảo Lộc',
+                      supplierName: 'Nhà Máy Dệt Kim Nam Việt',
                       slaTier: 'A',
                       onTimeInFullPct: 96.5,
                       leadTimeDays: 6,
@@ -852,7 +854,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
               {
                 id: 'prod-silk-hero',
                 slug: 'ao-so-mi-lua-bao-loc',
-                name: 'Áo Sơ Mi Lụa Bảo Lộc Kem Ngà',
+                name: 'Áo Sơ Mi Nam Oxford Kem Ngà',
                 status: 'ACTIVE',
                 categorySlug: 'ao-so-mi',
                 categoryName: 'Áo sơ mi',
@@ -1192,10 +1194,10 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
                 {
                   id: 'prod-spu-nested',
                   slug: 'ao-dai-lua-nested',
-                  name: 'Áo Dài Lụa Bảo Lộc Nested',
+                  name: 'Áo Blazer Nam Nested',
                   status: 'PUBLISHED',
-                  categorySlug: 'ao-dai',
-                  categoryName: 'Áo dài',
+                  categorySlug: 'ao-khoac',
+                  categoryName: 'Áo khoác',
                   minPriceVnd: 2_900_000,
                   isTryonEnabled: true,
                   variants: [
@@ -1279,7 +1281,7 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
       expect(affRows[0]?.key).toBe('KOL_LINH');
       expect(affRows[0]?.commissionVnd).toBeUndefined();
 
-      // AP Payables export CSV strips ALL supplier payable monetary figures for non-cost roles
+      // V-13: ORDER_STAFF & CATALOG_AI_OPERATOR lack INVENTORY_PO_READ and must receive 403 on ap_payables export
       const apCsvCap = createCaptureRes();
       await biCtrl.exportBiReport(
         { scope: 'ap_payables', format: 'csv' },
@@ -1287,10 +1289,20 @@ describe('Stage 9B BFF Security, Canonical SQL BI, Exports, Partner Forecast & S
         apCsvCap.res,
         makeUser(role),
       );
-      const apCsvText = (apCsvCap.getBody() as Buffer).toString('utf8');
-      expect(apCsvText).toContain('PO-01');
-      expect(apCsvText).not.toMatch(/98765432|87765432|Tong phai tra|Con no AP/i);
+      expect(apCsvCap.getStatus()).toBe(403);
     }
+
+    // Non-cost role explicitly granted INVENTORY_PO_READ can export ap_payables CSV with ALL supplier payable figures stripped
+    const apCsvNonCostCap = createCaptureRes();
+    await biCtrl.exportBiReport(
+      { scope: 'ap_payables', format: 'csv' },
+      createMockReq(),
+      apCsvNonCostCap.res,
+      makeUser(Role.ORDER_STAFF, { permissions: [Permission.INVENTORY_PO_READ] }),
+    );
+    const apCsvText = (apCsvNonCostCap.getBody() as Buffer).toString('utf8');
+    expect(apCsvText).toContain('PO-01');
+    expect(apCsvText).not.toMatch(/98765432|87765432|Tong phai tra|Con no AP/i);
 
     // 3. Storefront Reco unpacks real ProductSpuDto (variants[].skus[] + lookbookMainUrl) & nested Flash Sale items[]
     const customer = makeUser(Role.CUSTOMER, { sub: 'cust-nested-01', mfaVerified: false });

@@ -1,11 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createNetServer, type AddressInfo, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ChatSessionStatus, Role, SizeCode } from '@atelier/contracts';
+import {
+  boundedMapSet,
+  ChatSessionStatus,
+  ErrorCode,
+  Permission,
+  Role,
+  SizeCode,
+} from '@atelier/contracts';
 import { loadConfig } from './config.js';
+import { McpJwtVerifier } from './jwt-verifier.js';
+import { RedisSemanticCache } from './redis-cache.js';
 import { createMcpCopilotServer, type McpCopilotApp } from './server.js';
 import { parseLiveProductRow } from './tools.js';
 
@@ -19,8 +28,8 @@ function makeUnsignedTestJwt(payload: Record<string, unknown>): string {
 
 describe('MCP Copilot Security Hardening, SOP Zero-Leak, Sold-Out Size Fix & Handover Dedupe', () => {
   const testDataDir = resolve(
-    process.cwd(),
-    '../../.project-data/tmp',
+    import.meta.dirname,
+    '../../../.project-data/tmp',
     `mcp-sec-hardening-${randomUUID().slice(0, 8)}`,
   );
   const internalSecret = 'sec-hardening-internal-secret-2026';
@@ -417,5 +426,566 @@ describe('MCP Copilot Security Hardening, SOP Zero-Leak, Sold-Out Size Fix & Han
     expect(newEvents.length).toBe(1);
     expect(newEvents[0].secretHeader).toBe(internalSecret);
     expect(newEvents[0].body.event).toBe('chat:handover:requested');
+  });
+
+  it('[SEC-AI-01] rejects forged/unsigned privileged JWTs with 401 and cryptographically verifies RS256 JWTs against AUTH_SERVICE_URL JWKS', async () => {
+    // 1. Default server without JWKS MUST reject forged unsigned SUPER_ADMIN JWT & alg:none JWT with 401
+    const forgedAdminJwt = makeUnsignedTestJwt({
+      sub: 'attacker-admin',
+      roles: [Role.SUPER_ADMIN],
+    });
+    const algNoneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString(
+      'base64url',
+    );
+    const algNoneBody = Buffer.from(
+      JSON.stringify({ sub: 'attacker-none', roles: [Role.SUPER_ADMIN] }),
+    ).toString('base64url');
+    const algNoneJwt = `Bearer ${algNoneHeader}.${algNoneBody}.`;
+
+    for (const forgedToken of [forgedAdminJwt, algNoneJwt]) {
+      const invokeRes = await fetch(`${mcpBaseUrl}/mcp/invoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': internalSecret,
+          Authorization: forgedToken,
+        },
+        body: JSON.stringify({
+          prompt: 'Thống kê doanh thu',
+          scope: 'ADMIN',
+        }),
+      });
+      expect(invokeRes.status).toBe(401);
+
+      const ragRes = await fetch(`${mcpBaseUrl}/internal/rag/documents`, {
+        method: 'GET',
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: forgedToken,
+        },
+      });
+      expect(ragRes.status).toBe(401);
+    }
+
+    // 2. Spin up a real RS256 JWKS server and verify cryptographic signature enforcement
+    const validKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const rogueKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwkPublic = validKeyPair.publicKey.export({ format: 'jwk' });
+    const kid = 'mcp-sec-ai-01-kid-1';
+
+    const signRs256Jwt = (
+      payload: Record<string, unknown>,
+      privateKey: KeyObject,
+      headerKid: string = kid,
+    ): string => {
+      const headerB64 = Buffer.from(
+        JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: headerKid }),
+      ).toString('base64url');
+      const bodyB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+      const sig = sign(
+        'RSA-SHA256',
+        Buffer.from(`${headerB64}.${bodyB64}`, 'utf8'),
+        privateKey,
+      ).toString('base64url');
+      return `Bearer ${headerB64}.${bodyB64}.${sig}`;
+    };
+
+    const jwksServer = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/.well-known/jwks.json') {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            keys: [{ ...jwkPublic, kid, use: 'sig', alg: 'RS256' }],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    await new Promise<void>((resolveListen) => {
+      jwksServer.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const jwksAddr = jwksServer.address() as AddressInfo;
+    const jwksDataDir = resolve(
+      import.meta.dirname,
+      '../../../.project-data/tmp',
+      `mcp-sec-jwks-${randomUUID().slice(0, 8)}`,
+    );
+    mkdirSync(jwksDataDir, { recursive: true });
+
+    const baseCfg = loadConfig();
+    const jwksApp = createMcpCopilotServer({
+      ...baseCfg,
+      port: 0,
+      host: '127.0.0.1',
+      bffUrl: mockBffUrl,
+      authServiceUrl: `http://127.0.0.1:${jwksAddr.port}`,
+      ragVectorDatabaseUrl: '',
+      ragDataDirRoot: jwksDataDir,
+      ragDbName: 'rag_vector_db_jwks_test',
+      ollamaOfflineMode: true,
+      internalServiceSecret: internalSecret,
+      piiEncryptionSecret: 'jwks-sec-aes256gcm-key-2026',
+      piiRetentionIntervalMs: 0,
+    });
+
+    try {
+      await jwksApp.ragService.initPersistence();
+      await new Promise<void>((resolveListen) => {
+        jwksApp.server.listen(0, '127.0.0.1', () => resolveListen());
+      });
+      const jwksMcpUrl = `http://127.0.0.1:${(jwksApp.server.address() as AddressInfo).port}`;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Valid RS256-signed SUPER_ADMIN JWT -> accepted (200)
+      const validSignedAdminJwt = signRs256Jwt(
+        {
+          sub: 'verified-admin-1',
+          roles: [Role.SUPER_ADMIN],
+          mfaVerified: true,
+          iat: nowSec - 10,
+          exp: nowSec + 600,
+        },
+        validKeyPair.privateKey,
+      );
+      const validRes = await fetch(`${jwksMcpUrl}/v1/copilot/feedback/export`, {
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: validSignedAdminJwt,
+        },
+      });
+      expect(validRes.status).toBe(200);
+
+      // Forged JWT signed by rogue key -> rejected (401)
+      const rogueSignedJwt = signRs256Jwt(
+        {
+          sub: 'rogue-admin-1',
+          roles: [Role.SUPER_ADMIN],
+          iat: nowSec - 10,
+          exp: nowSec + 600,
+        },
+        rogueKeyPair.privateKey,
+      );
+      const rogueRes = await fetch(`${jwksMcpUrl}/v1/copilot/feedback/export`, {
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: rogueSignedJwt,
+        },
+      });
+      expect(rogueRes.status).toBe(401);
+
+      // Expired RS256 JWT -> rejected (401)
+      const expiredSignedJwt = signRs256Jwt(
+        {
+          sub: 'expired-admin-1',
+          roles: [Role.SUPER_ADMIN],
+          iat: nowSec - 1200,
+          exp: nowSec - 60,
+        },
+        validKeyPair.privateKey,
+      );
+      const expiredRes = await fetch(`${jwksMcpUrl}/v1/copilot/feedback/export`, {
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: expiredSignedJwt,
+        },
+      });
+      expect(expiredRes.status).toBe(401);
+
+      // Unsigned forged JWT against JWKS-enabled server -> rejected (401)
+      const unsignedRes = await fetch(`${jwksMcpUrl}/v1/copilot/feedback/export`, {
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: forgedAdminJwt,
+        },
+      });
+      expect(unsignedRes.status).toBe(401);
+
+      // [#15-bff-auth] RS256-signed JWT MISSING `exp` claim -> rejected (401) by McpJwtVerifier
+      const missingExpJwt = signRs256Jwt(
+        {
+          sub: 'no-exp-admin-1',
+          roles: [Role.SUPER_ADMIN],
+          mfaVerified: true,
+          iat: nowSec - 10,
+        },
+        validKeyPair.privateKey,
+      );
+      const missingExpRes = await fetch(`${jwksMcpUrl}/v1/copilot/feedback/export`, {
+        headers: {
+          'x-internal-secret': internalSecret,
+          Authorization: missingExpJwt,
+        },
+      });
+      expect(missingExpRes.status).toBe(401);
+
+      // Direct McpJwtVerifier unit check: rejects missing or non-finite `exp`
+      const directVerifier = new McpJwtVerifier({
+        staticPublicKeys: { [kid]: validKeyPair.publicKey },
+      });
+      const noExpVerdict = await directVerifier.verifyBearerJwt(missingExpJwt);
+      expect(noExpVerdict.valid).toBe(false);
+      expect(noExpVerdict.reason).toBe('JWT_MISSING_EXP');
+
+      // [#15-bff-auth] Direct :4010 admin calls reject MFA-required roles without `mfaVerified: true` (403 MFA_REQUIRED)
+      for (const mfaRole of [Role.SUPER_ADMIN, Role.WAREHOUSE_MANAGER]) {
+        const preMfaJwt = signRs256Jwt(
+          {
+            sub: `pre-mfa-${mfaRole}`,
+            roles: [mfaRole],
+            mfaVerified: false,
+            iat: nowSec - 10,
+            exp: nowSec + 600,
+          },
+          validKeyPair.privateKey,
+        );
+
+        const chatBlocked = await fetch(`${jwksMcpUrl}/v1/copilot/chat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': internalSecret,
+            Authorization: preMfaJwt,
+          },
+          body: JSON.stringify({ portal: 'ADMIN_PORTAL', message: 'Thống kê doanh thu' }),
+        });
+        expect(chatBlocked.status).toBe(403);
+        const chatErr = (await chatBlocked.json()) as { error?: { code?: string } };
+        expect(chatErr.error?.code).toBe(ErrorCode.MFA_REQUIRED);
+
+        const invokeBlocked = await fetch(`${jwksMcpUrl}/mcp/invoke`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': internalSecret,
+            Authorization: preMfaJwt,
+          },
+          body: JSON.stringify({ prompt: 'Thống kê doanh thu', scope: 'ADMIN' }),
+        });
+        expect(invokeBlocked.status).toBe(403);
+        const invokeErr = (await invokeBlocked.json()) as { error?: { code?: string } };
+        expect(invokeErr.error?.code).toBe(ErrorCode.MFA_REQUIRED);
+      }
+    } finally {
+      await new Promise<void>((resolveClose) => jwksApp.server.close(() => resolveClose()));
+      await jwksApp.close();
+      await new Promise<void>((resolveClose) => jwksServer.close(() => resolveClose()));
+      rmSync(jwksDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[#10-bff-mcp] boundedMapSet & RedisSemanticCache fallback Maps strictly enforce maxEntries cap under max+50 insertions', async () => {
+    const cap = 20;
+    const m = new Map<string, number>();
+    for (let i = 0; i < cap + 50; i += 1) {
+      boundedMapSet(m, `k-${i}`, i, cap);
+      expect(m.size).toBeLessThanOrEqual(cap);
+    }
+    expect(m.size).toBe(cap);
+    expect(m.has('k-0')).toBe(false);
+    expect(m.has(`k-${cap + 49}`)).toBe(true);
+
+    // Offline RedisSemanticCache agentWipFallback (cap 1024) never exceeds 1024 on 1024 + 50 inserts
+    const offlineCache = new RedisSemanticCache('');
+    for (let i = 0; i < 1_024 + 50; i += 1) {
+      await offlineCache.setAgentWipCount(`agent-${i}`, i % 5);
+    }
+    const wipMap = (offlineCache as unknown as { agentWipFallback: Map<string, unknown> })
+      .agentWipFallback;
+    expect(wipMap.size).toBeLessThanOrEqual(1_024);
+    expect(wipMap.size).toBe(1_024);
+    expect(wipMap.has('agent-0')).toBe(false);
+    expect(wipMap.has('agent-1073')).toBe(true);
+  });
+
+  it('reuses a single persistent authenticated TCP connection across Redis commands and auto-reconnects after socket drop', async () => {
+    let connectionCount = 0;
+    let authCount = 0;
+    const kv = new Map<string, string>();
+    const activeSockets = new Set<Socket>();
+
+    const mockRedis = createNetServer((sock) => {
+      connectionCount += 1;
+      activeSockets.add(sock);
+      sock.on('close', () => activeSockets.delete(sock));
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        while (buf.startsWith('*')) {
+          const lines = buf.split('\r\n');
+          const argc = Number.parseInt(lines[0]!.slice(1), 10);
+          if (lines.length < 1 + argc * 2 + 1) break;
+          const args: string[] = [];
+          for (let i = 0; i < argc; i += 1) {
+            args.push(lines[2 + i * 2]!);
+          }
+          const consumed = lines.slice(0, 1 + argc * 2).join('\r\n') + '\r\n';
+          buf = buf.slice(consumed.length);
+          const cmd = args[0]!.toUpperCase();
+          if (cmd === 'AUTH') {
+            authCount += 1;
+            sock.write('+OK\r\n');
+          } else if (cmd === 'PING') {
+            sock.write('+PONG\r\n');
+          } else if (cmd === 'SET') {
+            kv.set(args[1]!, args[2]!);
+            sock.write('+OK\r\n');
+          } else if (cmd === 'GET') {
+            const val = kv.get(args[1]!);
+            if (val === undefined) sock.write('$-1\r\n');
+            else sock.write(`$${Buffer.byteLength(val, 'utf8')}\r\n${val}\r\n`);
+          } else {
+            sock.write('+OK\r\n');
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((r) => mockRedis.listen(0, '127.0.0.1', () => r()));
+    const port = (mockRedis.address() as AddressInfo).port;
+    const cache = new RedisSemanticCache(`redis://:testpass@127.0.0.1:${port}`, 120);
+
+    try {
+      const p1 = await cache.ping();
+      expect(p1.reachable).toBe(true);
+      await cache.setJson('k1', { ok: 1 });
+      await cache.setJson('k2', { ok: 2 });
+      const [g1, g2] = await Promise.all([
+        cache.getJson<{ ok: number }>('k1'),
+        cache.getJson<{ ok: number }>('k2'),
+      ]);
+      expect(g1).toEqual({ value: { ok: 1 }, backend: 'redis' });
+      expect(g2).toEqual({ value: { ok: 2 }, backend: 'redis' });
+      expect(connectionCount).toBe(1);
+      expect(authCount).toBe(1);
+
+      // Simulate server dropping socket -> next command cleanly reconnects once
+      for (const s of activeSockets) s.destroy();
+      await new Promise((r) => setTimeout(r, 15));
+
+      const gAfterDrop = await cache.getJson<{ ok: number }>('k1');
+      expect(gAfterDrop).toEqual({ value: { ok: 1 }, backend: 'redis' });
+      expect(connectionCount).toBe(2);
+      expect(authCount).toBe(2);
+    } finally {
+      cache.close();
+      for (const s of activeSockets) s.destroy();
+      await new Promise<void>((r) => mockRedis.close(() => r()));
+    }
+  });
+
+  it('[R2-H02, R2-M02 & R2-L06d] blocks MCP tool on revoked JWT permission, blocks cross-staff HITL write IDOR & pre-MFA on /internal/copilot/*, and prioritizes JWT/headers over body.userId', async () => {
+    const validKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwkPublic = validKeyPair.publicKey.export({ format: 'jwk' });
+    const kid = 'mcp-r2-sec-kid-1';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const signRs256Jwt = (payload: Record<string, unknown>): string => {
+      const headerB64 = Buffer.from(
+        JSON.stringify({ alg: 'RS256', typ: 'JWT', kid }),
+      ).toString('base64url');
+      const bodyB64 = Buffer.from(
+        JSON.stringify({ iat: nowSec - 10, exp: nowSec + 600, ...payload }),
+      ).toString('base64url');
+      const sig = sign(
+        'RSA-SHA256',
+        Buffer.from(`${headerB64}.${bodyB64}`, 'utf8'),
+        validKeyPair.privateKey,
+      ).toString('base64url');
+      return `Bearer ${headerB64}.${bodyB64}.${sig}`;
+    };
+
+    const jwksServer = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/.well-known/jwks.json') {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ keys: [{ ...jwkPublic, kid, use: 'sig', alg: 'RS256' }] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    await new Promise<void>((r) => jwksServer.listen(0, '127.0.0.1', () => r()));
+    const jwksPort = (jwksServer.address() as AddressInfo).port;
+    const r2DataDir = resolve(
+      import.meta.dirname,
+      '../../../.project-data/tmp',
+      `mcp-r2-jwks-${randomUUID().slice(0, 8)}`,
+    );
+    mkdirSync(r2DataDir, { recursive: true });
+
+    const r2App = createMcpCopilotServer({
+      ...loadConfig(),
+      port: 0,
+      host: '127.0.0.1',
+      bffUrl: mockBffUrl,
+      authServiceUrl: `http://127.0.0.1:${jwksPort}`,
+      ragVectorDatabaseUrl: '',
+      ragDataDirRoot: r2DataDir,
+      ragDbName: 'rag_vector_db_r2_sec',
+      ollamaOfflineMode: true,
+      internalServiceSecret: internalSecret,
+      piiEncryptionSecret: 'r2-sec-aes256gcm-key-2026',
+      piiRetentionIntervalMs: 0,
+    });
+
+    try {
+      await r2App.ragService.initPersistence();
+      await new Promise<void>((r) => r2App.server.listen(0, '127.0.0.1', () => r()));
+      const r2BaseUrl = `http://127.0.0.1:${(r2App.server.address() as AddressInfo).port}`;
+
+      // 1) R2-H02: CATALOG_AI_OPERATOR with CATALOG_MEDIA_PROCESS revoked in JWT permissions -> 403 on /mcp/invoke
+      const revokedToolJwt = signRs256Jwt({
+        sub: 'catalog-op-revoked-01',
+        roles: [Role.CATALOG_AI_OPERATOR],
+        permissions: [Permission.COPILOT_ACCESS, Permission.CATALOG_PRODUCT_READ],
+        mfaVerified: true,
+      });
+      const invokeRevokedRes = await fetch(`${r2BaseUrl}/mcp/invoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: revokedToolJwt,
+          'x-internal-secret': internalSecret,
+        },
+        body: JSON.stringify({
+          toolName: 'validate_and_process_garment_image',
+          scope: 'ADMIN',
+          arguments: {
+            productId: 'prod-01',
+            bucket: 'atelier-garments',
+            objectKey: 'garments/prod-01/flat.webp',
+          },
+        }),
+      });
+      expect(invokeRevokedRes.status).toBe(403);
+
+      // 2) R2-M02: Pre-MFA SUPER_ADMIN blocked on /internal/copilot/sessions (403 MFA_REQUIRED)
+      const preMfaSuperJwt = signRs256Jwt({
+        sub: 'super-pre-mfa-r2',
+        roles: [Role.SUPER_ADMIN],
+        mfaVerified: false,
+      });
+      const preMfaRes = await fetch(`${r2BaseUrl}/internal/copilot/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: preMfaSuperJwt,
+          'x-internal-secret': internalSecret,
+        },
+        body: JSON.stringify({ title: 'Blocked pre-MFA session' }),
+      });
+      expect(preMfaRes.status).toBe(403);
+      const preMfaJson = (await preMfaRes.json()) as { error?: { code?: string } };
+      expect(preMfaJson.error?.code).toBe(ErrorCode.MFA_REQUIRED);
+
+      // 3) R2-M02: Cross-Staff HITL Write IDOR blocked (CATALOG_AI_OPERATOR cannot mutate SUPER_ADMIN session HITL)
+      const superMfaJwt = signRs256Jwt({
+        sub: 'super-owner-r2',
+        roles: [Role.SUPER_ADMIN],
+        mfaVerified: true,
+      });
+      const createSuperSess = await fetch(`${r2BaseUrl}/internal/copilot/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: superMfaJwt,
+          'x-internal-secret': internalSecret,
+        },
+        body: JSON.stringify({ title: 'Super Admin Private HITL Session' }),
+      });
+      expect(createSuperSess.status).toBe(201);
+      const superSessId = (
+        (await createSuperSess.json()) as { data: { session: { id: string } } }
+      ).data.session.id;
+
+      const otherStaffJwt = signRs256Jwt({
+        sub: 'catalog-staff-other-r2',
+        roles: [Role.CATALOG_AI_OPERATOR],
+        permissions: [Permission.COPILOT_ACCESS],
+        mfaVerified: true,
+      });
+      const crossHitlRes = await fetch(
+        `${r2BaseUrl}/internal/copilot/sessions/${encodeURIComponent(superSessId)}/hitl-decision`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: otherStaffJwt,
+            'x-internal-secret': internalSecret,
+          },
+          body: JSON.stringify({
+            decision: 'APPROVED',
+            decidedBy: 'super-owner-r2',
+          }),
+        },
+      );
+      expect(crossHitlRes.status).toBe(403);
+
+      // 4) R2-M02: Non-admin caller rejected on /v1/copilot/ops/metrics and /internal/admin/ai-proposals
+      const customerJwt = signRs256Jwt({
+        sub: 'cust-probe-metrics',
+        roles: [Role.CUSTOMER],
+      });
+      const custMetricsRes = await fetch(`${r2BaseUrl}/v1/copilot/ops/metrics`, {
+        headers: {
+          Authorization: customerJwt,
+          'x-internal-secret': internalSecret,
+        },
+      });
+      expect(custMetricsRes.status).toBe(403);
+
+      const custPropRes = await fetch(`${r2BaseUrl}/internal/admin/ai-proposals`, {
+        headers: {
+          Authorization: customerJwt,
+          'x-internal-secret': internalSecret,
+        },
+      });
+      expect(custPropRes.status).toBe(403);
+
+      // 5) R2-L06d: Storefront session creation & crypto-shred prioritize verified headers/JWT over forged body fields
+      const spoofedSessRes = await fetch(`${r2BaseUrl}/internal/chatbot/storefront/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': internalSecret,
+          'x-user-id': 'verified-header-user-01',
+        },
+        body: JSON.stringify({
+          userId: 'forged-body-victim-99',
+          title: 'Kiểm tra ưu tiên header userId',
+        }),
+      });
+      expect(spoofedSessRes.status).toBe(201);
+      const spoofedSessBody = (await spoofedSessRes.json()) as {
+        data: { session: { id: string; userId: string } };
+      };
+      expect(spoofedSessBody.data.session.userId).toBe('verified-header-user-01');
+
+      const forgedMfaShredRes = await fetch(
+        `${r2BaseUrl}/internal/chat/sessions/${encodeURIComponent(spoofedSessBody.data.session.id)}/crypto-shred`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': internalSecret,
+            Authorization: preMfaSuperJwt,
+            'x-audit-log-id': 'aud_forged_mfa_01',
+          },
+          body: JSON.stringify({
+            mfaVerified: true,
+            reason: 'Thử giả mạo mfaVerified qua body JSON',
+          }),
+        },
+      );
+      expect([400, 403]).toContain(forgedMfaShredRes.status);
+    } finally {
+      await new Promise<void>((r) => r2App.server.close(() => r()));
+      await r2App.ragService.close();
+      await new Promise<void>((r) => jwksServer.close(() => r()));
+      rmSync(r2DataDir, { recursive: true, force: true });
+    }
   });
 });

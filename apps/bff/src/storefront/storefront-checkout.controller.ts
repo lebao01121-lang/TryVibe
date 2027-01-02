@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
   HttpStatus,
   Inject,
   Param,
@@ -14,12 +15,21 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  asRecord,
+  boundedMapSet,
   createApiErrorResponse,
   createApiResponse,
   ErrorCode,
+  RmaExchangeMode,
+  RmaType,
+  RmaTypeSchema,
   Role,
   type JwtAccessPayload,
 } from '@atelier/contracts';
+import {
+  isNestRouteMissing404,
+  normalizeRmaForwardBody,
+} from '../admin/admin-order-tax-enrichment.helper';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
 import type { Response } from 'express';
 import {
@@ -31,7 +41,12 @@ import {
   sanitizeMarginGuardResponse,
   stripStorefrontSensitiveFields,
 } from '../common/sanitize';
-import { BFF_CONFIG_TOKEN, type BffConfig } from '../config/env';
+import {
+  BFF_CONFIG_TOKEN,
+  isPaymentSimulationEnabled,
+  isProductionRuntime,
+  type BffConfig,
+} from '../config/env';
 import { CurrentUser, type AuthenticatedRequest } from '../security/auth-types';
 import { CustomerAuthGuard } from '../security/guards';
 import { JwtVerifierService } from '../security/jwt-verifier.service';
@@ -43,6 +58,15 @@ import {
 
 const MAX_RMA_EVIDENCE_BYTES = 5 * 1024 * 1024; // 5MB
 const MAX_RMA_MULTIPART_BYTES = MAX_RMA_EVIDENCE_BYTES + 256 * 1024;
+const PUBLIC_LOOKUP_RMA_RATE_LIMIT = 10;
+const PUBLIC_LOOKUP_RMA_WINDOW_MS = 60_000;
+const PUBLIC_EMAIL_ORDER_ACCESS_RATE_LIMIT = 30;
+const PUBLIC_EMAIL_ORDER_ACCESS_WINDOW_MS = 60_000;
+const SAFE_LOOKUP_ORDER_CODE_RE = /^[A-Za-z0-9._-]{3,64}$/;
+
+export const PAYMENT_SIMULATION_DISABLED_CODE = 'PAYMENT_SIMULATION_DISABLED' as const;
+export const PAYMENT_SIMULATION_DISABLED_MESSAGE =
+  'Tính năng giả lập thanh toán SePay đã bị vô hiệu hóa trên môi trường production. Vui lòng thực hiện chuyển khoản thực qua mã VietQR SePay.';
 
 type DetectedEvidenceImage = {
   valid: true;
@@ -242,6 +266,11 @@ function normalizeStage8LineItems(rawItems: unknown): unknown {
       return entry;
     }
     const item = { ...(entry as Record<string, unknown>) };
+    // [F-03] Unconditionally strip client-supplied cost fields so Margin Guard always queries authoritative WAC
+    delete item.unitCostVnd;
+    delete item.unit_cost_vnd;
+    delete item.costPriceVnd;
+    delete item.cost_price_vnd;
     const resolvedSizeCode =
       (typeof item.sizeCode === 'string' && item.sizeCode.trim()) ||
       (typeof item.size_code === 'string' && item.size_code.trim()) ||
@@ -272,12 +301,18 @@ function normalizeStage8CheckoutBody(
     delete out.userId;
   }
 
-  if (options.bindLoyaltyTier) {
-    if (verifiedUserId && verifiedLoyaltyTier) {
-      out.loyaltyTier = verifiedLoyaltyTier;
-    } else if (!verifiedUserId) {
-      delete out.loyaltyTier;
-    }
+  // [F-03] Unconditionally strip client-spoofable VIP/first-order/discount fields
+  delete out.loyaltyTier;
+  delete out.loyalty_tier;
+  delete out.isFirstOrder;
+  delete out.is_first_order;
+  delete out.isNewCustomer;
+  delete out.is_new_customer;
+  delete out.vipDiscountPct;
+  delete out.vip_discount_pct;
+
+  if (options.bindLoyaltyTier && verifiedUserId && verifiedLoyaltyTier) {
+    out.loyaltyTier = verifiedLoyaltyTier;
   }
 
   if (Array.isArray(out.items)) {
@@ -313,6 +348,9 @@ function normalizeStage8CheckoutBody(
 
 @Controller('bff/v1/storefront')
 export class StorefrontCheckoutController {
+  private readonly lookupRmaRateWindows = new Map<string, number[]>();
+  private readonly emailOrderAccessRateWindows = new Map<string, number[]>();
+
   constructor(
     @Inject(BFF_CONFIG_TOKEN) private readonly config: BffConfig,
     @Inject(HttpProxyService) private readonly proxy: HttpProxyService,
@@ -387,6 +425,96 @@ export class StorefrontCheckoutController {
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
       stripStorefrontSensitiveFields(payload),
     );
+  }
+
+  @Get('orders/email-access/:code')
+  async getOrderByEmailAccessToken(
+    @Param('code') code: string,
+    @Query('t') token: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+    res.setHeader('Cache-Control', 'no-store');
+
+    const trimmedCode = typeof code === 'string' ? code.trim() : '';
+    if (!SAFE_LOOKUP_ORDER_CODE_RE.test(trimmedCode)) {
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Mã đơn hàng không hợp lệ.',
+          { orderCode: trimmedCode || null },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const trimmedToken = typeof token === 'string' ? token.trim() : '';
+    if (!trimmedToken || trimmedToken.length > 256) {
+      res.status(HttpStatus.FORBIDDEN).json(
+        createApiErrorResponse(
+          ErrorCode.FORBIDDEN,
+          'Liên kết xem nhanh đơn hàng từ email đã hết hạn hoặc không hợp lệ. Vui lòng xác nhận Số điện thoại hoặc Email đặt hàng để xem chi tiết.',
+          { reason: 'EMAIL_ORDER_TOKEN_INVALID' },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    if (!this.consumeEmailOrderAccessRateSlot(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(HttpStatus.TOO_MANY_REQUESTS).json(
+        createApiErrorResponse(
+          ErrorCode.RATE_LIMITED,
+          'Bạn đang truy cập liên kết đơn hàng quá nhanh. Vui lòng thử lại sau ít phút.',
+          { bucket: 'public_email_order_access', retryAfterSeconds: 60 },
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    const clientIp =
+      typeof this.proxy.extractClientIp === 'function'
+        ? this.proxy.extractClientIp(req)
+        : '127.0.0.1';
+    const upstream = await this.proxy.request({
+      method: 'GET',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/email-access/${encodeURIComponent(trimmedCode)}?t=${encodeURIComponent(trimmedToken)}`,
+      correlationId,
+      extraHeaders: {
+        'x-client-ip': clientIp,
+      },
+    });
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      sanitizeMarginGuardResponse(stripStorefrontSensitiveFields(payload), [
+        Role.CUSTOMER,
+      ]),
+    );
+  }
+
+  private consumeEmailOrderAccessRateSlot(req: AuthenticatedRequest): boolean {
+    if (req.headers?.['x-load-test-bypass'] === '1' && !isProductionRuntime(this.config.nodeEnv, this.config.appEnv)) {
+      return true;
+    }
+    const clientIp =
+      typeof this.proxy.extractClientIp === 'function'
+        ? this.proxy.extractClientIp(req)
+        : '127.0.0.1';
+    const nowMs = Date.now();
+    const cutoff = nowMs - PUBLIC_EMAIL_ORDER_ACCESS_WINDOW_MS;
+    const prev = (this.emailOrderAccessRateWindows.get(clientIp) ?? []).filter(
+      (ts) => ts > cutoff,
+    );
+    if (prev.length >= PUBLIC_EMAIL_ORDER_ACCESS_RATE_LIMIT) {
+      boundedMapSet(this.emailOrderAccessRateWindows, clientIp, prev, 2048);
+      return false;
+    }
+    prev.push(nowMs);
+    boundedMapSet(this.emailOrderAccessRateWindows, clientIp, prev, 2048);
+    return true;
   }
 
   @Get('orders/:orderCode')
@@ -666,6 +794,148 @@ export class StorefrontCheckoutController {
     );
   }
 
+  @Post('orders/lookup/rma')
+  @HttpCode(HttpStatus.OK)
+  async createPublicLookupOrderRma(
+    @Body() body: unknown,
+    @Query() query: Record<string, unknown>,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId((req.headers ?? {}) as HeaderBag);
+    const clientIp = this.proxy.extractClientIp(req);
+    const rec = asRecord(body) ?? {};
+
+    const rawOrderCode =
+      (typeof rec.orderCode === 'string' && rec.orderCode.trim()) ||
+      (typeof query?.orderCode === 'string' && query.orderCode.trim()) ||
+      '';
+    const orderCode = rawOrderCode.trim().toUpperCase();
+    const contact =
+      (typeof rec.contact === 'string' && rec.contact.trim()) ||
+      (typeof rec.phone === 'string' && rec.phone.trim()) ||
+      (typeof rec.email === 'string' && rec.email.trim()) ||
+      (typeof query?.contact === 'string' && query.contact.trim()) ||
+      (typeof query?.phone === 'string' && query.phone.trim()) ||
+      (typeof query?.email === 'string' && query.email.trim()) ||
+      '';
+
+    if (!orderCode || !SAFE_LOOKUP_ORDER_CODE_RE.test(orderCode) || contact.length < 5 || contact.length > 160) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(HttpStatus.BAD_REQUEST).json(
+        createApiErrorResponse(
+          ErrorCode.VALIDATION_ERROR,
+          'Vui lòng cung cấp mã đơn hàng (orderCode) và số điện thoại hoặc email đặt hàng (contact) hợp lệ.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+
+    // Sliding-window per-IP rate limit (10 req / 60s) against guest contact brute-forcing
+    const nowMs = Date.now();
+    const rateKey = `lookup-rma:${clientIp}`;
+    const prevHits = (this.lookupRmaRateWindows.get(rateKey) ?? []).filter(
+      (ts) => nowMs - ts < PUBLIC_LOOKUP_RMA_WINDOW_MS,
+    );
+    if (prevHits.length >= PUBLIC_LOOKUP_RMA_RATE_LIMIT) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Retry-After', '60');
+      res.status(HttpStatus.TOO_MANY_REQUESTS).json(
+        createApiErrorResponse(
+          ErrorCode.RATE_LIMITED,
+          'Bạn đã gửi quá nhiều yêu cầu đổi trả / bảo hành liên tiếp. Vui lòng thử lại sau 1 phút.',
+          undefined,
+          { correlationId, service: this.config.serviceName },
+        ),
+      );
+      return;
+    }
+    prevHits.push(nowMs);
+    boundedMapSet(this.lookupRmaRateWindows, rateKey, prevHits, 2_000);
+
+    const rawType = rec.type ?? rec.rmaType;
+    let parsedRmaType: string | undefined;
+    if (typeof rawType === 'string' && rawType.trim().length > 0) {
+      const parsedType = RmaTypeSchema.safeParse(rawType.trim().toUpperCase());
+      if (!parsedType.success) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(HttpStatus.BAD_REQUEST).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'Loại yêu cầu đổi trả / bảo hành không hợp lệ.',
+            parsedType.error.flatten(),
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      parsedRmaType = parsedType.data;
+    }
+
+    const normalized = normalizeRmaForwardBody(rec);
+    const forceStandardQc =
+      parsedRmaType === RmaType.WARRANTY_REPAIR ||
+      parsedRmaType === RmaType.RETURN_REFUND;
+    const phoneVal =
+      typeof rec.phone === 'string' && rec.phone.trim()
+        ? rec.phone.trim()
+        : !contact.includes('@')
+          ? contact
+          : undefined;
+    const emailVal =
+      typeof rec.email === 'string' && rec.email.trim()
+        ? rec.email.trim()
+        : contact.includes('@')
+          ? contact
+          : undefined;
+
+    const forwardedBody: Record<string, unknown> = {
+      ...normalized,
+      orderCode,
+      contact,
+      ...(phoneVal ? { phone: phoneVal, customerPhone: phoneVal } : {}),
+      ...(emailVal ? { email: emailVal, customerEmail: emailVal } : {}),
+      ...(parsedRmaType ? { type: parsedRmaType, rmaType: parsedRmaType } : {}),
+      ...(forceStandardQc ? { exchangeMode: RmaExchangeMode.STANDARD_QC } : {}),
+    };
+
+    const extraHeaders: Record<string, string | undefined> = {
+      'x-internal-secret': this.config.internalServiceSecret,
+      'x-portal-scope': 'STOREFRONT',
+      'x-client-ip': clientIp,
+      'x-correlation-id': correlationId,
+      'x-guest-session-id': this.extractGuestSessionId(req),
+    };
+
+    let upstream = await this.proxy.request({
+      method: 'POST',
+      url: `${this.config.orderRmaServiceUrl}/v1/orders/public-lookup/rma`,
+      req,
+      body: forwardedBody,
+      correlationId,
+      timeoutMs: 15_000,
+      extraHeaders,
+    });
+    if (isNestRouteMissing404(upstream)) {
+      upstream = await this.proxy.request({
+        method: 'POST',
+        url: `${this.config.orderRmaServiceUrl}/v1/orders/public/lookup/rma`,
+        req,
+        body: forwardedBody,
+        correlationId,
+        timeoutMs: 15_000,
+        extraHeaders,
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    this.proxy.sendProxyResponse(res, upstream, (payload) =>
+      stripStorefrontSensitiveFields(payload),
+    );
+  }
+
   @Post('orders/:orderCode/rma')
   @UseGuards(CustomerAuthGuard)
   async createOrderRma(
@@ -675,11 +945,44 @@ export class StorefrontCheckoutController {
     @Res() res: Response,
     @CurrentUser() user: JwtAccessPayload,
   ): Promise<void> {
+    const correlationId = getOrCreateCorrelationId((req.headers ?? {}) as HeaderBag);
+    const rec = asRecord(body);
+    const rawType = rec?.type ?? rec?.rmaType;
+    let parsedRmaType: string | undefined;
+    if (typeof rawType === 'string' && rawType.trim().length > 0) {
+      const parsedType = RmaTypeSchema.safeParse(rawType.trim().toUpperCase());
+      if (!parsedType.success) {
+        res.status(HttpStatus.BAD_REQUEST).json(
+          createApiErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            'Loại yêu cầu đổi trả / bảo hành không hợp lệ.',
+            parsedType.error.flatten(),
+            { correlationId, service: this.config.serviceName },
+          ),
+        );
+        return;
+      }
+      parsedRmaType = parsedType.data;
+    }
+
+    const normalized = rec ? normalizeRmaForwardBody(rec) : body;
+    const forwardedBody =
+      normalized &&
+      typeof normalized === 'object' &&
+      !Array.isArray(normalized) &&
+      (parsedRmaType === RmaType.WARRANTY_REPAIR ||
+        parsedRmaType === RmaType.RETURN_REFUND)
+        ? {
+            ...(normalized as Record<string, unknown>),
+            exchangeMode: RmaExchangeMode.STANDARD_QC,
+          }
+        : normalized;
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.orderRmaServiceUrl}/v1/orders/${encodeURIComponent(orderCode)}/rma`,
       req,
-      body,
+      body: forwardedBody,
+      correlationId,
       extraHeaders: this.buildVerifiedHeaders(req, user),
     });
     this.proxy.sendProxyResponse(res, upstream, (payload) =>
@@ -735,12 +1038,37 @@ export class StorefrontCheckoutController {
     @Res() res: Response,
   ): Promise<void> {
     const extraHeaders = await this.resolveCallerHeaders(req);
+    const verifiedUserId = extraHeaders['x-user-id'];
     const rawBodyObj = normalizeStage8CheckoutBody(
       body,
-      extraHeaders['x-user-id'],
+      verifiedUserId,
       extraHeaders['x-loyalty-tier'],
       { bindLoyaltyTier: true },
     );
+    if (verifiedUserId && this.config.upstreams?.authCustomerUrl) {
+      const profRes = await this.proxy
+        .request({
+          method: 'GET',
+          url: `${this.config.upstreams.authCustomerUrl}/internal/auth/users/${encodeURIComponent(verifiedUserId)}/checkout-profile`,
+          req,
+          timeoutMs: 2_000,
+          extraHeaders: { 'x-internal-secret': this.config.internalServiceSecret },
+        })
+        .catch(() => null);
+      if (profRes?.ok && profRes.body && typeof profRes.body === 'object') {
+        const root = profRes.body as Record<string, unknown>;
+        const data =
+          root.data && typeof root.data === 'object'
+            ? (root.data as Record<string, unknown>)
+            : root;
+        if (typeof data.loyaltyTier === 'string' && data.loyaltyTier.trim()) {
+          rawBodyObj.loyaltyTier = data.loyaltyTier.trim();
+        }
+        if (Number.isFinite(Number(data.vipDiscountPct))) {
+          rawBodyObj.vipDiscountPct = Math.max(0, Math.min(15, Math.trunc(Number(data.vipDiscountPct))));
+        }
+      }
+    }
     const upstream = await this.proxy.request({
       method: 'POST',
       url: `${this.config.paymentPromoServiceUrl}/v1/promotions/evaluate`,
@@ -755,6 +1083,34 @@ export class StorefrontCheckoutController {
     );
   }
 
+  private assertPaymentSimulationAllowed(req: AuthenticatedRequest): void {
+    const isProdEnv =
+      isProductionRuntime(this.config.nodeEnv, this.config.appEnv) ||
+      isProductionRuntime(process.env.NODE_ENV, process.env.APP_ENV);
+    if (isProdEnv || !isPaymentSimulationEnabled(this.config)) {
+      const correlationId = getOrCreateCorrelationId(req.headers as HeaderBag);
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.FORBIDDEN,
+          code: PAYMENT_SIMULATION_DISABLED_CODE,
+          message: PAYMENT_SIMULATION_DISABLED_MESSAGE,
+          success: false,
+          data: null,
+          error: {
+            code: PAYMENT_SIMULATION_DISABLED_CODE,
+            message: PAYMENT_SIMULATION_DISABLED_MESSAGE,
+          },
+          meta: {
+            correlationId,
+            timestamp: new Date().toISOString(),
+            service: this.config.serviceName,
+          },
+        },
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
   @Post('payments/dev-simulate-webhook')
   @UseGuards(CustomerAuthGuard)
   async simulatePaymentWebhook(
@@ -762,6 +1118,7 @@ export class StorefrontCheckoutController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
+    this.assertPaymentSimulationAllowed(req);
     const baseHeaders = req.user
       ? this.buildVerifiedHeaders(req, req.user)
       : await this.resolveCallerHeaders(req);
@@ -817,6 +1174,7 @@ export class StorefrontCheckoutController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
+    this.assertPaymentSimulationAllowed(req);
     const baseHeaders = req.user
       ? this.buildVerifiedHeaders(req, req.user)
       : await this.resolveCallerHeaders(req);
@@ -847,13 +1205,16 @@ export class StorefrontCheckoutController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    const extraHeaders = await this.resolveCallerHeaders(req);
+    const callerHeaders = await this.resolveCallerHeaders(req);
     const rawQs = extractRawQueryString(req);
     const upstream = await this.proxy.request({
       method: 'GET',
       url: `${this.config.paymentPromoServiceUrl}/v1/payments/return${rawQs}`,
       req,
-      extraHeaders,
+      extraHeaders: {
+        ...callerHeaders,
+        'x-internal-secret': this.config.internalServiceSecret,
+      },
       timeoutMs: 20_000,
     });
     res.setHeader('Cache-Control', 'no-store');
@@ -1009,6 +1370,71 @@ export class StorefrontCheckoutController {
     if (typeof val === 'string' && val.trim().length > 0) {
       return val.trim();
     }
+    const cookieKeys = [
+      'atelier_guest_session_id',
+      'atelier_guest_session',
+      'guest_session_id',
+      'guestSessionId',
+    ] as const;
+    const bag = (
+      req as AuthenticatedRequest & { cookies?: Record<string, unknown> }
+    ).cookies;
+    if (bag && typeof bag === 'object') {
+      for (const key of cookieKeys) {
+        const candidate = bag[key];
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          return candidate.trim();
+        }
+      }
+    }
+    const cookieHeader = req.headers.cookie;
+    if (typeof cookieHeader === 'string' && cookieHeader.trim().length > 0) {
+      for (const part of cookieHeader.split(';')) {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const name = part.slice(0, eqIdx).trim();
+        if (!(cookieKeys as readonly string[]).includes(name)) continue;
+        const rawVal = part.slice(eqIdx + 1).trim();
+        if (!rawVal) continue;
+        try {
+          const decoded = decodeURIComponent(rawVal).trim();
+          if (decoded.length > 0) {
+            return decoded;
+          }
+        } catch {
+          return rawVal;
+        }
+      }
+    }
     return undefined;
+  }
+}
+
+@Controller('api/v1/storefront')
+export class StorefrontLookupRmaAliasController {
+  constructor(
+    @Inject(StorefrontCheckoutController)
+    private readonly checkoutController: StorefrontCheckoutController,
+  ) {}
+
+  @Get('orders/email-access/:code')
+  async getOrderByEmailAccessTokenAlias(
+    @Param('code') code: string,
+    @Query('t') token: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.checkoutController.getOrderByEmailAccessToken(code, token, req, res);
+  }
+
+  @Post('orders/lookup/rma')
+  @HttpCode(HttpStatus.OK)
+  async createPublicLookupOrderRmaAlias(
+    @Body() body: unknown,
+    @Query() query: Record<string, unknown>,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.checkoutController.createPublicLookupOrderRma(body, query, req, res);
   }
 }

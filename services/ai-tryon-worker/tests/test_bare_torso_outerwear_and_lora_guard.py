@@ -476,13 +476,13 @@ class TestBareTorsoChinCutOuterwearAndLoraGuard:
         res_hanging = gen.generate(rgb, cloth_type="upper", pose_landmarks=hanging_lms)
         assert float(np.mean(res_hanging.binary_mask[230:470, 200:376] > 0)) == 1.0
 
-    def test_idle_unload_300s_default_and_safetensors_low_rank_lora_scale_cap(
+    def test_idle_unload_90s_default_and_safetensors_low_rank_lora_scale_cap(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         default_cfg = WorkerSettings(_env_file=None)
-        assert default_cfg.local_vton_idle_unload_seconds == 300
+        assert default_cfg.local_vton_idle_unload_seconds == 90
         assert default_cfg.local_vton_enable_lora is False
         assert default_cfg.local_vton_lora_scale == pytest.approx(0.50)
         assert default_cfg.local_vton_lora_max_effective_multiplier == pytest.approx(1.0)

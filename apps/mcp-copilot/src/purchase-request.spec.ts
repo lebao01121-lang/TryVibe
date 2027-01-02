@@ -41,7 +41,6 @@ describe('parsePurchaseNumbers', () => {
     );
   });
 
-  // The Admin Portal's own 1-click prompts also carry stock levels, days and sales rates
   it.each([
     [
       `Lập nháp PO NHAP_AI bổ sung khoảng 25 chiếc cho sản phẩm "Áo Cardigan" (SKU ${CODE}, màu Kem, size M) dựa trên tín hiệu Phòng Thử Đồ AI (26 lượt ướm, tỷ lệ thêm giỏ 61.5%, tồn kho khả dụng hiện tại: 2).`,

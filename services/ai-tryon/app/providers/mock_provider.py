@@ -13,8 +13,6 @@ from app.providers.base import (
     TryOnGenerationResult,
     VTONProvider,
     VTONProviderType,
-    VTONRequest,
-    VTONResult,
 )
 from app.providers.circuit_breaker import ProviderCircuitBreaker
 from app.providers.fal_provider import FalCatVtonProvider
@@ -74,9 +72,6 @@ class MockVTONProvider(BaseVtonProvider):
             notes=res.notes,
         )
 
-    async def _generate_legacy_preview(self, request: VTONRequest) -> VTONResult:
-        return await self._delegate._generate_legacy_preview(request)
-
     async def health_check(self) -> bool:
         return True
 
@@ -84,82 +79,31 @@ class MockVTONProvider(BaseVtonProvider):
 def list_registered_providers(active_provider: str = "auto") -> list[dict[str, Any]]:
     """Return catalog of all 4-tier VTON provider adapters."""
     normalized = (active_provider or "auto").strip().lower()
+    entries: tuple[tuple[Any, str, tuple[str, ...]], ...] = (
+        (CompositeVtonRouter, "PHOTOMETRIC_INPAINT", ("auto",)),
+        (FalCatVtonProvider, "FAL_CATVTON", ("fal", "fal_catvton", "catvton")),
+        (FashnVtonProvider, "FASHN_VTON", ("fashn", "fashn_vton")),
+        (LocalGpuVtonProvider, "LOCAL_GPU_VTON", ("local_gpu", "local_gpu_vton", "lan")),
+        (HuggingFaceZeroGpuVtonProvider, "HF_GRADIO_VTON", ("hf", "hf_gradio", "hf_gradio_vton")),
+        (
+            PhotometricInpaintWarpProvider,
+            "PHOTOMETRIC_INPAINT",
+            ("photometric", "photometric_inpaint", "pose_warp", "smart_pose_warp", "mock"),
+        ),
+    )
     return [
         {
-            "name": CompositeVtonRouter.name,
-            "providerType": "PHOTOMETRIC_INPAINT",
-            "displayName": CompositeVtonRouter.capabilities.display_name,
-            "mode": CompositeVtonRouter.capabilities.mode,
-            "active": normalized == "auto",
+            "name": cls.name,
+            "providerType": provider_type,
+            "displayName": cls.capabilities.display_name,
+            "mode": cls.capabilities.mode,
+            "active": normalized in aliases,
             "status": "active",
-            "supportedCategories": list(CompositeVtonRouter.capabilities.supported_categories),
-            "supportedAspectRatios": list(CompositeVtonRouter.capabilities.supported_aspect_ratios),
+            "supportedCategories": list(cls.capabilities.supported_categories),
+            "supportedAspectRatios": list(cls.capabilities.supported_aspect_ratios),
             "supportsAlphaCutout": True,
-        },
-        {
-            "name": FalCatVtonProvider.name,
-            "providerType": "FAL_CATVTON",
-            "displayName": FalCatVtonProvider.capabilities.display_name,
-            "mode": FalCatVtonProvider.capabilities.mode,
-            "active": normalized in ("fal", "fal_catvton", "catvton"),
-            "status": "active",
-            "supportedCategories": list(FalCatVtonProvider.capabilities.supported_categories),
-            "supportedAspectRatios": list(FalCatVtonProvider.capabilities.supported_aspect_ratios),
-            "supportsAlphaCutout": True,
-        },
-        {
-            "name": FashnVtonProvider.name,
-            "providerType": "FASHN_VTON",
-            "displayName": FashnVtonProvider.capabilities.display_name,
-            "mode": FashnVtonProvider.capabilities.mode,
-            "active": normalized in ("fashn", "fashn_vton"),
-            "status": "active",
-            "supportedCategories": list(FashnVtonProvider.capabilities.supported_categories),
-            "supportedAspectRatios": list(FashnVtonProvider.capabilities.supported_aspect_ratios),
-            "supportsAlphaCutout": True,
-        },
-        {
-            "name": LocalGpuVtonProvider.name,
-            "providerType": "LOCAL_GPU_VTON",
-            "displayName": LocalGpuVtonProvider.capabilities.display_name,
-            "mode": LocalGpuVtonProvider.capabilities.mode,
-            "active": normalized in ("local_gpu", "local_gpu_vton", "lan"),
-            "status": "active",
-            "supportedCategories": list(LocalGpuVtonProvider.capabilities.supported_categories),
-            "supportedAspectRatios": list(LocalGpuVtonProvider.capabilities.supported_aspect_ratios),
-            "supportsAlphaCutout": True,
-        },
-        {
-            "name": HuggingFaceZeroGpuVtonProvider.name,
-            "providerType": "HF_GRADIO_VTON",
-            "displayName": HuggingFaceZeroGpuVtonProvider.capabilities.display_name,
-            "mode": HuggingFaceZeroGpuVtonProvider.capabilities.mode,
-            "active": normalized in ("hf", "hf_gradio", "hf_gradio_vton"),
-            "status": "active",
-            "supportedCategories": list(
-                HuggingFaceZeroGpuVtonProvider.capabilities.supported_categories
-            ),
-            "supportedAspectRatios": list(
-                HuggingFaceZeroGpuVtonProvider.capabilities.supported_aspect_ratios
-            ),
-            "supportsAlphaCutout": True,
-        },
-        {
-            "name": PhotometricInpaintWarpProvider.name,
-            "providerType": "PHOTOMETRIC_INPAINT",
-            "displayName": PhotometricInpaintWarpProvider.capabilities.display_name,
-            "mode": PhotometricInpaintWarpProvider.capabilities.mode,
-            "active": normalized
-            in ("photometric", "photometric_inpaint", "pose_warp", "smart_pose_warp", "mock"),
-            "status": "active",
-            "supportedCategories": list(
-                PhotometricInpaintWarpProvider.capabilities.supported_categories
-            ),
-            "supportedAspectRatios": list(
-                PhotometricInpaintWarpProvider.capabilities.supported_aspect_ratios
-            ),
-            "supportsAlphaCutout": True,
-        },
+        }
+        for cls, provider_type, aliases in entries
     ]
 
 
@@ -184,16 +128,13 @@ def get_vton_provider(
     local_vton_circuit_breaker_seconds: float | None = None,
     engine_strategy: str | None = None,
     allow_zerogpu_fallback: bool | None = None,
+    in_process_cpu_engine: bool | None = None,
     total_timeout_seconds: float | None = None,
     circuit_breaker_seconds: int | None = None,
     tmp_dir: str | Path | None = None,
 ) -> VTONProvider:
     """
-    Resolve configured VTON provider honoring `TRYON_ENGINE_STRATEGY` (`self_hosted | auto | cloud_only`):
-      - `self_hosted`: 100% Self-Hosted Local GPU Worker (`LocalOrRemoteGpuProvider` ONLY, zero 3rd-party calls, zero fake overlays!)
-      - `auto`: Self-Hosted Local GPU priority -> Fal -> Fashn -> optional HF ZeroGPU
-      - `cloud_only`: Fal -> Fashn -> optional HF ZeroGPU (zero fake overlays!)
-      - Explicit provider overrides: `fal`, `fashn`, `local_gpu`, `hf_gradio`, `photometric_inpaint`/`mock`
+    Resolve configured VTON provider honoring `TRYON_ENGINE_STRATEGY` (`self_hosted | auto | cloud_only`).
     """
     cfg = get_settings()
     resolved_strategy = normalize_engine_strategy(
@@ -203,6 +144,11 @@ def get_vton_provider(
         bool(allow_zerogpu_fallback)
         if allow_zerogpu_fallback is not None
         else bool(cfg.tryon_allow_zerogpu_fallback)
+    )
+    resolved_in_process_cpu = (
+        bool(in_process_cpu_engine)
+        if in_process_cpu_engine is not None
+        else bool(getattr(cfg, "in_process_cpu_engine_active", False))
     )
     resolved_hf_enabled = (
         bool(hf_vton_enabled) if hf_vton_enabled is not None else bool(cfg.hf_vton_enabled)
@@ -254,6 +200,7 @@ def get_vton_provider(
         else float(getattr(cfg, "local_vton_circuit_breaker_seconds", 20.0))
     )
     resolved_tmp_dir = tmp_dir if tmp_dir is not None else getattr(cfg, "gradio_temp_dir", cfg.tryon_tmp_dir)
+    resolved_ollama_base_url = str(getattr(cfg, "ollama_base_url", "") or "http://127.0.0.1:11434")
 
     normalized = (provider_name or "auto").strip().lower()
     cb = ProviderCircuitBreaker(
@@ -261,39 +208,25 @@ def get_vton_provider(
         local_gpu_cooldown_seconds=resolved_local_cb_seconds,
         failure_threshold=2,
     )
-
     tier4 = PhotometricInpaintWarpProvider(
         private_bucket=private_bucket,
         purge_ttl_minutes=purge_ttl_minutes,
     )
-
     if normalized in ("photometric", "photometric_inpaint", "pose_warp", "smart_pose_warp", "mock"):
         return tier4
 
-    if normalized in ("self_hosted", "self_hosted_catvton_local", "local_gpu", "local_gpu_vton", "lan"):
-        local_gpu = LocalGpuVtonProvider(
+    def _make_local_gpu() -> LocalGpuVtonProvider:
+        return LocalGpuVtonProvider(
             endpoint_url=resolved_local_endpoint,
             worker_secret=resolved_local_secret,
             timeout_seconds=resolved_local_timeout,
             private_bucket=private_bucket,
             purge_ttl_minutes=purge_ttl_minutes,
-        )
-        return CompositeVtonRouter(
-            local_gpu_provider=local_gpu,
-            photometric_provider=tier4,
-            circuit_breaker=cb,
-            total_timeout_seconds=resolved_total_timeout,
-            circuit_breaker_seconds=resolved_cb_seconds,
-            local_vton_circuit_breaker_seconds=resolved_local_cb_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-            engine_strategy="self_hosted",
-            allow_zerogpu_fallback=False,
-            allow_photometric_fallback=False,
+            ollama_base_url=resolved_ollama_base_url,
         )
 
-    if normalized in ("fal", "fal_catvton", "catvton"):
-        fal = FalCatVtonProvider(
+    def _make_fal() -> FalCatVtonProvider:
+        return FalCatVtonProvider(
             fal_key=resolved_fal_key,
             fal_vton_model=resolved_fal_model,
             endpoint_url=resolved_fal_url,
@@ -301,21 +234,9 @@ def get_vton_provider(
             private_bucket=private_bucket,
             purge_ttl_minutes=purge_ttl_minutes,
         )
-        return CompositeVtonRouter(
-            fal_provider=fal,
-            photometric_provider=tier4,
-            circuit_breaker=cb,
-            total_timeout_seconds=resolved_total_timeout,
-            circuit_breaker_seconds=resolved_cb_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-            engine_strategy="cloud_only",
-            allow_zerogpu_fallback=False,
-            allow_photometric_fallback=False,
-        )
 
-    if normalized in ("fashn", "fashn_vton"):
-        fashn = FashnVtonProvider(
+    def _make_fashn() -> FashnVtonProvider:
+        return FashnVtonProvider(
             api_key=resolved_fashn_key,
             api_url=resolved_fashn_url,
             model_name=resolved_fashn_model,
@@ -323,124 +244,77 @@ def get_vton_provider(
             private_bucket=private_bucket,
             purge_ttl_minutes=purge_ttl_minutes,
         )
-        return CompositeVtonRouter(
-            fashn_provider=fashn,
-            photometric_provider=tier4,
-            circuit_breaker=cb,
-            total_timeout_seconds=resolved_total_timeout,
-            circuit_breaker_seconds=resolved_cb_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-            engine_strategy="cloud_only",
-            allow_zerogpu_fallback=False,
-            allow_photometric_fallback=False,
-        )
 
-    if normalized in ("hf", "hf_gradio", "hf_gradio_vton"):
-        hf = HuggingFaceZeroGpuVtonProvider(
+    def _make_hf(*, enabled: bool) -> HuggingFaceZeroGpuVtonProvider:
+        return HuggingFaceZeroGpuVtonProvider(
             hf_token=resolved_hf_token,
             timeout_seconds=resolved_hf_timeout,
-            enabled=resolved_hf_enabled,
+            enabled=enabled,
             circuit_breaker=cb,
             tmp_dir=resolved_tmp_dir,
             private_bucket=private_bucket,
             purge_ttl_minutes=purge_ttl_minutes,
         )
+
+    def _make_router(
+        *,
+        strategy: str,
+        local_gpu: LocalGpuVtonProvider | None = None,
+        fal: FalCatVtonProvider | None = None,
+        fashn: FashnVtonProvider | None = None,
+        hf: HuggingFaceZeroGpuVtonProvider | None = None,
+        allow_zg: bool = False,
+        allow_cpu: bool = False,
+    ) -> CompositeVtonRouter:
         return CompositeVtonRouter(
+            fal_provider=fal,
+            fashn_provider=fashn,
+            local_gpu_provider=local_gpu,
             hf_provider=hf,
             photometric_provider=tier4,
             circuit_breaker=cb,
             total_timeout_seconds=resolved_total_timeout,
             circuit_breaker_seconds=resolved_cb_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-            engine_strategy="cloud_only",
-            allow_zerogpu_fallback=resolved_hf_enabled,
-            allow_photometric_fallback=False,
-        )
-
-    # Default "auto": honor TRYON_ENGINE_STRATEGY (`self_hosted | auto | cloud_only`)
-    local_gpu_tier = (
-        LocalGpuVtonProvider(
-            endpoint_url=resolved_local_endpoint,
-            worker_secret=resolved_local_secret,
-            timeout_seconds=resolved_local_timeout,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-        )
-        if (resolved_local_endpoint or "").strip()
-        else None
-    )
-
-    if resolved_strategy == "self_hosted":
-        return CompositeVtonRouter(
-            fal_provider=None,
-            fashn_provider=None,
-            local_gpu_provider=local_gpu_tier,
-            hf_provider=None,
-            photometric_provider=tier4,
-            circuit_breaker=cb,
-            total_timeout_seconds=resolved_total_timeout,
-            circuit_breaker_seconds=resolved_cb_seconds,
             local_vton_circuit_breaker_seconds=resolved_local_cb_seconds,
             private_bucket=private_bucket,
             purge_ttl_minutes=purge_ttl_minutes,
-            engine_strategy="self_hosted",
-            allow_zerogpu_fallback=False,
+            engine_strategy=strategy,
+            allow_zerogpu_fallback=allow_zg,
             allow_photometric_fallback=False,
+            allow_in_process_cpu_engine=allow_cpu,
         )
 
-    fal_tier = (
-        FalCatVtonProvider(
-            fal_key=resolved_fal_key,
-            fal_vton_model=resolved_fal_model,
-            endpoint_url=resolved_fal_url,
-            timeout_seconds=fal_timeout_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
+    if normalized in ("self_hosted", "self_hosted_catvton_local", "local_gpu", "local_gpu_vton", "lan"):
+        return _make_router(
+            strategy="self_hosted",
+            local_gpu=_make_local_gpu(),
+            allow_cpu=resolved_in_process_cpu,
         )
-        if (resolved_fal_key or "").strip()
-        else None
-    )
-    fashn_tier = (
-        FashnVtonProvider(
-            api_key=resolved_fashn_key,
-            api_url=resolved_fashn_url,
-            model_name=resolved_fashn_model,
-            timeout_seconds=fal_timeout_seconds,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
+    if normalized in ("fal", "fal_catvton", "catvton"):
+        return _make_router(strategy="cloud_only", fal=_make_fal())
+    if normalized in ("fashn", "fashn_vton"):
+        return _make_router(strategy="cloud_only", fashn=_make_fashn())
+    if normalized in ("hf", "hf_gradio", "hf_gradio_vton"):
+        return _make_router(
+            strategy="cloud_only",
+            hf=_make_hf(enabled=resolved_hf_enabled),
+            allow_zg=resolved_hf_enabled,
         )
-        if (resolved_fashn_key or "").strip()
-        else None
-    )
-    hf_tier = (
-        HuggingFaceZeroGpuVtonProvider(
-            hf_token=resolved_hf_token,
-            timeout_seconds=resolved_hf_timeout,
-            enabled=resolved_hf_enabled and resolved_allow_zerogpu,
-            circuit_breaker=cb,
-            tmp_dir=resolved_tmp_dir,
-            private_bucket=private_bucket,
-            purge_ttl_minutes=purge_ttl_minutes,
-        )
-        if (resolved_hf_enabled and resolved_allow_zerogpu)
-        else None
-    )
 
-    return CompositeVtonRouter(
-        fal_provider=fal_tier,
-        fashn_provider=fashn_tier,
-        local_gpu_provider=None if resolved_strategy == "cloud_only" else local_gpu_tier,
-        hf_provider=hf_tier,
-        photometric_provider=tier4,
-        circuit_breaker=cb,
-        total_timeout_seconds=resolved_total_timeout,
-        circuit_breaker_seconds=resolved_cb_seconds,
-        local_vton_circuit_breaker_seconds=resolved_local_cb_seconds,
-        private_bucket=private_bucket,
-        purge_ttl_minutes=purge_ttl_minutes,
-        engine_strategy=resolved_strategy,
-        allow_zerogpu_fallback=resolved_allow_zerogpu,
-        allow_photometric_fallback=False,
+    local_gpu_tier = _make_local_gpu() if (resolved_local_endpoint or "").strip() else None
+    if resolved_strategy == "self_hosted":
+        return _make_router(
+            strategy="self_hosted",
+            local_gpu=local_gpu_tier,
+            allow_cpu=resolved_in_process_cpu,
+        )
+
+    return _make_router(
+        strategy=resolved_strategy,
+        local_gpu=None if resolved_strategy == "cloud_only" else local_gpu_tier,
+        fal=_make_fal() if (resolved_fal_key or "").strip() else None,
+        fashn=_make_fashn() if (resolved_fashn_key or "").strip() else None,
+        hf=_make_hf(enabled=True) if (resolved_hf_enabled and resolved_allow_zerogpu) else None,
+        allow_zg=resolved_allow_zerogpu,
+        allow_cpu=resolved_in_process_cpu,
     )

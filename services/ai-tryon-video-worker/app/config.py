@@ -11,6 +11,11 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 HARD_MAX_STREAM_SECONDS = 40
+DEFAULT_DEV_VIDEO_WORKER_SECRETS = frozenset({
+    "tryvibe-vton-worker-secret-dev",
+    "tryvibe-local-vton-secret-dev",
+    "Atelier_Internal_Svc_2026!",
+})
 LiveEngineMode = Literal[
     "stream_vton_trt",
     "catvton_taesd",
@@ -94,6 +99,10 @@ class VideoWorkerSettings(BaseSettings):
 
     service_name: str = "ai-tryon-video-worker"
     service_version: str = "1.0.0"
+    app_env: str = Field(
+        default="development",
+        validation_alias=AliasChoices("APP_ENV", "NODE_ENV"),
+    )
 
     host: str = Field(
         default="0.0.0.0",
@@ -230,6 +239,21 @@ class VideoWorkerSettings(BaseSettings):
         return max(5, min(int(value), HARD_MAX_STREAM_SECONDS))
 
     def model_post_init(self, __context: object) -> None:
+        is_prod = (
+            (self.app_env or "").strip().lower() == "production"
+            or (os.environ.get("APP_ENV") or "").strip().lower() == "production"
+            or (os.environ.get("NODE_ENV") or "").strip().lower() == "production"
+        )
+        secret_clean = (self.worker_secret or "").strip()
+        if is_prod and (
+            not secret_clean
+            or len(secret_clean) < 16
+            or secret_clean in DEFAULT_DEV_VIDEO_WORKER_SECRETS
+        ):
+            raise ValueError(
+                "REMOTE_STREAM_VTON_SECRET / VIDEO_VTON_WORKER_SECRET must be set to a "
+                "strong secret (>= 16 chars, not a dev default) in production."
+            )
         bootstrap_video_worker_env(
             models_dir=self.local_models_dir,
             tmp_dir=self.tmp_dir,

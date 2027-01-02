@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
+import os
 import re
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -15,7 +17,12 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.router import router as tryon_router
+from app.api.forensics_internal import forensics_router
+from app.api.router import (
+    model_styling_router,
+    router as tryon_router,
+    tryon_demand_signals_router,
+)
 from app.api.tryon_v1 import (
     TryOnApiError,
     build_api_error_response,
@@ -32,6 +39,8 @@ from app.providers.mock_provider import get_vton_provider
 from app.security.vton_security_shield import VtonSecurityError
 from app.services.demand_signal import DemandSignalService
 from app.services.lookbook_studio import LookbookStudioService
+from app.services.receipt_forensics import prewarm_cpu_rapidocr_engine
+from app.services.vton_priority_scheduler import VtonPriorityScheduler
 from app.storage.minio_client import MinioStorageClient
 from app.tasks.auto_purge import TryOnAutoPurgeTask
 from app.workers.consumer import TryOnWorkerConsumer
@@ -86,10 +95,13 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         endpoint_url=settings.minio_endpoint_url,
         access_key=settings.minio_access_key,
         secret_key=settings.minio_secret_key,
+        encryption_secret=settings.tryon_temp_encryption_key,
         region=settings.minio_region,
         private_bucket=settings.minio_bucket_private_tryon,
+        documents_bucket=settings.minio_bucket_documents,
         garments_bucket=settings.minio_bucket_garments,
         public_bucket=settings.minio_bucket_public,
+        is_production=(settings.app_env.strip().lower() == "production"),
     )
     provider_candidate_kwargs: dict[str, Any] = {
         "private_bucket": settings.minio_bucket_private_tryon,
@@ -116,6 +128,7 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         ),
         "engine_strategy": getattr(settings, "tryon_engine_strategy", "auto"),
         "allow_zerogpu_fallback": getattr(settings, "tryon_allow_zerogpu_fallback", True),
+        "in_process_cpu_engine": getattr(settings, "in_process_cpu_engine_active", False),
         "total_timeout_seconds": getattr(settings, "tryon_total_timeout_seconds", 130.0),
         "circuit_breaker_seconds": getattr(settings, "tryon_circuit_breaker_seconds", 180),
         "tmp_dir": getattr(settings, "tryon_tmp_dir", None),
@@ -194,7 +207,19 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
         cache_quota=cache_quota,
         catalog_url=settings.catalog_service_url,
         inventory_url=settings.inventory_service_url,
+        internal_secret=settings.internal_service_secret,
     )
+    vton_priority_scheduler = VtonPriorityScheduler(
+        db=db,
+        provider=provider,
+        catalog_url=settings.catalog_service_url,
+        media_url=settings.media_service_url,
+        bff_url=settings.bff_internal_base_url,
+        internal_secret=settings.internal_service_secret,
+        demand_signal_service=demand_signal_service,
+        minio=minio,
+    )
+    worker_consumer.priority_scheduler = vton_priority_scheduler
 
     app.state.settings = settings
     app.state.db = db
@@ -207,6 +232,7 @@ def _attach_runtime_state(app: FastAPI, settings: Settings) -> None:
     app.state.lookbook_studio = lookbook_studio
     app.state.multilayer_parser = multilayer_parser
     app.state.demand_signal_service = demand_signal_service
+    app.state.vton_priority_scheduler = vton_priority_scheduler
 
 
 @asynccontextmanager
@@ -217,18 +243,51 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     worker: TryOnWorkerConsumer = app.state.worker_consumer
     auto_purge: TryOnAutoPurgeTask = app.state.auto_purge
     cache_quota: TryOnCacheQuota = app.state.cache_quota
+    priority_scheduler: VtonPriorityScheduler = app.state.vton_priority_scheduler
 
     await db.initialize()
     await minio.ensure_buckets()
+    await priority_scheduler.start()
     await worker.start()
     if settings.tryon_enable_background_purge:
         auto_purge.start()
+
+    # Pre-warm CPU-only RapidOCR (0 MB GPU VRAM) in background without blocking /ready
+    ocr_prewarm_task: asyncio.Task[bool] | None = None
+    disable_prewarm = (
+        settings.app_env.strip().lower() == "test"
+        or os.environ.get("TRYON_DISABLE_OCR_PREWARM", "").strip().lower() in ("1", "true", "yes")
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if not disable_prewarm:
+        async def _prewarm_rapidocr_bg() -> bool:
+            try:
+                warmed = await asyncio.to_thread(
+                    prewarm_cpu_rapidocr_engine,
+                    settings.tryon_models_dir,
+                )
+                logger.info("RapidOCR CPU background pre-warm finished (warmed=%s)", warmed)
+                return warmed
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("RapidOCR CPU background pre-warm failed: %s", exc)
+                return False
+
+        ocr_prewarm_task = asyncio.create_task(_prewarm_rapidocr_bg())
+    app.state.ocr_prewarm_task = ocr_prewarm_task
+
     try:
         yield
     finally:
+        if ocr_prewarm_task is not None and not ocr_prewarm_task.done():
+            ocr_prewarm_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await ocr_prewarm_task
         multilayer_parser = getattr(app.state, "multilayer_parser", None)
         closers: list[tuple[str, Any]] = [
             ("auto_purge.stop", auto_purge.stop),
+            ("priority_scheduler.stop", priority_scheduler.stop),
             ("worker.stop", worker.stop),
             ("cache_quota.close", cache_quota.close),
             ("db.close", db.close),
@@ -257,6 +316,7 @@ async def _probe_minio_health(endpoint_url: str) -> tuple[bool, int]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved_settings = settings or get_settings()
+    is_prod = (resolved_settings.app_env or "").strip().lower() == "production"
     application = FastAPI(
         title="Fashion Atelier AI Try-On Service",
         version=resolved_settings.service_version,
@@ -266,6 +326,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Socket.io realtime progress, AI Lookbook Studio, and 15-minute MinIO auto-purge."
         ),
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     _attach_runtime_state(application, resolved_settings)
 
@@ -324,6 +387,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if (
             request.url.path.startswith("/v1/tryon")
             or request.url.path.startswith("/internal/tryon")
+            or request.url.path.startswith("/internal/forensics")
             or request.url.path.startswith("/v1/internal")
         ):
             is_consent_err = any(
@@ -405,6 +469,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "dbMode": db.db_mode,
             "workerTransport": worker.worker_transport,
             "rabbitmqConnected": worker.rabbitmq_connected,
+            # shortcut: counts this process only, share the count (Redis) once TRYON_ROLE=worker runs separately
+            "activeGpuJobs": request.app.state.vton_priority_scheduler.get_queue_stats()["activeGpuJobs"],
             "retryTopology": worker.topology.as_dict(),
             "correlationId": getattr(request.state, "correlation_id", ""),
             "traceparent": getattr(request.state, "traceparent", ""),
@@ -513,9 +579,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     application.include_router(tryon_router)
+    application.include_router(model_styling_router)
+    application.include_router(tryon_demand_signals_router)
     application.include_router(v1_router)
     application.include_router(internal_router)
     application.include_router(v1_internal_router)
+    application.include_router(forensics_router)
     return application
 
 

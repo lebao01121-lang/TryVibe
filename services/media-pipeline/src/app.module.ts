@@ -7,7 +7,9 @@ import { HeroAssetLockClient } from './media/hero-asset-lock.client';
 import { InternalMediaController } from './media/internal-media.controller';
 import { MediaController } from './media/media.controller';
 import { MediaService } from './media/media.service';
+import { ModelStylingAssetLockClient } from './media/model-styling-asset-lock.client';
 import { MediaEventPublisherService } from './messaging/media-event-publisher.service';
+import { ChatImageSanitizerService } from './pipeline/chat-image-sanitizer.service';
 import { MediaPipelineController } from './service.controller';
 import { MinioStorageService } from './storage/minio-storage.service';
 
@@ -26,6 +28,8 @@ import { MinioStorageService } from './storage/minio-storage.service';
     MinioStorageService,
     MediaEventPublisherService,
     HeroAssetLockClient,
+    ModelStylingAssetLockClient,
+    ChatImageSanitizerService,
     MediaService,
   ],
 })

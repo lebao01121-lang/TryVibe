@@ -8,6 +8,7 @@ import {
   Permission,
   ReceiptType,
   Role,
+  ROLE_PERMISSIONS,
   type JwtAccessPayload,
 } from '@atelier/contracts';
 import type { Request, Response } from 'express';
@@ -103,7 +104,7 @@ function makeUser(
     sub: `user-${role.toLowerCase()}`,
     email: `${role.toLowerCase()}@atelier.local`,
     roles: [role],
-    permissions: [],
+    permissions: [...(ROLE_PERMISSIONS[role] ?? [])],
     supplierId: null,
     loyaltyTier: 'GOLD',
     mfaVerified: true,
@@ -798,5 +799,119 @@ describe('Stage 7 DoD #1 & #4 — BFF Receipt Verification, E-Invoice RBAC/2FA, 
     // Verify Permission constants exist as expected
     expect(Permission.EINVOICE_MANAGE).toBe('einvoice.manage');
     expect(Permission.EINVOICE_READ).toBe('einvoice.read');
+  });
+
+  it('SEC-COM-03 & P2-01: blocks cross-order ?receiptId IDOR on all 3 storefront receipt-pdf endpoints and removes shadowed duplicate Admin receipt-pdf route', async () => {
+    const config = createMockBffConfig();
+    const proxy = new HttpProxyService(config);
+    const customerA = makeUser(Role.CUSTOMER, { sub: 'cust-A-sec03', email: 'a@tryvibe.vn' });
+    const jwtVerifier = {
+      verifyRequestOptional: vi.fn(async () => customerA),
+    } as unknown as JwtVerifierService;
+    const storefrontCtrl = new StorefrontStage7TaxController(config, proxy, jwtVerifier);
+    const customerCtrl = new CustomerStage7TaxController(config, proxy);
+
+    const fetchedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.includes('/v1/orders/public/lookup')) {
+        return new Response(
+          JSON.stringify({ success: true, data: { orderCode: 'ORD-A-001', status: 'CONFIRMED' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/orders/ORD-A-001')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: { id: 'ord-a-1', orderCode: 'ORD-A-001', userId: 'cust-A-sec03' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/receipts/by-order/ORD-A-001')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: [{ id: 'rcpt-order-a-1111', receiptNumber: 'BL-2026-0001', orderCode: 'ORD-A-001' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/receipts/by-order/ORD-A-001/pdf')) {
+        return new Response(Buffer.from('%PDF-1.4\n%Own Receipt\n%%EOF\n', 'binary'), {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        });
+      }
+      return new Response(JSON.stringify({ success: false }), { status: 404 });
+    });
+
+    const victimReceiptId = 'rcpt-victim-b-9999';
+
+    // 1. Lookup receipt-pdf with foreign receiptId -> 403 FORBIDDEN (never calls /pdf)
+    const lookupIdorCap = createCaptureRes();
+    await storefrontCtrl.downloadLookupReceiptPdf(
+      { orderCode: 'ORD-A-001', contact: '0901234567', receiptId: victimReceiptId },
+      createMockReq(),
+      lookupIdorCap.res,
+    );
+    expect(lookupIdorCap.getStatus()).toBe(403);
+
+    // 2. Storefront order receipt-pdf with foreign receiptId -> 403 FORBIDDEN
+    const orderIdorCap = createCaptureRes();
+    await storefrontCtrl.downloadStorefrontOrderReceiptPdf(
+      'ORD-A-001',
+      victimReceiptId,
+      undefined,
+      createMockReq(),
+      orderIdorCap.res,
+    );
+    expect(orderIdorCap.getStatus()).toBe(403);
+
+    // 3. Customer /me/orders/:code/receipt-pdf with foreign receiptId -> 403 FORBIDDEN
+    const myIdorCap = createCaptureRes();
+    await customerCtrl.downloadMyOrderReceiptPdf(
+      'ORD-A-001',
+      victimReceiptId,
+      undefined,
+      createMockReq(),
+      myIdorCap.res,
+      customerA,
+    );
+    expect(myIdorCap.getStatus()).toBe(403);
+    expect(fetchedUrls.some((u) => u.includes('/pdf'))).toBe(false);
+
+    // 4. Own receiptId succeeds -> 200 PDF
+    const ownOkCap = createCaptureRes();
+    await customerCtrl.downloadMyOrderReceiptPdf(
+      'ORD-A-001',
+      'rcpt-order-a-1111',
+      undefined,
+      createMockReq(),
+      ownOkCap.res,
+      customerA,
+    );
+    expect(ownOkCap.getStatus()).toBe(200);
+    expect(ownOkCap.getContentType()).toBe('application/pdf');
+
+    // 5. P2-01: Canonical GET /api/v1/admin/receipts/:id/pdf lives ONLY in AdminStage7TaxController
+    // with RequireAnyPermission(EINVOICE_READ, ORDER_READ)
+    const reflector = new Reflector();
+    const adminGuard = new AdminPortalGuard(reflector, config);
+    const orderReader = makeUser(Role.ORDER_STAFF, {
+      permissions: [Permission.ORDER_READ],
+      mfaVerified: false,
+    });
+    expect(
+      adminGuard.canActivate(
+        createGuardContext(
+          orderReader,
+          AdminStage7TaxController.prototype.getReceiptPdf as (...args: unknown[]) => unknown,
+          AdminStage7TaxController,
+        ),
+      ),
+    ).toBe(true);
   });
 });

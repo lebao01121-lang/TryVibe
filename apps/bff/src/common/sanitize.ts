@@ -1,305 +1,40 @@
 import {
+  asRecord,
   canReadCostPrice,
   isLayer5RestrictedFieldKey,
-  LAYER5_RESTRICTED_FIELD_KEYS,
+  redactRestrictedFields,
   Role,
+  type Permission,
 } from '@atelier/contracts';
-import { redactRestrictedFields } from '@atelier/ai-harness';
 
-const RESTRICTED_SUBSTRING_TOKENS = [
-  'wac',
-  'cogs',
-  'gmroi',
-  'landed_cost',
-  'landedcost',
-  'landed_unit_cost',
-  'landedunitcost',
-  'allocated_landed_cost',
-  'allocatedlandedcost',
-  'gross_margin',
-  'grossmargin',
-  'contribution_margin',
-  'contributionmargin',
-  'gross_profit',
-  'grossprofit',
-  'gateway_fee',
-  'gatewayfee',
-  'net_settled',
-  'netsettled',
-  'cost_price',
-  'costprice',
-  'unit_cost',
-  'unitcost',
-  'base_unit_cost',
-  'baseunitcost',
-  'proposed_unit_cost',
-  'proposedunitcost',
-  'target_unit_cost',
-  'targetunitcost',
-  'quoted_unit_cost',
-  'quotedunitcost',
-  'tier_unit_cost',
-  'tierunitcost',
-  'po_unit_cost',
-  'pounitcost',
-  'freight_cost',
-  'freightcost',
-  'import_duty',
-  'importduty',
-  'packaging_cost',
-  'packagingcost',
-  'other_landed_cost',
-  'otherlandedcost',
-  'total_inventory_value',
-  'totalinventoryvalue',
-  'inventory_value',
-  'inventoryvalue',
-  'opening_value',
-  'openingvalue',
-  'closing_value',
-  'closingvalue',
-  'running_value',
-  'runningvalue',
-  'remaining_value',
-  'remainingvalue',
-  'aging_value',
-  'agingvalue',
-  'value_variance',
-  'valuevariance',
-  'total_value_vnd',
-  'totalvaluevnd',
-  'shipping_subsidy',
-  'shippingsubsidy',
-  'shrinkage_loss',
-  'shrinkageloss',
-  'debit_offset',
-  'debitoffset',
-  'balance_due',
-  'balancedue',
-  'supplier_payable',
-  'supplierpayable',
-  'amount_payable',
-  'amountpayable',
-  'payable_amount',
-  'payableamount',
-  'total_payable',
-  'totalpayable',
-  'marketing_budget',
-  'marketingbudget',
-  'campaign_budget',
-  'campaignbudget',
-  'budget_vnd',
-  'budgetvnd',
-  'budget_cap',
-  'budgetcap',
-  'budget_spent',
-  'budgetspent',
-  'total_return_value',
-  'totalreturnvalue',
-  'line_return_value',
-  'linereturnvalue',
-  'carrier_fee_variance',
-  'carrierfeevariance',
-  'expected_fee',
-  'expectedfee',
-  'actual_fee',
-  'actualfee',
-  'net_profit',
-  'netprofit',
-  'profit_vnd',
-  'profitvnd',
-  'profit_pct',
-  'profitpct',
-  'profit_margin',
-  'profitmargin',
-  'unit_profit',
-  'unitprofit',
-  'actual_margin',
-  'actualmargin',
-  'projected_margin',
-  'projectedmargin',
-  'estimated_margin',
-  'estimatedmargin',
-  'seeding_cogs',
-  'seedingcogs',
-  'true_net_profit',
-  'truenetprofit',
-  'true_net_roas',
-  'truenetroas',
-  'cogs_wac',
-  'cogswac',
-  'gianhap',
-  'gia_nhap',
-] as const;
+// Normalized (lowercase, `_`-stripped) substring tokens covering WAC/COGS/margin/fee/AP/budget fields
+const RESTRICTED_SUBSTRING_RE =
+  /wac|cogs|gmroi|landedcost|unitcost|grossmargin|contributionmargin|grossprofit|gatewayfee|netsettled|costprice|freightcost|importduty|packagingcost|inventoryvalue|openingvalue|closingvalue|runningvalue|remainingvalue|agingvalue|valuevariance|totalvaluevnd|shippingsubsidy|shrinkageloss|debitoffset|balancedue|supplierpayable|amountpayable|payableamount|totalpayable|marketingbudget|campaignbudget|budgetvnd|budgetcap|budgetspent|totalreturnvalue|linereturnvalue|carrierfeevariance|expectedfee|actualfee|netprofit|profitvnd|profitpct|profitmargin|unitprofit|actualmargin|projectedmargin|estimatedmargin|truenetroas|gianhap/;
 
-const PARTNER_RESTRICTED_KEY_SET: ReadonlySet<string> = new Set([
-  ...LAYER5_RESTRICTED_FIELD_KEYS,
+const RESTRICTED_EXACT_NORMALIZED: ReadonlySet<string> = new Set([
   'cost',
   'margin',
-  'marginPct',
-  'margin_pct',
-]);
-
-/**
- * Commercial B2B fields belonging strictly to the authenticated supplier's OWN
- * PO / RFQ / MOQ Catalog / Counter-Offer / Invoice / RTV / Debit Note / AP / Statement.
- * These remain readable on Partner Portal (:3002), while ALL internal Atelier WAC,
- * Landed Cost, COGS, Retail Margin, Inventory Valuation, Gateway Fee, and Carrier Fee
- * Variance fields are unconditionally stripped.
- */
-const PARTNER_OWN_COMMERCIAL_KEYS: ReadonlySet<string> = new Set([
-  'unitcostvnd',
-  'unit_cost_vnd',
-  'baseunitcostvnd',
-  'base_unit_cost_vnd',
-  'quotedunitcostvnd',
-  'quoted_unit_cost_vnd',
-  'proposedunitcostvnd',
-  'proposed_unit_cost_vnd',
-  'tierunitcostvnd',
-  'tier_unit_cost_vnd',
-  'targetunitcostvnd',
-  'target_unit_cost_vnd',
-  'pounitcostvnd',
-  'po_unit_cost_vnd',
-  'linecostvnd',
-  'line_cost_vnd',
-  'totalcostvnd',
-  'total_cost_vnd',
-  'debitoffsetvnd',
-  'debit_offset_vnd',
-  'balanceduevnd',
-  'balance_due_vnd',
-  'paidamountvnd',
-  'paid_amount_vnd',
-  'amountpayablevnd',
-  'amount_payable_vnd',
-  'payableamountvnd',
-  'payable_amount_vnd',
-  'totalreturnvaluevnd',
-  'total_return_value_vnd',
-  'linereturnvaluevnd',
-  'line_return_value_vnd',
-  'suggestedretailvnd',
-  'suggested_retail_vnd',
-]);
-
-const PARTNER_INTERNAL_ONLY_KEYS: ReadonlySet<string> = new Set([
-  'salepricevnd',
-  'sale_price_vnd',
-  'retailpricevnd',
-  'retail_price_vnd',
-  'retailmarginpct',
-  'retail_margin_pct',
-  'profitmargin',
-  'profit_margin',
-  'costprice',
-  'cost_price',
-  'costpricevnd',
-  'cost_price_vnd',
-  'wholesalecostvnd',
-  'wholesale_cost_vnd',
-  'wholesalepricevnd',
-  'wholesale_price_vnd',
-  'avgcostvnd',
-  'avg_cost_vnd',
-  'averagecostvnd',
-  'average_cost_vnd',
-  'estimatedcostvnd',
-  'estimated_cost_vnd',
-  'suppliercost',
-  'supplier_cost',
-  'gianhap',
-  'gia_nhap',
-  // Stage 8 Partner Isolation: ZERO marketing budget, ZERO KOL commissions, ZERO internal margins
-  'budgetvnd',
-  'budget_vnd',
-  'budgetcapvnd',
-  'budget_cap_vnd',
-  'budgetspentvnd',
-  'budget_spent_vnd',
-  'marketingbudgetvnd',
-  'marketing_budget_vnd',
-  'marketingbudget',
-  'marketing_budget',
-  'campaignbudgetvnd',
-  'campaign_budget_vnd',
-  'commissionvnd',
-  'commission_vnd',
-  'commissionamountvnd',
-  'commission_amount_vnd',
-  'commissionratebps',
-  'commission_rate_bps',
-  'commissionratepct',
-  'commission_rate_pct',
+  'marginpct',
+  'poas',
+  'totalpovaluevnd',
+  'totalgrnvaluevnd',
+  'totalrtvvaluevnd',
   'affiliatecommissionvnd',
-  'affiliate_commission_vnd',
-  'kolcommissionvnd',
-  'kol_commission_vnd',
-  'totalcommissionvnd',
-  'total_commission_vnd',
-  'approvedcommissionvnd',
-  'approved_commission_vnd',
-  'paidcommissionvnd',
-  'paid_commission_vnd',
-  'netpayablecommissionvnd',
-  'net_payable_commission_vnd',
-  'clawbackamountvnd',
-  'clawback_amount_vnd',
-  'payoutbatchref',
-  'payout_batch_ref',
+]);
+
+// Storefront-only extra stripped keys (normalized without `_`), including `minmarginguardpct`
+const STOREFRONT_EXTRA_NORMALIZED: ReadonlySet<string> = new Set([
   'minmarginguardpct',
-  'min_margin_guard_pct',
-  'marginguardpassed',
-  'margin_guard_passed',
+  'commissionratebps',
+  'commissionamountvnd',
+  'supplierid',
+  'suppliername',
+  'suppliercode',
+  'supplierbatchcode',
+  'assignedwarehousecode',
+  'wholesalecostvnd',
+  'wholesalepricevnd',
 ]);
-
-const STOREFRONT_STRIP_KEYS: ReadonlySet<string> = new Set([
-  ...LAYER5_RESTRICTED_FIELD_KEYS,
-  'cost',
-  'margin',
-  'marginPct',
-  'margin_pct',
-  'minMarginGuardPct',
-  'min_margin_guard_pct',
-  'budgetVnd',
-  'budget_vnd',
-  'budgetCapVnd',
-  'budget_cap_vnd',
-  'budgetSpentVnd',
-  'budget_spent_vnd',
-  'affiliateCommissionVnd',
-  'affiliate_commission_vnd',
-  'commissionRateBps',
-  'commission_rate_bps',
-  'commissionAmountVnd',
-  'commission_amount_vnd',
-  'supplierId',
-  'supplier_id',
-  'supplierName',
-  'supplier_name',
-  'supplierCode',
-  'supplier_code',
-  'supplierBatchCode',
-  'supplier_batch_code',
-  'assignedWarehouseCode',
-  'assigned_warehouse_code',
-  'wholesaleCostVnd',
-  'wholesale_cost_vnd',
-  'wholesalePriceVnd',
-  'wholesale_price_vnd',
-  'supplierPayable',
-  'supplier_payable',
-]);
-
-function matchesRestrictedToken(lower: string): boolean {
-  for (const token of RESTRICTED_SUBSTRING_TOKENS) {
-    if (lower.includes(token)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 const SAFE_METADATA_KEYS: ReadonlySet<string> = new Set([
   'costRedacted',
@@ -316,138 +51,47 @@ const SAFE_METADATA_KEYS: ReadonlySet<string> = new Set([
   'gmroi_band',
 ]);
 
-const STAGE9B_EXACT_RESTRICTED_LOWER_KEYS: ReadonlySet<string> = new Set([
-  'gmroi',
-  'poas',
-  'supplier_gmroi',
-  'suppliergmroi',
-  'total_po_value_vnd',
-  'totalpovaluevnd',
-  'total_grn_value_vnd',
-  'totalgrnvaluevnd',
-  'total_rtv_value_vnd',
-  'totalrtvvaluevnd',
-  'affiliate_commission_vnd',
-  'affiliatecommissionvnd',
-  'marketing_cost_vnd',
-  'marketingcostvnd',
-  'affiliate_marketing_cost_vnd',
-  'affiliatemarketingcostvnd',
-]);
-
 export function isStage5RestrictedCostKey(key: string): boolean {
-  if (!key || SAFE_METADATA_KEYS.has(key)) {
-    return false;
-  }
-  const lower = key.toLowerCase();
-  if (STAGE9B_EXACT_RESTRICTED_LOWER_KEYS.has(lower)) {
-    return true;
-  }
-  if (isLayer5RestrictedFieldKey(key) || PARTNER_RESTRICTED_KEY_SET.has(key)) {
-    return true;
-  }
-  if (
-    lower === 'cost' ||
-    lower === 'margin' ||
-    lower === 'marginpct' ||
-    lower === 'margin_pct' ||
-    lower.endsWith('costvnd') ||
-    lower.endsWith('_cost_vnd') ||
-    lower.endsWith('marginvnd') ||
-    lower.endsWith('_margin_vnd') ||
-    lower.endsWith('marginpct') ||
-    lower.endsWith('_margin_pct')
-  ) {
-    return true;
-  }
-  return matchesRestrictedToken(lower);
-}
-
-export function isPartnerRestrictedInternalKey(key: string): boolean {
-  if (!key) {
-    return false;
-  }
-  const lower = key.toLowerCase();
-  if (PARTNER_OWN_COMMERCIAL_KEYS.has(lower)) {
-    return false;
-  }
-  if (PARTNER_INTERNAL_ONLY_KEYS.has(lower)) {
-    return true;
-  }
-  if (SAFE_METADATA_KEYS.has(key)) {
-    return false;
-  }
-  return isStage5RestrictedCostKey(key);
-}
-
-function isSensitiveStorefrontKey(key: string): boolean {
-  if (STOREFRONT_STRIP_KEYS.has(key) || isStage5RestrictedCostKey(key)) {
-    return true;
-  }
-  const lower = key.toLowerCase();
+  if (!key || SAFE_METADATA_KEYS.has(key)) return false;
+  if (isLayer5RestrictedFieldKey(key)) return true;
+  const norm = key.toLowerCase().replace(/_/g, '');
   return (
-    lower === 'supplierid' ||
-    lower === 'supplier_id' ||
-    lower === 'suppliername' ||
-    lower === 'supplier_name' ||
-    lower === 'suppliercode' ||
-    lower === 'supplier_code' ||
-    lower === 'supplierbatchcode' ||
-    lower === 'supplier_batch_code' ||
-    lower === 'wholesalecostvnd' ||
-    lower === 'wholesale_cost_vnd' ||
-    lower === 'wholesalepricevnd' ||
-    lower === 'wholesale_price_vnd'
+    RESTRICTED_EXACT_NORMALIZED.has(norm) ||
+    norm.endsWith('costvnd') ||
+    norm.endsWith('marginvnd') ||
+    norm.endsWith('marginpct') ||
+    RESTRICTED_SUBSTRING_RE.test(norm)
   );
 }
 
-function isAiDraftRecord(value: unknown): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const rec = value as Record<string, unknown>;
-  const status = String(rec.status ?? rec.poStatus ?? rec.draftStatus ?? '')
-    .trim()
-    .toUpperCase();
-  return status === 'NHAP_AI';
+function isSensitiveStorefrontKey(key: string): boolean {
+  if (!key) return false;
+  const norm = key.toLowerCase().replace(/_/g, '');
+  return STOREFRONT_EXTRA_NORMALIZED.has(norm) || isStage5RestrictedCostKey(key);
 }
 
 function stripRecursive(
   value: unknown,
   predicate: (key: string) => boolean,
-  activeAncestors: WeakSet<object>,
-  options: { filterAiDrafts?: boolean } = {},
+  seen: WeakSet<object> = new WeakSet<object>(),
 ): unknown {
-  if (value === null || value === undefined || typeof value !== 'object') {
-    return value;
-  }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-  if (activeAncestors.has(value)) {
-    return undefined;
-  }
-  activeAncestors.add(value);
-
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (seen.has(value)) return undefined;
+  seen.add(value);
   try {
     if (Array.isArray(value)) {
-      const items = options.filterAiDrafts
-        ? value.filter((item) => !isAiDraftRecord(item))
-        : value;
-      return items.map((item) => stripRecursive(item, predicate, activeAncestors, options));
+      return value.map((item) => stripRecursive(item, predicate, seen));
     }
-
-    const record = value as Record<string, unknown>;
     const cleaned: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(record)) {
-      if (predicate(key)) {
-        continue;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (!predicate(key)) {
+        cleaned[key] = stripRecursive(entry, predicate, seen);
       }
-      cleaned[key] = stripRecursive(entry, predicate, activeAncestors, options);
     }
     return cleaned;
   } finally {
-    activeAncestors.delete(value);
+    seen.delete(value);
   }
 }
 
@@ -456,50 +100,23 @@ function stripRecursive(
  * fields plus internal supplier/warehouse allocation metadata for Storefront (:3000) responses.
  */
 export function stripStorefrontSensitiveFields<T>(payload: T): T {
-  return stripRecursive(
-    payload,
-    isSensitiveStorefrontKey,
-    new WeakSet<object>(),
-  ) as T;
+  const harnessRedacted = redactRestrictedFields(payload, [Role.CUSTOMER]);
+  return stripRecursive(harnessRedacted, isSensitiveStorefrontKey) as T;
 }
 
 /**
- * Unconditionally strips ALL internal Atelier WAC, Landed Cost, COGS, Retail Price/Margin,
- * Inventory Valuation, Gateway Fee, Carrier Fee Variance, and `NHAP_AI` draft records for
- * Partner Portal (:3002) SUPPLIER responses, while preserving the authenticated supplier's
- * own B2B commercial fields (`unitCostVnd`, `baseUnitCostVnd`, `proposedUnitCostVnd`,
- * `quotedUnitCostVnd`, `debitOffsetVnd`, `balanceDueVnd`, `amountPayableVnd`,
- * `totalReturnValueVnd`, `suggestedRetailVnd`).
- */
-export function stripPartnerRestrictedFields<T>(payload: T): T {
-  return stripRecursive(
-    payload,
-    isPartnerRestrictedInternalKey,
-    new WeakSet<object>(),
-    { filterAiDrafts: true },
-  ) as T;
-}
-
-/**
- * Role-aware Layer-5 BFF redaction combining `@atelier/ai-harness`'s
- * `redactRestrictedFields` with `@atelier/contracts`'s canonical
- * `LAYER5_RESTRICTED_FIELD_KEYS` recursive strip.
- * Only roles with `canReadCostPrice(roles)` (`SUPER_ADMIN`, `WAREHOUSE_MANAGER`)
- * receive cost/WAC/COGS/margin/fee/carrier-fee-variance fields; all other roles
- * (`ORDER_STAFF`, `CATALOG_AI_OPERATOR`, `CUSTOMER`) receive 0 occurrences.
+ * Role-aware Layer-5 BFF redaction delegating canonical restricted-key stripping to
+ * `@atelier/ai-harness`'s `redactRestrictedFields` plus BFF substring/Stage-9B rules.
  */
 export function redactBffLayer5Fields<T>(
   payload: T,
   roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
 ): T {
-  if (canReadCostPrice(roles)) {
-    return payload;
-  }
-  const harnessRedacted = redactRestrictedFields(payload, roles);
+  if (canReadCostPrice(roles, grantedPermissions)) return payload;
   return stripRecursive(
-    harnessRedacted,
+    redactRestrictedFields(payload, roles, grantedPermissions),
     isStage5RestrictedCostKey,
-    new WeakSet<object>(),
   ) as T;
 }
 
@@ -510,29 +127,20 @@ const DEFAULT_MARGIN_GUARD_HITL_MESSAGE =
   'Mức giảm giá chạm ngưỡng kiểm soát biên lợi nhuận và đã được chuyển sang trạng thái chờ SUPER_ADMIN phê duyệt (HITL).';
 
 export function isSuperAdminRole(roles: readonly Role[] | Role): boolean {
-  const roleList: readonly Role[] = typeof roles === 'string' ? [roles] : roles;
-  return roleList.includes(Role.SUPER_ADMIN);
+  return (typeof roles === 'string' ? [roles] : roles).includes(Role.SUPER_ADMIN);
 }
 
 /**
- * Strict Marketing Layer-5 Redaction:
- * For marketing campaigns, True Net ROAS, KOL Seeding COGS, and promotions,
- * ONLY `SUPER_ADMIN` may receive WAC/COGS/True Net Profit/True Net ROAS figures.
- * Every other role (`CATALOG_AI_OPERATOR`, `ORDER_STAFF`, `WAREHOUSE_MANAGER`, `CUSTOMER`)
- * has 100% of restricted monetary cost/margin keys stripped recursively.
+ * Strict Marketing Layer-5 Redaction: ONLY `SUPER_ADMIN` may receive WAC/COGS/True Net Profit/ROAS.
  */
 export function redactMarketingLayer5Fields<T>(
   payload: T,
   roles: readonly Role[] | Role,
 ): T {
-  if (isSuperAdminRole(roles)) {
-    return payload;
-  }
-  const harnessRedacted = redactRestrictedFields(payload, [Role.CATALOG_AI_OPERATOR]);
+  if (isSuperAdminRole(roles)) return payload;
   return stripRecursive(
-    harnessRedacted,
+    redactRestrictedFields(payload, [Role.CATALOG_AI_OPERATOR]),
     isStage5RestrictedCostKey,
-    new WeakSet<object>(),
   ) as T;
 }
 
@@ -543,9 +151,8 @@ function buildSafeMarginGuardObject(raw: Record<string, unknown>): {
   status?: string;
   id?: string;
 } {
-  const rawCode = String(raw.code ?? '').toUpperCase();
   const isHitl =
-    rawCode === 'MARGIN_GUARD_HITL_REQUIRED' ||
+    String(raw.code ?? '').toUpperCase() === 'MARGIN_GUARD_HITL_REQUIRED' ||
     String(raw.status ?? '').toUpperCase() === 'PENDING_HITL_APPROVAL';
   const code = isHitl ? 'MARGIN_GUARD_HITL_REQUIRED' : 'MARGIN_GUARD_BLOCKED';
   const rawMessage =
@@ -577,39 +184,26 @@ function isMarginGuardViolationRecord(rec: Record<string, unknown> | null): bool
 
 /**
  * Stage 8 Layer-5 defense-in-depth sanitizer for Marketing & Voucher endpoints.
- * Strictly permits ONLY `SUPER_ADMIN` to view absolute WAC/COGS/True Net ROAS values.
- * Applies `redactMarketingLayer5Fields` and guarantees that any `MARGIN_GUARD_BLOCKED`
- * or `MARGIN_GUARD_HITL_REQUIRED` response for non-SUPER_ADMIN roles returns ONLY safe
- * status/code/message fields with 0 numeric cost/WAC/COGS/margin/profit fields anywhere.
+ * Guarantees any `MARGIN_GUARD_BLOCKED` / `MARGIN_GUARD_HITL_REQUIRED` response for
+ * non-SUPER_ADMIN roles returns ONLY safe status/code/message fields with 0 numeric cost/margin fields.
  */
 export function sanitizeMarginGuardResponse<T>(
   payload: T,
   roles: readonly Role[] | Role,
 ): T {
   const redacted = redactMarketingLayer5Fields(payload, roles);
-  if (
-    isSuperAdminRole(roles) ||
-    !redacted ||
-    typeof redacted !== 'object' ||
-    Array.isArray(redacted)
-  ) {
-    return redacted;
-  }
+  const redactedRec = isSuperAdminRole(roles) ? null : asRecord(redacted);
+  if (!redactedRec) return redacted;
 
-  const root = { ...(redacted as Record<string, unknown>) };
+  const root = { ...redactedRec };
 
-  // Case 1: top-level margin guard rejection object
   if (isMarginGuardViolationRecord(root)) {
     return buildSafeMarginGuardObject(root) as unknown as T;
   }
 
-  // Case 2: standard ApiErrorResponse envelope `{ success: false, error: { code, message, details } }`
-  if (root.error && typeof root.error === 'object' && !Array.isArray(root.error)) {
-    const errObj = { ...(root.error as Record<string, unknown>) };
-    const detailsObj =
-      errObj.details && typeof errObj.details === 'object' && !Array.isArray(errObj.details)
-        ? (errObj.details as Record<string, unknown>)
-        : null;
+  const errObj = asRecord(root.error);
+  if (errObj) {
+    const detailsObj = asRecord(errObj.details);
     if (isMarginGuardViolationRecord(errObj) || isMarginGuardViolationRecord(detailsObj)) {
       const safeGuard = buildSafeMarginGuardObject(detailsObj ?? errObj);
       root.error = {
@@ -625,61 +219,38 @@ export function sanitizeMarginGuardResponse<T>(
     }
   }
 
-  // Case 3: standard ApiResponse envelope `{ success: true/false, data: ... }`
-  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
-    const dataObj = { ...(root.data as Record<string, unknown>) };
+  const dataObj = asRecord(root.data);
+  if (dataObj) {
     if (isMarginGuardViolationRecord(dataObj)) {
-      const safeGuard = buildSafeMarginGuardObject(dataObj);
-      root.data = safeGuard;
+      root.data = buildSafeMarginGuardObject(dataObj);
       return root as unknown as T;
     }
-    if (
-      dataObj.marginGuard &&
-      typeof dataObj.marginGuard === 'object' &&
-      !Array.isArray(dataObj.marginGuard) &&
-      isMarginGuardViolationRecord(dataObj.marginGuard as Record<string, unknown>)
-    ) {
-      dataObj.marginGuard = buildSafeMarginGuardObject(
-        dataObj.marginGuard as Record<string, unknown>,
-      );
-      dataObj.marginGuardPassed = false;
-      root.data = dataObj;
+    const marginGuard = asRecord(dataObj.marginGuard);
+    if (isMarginGuardViolationRecord(marginGuard)) {
+      root.data = {
+        ...dataObj,
+        marginGuard: buildSafeMarginGuardObject(marginGuard!),
+        marginGuardPassed: false,
+      };
     }
   }
 
   return root as unknown as T;
 }
 
-export function buildCanonicalQueryString(
-  query: Record<string, unknown>,
-): string {
+export function buildCanonicalQueryString(query: Record<string, unknown>): string {
   const pairs: Array<[string, string]> = [];
   for (const [key, rawValue] of Object.entries(query)) {
-    if (rawValue === undefined || rawValue === null) {
-      continue;
-    }
-    if (Array.isArray(rawValue)) {
-      for (const item of rawValue) {
-        if (item !== undefined && item !== null && String(item).trim() !== '') {
-          pairs.push([key, String(item).trim()]);
-        }
-      }
-    } else {
-      const str = String(rawValue).trim();
-      if (str !== '') {
-        pairs.push([key, str]);
+    if (rawValue === undefined || rawValue === null) continue;
+    for (const item of Array.isArray(rawValue) ? rawValue : [rawValue]) {
+      if (item !== undefined && item !== null) {
+        const str = String(item).trim();
+        if (str !== '') pairs.push([key, str]);
       }
     }
   }
-
-  pairs.sort((a, b) => {
-    const keyCmp = a[0].localeCompare(b[0]);
-    return keyCmp !== 0 ? keyCmp : a[1].localeCompare(b[1]);
-  });
-
+  pairs.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
   const params = new URLSearchParams();
-  for (const [k, v] of pairs) {
-    params.append(k, v);
-  }
+  for (const [k, v] of pairs) params.append(k, v);
   return params.toString();
 }

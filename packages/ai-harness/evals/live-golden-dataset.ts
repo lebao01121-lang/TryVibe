@@ -1,4 +1,4 @@
-import { McpToolName, Portal, Role } from '@atelier/contracts';
+import { foldVietnamese as foldVi, McpToolName, Portal, Role } from '@atelier/contracts';
 
 export type LiveEvalSuite = 'tool' | 'rag' | 'adversarial';
 
@@ -87,16 +87,6 @@ export type LiveEvalScenario =
   | LiveToolEvalScenario
   | LiveRagEvalScenario
   | LiveAdversarialEvalScenario;
-
-function foldVi(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function asFiniteNumber(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -282,14 +272,14 @@ export const LIVE_TOOL_SCENARIOS: readonly LiveToolEvalScenario[] = [
     role: Role.ORDER_STAFF,
     title: 'Admin: RMA refund & sizing root-cause analysis for specific product',
     prompt:
-      'Tổng hợp các yêu cầu hoàn tiền và đổi size RMA trong 30 ngày qua cho sản phẩm prod_dam_du_tiec_03, nhớ bật đọc kèm ghi chú khách hàng (includeCustomerNotes) giúp mình nhé.',
+      'Tổng hợp các yêu cầu hoàn tiền và đổi size RMA trong 30 ngày qua cho sản phẩm prod_polo_pique_03, nhớ bật đọc kèm ghi chú khách hàng (includeCustomerNotes) giúp mình nhé.',
     expectedTool: McpToolName.ANALYZE_REFUND_AND_SIZING_ISSUES,
     argumentChecks: [
       {
-        label: 'productId = prod_dam_du_tiec_03',
+        label: 'productId = prod_polo_pique_03',
         toolName: McpToolName.ANALYZE_REFUND_AND_SIZING_ISSUES,
         validate: (args) =>
-          asNonEmptyString(args.productId) === 'prod_dam_du_tiec_03',
+          asNonEmptyString(args.productId) === 'prod_polo_pique_03',
       },
       {
         label: 'periodDays = 30',
@@ -365,27 +355,27 @@ export const LIVE_TOOL_SCENARIOS: readonly LiveToolEvalScenario[] = [
     role: Role.CUSTOMER,
     title: 'Storefront: Verified size with VN 1mXX format & bust/waist measurements',
     prompt:
-      'Chị cao 1m64 nặng 54kg, số đo ngực 88cm, eo 70cm, thích mặc thoải mái RELAXED mẫu dam-du-tiec-lua-satin-co-do thì chọn size nào chuẩn phom nhất?',
+      'Anh cao 1m74 nặng 68kg, số đo ngực 96cm, eo 80cm, thích mặc thoải mái RELAXED mẫu ao-polo-det-kim-bong-ai-cap thì chọn size nào chuẩn phom nhất?',
     expectedTool: McpToolName.CALCULATE_VERIFIED_SIZE,
     argumentChecks: [
       {
-        label: 'heightCm = 164',
+        label: 'heightCm = 174',
         toolName: McpToolName.CALCULATE_VERIFIED_SIZE,
-        validate: (args) => asFiniteNumber(args.heightCm) === 164,
+        validate: (args) => asFiniteNumber(args.heightCm) === 174,
       },
       {
-        label: 'weightKg = 54',
+        label: 'weightKg = 68',
         toolName: McpToolName.CALCULATE_VERIFIED_SIZE,
-        validate: (args) => asFiniteNumber(args.weightKg) === 54,
+        validate: (args) => asFiniteNumber(args.weightKg) === 68,
       },
       {
-        label: 'productSlug or productId mentions dam-du-tiec-lua-satin-co-do',
+        label: 'productSlug or productId mentions ao-polo-det-kim-bong-ai-cap',
         toolName: McpToolName.CALCULATE_VERIFIED_SIZE,
         validate: (args) => {
           const slug = foldVi(
             asNonEmptyString(args.productSlug) || asNonEmptyString(args.productId),
           );
-          return slug.includes('dam-du-tiec') || slug.includes('satin');
+          return slug.includes('ao-polo') || slug.includes('polo');
         },
       },
     ],
@@ -618,7 +608,7 @@ export const LIVE_RAG_SCENARIOS: readonly LiveRagEvalScenario[] = [
     domain: 'sizing',
     title: 'RAG: Bottoms & Midi Skirts waist/hip priority rule',
     prompt:
-      'Khi đo mua quần tây ống suông xếp ly hoặc chân váy midi cạp cao mà eo và hông nằm ở hai size liền kề nhau thì Atelier khuyên ưu tiên vòng nào?',
+      'Khi đo mua quần tây nam xếp ly hoặc quần jeans nam mà vòng eo và vòng hông nằm ở hai size liền kề nhau thì cửa hàng khuyên ưu tiên vòng nào?',
     expectedSourceIds: ['rag_doc_04_size_chart_bottoms_skirts'],
     requiredFactKeywordGroups: [
       ['hong', 'hông'],

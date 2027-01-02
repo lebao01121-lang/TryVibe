@@ -137,6 +137,10 @@ CREATE TABLE IF NOT EXISTS processed_events (
   PRIMARY KEY (consumer_group, event_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_outbox_events_pending_relay
+  ON outbox_events (next_retry_at ASC, created_at ASC)
+  WHERE published_at IS NULL AND dead_lettered_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS idx_payment_tx_order_code
   ON payment_transactions (order_code, created_at DESC);
 
@@ -174,8 +178,14 @@ CREATE TABLE IF NOT EXISTS receipt_sequences (
 CREATE TABLE IF NOT EXISTS payment_receipts (
   id UUID PRIMARY KEY,
   receipt_number VARCHAR(32) UNIQUE NOT NULL,
+  receipt_year INT NULL,
+  seq_no BIGINT NULL,
+  parent_receipt_id UUID NULL REFERENCES payment_receipts(id),
   order_id UUID NOT NULL,
   order_code VARCHAR(32) NOT NULL,
+  order_channel VARCHAR(24) NOT NULL DEFAULT 'STOREFRONT',
+  cashier_display_name VARCHAR(160) NOT NULL DEFAULT 'Hệ thống TryVibe Online',
+  verification_short_code VARCHAR(48) NULL,
   payment_tx_id UUID NULL,
   rma_id UUID NULL,
   receipt_type VARCHAR(24) NOT NULL CHECK (
@@ -194,6 +204,21 @@ CREATE TABLE IF NOT EXISTS payment_receipts (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Stage 1/2 Idempotent DDL upgrades on existing payment_receipts (no UPDATE mutations due to trg_payment_receipts_immutable)
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS receipt_year INT NULL;
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS seq_no BIGINT NULL;
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS parent_receipt_id UUID NULL REFERENCES payment_receipts(id);
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS order_channel VARCHAR(24) NOT NULL DEFAULT 'STOREFRONT';
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS cashier_display_name VARCHAR(160) NOT NULL DEFAULT 'Hệ thống TryVibe Online';
+ALTER TABLE payment_receipts ADD COLUMN IF NOT EXISTS verification_short_code VARCHAR(48) NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipts_year_seq
+  ON payment_receipts (receipt_year, seq_no)
+  WHERE receipt_year IS NOT NULL AND seq_no IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipts_idempotent_scope
+  ON payment_receipts (order_id, receipt_type, COALESCE(payment_tx_id, rma_id, order_id));
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipts_tx_type
   ON payment_receipts (payment_tx_id, receipt_type)
   WHERE payment_tx_id IS NOT NULL;
@@ -205,6 +230,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipts_order_type_notx
 CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipts_order_rma_type
   ON payment_receipts (order_id, receipt_type, rma_id)
   WHERE rma_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_parent_id
+  ON payment_receipts (parent_receipt_id)
+  WHERE parent_receipt_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_short_code
+  ON payment_receipts (verification_short_code)
+  WHERE verification_short_code IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_payment_receipts_order_code
   ON payment_receipts (order_code, created_at DESC);
@@ -227,9 +260,9 @@ CREATE TABLE IF NOT EXISTS einvoice_series (
     provider IN ('SANDBOX_LOCAL', 'MISA_MEINVOICE', 'VNPT_INVOICE', 'VIETTEL_SINVOICE')
   ),
   seller_tax_code VARCHAR(20) NOT NULL DEFAULT '0109998888',
-  seller_legal_name VARCHAR(255) NOT NULL DEFAULT 'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+  seller_legal_name VARCHAR(255) NOT NULL DEFAULT 'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
   seller_address TEXT NOT NULL DEFAULT 'Số 88 Phố Tràng Tiền, Phường Tràng Tiền, Quận Hoàn Kiếm, Thành phố Hà Nội, Việt Nam',
-  seller_bank_account VARCHAR(128) NULL DEFAULT '0000000000 (TRYVIBE ATELIER) - Ngân hàng TMCP Quân đội (MB Bank)',
+  seller_bank_account VARCHAR(128) NULL DEFAULT '0000000000 (TRYVIBE FASHION STORE) - Ngân hàng TMCP Quân đội (MB Bank)',
   tax_authority_reg_no VARCHAR(64) NULL DEFAULT 'TB-0109998888-2026-TT78',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -262,13 +295,22 @@ VALUES (
   8.00,
   'SANDBOX_LOCAL',
   '0109998888',
-  'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+  'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
   'Số 88 Phố Tràng Tiền, Phường Tràng Tiền, Quận Hoàn Kiếm, Thành phố Hà Nội, Việt Nam',
-  '0000000000 (TRYVIBE ATELIER) - Ngân hàng TMCP Quân đội (MB Bank)',
+  '0000000000 (TRYVIBE FASHION STORE) - Ngân hàng TMCP Quân đội (MB Bank)',
   'TB-0109998888-2026-TT78',
   TRUE
 )
-ON CONFLICT (symbol) DO NOTHING;
+ON CONFLICT (symbol) DO UPDATE SET
+  seller_legal_name = CASE
+    WHEN einvoice_series.seller_legal_name = 'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER' THEN EXCLUDED.seller_legal_name
+    ELSE einvoice_series.seller_legal_name
+  END,
+  seller_bank_account = CASE
+    WHEN einvoice_series.seller_bank_account LIKE '%TRYVIBE ATELIER%' THEN EXCLUDED.seller_bank_account
+    ELSE einvoice_series.seller_bank_account
+  END,
+  updated_at = NOW();
 
 CREATE TABLE IF NOT EXISTS einvoices (
   id UUID PRIMARY KEY,
@@ -724,6 +766,29 @@ CREATE TABLE IF NOT EXISTS voucher_code_pools (
 CREATE INDEX IF NOT EXISTS idx_voucher_code_pools_promo_status
   ON voucher_code_pools (promotion_id, status, created_at DESC);
 
+ALTER TABLE voucher_code_pools ADD COLUMN IF NOT EXISTS offer_kind VARCHAR(24) NOT NULL DEFAULT 'PUBLIC';
+ALTER TABLE voucher_code_pools ADD COLUMN IF NOT EXISTS cycle_year INT NULL;
+ALTER TABLE voucher_code_pools ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL;
+ALTER TABLE voucher_code_pools ADD COLUMN IF NOT EXISTS source_order_id UUID NULL;
+
+DO $$
+BEGIN
+  ALTER TABLE voucher_code_pools DROP CONSTRAINT IF EXISTS voucher_code_pools_offer_kind_check;
+  ALTER TABLE voucher_code_pools
+    ADD CONSTRAINT voucher_code_pools_offer_kind_check
+    CHECK (offer_kind IN ('PUBLIC', 'BIRTHDAY', 'CASHBACK', 'CAMPAIGN'));
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_voucher_code_pools_assigned_user
+  ON voucher_code_pools (assigned_user_id, status, created_at DESC)
+  WHERE assigned_user_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_voucher_code_pools_user_offer_cycle
+  ON voucher_code_pools (assigned_user_id, offer_kind, cycle_year)
+  WHERE assigned_user_id IS NOT NULL AND cycle_year IS NOT NULL;
+
 -- 6. KOL & Affiliates Directory
 CREATE TABLE IF NOT EXISTS kol_affiliates (
   id UUID PRIMARY KEY,
@@ -1155,3 +1220,313 @@ CREATE INDEX IF NOT EXISTS idx_kol_settlements_campaign
 
 CREATE INDEX IF NOT EXISTS idx_kol_settlements_status
   ON kol_payout_settlements (status, created_at DESC);
+
+-- ============================================================================
+-- Compact Purchase Reference Functional Indexes (Hyphenless Normalization)
+-- Supports O(log N) lookup via UPPER(REPLACE(..., '-', '')) and REGEXP_REPLACE
+-- on both PostgreSQL 16 and PGlite.
+-- ============================================================================
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND indexname = 'idx_payment_receipts_compact_order_code'
+      AND indexdef ILIKE '%regexp_replace%'
+  ) THEN
+    DROP INDEX IF EXISTS idx_payment_receipts_compact_order_code;
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_compact_receipt_no
+  ON payment_receipts (UPPER(REPLACE(receipt_number, '-', '')));
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_compact_order_code
+  ON payment_receipts (UPPER(REPLACE(order_code, '-', '')));
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_compact_number
+  ON payment_receipts (REGEXP_REPLACE(UPPER(receipt_number), '[^A-Z0-9]', '', 'g'));
+
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_compact_alnum_order_code
+  ON payment_receipts (REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g'));
+
+CREATE INDEX IF NOT EXISTS idx_einvoices_compact_symbol_num
+  ON einvoices (REGEXP_REPLACE(UPPER(symbol || COALESCE(invoice_number, '')), '[^A-Z0-9]', '', 'g'));
+
+-- ============================================================================
+-- Dual-Zone 5-Second Multi-Campaign Sliding Showcase Extensions (100% Idempotent)
+-- ============================================================================
+ALTER TABLE hero_stage_slots ALTER COLUMN display_mode TYPE VARCHAR(32);
+ALTER TABLE hero_stage_slots ALTER COLUMN display_mode SET DEFAULT 'CAROUSEL_SLIDE';
+ALTER TABLE hero_stage_slots ADD COLUMN IF NOT EXISTS auto_slide_interval_ms INT NOT NULL DEFAULT 5000;
+ALTER TABLE hero_stage_slots ADD COLUMN IF NOT EXISTS include_fallback_in_carousel BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE hero_stage_slots ADD COLUMN IF NOT EXISTS category_pill_label VARCHAR(64) NULL;
+
+ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS display_mode VARCHAR(32) NOT NULL DEFAULT 'CAROUSEL_SLIDE';
+ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS auto_slide_interval_ms INT NOT NULL DEFAULT 5000;
+ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS category_pill_label VARCHAR(64) NULL;
+
+-- ============================================================================
+-- Operating Cashflow Vouchers (Manual Cash In / Cash Out Ledger — payment_db)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS cashflow_vouchers (
+  id UUID PRIMARY KEY,
+  voucher_code VARCHAR(40) UNIQUE NOT NULL,
+  direction VARCHAR(8) NOT NULL CHECK (direction IN ('IN', 'OUT')),
+  category VARCHAR(80) NOT NULL,
+  amount_vnd BIGINT NOT NULL CHECK (amount_vnd > 0),
+  payment_method VARCHAR(48) NOT NULL DEFAULT 'VIETQR',
+  title VARCHAR(280) NOT NULL,
+  note TEXT NULL,
+  reference_code VARCHAR(80) NULL,
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by VARCHAR(180) NOT NULL DEFAULT 'system',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cashflow_vouchers_occurred_at
+  ON cashflow_vouchers (occurred_at DESC, direction);
+
+-- ============================================================================
+-- Stage 2 & Stage 3 KOL Product Volume KPIs, 7-14d Escrow, Video View Rewards
+-- & SHA-256 Public KOL Portal Tokens (100% Idempotent, 0 Fake Seed Rows)
+-- ============================================================================
+DO $$
+BEGIN
+  ALTER TABLE affiliate_commission_ledger
+    DROP CONSTRAINT IF EXISTS affiliate_commission_ledger_attribution_source_check;
+  ALTER TABLE affiliate_commission_ledger
+    ADD CONSTRAINT affiliate_commission_ledger_attribution_source_check
+    CHECK (
+      attribution_source IN (
+        'REF_LINK',
+        'VOUCHER',
+        'VOUCHER_CODE',
+        'SHORTLINK_UTM',
+        'MARKETPLACE_CREATOR',
+        'TIKTOK_CREATOR',
+        'SHOPEE_AFFILIATE'
+      )
+    );
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE kol_payout_settlements ADD COLUMN IF NOT EXISTS view_bonus_vnd BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE kol_payout_settlements ADD COLUMN IF NOT EXISTS kpi_contract_ids_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kol_payout_settlements ADD COLUMN IF NOT EXISTS video_submission_ids_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS kol_product_kpi_contracts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  contract_code VARCHAR(48) NOT NULL UNIQUE,
+  affiliate_id UUID NOT NULL REFERENCES kol_affiliates(id) ON DELETE CASCADE,
+  campaign_id UUID,
+  title_vi VARCHAR(200) NOT NULL,
+  scope_type VARCHAR(24) NOT NULL DEFAULT 'PRODUCT' CHECK (
+    scope_type IN ('PRODUCT', 'CATEGORY', 'ALL_CATALOG')
+  ),
+  target_product_ids_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  target_product_names_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  target_category_slug VARCHAR(120),
+  milestones_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  return_escrow_days INT NOT NULL DEFAULT 14 CHECK (return_escrow_days BETWEEN 0 AND 60),
+  starts_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ends_at TIMESTAMPTZ,
+  pending_escrow_qty INT NOT NULL DEFAULT 0,
+  cancelled_or_rma_qty INT NOT NULL DEFAULT 0,
+  qualified_net_qty INT NOT NULL DEFAULT 0,
+  unlocked_bonus_vnd BIGINT NOT NULL DEFAULT 0,
+  settled_bonus_vnd BIGINT NOT NULL DEFAULT 0,
+  unlocked_tiers_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  fraud_hold BOOLEAN NOT NULL DEFAULT FALSE,
+  fraud_hold_reason_vi TEXT,
+  status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE' CHECK (
+    status IN ('ACTIVE', 'PAUSED', 'COMPLETED', 'EXPIRED', 'CANCELLED')
+  ),
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_kol_product_kpi_contracts_affiliate_status
+  ON kol_product_kpi_contracts (affiliate_id, status);
+
+CREATE TABLE IF NOT EXISTS kol_order_item_attributions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  affiliate_id UUID NOT NULL REFERENCES kol_affiliates(id) ON DELETE CASCADE,
+  affiliate_code VARCHAR(40) NOT NULL,
+  order_id UUID NOT NULL,
+  order_code VARCHAR(48) NOT NULL,
+  order_item_id VARCHAR(80) NOT NULL,
+  order_channel VARCHAR(32) NOT NULL DEFAULT 'STOREFRONT',
+  attribution_source VARCHAR(32) NOT NULL CHECK (
+    attribution_source IN ('MARKETPLACE_CREATOR', 'VOUCHER_CODE', 'SHORTLINK_UTM')
+  ),
+  product_id UUID,
+  sku_id UUID,
+  sku_code VARCHAR(64),
+  product_name VARCHAR(255),
+  ordered_qty INT NOT NULL CHECK (ordered_qty > 0),
+  cancelled_qty INT NOT NULL DEFAULT 0 CHECK (cancelled_qty >= 0),
+  rma_returned_qty INT NOT NULL DEFAULT 0 CHECK (rma_returned_qty >= 0),
+  unit_price_vnd BIGINT NOT NULL DEFAULT 0,
+  buyer_fingerprint VARCHAR(128),
+  escrow_status VARCHAR(28) NOT NULL DEFAULT 'PENDING_DELIVERY' CHECK (
+    escrow_status IN (
+      'PENDING_DELIVERY',
+      'ESCROW_HOLD',
+      'QUALIFIED',
+      'VOIDED_CANCEL_RMA',
+      'FLAGGED_SUSPICIOUS'
+    )
+  ),
+  delivered_at TIMESTAMPTZ,
+  qualifies_after_at TIMESTAMPTZ,
+  qualified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (affiliate_id, order_id, order_item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kol_order_item_attr_aff_prod_escrow
+  ON kol_order_item_attributions (affiliate_id, product_id, escrow_status);
+
+CREATE INDEX IF NOT EXISTS idx_kol_order_item_attr_order_id
+  ON kol_order_item_attributions (order_id);
+
+CREATE INDEX IF NOT EXISTS idx_kol_order_item_attr_buyer_fp_created
+  ON kol_order_item_attributions (buyer_fingerprint, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS kol_portal_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  affiliate_id UUID NOT NULL REFERENCES kol_affiliates(id) ON DELETE CASCADE,
+  token_hash VARCHAR(128) NOT NULL UNIQUE,
+  token_prefix VARCHAR(24) NOT NULL,
+  label_vi VARCHAR(160),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  issued_by_user_id UUID,
+  issued_by_email VARCHAR(255),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_kol_portal_tokens_affiliate_revoked
+  ON kol_portal_tokens (affiliate_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS kol_creator_oauth_connections (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  affiliate_id UUID NOT NULL REFERENCES kol_affiliates(id) ON DELETE CASCADE,
+  platform VARCHAR(24) NOT NULL CHECK (
+    platform IN ('TIKTOK', 'FACEBOOK_REELS', 'INSTAGRAM_REELS', 'YOUTUBE_SHORTS')
+  ),
+  creator_open_id VARCHAR(160),
+  creator_handle VARCHAR(160),
+  creator_display_name VARCHAR(200),
+  encrypted_tokens_payload TEXT,
+  payload_iv VARCHAR(64),
+  payload_auth_tag VARCHAR(64),
+  token_expires_at TIMESTAMPTZ,
+  scopes_text TEXT,
+  status VARCHAR(24) NOT NULL DEFAULT 'CONNECTED' CHECK (
+    status IN ('CONNECTED', 'EXPIRED', 'REVOKED')
+  ),
+  connected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (affiliate_id, platform)
+);
+
+CREATE TABLE IF NOT EXISTS kol_view_reward_rules (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  rule_code VARCHAR(48) NOT NULL UNIQUE,
+  campaign_id UUID,
+  title_vi VARCHAR(200) NOT NULL,
+  required_hashtags_jsonb JSONB NOT NULL DEFAULT '["#tryvibe"]'::jsonb,
+  min_public_days INT NOT NULL DEFAULT 7 CHECK (min_public_days BETWEEN 0 AND 90),
+  min_engagement_rate_bps INT NOT NULL DEFAULT 100 CHECK (
+    min_engagement_rate_bps BETWEEN 0 AND 10000
+  ),
+  min_shortlink_clicks INT NOT NULL DEFAULT 5 CHECK (min_shortlink_clicks >= 0),
+  min_attributed_orders INT NOT NULL DEFAULT 0 CHECK (min_attributed_orders >= 0),
+  max_reward_cap_per_video_vnd BIGINT NOT NULL DEFAULT 5000000 CHECK (
+    max_reward_cap_per_video_vnd >= 0
+  ),
+  view_tiers_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  starts_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ends_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS kol_video_submissions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  affiliate_id UUID NOT NULL REFERENCES kol_affiliates(id) ON DELETE CASCADE,
+  rule_id UUID REFERENCES kol_view_reward_rules(id) ON DELETE SET NULL,
+  campaign_id UUID,
+  product_id UUID,
+  platform VARCHAR(24) NOT NULL CHECK (
+    platform IN ('TIKTOK', 'FACEBOOK_REELS', 'INSTAGRAM_REELS', 'YOUTUBE_SHORTS')
+  ),
+  video_url TEXT NOT NULL,
+  external_video_id VARCHAR(160) NOT NULL,
+  verification_method VARCHAR(24) NOT NULL DEFAULT 'PORTAL_SUBMIT' CHECK (
+    verification_method IN ('CREATOR_OAUTH', 'PORTAL_SUBMIT', 'ADMIN_MANUAL')
+  ),
+  caption_text TEXT NOT NULL DEFAULT '',
+  detected_hashtags_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  hashtag_matched BOOLEAN NOT NULL DEFAULT FALSE,
+  is_public BOOLEAN NOT NULL DEFAULT TRUE,
+  published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  public_days_count INT NOT NULL DEFAULT 0,
+  views_count BIGINT NOT NULL DEFAULT 0,
+  likes_count BIGINT NOT NULL DEFAULT 0,
+  comments_count BIGINT NOT NULL DEFAULT 0,
+  shares_count BIGINT NOT NULL DEFAULT 0,
+  engagement_rate_bps INT NOT NULL DEFAULT 0,
+  attributed_clicks_count INT NOT NULL DEFAULT 0,
+  attributed_orders_count INT NOT NULL DEFAULT 0,
+  calculated_view_reward_vnd BIGINT NOT NULL DEFAULT 0,
+  capped_view_reward_vnd BIGINT NOT NULL DEFAULT 0,
+  anomaly_flag BOOLEAN NOT NULL DEFAULT FALSE,
+  anomaly_reason_vi TEXT,
+  payout_status VARCHAR(28) NOT NULL DEFAULT 'PENDING_HOLD' CHECK (
+    payout_status IN (
+      'PENDING_HOLD',
+      'ANOMALY_REVIEW',
+      'APPROVED_FOR_PAYOUT',
+      'SETTLED',
+      'REJECTED'
+    )
+  ),
+  reviewed_by_email VARCHAR(255),
+  review_note_vi TEXT,
+  reviewed_at TIMESTAMPTZ,
+  settlement_id UUID,
+  last_synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (platform, external_video_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kol_video_submissions_affiliate_payout
+  ON kol_video_submissions (affiliate_id, payout_status);
+
+CREATE INDEX IF NOT EXISTS idx_kol_video_submissions_rule_id
+  ON kol_video_submissions (rule_id);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'svc_payment') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON
+      kol_product_kpi_contracts,
+      kol_order_item_attributions,
+      kol_portal_tokens,
+      kol_creator_oauth_connections,
+      kol_view_reward_rules,
+      kol_video_submissions
+    TO svc_payment;
+  END IF;
+END $$;
+

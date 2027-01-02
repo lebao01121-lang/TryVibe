@@ -6,6 +6,7 @@ export * from './layer5-authz';
 export * from './layer6-guardrails';
 export * from './layer7-cache-router';
 export * from './layer8-telemetry-eval';
+export * from './crypto/chat-crypto';
 export {
   AiSecurityHarness,
   type AiHarnessOptions,

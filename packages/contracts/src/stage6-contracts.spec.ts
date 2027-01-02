@@ -2,15 +2,26 @@ import { describe, expect, it } from 'vitest';
 import {
   ALL_PERMISSIONS,
   ALL_ROLES,
+  AdminConfirmCodOrderDtoSchema,
   AdminCreateOrderSchema,
   AdminEditOrderSchema,
   AdminShipOrderRequestSchema,
+  ApproveRmaDtoSchema,
   AsnItemSchema,
+  BatchCycleCountItemDtoSchema,
+  BatchCycleCountRequestDtoSchema,
+  BatchCycleCountResponseDtoSchema,
+  CANONICAL_PO_STATUSES,
   CancelOrderItemSchema,
+  CanonicalPoStatus,
+  CanonicalPoStatusSchema,
+  CatalogSkuDirectoryItemDtoSchema,
   CodReconciliationStatus,
   CodSettlementBatchDtoSchema,
   CodSettlementImportSchema,
   CodSettlementLineDtoSchema,
+  CompleteO2OReservationPosDtoSchema,
+  CompleteRmaQcDtoSchema,
   CreateAsnSchema,
   CreateReplacementOrderSchema,
   CreateRfqRequestSchema,
@@ -25,6 +36,7 @@ import {
   OrderDtoSchema,
   OrderEditHistoryDtoSchema,
   OrderItemCancelledPaidPayloadSchema,
+  OrderItemDtoSchema,
   OrderShipmentDtoSchema,
   PaymentMethod,
   PaymentMethodSchema,
@@ -43,6 +55,11 @@ import {
   ROLE_DISPLAY_LABELS_VI,
   ROLE_PERMISSIONS,
   ReceiveWarehouseTransferSchema,
+  ReleaseO2OReservationDtoSchema,
+  RmaType,
+  RmaTypeSchema,
+  isPoStatusEligibleForGrn,
+  normalizeCanonicalPoStatus,
   RecordPayableInstallmentSchema,
   ReturnToVendorDtoSchema,
   RfqQuoteDtoSchema,
@@ -176,9 +193,17 @@ describe('@atelier/contracts — Stage 6.1 Extended RBAC, OMS/POS, Split Shipmen
     const editReq = AdminEditOrderSchema.parse({
       shippingAddress: { streetLine: '18 Phan Đình Phùng' },
       reason: 'Khách đổi địa chỉ giao hàng trước khi đóng gói',
-      items: [{ orderItemId: 'oi-1', sizeCode: 'L', assignedWarehouseCode: 'HN_ATELIER' }],
+      items: [{ orderItemId: 'oi-1', assignedWarehouseCode: 'HN_ATELIER' }],
     });
     expect(editReq.reason).toContain('địa chỉ');
+    for (const goodsChange of [{ sizeCode: 'L' }, { newSkuId: 'sku-2' }, { qty: 2 }]) {
+      expect(
+        AdminEditOrderSchema.safeParse({
+          reason: 'Khách đổi hàng',
+          items: [{ orderItemId: 'oi-1', assignedWarehouseCode: 'HN_ATELIER', ...goodsChange }],
+        }).success,
+      ).toBe(false);
+    }
 
     const editHist = OrderEditHistoryDtoSchema.parse({
       id: 'hist-1',
@@ -563,7 +588,7 @@ describe('@atelier/contracts — Stage 6.1 Extended RBAC, OMS/POS, Split Shipmen
   it('validates all 16 B2B Procure-to-Pay entity DTO and Input schemas', () => {
     const kyc = SupplierKycProfileSchema.parse({
       supplierId: 'sup-1',
-      legalName: 'Công ty TNHH Dệt May Lụa Việt',
+      legalName: 'Công ty TNHH Dệt May Nam Việt',
       taxCode: '0101234567',
       kycStatus: 'VERIFIED',
       kycDocs: [{ docType: 'GPKD', fileName: 'gpkd.pdf', url: 'https://minio.local/gpkd.pdf' }],
@@ -667,7 +692,7 @@ describe('@atelier/contracts — Stage 6.1 Extended RBAC, OMS/POS, Split Shipmen
     });
     const createAsn = CreateAsnSchema.parse({
       poId: 'po-1',
-      carrierName: 'Xe tải nội bộ Xưởng Lụa Việt',
+      carrierName: 'Xe tải nội bộ Xưởng Dệt Nam Việt',
       vehicleOrTracking: '29C-888.99',
       driverPhone: '0912345678',
       cartonCount: 4,
@@ -876,5 +901,153 @@ describe('@atelier/contracts — Stage 6.1 Extended RBAC, OMS/POS, Split Shipmen
 
     // Ensure canonical LAYER5_RESTRICTED_FIELD_KEYS contains no duplicate entries
     expect(new Set(LAYER5_RESTRICTED_FIELD_KEYS).size).toBe(LAYER5_RESTRICTED_FIELD_KEYS.length);
+  });
+
+  it('validates Phase B OMS/O2O/RMA contracts (WARRANTY_REPAIR, returnTrackingNumber/returnCarrierCode, COD/Receipt/VAT/FIFO metadata, O2O POS actions)', () => {
+    expect(RmaTypeSchema.parse(RmaType.WARRANTY_REPAIR)).toBe('WARRANTY_REPAIR');
+
+    const warrantyCreate = CreateRmaRequestDtoSchema.parse({
+      orderItemId: 'oi-w1',
+      qty: 1,
+      type: RmaType.WARRANTY_REPAIR,
+      reasonCode: 'LOI_SAN_XUAT',
+      customerNote: 'Bảo hành đường chỉ áo khoác sau 60 ngày',
+      returnTrackingNumber: 'GHN-RET-2026-8899',
+      returnCarrierCode: 'GHN',
+    });
+    expect(warrantyCreate.type).toBe(RmaType.WARRANTY_REPAIR);
+    expect(warrantyCreate.returnTrackingNumber).toBe('GHN-RET-2026-8899');
+    expect(warrantyCreate.returnCarrierCode).toBe('GHN');
+
+    const approved = ApproveRmaDtoSchema.parse({
+      note: 'Đã nhận mã vận đơn chiều hoàn',
+      returnTrackingNumber: 'VTP-RET-001',
+      returnCarrierCode: 'VIETTEL_POST',
+    });
+    expect(approved?.returnCarrierCode).toBe('VIETTEL_POST');
+    expect(ApproveRmaDtoSchema.parse(undefined)).toBeUndefined();
+
+    const qc = CompleteRmaQcDtoSchema.parse({
+      tagsIntact: false,
+      unwashed: false,
+      noStainsOrOdor: true,
+      passed: true,
+      returnTrackingNumber: 'VTP-RET-001',
+      returnCarrierCode: 'VIETTEL_POST',
+    });
+    expect(qc.returnTrackingNumber).toBe('VTP-RET-001');
+
+    const itemWithoutBatch = OrderItemDtoSchema.parse({
+      id: 'oi-1',
+      orderId: 'ord-1',
+      productId: 'p-1',
+      variantId: 'v-1',
+      skuId: 's-1',
+      skuCode: 'TV-BLZ-M',
+      productName: 'Áo Blazer',
+      colorName: 'Đen',
+      sizeCode: 'M',
+      imageUrl: null,
+      unitPriceVnd: 1_500_000,
+      allocatedDiscountVnd: 0,
+      netRefundableUnitVnd: 1_500_000,
+      qty: 1,
+      bundleGroupId: null,
+      isReturnable: true,
+    });
+    expect(itemWithoutBatch.supplierBatchCode).toBeUndefined();
+
+    expect(
+      AdminConfirmCodOrderDtoSchema.parse({ confirmedBy: 'staff-01', note: 'Đã gọi xác nhận' })
+        ?.confirmedBy,
+    ).toBe('staff-01');
+    expect(
+      CompleteO2OReservationPosDtoSchema.parse({
+        paymentMethod: PaymentMethod.POS_CARD,
+        actorId: 'pos-staff-01',
+      }).paymentMethod,
+    ).toBe(PaymentMethod.POS_CARD);
+    expect(ReleaseO2OReservationDtoSchema.parse({ reason: 'Khách thử không lấy' })?.reason).toBe(
+      'Khách thử không lấy',
+    );
+  });
+
+  it('validates Phase C 6-stage canonical PO normalizer, GRN eligibility, batch cycle-count, and Catalog SKU directory DTOs', () => {
+    expect(CANONICAL_PO_STATUSES).toEqual([
+      'PO_DRAFT',
+      'PO_SENT',
+      'PO_CONFIRMED',
+      'PARTIAL_GRN',
+      'COMPLETED',
+      'CANCELLED',
+    ]);
+    for (const s of CANONICAL_PO_STATUSES) {
+      expect(CanonicalPoStatusSchema.parse(s)).toBe(s);
+    }
+
+    expect(normalizeCanonicalPoStatus('NHAP_AI')).toBe(CanonicalPoStatus.PO_DRAFT);
+    expect(normalizeCanonicalPoStatus('PO_DRAFT')).toBe(CanonicalPoStatus.PO_DRAFT);
+    expect(normalizeCanonicalPoStatus('PO_SENT')).toBe(CanonicalPoStatus.PO_SENT);
+    expect(normalizeCanonicalPoStatus('PO_SENT_ZALO')).toBe(CanonicalPoStatus.PO_SENT);
+    expect(normalizeCanonicalPoStatus('CHO_NCC_XAC_NHAN')).toBe(CanonicalPoStatus.PO_SENT);
+    expect(normalizeCanonicalPoStatus('NEGOTIATING')).toBe(CanonicalPoStatus.PO_SENT);
+    expect(normalizeCanonicalPoStatus('PO_CONFIRMED')).toBe(CanonicalPoStatus.PO_CONFIRMED);
+    expect(normalizeCanonicalPoStatus('NCC_DA_XAC_NHAN')).toBe(CanonicalPoStatus.PO_CONFIRMED);
+    expect(normalizeCanonicalPoStatus('PARTIALLY_SHIPPED')).toBe(CanonicalPoStatus.PO_CONFIRMED);
+    expect(normalizeCanonicalPoStatus('IN_TRANSIT')).toBe(CanonicalPoStatus.PO_CONFIRMED);
+    expect(normalizeCanonicalPoStatus('PARTIAL_GRN')).toBe(CanonicalPoStatus.PARTIAL_GRN);
+    expect(normalizeCanonicalPoStatus('HOAN_TAT_MOT_PHAN')).toBe(CanonicalPoStatus.PARTIAL_GRN);
+    expect(normalizeCanonicalPoStatus('COMPLETED')).toBe(CanonicalPoStatus.COMPLETED);
+    expect(normalizeCanonicalPoStatus('HOAN_TAT')).toBe(CanonicalPoStatus.COMPLETED);
+    expect(normalizeCanonicalPoStatus('MATCHING_3WAY')).toBe(CanonicalPoStatus.COMPLETED);
+    expect(normalizeCanonicalPoStatus('AP_APPROVED')).toBe(CanonicalPoStatus.COMPLETED);
+    expect(normalizeCanonicalPoStatus('VARIANCE_HOLD')).toBe(CanonicalPoStatus.COMPLETED);
+    expect(normalizeCanonicalPoStatus('CANCELLED')).toBe(CanonicalPoStatus.CANCELLED);
+    expect(normalizeCanonicalPoStatus('DA_HUY')).toBe(CanonicalPoStatus.CANCELLED);
+    expect(normalizeCanonicalPoStatus('SUPPLIER_REJECTED')).toBe(CanonicalPoStatus.CANCELLED);
+
+    expect(isPoStatusEligibleForGrn('PO_SENT_ZALO')).toBe(true);
+    expect(isPoStatusEligibleForGrn('PO_CONFIRMED')).toBe(true);
+    expect(isPoStatusEligibleForGrn('HOAN_TAT_MOT_PHAN')).toBe(true);
+    expect(isPoStatusEligibleForGrn('PO_DRAFT')).toBe(false);
+    expect(isPoStatusEligibleForGrn('COMPLETED')).toBe(false);
+
+    const cycleReq = BatchCycleCountRequestDtoSchema.parse({
+      warehouseCode: 'WH_HCM_SHOWROOM',
+      reason: 'Kiểm kê cuối ca',
+      items: [
+        { skuId: 'sku-01', countedQty: '18' },
+        { skuId: 'sku-02', countedQty: 0 },
+      ],
+    });
+    expect(cycleReq.items).toHaveLength(2);
+    expect(cycleReq.items[0]?.countedQty).toBe(18);
+    expect(BatchCycleCountItemDtoSchema.parse({ skuId: 'sku-03', countedQty: 5 }).countedQty).toBe(
+      5,
+    );
+
+    const cycleRes = BatchCycleCountResponseDtoSchema.parse({
+      batchCode: 'CC-2026-0001',
+      warehouseCode: 'WH_HCM_SHOWROOM',
+      adjustedCount: 1,
+      unchangedCount: 1,
+      items: [
+        { skuId: 'sku-01', previousQty: 20, countedQty: 18, deltaQty: -2 },
+        { skuId: 'sku-02', previousQty: 0, countedQty: 0, deltaQty: 0 },
+      ],
+    });
+    expect(cycleRes.adjustedCount).toBe(1);
+
+    const skuDir = CatalogSkuDirectoryItemDtoSchema.parse({
+      skuId: 'sku-new-01',
+      skuCode: 'TV-NEW-DEN-M',
+      productId: 'prod-new-01',
+      productName: 'Áo Sơ Mi Lụa Mới',
+      colorName: 'Đen',
+      sizeCode: 'M',
+      thumbnailUrl: null,
+      retailPriceVnd: 890_000,
+    });
+    expect(skuDir.skuCode).toBe('TV-NEW-DEN-M');
   });
 });

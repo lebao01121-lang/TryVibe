@@ -142,12 +142,14 @@ export function buildReadinessPayload(
   options: ReadinessBuildOptions = {},
 ): StandardReadinessPayload {
   const hasDown = checks.some((check) => check.status === 'down');
-  const hasSkipped = checks.some((check) => check.status === 'skipped');
+  const hasDegraded = checks.some((check) => (check.status as string) === 'degraded');
+  const hasSkippedOnly =
+    checks.length > 0 && checks.every((check) => check.status === 'skipped');
 
   let status: StandardHealthStatus = 'UP';
   if (hasDown) {
     status = 'DOWN';
-  } else if (hasSkipped) {
+  } else if (hasDegraded || hasSkippedOnly) {
     status = 'DEGRADED';
   }
 

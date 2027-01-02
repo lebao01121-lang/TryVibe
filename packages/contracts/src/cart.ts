@@ -5,7 +5,11 @@ export const OutfitSlot = {
   BOTTOM: 'BOTTOM',
   ONE_PIECE: 'ONE_PIECE',
   OUTERWEAR: 'OUTERWEAR',
+  FOOTWEAR: 'FOOTWEAR',
   ACCESSORY: 'ACCESSORY',
+  HEADWEAR: 'HEADWEAR',
+  SOCKS: 'SOCKS',
+  COMPANION: 'COMPANION',
 } as const;
 export type OutfitSlot = (typeof OutfitSlot)[keyof typeof OutfitSlot];
 export const OutfitSlotSchema = z.enum([
@@ -13,7 +17,11 @@ export const OutfitSlotSchema = z.enum([
   OutfitSlot.BOTTOM,
   OutfitSlot.ONE_PIECE,
   OutfitSlot.OUTERWEAR,
+  OutfitSlot.FOOTWEAR,
   OutfitSlot.ACCESSORY,
+  OutfitSlot.HEADWEAR,
+  OutfitSlot.SOCKS,
+  OutfitSlot.COMPANION,
 ]);
 
 export const CartItemDtoSchema = z.object({

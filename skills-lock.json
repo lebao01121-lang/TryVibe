@@ -1,0 +1,21 @@
+{
+  "skills": {
+    "playwright-cli": {
+      "commit": "e21cc1fbaaff0f57dedc4e1a07f174978f729403",
+      "computedHash": "96f6387ae279535deef88f8cb397c60b5bc4a3902c7f987e1b44920f746cd277",
+      "installMode": "copy",
+      "skillPath": "skills/playwright-cli/SKILL.md",
+      "source": "microsoft/playwright-cli",
+      "sourceType": "github"
+    },
+    "security-audit": {
+      "commit": "ff8913ca900023b4b50b7d0db54fb9c321d7d29f",
+      "computedHash": "df23e2827245d1e3128c698319ab88fbda0837053ba5d91ef08df8e4bb3211f7",
+      "installMode": "copy",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "source": "cloudflare/security-audit-skill",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

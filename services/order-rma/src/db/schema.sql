@@ -81,13 +81,18 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS flash_sale_reservation_jsonb JSONB N
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS campaign_id UUID NULL;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS seeding_affiliate_id UUID NULL;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS seeding_cogs_vnd BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_order_sn VARCHAR(64) NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_buyer_hash VARCHAR(64) NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_metadata_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vip_discount_pct INT NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vip_discount_vnd BIGINT NOT NULL DEFAULT 0;
 
 DO $$
 BEGIN
   ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_method_check;
   ALTER TABLE orders
     ADD CONSTRAINT orders_payment_method_check
-    CHECK (payment_method IN ('COD', 'VIETQR', 'VNPAY', 'MOMO', 'CASH', 'POS_CARD'));
+    CHECK (payment_method IN ('COD', 'VIETQR', 'VNPAY', 'MOMO', 'CASH', 'POS_CARD', 'RESERVE_IN_STORE'));
 EXCEPTION
   WHEN duplicate_object THEN NULL;
 END $$;
@@ -101,6 +106,48 @@ BEGIN
 EXCEPTION
   WHEN duplicate_object THEN NULL;
 END $$;
+
+DO $$
+BEGIN
+  ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_order_channel_check;
+  ALTER TABLE orders
+    ADD CONSTRAINT orders_order_channel_check
+    CHECK (
+      order_channel IN (
+        'STOREFRONT',
+        'SHOWROOM_POS',
+        'POS',
+        'ADMIN',
+        'TELESALE',
+        'ZALO_OA',
+        'TIKTOK_SHOP',
+        'SHOPEE_SHOP',
+        'FACEBOOK_MESSENGER',
+        'FACEBOOK_COMMENT',
+        'TIKTOK_BUSINESS_DM',
+        'KOL_SEEDING',
+        'DRAFT'
+      )
+    );
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_channel_external_sn
+  ON orders (order_channel, external_order_sn)
+  WHERE external_order_sn IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_external_order_sn_lookup
+  ON orders (external_order_sn)
+  WHERE external_order_sn IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_upper_external_order_sn_lookup
+  ON orders (UPPER(external_order_sn))
+  WHERE external_order_sn IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_external_buyer_hash_created
+  ON orders (external_buyer_hash, created_at DESC)
+  WHERE external_buyer_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS order_items (
   id UUID PRIMARY KEY,
@@ -133,6 +180,10 @@ ALTER TABLE order_items ADD COLUMN IF NOT EXISTS assigned_warehouse_code VARCHAR
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS unit_cost_snapshot_vnd BIGINT NULL;
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS cogs_total_vnd BIGINT NULL;
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS category_id VARCHAR(64) NULL;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS warranty_days INT NOT NULL DEFAULT 365;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS warranty_policy VARCHAR(32) NOT NULL DEFAULT 'WARRANTY_365D';
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS exchange_policy VARCHAR(40) NOT NULL DEFAULT 'EXCHANGE_14D_FULL';
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS applied_markdown_pct NUMERIC(5,2) NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS shipments (
   id UUID PRIMARY KEY,
@@ -381,11 +432,21 @@ CREATE TABLE IF NOT EXISTS processed_shipping_webhooks (
 CREATE INDEX IF NOT EXISTS idx_orders_status_created
   ON orders(status, created_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_orders_bi_watermark_updated_at
+  ON orders (updated_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_order_items_sku_id
   ON order_items(sku_id);
 
 CREATE INDEX IF NOT EXISTS idx_rma_status_created
   ON rma_requests(status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_rma_requests_status
+  ON rma_requests (status);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_events_pending_relay
+  ON outbox_events (next_retry_at ASC, created_at ASC)
+  WHERE published_at IS NULL AND dead_lettered_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_processed_shipping_webhooks_tracking
   ON processed_shipping_webhooks(tracking_code, processed_at DESC);
@@ -609,3 +670,98 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_mv_bi_daily_pnl_summary_grain
     seasonal_collection_id,
     supplier_id
   );
+
+-- ============================================================================
+-- Compact Purchase Reference Functional Indexes & Active Size Exchange Index
+-- Supports O(log N) hyphenless lookup (UPPER(REPLACE(order_code, '-', '')))
+-- and alphanumeric normalization on both PostgreSQL 16 and PGlite.
+-- ============================================================================
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND indexname = 'idx_orders_compact_order_code'
+      AND indexdef ILIKE '%regexp_replace%'
+  ) THEN
+    DROP INDEX IF EXISTS idx_orders_compact_order_code;
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_orders_compact_order_code
+  ON orders (UPPER(REPLACE(order_code, '-', '')));
+
+CREATE INDEX IF NOT EXISTS idx_orders_compact_alnum_order_code
+  ON orders (REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g'));
+
+CREATE INDEX IF NOT EXISTS idx_rma_active_size_exchange_order
+  ON rma_requests (order_id, rma_type, status)
+  WHERE rma_type = 'SIZE_EXCHANGE'
+    AND status NOT IN ('RMA_REJECTED', 'QC_FAILED', 'RMA_COMPLETED');
+
+-- ============================================================================
+-- TryVibe v10.0 (Phase 3A — UPG-02): In-Store 0-VND Reservation
+-- (`RESERVE_IN_STORE`) + Anti-Hoarding No-Show Strikes (Idempotent DDL)
+-- ============================================================================
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_warehouse_id UUID NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS reservation_channel VARCHAR(32) NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS reservation_status VARCHAR(24) NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS reservation_phone_hash VARCHAR(64) NULL;
+
+DO $$
+BEGIN
+  ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_reservation_status_check;
+  ALTER TABLE orders
+    ADD CONSTRAINT orders_reservation_status_check
+    CHECK (
+      reservation_status IS NULL
+      OR reservation_status IN (
+        'HOLDING',
+        'CHECKED_IN',
+        'EXPIRED_RELEASED',
+        'CANCELLED_BY_CUSTOMER'
+      )
+    );
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_orders_reservation_status_expires
+  ON orders (reservation_status, reservation_expires_at)
+  WHERE reservation_status IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_pickup_warehouse_reservation_status
+  ON orders (pickup_warehouse_id, reservation_status)
+  WHERE reservation_status IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_reservation_phone_hash
+  ON orders (reservation_phone_hash, reservation_status)
+  WHERE reservation_status IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS in_store_reservation_strikes (
+  phone_hash VARCHAR(64) PRIMARY KEY,
+  user_id UUID NULL,
+  no_show_timestamps_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  no_show_count_30d INT NOT NULL DEFAULT 0,
+  blocked_until TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_in_store_reservation_strikes_blocked_until
+  ON in_store_reservation_strikes (blocked_until)
+  WHERE blocked_until IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_in_store_reservation_strikes_user_id
+  ON in_store_reservation_strikes (user_id)
+  WHERE user_id IS NOT NULL;
+
+-- ==============================================================================
+-- Stage 1 & 2 Omnichannel Marketplace Platform Fee & Creator Handle Attribution
+-- ==============================================================================
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_fee_vnd BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_creator_handle VARCHAR(120);
+
+CREATE INDEX IF NOT EXISTS idx_orders_channel_created_at
+  ON orders (order_channel, created_at DESC);

@@ -20,7 +20,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "outputs": ["coverage/**"]
+      "outputs": []
     },
     "eval": {
       "dependsOn": ["^build"],

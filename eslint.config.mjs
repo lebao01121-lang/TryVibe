@@ -14,6 +14,7 @@ const NEXT_APP_FILES = [
 const NODE_FILES = [
   'apps/bff/**/*.{ts,tsx,js,mjs,cjs}',
   'apps/mcp-copilot/**/*.{ts,tsx,js,mjs,cjs}',
+  'apps/mobile-capacitor/**/*.{ts,tsx,js,mjs,cjs}',
   'apps/storefront/*.{ts,js,mjs,cjs}',
   'apps/admin-portal/*.{ts,js,mjs,cjs}',
   'services/**/*.{ts,tsx,js,mjs,cjs}',
@@ -28,17 +29,21 @@ export default tseslint.config(
     ignores: [
       '**/dist/**',
       '**/.next/**',
+      '**/.next-dev/**',
+      '**/.next-check/**',
       '**/node_modules/**',
       '**/coverage/**',
       '**/.turbo/**',
       '**/public/models/**',
+      '**/public/draco/**',
       '.project-data/**',
       '.local-pgdata/**',
       '.local-minio/**',
       '.secrets/**',
-      'artifacts/**',
       'services/ai-tryon/**',
-      'tests/load-k6/**',
+      'apps/mobile-capacitor/android/**',
+      'apps/mobile-capacitor/ios/**',
+      'apps/mobile-capacitor/www/**',
       '**/*.d.ts',
     ],
   },
@@ -67,6 +72,20 @@ export default tseslint.config(
       'no-empty': 'error',
       'prefer-const': 'error',
       'no-var': 'error',
+    },
+  },
+
+  {
+    files: ['**/public/sw.js'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'script',
+      globals: {
+        ...globals.serviceworker,
+      },
+    },
+    rules: {
+      'no-redeclare': ['error', { builtinGlobals: false }],
     },
   },
 

@@ -85,6 +85,8 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'rag_vector_db')\gex
 -- -----------------------------------------------------------------------------
 -- 3. Enforce strict Database-level isolation (deny PUBLIC, grant only owner)
 -- -----------------------------------------------------------------------------
+REVOKE ALL ON DATABASE postgres FROM PUBLIC;
+
 ALTER DATABASE auth_db OWNER TO svc_auth;
 REVOKE ALL ON DATABASE auth_db FROM PUBLIC;
 GRANT CONNECT, TEMP ON DATABASE auth_db TO svc_auth;

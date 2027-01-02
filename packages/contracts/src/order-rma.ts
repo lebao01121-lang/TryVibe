@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ExchangePolicySchema, WarrantyPolicySchema } from './catalog';
 import { PaymentIntentResponseDtoSchema } from './payment-promo';
 import { BuyerVatInfoSchema } from './vietnam-tax';
 
@@ -41,6 +42,9 @@ export const OrderChannel = {
   SHOWROOM_POS: 'SHOWROOM_POS',
   TELESALE: 'TELESALE',
   ZALO_OA: 'ZALO_OA',
+  TIKTOK_SHOP: 'TIKTOK_SHOP',
+  SHOPEE_SHOP: 'SHOPEE_SHOP',
+  FACEBOOK_MESSENGER: 'FACEBOOK_MESSENGER',
   KOL_SEEDING: 'KOL_SEEDING',
   DRAFT: 'DRAFT',
 } as const;
@@ -50,6 +54,9 @@ export const OrderChannelSchema = z.enum([
   OrderChannel.SHOWROOM_POS,
   OrderChannel.TELESALE,
   OrderChannel.ZALO_OA,
+  OrderChannel.TIKTOK_SHOP,
+  OrderChannel.SHOPEE_SHOP,
+  OrderChannel.FACEBOOK_MESSENGER,
   OrderChannel.KOL_SEEDING,
   OrderChannel.DRAFT,
 ]);
@@ -166,7 +173,11 @@ export const OrderItemDtoSchema = z.object({
   cancelledQty: z.number().int().nonnegative().optional(),
   bundleGroupId: z.string().nullable(),
   isReturnable: z.boolean(),
-  supplierBatchCode: z.string().nullable(),
+  warrantyDays: z.number().int().nonnegative().optional(),
+  warrantyPolicy: WarrantyPolicySchema.optional(),
+  exchangePolicy: ExchangePolicySchema.optional(),
+  appliedMarkdownPct: z.number().min(0).max(100).optional(),
+  supplierBatchCode: z.string().nullable().optional(),
   assignedWarehouseCode: z.string().nullable().optional(),
   /** Layer 5 Redacted when caller lacks cost-price permission. */
   unitCostSnapshotVnd: z.number().int().nonnegative().nullable().optional(),
@@ -204,6 +215,7 @@ export const ShipmentItemDtoSchema = z.object({
   colorName: z.string().optional(),
   sizeCode: z.string().optional(),
   qty: z.number().int().positive(),
+  supplierBatchCode: z.string().nullable().optional(),
 });
 export type ShipmentItemDTO = z.infer<typeof ShipmentItemDtoSchema>;
 export type ShipmentItemDto = ShipmentItemDTO;
@@ -253,6 +265,7 @@ export const OrderDtoSchema = z.object({
   guestSessionId: z.string().nullable(),
   customerEmail: z.string().nullable(),
   orderChannel: OrderChannelSchema.optional(),
+  externalOrderSn: z.string().nullable().optional(),
   campaignId: z.string().min(1).nullable().optional(),
   seedingAffiliateId: z.string().min(1).nullable().optional(),
   createdByStaffId: z.string().nullable().optional(),
@@ -276,6 +289,8 @@ export const OrderDtoSchema = z.object({
   subtotalVnd: z.number().int().nonnegative(),
   comboDiscountVnd: z.number().int().nonnegative(),
   voucherDiscountVnd: z.number().int().nonnegative(),
+  vipDiscountPct: z.number().int().min(0).max(15).optional(),
+  vipDiscountVnd: z.number().int().nonnegative().optional(),
   loyaltyPointsUsed: z.number().int().nonnegative().optional(),
   loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
   shippingDiscountVnd: z.number().int().nonnegative().optional(),
@@ -289,6 +304,8 @@ export const OrderDtoSchema = z.object({
   referralCode: z.string().nullable().optional(),
   landingPath: z.string().nullable().optional(),
   codDepositRequiredVnd: z.number().int().nonnegative().optional(),
+  codConfirmedAt: z.string().nullable().optional(),
+  codConfirmedBy: z.string().nullable().optional(),
   reservationId: z.string().nullable(),
   reservationExpiresAt: z.string().nullable(),
   paidAt: z.string().nullable(),
@@ -303,6 +320,10 @@ export const OrderDtoSchema = z.object({
   shipment: ShipmentDtoSchema.nullable(),
   shipments: z.array(OrderShipmentDtoSchema).optional(),
   paymentIntent: PaymentIntentResponseDtoSchema.nullable().optional(),
+  hasSoftReceipt: z.boolean().optional(),
+  receiptNumber: z.string().nullable().optional(),
+  einvoiceStatus: z.string().nullable().optional(),
+  einvoiceNumber: z.string().nullable().optional(),
   vatInvoiceRequested: z.boolean().optional(),
   buyerVatInfo: BuyerVatInfoSchema.nullable().optional(),
   vatRequestDeadlineAt: z.string().nullable().optional(),
@@ -365,13 +386,13 @@ export type AdminCreateOrderInput = z.infer<typeof AdminCreateOrderSchema>;
 export type AdminCreateOrderDto = AdminCreateOrderInput;
 export type AdminCreateOrderDTO = AdminCreateOrderInput;
 
-export const AdminEditOrderItemPatchSchema = z.object({
-  orderItemId: z.string().min(1),
-  newSkuId: z.string().min(1).optional(),
-  sizeCode: z.string().trim().min(1).max(32).optional(),
-  qty: z.coerce.number().int().positive().max(99).optional(),
-  assignedWarehouseCode: z.string().trim().min(1).max(64).optional(),
-});
+// strict: size, SKU and quantity decide stock and money, so an edit that tries to change them is refused.
+export const AdminEditOrderItemPatchSchema = z
+  .object({
+    orderItemId: z.string().min(1),
+    assignedWarehouseCode: z.string().trim().min(1).max(64),
+  })
+  .strict();
 export type AdminEditOrderItemPatch = z.infer<typeof AdminEditOrderItemPatchSchema>;
 
 export const AdminEditOrderSchema = z.object({
@@ -688,6 +709,40 @@ export const CompleteOrderDtoSchema = z
 export type CompleteOrderDTO = z.infer<typeof CompleteOrderDtoSchema>;
 export type CompleteOrderDto = CompleteOrderDTO;
 
+export const AdminConfirmCodOrderDtoSchema = z
+  .object({
+    confirmedBy: z.string().trim().max(140).optional(),
+    note: z.string().trim().max(500).optional(),
+  })
+  .optional();
+export type AdminConfirmCodOrderDTO = z.infer<typeof AdminConfirmCodOrderDtoSchema>;
+export type AdminConfirmCodOrderDto = AdminConfirmCodOrderDTO;
+
+export const O2OPosPaymentMethodSchema = z.enum([
+  PaymentMethod.CASH,
+  PaymentMethod.POS_CARD,
+  PaymentMethod.VIETQR,
+]);
+export type O2OPosPaymentMethod = z.infer<typeof O2OPosPaymentMethodSchema>;
+
+export const CompleteO2OReservationPosDtoSchema = z.object({
+  paymentMethod: O2OPosPaymentMethodSchema,
+  actorId: z.string().trim().max(140).optional(),
+  note: z.string().trim().max(500).optional(),
+});
+export type CompleteO2OReservationPosDTO = z.infer<typeof CompleteO2OReservationPosDtoSchema>;
+export type CompleteO2OReservationPosDto = CompleteO2OReservationPosDTO;
+
+export const ReleaseO2OReservationDtoSchema = z
+  .object({
+    reason: z.string().trim().max(500).optional(),
+    actorId: z.string().trim().max(140).optional(),
+    note: z.string().trim().max(500).optional(),
+  })
+  .optional();
+export type ReleaseO2OReservationDTO = z.infer<typeof ReleaseO2OReservationDtoSchema>;
+export type ReleaseO2OReservationDto = ReleaseO2OReservationDTO;
+
 // ============================================================================
 // RMA & Size Exchange Contracts
 // ============================================================================
@@ -696,12 +751,14 @@ export const RmaType = {
   SIZE_EXCHANGE: 'SIZE_EXCHANGE',
   COLOR_EXCHANGE: 'COLOR_EXCHANGE',
   RETURN_REFUND: 'RETURN_REFUND',
+  WARRANTY_REPAIR: 'WARRANTY_REPAIR',
 } as const;
 export type RmaType = (typeof RmaType)[keyof typeof RmaType];
 export const RmaTypeSchema = z.enum([
   RmaType.SIZE_EXCHANGE,
   RmaType.COLOR_EXCHANGE,
   RmaType.RETURN_REFUND,
+  RmaType.WARRANTY_REPAIR,
 ]);
 
 export const RmaExchangeMode = {
@@ -799,6 +856,7 @@ export const RmaItemDtoSchema = z.object({
   qty: z.number().int().positive(),
   reason: z.string().nullable().optional(),
   evidencePhotoUrls: z.array(z.string()).default([]),
+  supplierBatchCode: z.string().nullable().optional(),
 });
 export type RmaItemDTO = z.infer<typeof RmaItemDtoSchema>;
 export type RmaItemDto = RmaItemDTO;
@@ -813,6 +871,8 @@ export const CreateRmaRequestDtoSchema = z
     targetSkuId: z.string().min(1).nullable().optional(),
     customerNote: z.string().trim().max(RMA_CUSTOMER_NOTE_MAX_LEN).default(''),
     evidencePhotoUrls: z.array(z.string().min(1)).max(6).default([]),
+    returnTrackingNumber: z.string().trim().max(80).nullable().optional(),
+    returnCarrierCode: z.string().trim().max(40).nullable().optional(),
     items: z.array(RmaItemInputSchema).min(1).max(20).optional(),
   })
   .refine((v) => Boolean(v.orderItemId || (v.items && v.items.length > 0)), {
@@ -820,6 +880,18 @@ export const CreateRmaRequestDtoSchema = z
   });
 export type CreateRmaRequestDTO = z.infer<typeof CreateRmaRequestDtoSchema>;
 export type CreateRmaRequestDto = CreateRmaRequestDTO;
+
+export const ApproveRmaDtoSchema = z
+  .object({
+    note: z.string().trim().max(500).optional(),
+    approvedBy: z.string().trim().max(140).optional(),
+    warehouseCode: z.string().trim().min(1).max(64).optional(),
+    returnTrackingNumber: z.string().trim().max(80).nullable().optional(),
+    returnCarrierCode: z.string().trim().max(40).nullable().optional(),
+  })
+  .optional();
+export type ApproveRmaDTO = z.infer<typeof ApproveRmaDtoSchema>;
+export type ApproveRmaDto = ApproveRmaDTO;
 
 export const CreateReplacementOrderSchema = z.object({
   targetSkuId: z.string().min(1).optional(),
@@ -853,6 +925,8 @@ export const CompleteRmaQcDtoSchema = z.object({
   warehouseCode: z.string().trim().min(1).max(64).optional(),
   warehouseId: z.string().min(1).optional(),
   inspectorId: z.string().min(1).optional(),
+  returnTrackingNumber: z.string().trim().max(80).nullable().optional(),
+  returnCarrierCode: z.string().trim().max(40).nullable().optional(),
 });
 export type CompleteRmaQcDTO = z.infer<typeof CompleteRmaQcDtoSchema>;
 export type CompleteRmaQcDto = CompleteRmaQcDTO;
@@ -874,6 +948,8 @@ export const RmaRequestDtoSchema = z.object({
   status: RmaStatusSchema,
   customerNote: z.string().max(RMA_CUSTOMER_NOTE_MAX_LEN),
   evidencePhotoUrls: z.array(z.string()),
+  returnTrackingNumber: z.string().nullable().optional(),
+  returnCarrierCode: z.string().nullable().optional(),
   exchangeReservationId: z.string().nullable(),
   refundAmountVnd: z.number().int().nonnegative().nullable(),
   refundTransactionId: z.string().nullable(),
@@ -937,3 +1013,85 @@ export const RmaStatsSummaryDtoSchema = z.object({
 });
 export type RmaStatsSummaryDTO = z.infer<typeof RmaStatsSummaryDtoSchema>;
 export type RmaStatsSummaryDto = RmaStatsSummaryDTO;
+
+// ============================================================================
+// Internal Transfer-Content / Compact Reference Resolution Contracts
+// Shared between order-rma (:4006), payment-promo (:4007), media-pipeline (:4003) & BFF (:4000)
+// ============================================================================
+
+export const OrderTransferReferenceMatchedBy = {
+  ORDER_CODE: 'ORDER_CODE',
+  COMPACT_ORDER_CODE: 'COMPACT_ORDER_CODE',
+  RECEIPT_NUMBER: 'RECEIPT_NUMBER',
+  COMPACT_RECEIPT_NUMBER: 'COMPACT_RECEIPT_NUMBER',
+  TRANSFER_CONTENT: 'TRANSFER_CONTENT',
+} as const;
+export type OrderTransferReferenceMatchedBy =
+  (typeof OrderTransferReferenceMatchedBy)[keyof typeof OrderTransferReferenceMatchedBy];
+export const OrderTransferReferenceMatchedBySchema = z.enum([
+  OrderTransferReferenceMatchedBy.ORDER_CODE,
+  OrderTransferReferenceMatchedBy.COMPACT_ORDER_CODE,
+  OrderTransferReferenceMatchedBy.RECEIPT_NUMBER,
+  OrderTransferReferenceMatchedBy.COMPACT_RECEIPT_NUMBER,
+  OrderTransferReferenceMatchedBy.TRANSFER_CONTENT,
+]);
+
+export const OrderTransferReferenceResolveQuerySchema = z.object({
+  q: z.string().trim().max(2000).optional(),
+  reference: z.string().trim().max(2000).optional(),
+  orderCode: z.string().trim().max(64).optional(),
+  receiptNumber: z.string().trim().max(64).optional(),
+  transferContent: z.string().trim().max(2000).optional(),
+  customerId: z.string().trim().max(128).optional(),
+});
+export type OrderTransferReferenceResolveQuery = z.infer<
+  typeof OrderTransferReferenceResolveQuerySchema
+>;
+
+export const OrderTransferReferenceResolveResponseSchema = z.object({
+  matched: z.boolean(),
+  matchedBy: OrderTransferReferenceMatchedBySchema.nullable(),
+  normalizedQuery: z.string(),
+  orderCode: z.string().nullable(),
+  orderId: z.string().nullable().optional(),
+  customerId: z.string().nullable().optional(),
+  orderStatus: z.string().nullable().optional(),
+  paymentStatus: z.string().nullable().optional(),
+  grandTotalVnd: z.number().nonnegative().nullable().optional(),
+  paidAt: z.string().nullable().optional(),
+  deliveredAt: z.string().nullable().optional(),
+  receiptNumber: z.string().nullable().optional(),
+  receiptType: z.string().nullable().optional(),
+  receiptAmountVnd: z.number().nonnegative().nullable().optional(),
+});
+export type OrderTransferReferenceResolveResponse = z.infer<
+  typeof OrderTransferReferenceResolveResponseSchema
+>;
+export type OrderTransferReferenceResolveResponseDto = OrderTransferReferenceResolveResponse;
+export type OrderTransferReferenceResolveResponseDTO = OrderTransferReferenceResolveResponse;
+export const OrderTransferReferenceLookupResponseSchema =
+  OrderTransferReferenceResolveResponseSchema;
+export type OrderTransferReferenceLookupResponse = OrderTransferReferenceResolveResponse;
+
+// ============================================================================
+// Wave 2: Exact SQL COUNT(*) KPI Counts for Admin Orders, RMA & BFF Overview
+// Eliminates `?limit=200` array-length truncation when > 200 orders/RMAs exist.
+// ============================================================================
+
+export const AdminOrdersRmaKpiCountsDtoSchema = z.object({
+  totalOrders: z.number().int().nonnegative(),
+  pendingOrders: z.number().int().nonnegative(),
+  shippingOrders: z.number().int().nonnegative(),
+  completedOrders: z.number().int().nonnegative(),
+  cancelledOrders: z.number().int().nonnegative(),
+  totalRmas: z.number().int().nonnegative(),
+  pendingRmas: z.number().int().nonnegative(),
+  approvedRmas: z.number().int().nonnegative(),
+  latePaymentAlerts: z.number().int().nonnegative().optional(),
+  completedRmas: z.number().int().nonnegative().optional(),
+  rejectedRmas: z.number().int().nonnegative().optional(),
+  totalRevenueVnd: z.number().int().nonnegative().optional(),
+  generatedAt: z.string().optional(),
+});
+export type AdminOrdersRmaKpiCountsDto = z.infer<typeof AdminOrdersRmaKpiCountsDtoSchema>;
+export type AdminOrdersRmaKpiCountsDTO = AdminOrdersRmaKpiCountsDto;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LoyaltyTierSchema } from './auth';
 
 export const RABBITMQ_EXCHANGES = {
   EVENTS_TOPIC: 'atelier.events',
@@ -874,8 +875,8 @@ export const LoyaltyPointsChangedPayloadSchema = z.object({
   ]),
   pointsDelta: z.number().int(),
   balanceAfter: z.number().int().nonnegative(),
-  currentTier: z.enum(['BRONZE', 'SILVER', 'GOLD', 'DIAMOND']).optional(),
-  previousTier: z.enum(['BRONZE', 'SILVER', 'GOLD', 'DIAMOND']).optional(),
+  currentTier: LoyaltyTierSchema.optional(),
+  previousTier: LoyaltyTierSchema.optional(),
   orderId: z.string().nullable().optional(),
   orderCode: z.string().nullable().optional(),
   reason: z.string().nullable().optional(),

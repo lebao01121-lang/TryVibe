@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { OptionalQueryBooleanSchema } from './shared-web/common-utils';
 
 export const FitFeedback = {
   RUNS_SMALL: 'RUNS_SMALL',
@@ -129,7 +130,7 @@ export const AdminReviewsQuerySchema = z.object({
   rating: z.coerce.number().int().min(1).max(5).optional(),
   sentiment: ReviewSentimentLabelSchema.optional(),
   sentimentLabel: ReviewSentimentLabelSchema.optional(),
-  isHidden: z.union([z.boolean(), z.string()]).optional(),
+  isHidden: OptionalQueryBooleanSchema,
   q: z.string().trim().optional(),
   page: z.coerce.number().int().positive().optional(),
   limit: z.coerce.number().int().positive().max(200).optional(),

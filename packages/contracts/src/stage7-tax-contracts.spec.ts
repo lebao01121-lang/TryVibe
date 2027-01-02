@@ -28,6 +28,7 @@ import {
   EventNameSchema,
   LAYER5_RESTRICTED_FIELD_KEYS,
   PaymentReceiptDtoSchema,
+  PaymentReceiptDTOSchema,
   Permission,
   PermissionSchema,
   PublicReceiptVerifyResponseSchema,
@@ -41,19 +42,24 @@ import {
   STAGE7_EVENT_ROUTING_KEYS,
   TT78XmlParser,
   TT78XmlValidator,
+  TryVibeReceiptSnapshotSchema,
   createEventEnvelope,
   createEventEnvelopeSchema,
+  formatReceiptVerificationShortCode,
   hasPermission,
   isValidVietnamTaxCode,
   normalizeVietnamTaxCode,
   numberToVietnameseDongWords,
+  parseSupplierEinvoiceXml,
   parseTT78Xml,
+  readVndToVietnameseWords,
   validateTT78Xml,
   validateVietnamTaxCode,
 } from './index';
 
 function buildValidOriginalTT78Xml(overrides?: {
   currency?: string;
+  sellerName?: string;
   sellerTaxCode?: string;
   buyerTaxCode?: string;
   itemsXml?: string;
@@ -66,6 +72,7 @@ function buildValidOriginalTT78Xml(overrides?: {
   invoiceName?: string;
 }): string {
   const currency = overrides?.currency ?? 'VND';
+  const sellerName = overrides?.sellerName ?? 'CÔNG TY TNHH TRYVIBE ATELIER';
   const sellerTaxCode = overrides?.sellerTaxCode ?? '0109998888';
   const buyerTaxCode = overrides?.buyerTaxCode ?? '0101234567-001';
   const subtotal = overrides?.subtotal ?? 2_000_000;
@@ -128,12 +135,12 @@ function buildValidOriginalTT78Xml(overrides?: {
     </TTChung>
     <NDHDon>
       <NBan>
-        <Ten>CÔNG TY TNHH TRYVIBE ATELIER</Ten>
+        <Ten>${sellerName}</Ten>
         <MST>${sellerTaxCode}</MST>
         <DChi>18 Phan Đình Phùng, Ba Đình, Hà Nội</DChi>
       </NBan>
       <NMua>
-        <Ten>CÔNG TY TNHH DỆT MAY LỤA VIỆT</Ten>
+        <Ten>CÔNG TY TNHH DỆT MAY NAM VIỆT</Ten>
         <MST>${buyerTaxCode}</MST>
         <DChi>25 Lý Thường Kiệt, Hoàn Kiếm, Hà Nội</DChi>
         <HVTNMHang>Nguyễn Minh Anh</HVTNMHang>
@@ -379,6 +386,58 @@ describe('@atelier/contracts — Stage 7.1 RBAC, Vietnam MST, TT 78 XML, VND Wor
     expect(validateTT78Xml(brokenXml).valid).toBe(false);
   });
 
+  it('rejects <!DOCTYPE> / <!ENTITY> XXE payloads and prevents <![CDATA[...]]> fake-tag spoofing while preserving literal CDATA text', () => {
+    const doctypeXml = `<!DOCTYPE HDon [<!ENTITY xxe "spoofed">]>\n${buildValidOriginalTT78Xml()}`;
+    const doctypeRes = validateTT78Xml(doctypeXml);
+    expect(doctypeRes.valid).toBe(false);
+    expect(doctypeRes.errors.some((e) => e.includes('DOCTYPE'))).toBe(true);
+    expect(parseTT78Xml(doctypeXml).grandTotalVnd).toBeNull();
+    expect(parseSupplierEinvoiceXml(doctypeXml).valid).toBe(false);
+
+    const entityOnlyXml = buildValidOriginalTT78Xml().replace(
+      '<HDon>',
+      '<!entity leak SYSTEM "file:///etc/passwd"><HDon>',
+    );
+    expect(validateTT78Xml(entityOnlyXml).valid).toBe(false);
+    expect(parseTT78Xml(entityOnlyXml).invoiceNumber).toBeNull();
+
+    const unclosedCdataXml = buildValidOriginalTT78Xml({
+      sellerName: '<![CDATA[CÔNG TY TNHH CHƯA ĐÓNG CDATA',
+    });
+    expect(validateTT78Xml(unclosedCdataXml).valid).toBe(false);
+    expect(parseTT78Xml(unclosedCdataXml).sellerName).toBeNull();
+
+    // Fake <TgTTTBSo> / </NBan><TToan> inside CDATA must NEVER hijack 3-Way Match totals or seller MST
+    const cdataSpoofXml = buildValidOriginalTT78Xml({
+      sellerName:
+        '<![CDATA[CÔNG TY TNHH DỆT MAY < & > </NBan><TToan><TgTTTBSo>99999999</TgTTTBSo></TToan>]]>',
+      relatedBlock: `<TTHDLQuan>
+        <TCHDon>2</TCHDon>
+        <LHDCLQuan>1</LHDCLQuan>
+        <KHMSHDCLQuan>1</KHMSHDCLQuan>
+        <KHHDCLQuan>1C26TTR</KHHDCLQuan>
+        <SHDCLQuan>00000001</SHDCLQuan>
+        <NLHDCLQuan>2026-12-01</NLHDCLQuan>
+        <GChu><![CDATA[<TgTTTBSo>99999999</TgTTTBSo><MST>9999999999</MST>]]></GChu>
+      </TTHDLQuan>`,
+    });
+    const spoofValidated = validateTT78Xml(cdataSpoofXml);
+    expect(spoofValidated.valid).toBe(true);
+    expect(spoofValidated.parsed?.grandTotalVnd).toBe(2_160_000);
+    expect(spoofValidated.parsed?.sellerTaxCode).toBe('0109998888');
+    expect(spoofValidated.parsed?.sellerName).toBe(
+      'CÔNG TY TNHH DỆT MAY < & > </NBan><TToan><TgTTTBSo>99999999</TgTTTBSo></TToan>',
+    );
+    expect(spoofValidated.parsed?.relatedInvoiceRef?.note).toBe(
+      '<TgTTTBSo>99999999</TgTTTBSo><MST>9999999999</MST>',
+    );
+
+    const supplierParsed = parseSupplierEinvoiceXml(cdataSpoofXml);
+    expect(supplierParsed.valid).toBe(true);
+    expect(supplierParsed.totalAmountVnd).toBe(2_160_000);
+    expect(supplierParsed.sellerTaxCode).toBe('0109998888');
+  });
+
   it('converts integer VND amounts (zero, positive, negative, tricky Vietnamese grammar) into standard accounting words', () => {
     expect(numberToVietnameseDongWords(0)).toBe('Không đồng');
     expect(numberToVietnameseDongWords(1)).toBe('Một đồng chẵn');
@@ -405,6 +464,40 @@ describe('@atelier/contracts — Stage 7.1 RBAC, Vietnam MST, TT 78 XML, VND Wor
       'Âm một triệu hai trăm năm mươi nghìn đồng chẵn',
     );
     expect(() => numberToVietnameseDongWords(Number.NaN)).toThrow(RangeError);
+
+    expect(readVndToVietnameseWords(6_510_000)).toBe(
+      'Sáu triệu năm trăm mười nghìn đồng chẵn.',
+    );
+    expect(readVndToVietnameseWords(0)).toBe('Không đồng.');
+    expect(readVndToVietnameseWords(2_850_000)).toBe(
+      'Hai triệu tám trăm năm mươi nghìn đồng chẵn.',
+    );
+
+    const shortCode1 = formatReceiptVerificationShortCode(
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      2026,
+      8492,
+    );
+    const shortCode2 = formatReceiptVerificationShortCode(
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      2026,
+      8492,
+    );
+    const shortCode3 = formatReceiptVerificationShortCode(
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      2026,
+      8493,
+    );
+    expect(shortCode1).toBe(shortCode2);
+    expect(shortCode1).not.toBe(shortCode3);
+    expect(shortCode1).toMatch(/^TV-HMAC-[A-Z0-9]{5}-[A-Z0-9]{4}-2026$/);
+    expect(PaymentReceiptDTOSchema).toBe(PaymentReceiptDtoSchema);
+    expect(
+      TryVibeReceiptSnapshotSchema.parse({
+        orderCode: 'ORD-2026-0001',
+        receiptNumber: 'BL-2026-000001',
+      }).brandDisplayName,
+    ).toBe('TRYVIBE FASHION STORE');
   });
 
   it('enforces BuyerVatInfoSchema superRefine and validates all Stage 7 Receipt and E-Invoice DTO & Action schemas', () => {
@@ -596,7 +689,7 @@ describe('@atelier/contracts — Stage 7.1 RBAC, Vietnam MST, TT 78 XML, VND Wor
       status: EInvoiceStatus.CQT_SIGNED,
       buyerType: BuyerVatType.CORPORATE,
       buyerTaxCode: '0101234567',
-      buyerCompanyName: 'Công ty TNHH Lụa Việt',
+      buyerCompanyName: 'Công ty TNHH Nam Việt',
       buyerEmail: 'ketoan@luaviet.vn',
       subtotalBeforeVatVnd: 2_000_000,
       vatRatePct: 8,
@@ -629,7 +722,7 @@ describe('@atelier/contracts — Stage 7.1 RBAC, Vietnam MST, TT 78 XML, VND Wor
       CustomerRequestEInvoiceSchema.parse({
         buyerType: BuyerVatType.CORPORATE,
         taxCode: '0101234567',
-        companyName: 'Công ty TNHH Lụa Việt',
+        companyName: 'Công ty TNHH Nam Việt',
         invoiceEmail: 'ketoan@luaviet.vn',
       }).taxCode,
     ).toBe('0101234567');

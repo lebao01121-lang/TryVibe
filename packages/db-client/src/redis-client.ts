@@ -75,16 +75,44 @@ function buildRedisConfig(input?: string | CreateRedisClientOptions): {
   return { url, options };
 }
 
+const ATOMIC_INCR_WITH_TTL_LUA =
+  "local c = redis.call('INCR', KEYS[1]); if c == 1 or redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end; return c";
+
+const MAX_FALLBACK_COUNTERS = 1024;
+
 export function createRedisClient(
   input?: string | CreateRedisClientOptions,
 ): AtelierRedisClient {
   const { url, options } = buildRedisConfig(input);
   const client = new Redis(options);
+  const fallbackCounters = new Map<string, { count: number; expiresAtMs: number | null }>();
 
   // Prevent unhandled ioredis EventEmitter errors from crashing services when Redis is offline
   client.on('error', () => {
     // Handled gracefully by callers checking ping() / isConnected()
   });
+
+  function incrementInMemoryFallback(key: string, ttlSeconds?: number): number {
+    const now = Date.now();
+    const existing = fallbackCounters.get(key);
+    const isExpired = existing?.expiresAtMs !== null && existing !== undefined && existing.expiresAtMs <= now;
+    const nextCount = !existing || isExpired ? 1 : existing.count + 1;
+    const ttlMs = typeof ttlSeconds === 'number' && ttlSeconds > 0 ? Math.ceil(ttlSeconds) * 1000 : null;
+    const expiresAtMs =
+      !existing || isExpired
+        ? ttlMs !== null
+          ? now + ttlMs
+          : null
+        : existing.expiresAtMs ?? (ttlMs !== null ? now + ttlMs : null);
+    if (!fallbackCounters.has(key) && fallbackCounters.size >= MAX_FALLBACK_COUNTERS) {
+      const oldestKey = fallbackCounters.keys().next().value;
+      if (oldestKey !== undefined) {
+        fallbackCounters.delete(oldestKey);
+      }
+    }
+    fallbackCounters.set(key, { count: nextCount, expiresAtMs });
+    return nextCount;
+  }
 
   async function ensureConnected(): Promise<boolean> {
     if (client.status === 'ready' || client.status === 'connect') {
@@ -120,6 +148,13 @@ export function createRedisClient(
     }
   }
 
+  async function assertConnected(): Promise<void> {
+    const ok = await ensureConnected();
+    if (!ok) {
+      throw new Error('Redis connection unavailable');
+    }
+  }
+
   return {
     raw: client,
     url,
@@ -142,11 +177,11 @@ export function createRedisClient(
       }
     },
     async get(key: string): Promise<string | null> {
-      await ensureConnected();
+      await assertConnected();
       return client.get(key);
     },
     async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
-      await ensureConnected();
+      await assertConnected();
       if (typeof ttlSeconds === 'number' && ttlSeconds > 0) {
         await client.set(key, value, 'EX', Math.ceil(ttlSeconds));
       } else {
@@ -157,11 +192,11 @@ export function createRedisClient(
       if (keys.length === 0) {
         return 0;
       }
-      await ensureConnected();
+      await assertConnected();
       return client.del(...keys);
     },
     async delByPattern(pattern: string): Promise<number> {
-      await ensureConnected();
+      await assertConnected();
       let cursor = '0';
       let deletedTotal = 0;
 
@@ -176,15 +211,22 @@ export function createRedisClient(
       return deletedTotal;
     },
     async incr(key: string, ttlSeconds?: number): Promise<number> {
-      await ensureConnected();
-      const next = await client.incr(key);
-      if (next === 1 && typeof ttlSeconds === 'number' && ttlSeconds > 0) {
-        await client.expire(key, Math.ceil(ttlSeconds));
+      await assertConnected();
+      if (typeof ttlSeconds === 'number' && ttlSeconds > 0) {
+        const safeTtl = Math.ceil(ttlSeconds);
+        if (typeof client.eval === 'function') {
+          const result = await client.eval(ATOMIC_INCR_WITH_TTL_LUA, 1, key, safeTtl);
+          return Number(result);
+        }
+        return incrementInMemoryFallback(key, safeTtl);
       }
-      return next;
+      if (typeof client.incr === 'function') {
+        return client.incr(key);
+      }
+      return incrementInMemoryFallback(key);
     },
     async ttl(key: string): Promise<number> {
-      await ensureConnected();
+      await assertConnected();
       return client.ttl(key);
     },
     async eval(
@@ -192,7 +234,7 @@ export function createRedisClient(
       numKeys: number,
       ...args: (string | number)[]
     ): Promise<unknown> {
-      await ensureConnected();
+      await assertConnected();
       return client.eval(script, numKeys, ...args);
     },
     async quit(): Promise<void> {

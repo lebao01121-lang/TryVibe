@@ -1,7 +1,8 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import type { AtelierDbClient } from '@atelier/db-client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OllamaEmbeddingClient } from '../layer1-models';
 import {
   DEFAULT_RRF_K,
@@ -10,6 +11,7 @@ import {
   RAG_HNSW_INDEX_SPEC,
   RAG_HNSW_INDEX_SQL,
   RAG_VERSIONING_ALTER_SQL,
+  buildPostgresFtsKeywordQuery,
   chunkRagDocument,
 } from './index';
 
@@ -236,4 +238,162 @@ describe('Layer 3 RAG — Context-Overlapping Chunking, HNSW DDL & Dynamic Versi
       ),
     ).toBe(false);
   }, 90_000);
+
+  it('invokes PostgreSQL ts_rank_cd + plainto_tsquery FTS fast path when db.mode === postgres and blends lexical scores', async () => {
+    const ftsSpec = buildPostgresFtsKeywordQuery('đổi size RMA 14 ngày', {
+      topK: 5,
+      categoryFilter: 'policy_rma',
+      excludeInternalSop: true,
+    });
+    expect(ftsSpec.candidateLimit).toBe(24);
+    expect(ftsSpec.sql).toContain('ts_rank_cd(');
+    expect(ftsSpec.sql).toContain("plainto_tsquery('simple', $1)");
+    expect(ftsSpec.sql).toContain(
+      "to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(content, ''))",
+    );
+    expect(ftsSpec.sql).toContain(`category = $2`);
+    expect(ftsSpec.sql).toContain(`domain <> 'operations_sop'`);
+    expect(ftsSpec.params).toEqual(['đổi size RMA 14 ngày', 'policy_rma', 24]);
+
+    const querySpy = vi.fn().mockResolvedValueOnce({
+      rows: [
+        {
+          id: 'rag_doc_01_rma_size_exchange',
+          parent_doc_id: 'rag_doc_01_rma_size_exchange',
+          chunk_index: 0,
+          domain: 'policy_rma',
+          category: 'policy_rma',
+          title: 'Chính sách Đổi Size RMA 2 chiều miễn phí trong 7–14 ngày',
+          content: 'Hỗ trợ đổi size RMA miễn phí trong 7–14 ngày kể từ ngày nhận hàng.',
+          source_uri: 'atelier://policies/rma-size-exchange-v1',
+          version: 1,
+          embedding_model: 'nomic-embed-text',
+          metadata_jsonb: { keywords: ['doi size', 'rma', '7-14 ngay'] },
+          fts_rank: 0.42,
+        },
+        {
+          id: 'rag_doc_12_combo_payment_delivery',
+          parent_doc_id: 'rag_doc_12_combo_payment_delivery',
+          chunk_index: 0,
+          domain: 'storefront_service',
+          category: 'storefront_service',
+          title: 'Thanh toán VietQR & Giao hàng Hỏa tốc',
+          content: 'Thanh toán qua VietQR giữ tồn kho 15 phút.',
+          source_uri: 'atelier://service/combo-vietqr-delivery-v1',
+          version: 1,
+          embedding_model: 'nomic-embed-text',
+          metadata_jsonb: { keywords: ['vietqr'] },
+          fts_rank: 0.05,
+        },
+      ],
+      rowCount: 2,
+    });
+
+    const mockPgClient: AtelierDbClient = {
+      mode: 'postgres',
+      dbName: 'rag_vector_db',
+      query: querySpy as AtelierDbClient['query'],
+      exec: vi.fn().mockResolvedValue(undefined),
+      transaction: vi.fn() as AtelierDbClient['transaction'],
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const store = new PgVectorRagStore({
+      dbClient: mockPgClient,
+      ftsIndexActive: true,
+      embeddingClient: new OllamaEmbeddingClient({ offlineMode: true, dimension: 768 }),
+    });
+
+    const hits = await store.searchKeyword('đổi size RMA 14 ngày', { topK: 5 });
+
+    expect(querySpy).toHaveBeenCalledTimes(1);
+    const [executedSql, executedParams] = querySpy.mock.calls[0] as [string, unknown[]];
+    expect(executedSql).toContain('ts_rank_cd');
+    expect(executedSql).toContain("plainto_tsquery('simple', $1)");
+    expect(executedParams).toEqual(['đổi size RMA 14 ngày', 24]);
+
+    expect(hits.length).toBe(2);
+    expect(hits[0]?.sourceId).toBe('rag_doc_01_rma_size_exchange');
+    expect(hits[0]?.metadata?.provider).toBe('pg-fts-ts-rank-cd');
+    expect(hits[0]?.metadata?.ftsRank).toBe(0.42);
+    expect(hits[0]?.score).toBeGreaterThan(hits[1]?.score ?? 0);
+  });
+
+  it('falls back to Vietnamese-folded lexical scorer when PG FTS returns 0 rows, throws, or runs on PGlite', async () => {
+    // 1. PG mode with 0 rows from plainto_tsquery (e.g. unaccented Vietnamese query vs accented corpus)
+    const fallbackRow = {
+      id: 'rag_doc_01_rma_size_exchange',
+      parent_doc_id: 'rag_doc_01_rma_size_exchange',
+      chunk_index: 0,
+      domain: 'policy_rma',
+      category: 'policy_rma',
+      title: 'Chính sách Đổi Size RMA 2 chiều miễn phí trong 7–14 ngày',
+      content: 'Hỗ trợ đổi size RMA miễn phí trong 7–14 ngày kể từ ngày nhận hàng.',
+      source_uri: 'atelier://policies/rma-size-exchange-v1',
+      version: 1,
+      embedding_model: 'nomic-embed-text',
+      metadata_jsonb: { keywords: ['doi size', 'rma'] },
+    };
+    const emptyFtsQuerySpy = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [fallbackRow], rowCount: 1 });
+
+    const mockPgEmptyClient: AtelierDbClient = {
+      mode: 'postgres',
+      dbName: 'rag_vector_db',
+      query: emptyFtsQuerySpy as AtelierDbClient['query'],
+      exec: vi.fn().mockResolvedValue(undefined),
+      transaction: vi.fn() as AtelierDbClient['transaction'],
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const pgEmptyStore = new PgVectorRagStore({
+      dbClient: mockPgEmptyClient,
+      ftsIndexActive: true,
+      embeddingClient: new OllamaEmbeddingClient({ offlineMode: true, dimension: 768 }),
+    });
+
+    const unaccentedHits = await pgEmptyStore.searchKeyword('chinh sach doi size rma', { topK: 5 });
+    expect(emptyFtsQuerySpy).toHaveBeenCalledTimes(2);
+    expect((emptyFtsQuerySpy.mock.calls[0] as [string])[0]).toContain('ts_rank_cd');
+    expect((emptyFtsQuerySpy.mock.calls[1] as [string])[0]).not.toContain('ts_rank_cd');
+    expect(unaccentedHits).toHaveLength(1);
+    expect(unaccentedHits[0]?.sourceId).toBe('rag_doc_01_rma_size_exchange');
+    expect(unaccentedHits[0]?.metadata?.provider).toBe('rag-lexical-keyword');
+
+    // 2. PG mode where FTS query throws -> falls back cleanly
+    const throwingFtsSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('fts syntax unavailable'))
+      .mockResolvedValueOnce({ rows: [fallbackRow], rowCount: 1 });
+
+    const mockPgErrorClient: AtelierDbClient = {
+      mode: 'postgres',
+      dbName: 'rag_vector_db',
+      query: throwingFtsSpy as AtelierDbClient['query'],
+      exec: vi.fn().mockResolvedValue(undefined),
+      transaction: vi.fn() as AtelierDbClient['transaction'],
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const pgErrorStore = new PgVectorRagStore({
+      dbClient: mockPgErrorClient,
+      ftsIndexActive: true,
+      embeddingClient: new OllamaEmbeddingClient({ offlineMode: true, dimension: 768 }),
+    });
+    const recoveredHits = await pgErrorStore.searchKeyword('doi size rma', { topK: 5 });
+    expect(throwingFtsSpy).toHaveBeenCalledTimes(2);
+    expect(recoveredHits).toHaveLength(1);
+    expect(recoveredHits[0]?.metadata?.provider).toBe('rag-lexical-keyword');
+
+    // 3. Real PGlite mode: never invokes PG ts_rank_cd fast path and resolves Vietnamese-folded hits
+    const pgliteStore = createIsolatedTestStore({ autoSeed: true });
+    await pgliteStore.ensureInitialized();
+    expect(pgliteStore.getMode()).toBe('pglite');
+    const pgliteHits = await pgliteStore.searchKeyword('thanh toan vietqr 15 phut', { topK: 3 });
+    expect(pgliteHits.length).toBeGreaterThanOrEqual(1);
+    expect(pgliteHits[0]?.sourceId).toBe('rag_doc_12_combo_payment_delivery');
+    expect(pgliteHits[0]?.metadata?.provider).toBe('rag-lexical-keyword');
+  }, 60_000);
 });

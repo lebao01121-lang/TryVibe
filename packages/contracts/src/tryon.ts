@@ -53,6 +53,7 @@ export const GarmentLayerCategorySchema = z.enum([
 
 /**
  * Active wearable garment categories eligible for Generative VTON synthesis.
+ * Non-garment / hygiene SKUs (Perfume, Wallets, Socks, Boxers, Shoes, Bags) MUST use `TryOnGarmentCategory.NONE`.
  */
 export const TryOnVtonGarmentCategorySchema = z.enum([
   TryOnGarmentCategory.UPPER,
@@ -61,9 +62,32 @@ export const TryOnVtonGarmentCategorySchema = z.enum([
 ]);
 export type TryOnVtonGarmentCategory = z.infer<typeof TryOnVtonGarmentCategorySchema>;
 
+const NON_VTON_CATEGORY_RE =
+  /\b(?:nuoc[-_\s]?hoa|perfume|edp|giay[-_\s]+(?:nam|tay|sneaker|loafer|oxford|derby|slip|the[-_\s]?thao|da)|sneakers?|loafers?|footwear|dep[-_\s]+(?:nam|quai|de[-_\s]?trau|eva|slide|le|kep|sieu[-_\s]?nhe)|sandals?|slippers?|balo|backpacks?|tui[-_\s]+(?:deo|tote|xach|messenger|crossbody|du[-_\s]?lich|nam|da)|vi[-_\s]+(?:da|nam|cardholder)|rfid|wallets?|that[-_\s]?lung|day[-_\s]?nit|belts?|non[-_\s]+(?:nam|bucket|dad|luoi|ket|snapback|beanie|the[-_\s]?thao)|mu[-_\s]+(?:nam|luoi|bucket|len|ket)|baseball[-_\s]?cap|snapback|bucket[-_\s]?hat|dad[-_\s]?hat|tat[-_\s]+(?:nam|vo|co|the[-_\s]?thao)|combo[-_\s]+(?:\d+[-_\s]+)?(?:tat|vo)|vo[-_\s]+(?:nam|co|cong[-_\s]?thai|the[-_\s]?thao|basic)|socks?|boxers?|quan[-_\s]?lot|do[-_\s]?lot|underwear|phu[-_\s]?kien|accessor(?:y|ies))\b/i;
+const UPPER_VTON_CATEGORY_RE =
+  /\b(?:ao[-_\s]?(?:so[-_\s]?mi|thun|polo|khoac|hoodie|sweater|tank|ba[-_\s]?lo|blazer|cardigan|len|gile|vest|nam)|shirt|polo|jacket|coat|trench|blazer|hoodie|sweater|cardigan|tank[-_\s]?top|overshirt)\b/i;
+const LOWER_VTON_CATEGORY_RE =
+  /\b(?:quan[-_\s]?(?:jeans?|dai|tay|au|short|sooc|kaki|cargo|jogger|nam|the[-_\s]?thao|ong|lung)|trousers?|pants|chinos?|jeans?|shorts?)\b/i;
+
+function foldVietnameseTryOnText(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase();
+}
+
+export function resolveYaMeTryOnCategory(categoryOrName: string): TryOnGarmentCategory {
+  const folded = categoryOrName ? foldVietnameseTryOnText(categoryOrName).trim() : '';
+  if (!folded || NON_VTON_CATEGORY_RE.test(folded)) return TryOnGarmentCategory.NONE;
+  // Explicit upperwear beats fabric keywords (e.g. "Áo Sơ Mi Vải Kaki", "Áo Khoác Raw Jean").
+  if (UPPER_VTON_CATEGORY_RE.test(folded)) return TryOnGarmentCategory.UPPER;
+  return LOWER_VTON_CATEGORY_RE.test(folded) ? TryOnGarmentCategory.LOWER : TryOnGarmentCategory.UPPER;
+}
+
 /**
  * Returns `true` when the garment requires full-body camera framing
- * (`OVERALL` dresses/jumpsuits, `LOWER` bottoms, or `AO_DAI`), and `false` for `UPPER`, `OUTERWEAR`, or `NONE`.
+ * (`OVERALL` sets or `LOWER` men's trousers/jeans/shorts), and `false` for `UPPER`, `OUTERWEAR`, or `NONE`.
  */
 export function requiresFullBodyFraming(
   category: TryOnGarmentCategory | GarmentLayerCategory | null | undefined,
@@ -90,6 +114,17 @@ export const LiveVideoProviderSchema = z.enum([
   'none',
 ]);
 export type LiveVideoProvider = z.infer<typeof LiveVideoProviderSchema>;
+
+export const TryOnDeviceBackendSchema = z.enum(['cuda', 'mps', 'cpu']);
+export type TryOnDeviceBackend = z.infer<typeof TryOnDeviceBackendSchema>;
+
+export const TryOnMotionReelPresetSchema = z.enum([
+  'editorial_sway',
+  'runway_zoom',
+  'gentle_breeze',
+  'depth_orbit',
+]);
+export type TryOnMotionReelPreset = z.infer<typeof TryOnMotionReelPresetSchema>;
 
 export const TRYON_ZERO_TRUST_SHIELDS = [
   'VerifiedEndpointAllowlist',
@@ -150,6 +185,19 @@ export const TryOnCapabilitiesSchema = z.object({
     .nullable()
     .optional()
     .transform((value) => (value == null ? undefined : value)),
+  smoothLiveMirror60Fps: z
+    .boolean()
+    .nullable()
+    .optional()
+    .transform((value) => (value == null ? undefined : value)),
+  depth3dVideoReady: z
+    .boolean()
+    .nullable()
+    .optional()
+    .transform((value) => (value == null ? undefined : value)),
+  deviceBackend: TryOnDeviceBackendSchema.nullable()
+    .optional()
+    .transform((value) => (value == null ? undefined : value)),
 });
 export type TryOnCapabilitiesDTO = Omit<
   z.infer<typeof TryOnCapabilitiesSchema>,
@@ -157,11 +205,17 @@ export type TryOnCapabilitiesDTO = Omit<
   | 'liveVideoProvider'
   | 'liveVideoModel'
   | 'liveVideoFreeSetupUrl'
+  | 'smoothLiveMirror60Fps'
+  | 'depth3dVideoReady'
+  | 'deviceBackend'
 > & {
   streamMaxSeconds?: number;
   liveVideoProvider?: LiveVideoProvider;
   liveVideoModel?: string;
   liveVideoFreeSetupUrl?: string;
+  smoothLiveMirror60Fps?: boolean;
+  depth3dVideoReady?: boolean;
+  deviceBackend?: 'cuda' | 'mps' | 'cpu';
 };
 export type TryOnCapabilitiesDto = TryOnCapabilitiesDTO;
 
@@ -179,8 +233,8 @@ const BLOCKED_EXTERNAL_AI_HOSTS = [
 /**
  * Validates that a synthesized Try-On result URL is NOT a raw third-party external AI provider URL.
  * All external AI outputs MUST be downloaded by `services/ai-tryon`, validated via magic bytes,
- * Pillow-reencoded (stripping 100% EXIF metadata), stored in TryVibe's private MinIO bucket
- * (15-minute retention), and served to clients exclusively via a TryVibe presigned URL.
+ * Pillow-reencoded (stripping 100% EXIF metadata), stored encrypted in TryVibe's private MinIO bucket
+ * (15-minute retention), and served to clients exclusively via the owner-checked `/bff/` image route.
  */
 export function isSanitizedTryOnResultUrl(rawUrl: string): boolean {
   try {
@@ -199,10 +253,9 @@ export function isSanitizedTryOnResultUrl(rawUrl: string): boolean {
 
 export const SanitizedMinioPresignedUrlSchema = z
   .string()
-  .url()
-  .refine(isSanitizedTryOnResultUrl, {
+  .refine((url) => url.startsWith('/bff/') || isSanitizedTryOnResultUrl(url), {
     message:
-      'Raw third-party external AI provider URLs must never be returned directly to clients; expected a sanitized TryVibe MinIO presigned URL.',
+      'Raw third-party external AI provider URLs must never be returned directly to clients; expected a TryVibe `/bff/` image route or public storage URL.',
   });
 
 // ============================================================================
@@ -392,27 +445,6 @@ export type TriEngineVtonResponse = z.infer<typeof TriEngineVtonResponseSchema>;
 // ============================================================================
 // Upload, Session, Realtime, Bookmark & Signal DTOs
 // ============================================================================
-
-export const TryOnUploadUrlRequestSchema = z.object({
-  contentType: z.enum(['image/jpeg', 'image/png', 'image/webp']),
-  fileSizeBytes: z.number().int().positive().max(10_485_760),
-  sha256Hash: z.string().min(16).max(128),
-  source: TryOnSourceSchema,
-  poseScore: z.number().min(0).max(1),
-  privacyConsent: z.literal(true),
-});
-export type TryOnUploadUrlRequest = z.infer<typeof TryOnUploadUrlRequestSchema>;
-
-export const TryOnUploadUrlResponseSchema = z.object({
-  uploadUrl: z.string().url(),
-  objectKey: z.string().min(1),
-  tempImageId: z.string().min(1),
-  expiresAt: z.string(),
-  purgeAt: z.string(),
-  remainingQuota: z.number().int().nonnegative(),
-  dailyLimit: z.number().int().nonnegative(),
-});
-export type TryOnUploadUrlResponse = z.infer<typeof TryOnUploadUrlResponseSchema>;
 
 export const CreateTryOnSessionRequestSchema = z.object({
   tempImageId: z.string().min(1),
@@ -1037,3 +1069,123 @@ export const AdminLiveVideoTunnelStatusSchema = z.object({
 export type AdminLiveVideoTunnelStatus = z.infer<
   typeof AdminLiveVideoTunnelStatusSchema
 >;
+
+// ============================================================================
+// Smooth 60 FPS Live Garment Rig & 3D Depth-Anything-V2 Depth Map Contracts
+// ============================================================================
+
+export interface TryOnAnchorPoint {
+  x: number;
+  y: number;
+}
+
+export const TryOnAnchorPointSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+});
+
+export interface TryOnGarmentAnchorRig {
+  shoulderLeft: TryOnAnchorPoint;
+  shoulderRight: TryOnAnchorPoint;
+  hipLeft: TryOnAnchorPoint;
+  hipRight: TryOnAnchorPoint;
+  neckCenter: TryOnAnchorPoint;
+  sleeveLeftTip: TryOnAnchorPoint;
+  sleeveRightTip: TryOnAnchorPoint;
+  garmentBounds: {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  };
+}
+
+export const TryOnGarmentAnchorRigSchema = z.object({
+  shoulderLeft: TryOnAnchorPointSchema,
+  shoulderRight: TryOnAnchorPointSchema,
+  hipLeft: TryOnAnchorPointSchema,
+  hipRight: TryOnAnchorPointSchema,
+  neckCenter: TryOnAnchorPointSchema,
+  sleeveLeftTip: TryOnAnchorPointSchema,
+  sleeveRightTip: TryOnAnchorPointSchema,
+  garmentBounds: z.object({
+    x0: z.number(),
+    y0: z.number(),
+    x1: z.number(),
+    y1: z.number(),
+  }),
+});
+
+export interface TryOnLiveGarmentRigLayer {
+  productId?: string;
+  variantId?: string;
+  name?: string;
+  slot: 'upper' | 'lower' | 'onePiece' | 'outerwear';
+  zOrder: number;
+  sleeveStyle: 'sleeveless' | 'short_sleeve' | 'long_sleeve';
+  garmentRgbaDataUrl: string;
+  anchorRig: TryOnGarmentAnchorRig;
+  meshGrid: {
+    cols: number;
+    rows: number;
+  };
+  luminanceMean: number;
+}
+
+export const TryOnLiveGarmentRigLayerSchema = z.object({
+  productId: z.string().optional(),
+  variantId: z.string().optional(),
+  name: z.string().optional(),
+  slot: z.enum(['upper', 'lower', 'onePiece', 'outerwear']),
+  zOrder: z.number().int(),
+  sleeveStyle: z.enum(['sleeveless', 'short_sleeve', 'long_sleeve']),
+  garmentRgbaDataUrl: z.string().min(1),
+  anchorRig: TryOnGarmentAnchorRigSchema,
+  meshGrid: z.object({
+    cols: z.number().int().positive(),
+    rows: z.number().int().positive(),
+  }),
+  luminanceMean: z.number(),
+});
+
+export interface TryOnLiveGarmentRigResponse {
+  ok: boolean;
+  layers: TryOnLiveGarmentRigLayer[];
+  primaryRig: TryOnLiveGarmentRigLayer | null;
+  latencyMs: number;
+  engine: string;
+  zeroPiiRamOnly: boolean;
+}
+
+export const TryOnLiveGarmentRigResponseSchema = z.object({
+  ok: z.boolean(),
+  layers: z.array(TryOnLiveGarmentRigLayerSchema),
+  primaryRig: TryOnLiveGarmentRigLayerSchema.nullable(),
+  latencyMs: z.number().nonnegative(),
+  engine: z.string().min(1),
+  zeroPiiRamOnly: z.boolean(),
+});
+
+export interface TryOnDepthMapResponse {
+  ok: boolean;
+  depthMapDataUrl: string;
+  clothMaskDataUrl: string;
+  personMaskDataUrl: string;
+  width: number;
+  height: number;
+  depthBackend: string;
+  latencyMs: number;
+  zeroPiiRamOnly: boolean;
+}
+
+export const TryOnDepthMapResponseSchema = z.object({
+  ok: z.boolean(),
+  depthMapDataUrl: z.string().min(1),
+  clothMaskDataUrl: z.string().min(1),
+  personMaskDataUrl: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  depthBackend: z.string().min(1),
+  latencyMs: z.number().nonnegative(),
+  zeroPiiRamOnly: z.boolean(),
+});

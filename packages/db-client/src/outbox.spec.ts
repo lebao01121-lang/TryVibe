@@ -259,6 +259,52 @@ describe('@atelier/db-client — Transactional Outbox Relay & Idempotent Consume
     expect(resolveDefaultDlqQueue('tryon.job.failed')).toBe('tryon.jobs.dlq');
   });
 
+  it('by default keeps trying for most of a day, without holding newer events back', async () => {
+    const db = await createTestPgliteDb('outbox-long-outage');
+    await ensureOutboxAndProcessedEventsSchema(db);
+
+    const startedAt = Date.parse('2026-12-01T12:00:00.000Z');
+    let fakeNow = startedAt;
+    let paymentServiceUp = false;
+    const delivered: string[] = [];
+    const add = (routingKey: string, dueAt: number) =>
+      insertOutboxEvent(db, {
+        aggregateType: 'order',
+        aggregateId: 'ord-001',
+        eventType: routingKey,
+        routingKey,
+        payload: { orderId: 'ord-001' },
+        nextRetryAt: new Date(dueAt),
+      });
+    const relay = new OutboxRelayRunner({
+      db,
+      batchSize: 1,
+      nowFn: () => fakeNow,
+      publishFn: async ({ routingKey }) => {
+        if (routingKey === 'order.cancelled_paid' && !paymentServiceUp) {
+          throw new Error('ECONNREFUSED');
+        }
+        delivered.push(routingKey);
+      },
+    });
+
+    await add('order.cancelled_paid', fakeNow);
+    while (fakeNow - startedAt < 20 * 3_600_000) {
+      expect(await relay.flushOnce()).toMatchObject({ retried: 1, deadLettered: 0 });
+      const due = await db.query<{ next_retry_at: string }>('SELECT next_retry_at FROM outbox_events');
+      fakeNow = new Date(due.rows[0]!.next_retry_at).getTime();
+    }
+
+    // The refund event is due again, but an event that has waited longer goes first.
+    await add('order.confirmed', fakeNow - 1_000);
+    await relay.flushOnce();
+    expect(delivered).toEqual(['order.confirmed']);
+
+    paymentServiceUp = true;
+    await relay.flushOnce();
+    expect(delivered).toEqual(['order.confirmed', 'order.cancelled_paid']);
+  });
+
   it('starts and stops OutboxRelayRunner cleanly with zero leaked timers', async () => {
     const db = await createTestPgliteDb('outbox-lifecycle');
     await ensureOutboxAndProcessedEventsSchema(db);
@@ -484,5 +530,93 @@ describe('@atelier/db-client — Transactional Outbox Relay & Idempotent Consume
     );
     expect(finalRow.rows[0]?.published).toBe(true);
     expect(finalRow.rows[0]?.published_at).not.toBeNull();
+  });
+
+  it('backs off gently when idle (flushed === 0 && failed === 0), preserves crisp <1000ms test defaults, and wakes up immediately on notifyNewEvent()', async () => {
+    const db = await createTestPgliteDb('outbox-idle-backoff-wakeup');
+    await ensureOutboxAndProcessedEventsSchema(db);
+
+    // 1. Default maxIdlePollIntervalMs rules: >=1000ms -> 8000ms; <1000ms -> stays crisp at pollIntervalMs
+    const prodRelay = new OutboxRelayRunner({
+      db,
+      pollIntervalMs: 1_000,
+      publishFn: async () => undefined,
+    });
+    expect(prodRelay.getMaxIdlePollIntervalMs()).toBe(8_000);
+
+    const crispTestRelay = new OutboxRelayRunner({
+      db,
+      pollIntervalMs: 60,
+      publishFn: async () => undefined,
+    });
+    expect(crispTestRelay.getMaxIdlePollIntervalMs()).toBe(60);
+
+    // 2. Adaptive idle backoff progression + instant reset on flush or notifyNewEvent()
+    const publishedIds: string[] = [];
+    const relay = new OutboxRelayRunner({
+      db,
+      pollIntervalMs: 50,
+      maxIdlePollIntervalMs: 400,
+      publishFn: async (msg) => {
+        publishedIds.push(msg.eventId);
+      },
+    });
+
+    expect(relay.getCurrentPollIntervalMs()).toBe(50);
+
+    // Empty flushes back off: 50 -> 100 -> 200 -> 400 -> 400 (clamped at maxIdlePollIntervalMs)
+    await relay.flushOnce();
+    expect(relay.getCurrentPollIntervalMs()).toBe(100);
+    await relay.flushOnce();
+    expect(relay.getCurrentPollIntervalMs()).toBe(200);
+    await relay.flushOnce();
+    expect(relay.getCurrentPollIntervalMs()).toBe(400);
+    await relay.flushOnce();
+    expect(relay.getCurrentPollIntervalMs()).toBe(400);
+
+    // Flushing an event immediately resets currentPollIntervalMs back to base 50ms
+    const first = await insertOutboxEvent(db, {
+      aggregateType: 'procurement',
+      aggregateId: 'ap-1',
+      eventType: 'procurement.payable.paid',
+      routingKey: 'procurement.payable.paid',
+      payload: { payableId: 'ap-1' },
+    });
+    const flushedRes = await relay.flushOnce();
+    expect(flushedRes.published).toBe(1);
+    expect(relay.getCurrentPollIntervalMs()).toBe(50);
+    expect(publishedIds).toEqual([first.eventId]);
+
+    // 3. Running relay parked on a long idle backoff wakes up immediately when notifyNewEvent() is called
+    const liveRelay = new OutboxRelayRunner({
+      db,
+      pollIntervalMs: 50,
+      maxIdlePollIntervalMs: 5_000,
+      publishFn: async (msg) => {
+        publishedIds.push(msg.eventId);
+      },
+    });
+
+    liveRelay.start();
+    // Wait for first idle tick at ~50ms so it parks on a longer backoff timer
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(liveRelay.getCurrentPollIntervalMs()).toBeGreaterThan(50);
+
+    const second = await insertOutboxEvent(db, {
+      aggregateType: 'procurement',
+      aggregateId: 'ap-2',
+      eventType: 'procurement.payable.paid',
+      routingKey: 'procurement.payable.paid',
+      payload: { payableId: 'ap-2' },
+    });
+
+    // Wake up immediately instead of waiting through the idle backoff delay
+    liveRelay.notifyNewEvent();
+    expect(liveRelay.getCurrentPollIntervalMs()).toBe(50);
+
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    await liveRelay.stop();
+    expect(liveRelay.isRunning()).toBe(false);
+    expect(publishedIds).toEqual([first.eventId, second.eventId]);
   });
 });

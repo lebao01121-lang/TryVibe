@@ -1,0 +1,188 @@
+# =============================================================================
+# Fashion Atelier AI Platform (TryVibe) — Centralized Observability Stack
+#
+# Activated via:
+#   docker compose --env-file .env.prod -f infra/docker-compose.prod.yml --profile observability up -d
+#
+# Components (all attached to `atelier_net` with internal aliases):
+#   - atelier-otel-collector (alias: otel-collector) :4317 gRPC / :4318 HTTP / :8889 Prom
+#   - atelier-tempo          (alias: tempo)          :3200 HTTP / :4317 OTLP gRPC
+#   - atelier-loki           (alias: loki)           :3100 HTTP
+#   - atelier-prometheus     (alias: prometheus)     :9090 HTTP
+#   - atelier-grafana        (alias: grafana)        :${GRAFANA_BIND_PORT:-3005}->:3000
+#
+# Security Policy:
+#   - ZERO hardcoded default passwords (`GRAFANA_ADMIN_PASSWORD` is strictly required).
+#   - Only Grafana is published to the host; Collector/Tempo/Loki/Prometheus stay internal.
+# =============================================================================
+
+x-obs-logging: &obs-logging
+  driver: "json-file"
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-obs-hardened: &obs-hardened
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  atelier-otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: atelier-otel-collector
+    <<: *obs-hardened
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *obs-logging
+    command:
+      - --config=/etc/otelcol-contrib/config.yaml
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    expose:
+      - "4317"
+      - "4318"
+      - "8889"
+      - "13133"
+    depends_on:
+      atelier-tempo:
+        condition: service_started
+      atelier-loki:
+        condition: service_started
+    networks:
+      atelier_internal_net:
+        aliases:
+          - otel-collector
+
+  atelier-tempo:
+    image: grafana/tempo:2.6.1
+    container_name: atelier-tempo
+    <<: *obs-hardened
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 384m
+    logging: *obs-logging
+    command:
+      - -config.file=/etc/tempo.yaml
+    volumes:
+      - ./tempo.yaml:/etc/tempo.yaml:ro
+      - ../../.project-data/volumes/atelier_tempo:/var/tempo
+    expose:
+      - "3200"
+      - "4317"
+      - "4318"
+    networks:
+      atelier_internal_net:
+        aliases:
+          - tempo
+
+  atelier-loki:
+    image: grafana/loki:3.2.1
+    container_name: atelier-loki
+    <<: *obs-hardened
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 384m
+    logging: *obs-logging
+    command:
+      - -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - ../../.project-data/volumes/atelier_loki:/loki
+    expose:
+      - "3100"
+    networks:
+      atelier_internal_net:
+        aliases:
+          - loki
+
+  atelier-prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: atelier-prometheus
+    <<: *obs-hardened
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *obs-logging
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../.project-data/volumes/atelier_prometheus:/prometheus
+    expose:
+      - "9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      atelier_internal_net:
+        aliases:
+          - prometheus
+
+  atelier-grafana:
+    image: grafana/grafana:11.3.0
+    container_name: atelier-grafana
+    <<: *obs-hardened
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 384m
+    logging: *obs-logging
+    ports:
+      - "127.0.0.1:${GRAFANA_BIND_PORT:-3005}:3000"
+    depends_on:
+      atelier-prometheus:
+        condition: service_healthy
+      atelier-tempo:
+        condition: service_started
+      atelier-loki:
+        condition: service_started
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env.prod}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/01-bff-http-slo.json
+    volumes:
+      - ../../.project-data/volumes/atelier_grafana:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      atelier_edge_net:
+        aliases:
+          - grafana
+      atelier_internal_net:
+        aliases:
+          - grafana
+
+networks:
+  atelier_edge_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  atelier_internal_net:
+    driver: bridge
+    internal: true

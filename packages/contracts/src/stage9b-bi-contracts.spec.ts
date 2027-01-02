@@ -339,7 +339,7 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
     const supItem = BiSupplierProfitabilityItemDtoSchema.parse({
       supplierId: 'sup-001',
       supplierCode: 'NCC-LUA-01',
-      supplierName: 'Xưởng Dệt Lụa Bảo Lộc',
+      supplierName: 'Xưởng Dệt Denim Nam Việt',
       slaTier: 'A',
       totalPos: 12,
       totalGrnCount: 11,
@@ -392,7 +392,7 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
       productName: 'Áo Blazer Linen',
       warehouseCode: 'WH_HN_CENTRAL',
       supplierId: 'sup-001',
-      supplierName: 'Xưởng Lụa Bảo Lộc',
+      supplierName: 'Xưởng Dệt Nam Việt',
       supplierSlaTier: 'A',
       supplierOtifPct: 97.2,
       leadTimeDays: 10,
@@ -449,9 +449,9 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
 
     const clearanceCandidate = ClearanceOddSizeCandidateSchema.parse({
       skuId: 'sku-odd-01',
-      skuCode: 'AT-DMLU-C1-XS',
-      productName: 'Đầm Lụa Satin Cổ Đổ',
-      sizeCode: 'XS',
+      skuCode: 'YM-JEAN-BLK-36',
+      productName: 'Quần Jeans Nam Slim-Fit Đen',
+      sizeCode: '36',
       isOddSize: true,
       availableQty: 12,
       agingDaysMax: 95,
@@ -468,7 +468,7 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
       weightedAvgCostVnd: 890_000,
       agingValue90PlusVnd: 6_230_000,
       grossMarginPct: 49.14,
-      rationaleVi: 'Lẻ size XS tồn > 90 ngày, STR 16.5% < 30%, giảm 30% vẫn giữ biên > 15%.',
+      rationaleVi: 'Lẻ size 36 tồn > 90 ngày, STR 16.5% < 30%, giảm 30% vẫn giữ biên > 15%.',
     });
     const clearanceProposal = ClearanceOddSizeProposalDtoSchema.parse({
       proposalId: 'prop-clr-01',
@@ -512,7 +512,7 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
     const validCalendar = PartnerForecastCalendarResponseSchema.parse({
       supplierId: '11111111-1111-4111-8111-111111111101',
       supplierCode: 'NCC-LUA-01',
-      supplierName: 'Xưởng Dệt Lụa Bảo Lộc',
+      supplierName: 'Xưởng Dệt Denim Nam Việt',
       horizonDays: [30, 60, 90],
       totalProjected30dUnits: 45,
       totalProjected60dUnits: 95,
@@ -528,7 +528,7 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
           startsAt: '2027-01-05T00:00:00.000Z',
           endsAt: '2027-02-05T00:00:00.000Z',
           targetCategorySlugs: ['ao-khoac-blazer'],
-          demandNote: 'Tăng cường vải Linen & Lụa tơ tằm màu sáng',
+          demandNote: 'Tăng cường vải Cotton Compact & Denim co giãn nhẹ',
         },
       ],
       materialPrepSummaryVi: 'Ưu tiên chuẩn bị vải Linen Kem Ngà cho đợt đặt hàng đầu tháng 12.',
@@ -575,10 +575,10 @@ describe('@atelier/contracts — Stage 9B BI Reporting, NHAP_AI v2, Partner Fore
 
     const recoItem = PersonalizedRecommendationItemSchema.parse({
       productId: 'prod-002',
-      slug: 'chan-vay-lua-midi-ivory',
-      name: 'Chân Váy Lụa Midi Ivory',
-      categorySlug: 'chan-vay',
-      primaryImageUrl: 'https://cdn.atelier.local/chan-vay-midi.webp',
+      slug: 'quan-tay-nam-the-ceo-den',
+      name: 'Quần Tây Nam The CEO Đen',
+      categorySlug: 'quan-tay',
+      primaryImageUrl: 'https://cdn.atelier.local/quan-tay-the-ceo.webp',
       priceVnd: 1_890_000,
       originalPriceVnd: 2_190_000,
       flashSalePriceVnd: 1_890_000,

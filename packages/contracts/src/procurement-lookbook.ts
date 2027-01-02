@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  CanonicalPoStatusSchema,
   InboundMode,
   InboundModeSchema,
   SupplierKycStatusSchema,
@@ -210,6 +211,7 @@ export const PurchaseOrderDtoSchema = z.object({
   carrierTrackingNote: z.string().nullable().optional(),
   zaloConfirmProofUrl: z.string().nullable().optional(),
   status: PurchaseOrderStatusSchema,
+  canonicalStatus: CanonicalPoStatusSchema.optional(),
   createdSource: PurchaseOrderCreatedSourceSchema,
   requiresHumanApproval: z.boolean(),
   expectedDeliveryDate: z.string(),
@@ -374,8 +376,12 @@ export type SupplierPayableDto = SupplierPayableDTO;
 
 export const MarkPayablePaidDtoSchema = z.object({
   bankReference: z.string().trim().min(2).max(140),
+  bankRef: z.string().trim().min(2).max(140).optional(),
   paymentType: SupplierPaymentTypeSchema.optional(),
-  paymentAdviceUrl: z.string().max(500).nullable().optional(),
+  paymentAdviceUrl: z.string().max(1024).nullable().optional(),
+  paymentProofUrl: z.string().max(1024).nullable().optional(),
+  paymentProofImageUrl: z.string().max(1024).nullable().optional(),
+  paymentProofObjectKey: z.string().max(512).nullable().optional(),
   paidAt: z.string().trim().optional(),
   note: z.string().max(500).optional(),
   actorId: z.string().trim().optional(),
@@ -388,20 +394,22 @@ export type MarkPayablePaidDto = MarkPayablePaidDTO;
 // ============================================================================
 
 export const VirtualModelCode = {
-  MODEL_VN_FEMALE_01: 'MODEL_VN_FEMALE_01',
-  MODEL_VN_FEMALE_02: 'MODEL_VN_FEMALE_02',
   MODEL_VN_MALE_01: 'MODEL_VN_MALE_01',
   MODEL_VN_MALE_02: 'MODEL_VN_MALE_02',
   MODEL_EDITORIAL_UNISEX_01: 'MODEL_EDITORIAL_UNISEX_01',
+  /** @deprecated Legacy studio model codes retained for archived rows only. */
+  MODEL_VN_FEMALE_01: 'MODEL_VN_FEMALE_01',
+  /** @deprecated Legacy studio model codes retained for archived rows only. */
+  MODEL_VN_FEMALE_02: 'MODEL_VN_FEMALE_02',
 } as const;
 export type VirtualModelCode = (typeof VirtualModelCode)[keyof typeof VirtualModelCode];
 export const VirtualModelCodeSchema = z.enum([
-  VirtualModelCode.MODEL_VN_FEMALE_01,
-  VirtualModelCode.MODEL_VN_FEMALE_02,
   VirtualModelCode.MODEL_VN_MALE_01,
   VirtualModelCode.MODEL_VN_MALE_02,
   VirtualModelCode.MODEL_EDITORIAL_UNISEX_01,
-]);
+  VirtualModelCode.MODEL_VN_FEMALE_01,
+  VirtualModelCode.MODEL_VN_FEMALE_02,
+]).default(VirtualModelCode.MODEL_VN_MALE_01);
 
 export const LookbookSessionStatus = {
   QUEUED: 'QUEUED',

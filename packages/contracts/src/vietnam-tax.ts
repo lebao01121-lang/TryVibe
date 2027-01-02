@@ -184,6 +184,65 @@ export function numberToVietnameseDongWords(amountVnd: number): string {
   return `${body.charAt(0).toUpperCase()}${body.slice(1)} đồng chẵn`;
 }
 
+/**
+ * Formats an integer VND amount into standard Vietnamese accounting words
+ * with sentence capitalization and a trailing period (`.`) for printed TryVibe receipts.
+ * Example: `6_510_000` -> `"Sáu triệu năm trăm mười nghìn đồng chẵn."`
+ */
+export function readVndToVietnameseWords(amountVnd: number): string {
+  const words = numberToVietnameseDongWords(amountVnd).trim();
+  if (!words) {
+    return 'Không đồng.';
+  }
+  const capitalized = `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+  return capitalized.endsWith('.') ? capitalized : `${capitalized}.`;
+}
+
+const SHORT_CODE_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+function fnv1a32(input: string, seed: number): number {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function encodeBase36Fixed(value: number, length: number): string {
+  let remaining = value >>> 0;
+  const chars: string[] = [];
+  for (let i = 0; i < length; i += 1) {
+    chars.push(SHORT_CODE_ALPHABET[remaining % 36] ?? '0');
+    remaining = Math.floor(remaining / 36);
+  }
+  return chars.reverse().join('');
+}
+
+/**
+ * Produces a deterministic uppercase alphanumeric TryVibe receipt verification short code:
+ * `TV-HMAC-XXXXX-XXXX-YYYY` from `(hmacHex, year, seqNo)`.
+ */
+export function formatReceiptVerificationShortCode(
+  hmacHex: string,
+  year: number,
+  seqNo: number,
+): string {
+  const normalizedHmac = typeof hmacHex === 'string' ? hmacHex.trim().toUpperCase() : '';
+  const safeYear =
+    Number.isFinite(year) && Math.trunc(year) >= 2000 && Math.trunc(year) <= 9999
+      ? Math.trunc(year)
+      : new Date().getUTCFullYear();
+  const safeSeq = Number.isFinite(seqNo) && Math.trunc(seqNo) >= 0 ? Math.trunc(seqNo) : 0;
+  const seedInput = `${normalizedHmac}|${safeYear}|${safeSeq}`;
+  const partA = encodeBase36Fixed(fnv1a32(seedInput, 0x811c9dc5), 5);
+  const partB = encodeBase36Fixed(fnv1a32(`TV:${safeSeq}:${seedInput}`, 0x9e3779b9), 4);
+  const yearStr = String(safeYear).padStart(4, '0').slice(-4);
+  return `TV-HMAC-${partA}-${partB}-${yearStr}`;
+}
+
+export const formatVerificationShortCode = formatReceiptVerificationShortCode;
+
 // ----------------------------------------------------------------------------
 // 3. Stage 7 Enums (Buyer VAT Type, Receipt Type, E-Invoice Kind/Status/Provider)
 // ----------------------------------------------------------------------------
@@ -340,18 +399,45 @@ export interface TT78XmlValidationResult {
 
 const ISO_DATE_PREFIX_REGEX = /^\d{4}-\d{2}-\d{2}/;
 const TT78_INVOICE_NUMBER_REGEX = /^\d{1,8}$/;
+const FORBIDDEN_DTD_OR_ENTITY_REGEX = /<!\s*(?:DOCTYPE|ENTITY)\b/i;
+
+function escapeCdataSections(xml: string): string {
+  return xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, inner: string) =>
+    inner.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  );
+}
 
 function stripXmlCommentsAndBom(xml: string): string {
-  return xml.replace(/^\uFEFF/, '').replace(/<!--[\s\S]*?-->/g, '');
+  return escapeCdataSections(xml.replace(/^\uFEFF/, '').replace(/<!--[\s\S]*?-->/g, ''));
+}
+
+function decodeSafeCodePoint(codePoint: number, rawEntity: string): string {
+  if (
+    !Number.isSafeInteger(codePoint) ||
+    codePoint < 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return rawEntity;
+  }
+  return String.fromCodePoint(codePoint);
 }
 
 function decodeXmlText(raw: string): string {
   const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
   return withoutCdata
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16)),
-    )
-    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (match, hex: string) => {
+      if (hex.length > 8) {
+        return match;
+      }
+      return decodeSafeCodePoint(parseInt(hex, 16), match);
+    })
+    .replace(/&#(\d+);/g, (match, dec: string) => {
+      if (dec.length > 10) {
+        return match;
+      }
+      return decodeSafeCodePoint(parseInt(dec, 10), match);
+    })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -362,7 +448,7 @@ function decodeXmlText(raw: string): string {
 
 function extractTagInner(segment: string, tagName: string): string | null {
   const pattern = new RegExp(
-    `<${tagName}(?:\\s(?:"[^"]*"|'[^']*'|[^<>])*)?>([\\s\\S]*?)<\\/${tagName}\\s*>`,
+    `<${tagName}(?:\\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>([\\s\\S]*?)<\\/${tagName}\\s*>`,
   );
   const match = pattern.exec(segment);
   return match ? (match[1] ?? '') : null;
@@ -370,7 +456,7 @@ function extractTagInner(segment: string, tagName: string): string | null {
 
 function extractAllTagInners(segment: string, tagName: string): string[] {
   const pattern = new RegExp(
-    `<${tagName}(?:\\s(?:"[^"]*"|'[^']*'|[^<>])*)?>([\\s\\S]*?)<\\/${tagName}\\s*>`,
+    `<${tagName}(?:\\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>([\\s\\S]*?)<\\/${tagName}\\s*>`,
     'g',
   );
   const results: string[] = [];
@@ -416,14 +502,22 @@ function parseVatRatePct(raw: string | null): number | null {
 }
 
 function checkXmlTagBalance(cleanXml: string): string[] {
-  const withoutNoise = cleanXml
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
-    .replace(/<!DOCTYPE[\s\S]*?>/gi, '');
-
-  const tagRegex = /<(\/?)([A-Za-z_][\w:.-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>])*)?(\/?)>/g;
-  const stack: string[] = [];
   const errors: string[] = [];
+
+  if (FORBIDDEN_DTD_OR_ENTITY_REGEX.test(cleanXml)) {
+    errors.push(
+      'Cấu trúc XML không hợp lệ: không cho phép khai báo <!DOCTYPE> hoặc <!ENTITY> trong hóa đơn điện tử.',
+    );
+  }
+  if (cleanXml.includes('<![CDATA[')) {
+    errors.push('Cấu trúc XML không hợp lệ: khối <![CDATA[...]]> chưa được đóng.');
+    return errors;
+  }
+
+  const withoutNoise = cleanXml.replace(/<\?[\s\S]*?\?>/g, '');
+
+  const tagRegex = /<(\/?)([A-Za-z_][\w:.-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?(\/?)>/g;
+  const stack: string[] = [];
 
   let match: RegExpExecArray | null = tagRegex.exec(withoutNoise);
   while (match !== null) {
@@ -498,7 +592,7 @@ function parseItemNodes(dshhdvuXml: string | null): TT78ParsedItem[] {
 
 function extractOutsideDlhdon(hdonXml: string, dlhdonXml: string | null, tagName: string): string | null {
   if (dlhdonXml !== null) {
-    const dlhdonPattern = /<DLHDon(?:\s(?:"[^"]*"|'[^']*'|[^<>])*)?>[\s\S]*?<\/DLHDon\s*>/;
+    const dlhdonPattern = /<DLHDon(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>[\s\S]*?<\/DLHDon\s*>/;
     const withoutDlhdon = hdonXml.replace(dlhdonPattern, '');
     const outside = extractTagInner(withoutDlhdon, tagName);
     if (outside !== null) {
@@ -546,6 +640,9 @@ export function parseTT78Xml(xml: string): TT78ParsedInvoice {
   }
 
   const cleanXml = stripXmlCommentsAndBom(xml);
+  if (FORBIDDEN_DTD_OR_ENTITY_REGEX.test(cleanXml) || cleanXml.includes('<![CDATA[')) {
+    return empty;
+  }
   const hdonXml = extractTagInner(cleanXml, 'HDon');
   if (hdonXml === null) {
     return empty;
@@ -947,6 +1044,7 @@ export const PaymentReceiptLineItemSchema = z.object({
   productName: z.string().min(1),
   colorName: z.string().optional(),
   sizeCode: z.string().optional(),
+  unit: z.string().min(1).optional(),
   qty: z.number().int().positive(),
   unitPriceVnd: z.number().int().nonnegative(),
   discountVnd: z.number().int().nonnegative().optional(),
@@ -955,14 +1053,74 @@ export const PaymentReceiptLineItemSchema = z.object({
 });
 export type PaymentReceiptLineItem = z.infer<typeof PaymentReceiptLineItemSchema>;
 
+export const TryVibeReceiptSnapshotSchema = z
+  .object({
+    brandDisplayName: z.string().min(1).default('TRYVIBE FASHION STORE'),
+    sellerLegalName: z.string().min(1).optional(),
+    sellerTaxCode: z.string().min(1).optional(),
+    sellerAddress: z.string().nullable().optional(),
+    sellerHotline: z.string().nullable().optional(),
+    sellerEmail: z.string().nullable().optional(),
+    receiptNumber: z.string().min(1).optional(),
+    receiptType: ReceiptTypeSchema.optional(),
+    receiptYear: z.number().int().positive().nullable().optional(),
+    seqNo: z.number().int().nonnegative().nullable().optional(),
+    parentReceiptId: z.string().min(1).nullable().optional(),
+    parentReceiptNumber: z.string().min(1).nullable().optional(),
+    orderId: z.string().min(1).optional(),
+    orderCode: z.string().min(1).optional(),
+    orderChannel: z.string().min(1).nullable().optional(),
+    cashierDisplayName: z.string().min(1).nullable().optional(),
+    verificationShortCode: z.string().min(1).nullable().optional(),
+    hasCorporateBuyer: z.boolean().optional(),
+    buyerName: z.string().nullable().optional(),
+    buyerCompanyName: z.string().nullable().optional(),
+    buyerTaxCode: z.string().nullable().optional(),
+    buyerPhone: z.string().nullable().optional(),
+    buyerEmail: z.string().nullable().optional(),
+    buyerAddress: z.string().nullable().optional(),
+    items: z.array(PaymentReceiptLineItemSchema).optional(),
+    subtotalVnd: z.number().int().optional(),
+    subtotalBeforeVatVnd: z.number().int().nullable().optional(),
+    vatRatePct: z.number().min(0).max(20).nullable().optional(),
+    vatAmountVnd: z.number().int().nullable().optional(),
+    discountVnd: z.number().int().nonnegative().optional(),
+    comboDiscountVnd: z.number().int().nonnegative().optional(),
+    voucherDiscountVnd: z.number().int().nonnegative().optional(),
+    loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
+    shippingFeeVnd: z.number().int().nonnegative().optional(),
+    grandTotalVnd: z.number().int().optional(),
+    amountInWordsVi: z.string().optional(),
+  })
+  .passthrough();
+export type TryVibeReceiptSnapshot = z.infer<typeof TryVibeReceiptSnapshotSchema>;
+
 export const PaymentReceiptDtoSchema = z.object({
   id: z.string().min(1),
   receiptNumber: z.string().min(1),
+  receiptYear: z.number().int().positive().nullable().optional(),
+  seqNo: z.number().int().nonnegative().nullable().optional(),
+  parentReceiptId: z.string().min(1).nullable().optional(),
+  parentReceiptNumber: z.string().min(1).nullable().optional(),
   orderId: z.string().min(1),
   orderCode: z.string().min(1),
+  orderChannel: z.string().min(1).nullable().optional(),
+  cashierDisplayName: z.string().min(1).nullable().optional(),
+  verificationShortCode: z.string().min(1).nullable().optional(),
+  hasCorporateBuyer: z.boolean().optional(),
+  buyerCompanyName: z.string().nullable().optional(),
+  buyerTaxCode: z.string().nullable().optional(),
   paymentTxId: z.string().nullable().optional(),
   rmaId: z.string().nullable().optional(),
   receiptType: ReceiptTypeSchema,
+  subtotalBeforeVatVnd: z.number().int().nullable().optional(),
+  vatRatePct: z.number().min(0).max(20).nullable().optional(),
+  vatAmountVnd: z.number().int().nullable().optional(),
+  discountVnd: z.number().int().nonnegative().optional(),
+  comboDiscountVnd: z.number().int().nonnegative().optional(),
+  voucherDiscountVnd: z.number().int().nonnegative().optional(),
+  loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
+  shippingFeeVnd: z.number().int().nonnegative().optional(),
   amountVnd: z.number().int(),
   amountInWordsVi: z.string().optional(),
   paymentMethod: z.string().min(1),
@@ -975,6 +1133,7 @@ export const PaymentReceiptDtoSchema = z.object({
   publicVerifyUrl: z.string().nullable().optional(),
   createdAt: z.string(),
 });
+export const PaymentReceiptDTOSchema = PaymentReceiptDtoSchema;
 export type PaymentReceiptDTO = z.infer<typeof PaymentReceiptDtoSchema>;
 export type PaymentReceiptDto = PaymentReceiptDTO;
 
@@ -983,8 +1142,18 @@ export const PublicReceiptVerifyResponseSchema = z.object({
   signatureVerified: z.boolean(),
   receiptId: z.string().min(1).optional(),
   receiptNumber: z.string().min(1),
+  receiptYear: z.number().int().positive().nullable().optional(),
+  seqNo: z.number().int().nonnegative().nullable().optional(),
+  parentReceiptId: z.string().min(1).nullable().optional(),
+  parentReceiptNumber: z.string().min(1).nullable().optional(),
   receiptType: ReceiptTypeSchema,
   orderCode: z.string().min(1),
+  orderChannel: z.string().min(1).nullable().optional(),
+  cashierDisplayName: z.string().min(1).nullable().optional(),
+  verificationShortCode: z.string().min(1).nullable().optional(),
+  hasCorporateBuyer: z.boolean().optional(),
+  buyerCompanyName: z.string().nullable().optional(),
+  buyerTaxCode: z.string().nullable().optional(),
   amountVnd: z.number().int(),
   amountInWordsVi: z.string().optional(),
   currency: z.literal('VND').default('VND'),
@@ -998,7 +1167,13 @@ export const PublicReceiptVerifyResponseSchema = z.object({
   maskedEmail: z.string().nullable().optional(),
   maskedAddress: z.string().nullable().optional(),
   subtotalVnd: z.number().int().nonnegative().optional(),
+  subtotalBeforeVatVnd: z.number().int().nullable().optional(),
+  vatRatePct: z.number().min(0).max(20).nullable().optional(),
+  vatAmountVnd: z.number().int().nullable().optional(),
   discountVnd: z.number().int().nonnegative().optional(),
+  comboDiscountVnd: z.number().int().nonnegative().optional(),
+  voucherDiscountVnd: z.number().int().nonnegative().optional(),
+  loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
   shippingFeeVnd: z.number().int().nonnegative().optional(),
   items: z.array(PaymentReceiptLineItemSchema).default([]),
   hmacFingerprint: z.string().optional(),

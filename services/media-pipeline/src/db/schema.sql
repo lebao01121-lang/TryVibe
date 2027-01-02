@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS media_assets (
       'HERO_POSTER',
       'EDITORIAL_PHOTO',
       'PAYMENT_ADVICE',
-      'PROMO_POSTER'
+      'PROMO_POSTER',
+      'GARMENT_MODEL_3D_GLB'
     )
   ),
   bucket_name VARCHAR(128) NOT NULL,
@@ -77,7 +78,8 @@ BEGIN
         'HERO_POSTER',
         'EDITORIAL_PHOTO',
         'PAYMENT_ADVICE',
-        'PROMO_POSTER'
+        'PROMO_POSTER',
+        'GARMENT_MODEL_3D_GLB'
       )
     );
 END $$;

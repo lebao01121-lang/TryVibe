@@ -14,10 +14,34 @@ export const HTTP_HEADERS = {
   IDEMPOTENCY_KEY: 'Idempotency-Key',
   CSRF_TOKEN: 'X-CSRF-Token',
   GUEST_SESSION_ID: 'X-Guest-Session-Id',
+  GUEST_ORDER_TOKEN: 'x-guest-order-token',
+  VERIFIED_ORDER_CODE: 'x-verified-order-code',
   AUTHORIZATION: 'Authorization',
+  CLIENT_PLATFORM: 'x-client-platform',
 } as const;
 
 export type HttpHeaderName = (typeof HTTP_HEADERS)[keyof typeof HTTP_HEADERS];
+
+export const CLIENT_PLATFORMS = [
+  'web',
+  'mobile-capacitor',
+  'mobile-native',
+  'desktop-tauri',
+] as const;
+
+export type ClientPlatform = (typeof CLIENT_PLATFORMS)[number];
+
+export const MOBILE_CLIENT_PLATFORMS = ['mobile-capacitor', 'mobile-native'] as const;
+
+export type MobileClientPlatform = (typeof MOBILE_CLIENT_PLATFORMS)[number];
+
+export function isMobileClientPlatform(value: unknown): value is MobileClientPlatform {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return (MOBILE_CLIENT_PLATFORMS as readonly string[]).includes(normalized);
+}
 
 export const ErrorCode = {
   VALIDATION_ERROR: 'VALIDATION_ERROR',
@@ -83,6 +107,12 @@ export const ErrorCode = {
 
   // Mandatory Customer Auth Gate for Storefront Services
   AUTH_REQUIRED_FOR_SERVICE: 'AUTH_REQUIRED_FOR_SERVICE',
+
+  // No-Code Agency Account & Integration Hub error codes
+  OWNER_ALREADY_CLAIMED: 'OWNER_ALREADY_CLAIMED',
+  STEP_UP_AUTH_REQUIRED: 'STEP_UP_AUTH_REQUIRED',
+  RECOVERY_CODE_INVALID: 'RECOVERY_CODE_INVALID',
+  INTEGRATION_VERIFY_FAILED: 'INTEGRATION_VERIFY_FAILED',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -139,6 +169,10 @@ export const ErrorCodeSchema = z.enum([
   ErrorCode.OAUTH_TICKET_INVALID,
   ErrorCode.MISSING_SUPPLIER_COST_CONFIG,
   ErrorCode.AUTH_REQUIRED_FOR_SERVICE,
+  ErrorCode.OWNER_ALREADY_CLAIMED,
+  ErrorCode.STEP_UP_AUTH_REQUIRED,
+  ErrorCode.RECOVERY_CODE_INVALID,
+  ErrorCode.INTEGRATION_VERIFY_FAILED,
 ]);
 
 export interface ApiError {

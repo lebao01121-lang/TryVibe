@@ -1,3 +1,5 @@
+import { foldVietnameseAscii as normalizeVietnameseForSearch } from '@atelier/contracts';
+
 export const DEFAULT_RRF_K = 60;
 
 export interface RagDocumentHit {
@@ -247,41 +249,30 @@ export interface KnowledgeCorpusDocument {
   tags: readonly string[];
 }
 
-function normalizeVietnameseForSearch(input: string): string {
-  return input
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 export const DEFAULT_ATELIER_KNOWLEDGE_CORPUS: readonly KnowledgeCorpusDocument[] =
   [
     {
       sourceId: 'kb_size_chart_tops_v1',
-      title: 'Bang thong so size ao lua & so mi Atelier',
+      title: 'Bang thong so size Ao Thun, Polo & So Mi Nam (S-XXL)',
       snippet:
-        'Size S (nguc 82-86cm, eo 64-68cm, 45-51kg), Size M (nguc 87-91cm, eo 69-73cm, 52-57kg), Size L (nguc 92-96cm, eo 74-78cm, 58-64kg).',
-      keywords: ['size', 'so do', 'ao', 'lua', 'so mi', 'nguc', 'eo', 'can nang'],
+        'Size S (162-168cm, 54-61kg, nguc 90cm), Size M (167-173cm, 61-69kg, nguc 95cm), Size L (172-178cm, 69-77kg, nguc 100cm), Size XL (176-183cm, 77-86kg, nguc 105cm).',
+      keywords: ['size', 'so do', 'ao', 'thun', 'polo', 'so mi', 'nguc', 'eo', 'can nang'],
       tags: ['sizing', 'catalog', 'tops'],
     },
     {
       sourceId: 'kb_rma_exchange_policy_v1',
-      title: 'Chinh sach doi size & hoan tra RMA 14 ngay',
+      title: 'Chinh sach doi hang 14 ngay & bao hanh 365 ngay',
       snippet:
-        'Ho tro doi size mien phi trong 14 ngay ke tu ngay nhan hang khi con nguyen tem mac, chua giat la. Hoan tien trong 3-5 ngay lam viec sau khi QC kho dat.',
-      keywords: ['doi size', 'rma', 'hoan tra', 'hoan tien', 'qc', 'chinh sach'],
+        'Ho tro doi size trong 14 ngay ke tu ngay nhan hang khi con nguyen tem mac, chua giat la (khong ap dung tat, boxer, nuoc hoa). Bao hanh 365 ngay duong may va khoa keo.',
+      keywords: ['doi size', 'rma', '14 ngay', '365 ngay', 'hoan tra', 'hoan tien', 'chinh sach'],
       tags: ['rma', 'refund', 'sizing'],
     },
     {
       sourceId: 'kb_outfit_compatibility_v1',
-      title: 'Quy tac phoi do Mix & Match & Combo Set Atelier',
+      title: 'Quy tac phoi do Nam Mix & Match & Combo Set',
       snippet:
-        'Ao lua co tau (TOP) phoi quan au ong suong hoac chan vay midi (BOTTOM) kem blazer (OUTERWEAR). Combo tu 2 mon giam 5%, tu 3 mon giam 10%.',
-      keywords: ['phoi do', 'outfit', 'combo', 'blazer', 'chan vay', 'quan au', 'tiec toi', 'cong so'],
+        'Ao so mi Oxford hoac Polo Pique (TOP) phoi quan tay nam hoac quan jeans (BOTTOM) kem blazer linen (OUTERWEAR). Combo tu 2 mon giam 5%, tu 3 mon giam 10%.',
+      keywords: ['phoi do', 'outfit', 'combo', 'blazer', 'quan jeans', 'quan au', 'tiec toi', 'cong so'],
       tags: ['styling', 'outfit', 'promotion'],
     },
     {

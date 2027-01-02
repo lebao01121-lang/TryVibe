@@ -17,7 +17,9 @@ export {
 } from './hybrid-rag';
 
 export {
+  ALL_POLICY_RAG_RULE_CARD_IDS,
   ATELIER_RAG_KNOWLEDGE_DOCS,
+  ATOMIC_RAG_RULE_CARD_IDS,
   DEFAULT_RAG_DATABASE_URL,
   DEFAULT_RAG_DB_NAME,
   EMBEDDING_DIM,
@@ -28,15 +30,23 @@ export {
   RAG_HNSW_INDEX_SPEC,
   RAG_HNSW_INDEX_SQL,
   RAG_VERSIONING_ALTER_SQL,
+  SIZE_EXCHANGE_RAG_RULE_CARD_ID,
+  SIZE_OUTLIER_RAG_RULE_CARD_ID,
+  SPECIALIZED_STYLING_RAG_GUIDE_CARD_IDS,
+  buildPostgresFtsKeywordQuery,
   chunkRagDocument,
   computeDeterministicEmbedding64,
   computeDeterministicEmbedding768,
   seedRagKnowledgeBase,
   toPgVectorLiteral,
+  type AtomicRagRuleCardId,
   type CreateRagDocumentInput,
   type HybridRagQueryOutput,
   type ListRagDocumentsFilter,
   type PgVectorRagStoreOptions,
+  type PolicyRagRuleCardId,
+  type PostgresFtsKeywordQueryOptions,
+  type PostgresFtsKeywordQuerySpec,
   type RagCanonicalCategory,
   type RagChunkOptions,
   type RagCorpusSummary,
@@ -50,5 +60,17 @@ export {
   type RagTestRetrievalPassage,
   type RagTestRetrievalResult,
   type RagVectorIndexSpec,
+  type SizeExchangeRagRuleCardId,
+  type SizeOutlierRagRuleCardId,
+  type SpecializedStylingRagGuideCardId,
   type UpdateRagDocumentInput,
 } from './pgvector-rag-store';
+
+export {
+  isPgliteMissingRelfilenodeError,
+  isTestOrVitestRuntime,
+  quarantineCorruptedPgliteDirectory,
+  recoverCorruptedPgliteDirectory,
+  resolveDefaultPgliteDataDirRoot,
+  type ResolvePgliteDataDirRootOptions,
+} from '@atelier/db-client';

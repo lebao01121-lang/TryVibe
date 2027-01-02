@@ -63,51 +63,51 @@ const NOW_ISO = '2026-12-05T09:00:00.000Z';
 
 function buildSampleSpu(overrides: Record<string, unknown> = {}) {
   return {
-    id: 'prod-silk-01',
+    id: 'prod-oxford-01',
     categoryId: 'cat-ao-so-mi',
     categorySlug: 'ao-so-mi',
-    categoryName: 'Áo Sơ Mi',
-    slug: 'ao-so-mi-lua-to-tam-kem-nga',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm Kem Ngà',
-    subtitle: 'Lụa Bảo Lộc 19mm dệt thủ công',
-    brandName: 'TryVibe Atelier',
-    description: 'Thiết kế tối giản từ lụa tơ tằm tự nhiên.',
-    fabricComposition: '100% Lụa Tơ Tằm Mulberry',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: '19 momme',
-    gender: Gender.WOMEN,
+    categoryName: 'Áo Sơ Mi Nam',
+    slug: 'ao-so-mi-oxford-non-branded-trang',
+    name: 'Áo Sơ Mi Nam Oxford Non-Branded Trắng',
+    subtitle: 'Phom F3 Regular thoáng mát chống nhăn',
+    brandName: 'TryVibe Fashion Store',
+    description: 'Thiết kế sơ mi nam tối giản từ cotton Oxford dày dặn.',
+    fabricComposition: '100% Cotton Oxford 180gsm',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: '180gsm',
+    gender: Gender.MEN,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    tryonFlatAssetUrl: 'https://cdn.atelier.local/tryon/silk-01-flat.png',
-    fitCalibrationNote: 'Phom chuẩn, nên chọn đúng size.',
-    minPriceVnd: 2_450_000,
+    tryonFlatAssetUrl: 'https://cdn.atelier.local/tryon/oxford-01-flat.png',
+    fitCalibrationNote: 'Phom F3 Regular chuẩn nam Việt, nên chọn đúng size.',
+    minPriceVnd: 282_000,
     stockStatusSummary: StockStatusSummary.IN_STOCK,
     status: ProductStatus.PUBLISHED,
-    sizeChartId: 'sc-top-women',
+    sizeChartId: 'sc-top-men',
     occasionSlugs: ['cong-so', 'dao-pho'],
     seasonSlugs: ['xuan-he'],
     variants: [
       {
-        id: 'var-silk-kem',
-        productId: 'prod-silk-01',
-        colorName: 'Kem Ngà',
-        colorHex: '#F3E9D7',
-        lookbookMainUrl: 'https://cdn.atelier.local/lookbook/silk-01.webp',
+        id: 'var-oxford-trang',
+        productId: 'prod-oxford-01',
+        colorName: 'Trắng',
+        colorHex: '#FFFFFF',
+        lookbookMainUrl: 'https://cdn.atelier.local/lookbook/oxford-01.webp',
         rackFrontAssetId: 'asset-rack-front-1',
         rackBackAssetId: 'asset-rack-back-1',
         studioLayerAssetId: 'asset-studio-1',
-        tryonFlatPreviewUrl: 'https://cdn.atelier.local/tryon/silk-01-flat.png',
+        tryonFlatPreviewUrl: 'https://cdn.atelier.local/tryon/oxford-01-flat.png',
         layerSpecJsonb: null,
         skus: [
           {
-            id: 'sku-silk-kem-m',
-            variantId: 'var-silk-kem',
-            skuCode: 'TV-SLK-KEM-M',
+            id: 'sku-oxford-trang-m',
+            variantId: 'var-oxford-trang',
+            skuCode: 'YM-OXF-WHT-M',
             sizeCode: SizeCode.M,
-            basePriceVnd: 2_650_000,
-            salePriceVnd: 2_450_000,
-            weightGrams: 220,
+            basePriceVnd: 297_000,
+            salePriceVnd: 282_000,
+            weightGrams: 240,
             inStock: true,
             isReturnable: true,
           },
@@ -124,16 +124,16 @@ function buildSampleBrand(overrides: Record<string, unknown> = {}) {
   return {
     id: DEFAULT_ATELIER_BRAND_ID,
     slug: DEFAULT_ATELIER_BRAND_SLUG,
-    name: 'TryVibe Atelier',
-    logoUrl: 'https://cdn.atelier.local/brands/tryvibe-atelier-logo.svg',
-    coverImageUrl: 'https://cdn.atelier.local/brands/tryvibe-atelier-cover.webp',
+    name: 'TryVibe Fashion Store',
+    logoUrl: 'https://cdn.atelier.local/brands/tryvibe-logo.svg',
+    coverImageUrl: 'https://cdn.atelier.local/brands/tryvibe-cover.webp',
     originCountry: 'Việt Nam',
     brandType: BrandType.IN_HOUSE_ATELIER,
-    storyVi: 'Xưởng may di sản tôn vinh chất liệu tơ tằm và linen hữu cơ Việt Nam.',
+    storyVi: 'Hệ thống thời trang, giày dép, nước hoa EDP và phụ kiện nam thiết thực mỗi ngày.',
     isActive: true,
     sortOrder: 1,
-    productLineCount: 3,
-    publishedProductCount: 18,
+    productLineCount: 4,
+    publishedProductCount: 24,
     createdAt: NOW_ISO,
     updatedAt: NOW_ISO,
     ...overrides,
@@ -145,21 +145,21 @@ function buildSampleLine(overrides: Record<string, unknown> = {}) {
     id: DEFAULT_SILK_LINEN_LINE_ID,
     brandId: DEFAULT_ATELIER_BRAND_ID,
     brandSlug: DEFAULT_ATELIER_BRAND_SLUG,
-    brandName: 'TryVibe Atelier',
-    brandLogoUrl: 'https://cdn.atelier.local/brands/tryvibe-atelier-logo.svg',
+    brandName: 'TryVibe Fashion Store',
+    brandLogoUrl: 'https://cdn.atelier.local/brands/tryvibe-logo.svg',
     brandType: BrandType.IN_HOUSE_ATELIER,
     licenseId: null,
     ngayHetHan: null,
     licenseExpiresAt: null,
     copyrightStatus: CopyrightReadinessStatus.IN_HOUSE_EXEMPT,
-    code: 'LINE-SILK-LINEN',
+    code: 'LINE-NON-BRANDED',
     slug: DEFAULT_SILK_LINEN_LINE_SLUG,
-    nameVi: 'Lụa Tơ Tằm & Linen Hữu Cơ',
-    taglineVi: 'Chạm nhẹ làn da, thanh thoát từng chuyển động',
-    storyVi: 'Kết hợp sợi lụa Bảo Lộc và linen hữu cơ thoáng khí cho khí hậu nhiệt đới.',
-    signatureMaterial: 'Lụa tơ tằm 19mm & Linen hữu cơ Bỉ',
-    heroBannerUrl: 'https://cdn.atelier.local/lines/silk-linen-banner.webp',
-    heroVideoUrl: 'https://cdn.atelier.local/lines/silk-linen-hero.mp4',
+    nameVi: 'Non-Branded · Gu Đơn Giản',
+    taglineVi: 'Tối giản, bền màu, dễ phối cho nam giới mỗi ngày',
+    storyVi: 'Dòng trang phục nam thiết yếu phom F1–F5, cotton compact & Oxford thoáng khí.',
+    signatureMaterial: 'Cotton Compact 2C & Oxford 180gsm',
+    heroBannerUrl: 'https://cdn.atelier.local/lines/non-branded-banner.webp',
+    heroVideoUrl: 'https://cdn.atelier.local/lines/non-branded-hero.mp4',
     lookbookMoodPreset: 'ATELIER_GOLD',
     enable3dRack: true,
     status: BrandProductLineStatus.ACTIVE,
@@ -177,13 +177,13 @@ function buildSampleLine(overrides: Record<string, unknown> = {}) {
 describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contracts', () => {
   it('exports deterministic seed UUID and slug constants shared between catalog-lookbook and payment-promo', () => {
     expect(DEFAULT_ATELIER_BRAND_ID).toBe('81000000-0000-4000-8000-000000000001');
-    expect(DEFAULT_ATELIER_BRAND_SLUG).toBe('tryvibe-atelier');
+    expect(DEFAULT_ATELIER_BRAND_SLUG).toBe('tryvibe-fashion-store');
     expect(DEFAULT_SILK_LINEN_LINE_ID).toBe('82000000-0000-4000-8000-000000000001');
-    expect(DEFAULT_SILK_LINEN_LINE_SLUG).toBe('lua-to-tam-linen-huu-co');
+    expect(DEFAULT_SILK_LINEN_LINE_SLUG).toBe('non-branded-gu-don-gian');
     expect(DEFAULT_EVENING_SATIN_LINE_ID).toBe('82000000-0000-4000-8000-000000000002');
-    expect(DEFAULT_EVENING_SATIN_LINE_SLUG).toBe('da-tiec-lua-satin-tweed');
+    expect(DEFAULT_EVENING_SATIN_LINE_SLUG).toBe('seventy-seven-cool-touch');
     expect(DEFAULT_TAILORED_OFFICE_LINE_ID).toBe('82000000-0000-4000-8000-000000000003');
-    expect(DEFAULT_TAILORED_OFFICE_LINE_SLUG).toBe('cong-so-di-san-may-san');
+    expect(DEFAULT_TAILORED_OFFICE_LINE_SLUG).toBe('the-ceo-lich-lam');
   });
 
   it('validates all Brand, Line, Copyright, HeroTargetScope and HeroStageTrackEventType enums', () => {
@@ -262,7 +262,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
     const createLine = CreateBrandProductLineInputSchema.parse({
       brandId: DEFAULT_ATELIER_BRAND_ID,
       slug: DEFAULT_SILK_LINEN_LINE_SLUG,
-      nameVi: 'Lụa Tơ Tằm & Linen Hữu Cơ',
+      nameVi: 'Non-Branded · Gu Đơn Giản',
       productIds: ['prod-silk-01', 'prod-linen-02'],
       ngayHetHan: '2027-12-31T23:59:59.000Z',
       licensorName: 'TryVibe Studio',
@@ -286,10 +286,10 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
 
   it('validates ProductLineMerchandisingReadinessDtoSchema and strictly rejects cost/WAC/COGS leaks', () => {
     const sampleItem = {
-      productId: 'prod-silk-01',
-      slug: 'ao-so-mi-lua-to-tam-kem-nga',
-      name: 'Áo Sơ Mi Lụa Tơ Tằm Kem Ngà',
-      subtitle: 'Lụa Bảo Lộc 19mm',
+      productId: 'prod-oxford-01',
+      slug: 'ao-so-mi-oxford-non-branded-trang',
+      name: 'Áo Sơ Mi Nam Oxford Non-Branded Trắng',
+      subtitle: 'Cotton Oxford 180gsm',
       minPriceVnd: 2_450_000,
       salePriceVnd: 2_450_000,
       flashPriceVnd: 1_990_000,
@@ -383,7 +383,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
         brandSlug: DEFAULT_ATELIER_BRAND_SLUG,
         productLineId: DEFAULT_SILK_LINEN_LINE_ID,
         productLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
-        productLineName: 'Lụa Tơ Tằm & Linen Hữu Cơ',
+        productLineName: 'Non-Branded · Gu Đơn Giản',
       }),
     );
     expect(extendedSpu.productLineSlug).toBe(DEFAULT_SILK_LINEN_LINE_SLUG);
@@ -392,7 +392,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
     const facets = CatalogFacetDistributionSchema.parse({
       brands: [{ value: DEFAULT_ATELIER_BRAND_SLUG, label: 'TryVibe Atelier', count: 18 }],
       productLines: [
-        { value: DEFAULT_SILK_LINEN_LINE_SLUG, label: 'Lụa Tơ Tằm & Linen Hữu Cơ', count: 6 },
+        { value: DEFAULT_SILK_LINEN_LINE_SLUG, label: 'Non-Branded · Gu Đơn Giản', count: 6 },
       ],
     });
     expect(facets.brands?.[0]?.count).toBe(18);
@@ -467,7 +467,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       productLineId: DEFAULT_SILK_LINEN_LINE_ID,
       productLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
       brandSlug: DEFAULT_ATELIER_BRAND_SLUG,
-      productLineName: 'Lụa Tơ Tằm & Linen Hữu Cơ',
+      productLineName: 'Non-Branded · Gu Đơn Giản',
       lineProductIds: ['prod-silk-01', 'prod-linen-02'],
     });
     expect(tryOnContext.lineProductIds).toHaveLength(2);
@@ -551,8 +551,8 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
     expect(() =>
       PromotedBrandLineItemSchema.parse({
         productId: 'prod-1',
-        slug: 'ao-so-mi-lua',
-        name: 'Áo Sơ Mi Lụa',
+        slug: 'ao-so-mi-oxford',
+        name: 'Áo Sơ Mi Oxford Nam',
         minPriceVnd: 2_450_000,
         primaryImageUrl: null,
         cueStartSec: 10,
@@ -563,8 +563,8 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
     expect(() =>
       PromotedBrandLineItemSchema.parse({
         productId: 'prod-1',
-        slug: 'ao-so-mi-lua',
-        name: 'Áo Sơ Mi Lụa',
+        slug: 'ao-so-mi-oxford',
+        name: 'Áo Sơ Mi Oxford Nam',
         minPriceVnd: 2_450_000,
         primaryImageUrl: null,
         costPriceVnd: 900_000,
@@ -613,19 +613,19 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       targetBrandName: 'TryVibe Atelier',
       targetProductLineId: DEFAULT_SILK_LINEN_LINE_ID,
       targetProductLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
-      targetProductLineName: 'Lụa Tơ Tằm & Linen Hữu Cơ',
+      targetProductLineName: 'Non-Branded · Gu Đơn Giản',
       enableHeroFilmstrip: true,
       enableTryonLineCta: true,
       featuredLineItems: [
         {
-          productId: 'prod-silk-01',
+          productId: 'prod-oxford-01',
           sortOrder: 0,
           cueStartSec: 0,
           cueEndSec: 10,
-          highlightNoteVi: 'Áo sơ mi lụa Bảo Lộc nổi bật',
+          highlightNoteVi: 'Áo sơ mi Oxford Non-Branded nổi bật',
         },
       ],
-      headlineVi: 'Lụa Tơ Tằm & Linen Hữu Cơ — TryVibe Atelier',
+      headlineVi: 'Non-Branded · Gu Đơn Giản — TryVibe',
       videoDesktopUrl: 'https://cdn.atelier.local/hero/silk-linen.mp4',
       posterImageUrl: 'https://cdn.atelier.local/hero/silk-linen-poster.webp',
       status: HeroSlotStatus.ACTIVE,
@@ -659,9 +659,9 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       productLineId: DEFAULT_SILK_LINEN_LINE_ID,
       productLineCode: 'LINE-SILK-LINEN',
       productLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
-      productLineNameVi: 'Lụa Tơ Tằm & Linen Hữu Cơ',
-      taglineVi: 'Chạm nhẹ làn da, thanh thoát từng chuyển động',
-      signatureMaterial: 'Lụa tơ tằm 19mm & Linen hữu cơ Bỉ',
+      productLineNameVi: 'Non-Branded · Gu Đơn Giản',
+      taglineVi: 'Tối giản, bền màu, dễ phối cho nam giới mỗi ngày',
+      signatureMaterial: 'Cotton Compact 2C & Oxford 180gsm',
       enable3dRack: true,
       canonicalUrl: `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_SILK_LINEN_LINE_SLUG}`,
       copyrightStatus: CopyrightReadinessStatus.IN_HOUSE_EXEMPT,
@@ -673,21 +673,21 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       lineProductIds: ['prod-silk-01'],
       items: [
         {
-          productId: 'prod-silk-01',
-          slug: 'ao-so-mi-lua-to-tam-kem-nga',
-          name: 'Áo Sơ Mi Lụa Tơ Tằm Kem Ngà',
-          minPriceVnd: 2_450_000,
-          primaryImageUrl: 'https://cdn.atelier.local/lookbook/silk-01.webp',
-          colorSwatches: [{ colorName: 'Kem Ngà', colorHex: '#F3E9D7' }],
+          productId: 'prod-oxford-01',
+          slug: 'ao-so-mi-oxford-non-branded-trang',
+          name: 'Áo Sơ Mi Nam Oxford Non-Branded Trắng',
+          minPriceVnd: 282_000,
+          primaryImageUrl: 'https://cdn.atelier.local/lookbook/oxford-01.webp',
+          colorSwatches: [{ colorName: 'Trắng', colorHex: '#FFFFFF' }],
           availableQty: 14,
           inStock: true,
-          inStockSizes: ['S', 'M', 'L'],
+          inStockSizes: ['S', 'M', 'L', 'XL'],
           isTryonEnabled: true,
           tryonGarmentCategory: TryOnGarmentCategory.UPPER,
           sortOrder: 0,
           cueStartSec: 0,
           cueEndSec: 10,
-          highlightNoteVi: 'Áo sơ mi lụa Bảo Lộc nổi bật',
+          highlightNoteVi: 'Áo sơ mi Oxford Non-Branded nổi bật',
         },
       ],
     });
@@ -742,7 +742,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       type: 'OPEN_TRYON',
       productId: 'prod-silk-01',
       mode: 'MODAL',
-      returnPath: '/san-pham/ao-so-mi-lua-to-tam-kem-nga',
+      returnPath: '/san-pham/ao-so-mi-oxford-non-branded-trang',
       createdAt: now,
     });
     expect(legacyIntent.type).toBe('OPEN_TRYON');
@@ -754,7 +754,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
       productLineId: DEFAULT_SILK_LINEN_LINE_ID,
       productLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
       brandSlug: DEFAULT_ATELIER_BRAND_SLUG,
-      productLineName: 'Lụa Tơ Tằm & Linen Hữu Cơ',
+      productLineName: 'Non-Branded · Gu Đơn Giản',
       lineProductIds: ['prod-silk-01', 'prod-linen-02'],
       mode: 'PAGE',
       returnPath: `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_SILK_LINEN_LINE_SLUG}`,
@@ -769,7 +769,7 @@ describe('@atelier/contracts — Brand & Product Line Hero Merchandising Contrac
     if (parsedUnion.type === 'OPEN_TRYON') {
       expect(parsedUnion.brandSlug).toBe(DEFAULT_ATELIER_BRAND_SLUG);
       expect(parsedUnion.productLineSlug).toBe(DEFAULT_SILK_LINEN_LINE_SLUG);
-      expect(parsedUnion.productLineName).toBe('Lụa Tơ Tằm & Linen Hữu Cơ');
+      expect(parsedUnion.productLineName).toBe('Non-Branded · Gu Đơn Giản');
     }
   });
 });

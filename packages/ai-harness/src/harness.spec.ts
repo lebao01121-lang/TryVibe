@@ -405,6 +405,35 @@ describe('packages/ai-harness — Layer 5 Authz & Recursive Cost-Price Redaction
     expect(() =>
       assertAuthorizedToolCall(McpToolName.CREATE_PURCHASE_ORDER_DRAFT, customer),
     ).toThrow(ToolAuthorizationError);
+
+    // R2-H02: Dynamic permissions array overrides static ROLE_PERMISSIONS for non-SUPER_ADMIN
+    const revokedWarehouse = makeCaller([Role.WAREHOUSE_MANAGER], {
+      permissions: [Permission.INVENTORY_STOCK_READ],
+    });
+    const revokedDecision = authorizeToolCall(
+      McpToolName.CREATE_PURCHASE_ORDER_DRAFT,
+      revokedWarehouse,
+    );
+    expect(revokedDecision.allowed).toBe(false);
+    expect(revokedDecision.code).toBe(ErrorCode.FORBIDDEN);
+    expect(canRolesReadCostFields([Role.WAREHOUSE_MANAGER], [Permission.INVENTORY_STOCK_READ])).toBe(
+      false,
+    );
+    expect(
+      'costPriceVnd' in
+        redactRestrictedFields(
+          { sku: 'S1', costPriceVnd: 450_000 },
+          [Role.WAREHOUSE_MANAGER],
+          [Permission.INVENTORY_STOCK_READ],
+        ),
+    ).toBe(false);
+
+    // SUPER_ADMIN remains authorized even with empty permissions array
+    const superAdminCaller = makeCaller([Role.SUPER_ADMIN], { permissions: [] });
+    expect(authorizeToolCall(McpToolName.CREATE_PURCHASE_ORDER_DRAFT, superAdminCaller).allowed).toBe(
+      true,
+    );
+    expect(canRolesReadCostFields([Role.SUPER_ADMIN], [])).toBe(true);
   });
 });
 

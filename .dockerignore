@@ -1,47 +1,81 @@
+# ==============================================================================
+# TryVibe Monorepo — Hardened .dockerignore (Prevent Secret & Data Context Leaks)
+# ==============================================================================
+
 # Version control & editor metadata
 .git
 .gitignore
-.github
-.vscode
-.idea
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
 
-# Node / Next.js / Turbo build outputs & dependencies
-**/node_modules
-**/.next
-**/.next-check
-**/dist
-**/build
-**/.turbo
-**/coverage
-*.tsbuildinfo
-
-# Python virtualenvs & caches
-services/ai-tryon/.venv
-**/__pycache__
-**/*.pyc
-**/*.pyo
-**/*.pyd
-.pytest_cache
-.coverage
-htmlcov
-
-# Project-local runtime data, volumes, artifacts & logs
-.project-data
-.local-pgdata
-artifacts
-*.log
-npm-debug.log*
-pnpm-debug.log*
-yarn-debug.log*
-
-# Environment & secrets (never bake secrets into Docker images)
+# Environment & Secrets (NEVER leak into Docker build context or layer cache)
 .env
 .env.*
+*.env
 !.env.example
+.secrets/
+**/.secrets/
 infra/secrets/*
 !infra/secrets/.gitkeep
 !infra/secrets/README.md
+infra/nginx/certs/*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+kaggle.json
+**/kaggle.json
+*credentials*.json
+*service-account*.json
+.npmrc.local
 
-# OS junk
-.DS_Store
-Thumbs.db
+# Local persistent data, DBs, MinIO & AI model weights
+.project-data/
+.local-pgdata/
+.local-minio/
+services/ai-tryon/.tmp_vton/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.dump
+*.sql.gz
+*.bak
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.gguf
+
+# Dependencies & Build artifacts
+node_modules/
+**/node_modules/
+.pnpm-store/
+**/.next/
+**/.next-dev/
+**/.next-check/
+**/.turbo/
+**/dist/
+**/out/
+**/coverage/
+*.tsbuildinfo
+.venv/
+**/.venv/
+venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large media & logs (keep repo docs untouched on host; never copy into images)
+docs/*.mp4
+*.log
+npm-debug.log*
+pnpm-debug.log*

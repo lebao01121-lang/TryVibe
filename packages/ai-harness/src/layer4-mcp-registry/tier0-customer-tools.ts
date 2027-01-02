@@ -4,6 +4,7 @@ import {
   CalculateVerifiedSizeOutputSchema,
   FitFeedback,
   FitPreference,
+  foldVietnamese as foldVietnameseText,
   McpToolName,
   McpToolSchemas,
   Role,
@@ -19,7 +20,7 @@ import {
 } from '@atelier/contracts';
 import type { McpToolRegistry } from './tool-registry';
 
-export type Tier0CanonicalSize = 'XS' | 'S' | 'M' | 'L' | 'XL';
+export type Tier0CanonicalSize = 'XS' | 'S' | 'M' | 'L' | 'XL' | 'XXL';
 export type Tier0StretchLevel = 'NONE' | 'LOW' | 'LIGHT' | 'MEDIUM' | 'HIGH';
 export type Tier0FitZoneName = 'shoulder' | 'chest' | 'waist' | 'hip';
 export type Tier0FitZoneStatus = 'TIGHT' | 'SNUG' | 'IDEAL' | 'RELAXED';
@@ -39,10 +40,14 @@ export interface Tier0AnatomicalFitZone {
   garmentCm: number;
 }
 
-export type Tier0AllSizesFitZones = Record<
-  Tier0CanonicalSize,
-  Tier0AnatomicalFitZone[]
->;
+export interface Tier0AllSizesFitZones {
+  XS?: Tier0AnatomicalFitZone[];
+  S: Tier0AnatomicalFitZone[];
+  M: Tier0AnatomicalFitZone[];
+  L: Tier0AnatomicalFitZone[];
+  XL: Tier0AnatomicalFitZone[];
+  XXL?: Tier0AnatomicalFitZone[];
+}
 
 export interface Tier0EstimatedMeasurements {
   bustCm: number;
@@ -107,11 +112,12 @@ export const Tier0CalculateVerifiedSizeOutputSchema =
   CalculateVerifiedSizeOutputSchema.extend({
     fitZones: z.array(Tier0FitZoneSchema),
     allSizesFitZones: z.object({
-      XS: z.array(Tier0FitZoneSchema),
+      XS: z.array(Tier0FitZoneSchema).optional(),
       S: z.array(Tier0FitZoneSchema),
       M: z.array(Tier0FitZoneSchema),
       L: z.array(Tier0FitZoneSchema),
       XL: z.array(Tier0FitZoneSchema),
+      XXL: z.array(Tier0FitZoneSchema).optional(),
     }),
     estimatedMeasurements: z.object({
       bustCm: z.number(),
@@ -153,26 +159,27 @@ export interface Tier0SizeChartRow {
 }
 
 const DEFAULT_TIER0_SIZE_CHART: readonly Tier0SizeChartRow[] = [
-  { sizeCode: SizeCode.XS, heightMinCm: 150, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 46, bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 36 },
-  { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 163, weightMinKg: 46, weightMaxKg: 52, bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37.5 },
-  { sizeCode: SizeCode.M, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 52, weightMaxKg: 58, bustCm: 88, waistCm: 70, hipCm: 94, shoulderCm: 39 },
-  { sizeCode: SizeCode.L, heightMinCm: 163, heightMaxCm: 172, weightMinKg: 58, weightMaxKg: 65, bustCm: 93, waistCm: 75, hipCm: 99, shoulderCm: 40.5 },
-  { sizeCode: SizeCode.XL, heightMinCm: 166, heightMaxCm: 176, weightMinKg: 65, weightMaxKg: 74, bustCm: 98, waistCm: 80, hipCm: 104, shoulderCm: 42 },
+  { sizeCode: SizeCode.XS, heightMinCm: 158, heightMaxCm: 164, weightMinKg: 48, weightMaxKg: 54, bustCm: 86, waistCm: 72, hipCm: 88, shoulderCm: 40.5 },
+  { sizeCode: SizeCode.S, heightMinCm: 162, heightMaxCm: 168, weightMinKg: 54, weightMaxKg: 61, bustCm: 90, waistCm: 76, hipCm: 92, shoulderCm: 42 },
+  { sizeCode: SizeCode.M, heightMinCm: 167, heightMaxCm: 173, weightMinKg: 61, weightMaxKg: 69, bustCm: 95, waistCm: 80, hipCm: 96, shoulderCm: 43.5 },
+  { sizeCode: SizeCode.L, heightMinCm: 172, heightMaxCm: 178, weightMinKg: 69, weightMaxKg: 77, bustCm: 100, waistCm: 85, hipCm: 101, shoulderCm: 45 },
+  { sizeCode: SizeCode.XL, heightMinCm: 176, heightMaxCm: 183, weightMinKg: 77, weightMaxKg: 86, bustCm: 105, waistCm: 90, hipCm: 106, shoulderCm: 46.5 },
+  { sizeCode: SizeCode.XXL, heightMinCm: 180, heightMaxCm: 188, weightMinKg: 86, weightMaxKg: 98, bustCm: 111, waistCm: 96, hipCm: 112, shoulderCm: 48 },
 ];
 
 export const DEFAULT_TIER0_CATALOG_SNAPSHOT: readonly Tier0CatalogItemSnapshot[] = [
   {
     productId: 'prod_blazer_linen_01',
     slug: 'ao-blazer-linen-dang-suong',
-    name: 'Áo Blazer Linen Dáng Suông',
-    categorySlug: 'ao-blazer',
+    name: 'Áo Blazer Nam Linen Dáng Suông',
+    categorySlug: 'ao-khoac',
     fabricComposition: '100% Linen hữu cơ Bỉ 240gsm',
     stretchLevel: 'NONE',
     fitType: 'RELAXED',
-    minPriceVnd: 2_890_000,
-    inStockSizes: [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL],
+    minPriceVnd: 719_000,
+    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL, SizeCode.XXL],
     isTryonEnabled: true,
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
+    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat', 'du-tiec-toi'],
     seasonSlugs: ['xuan-tam-xuan', 'thu-hoang-hon'],
     lookbookMainUrl:
       'http://127.0.0.1:9000/atelier-public/seed/ao-blazer-linen-dang-suong-lookbook.webp',
@@ -187,22 +194,22 @@ export const DEFAULT_TIER0_CATALOG_SNAPSHOT: readonly Tier0CatalogItemSnapshot[]
     },
   },
   {
-    productId: 'prod_ao_so_mi_lua_02',
-    slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
+    productId: 'prod_ao_so_mi_oxford_02',
+    slug: 'ao-so-mi-nam-oxford-tay-dai',
+    name: 'Áo Sơ Mi Nam Oxford Tay Dài',
     categorySlug: 'ao-so-mi',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 19 momme',
+    fabricComposition: '100% Cotton Oxford chải kỹ 175gsm',
     stretchLevel: 'NONE',
     fitType: 'REGULAR',
-    minPriceVnd: 1_850_000,
-    inStockSizes: [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L],
+    minPriceVnd: 311_000,
+    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL, SizeCode.XXL],
     isTryonEnabled: true,
     occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai', 'le-cuoi-thanh-lich'],
     seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co', 'atelier-di-san'],
     lookbookMainUrl:
-      'http://127.0.0.1:9000/atelier-public/seed/ao-so-mi-lua-to-tam-tam-xuan-lookbook.webp',
+      'http://127.0.0.1:9000/atelier-public/seed/ao-so-mi-nam-oxford-tay-dai-lookbook.webp',
     fitStats: {
-      productId: 'prod_ao_so_mi_lua_02',
+      productId: 'prod_ao_so_mi_oxford_02',
       runsSmallPct: 20,
       trueToSizePct: 80,
       runsLargePct: 0,
@@ -212,45 +219,45 @@ export const DEFAULT_TIER0_CATALOG_SNAPSHOT: readonly Tier0CatalogItemSnapshot[]
     },
   },
   {
-    productId: 'prod_dam_du_tiec_03',
-    slug: 'dam-du-tiec-lua-satin-co-do',
-    name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-    categorySlug: 'dam-du-tiec',
-    fabricComposition: '100% Lụa Satin tơ tằm 22 momme',
-    stretchLevel: 'NONE',
-    fitType: 'SLIM',
-    minPriceVnd: 3_490_000,
-    inStockSizes: [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L],
+    productId: 'prod_polo_pique_03',
+    slug: 'ao-polo-det-kim-bong-ai-cap',
+    name: 'Áo Polo Nam Dệt Kim Bông Ai Cập',
+    categorySlug: 'ao-thun',
+    fabricComposition: '95% Cotton Bông Ai Cập Pique · 5% Spandex',
+    stretchLevel: 'HIGH',
+    fitType: 'REGULAR',
+    minPriceVnd: 263_000,
+    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL, SizeCode.XXL],
     isTryonEnabled: true,
-    occasionSlugs: ['du-tiec-toi', 'le-cuoi-thanh-lich'],
+    occasionSlugs: ['cong-so-hien-dai', 'du-tiec-toi', 'le-cuoi-thanh-lich'],
     seasonSlugs: ['thu-hoang-hon', 'atelier-di-san'],
     lookbookMainUrl:
-      'http://127.0.0.1:9000/atelier-public/seed/dam-du-tiec-lua-satin-co-do-lookbook.webp',
+      'http://127.0.0.1:9000/atelier-public/seed/ao-polo-det-kim-bong-ai-cap-lookbook.webp',
     fitStats: {
-      productId: 'prod_dam_du_tiec_03',
-      runsSmallPct: 67,
-      trueToSizePct: 33,
+      productId: 'prod_polo_pique_03',
+      runsSmallPct: 15,
+      trueToSizePct: 85,
       runsLargePct: 0,
-      totalReviews: 6,
-      averageRating: 4.8,
-      dominantFeedback: FitFeedback.RUNS_SMALL,
+      totalReviews: 8,
+      averageRating: 4.9,
+      dominantFeedback: FitFeedback.TRUE_TO_SIZE,
     },
   },
   {
     productId: 'prod_quan_tay_04',
-    slug: 'quan-tay-ong-suong-xep-ly-doi',
-    name: 'Quần Tây Ống Suông Xếp Ly Đôi',
-    categorySlug: 'quan-chan-vay',
-    fabricComposition: '68% Wool pha mịn · 30% Viscose · 2% Elastane',
+    slug: 'quan-tay-nam-xep-ly-tailored',
+    name: 'Quần Tây Nam Xếp Ly Tailored',
+    categorySlug: 'quan-tay',
+    fabricComposition: '68% Poly-Wool mịn · 29% Rayon · 3% Spandex',
     stretchLevel: 'LIGHT',
     fitType: 'REGULAR',
-    minPriceVnd: 1_890_000,
-    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL],
+    minPriceVnd: 377_000,
+    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL, SizeCode.W29, SizeCode.W30, SizeCode.W31, SizeCode.W32, SizeCode.W34],
     isTryonEnabled: true,
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
+    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat', 'du-tiec-toi'],
     seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
     lookbookMainUrl:
-      'http://127.0.0.1:9000/atelier-public/seed/quan-tay-ong-suong-xep-ly-doi-lookbook.webp',
+      'http://127.0.0.1:9000/atelier-public/seed/quan-tay-nam-xep-ly-tailored-lookbook.webp',
     fitStats: {
       productId: 'prod_quan_tay_04',
       runsSmallPct: 0,
@@ -262,54 +269,46 @@ export const DEFAULT_TIER0_CATALOG_SNAPSHOT: readonly Tier0CatalogItemSnapshot[]
     },
   },
   {
-    productId: 'prod_cashmere_05',
-    slug: 'ao-len-cashmere-co-lo',
-    name: 'Áo Len Cashmere Cổ Lọ',
-    categorySlug: 'ao-so-mi',
-    fabricComposition: '100% Len Cashmere Mông Cổ 12GG',
+    productId: 'prod_ao_thun_coolmax_05',
+    slug: 'ao-thun-nam-coolmax-co-tron',
+    name: 'Áo Thun Nam Coolmax Cổ Tròn',
+    categorySlug: 'ao-thun',
+    fabricComposition: '62% Cotton Compact · 33% Coolmax · 5% Spandex',
     stretchLevel: 'HIGH',
     fitType: 'REGULAR',
-    minPriceVnd: 2_690_000,
-    inStockSizes: [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL],
+    minPriceVnd: 140_000,
+    inStockSizes: [SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL, SizeCode.XXL],
     isTryonEnabled: true,
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['dong-cashmere', 'thu-hoang-hon'],
+    occasionSlugs: ['cuoi-tuan-thu-thai', 'cong-so-hien-dai'],
+    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co'],
     lookbookMainUrl:
-      'http://127.0.0.1:9000/atelier-public/seed/ao-len-cashmere-co-lo-lookbook.webp',
+      'http://127.0.0.1:9000/atelier-public/seed/ao-thun-nam-coolmax-co-tron-lookbook.webp',
     fitStats: {
-      productId: 'prod_cashmere_05',
+      productId: 'prod_ao_thun_coolmax_05',
       runsSmallPct: 0,
-      trueToSizePct: 80,
-      runsLargePct: 20,
-      totalReviews: 5,
+      trueToSizePct: 85,
+      runsLargePct: 15,
+      totalReviews: 10,
       averageRating: 5.0,
       dominantFeedback: FitFeedback.TRUE_TO_SIZE,
     },
   },
   {
-    productId: 'prod_ao_so_mi_bao_loc_06',
-    slug: 'ao-so-mi-lua-to-tam-bao-loc',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc',
-    categorySlug: 'ao-so-mi',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 19 momme',
+    productId: 'prod_nuoc_hoa_edp_06',
+    slug: 'nuoc-hoa-nam-edp-no-01-cedar-noir',
+    name: 'Nước Hoa Nam EDP No.01 Cedar Noir',
+    categorySlug: 'nuoc-hoa',
+    fabricComposition: 'Eau De Parfum nồng độ 18% tinh dầu gỗ Tuyết Tùng & Cam Bergamot',
     stretchLevel: 'NONE',
     fitType: 'REGULAR',
-    minPriceVnd: 1_950_000,
-    inStockSizes: [SizeCode.XS, SizeCode.S, SizeCode.M, SizeCode.L, SizeCode.XL],
-    isTryonEnabled: true,
-    occasionSlugs: ['cong-so-hien-dai', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co'],
+    minPriceVnd: 88_000,
+    inStockSizes: [SizeCode.VOL_8ML, SizeCode.VOL_50ML],
+    isTryonEnabled: false,
+    occasionSlugs: ['cong-so-hien-dai', 'du-tiec-toi'],
+    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
     lookbookMainUrl:
-      'http://127.0.0.1:9000/atelier-public/seed/ao-so-mi-lua-to-tam-bao-loc-lookbook.webp',
-    fitStats: {
-      productId: 'prod_ao_so_mi_bao_loc_06',
-      runsSmallPct: 80,
-      trueToSizePct: 20,
-      runsLargePct: 0,
-      totalReviews: 5,
-      averageRating: 4.6,
-      dominantFeedback: FitFeedback.RUNS_SMALL,
-    },
+      'http://127.0.0.1:9000/atelier-public/seed/nuoc-hoa-nam-edp-no-01-cedar-noir-lookbook.webp',
+    fitStats: null,
   },
 ];
 
@@ -321,17 +320,6 @@ export interface Phase3CustomerToolsOptions {
   resolveFitStats?: (
     productIdOrSlug: string,
   ) => Promise<ProductFitStatsDto | null> | ProductFitStatsDto | null;
-}
-
-function foldVietnameseText(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 function round1(value: number): number {
@@ -364,16 +352,16 @@ function interpolateBodyMeasurements(input: {
   shoulderCm?: number | null;
 }): Tier0EstimatedMeasurements {
   const estBust = round1(
-    clamp(51.0 + 0.67 * input.weightKg + 0.06 * (input.heightCm - 162), 70, 130),
+    clamp(55.0 + 0.62 * input.weightKg + 0.05 * (input.heightCm - 170), 76, 134),
   );
   const estWaist = round1(
-    clamp(33.5 + 0.67 * input.weightKg - 0.05 * (input.heightCm - 162), 54, 118),
+    clamp(39.0 + 0.64 * input.weightKg - 0.06 * (input.heightCm - 170), 64, 122),
   );
   const estHip = round1(
-    clamp(57.0 + 0.68 * input.weightKg + 0.04 * (input.heightCm - 162), 76, 138),
+    clamp(59.0 + 0.56 * input.weightKg + 0.04 * (input.heightCm - 170), 80, 136),
   );
   const estShoulder = round1(
-    clamp(19.5 + 0.15 * input.weightKg + 0.068 * input.heightCm, 32, 52),
+    clamp(23.5 + 0.14 * input.weightKg + 0.065 * input.heightCm, 38, 54),
   );
 
   const hasBust = typeof input.bustCm === 'number' && Number.isFinite(input.bustCm);
@@ -437,11 +425,12 @@ function computeTier0FitZonesForRow(params: {
   };
 
   const defaultShoulderByCode: Record<string, number> = {
-    XS: 36,
-    S: 37.5,
-    M: 39,
-    L: 40.5,
-    XL: 42,
+    XS: 40.5,
+    S: 42,
+    M: 43.5,
+    L: 45,
+    XL: 46.5,
+    XXL: 48,
   };
 
   const zones: Array<{
@@ -534,7 +523,12 @@ export function executeTier0VerifiedSize(
 
   const estimatedMeasurements = interpolateBodyMeasurements(input);
 
-  const allSizesFitZones = {} as Tier0AllSizesFitZones;
+  const allSizesFitZones: Tier0AllSizesFitZones = {
+    S: [],
+    M: [],
+    L: [],
+    XL: [],
+  };
   for (const row of rows) {
     const code = row.sizeCode as Tier0CanonicalSize;
     allSizesFitZones[code] = computeTier0FitZonesForRow({
@@ -687,7 +681,8 @@ export function executeTier0VerifiedSize(
 
   const chosenFitZones =
     allSizesFitZones[chosen.sizeCode as Tier0CanonicalSize] ??
-    allSizesFitZones.M;
+    allSizesFitZones.M ??
+    [];
 
   return {
     productId,

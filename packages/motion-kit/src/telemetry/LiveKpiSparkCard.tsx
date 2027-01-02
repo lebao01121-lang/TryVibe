@@ -8,31 +8,13 @@ import {
 } from './AnimatedTelemetryNumber.js';
 import { useViewportAnimationPause } from './LiveMotionProvider.js';
 
-export interface KpiSparkBarsConfig {
-  values: number[];
-  badgePercent?: number;
-  tone?: 'gold' | 'emerald';
-}
-
-export interface KpiLaserCurveConfig {
-  values: number[];
-  tone?: 'gold' | 'emerald';
-}
-
-export interface KpiRadialGaugeLegend {
+interface KpiRadialGaugeLegend {
   label: string;
   value: number;
   tone: 'crimson' | 'amber' | 'emerald' | 'gold';
 }
 
-export interface KpiRadialGaugeConfig {
-  current: number;
-  total: number;
-  centerText?: string;
-  legendItems?: KpiRadialGaugeLegend[];
-}
-
-export interface KpiDualStreamBarItem {
+interface KpiDualStreamBarItem {
   label: string;
   value: number;
   max?: number;
@@ -54,10 +36,25 @@ export interface LiveKpiSparkCardProps {
   footerRight?: ReactNode;
   icon?: ReactNode;
   variant?: 'sparkBars' | 'laserCurve' | 'radialGauge' | 'dualStreamBars' | 'none';
-  sparkBars?: KpiSparkBarsConfig;
-  laserCurve?: KpiLaserCurveConfig;
-  radialGauge?: KpiRadialGaugeConfig;
-  dualStreamBars?: KpiDualStreamBarItem[];
+  sparkBars?: { values: number[]; badgePercent?: number; tone?: 'gold' | 'emerald' };
+  laserCurve?: { values: number[]; tone?: 'gold' | 'emerald' };
+  radialGauge?: {
+    current: number;
+    total: number;
+    centerText?: string;
+    legendItems?: Array<{
+      label: string;
+      value: number;
+      tone: 'crimson' | 'amber' | 'emerald' | 'gold';
+    }>;
+  };
+  dualStreamBars?: Array<{
+    label: string;
+    value: number;
+    max?: number;
+    displayValue?: string | number;
+    tone?: 'gold' | 'emerald' | 'amber' | 'crimson';
+  }>;
   cardIndex?: number;
   isDark?: boolean;
   onClick?: () => void;

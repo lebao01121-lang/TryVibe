@@ -9,19 +9,53 @@ export const UserStatus = {
 export type UserStatus = (typeof UserStatus)[keyof typeof UserStatus];
 export const UserStatusSchema = z.enum([UserStatus.ACTIVE, UserStatus.LOCKED, UserStatus.PENDING]);
 
+export const YAME_MIN_ONLINE_ORDER_VND = 50_000 as const;
+export const YAME_FREESHIP_THRESHOLD_VND = 50_000 as const;
+
+export const YAME_LOYALTY_TIERS = [
+  'SLEEPING',
+  'MEMBER',
+  'SILVER',
+  'GOLD',
+  'PLATINUM',
+  'DIAMOND',
+] as const;
+
 export const LoyaltyTier = {
-  BRONZE: 'BRONZE',
+  SLEEPING: 'SLEEPING',
+  MEMBER: 'MEMBER',
+  /** @deprecated Legacy alias coerced to `MEMBER` for smooth Stage 2 DB/service migration. */
+  BRONZE: 'MEMBER',
   SILVER: 'SILVER',
   GOLD: 'GOLD',
+  PLATINUM: 'PLATINUM',
   DIAMOND: 'DIAMOND',
 } as const;
-export type LoyaltyTier = (typeof LoyaltyTier)[keyof typeof LoyaltyTier];
-export const LoyaltyTierSchema = z.enum([
-  LoyaltyTier.BRONZE,
-  LoyaltyTier.SILVER,
-  LoyaltyTier.GOLD,
-  LoyaltyTier.DIAMOND,
-]);
+export type LoyaltyTier = (typeof YAME_LOYALTY_TIERS)[number];
+
+const BaseLoyaltyTierSchema = z.enum(YAME_LOYALTY_TIERS);
+
+export const normalizeLoyaltyTier = (raw: unknown): LoyaltyTier => {
+  const u = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (u === 'BRONZE') return LoyaltyTier.MEMBER;
+  return (YAME_LOYALTY_TIERS as readonly string[]).includes(u) ? (u as LoyaltyTier) : LoyaltyTier.MEMBER;
+};
+
+export const LoyaltyTierSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim().toUpperCase() === 'BRONZE' ? 'MEMBER' : val),
+  BaseLoyaltyTierSchema,
+);
+
+export const computeYaMeVipDiscountPct = (lifetimeSpendVnd: number): number => {
+  const safe = Number.isFinite(lifetimeSpendVnd) ? Math.max(0, lifetimeSpendVnd) : 0;
+  return Math.min(15, 5 + Math.floor(safe / 1_000_000));
+};
+
+export const resolveYaMeRolling12mTier = (rolling12mSpendVnd: number): LoyaltyTier => {
+  const s = Number.isFinite(rolling12mSpendVnd) ? rolling12mSpendVnd : 0;
+  return s >= 20e6 ? 'DIAMOND' : s >= 10e6 ? 'PLATINUM' : s >= 5e6 ? 'GOLD'
+    : s >= 1e6 ? 'SILVER' : s > 0 ? 'MEMBER' : 'SLEEPING';
+};
 
 export const TwoFactorMethod = {
   TOTP: 'TOTP',
@@ -72,13 +106,17 @@ export const JwtAccessPayloadSchema = z.object({
   permissions: z.array(PermissionSchema),
   permissionVersion: z.number().int().nonnegative(),
   mfaVerified: z.boolean(),
+  mfaRequired: z.boolean().default(false),
   supplierId: z.string().min(1).nullable(),
   loyaltyTier: LoyaltyTierSchema,
   jti: z.string().min(1),
   iat: z.number().int(),
   exp: z.number().int(),
 });
-export type JwtAccessPayload = z.infer<typeof JwtAccessPayloadSchema>;
+// Keep mfaRequired optional on the TS type for backward compatibility with legacy mock/literal callers; schema defaults missing values to false.
+export type JwtAccessPayload = Omit<z.infer<typeof JwtAccessPayloadSchema>, 'mfaRequired'> & {
+  mfaRequired?: boolean;
+};
 
 export const AuthProvider = {
   LOCAL: 'LOCAL',
@@ -143,12 +181,15 @@ export const UserSummaryDtoSchema = z.object({
   permissionVersion: z.number().int().nonnegative(),
   mfaEnabled: z.boolean(),
   mfaVerified: z.boolean().optional(),
+  mustChangePassword: z.boolean().optional(),
   supplierId: z.string().nullable(),
   loyaltyTier: LoyaltyTierSchema,
   createdAt: z.string(),
   updatedAt: z.string().optional(),
 });
+export const UserSummarySchema = UserSummaryDtoSchema;
 export type UserSummaryDto = z.infer<typeof UserSummaryDtoSchema>;
+export type UserSummary = UserSummaryDto;
 
 export const RegisterRequestSchema = z.object({
   email: z.string().trim().email(),
@@ -168,6 +209,7 @@ export type LoginRequest = z.infer<typeof LoginRequestSchema>;
 export const LoginResponseSchema = z.object({
   accessToken: z.string().min(1),
   csrfToken: z.string().min(1),
+  refreshToken: z.string().min(16).optional(),
   mfaRequired: z.boolean(),
   user: UserSummaryDtoSchema,
 });
@@ -176,6 +218,8 @@ export type LoginResponse = z.infer<typeof LoginResponseSchema>;
 export const RefreshResponseSchema = z.object({
   accessToken: z.string().min(1),
   csrfToken: z.string().min(1),
+  refreshToken: z.string().min(16).optional(),
+  mfaRequired: z.boolean().optional(),
   user: UserSummaryDtoSchema.optional(),
 });
 export type RefreshResponse = z.infer<typeof RefreshResponseSchema>;
@@ -204,10 +248,12 @@ export const CustomerBodyProfileDtoSchema = z.object({
   userId: z.string().min(1).optional(),
   heightCm: z.number().min(120).max(230),
   weightKg: z.number().min(25).max(200),
+  chestCm: z.number().min(50).max(180).nullable().optional(),
   bustCm: z.number().min(50).max(180).nullable().optional(),
   waistCm: z.number().min(40).max(170).nullable().optional(),
   hipCm: z.number().min(50).max(190).nullable().optional(),
   shoulderCm: z.number().min(28).max(70).nullable().optional(),
+  footLengthCm: z.number().min(18).max(33).nullable().optional(),
   fitPreference: FitPreferenceSchema,
   updatedAt: z.string(),
 });
@@ -216,10 +262,12 @@ export type CustomerBodyProfileDto = z.infer<typeof CustomerBodyProfileDtoSchema
 export const UpdateBodyProfileRequestSchema = z.object({
   heightCm: z.number().min(120).max(230),
   weightKg: z.number().min(25).max(200),
+  chestCm: z.number().min(50).max(180).nullable().optional(),
   bustCm: z.number().min(50).max(180).nullable().optional(),
   waistCm: z.number().min(40).max(170).nullable().optional(),
   hipCm: z.number().min(50).max(190).nullable().optional(),
   shoulderCm: z.number().min(28).max(70).nullable().optional(),
+  footLengthCm: z.number().min(18).max(33).nullable().optional(),
   fitPreference: FitPreferenceSchema.default(FitPreference.REGULAR),
 });
 export type UpdateBodyProfileRequest = z.infer<typeof UpdateBodyProfileRequestSchema>;
@@ -306,9 +354,28 @@ export const AuditLogDtoSchema = z.object({
   beforeJsonb: z.record(z.unknown()).nullable().optional(),
   afterJsonb: z.record(z.unknown()).nullable().optional(),
   metadata: z.record(z.unknown()),
+  chainSeq: z.number().int().nonnegative().nullable().optional(),
+  prevHash: z.string().nullable().optional(),
+  entryHash: z.string().nullable().optional(),
+  hashVersion: z.number().int().nonnegative().nullable().optional(),
   createdAt: z.string(),
 });
+export const AuditLogSchema = AuditLogDtoSchema;
 export type AuditLogDto = z.infer<typeof AuditLogDtoSchema>;
+
+export const AuditChainVerifyResultSchema = z.object({
+  valid: z.boolean(),
+  checkedCount: z.number().int().nonnegative(),
+  legacyUnchainedCount: z.number().int().nonnegative(),
+  headSeq: z.number().int().nonnegative(),
+  headHash: z.string(),
+  firstBrokenSeq: z.number().int().nonnegative().nullable(),
+  firstBrokenId: z.string().nullable(),
+  brokenReason: z.string().nullable(),
+  verifiedAt: z.string(),
+});
+export type AuditChainVerifyResultDto = z.infer<typeof AuditChainVerifyResultSchema>;
+export type AuditChainVerifyResult = AuditChainVerifyResultDto;
 
 export const CreateAuditLogInputSchema = z.object({
   actorId: z.string().nullable().optional(),
@@ -378,6 +445,10 @@ export const AdminCustomerSummaryDtoSchema = z.object({
   phone: z.string().nullable().optional(),
   vipTier: LoyaltyTierSchema,
   loyaltyTier: LoyaltyTierSchema,
+  vipDiscountPct: z.number().int().min(5).max(15).optional(),
+  lifetimeSpendVnd: z.number().int().nonnegative().optional(),
+  rolling12mSpendVnd: z.number().int().nonnegative().optional(),
+  vipBarcode: z.string().nullable().optional(),
   tryOnQuotaRemaining: z.number().int().nonnegative(),
   tryOnDailyLimit: z.number().int().nonnegative(),
   codTrustScore: z.number().min(0).max(100),

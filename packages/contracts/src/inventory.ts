@@ -730,3 +730,65 @@ export const WarehouseTransferOrderDtoSchema = z.object({
 });
 export type WarehouseTransferOrderDto = z.infer<typeof WarehouseTransferOrderDtoSchema>;
 export type WarehouseTransferOrderDTO = WarehouseTransferOrderDto;
+
+// ----------------------------------------------------------------------------
+// Phase C: Batch Warehouse Cycle-Count & Catalog SKU Directory Contracts
+// ----------------------------------------------------------------------------
+
+export const BatchCycleCountItemDtoSchema = z.object({
+  skuId: z.string().trim().min(1),
+  skuCode: z.string().trim().min(1).optional(),
+  countedQty: z.coerce.number().int().nonnegative().max(1_000_000),
+});
+export type BatchCycleCountItemDto = z.infer<typeof BatchCycleCountItemDtoSchema>;
+export type BatchCycleCountItemDTO = BatchCycleCountItemDto;
+
+export const BatchCycleCountRequestDtoSchema = z.object({
+  warehouseCode: z.string().trim().min(1).max(64),
+  reason: z.string().trim().min(1).max(160).default('CYCLE_COUNT'),
+  note: z.string().max(500).nullable().optional(),
+  actorId: z.string().trim().max(140).optional(),
+  actorEmail: z.string().trim().max(255).optional(),
+  items: z.array(BatchCycleCountItemDtoSchema).min(1).max(500),
+});
+export type BatchCycleCountRequestDto = z.infer<typeof BatchCycleCountRequestDtoSchema>;
+export type BatchCycleCountRequestDTO = BatchCycleCountRequestDto;
+
+export const BatchCycleCountResultItemDtoSchema = z.object({
+  skuId: z.string().min(1),
+  skuCode: z.string().optional(),
+  previousQty: z.number().int().nonnegative(),
+  countedQty: z.number().int().nonnegative(),
+  deltaQty: z.number().int(),
+});
+export type BatchCycleCountResultItemDto = z.infer<typeof BatchCycleCountResultItemDtoSchema>;
+export type BatchCycleCountResultItemDTO = BatchCycleCountResultItemDto;
+
+export const BatchCycleCountResponseDtoSchema = z.object({
+  batchCode: z.string().min(1),
+  warehouseCode: z.string().min(1),
+  adjustedCount: z.number().int().nonnegative(),
+  unchangedCount: z.number().int().nonnegative(),
+  items: z.array(BatchCycleCountResultItemDtoSchema),
+  countedAt: z.string().optional(),
+});
+export type BatchCycleCountResponseDto = z.infer<typeof BatchCycleCountResponseDtoSchema>;
+export type BatchCycleCountResponseDTO = BatchCycleCountResponseDto;
+
+export const CatalogSkuDirectoryItemDtoSchema = z.object({
+  skuId: z.string().min(1),
+  skuCode: z.string().min(1),
+  productId: z.string().min(1),
+  productSlug: z.string().optional(),
+  productName: z.string().min(1),
+  variantId: z.string().optional(),
+  colorName: z.string().min(1),
+  colorHex: z.string().nullable().optional(),
+  sizeCode: z.string().min(1),
+  thumbnailUrl: z.string().nullable(),
+  retailPriceVnd: z.number().int().nonnegative(),
+  status: z.string().optional(),
+  inStock: z.boolean().optional(),
+});
+export type CatalogSkuDirectoryItemDto = z.infer<typeof CatalogSkuDirectoryItemDtoSchema>;
+export type CatalogSkuDirectoryItemDTO = CatalogSkuDirectoryItemDto;

@@ -239,10 +239,10 @@ export function LiveMotionTogglePill({
       onClick={toggleLiveMotion}
       title={
         reducedMotion
-          ? 'Trình duyệt đang bật Giảm chuyển động (prefers-reduced-motion)'
+          ? 'Trình duyệt đang bật chế độ giảm chuyển động'
           : isLive
-            ? 'Đang phát sóng chuyển động Live 60 FPS — bấm để chuyển Tĩnh khi chụp báo cáo'
-            : 'Chế độ Tĩnh (đã tạm dừng chuyển động GPU) — bấm để bật lại Live'
+            ? 'Đang bật Tự cập nhật chuyển động 60 FPS — bấm để chuyển Tĩnh khi chụp báo cáo'
+            : 'Chế độ Tĩnh (đã tạm dừng chuyển động) — bấm để bật lại Tự cập nhật'
       }
       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${baseToneClass} ${className}`}
     >
@@ -263,11 +263,11 @@ export function LiveMotionTogglePill({
       <span className="whitespace-nowrap">
         {compact
           ? isLive
-            ? '⚡ Live'
+            ? '⚡ Tự cập nhật'
             : '⚡ Tĩnh'
           : isLive
-            ? '⚡ Live'
-            : '⚡ Live: Tĩnh'}
+            ? '⚡ Tự cập nhật'
+            : '⚡ Tự cập nhật: Tĩnh'}
       </span>
     </button>
   );

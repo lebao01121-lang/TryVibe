@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { foldVietnamese as foldVietnameseBase } from '@atelier/contracts';
 import {
   createIsolatedPgClient,
   type AtelierDbClient,
@@ -59,6 +60,14 @@ export const RAG_HNSW_INDEX_SQL =
 export const RAG_FTS_INDEX_SQL =
   "CREATE INDEX IF NOT EXISTS idx_rag_documents_fts_simple ON rag_documents USING gin (to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(content,'')));";
 
+const CANONICAL_RMA_POLICY_TITLE =
+  'Chính sách Đổi Hàng 14 Ngày & Bảo Hành 365 Ngày Chuẩn Nam Giới';
+const CANONICAL_RMA_POLICY_SOURCE_URI = 'atelier://policies/rma-size-exchange-v2';
+const CANONICAL_RMA_POLICY_CONTENT =
+  'TryVibe Fashion Store hỗ trợ mọi khách hàng đổi size và đổi hàng trong vòng 14 ngày tính từ ngày giao hàng thành công (delivered_at) không phân biệt hạng thành viên. Điều kiện áp dụng bắt buộc: đơn hàng đã giao thành công (DELIVERED hoặc COMPLETED), sản phẩm thuộc diện được phép đổi trả (is_returnable), còn nguyên tem mác TryVibe, chưa qua giặt ủi, không có mùi lạ và còn số lượng hiệu lực được phép đổi. Quy tắc theo nhóm sản phẩm: (1) Trang phục nguyên giá và ưu đãi dưới 20% được đổi size hoặc đổi mẫu linh hoạt trong 14 ngày; (2) Hàng giảm giá từ 20% trở lên (Mới Mở Bán -20%, Flash Sale, Outlet) chỉ hỗ trợ đổi size trên cùng mã sản phẩm và cùng màu khi còn tồn kho; (3) Sản phẩm vệ sinh cá nhân gồm Tất/vớ, Quần lót Boxer và Nước hoa EDP đã mở niêm phong không áp dụng đổi trả theo nhu cầu cá nhân (chỉ đổi mới 1–1 nếu có lỗi nhà sản xuất). Khi yêu cầu đổi size được duyệt, bưu tá giao size mới đồng thời thu hồi size cũ tại cửa; hoàn tiền xử lý trong 3–5 ngày làm việc sau khi bộ phận kiểm định kho xác nhận đạt chuẩn.';
+const CANONICAL_RMA_POLICY_TITLE_SQL = CANONICAL_RMA_POLICY_TITLE.replace(/'/g, "''");
+const CANONICAL_RMA_POLICY_CONTENT_SQL = CANONICAL_RMA_POLICY_CONTENT.replace(/'/g, "''");
+
 export const RAG_VERSIONING_ALTER_SQL = `
 ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'general';
 ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
@@ -96,6 +105,36 @@ CREATE INDEX IF NOT EXISTS idx_rag_documents_active_category
 
 CREATE INDEX IF NOT EXISTS idx_rag_documents_parent_chunk
   ON rag_documents (parent_doc_id, chunk_index);
+
+UPDATE rag_documents
+SET
+  title = REPLACE(REPLACE(REPLACE(title, 'TryVibe Atelier', 'TryVibe Fashion Store'), 'TRYVIBE ATELIER', 'TRYVIBE FASHION STORE'), 'Atelier Luxury', 'TryVibe Fashion Store'),
+  content = REPLACE(REPLACE(REPLACE(content, 'TryVibe Atelier', 'TryVibe Fashion Store'), 'TRYVIBE ATELIER', 'TRYVIBE FASHION STORE'), 'Atelier Luxury', 'TryVibe Fashion Store')
+WHERE
+  title ILIKE '%TryVibe Atelier%'
+  OR title ILIKE '%Atelier Luxury%'
+  OR content ILIKE '%TryVibe Atelier%'
+  OR content ILIKE '%Atelier Luxury%';
+
+UPDATE rag_documents
+SET
+  title = '${CANONICAL_RMA_POLICY_TITLE_SQL}',
+  content = '${CANONICAL_RMA_POLICY_CONTENT_SQL}',
+  source_uri = '${CANONICAL_RMA_POLICY_SOURCE_URI}',
+  metadata_jsonb = jsonb_set(
+    COALESCE(metadata_jsonb, '{}'::jsonb),
+    '{_fullContent}',
+    to_jsonb('${CANONICAL_RMA_POLICY_CONTENT_SQL}'::text),
+    true
+  ),
+  updated_at = NOW()
+WHERE
+  (id = 'rag_doc_01_rma_size_exchange' OR parent_doc_id = 'rag_doc_01_rma_size_exchange')
+  AND (
+    content ILIKE '%Silver trở lên%'
+    OR source_uri = 'atelier://policies/rma-size-exchange-v1'
+    OR (content <> '${CANONICAL_RMA_POLICY_CONTENT_SQL}' AND updated_by = 'system')
+  );
 `;
 
 export interface RagKnowledgeDocument {
@@ -262,10 +301,31 @@ export interface PgVectorRagStoreOptions {
   rrfK?: number;
   embeddingClient?: OllamaEmbeddingClient;
   /**
+   * Optional pre-initialized DB client (primarily for deterministic unit tests mocking `mode: 'postgres'`).
+   */
+  dbClient?: AtelierDbClient;
+  /**
+   * Optional initial FTS GIN index status when injecting `dbClient` directly.
+   */
+  ftsIndexActive?: boolean;
+  /**
    * Whether to auto-seed built-in knowledge fixture documents during `initializeInternal()`.
    * Defaults to `false` so production/clean-slate `rag_vector_db` starts with 0 demo documents.
    */
   autoSeed?: boolean;
+}
+
+export interface PostgresFtsKeywordQueryOptions {
+  topK?: number;
+  domainFilter?: string;
+  categoryFilter?: string;
+  excludeInternalSop?: boolean;
+}
+
+export interface PostgresFtsKeywordQuerySpec {
+  sql: string;
+  params: unknown[];
+  candidateLimit: number;
 }
 
 export interface HybridRagQueryOutput {
@@ -304,15 +364,61 @@ interface RagDocumentRow {
   metadata_jsonb: Record<string, unknown> | string | null;
   cosine_sim?: number;
   l2_dist?: number;
+  fts_rank?: number | string | null;
+}
+
+/**
+ * Builds a parameterized PostgreSQL 16 Full-Text Search (`ts_rank_cd` + `plainto_tsquery('simple', $1)`)
+ * query aligned with the existing GIN index `idx_rag_documents_fts_simple` on
+ * `to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(content, ''))`.
+ */
+export function buildPostgresFtsKeywordQuery(
+  query: string,
+  options: PostgresFtsKeywordQueryOptions = {},
+): PostgresFtsKeywordQuerySpec {
+  const topK = Math.max(1, Math.floor(options.topK ?? 5));
+  const candidateLimit = Math.max(topK * 4, 24);
+  const params: unknown[] = [query.trim()];
+  const conditions: string[] = ['is_active = TRUE'];
+
+  const domainFilter = options.domainFilter?.trim() ?? '';
+  if (domainFilter && domainFilter !== 'all') {
+    params.push(domainFilter);
+    conditions.push(`domain = $${params.length}`);
+  }
+
+  const categoryFilter = options.categoryFilter?.trim() ?? '';
+  if (categoryFilter && categoryFilter !== 'all') {
+    params.push(categoryFilter);
+    conditions.push(`category = $${params.length}`);
+  }
+
+  if (options.excludeInternalSop) {
+    conditions.push(`domain <> 'operations_sop'`);
+    conditions.push(`category <> 'operations_sop'`);
+  }
+
+  const tsvectorExpr =
+    "to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(content, ''))";
+  conditions.push(`${tsvectorExpr} @@ plainto_tsquery('simple', $1)`);
+
+  params.push(candidateLimit);
+  const limitParam = `$${params.length}`;
+
+  const sql = `SELECT
+         id, parent_doc_id, chunk_index, domain, category, title, content,
+         source_uri, version, embedding_model, metadata_jsonb,
+         ts_rank_cd(${tsvectorExpr}, plainto_tsquery('simple', $1)) AS fts_rank
+       FROM rag_documents
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY fts_rank DESC
+       LIMIT ${limitParam}`;
+
+  return { sql, params, candidateLimit };
 }
 
 function foldVietnamese(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
+  return foldVietnameseBase(input)
     .replace(/[^a-z0-9\s-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -598,26 +704,66 @@ export function toPgVectorLiteral(embedding: readonly number[]): string {
   return `[${embedding.join(',')}]`;
 }
 
+export const ATOMIC_RAG_RULE_CARD_IDS = [
+  'RULE_PROOF_VALIDATION',
+  'RULE_RETURN_EXCHANGE_POLICY',
+  'RULE_ORDER_MISMATCH_TROUBLESHOOTING',
+  'RULE_HUMAN_HANDOVER_SOP',
+] as const;
+
+export type AtomicRagRuleCardId = (typeof ATOMIC_RAG_RULE_CARD_IDS)[number];
+
+export const SIZE_EXCHANGE_RAG_RULE_CARD_ID = 'RULE_SIZE_EXCHANGE_POLICY' as const;
+export type SizeExchangeRagRuleCardId = typeof SIZE_EXCHANGE_RAG_RULE_CARD_ID;
+
+export const SIZE_OUTLIER_RAG_RULE_CARD_ID = 'RULE_SIZE_OUTLIER_TALL_SLIM_CURVY' as const;
+export type SizeOutlierRagRuleCardId = typeof SIZE_OUTLIER_RAG_RULE_CARD_ID;
+
+export const SPECIALIZED_STYLING_RAG_GUIDE_CARD_IDS = [
+  'GUIDE_FABRIC_FIT_CHARACTERISTICS',
+  'GUIDE_OCCASION_STYLING_RULES',
+] as const;
+export type SpecializedStylingRagGuideCardId =
+  (typeof SPECIALIZED_STYLING_RAG_GUIDE_CARD_IDS)[number];
+
+export const ALL_POLICY_RAG_RULE_CARD_IDS = [
+  ...ATOMIC_RAG_RULE_CARD_IDS,
+  SIZE_EXCHANGE_RAG_RULE_CARD_ID,
+  SIZE_OUTLIER_RAG_RULE_CARD_ID,
+] as const;
+export type PolicyRagRuleCardId = (typeof ALL_POLICY_RAG_RULE_CARD_IDS)[number];
+
 export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
   {
     id: 'rag_doc_01_rma_size_exchange',
     domain: 'policy_rma',
     category: 'policy_rma',
-    title: 'Chính sách Đổi Size RMA 2 chiều miễn phí trong 7–14 ngày',
-    content:
-      'TryVibe Fashion Store hỗ trợ khách hàng đổi size RMA 2 chiều hoàn toàn miễn phí trong vòng 7–14 ngày kể từ ngày nhận hàng (7 ngày đối với đơn giao tiêu chuẩn và tối đa 14 ngày cho hội viên Silver trở lên hoặc đơn đổi kích cỡ). Điều kiện áp dụng: sản phẩm còn nguyên tem mác TryVibe, chưa qua giặt là và không có mùi hương lạ. Khi gửi yêu cầu đổi size, bưu tá sẽ giao size mới đồng thời thu hồi size cũ tại cửa; trường hợp trả hàng hoàn tiền được xử lý trong 3–5 ngày làm việc sau khi bộ phận QC kho xác nhận đạt chuẩn.',
-    sourceUri: 'atelier://policies/rma-size-exchange-v1',
+    title: CANONICAL_RMA_POLICY_TITLE,
+    content: CANONICAL_RMA_POLICY_CONTENT,
+    sourceUri: CANONICAL_RMA_POLICY_SOURCE_URI,
     metadata: {
       keywords: [
         'doi size',
+        'doi tra',
         'rma',
-        '7-14 ngay',
+        '14 ngay',
+        'member',
+        'silver',
+        'gold',
+        'platinum',
+        'diamond',
+        'delivered',
+        'completed',
+        'is_returnable',
         'hoan tra',
         'hoan tien',
         '2 chieu',
         'mien phi',
+        'boxer',
+        'tat',
+        'nuoc hoa',
       ],
-      version: 'v1.0.0',
+      version: 'v3.0.0',
     },
   },
   {
@@ -645,64 +791,94 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     id: 'rag_doc_03_size_chart_tops_blazers',
     domain: 'sizing',
     category: 'sizing',
-    title: 'Quy chuẩn bảng size Áo Sơ Mi, Áo Kiểu & Blazer TryVibe (XS–XL)',
+    title: 'Quy chuẩn bảng size Áo Thun, Polo, Sơ Mi & Áo Khoác Nam (S–XXL · Dáng F1–F5)',
     content:
-      'Bảng size Áo & Blazer chuẩn phom Việt: XS (150–158cm, 40–46kg, ngực 80cm, eo 62cm, vai 36cm), S (155–163cm, 46–52kg, ngực 84cm, eo 66cm, vai 37.5cm), M (160–168cm, 52–58kg, ngực 88cm, eo 70cm, vai 39cm), L (163–172cm, 58–65kg, ngực 93cm, eo 75cm, vai 40.5cm), XL (166–176cm, 65–74kg, ngực 98cm, eo 80cm, vai 42cm). Với dòng Blazer dựng phom chuẩn dáng suông, chọn đúng cỡ theo rộng vai để ve áo đứng phom thanh lịch.',
-    sourceUri: 'atelier://sizing/tops-blazers-v1',
+      'Bảng size Áo Nam chuẩn vóc dáng đàn ông Việt Nam tại TryVibe Fashion Store: S (162–168cm, 54–61kg, ngực 90cm, eo 76cm, vai 42cm), M (167–173cm, 61–69kg, ngực 95cm, eo 80cm, vai 43.5cm), L (172–178cm, 69–77kg, ngực 100cm, eo 85cm, vai 45cm), XL (176–183cm, 77–86kg, ngực 105cm, eo 90cm, vai 46.5cm), XXL (180–188cm, 86–98kg, ngực 111cm, eo 96cm, vai 48cm). Hệ 5 phom dáng nam: F1 (Ôm sát thể thao), F2 (Vừa vặn tôn dáng), F3 (Chuẩn mực dễ mặc), F4 (Rộng thoải mái), F5 (Boxy/Baggy cá tính).',
+    sourceUri: 'atelier://sizing/tops-blazers-v2',
     metadata: {
       keywords: [
         'bang size',
+        'ao thun',
+        'ao polo',
         'ao blazer',
         'ao so mi',
+        'ao khoac',
         'nguc',
         'eo',
         'vai',
-        'xs',
+        'f1',
+        'f2',
+        'f3',
+        'f4',
+        'f5',
         's',
         'm',
         'l',
         'xl',
+        'xxl',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
     id: 'rag_doc_04_size_chart_bottoms_skirts',
     domain: 'sizing',
     category: 'sizing',
-    title: 'Quy chuẩn bảng size Quần Tây Ống Suông & Chân Váy Midi (XS–XL)',
+    title: 'Quy chuẩn bảng size Quần Jeans, Quần Tây, Quần Dài & Quần Short Nam (Size 28–36 & S–XXL)',
     content:
-      'Bảng size Quần & Chân Váy cạp cao đo tại vòng eo trên rốn 2cm và vòng hông đầy nhất: XS (eo 61cm, hông 85cm), S (eo 65cm, hông 89cm), M (eo 69cm, hông 93cm), L (eo 74cm, hông 98cm), XL (eo 79cm, hông 103cm). Nếu số đo eo và hông rơi vào hai cỡ liền kề, ưu tiên chọn theo vòng hông với quần ống suông xếp ly và chọn theo vòng eo với chân váy xếp ly xòe.',
-    sourceUri: 'atelier://sizing/bottoms-skirts-v1',
+      'Bảng size Quần Nam đo tại vòng lưng quần trên xương hông 2cm và vòng hông đầy nhất: Size 28 (eo 72cm, hông 89cm), Size 29 (eo 75cm, hông 92cm), Size 30 (eo 78cm, hông 95cm), Size 31 (eo 81cm, hông 98cm), Size 32 (eo 84cm, hông 101cm), Size 33 (eo 87cm, hông 104cm), Size 34 (eo 90cm, hông 107cm), Size 36 (eo 95cm, hông 112cm). Với Quần Short cạp chun hoặc Jogger dùng thang S–XXL. Nếu số đo vòng eo và vòng hông rơi vào hai cỡ liền kề, ưu tiên chọn theo vòng hông với quần tây xếp ly và chọn theo vòng lưng với quần jeans co giãn nhẹ.',
+    sourceUri: 'atelier://sizing/mens-bottoms-v2',
     metadata: {
       keywords: [
         'quan tay',
-        'chan vay',
-        'culottes',
+        'quan jeans',
+        'quan dai',
+        'quan short',
         'vong eo',
         'vong hong',
+        '28',
+        '29',
+        '30',
+        '31',
+        '32',
+        '33',
+        '34',
+        '36',
         'bang size quan',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
     id: 'rag_doc_05_size_chart_dresses',
     domain: 'sizing',
     category: 'sizing',
-    title: 'Quy chuẩn bảng size Đầm Dự Tiệc & Đầm Midi Chiết Eo (XS–XL)',
+    title: 'Quy chuẩn bảng size Giày Nam (EU 39–45), Dép Đôi (40-41..44-45) & Nước Hoa EDP (8ML/50ML)',
     content:
-      'Đầm Dự Tiệc Lụa Satin và Đầm Midi Cổ Vuông TryVibe chuẩn phom dáng Việt theo bảng thông số sản phẩm: XS (ngực 80cm, eo 62cm, hông 86cm), S (ngực 84cm, eo 66cm, hông 90cm), M (ngực 88cm, eo 70cm, hông 94cm), L (ngực 93cm, eo 75cm, hông 99cm), XL (ngực 98cm, eo 80cm, hông 104cm). Dòng đầm chiết eo lụa không co giãn nên ưu tiên khoảng thở 1.5–2cm tại vòng eo.',
-    sourceUri: 'atelier://sizing/dresses-v1',
+      'Bảng quy đổi chiều dài bàn chân sang size Giày Nam và Dép Nam tại TryVibe Fashion Store (chừa khoảng thở mũi chân 1.5–2cm cho phom mũi thuôn): chân 24.5cm chọn EU 39, 25.2cm chọn EU 40 (Dép 40-41), 25.8cm chọn EU 41 (Dép 40-41), 26.5cm chọn EU 42 (Dép 42-43), 27.2cm chọn EU 43 (Dép 42-43), 27.8cm chọn EU 44 (Dép 44-45), 28.4cm chọn EU 45 (Dép 44-45). Bàn chân bè ngang không co giãn nên tăng 1 size giày. Nước hoa Nam EDP No.01–No.10 có 2 dung tích: bản bỏ túi 8ML và bản tiêu chuẩn 50ML lưu hương 8–12 giờ.',
+    sourceUri: 'atelier://sizing/footwear-perfume-v2',
     metadata: {
       keywords: [
-        'dam du tiec',
-        'dam midi',
-        'chiet eo',
-        'vay di tiec',
-        'bang size dam',
+        'bang size giay',
+        'size giay',
+        'size dep',
+        'chieu dai chan',
+        '39',
+        '40',
+        '41',
+        '42',
+        '43',
+        '44',
+        '45',
+        '40-41',
+        '42-43',
+        '44-45',
+        'nuoc hoa',
+        'edp',
+        '8ml',
+        '50ml',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
@@ -730,60 +906,69 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     id: 'rag_doc_07_care_silk_organza',
     domain: 'fabric_care',
     category: 'fabric_care',
-    title: 'Hướng dẫn bảo quản Lụa Tơ Tằm Bảo Lộc & Lụa Organza',
+    title: 'Hướng dẫn bảo quản Áo Thun Coolmax, Polo Pique, Sơ Mi Oxford & Sơ Mi Lụa Nam',
     content:
-      'Lụa Tơ Tằm 19 momme, Lụa Satin và Organza cần giặt tay nhẹ nhàng bằng nước mát dưới 30°C với dung dịch giặt có độ pH trung tính (không dùng chất tẩy mạnh hoặc nước xả làm mềm sợi). Không vắt xoắn mạnh; thấm ráo bằng khăn bông trắng rồi phơi trong bóng râm thoáng gió, tránh nắng gắt trực tiếp. Là hơi nước ở nhiệt độ thấp trên mặt trái vải.',
-    sourceUri: 'atelier://care/silk-organza-v1',
+      'Áo thun Coolmax thoáng khí, Áo Polo Pique Bông Ai Cập và Áo sơ mi Oxford nam nên lộn mặt trái và giặt nước mát dưới 30°C với dung dịch giặt có độ pH trung tính (không dùng chất tẩy clo mạnh làm xơ sợi hoặc bạc màu). Với dòng Áo sơ mi lụa nam mỏng nhẹ, ưu tiên giặt tay nhẹ nhàng bằng nước mát dưới 30°C và dung dịch pH trung tính. Không vắt xoắn mạnh ở cổ áo; giũ phẳng rồi phơi trong bóng râm thoáng gió, tránh nắng gắt trực tiếp. Là hơi nước ở nhiệt độ thấp trên mặt trái vải.',
+    sourceUri: 'atelier://care/mens-tops-coolmax-oxford-v2',
     metadata: {
       keywords: [
         'bao quan',
-        'lua to tam',
-        'satin',
-        'organza',
+        'coolmax',
+        'polo pique',
+        'ao so mi oxford',
+        'ao so mi lua',
+        'so mi lua',
+        'lua',
+        'cotton',
         'giat tay',
+        'giat may',
+        '30°c',
         'la hoi',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
     id: 'rag_doc_08_care_linen_gabardine',
     domain: 'fabric_care',
     category: 'fabric_care',
-    title: 'Hướng dẫn bảo quản Linen Hữu Cơ & Vải Gabardine',
+    title: 'Hướng dẫn bảo quản Áo Sơ Mi Cuban Linen, Blazer Linen & Áo Khoác Nam',
     content:
-      'Trang phục Linen Hữu Cơ (Blazer Linen, Quần Culottes) và Gabardine (Áo Khoác Trench) nên giặt chế độ nhẹ (delicate) trong túi giặt với nước lạnh. Sau khi giặt, giũ phẳng và treo trên móc gỗ bản rộng khi vải còn hơi ẩm để hạn chế nếp nhăn sâu và giữ đường ly chuẩn. Là hơi ở mức nhiệt trung bình (150–180°C).',
-    sourceUri: 'atelier://care/linen-gabardine-v1',
+      'Trang phục Linen Hữu Cơ (Blazer Linen Nam, Sơ Mi Cuban) và Gabardine/Taslan trượt nước (Áo Khoác Gió, Bomber) nên giặt chế độ nhẹ (delicate) trong túi giặt với nước lạnh. Sau khi giặt, giũ phẳng và treo trên móc gỗ bản rộng khi vải còn hơi ẩm để hạn chế nếp nhăn sâu và giữ cầu vai chuẩn. Với Linen là hơi ở mức nhiệt trung bình (150–180°C); với vải trượt nước Taslan không ủi nhiệt cao trực tiếp.',
+    sourceUri: 'atelier://care/linen-gabardine-v2',
     metadata: {
       keywords: [
         'bao quan',
         'linen',
         'huu co',
         'gabardine',
-        'trench',
+        'taslan',
+        'ao khoac gio',
         'moc go',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
     id: 'rag_doc_09_care_merino_tweed_denim',
     domain: 'fabric_care',
     category: 'fabric_care',
-    title: 'Hướng dẫn bảo quản Len Merino, Tweed Dệt Nổi & Denim Cao Cấp',
+    title: 'Hướng dẫn bảo quản Quần Jeans Denim, Giày Da Loafer & Nước Hoa EDP Nam',
     content:
-      'Áo Khoác Tweed Dệt Nổi và Blazer dựng cầu vai bắt buộc giặt khô (dry clean) tại tiệm giặt là uy tín để bảo vệ cấu trúc phom áo và sợi dệt nổi. Áo Cardigan Len Merino giặt tay nước lạnh, ép ráo nước bằng khăn và phơi ngang trên mặt phẳng để không bị giãn vai. Trang phục Denim cao cấp nên lộn trái trước khi giặt nước lạnh và hạn chế sấy nhiệt cao.',
-    sourceUri: 'atelier://care/merino-tweed-denim-v1',
+      'Quần Jeans Denim nam nên lộn trái trước khi giặt nước lạnh riêng trong 2–3 lần đầu và hạn chế sấy nhiệt cao để giữ màu chàm cùng phom ống. Giày Loafer da bò và Ví/Thắt lưng da thật chỉ lau bằng khăn mềm ẩm và dưỡng xi chuyên dụng, tránh ngâm nước; Blazer dựng cầu vai ưu tiên giặt khô (dry clean). Nước hoa Nam EDP No.01–No.10 bảo quản nơi khô mát dưới 30°C, tránh ánh nắng trực tiếp để giữ trọn 3 tầng hương.',
+    sourceUri: 'atelier://care/denim-leather-perfume-v2',
     metadata: {
       keywords: [
         'bao quan',
-        'len merino',
-        'tweed',
         'denim',
+        'quan jeans',
+        'giay da',
+        'vi da',
+        'nuoc hoa',
+        'edp',
         'giat kho',
-        'phoi ngang',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
@@ -813,21 +998,21 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
     id: 'rag_doc_11_supplier_nhap_ai_sop',
     domain: 'operations_sop',
     category: 'operations_sop',
-    title: 'Quy trình duyệt mẫu Đối tác (Partner Portal) & Đơn nhập hàng NHAP_AI',
+    title: 'Quy trình Thu mua Nội bộ PO/GRN & Đề xuất Nhập hàng AI HITL 2FA',
     content:
-      'Đối tác Nhà cung cấp (SUPPLIER) đăng nhập Partner Portal bắt buộc xác thực 2FA và bị cô lập chặt theo supplier_id từ JWT. Mẫu mới gửi lên ở trạng thái PENDING_REVIEW để bộ phận Danh mục/Quản trị thẩm định giá vốn (costPriceVnd bị che giấu với nhân sự không có quyền tài chính/thu mua) và bảng thông số sản phẩm. Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn bị khóa ở trạng thái NHAP_AI, bắt buộc quản lý kho phê duyệt thủ công.',
-    sourceUri: 'atelier://sop/supplier-nhap-ai-v1',
+      'Toàn bộ hoạt động thu mua xưởng may tại TryVibe vận hành theo mô hình nội bộ trên Cổng Quản trị (không mở cổng đăng nhập riêng cho Nhà cung cấp). Chuyên viên Thu mua/Kho tạo Đơn đặt hàng (PO) theo ma trận Màu × Size, kiểm tra giá vốn (costPriceVnd bị che giấu Layer-5 với nhân sự không có quyền tài chính/thu mua), xuất phiếu PO PDF gửi xưởng và đối soát biên bản nhập kho GRN 3 chiều. Mọi đề xuất đơn nhập hàng do AI Copilot khởi tạo luôn khóa ở trạng thái chờ phê duyệt HITL (NHAP_AI), bắt buộc Quản lý kho hoặc Quản trị viên xác thực 2FA thủ công trước khi phát hành PO.',
+    sourceUri: 'atelier://sop/internal-procurement-hitl-v2',
     metadata: {
       keywords: [
         'nha cung cap',
-        'partner',
-        'supplier_id',
-        'duyet mau',
+        'thu mua noi bo',
+        'po_sent',
+        'grn',
         'nhap_ai',
         'costpricevnd',
         '2fa',
       ],
-      version: 'v1.0.0',
+      version: 'v2.0.0',
     },
   },
   {
@@ -849,6 +1034,383 @@ export const ATELIER_RAG_KNOWLEDGE_DOCS: readonly RagKnowledgeDocument[] = [
         'dong goi',
       ],
       version: 'v1.0.0',
+    },
+  },
+  {
+    id: 'rag_doc_13_shipping_delivery_policy',
+    domain: 'storefront_service',
+    category: 'storefront_service',
+    title: 'Chính sách Giao Hàng Toàn Quốc, Đơn Tối Thiểu 50.000₫, Miễn Phí Vận Chuyển 100% & Hỏa Tốc 2 Giờ TryVibe Fashion Store',
+    content:
+      'TryVibe Fashion Store hỗ trợ giao hàng toàn quốc, áp dụng giá trị đơn đặt hàng trực tuyến tối thiểu từ 50.000₫ (không chặn mức tối thiểu khi mua trực tiếp tại quầy cửa hàng) và miễn phí giao hàng Freeship 100% (0₫ phí vận chuyển tiêu chuẩn) toàn quốc cho mọi đơn hàng từ 50.000₫ trở lên qua GHN, GHTK và ViettelPost (1–2 ngày tại TP.HCM/Hà Nội, 2–4 ngày tại các tỉnh thành khác). Dịch vụ giao hàng hỏa tốc nội thành 2 giờ qua AhaMove áp dụng cho đơn xác nhận trước 17h30 (miễn phí cho hội viên hạng Platinum và Diamond). Khách hàng được đồng kiểm ngoại quan trước khi nhận hàng.',
+    sourceUri: 'atelier://policies/shipping-delivery-v2',
+    metadata: {
+      keywords: [
+        'giao hang',
+        'van chuyen',
+        'phi ship',
+        'freeship',
+        '50000',
+        '50k',
+        'don toi thieu',
+        'mien phi van chuyen',
+        'hoa toc',
+        '2 gio',
+        'toan quoc',
+        'bao lau nhan duoc',
+        'dong kiem',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'rag_doc_14_payment_cod_vietqr_einvoice',
+    domain: 'storefront_service',
+    category: 'storefront_service',
+    title: 'Chính sách Thanh toán COD, Chuyển khoản VietQR & Xuất Hóa đơn Điện tử VAT',
+    content:
+      'TryVibe Fashion Store chấp nhận 2 phương thức thanh toán chính thức: (1) Thanh toán tiền mặt khi nhận hàng (COD) toàn quốc cho đơn hàng giá trị dưới 5.000.000₫; (2) Chuyển khoản ngân hàng quét mã VietQR động đối soát tự động tức thì và giữ tồn kho độc quyền trong 15 phút (áp dụng cho mọi giá trị đơn hàng). Cửa hàng hỗ trợ xuất Hóa đơn điện tử GTGT (VAT) hợp lệ theo thông tin công ty/mã số thuế khách hàng đăng ký tại bước thanh toán; hóa đơn điện tử được phát hành qua email trong vòng 24 giờ sau khi đơn hàng chuyển sang trạng thái giao thành công (DELIVERED).',
+    sourceUri: 'atelier://policies/payment-cod-vietqr-einvoice-v1',
+    metadata: {
+      keywords: [
+        'thanh toan',
+        'cod',
+        'nhan hang tra tien',
+        'chuyen khoan',
+        'vietqr',
+        'hoa don dien tu',
+        'hoa don do',
+        'vat',
+        'gtgt',
+        'ma so thue',
+      ],
+      version: 'v1.0.0',
+    },
+  },
+  {
+    id: 'rag_doc_15_vip_loyalty_tiers',
+    domain: 'storefront_service',
+    category: 'storefront_service',
+    title: 'Chương trình Thành viên VIP 2 Trục (Chiết Khấu Trọn Đời 5%–15% & 6 Hạng Thẻ 12 Tháng)',
+    content:
+      'Chương trình khách hàng thân thiết TryVibe Fashion Store vận hành theo mô hình VIP 2 trục minh bạch: (1) Trục tích lũy trọn đời cấp chiết khấu VIP trực tiếp từ 5% đến tối đa 15% (+1% cho mỗi 1.000.000₫ tổng chi tiêu tích lũy hợp lệ, đạt trần 15% từ mốc 10.000.000₫), áp dụng trên sản phẩm nguyên giá hoặc mức giảm nền -5% (không cộng dồn chồng lên hàng Mới Mở Bán -20%, Flash Sale hay Outlet -30%..-63%); (2) Trục chi tiêu 12 tháng gần nhất xếp 6 hạng thẻ hưởng Ví ưu đãi sinh nhật & hoàn tiền: SLEEPING (0₫ trong 12 tháng), MEMBER (>0₫), SILVER (từ 1.000.000₫), GOLD (từ 5.000.000₫), PLATINUM (từ 10.000.000₫) và DIAMOND (từ 20.000.000₫). Hội viên quét mã vạch VIP động (tự làm mới mỗi 5 phút) tại quầy cửa hàng để nhận đúng quyền lợi.',
+    sourceUri: 'atelier://policies/vip-loyalty-tiers-v2',
+    metadata: {
+      keywords: [
+        'thanh vien',
+        'hang vip',
+        'loyalty',
+        'tich diem',
+        'sleeping',
+        'member',
+        'silver',
+        'gold',
+        'platinum',
+        'diamond',
+        '5%',
+        '15%',
+        'vi uu dai',
+        'quyen loi',
+        'chiet khau vip',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'rag_doc_16_styling_studio_3col_tryon_guide',
+    domain: 'privacy_tryon',
+    category: 'privacy_tryon',
+    title: 'Hướng dẫn Xưởng Phối Đồ Nam 3 Cột & Thử Đồ Trực Tuyến Bảo Mật 15 Phút',
+    content:
+      'Xưởng Phối Đồ Nam 3 Cột của TryVibe Fashion Store cho phép khách hàng phối trang phục nam trực quan: Cột trái chọn thiết kế sẵn kho theo danh mục Áo, Quần, Áo khoác và Phụ kiện nam; Cột giữa hiển thị người mẫu Studio Nam chuẩn tỷ lệ Việt với hiệu ứng quét thay đồ mượt mà; Cột phải quản lý các khe trang phục (Áo trong, Áo khoác ngoài, Quần nam, Giày & Phụ kiện) và tự động tính ưu đãi Combo Set giảm 5% từ 2 món, giảm 10% từ 3 món khi thêm vào giỏ hàng. Lưu ý các sản phẩm Giày dép, Nước hoa và Phụ kiện nhỏ chỉ hiển thị phối lớp 2D và không đẩy vào phòng xử lý thử đồ trên thân người. Khi dùng Phòng Thử Đồ AI bằng ảnh cá nhân, ảnh tải lên và ảnh kết quả tự động xóa cứng vĩnh viễn sau đúng 15 phút.',
+    sourceUri: 'atelier://guides/styling-studio-3col-tryon-15m-v2',
+    metadata: {
+      keywords: [
+        'studio phoi do',
+        'sanh phoi do',
+        '3 cot',
+        'nguoi mau nam',
+        'quet thay do',
+        'phong thu do',
+        'thu do ai',
+        '15 phut',
+        'huong dan thu do',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'rag_doc_17_warranty_defect_rma_handling',
+    domain: 'policy_rma',
+    category: 'policy_rma',
+    title: 'Chính sách Bảo hành 365 Ngày Đường May, Khóa Kéo & Đổi Mới 1–1 Khi Lỗi Nhà Sản Xuất',
+    content:
+      'TryVibe Fashion Store bảo hành miễn phí 365 ngày cho đường kim mũi chỉ, cúc bấm, khóa kéo áo quần/balo, keo đế giày dép và bề mặt khóa thắt lưng/ví da chính hãng (riêng Nước hoa EDP và Quần lót Boxer không áp dụng bảo hành 365 ngày). Trường hợp sản phẩm mới nhận có lỗi từ nhà sản xuất (rách vải, bung đường may, lỗi vòi xịt nước hoa trước khi dùng) hoặc giao nhầm mẫu/nhầm size, TryVibe hỗ trợ đổi mới 1–1 miễn phí 100% cước vận chuyển 2 chiều hoặc hoàn tiền trong 3–5 ngày làm việc khi khách hàng gửi mã đơn hàng hợp lệ kèm ảnh chụp thực tế trong thời hạn 14 ngày.',
+    sourceUri: 'atelier://policies/warranty-defect-rma-v2',
+    metadata: {
+      keywords: [
+        'bao hanh',
+        '365 ngay',
+        'duong may',
+        'khoa keo',
+        'san pham loi',
+        'hang loi',
+        'rach',
+        'giao nham',
+        '1 doi 1',
+        '14 ngay',
+        'loi nha san xuat',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'RULE_PROOF_VALIDATION',
+    domain: 'policy',
+    category: 'policy_rma',
+    title: 'Thẻ Quy Tắc Chuẩn Hóa Chứng Từ Mua Hàng & Bảo Vệ Thông Tin Cá Nhân Nhạy Cảm',
+    content:
+      'Chứng từ mua hàng hợp lệ tại TryVibe Fashion Store gồm: (1) Biên lai bán lẻ có số biên lai định dạng BL-...; (2) Hóa đơn điện tử giá trị gia tăng có ký hiệu mẫu số 1C26TTR...; hoặc (3) Ảnh chụp màn hình lịch sử chuyển khoản ngân hàng / VietQR hiển thị rõ nội dung tham chiếu đơn hàng (ORD-... hoặc mã viết liền ORD.../BL...) cùng số tiền giao dịch. Trường hợp khách hàng gửi nhầm ảnh thẻ căn cước công dân, giấy tờ tùy thân (kể cả ảnh xoay ngang hay ngược 180 độ) hoặc ảnh mờ tối, không liên quan: hệ thống bảo mật tự động làm mờ ngay vùng thông tin cá nhân nhạy cảm và số tài khoản đầu trên ảnh để bảo vệ quyền riêng tư, thông báo lịch sự để khách hàng gửi lại biên lai BL-..., hóa đơn 1C26TTR... hoặc lịch sử chuyển khoản hợp lệ, đồng thời giữ nguyên phiên trò chuyện trực tuyến cùng trợ lý TryVibe AI mà không tự động đẩy vào hàng đợi nhân viên.',
+    sourceUri: 'atelier://policies/rules/proof-validation-v1',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_PROOF_VALIDATION',
+      keywords: [
+        'chung tu mua hang',
+        'bien lai',
+        'bl-',
+        '1c26ttr',
+        'hoa don dien tu',
+        'lich su chuyen khoan',
+        'cccd',
+        'cmnd',
+        'can cuoc',
+        'lam mo thong tin ca nhan',
+        'anh mo',
+        'khong phai hoa don',
+      ],
+      version: 'v1.0.0',
+    },
+  },
+  {
+    id: 'RULE_RETURN_EXCHANGE_POLICY',
+    domain: 'policy',
+    category: 'policy_rma',
+    title: 'Thẻ Quy Tắc Thời Hạn Đổi Hàng 14 Ngày, Hàng Khuyến Mãi >=20% & Nhóm Vệ Sinh Cá Nhân',
+    content:
+      'Thời hạn đổi size và đổi hàng tại TryVibe Fashion Store là 14 ngày tính từ ngày đơn hàng giao thành công (delivered_at) áp dụng đồng nhất cho mọi khách hàng và mọi hạng thành viên (SLEEPING, MEMBER, SILVER, GOLD, PLATINUM, DIAMOND). Đơn hàng chỉ đủ điều kiện khi đã giao thành công, số ngày đổi trả còn lại từ 0 ngày trở lên, sản phẩm còn nguyên tem mác niêm phong TryVibe, chưa qua giặt ủi và không bám mùi lạ. Các sản phẩm giảm giá từ 20% trở lên (Mới Mở Bán -20%, Flash Sale, Outlet) chỉ hỗ trợ đổi size trên cùng mã sản phẩm cùng màu khi còn hàng. Nhóm sản phẩm vệ sinh cá nhân gồm Tất/vớ, Quần lót Boxer và Nước hoa EDP không áp dụng đổi trả theo nhu cầu cá nhân, chỉ đổi mới 1 đổi 1 khi có lỗi từ nhà sản xuất kèm ảnh chụp thực tế rõ vị trí lỗi.',
+    sourceUri: 'atelier://policies/rules/return-exchange-policy-v2',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_RETURN_EXCHANGE_POLICY',
+      keywords: [
+        'quy tac doi tra',
+        'han doi tra',
+        '14 ngay',
+        'member',
+        'silver',
+        'gold',
+        'platinum',
+        'diamond',
+        'qua han doi tra',
+        'con han doi tra',
+        'nguyen tem mac',
+        'chua giat la',
+        'flash sale',
+        'outlet',
+        'boxer',
+        'tat',
+        'nuoc hoa',
+        'anh san pham loi',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'RULE_ORDER_MISMATCH_TROUBLESHOOTING',
+    domain: 'policy',
+    category: 'policy_rma',
+    title: 'Thẻ Quy Tắc Đối Soát Mã Tham Chiếu Chưa Khớp & Chênh Lệch Số Tiền Thanh Toán',
+    content:
+      'Khi ảnh chứng từ chuyển khoản chưa tìm thấy đơn hàng khớp hoặc phát sinh chênh lệch số tiền so với giá trị đơn hàng trên hệ thống TryVibe Fashion Store: (1) Nếu mã tham chiếu trên nội dung chuyển khoản bị ghi thiếu ký tự, ghi nhầm hoặc thuộc tài khoản khác, trợ lý hướng dẫn khách hàng kiểm tra và nhắn trực tiếp mã đơn hàng chuẩn ORD-... hoặc số biên lai BL-... (hoặc xác thực mã OTP 6 số nếu đặt mua không đăng nhập); (2) Nếu số tiền trên biên lai chuyển khoản chênh lệch so với tổng thanh toán đơn hàng (chuyển dư hoặc chuyển thiếu do trừ mã giảm giá, phí vận chuyển hoặc gộp nhiều đơn), trợ lý thông báo minh bạch số tiền ghi nhận trên chứng từ, tổng giá trị đơn hàng và mức chênh lệch cụ thể, đồng thời hướng dẫn khách hàng xác nhận nguyên nhân để kết nối chuyên viên hỗ trợ hoàn tiền dư hoặc thanh toán bổ sung phần thiếu.',
+    sourceUri: 'atelier://policies/rules/order-mismatch-troubleshooting-v1',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_ORDER_MISMATCH_TROUBLESHOOTING',
+      keywords: [
+        'chenh lech so tien',
+        'khong khop so tien',
+        'chuyen du',
+        'chuyen thieu',
+        'sai noi dung chuyen khoan',
+        'chua tim thay don hang',
+        'doi soat thanh toan',
+        'ma tham chieu chua khop',
+      ],
+      version: 'v1.0.0',
+    },
+  },
+  {
+    id: 'RULE_HUMAN_HANDOVER_SOP',
+    domain: 'policy',
+    category: 'policy_rma',
+    title: 'Thẻ Quy Tắc Phân Định Tự Phục Vụ TryVibe AI & Kết Nối Chuyên Viên CSKH Con Người',
+    content:
+      'TryVibe Fashion Store vận hành cơ chế hỗ trợ thông minh 2 tầng: (1) Trợ lý TryVibe AI phục vụ tức thì 24/7 cho mọi câu hỏi tư vấn chất liệu, hướng dẫn giặt và bảo quản, tra cứu bảng size theo số đo thực tế, gợi ý phối đồ sẵn kho, giải đáp chính sách giao hàng/thành viên VIP/đổi trả và hướng dẫn chuẩn hóa ảnh chứng từ mà không làm gián đoạn khách hàng; (2) Hệ thống chỉ chuyển phiên vào hàng đợi chuyên viên CSKH con người trong 3 trường hợp thực chất: khách hàng chủ động yêu cầu gặp nhân viên tư vấn, đơn hàng đã xác minh hợp lệ còn hạn đổi trả và khách xác nhận gửi hồ sơ duyệt đổi trả, hoặc khiếu nại/đối soát chênh lệch cần thẩm định ngoại lệ từ 2 lượt trao đổi trở lên. Trong thời gian chờ chuyên viên nhận ca, khách hàng vẫn có thể bấm nút Quay lại hỏi TryVibe AI bất cứ lúc nào; chỉ khi chuyên viên chính thức bấm Tiếp quản phiên hỗ trợ thì trợ lý tự động mới tạm nghỉ để chuyên viên trao đổi trực tiếp 1–1.',
+    sourceUri: 'atelier://policies/rules/human-handover-sop-v1',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_HUMAN_HANDOVER_SOP',
+      keywords: [
+        'gap nhan vien',
+        'chuyen vien cskh',
+        'ket noi nhan vien',
+        'khi nao chuyen nhan vien',
+        'quay lai hoi tryvibe ai',
+        'ho tro con nguoi',
+        'tiep quan phien',
+      ],
+      version: 'v1.0.0',
+    },
+  },
+  {
+    id: 'RULE_SIZE_EXCHANGE_POLICY',
+    domain: 'policy',
+    category: 'policy_rma',
+    title: 'Thẻ Quy Tắc Đổi Size Sản Phẩm Nhanh 14 Ngày & Kiểm Tra Tồn Kho TryVibe Fashion Store',
+    content:
+      'Chính sách đổi size sản phẩm tại TryVibe Fashion Store áp dụng đồng nhất trong thời hạn 14 ngày tính từ ngày giao hàng thành công cho mọi khách hàng. Điều kiện sản phẩm đủ chuẩn đổi size: còn nguyên tem mác niêm phong TryVibe Fashion Store, chưa qua giặt ủi, chưa cắt sửa ống quần/phom áo và không có vết bẩn hay mùi hương lạ. Khi khách hàng cần đổi size áo (S–XXL), quần (28–36) hoặc giày dép (39–45) do mặc chật hoặc rộng, trợ lý kiểm tra tồn kho thực tế của cỡ lớn hơn hoặc nhỏ hơn cùng mã sản phẩm mà không yêu cầu chụp ảnh vết rách. Với hàng giảm giá từ 20% trở lên hoặc thanh lý cuối mùa (Final Sale), chỉ hỗ trợ đổi size trên cùng mã sản phẩm và cùng màu khi kho còn hàng; riêng Tất/vớ, Quần lót Boxer, Nước hoa EDP và phụ kiện Freesize không áp dụng đổi size theo nhu cầu cá nhân. Nếu cửa hàng giao nhầm size so với đơn đặt, TryVibe Fashion Store miễn phí 100% cước vận chuyển 2 chiều.',
+    sourceUri: 'atelier://policies/rules/size-exchange-policy-v2',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_SIZE_EXCHANGE_POLICY',
+      keywords: [
+        'doi size',
+        '14 ngay',
+        'mac chat',
+        'mac rong',
+        'chat vai',
+        'kich nguc',
+        'rong eo',
+        'tang size',
+        'giam size',
+        'len size',
+        'xuong size',
+        'freesize',
+        'het size',
+        'doi mau khac',
+        'phi ship 2 chieu',
+        'giao nham size',
+        'final sale',
+        'boxer',
+        'tat',
+        'nuoc hoa',
+        'nguyen tem mac',
+        'chua giat la',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'RULE_SIZE_OUTLIER_TALL_SLIM_CURVY',
+    domain: 'policy',
+    category: 'sizing',
+    title: 'Thẻ Quy Tắc Tư Vấn Size Nam Ngoại Lệ: Dáng Cao Thanh Mảnh & Dáng Đậm Vòng Bụng',
+    content:
+      'Quy chuẩn tư vấn kích cỡ cho vóc dáng nam ngoại lệ tại TryVibe Fashion Store: (1) Nam dáng cao thanh mảnh (ví dụ chiều cao từ 180cm–190cm nhưng cân nặng chỉ 52–64kg, chênh lệch bậc chiều cao và cân nặng từ 2 bậc trở lên): tuyệt đối không chọn máy móc Size S hay Size M chỉ theo cân nặng vì tay áo sơ mi, chiều dài thân áo khoác/blazer, ống quần và cầu vai sẽ bị ngắn cộc hoặc kích vai. Nguyên tắc bắt buộc là ưu tiên bậc chiều cao, độ dài tay áo và rộng vai: chọn Size L hoặc Size XL (đặc biệt các thiết kế phom rộng F4 RELAXED hoặc F5 Boxy/oversized), giải thích rõ phần thân áo và vòng eo có độ rộng thoải mái tự nhiên khi khoác mở cúc hoặc sơ vin, đồng thời khuyến nghị dùng Phòng Thử Đồ AI để xem trước tỷ lệ lên dáng thực tế. (2) Nam dáng thấp đậm hoặc vòng ngực, vòng bụng lớn hơn bậc chiều cao từ 2 bậc trở lên: ưu tiên kích cỡ đủ thoải mái cho vòng ngực và vòng bụng (Size XL/XXL hoặc lưng quần 33–36) để không căng cúc, lưu ý lên lai nhẹ ống quần khi cần và xem trước qua Phòng Thử Đồ AI.',
+    sourceUri: 'atelier://policies/rules/size-outlier-tall-slim-curvy-v2',
+    metadata: {
+      ruleCard: true,
+      ruleId: 'RULE_SIZE_OUTLIER_TALL_SLIM_CURVY',
+      keywords: [
+        'size ngoai le',
+        'dang cao gay',
+        'cao thanh manh',
+        '1m90',
+        '190cm',
+        '185cm',
+        '180cm',
+        '52kg',
+        'ngan tay',
+        'coc tay',
+        'dai tay',
+        'rong vai',
+        'relaxed',
+        'oversized',
+        'dang thap day dan',
+        'vong nguc',
+        'vong eo',
+        'len lai',
+        'thu do ai',
+        'tu van size',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'GUIDE_FABRIC_FIT_CHARACTERISTICS',
+    domain: 'catalog',
+    category: 'fabric_care',
+    title: 'Cẩm Nang 5 Phom Nam (F1–F5 · RELAXED · REGULAR · TAILORED) & Chất Liệu TryVibe Fashion Store',
+    content:
+      'Hệ thống 5 phom dáng nam và chất liệu tại TryVibe Fashion Store giúp khách hàng chọn chuẩn cảm giác mặc: (1) Phom F1 Athletic ôm sát cơ thể cho vận động thể thao; F2 Slim / TAILORED ôm gọn tôn cầu vai và thân trên; F3 REGULAR đứng dáng chuẩn mực mặc đi làm và đi học mỗi ngày; F4 Loose / RELAXED dáng suông rộng thoải mái, thân thiện với người dáng cao thanh mảnh cần chiều dài tay và thân áo; F5 Boxy/Baggy vai trễ ống rộng hiện đại. (2) Chất liệu Linen hữu cơ và Oxford dệt thoi đứng phom, ít co giãn nên chừa độ cử động 2–4cm tại ngực và vai; Cotton Coolmax và Pique Bông Ai Cập thoáng khí, đàn hồi tự nhiên; Denim co giãn nhẹ và Ripstop bền bỉ giữ phom ống quần suốt ngày dài.',
+    sourceUri: 'atelier://guides/fabric-fit-characteristics-v2',
+    metadata: {
+      guideCard: true,
+      guideId: 'GUIDE_FABRIC_FIT_CHARACTERISTICS',
+      keywords: [
+        'f1',
+        'f2',
+        'f3',
+        'f4',
+        'f5',
+        'relaxed',
+        'dang suong',
+        'regular',
+        'tailored',
+        'boxy',
+        'baggy',
+        'phom dang',
+        'linen',
+        'coolmax',
+        'oxford',
+        'pique',
+        'denim',
+        'ripstop',
+        'cotton',
+        'chat lieu',
+        'do cu dong',
+      ],
+      version: 'v2.0.0',
+    },
+  },
+  {
+    id: 'GUIDE_OCCASION_STYLING_RULES',
+    domain: 'catalog',
+    category: 'storefront_service',
+    title: 'Cẩm Nang Phối Đồ Nam Theo Dịp Mặc & Ngân Sách Gọn Gàng Tại TryVibe Fashion Store',
+    content:
+      'Nguyên tắc tư vấn phối đồ nam tinh gọn tại TryVibe Fashion Store tập trung chọn lọc 2–3 gợi ý sát nhất với dịp mặc, phom dáng F1–F5 và ngân sách khách nêu. (1) Công sở thanh lịch (The CEO): ưu tiên Áo Sơ Mi Oxford hoặc Áo Blazer Linen kết hợp Quần Tây Nam Xếp Ly cùng Giày Loafer da bò và Thắt lưng khóa kim tông đen/nâu lịch lãm. (2) Tiệc tối và hẹn hò ấn tượng (Seventy Seven): ưu tiên Áo Polo Dệt Kim Bông Ai Cập hoặc Sơ Mi Cuban Linen phối Quần Chinos/Jeans tối màu kèm Nước hoa Nam EDP No.01–No.10 lưu hương sâu. (3) Dạo phố cuối tuần & du lịch (Non Branded / The Weekend): ưu tiên Áo Thun Coolmax phom RELAXED phối Quần Short hoặc Cargo Ripstop, Dép EVA siêu nhẹ và Balo chống thấm; phối trọn bộ tại Xưởng Phối Đồ Nam nhận ưu đãi Combo Set giảm 5% từ 2 món và 10% từ 3 món.',
+    sourceUri: 'atelier://guides/occasion-styling-rules-v2',
+    metadata: {
+      guideCard: true,
+      guideId: 'GUIDE_OCCASION_STYLING_RULES',
+      keywords: [
+        'phoi do',
+        'dip mac',
+        'cong so thanh lich',
+        'di lam',
+        'tiec toi',
+        'hen ho',
+        'dao pho cuoi tuan',
+        'ngan sach',
+        'combo set',
+        'goi y trang phuc',
+        'blazer',
+        'ao polo',
+        'nuoc hoa',
+      ],
+      version: 'v2.0.0',
     },
   },
 ];
@@ -1042,6 +1604,10 @@ export class PgVectorRagStore {
       options.embeddingClient ??
       new OllamaEmbeddingClient({ dimension: EMBEDDING_DIM });
     this.autoSeed = options.autoSeed === true;
+    if (options.dbClient) {
+      this.db = options.dbClient;
+      this._ftsIndexActive = options.ftsIndexActive === true;
+    }
   }
 
   public get hnswIndexActive(): boolean {
@@ -1159,11 +1725,32 @@ export class PgVectorRagStore {
       connectTimeoutMs: this.connectTimeoutMs,
       forcePglite: this.forcePglite,
     });
-    await this.ensureSchema(client);
-    this.db = client;
-    if (this.autoSeed) {
-      // Seed built-in fixture docs only when explicitly opted in (e.g. unit tests / AI evals)
-      await this.seedDocuments(ATELIER_RAG_KNOWLEDGE_DOCS, { overwrite: false });
+    try {
+      try {
+        await this.ensureSchema(client);
+      } catch (schemaErr) {
+        const msg =
+          schemaErr instanceof Error ? schemaErr.message : String(schemaErr);
+        const isRecoverableIndexOrRelCorruption =
+          /could not open file\s+"?(?:base|global|pg_tblspc)\/|relfilenode|invalid page|index/i.test(
+            msg,
+          );
+        if (!isRecoverableIndexOrRelCorruption) {
+          throw schemaErr;
+        }
+        await client.exec('REINDEX TABLE rag_documents;');
+        await this.ensureSchema(client);
+      }
+      this.db = client;
+      if (this.autoSeed) {
+        // Seed built-in fixture docs only when explicitly opted in (e.g. unit tests / AI evals)
+        await this.seedDocuments(ATELIER_RAG_KNOWLEDGE_DOCS, { overwrite: false });
+      }
+    } catch (initErr) {
+      this.db = null;
+      this.initPromise = null;
+      await client.close().catch(() => undefined);
+      throw initErr;
     }
   }
 
@@ -1759,54 +2346,17 @@ export class PgVectorRagStore {
       }));
   }
 
-  public async searchKeyword(
-    query: string,
-    options: RagSearchOptions = {},
-  ): Promise<RagDocumentHit[]> {
-    const db = await this.ensureInitialized();
-    const topK = options.topK ?? 5;
-    const foldedQuery = foldVietnamese(query);
-    if (!foldedQuery) {
-      return [];
-    }
-
-    const queryTokens = foldedQuery.split(' ').filter((t) => t.length >= 2);
-    const queryBigrams: string[] = [];
-    for (let i = 0; i + 1 < queryTokens.length; i += 1) {
-      queryBigrams.push(`${queryTokens[i]} ${queryTokens[i + 1]}`);
-    }
-
-    const conditions = ['is_active = TRUE'];
-    const params: unknown[] = [];
-    const domainFilter =
-      typeof options.filters?.domain === 'string'
-        ? options.filters.domain.trim()
-        : '';
-    if (domainFilter && domainFilter !== 'all') {
-      params.push(domainFilter);
-      conditions.push(`domain = $${params.length}`);
-    }
-    const categoryFilter =
-      typeof options.filters?.category === 'string'
-        ? options.filters.category.trim()
-        : '';
-    if (categoryFilter && categoryFilter !== 'all') {
-      params.push(categoryFilter);
-      conditions.push(`category = $${params.length}`);
-    }
-
-    const res = await db.query<RagDocumentRow>(
-      `SELECT
-         id, parent_doc_id, chunk_index, domain, category, title, content,
-         source_uri, version, embedding_model, metadata_jsonb
-       FROM rag_documents
-       WHERE ${conditions.join(' AND ')}`,
-      params,
-    );
-
+  private scoreKeywordCandidateRows(
+    rows: readonly RagDocumentRow[],
+    foldedQuery: string,
+    queryTokens: readonly string[],
+    queryBigrams: readonly string[],
+    topK: number,
+    usedPostgresFts: boolean,
+  ): RagDocumentHit[] {
     const scored: RagDocumentHit[] = [];
 
-    for (const row of res.rows) {
+    for (const row of rows) {
       const meta = parseMetadataJson(row.metadata_jsonb);
       const keywords = Array.isArray(meta.keywords)
         ? meta.keywords.map((k) => foldVietnamese(String(k)))
@@ -1815,29 +2365,33 @@ export class PgVectorRagStore {
       const foldedContent = foldVietnamese(row.content);
       const haystack = `${foldedTitle} ${foldedContent} ${keywords.join(' ')}`;
 
-      let score = 0;
+      let lexicalScore = 0;
       for (const kw of keywords) {
         if (kw && foldedQuery.includes(kw)) {
-          score += 3.0;
+          lexicalScore += 3.0;
         }
       }
       for (const bg of queryBigrams) {
-        if (foldedTitle.includes(bg)) score += 2.4;
-        else if (foldedContent.includes(bg)) score += 1.5;
+        if (foldedTitle.includes(bg)) lexicalScore += 2.4;
+        else if (foldedContent.includes(bg)) lexicalScore += 1.5;
       }
       for (const tok of queryTokens) {
-        if (foldedTitle.includes(tok)) score += 1.1;
-        else if (haystack.includes(tok)) score += 0.5;
+        if (foldedTitle.includes(tok)) lexicalScore += 1.1;
+        else if (haystack.includes(tok)) lexicalScore += 0.5;
       }
 
-      if (score > 0.45) {
+      const ftsRank = usedPostgresFts ? Math.max(0, Number(row.fts_rank ?? 0)) : 0;
+      const blendedScore = usedPostgresFts ? lexicalScore + ftsRank * 10 : lexicalScore;
+
+      if (blendedScore > 0.45 || (usedPostgresFts && ftsRank > 0)) {
         scored.push({
           sourceId: row.id,
           title: row.title,
           snippet: row.content,
-          score: Number(score.toFixed(4)),
+          score: Number(blendedScore.toFixed(4)),
           metadata: {
-            provider: 'rag-lexical-keyword',
+            provider: usedPostgresFts ? 'pg-fts-ts-rank-cd' : 'rag-lexical-keyword',
+            ...(usedPostgresFts ? { ftsRank: Number(ftsRank.toFixed(6)) } : {}),
             domain: row.domain,
             category: row.category || row.domain || 'general',
             sourceUri: row.source_uri,
@@ -1850,6 +2404,100 @@ export class PgVectorRagStore {
     }
 
     return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+  }
+
+  public async searchKeyword(
+    query: string,
+    options: RagSearchOptions = {},
+  ): Promise<RagDocumentHit[]> {
+    const db = await this.ensureInitialized();
+    const topK = Math.max(1, Math.floor(options.topK ?? 5));
+    const trimmedQuery = query.trim();
+    const foldedQuery = foldVietnamese(trimmedQuery);
+    if (!foldedQuery) {
+      return [];
+    }
+
+    const queryTokens = foldedQuery.split(' ').filter((t) => t.length >= 2);
+    const queryBigrams: string[] = [];
+    for (let i = 0; i + 1 < queryTokens.length; i += 1) {
+      queryBigrams.push(`${queryTokens[i]} ${queryTokens[i + 1]}`);
+    }
+
+    const domainFilter =
+      typeof options.filters?.domain === 'string'
+        ? options.filters.domain.trim()
+        : '';
+    const categoryFilter =
+      typeof options.filters?.category === 'string'
+        ? options.filters.category.trim()
+        : '';
+    const excludeInternalSop = options.filters?.excludeInternalSop === true;
+
+    // 1. PostgreSQL 16 GIN-indexed `ts_rank_cd` + `plainto_tsquery('simple', $1)` fast path
+    //    blended with Vietnamese-folded lexical/bigram/metadata-keyword signals.
+    //    Falls back seamlessly when running on PGlite, when FTS returns 0 rows (e.g. unaccented query),
+    //    or if the FTS query fails.
+    if (db.mode === 'postgres' && this._ftsIndexActive) {
+      try {
+        const ftsSpec = buildPostgresFtsKeywordQuery(trimmedQuery, {
+          topK,
+          domainFilter,
+          categoryFilter,
+          excludeInternalSop,
+        });
+        const ftsRes = await db.query<RagDocumentRow>(ftsSpec.sql, ftsSpec.params);
+        if (ftsRes.rows.length > 0) {
+          const ftsScored = this.scoreKeywordCandidateRows(
+            ftsRes.rows,
+            foldedQuery,
+            queryTokens,
+            queryBigrams,
+            topK,
+            true,
+          );
+          if (ftsScored.length > 0) {
+            return ftsScored;
+          }
+        }
+      } catch {
+        // Graceful fallback to Vietnamese-folded in-process lexical scorer below
+      }
+    }
+
+    // 2. Fallback / PGlite path: Vietnamese-folded in-process lexical/bigram/keyword scorer
+    const conditions = ['is_active = TRUE'];
+    const params: unknown[] = [];
+    if (domainFilter && domainFilter !== 'all') {
+      params.push(domainFilter);
+      conditions.push(`domain = $${params.length}`);
+    }
+    if (categoryFilter && categoryFilter !== 'all') {
+      params.push(categoryFilter);
+      conditions.push(`category = $${params.length}`);
+    }
+    if (excludeInternalSop) {
+      conditions.push(`domain <> 'operations_sop'`);
+      conditions.push(`category <> 'operations_sop'`);
+    }
+
+    const res = await db.query<RagDocumentRow>(
+      `SELECT
+         id, parent_doc_id, chunk_index, domain, category, title, content,
+         source_uri, version, embedding_model, metadata_jsonb
+       FROM rag_documents
+       WHERE ${conditions.join(' AND ')}`,
+      params,
+    );
+
+    return this.scoreKeywordCandidateRows(
+      res.rows,
+      foldedQuery,
+      queryTokens,
+      queryBigrams,
+      topK,
+      false,
+    );
   }
 
   public asSemanticProvider(): VectorSearchProvider {

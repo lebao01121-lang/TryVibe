@@ -10,6 +10,8 @@ node_modules/
 dist/
 build/
 .next/
+.next-dev/
+.next-check/
 out/
 .turbo/
 *.tsbuildinfo
@@ -22,6 +24,9 @@ out/
 !**/.env.example
 .secrets/
 **/.secrets/
+infra/secrets/*
+!infra/secrets/.gitkeep
+!infra/secrets/README.md
 kaggle.json
 **/kaggle.json
 *credentials*.json
@@ -59,7 +64,8 @@ services/ai-tryon/.tmp_vton/
 *.sql.gz
 *.bak
 
-# Large AI Model Weights & Training Archives (>100MB GitHub limit protection)
+# Large AI Model Weights, Demo Videos & Training Archives (>100MB GitHub limit protection)
+*.mp4
 *.safetensors
 *.ckpt
 *.pt
@@ -102,3 +108,14 @@ Thumbs.db
 # Office temp files
 ~$*
 ~WR*.tmp
+
+# Mobile Capacitor native build outputs (keep android/ios source templates clean, never commit APKs/keystores)
+*.apk
+*.aab
+*.ipa
+apps/mobile-capacitor/android/.gradle/
+apps/mobile-capacitor/android/build/
+apps/mobile-capacitor/android/app/build/
+apps/mobile-capacitor/android/local.properties
+apps/mobile-capacitor/ios/App/Pods/
+apps/mobile-capacitor/ios/DerivedData/

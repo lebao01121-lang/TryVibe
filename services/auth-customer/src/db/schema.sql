@@ -15,8 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     CHECK (status IN ('ACTIVE', 'LOCKED', 'PENDING')),
   mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   permission_version INTEGER NOT NULL DEFAULT 1,
-  loyalty_tier VARCHAR(24) NOT NULL DEFAULT 'BRONZE'
-    CHECK (loyalty_tier IN ('BRONZE', 'SILVER', 'GOLD', 'DIAMOND')),
+  loyalty_tier VARCHAR(24) NOT NULL DEFAULT 'MEMBER'
+    CHECK (loyalty_tier IN ('SLEEPING', 'MEMBER', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND')),
   cod_trust_score INTEGER NOT NULL DEFAULT 100,
   supplier_id UUID,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -143,6 +143,9 @@ CREATE TABLE IF NOT EXISTS customer_body_profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE customer_body_profiles ADD COLUMN IF NOT EXISTS chest_cm DOUBLE PRECISION;
+ALTER TABLE customer_body_profiles ADD COLUMN IF NOT EXISTS foot_length_cm DOUBLE PRECISION;
+
 CREATE TABLE IF NOT EXISTS tryon_quotas (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   daily_limit INTEGER NOT NULL DEFAULT 5,
@@ -173,6 +176,38 @@ ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS metadata_jsonb JSONB NOT NULL DE
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_actor_action
   ON audit_logs (created_at DESC, actor_type, action);
 
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS chain_seq BIGINT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash VARCHAR(64);
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS entry_hash VARCHAR(64);
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS hash_version SMALLINT NOT NULL DEFAULT 1;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_chain_seq
+  ON audit_logs (chain_seq)
+  WHERE chain_seq IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS audit_log_chain_head (
+  id SMALLINT PRIMARY KEY CHECK (id = 1),
+  last_seq BIGINT NOT NULL DEFAULT 0,
+  last_hash VARCHAR(64) NOT NULL
+);
+
+INSERT INTO audit_log_chain_head (id, last_seq, last_hash)
+VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000')
+ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION prevent_audit_logs_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_logs is strictly append-only (UPDATE/DELETE forbidden)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_audit_logs_append_only ON audit_logs;
+CREATE TRIGGER trg_audit_logs_append_only
+  BEFORE UPDATE OR DELETE ON audit_logs
+  FOR EACH ROW
+  EXECUTE FUNCTION prevent_audit_logs_mutation();
+
 -- ==============================================================================
 -- Stage 8 (P1): Loyalty Wallet, Point Ledger, RFM Segmentation & Server Wishlist
 -- ==============================================================================
@@ -184,13 +219,40 @@ CREATE TABLE IF NOT EXISTS loyalty_wallets (
   lifetime_earned_points INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_earned_points >= 0),
   lifetime_spent_points INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_spent_points >= 0),
   lifetime_spend_vnd BIGINT NOT NULL DEFAULT 0 CHECK (lifetime_spend_vnd >= 0),
-  current_tier VARCHAR(24) NOT NULL DEFAULT 'BRONZE'
-    CHECK (current_tier IN ('BRONZE', 'SILVER', 'GOLD', 'DIAMOND')),
+  rolling_12m_spend_vnd BIGINT NOT NULL DEFAULT 0 CHECK (rolling_12m_spend_vnd >= 0),
+  vip_discount_pct INTEGER NOT NULL DEFAULT 5 CHECK (vip_discount_pct BETWEEN 5 AND 15),
+  current_tier VARCHAR(24) NOT NULL DEFAULT 'MEMBER'
+    CHECK (current_tier IN ('SLEEPING', 'MEMBER', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND')),
   tier_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   birthday_voucher_year INTEGER NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE loyalty_wallets ADD COLUMN IF NOT EXISTS rolling_12m_spend_vnd BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE loyalty_wallets ADD COLUMN IF NOT EXISTS vip_discount_pct INTEGER NOT NULL DEFAULT 5;
+ALTER TABLE users ALTER COLUMN loyalty_tier SET DEFAULT 'MEMBER';
+ALTER TABLE loyalty_wallets ALTER COLUMN current_tier SET DEFAULT 'MEMBER';
+
+DO $$
+BEGIN
+  ALTER TABLE users DROP CONSTRAINT IF EXISTS users_loyalty_tier_check;
+  UPDATE users SET loyalty_tier = 'MEMBER' WHERE loyalty_tier = 'BRONZE';
+  ALTER TABLE users ADD CONSTRAINT users_loyalty_tier_check
+    CHECK (loyalty_tier IN ('SLEEPING', 'MEMBER', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'));
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+  ALTER TABLE loyalty_wallets DROP CONSTRAINT IF EXISTS loyalty_wallets_current_tier_check;
+  UPDATE loyalty_wallets SET current_tier = 'MEMBER' WHERE current_tier = 'BRONZE';
+  ALTER TABLE loyalty_wallets ADD CONSTRAINT loyalty_wallets_current_tier_check
+    CHECK (current_tier IN ('SLEEPING', 'MEMBER', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'));
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE TABLE IF NOT EXISTS loyalty_point_ledger (
   id UUID PRIMARY KEY,
@@ -271,3 +333,36 @@ CREATE TABLE IF NOT EXISTS customer_wishlists (
 
 CREATE INDEX IF NOT EXISTS idx_customer_wishlists_user_created
   ON customer_wishlists (user_id, created_at DESC);
+
+-- ==============================================================================
+-- No-Code Agency Account & Integration Hub (AES-256-GCM Vault & Staff Handover)
+-- ==============================================================================
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ NULL;
+
+CREATE TABLE IF NOT EXISTS agency_system_settings (
+  setting_group VARCHAR(64) PRIMARY KEY,
+  encrypted_payload TEXT NOT NULL,
+  payload_iv VARCHAR(64) NOT NULL,
+  payload_auth_tag VARCHAR(64) NOT NULL,
+  key_salt VARCHAR(64) NOT NULL,
+  key_version SMALLINT NOT NULL DEFAULT 1,
+  public_summary_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb,
+  last_verified_at TIMESTAMPTZ NULL,
+  last_verify_ok BOOLEAN NULL,
+  updated_by_user_id UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+  updated_by_email VARCHAR(255) NULL,
+  version_seq BIGINT NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE OR REPLACE VIEW agency_runtime_configs AS
+SELECT * FROM agency_system_settings;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'svc_auth') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON agency_runtime_configs TO svc_auth;
+  END IF;
+END $$;

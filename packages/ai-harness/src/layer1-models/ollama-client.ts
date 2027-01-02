@@ -1,20 +1,48 @@
 import { existsSync } from 'node:fs';
 import os from 'node:os';
+import { foldVietnamese } from '@atelier/contracts';
 import {
   CircuitBreaker,
   CircuitBreakerOpenError,
   type CircuitState,
 } from './circuit-breaker';
+import {
+  OllamaPriorityQueue,
+  OllamaQueueOverloadedError,
+  OllamaRequestPriority,
+  type OllamaPriorityQueueStats,
+  type OllamaQueueLease,
+} from './ollama-priority-queue';
 
 export const DEFAULT_OLLAMA_BASE_URL_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_BASE_URL_DOCKER = 'http://host.docker.internal:11434';
 export const DEFAULT_OLLAMA_MAIN_MODEL = 'qwen3.5:4b';
-export const DEFAULT_OLLAMA_FAST_MODEL = 'qwen3.5:4b';
+export const DEFAULT_OLLAMA_FAST_MODEL = 'qwen3:4b-instruct-2507-q4_K_M';
+/**
+ * Thinking-only Ollama tags (e.g. `qwen3:4b` = Qwen3-4B-2507 THINKING) leak untagged English
+ * reasoning even with `think: false`, so they are skipped for customer chat.
+ */
+export const THINKING_ONLY_CHAT_MODEL_DENYLIST: readonly string[] = [
+  'qwen3:4b',
+  'qwen3:4b-thinking-2507',
+];
+/** Legacy lightweight fallback chat model kept for low-RAM machines. */
+export const LEGACY_OLLAMA_LIGHT_MODEL = 'qwen2.5:3b';
 export const DEFAULT_OLLAMA_EMBED_MODEL = 'nomic-embed-text';
 export const DEFAULT_OLLAMA_EMBED_DIM = 768;
-export const DEFAULT_OLLAMA_NUM_CTX = 8192;
+export const DEFAULT_OLLAMA_NUM_CTX = 4096;
 export const DEFAULT_OLLAMA_KEEP_ALIVE = '30m';
 export const DEFAULT_OLLAMA_TIMEOUT_MS = 30_000;
+/** Embeddings run 100% on CPU by default (0 MB GPU VRAM) so the chat model keeps the whole GPU. */
+export const DEFAULT_OLLAMA_EMBED_NUM_GPU = 0;
+/** Default max generated tokens for customer chat replies (short, direct answers). */
+export const DEFAULT_OLLAMA_CHAT_NUM_PREDICT = 320;
+/** TTL for cached `/api/tags` health snapshots used by `checkHealth()` (non-forced). */
+export const OLLAMA_HEALTH_CACHE_TTL_MS = 45_000;
+export const OLLAMA_WARMUP_TIMEOUT_MS = 25_000;
+const CATVTON_PROBE_TIMEOUT_MS = 1_000;
+export const OLLAMA_EMBED_CACHE_MAX_ENTRIES = 500;
+export const OLLAMA_EMBED_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export interface OllamaToolFunctionSchema {
   name: string;
@@ -53,6 +81,12 @@ export interface OllamaClientOptions {
   timeoutMs?: number;
   circuitBreaker?: CircuitBreaker;
   offlineMode?: boolean;
+  /** Optional shared or custom priority queue bulkhead for live `/api/chat` requests. */
+  priorityQueue?: OllamaPriorityQueue;
+  /** Enables the priority queue bulkhead around live `/api/chat` calls (defaults to `true`). */
+  enablePriorityQueue?: boolean;
+  /** ai-tryon origin asked before every model load (defaults to `AI_TRYON_SERVICE_URL`). */
+  aiTryonServiceUrl?: string;
 }
 
 export interface OllamaChatRequest {
@@ -69,10 +103,26 @@ export interface OllamaChatRequest {
   temperature?: number;
   topP?: number;
   numCtx?: number;
+  /** Max tokens to generate (`options.num_predict`). */
+  numPredict?: number;
+  /** Number of layers offloaded to GPU (`options.num_gpu`); `0` forces CPU-only. */
+  numGpu?: number;
   keepAlive?: string | number;
   timeoutMs?: number;
+  /** Priority tier in `OllamaPriorityQueue` (defaults to `OllamaRequestPriority.P0_REALTIME_CHAT`). */
+  priority?: OllamaRequestPriority;
+  /** Optional maximum time in ms to wait in `OllamaPriorityQueue` before rejecting/falling back. */
+  queueMaxWaitMs?: number;
+  /** Optional `AbortSignal` to cancel waiting in the priority queue or abort the live HTTP request. */
+  signal?: AbortSignal;
   allowFallback?: boolean;
   fallbackText?: string;
+}
+
+export interface OllamaWarmUpResult {
+  warmed: boolean;
+  model: string;
+  latencyMs: number;
 }
 
 export interface OllamaChatResponse {
@@ -123,6 +173,15 @@ export interface OllamaEmbeddingOptions {
   keepAlive?: string;
   timeoutMs?: number;
   offlineMode?: boolean;
+  /**
+   * GPU layers for the embedding model (`options.num_gpu`). Defaults to `OLLAMA_EMBED_NUM_GPU`
+   * env, falling back to `0` (CPU-only, 0 MB VRAM).
+   */
+  numGpu?: number;
+  /** Max in-memory LRU cache entries (default 500, `0` disables caching). */
+  cacheMaxEntries?: number;
+  /** LRU cache TTL in milliseconds (default 10 minutes). */
+  cacheTtlMs?: number;
 }
 
 export interface OllamaEmbeddingResult {
@@ -212,6 +271,37 @@ function hasInstalledModel(
   return installedModels.some((m) => modelMatchesName(m, target));
 }
 
+function findInstalledModel(
+  installedModels: readonly string[],
+  target: string,
+): string | undefined {
+  const normTarget = target.trim().toLowerCase();
+  const exact = installedModels.find((m) => {
+    const norm = m.trim().toLowerCase();
+    return norm === normTarget || norm === `${normTarget}:latest`;
+  });
+  if (exact) {
+    return exact.trim();
+  }
+  const prefixed = installedModels.find((m) => modelMatchesName(m, target));
+  return prefixed?.trim();
+}
+
+/**
+ * Returns `true` for Ollama tags that are thinking-only (always emit untagged reasoning even with
+ * `think: false`) and must never be used as the customer chat model. Exact name / `:latest` match.
+ */
+export function isThinkingOnlyChatModel(model: string): boolean {
+  const norm = (model ?? '').trim().toLowerCase();
+  if (!norm) {
+    return false;
+  }
+  return THINKING_ONLY_CHAT_MODEL_DENYLIST.some((denied) => {
+    const d = denied.toLowerCase();
+    return norm === d || norm === `${d}:latest`;
+  });
+}
+
 export function resolveDefaultMainModel(
   installedModels?: readonly string[],
   explicitModel?: string,
@@ -253,7 +343,63 @@ export function resolveDefaultMainModel(
     return configured;
   }
 
-  return isConstrainedRam ? DEFAULT_OLLAMA_FAST_MODEL : DEFAULT_OLLAMA_MAIN_MODEL;
+  // Without an installed-model snapshot, never guess a model that may not be pulled:
+  // keep the canonical Local AI 0đ main model.
+  return DEFAULT_OLLAMA_MAIN_MODEL;
+}
+
+/**
+ * Resolves the low-latency chat model for customer-facing replies.
+ * Priority: configured fast model (if installed AND not thinking-only)
+ * -> `qwen3:4b-instruct-2507-q4_K_M` -> `qwen2.5:3b` -> `qwen3.5:4b` (main)
+ * -> first installed non-thinking model -> `configuredFastModel || DEFAULT_OLLAMA_FAST_MODEL`.
+ * Returns the exact installed tag name when matched so Ollama never receives a missing tag.
+ */
+export function resolveFastChatModel(
+  installedModels?: readonly string[],
+  configuredFastModel?: string,
+): string {
+  const rawConfigured = (configuredFastModel ?? '').trim();
+  const configured =
+    rawConfigured && !isThinkingOnlyChatModel(rawConfigured) ? rawConfigured : '';
+  if (installedModels && installedModels.length > 0) {
+    const usable = installedModels.filter((m) => !isThinkingOnlyChatModel(m));
+    for (const candidate of [
+      configured,
+      DEFAULT_OLLAMA_FAST_MODEL,
+      LEGACY_OLLAMA_LIGHT_MODEL,
+      DEFAULT_OLLAMA_MAIN_MODEL,
+    ]) {
+      if (!candidate) {
+        continue;
+      }
+      const found = findInstalledModel(usable, candidate);
+      if (found) {
+        return found;
+      }
+    }
+    const firstChatCapable = usable.find((m) => !/embed/i.test(m));
+    return firstChatCapable ?? installedModels[0];
+  }
+  return configured || DEFAULT_OLLAMA_FAST_MODEL;
+}
+
+function buildOllamaChatOptions(
+  request: OllamaChatRequest,
+  defaultNumCtx: number,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    temperature: request.temperature ?? 0.1,
+    top_p: request.topP ?? 0.9,
+    num_ctx: request.numCtx ?? defaultNumCtx,
+  };
+  if (typeof request.numPredict === 'number' && Number.isFinite(request.numPredict)) {
+    options.num_predict = Math.trunc(request.numPredict);
+  }
+  if (typeof request.numGpu === 'number' && Number.isFinite(request.numGpu)) {
+    options.num_gpu = Math.trunc(request.numGpu);
+  }
+  return options;
 }
 
 function normalizeToolCallEntry(raw: unknown): OllamaToolCall | null {
@@ -335,12 +481,42 @@ export function stripThinkingBlocks(content: string): string {
   if (!content || typeof content !== 'string') {
     return '';
   }
-  return content
+  const withoutTags = content
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/^[\s\S]*?<\/think>/i, '')
     .replace(/<\/?think>/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  return stripUntaggedReasoningPreamble(withoutTags);
+}
+
+const UNTAGGED_REASONING_OPENER = /^(?:Okay|Ok,|Alright|Let me|Let's|First,|Hmm)/i;
+const VIETNAMESE_DIACRITIC_REGEX =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+
+/**
+ * Removes an untagged English reasoning preamble (e.g. "Okay, let me figure out...") that
+ * thinking-only local models emit without `<think>` tags, but ONLY when it is followed by a
+ * Vietnamese (diacritic) paragraph. Content without a Vietnamese answer is returned unchanged.
+ */
+export function stripUntaggedReasoningPreamble(content: string): string {
+  if (!content || typeof content !== 'string') {
+    return '';
+  }
+  const trimmed = content.trimStart();
+  if (!UNTAGGED_REASONING_OPENER.test(trimmed)) {
+    return content;
+  }
+  const paragraphs = trimmed.split(/\n[ \t]*\n/);
+  if (paragraphs.length < 2) {
+    return content;
+  }
+  const firstVietnameseIdx = paragraphs.findIndex((p) => VIETNAMESE_DIACRITIC_REGEX.test(p));
+  if (firstVietnameseIdx <= 0) {
+    // Either no Vietnamese answer at all, or the opener paragraph itself is Vietnamese.
+    return content;
+  }
+  return paragraphs.slice(firstVietnameseIdx).join('\n\n').trim();
 }
 
 /**
@@ -411,7 +587,9 @@ export class OllamaModelClient {
   private readonly keepAlive: string | number;
   private readonly timeoutMs: number;
   private readonly circuitBreaker: CircuitBreaker;
+  private readonly priorityQueue: OllamaPriorityQueue | null;
   private readonly offlineMode: boolean;
+  private readonly aiTryonServiceUrl: string;
 
   private cachedInstalledModels: string[] | null = null;
   private modelsCachedAt = 0;
@@ -450,6 +628,35 @@ export class OllamaModelClient {
         failureThreshold: 3,
         cooldownMs: 30_000,
       });
+    this.priorityQueue =
+      options.enablePriorityQueue === false
+        ? null
+        : (options.priorityQueue ?? new OllamaPriorityQueue());
+    this.aiTryonServiceUrl = (
+      options.aiTryonServiceUrl ?? process.env.AI_TRYON_SERVICE_URL ?? ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+  }
+
+  /**
+   * CatVTON (~5 GB) and the chat model (~4 GB) do not fit in 16 GB unified memory together,
+   * and `num_gpu: 0` uses the same RAM on a Mac, so the model must not load during a render.
+   */
+  private async assertCatVtonIdle(): Promise<void> {
+    if (!this.aiTryonServiceUrl) return;
+    let busy = false;
+    try {
+      const res = await fetch(`${this.aiTryonServiceUrl}/health`, {
+        signal: AbortSignal.timeout(CATVTON_PROBE_TIMEOUT_MS),
+      });
+      const body = (await res.json()) as { activeGpuJobs?: number };
+      busy = (body.activeGpuJobs ?? 0) > 0;
+    } catch (error) {
+      // Refused = service down, so nothing renders. A timeout = alive but overloaded: assume busy.
+      busy = error instanceof Error && error.name === 'TimeoutError';
+    }
+    if (busy) throw new Error('CATVTON_GPU_BUSY');
   }
 
   public getBaseUrl(): string {
@@ -462,6 +669,30 @@ export class OllamaModelClient {
 
   public getFastModel(): string {
     return this.fastModel;
+  }
+
+  /**
+   * Low-latency customer chat model resolved against the cached installed-model list
+   * (`qwen3:4b-instruct-2507-q4_K_M` -> `qwen2.5:3b` -> `qwen3.5:4b` -> first installed).
+   */
+  public getChatModel(): string {
+    return resolveFastChatModel(this.cachedInstalledModels ?? undefined, this.fastModel);
+  }
+
+  public getNumCtx(): number {
+    return this.numCtx;
+  }
+
+  public getKeepAlive(): string | number {
+    return this.keepAlive;
+  }
+
+  /** Default `num_predict` budget for customer chat replies (`OLLAMA_CHAT_NUM_PREDICT`, default 320). */
+  public getChatNumPredict(): number {
+    const envVal = Number(process.env.OLLAMA_CHAT_NUM_PREDICT ?? DEFAULT_OLLAMA_CHAT_NUM_PREDICT);
+    return Number.isFinite(envVal) && envVal > 0
+      ? Math.trunc(envVal)
+      : DEFAULT_OLLAMA_CHAT_NUM_PREDICT;
   }
 
   public getEmbedModel(): string {
@@ -477,6 +708,14 @@ export class OllamaModelClient {
 
   public getCircuitBreaker(): CircuitBreaker {
     return this.circuitBreaker;
+  }
+
+  public getPriorityQueue(): OllamaPriorityQueue | null {
+    return this.priorityQueue;
+  }
+
+  public getPriorityQueueStats(): OllamaPriorityQueueStats | null {
+    return this.priorityQueue ? this.priorityQueue.getStats() : null;
   }
 
   public isOfflineMode(): boolean {
@@ -522,7 +761,7 @@ export class OllamaModelClient {
     return [...names];
   }
 
-  public async checkHealth(): Promise<OllamaHealthResult> {
+  public async checkHealth(forceRefresh = false): Promise<OllamaHealthResult> {
     const startedAt = Date.now();
     if (this.offlineMode || !this.baseUrl) {
       return {
@@ -538,7 +777,13 @@ export class OllamaModelClient {
     }
 
     try {
-      const models = await this.listModels(true);
+      const cacheFresh =
+        !forceRefresh &&
+        this.cachedInstalledModels !== null &&
+        Date.now() - this.modelsCachedAt < OLLAMA_HEALTH_CACHE_TTL_MS;
+      const models = cacheFresh
+        ? [...(this.cachedInstalledModels as string[])]
+        : await this.listModels(true);
       const activeMainModel = resolveDefaultMainModel(
         models,
         this.configuredMainModel,
@@ -564,6 +809,59 @@ export class OllamaModelClient {
         circuitState: this.circuitBreaker.getState(),
         latencyMs: Date.now() - startedAt,
       };
+    }
+  }
+
+  /**
+   * Pre-loads a model into Ollama memory with a tiny 1-token request so the first real
+   * customer message skips the cold-load latency. Fail-soft: never throws.
+   */
+  public async warmUpModel(model?: string): Promise<OllamaWarmUpResult> {
+    const startedAt = Date.now();
+    const explicit = model?.trim();
+    if (this.offlineMode || !this.baseUrl) {
+      return {
+        warmed: false,
+        model: explicit || this.getChatModel(),
+        latencyMs: 0,
+      };
+    }
+
+    let targetModel = explicit || this.getChatModel();
+    try {
+      if (!explicit) {
+        await this.listModels().catch(() => []);
+        targetModel = this.getChatModel();
+      }
+      await this.assertCatVtonIdle();
+      const response = await fetch(`${this.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          messages: [{ role: 'user', content: 'ok' }],
+          stream: false,
+          think: false,
+          keep_alive: this.keepAlive,
+          options: {
+            num_predict: 1,
+            num_ctx: this.numCtx,
+            temperature: 0,
+          },
+        }),
+        signal: AbortSignal.timeout(OLLAMA_WARMUP_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        await response.text().catch(() => '');
+        return { warmed: false, model: targetModel, latencyMs: Date.now() - startedAt };
+      }
+      await response.json().catch(() => null);
+      return { warmed: true, model: targetModel, latencyMs: Date.now() - startedAt };
+    } catch {
+      return { warmed: false, model: targetModel, latencyMs: Date.now() - startedAt };
     }
   }
 
@@ -605,13 +903,22 @@ export class OllamaModelClient {
       await this.listModels().catch(() => []);
     }
     if (explicitModel && explicitModel.trim()) {
+      const installed = this.cachedInstalledModels;
+      if (installed && installed.length > 0 && isThinkingOnlyChatModel(explicitModel)) {
+        // Thinking-only tags leak untagged reasoning even with think:false -> use instruct chain.
+        return resolveFastChatModel(installed, this.fastModel);
+      }
       if (
-        this.cachedInstalledModels &&
-        this.cachedInstalledModels.length > 0 &&
-        !hasInstalledModel(this.cachedInstalledModels, explicitModel) &&
-        hasInstalledModel(this.cachedInstalledModels, this.fastModel)
+        installed &&
+        installed.length > 0 &&
+        !hasInstalledModel(installed, explicitModel)
       ) {
-        return this.fastModel;
+        if (hasInstalledModel(installed, this.fastModel) && !isThinkingOnlyChatModel(this.fastModel)) {
+          return this.fastModel;
+        }
+        // Requested tag is not pulled locally: degrade to the best installed fast chat model
+        // (instruct -> qwen2.5:3b -> qwen3.5:4b) instead of sending a 404-bound request.
+        return resolveFastChatModel(installed, this.fastModel);
       }
       return explicitModel.trim();
     }
@@ -649,50 +956,65 @@ export class OllamaModelClient {
     }
 
     try {
-      const targetModel = await this.resolveModelForRequest(request.model);
-      const timeoutMs = request.timeoutMs ?? this.timeoutMs;
-      const bodyPayload: Record<string, unknown> = {
-        model: targetModel,
-        messages: normalizeOllamaChatMessages(request.messages),
-        stream: false,
-        think: request.think ?? false,
-        keep_alive: request.keepAlive ?? this.keepAlive,
-        options: {
-          temperature: request.temperature ?? 0.1,
-          top_p: request.topP ?? 0.9,
-          num_ctx: request.numCtx ?? this.numCtx,
-        },
-      };
+      const executeLiveChat = async (): Promise<{
+        raw: RawOllamaChatResponse;
+        targetModel: string;
+      }> => {
+        await this.assertCatVtonIdle();
+        const targetModel = await this.resolveModelForRequest(request.model);
+        const timeoutMs = request.timeoutMs ?? this.timeoutMs;
+        const bodyPayload: Record<string, unknown> = {
+          model: targetModel,
+          messages: normalizeOllamaChatMessages(request.messages),
+          stream: false,
+          think: request.think ?? false,
+          keep_alive: request.keepAlive ?? this.keepAlive,
+          options: buildOllamaChatOptions(request, this.numCtx),
+        };
 
-      if (request.tools && request.tools.length > 0) {
-        bodyPayload.tools = request.tools;
-      }
-      if (request.jsonSchema) {
-        bodyPayload.format = request.jsonSchema;
-      } else if (request.format) {
-        bodyPayload.format = request.format;
-      }
-
-      const raw = await this.circuitBreaker.execute(async () => {
-        const response = await fetch(`${this.baseUrl}/api/chat`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(bodyPayload),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-
-        if (!response.ok) {
-          const errText = await response.text().catch(() => '');
-          throw new Error(
-            `Ollama /api/chat failed (${response.status}): ${errText.slice(0, 200)}`,
-          );
+        if (request.tools && request.tools.length > 0) {
+          bodyPayload.tools = request.tools;
+        }
+        if (request.jsonSchema) {
+          bodyPayload.format = request.jsonSchema;
+        } else if (request.format) {
+          bodyPayload.format = request.format;
         }
 
-        return (await response.json()) as RawOllamaChatResponse;
-      });
+        const raw = await this.circuitBreaker.execute(async () => {
+          const fetchSignal = request.signal
+            ? AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)])
+            : AbortSignal.timeout(timeoutMs);
+          const response = await fetch(`${this.baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(bodyPayload),
+            signal: fetchSignal,
+          });
+
+          if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw new Error(
+              `Ollama /api/chat failed (${response.status}): ${errText.slice(0, 200)}`,
+            );
+          }
+
+          return (await response.json()) as RawOllamaChatResponse;
+        });
+
+        return { raw, targetModel };
+      };
+
+      const { raw, targetModel } = this.priorityQueue
+        ? await this.priorityQueue.enqueue(executeLiveChat, {
+            priority: request.priority ?? OllamaRequestPriority.P0_REALTIME_CHAT,
+            maxWaitMs: request.queueMaxWaitMs,
+            signal: request.signal,
+          })
+        : await executeLiveChat();
 
       const rawContent = stripThinkingBlocks(raw.message?.content ?? '');
       let toolCalls: OllamaToolCall[] = Array.isArray(raw.message?.tool_calls)
@@ -750,9 +1072,11 @@ export class OllamaModelClient {
       const reason =
         error instanceof CircuitBreakerOpenError
           ? 'CIRCUIT_BREAKER_OPEN'
-          : error instanceof Error
-            ? `OLLAMA_ERROR:${error.message}`
-            : 'OLLAMA_UNKNOWN_ERROR';
+          : error instanceof OllamaQueueOverloadedError
+            ? error.code
+            : error instanceof Error
+              ? `OLLAMA_ERROR:${error.message}`
+              : 'OLLAMA_UNKNOWN_ERROR';
       return this.buildDeterministicFallback(request, reason, startedAt);
     }
   }
@@ -760,13 +1084,14 @@ export class OllamaModelClient {
   public async *chatStream(
     request: OllamaChatRequest,
   ): AsyncGenerator<OllamaStreamChunk> {
+    const startedAt = Date.now();
     if (this.offlineMode || !this.baseUrl || this.circuitBreaker.getState() === 'OPEN') {
       const fallback = this.buildDeterministicFallback(
         request,
         this.circuitBreaker.getState() === 'OPEN'
           ? 'CIRCUIT_BREAKER_OPEN'
           : 'OLLAMA_OFFLINE_MODE',
-        Date.now(),
+        startedAt,
       );
       yield {
         delta: fallback.content,
@@ -782,159 +1107,199 @@ export class OllamaModelClient {
       return;
     }
 
-    const targetModel = await this.resolveModelForRequest(request.model);
-    const timeoutMs = request.timeoutMs ?? this.timeoutMs;
-    const bodyPayload: Record<string, unknown> = {
-      model: targetModel,
-      messages: normalizeOllamaChatMessages(request.messages),
-      stream: true,
-      think: request.think ?? false,
-      keep_alive: request.keepAlive ?? this.keepAlive,
-      options: {
-        temperature: request.temperature ?? 0.1,
-        top_p: request.topP ?? 0.9,
-        num_ctx: request.numCtx ?? this.numCtx,
-      },
-    };
-    if (request.tools && request.tools.length > 0) {
-      bodyPayload.tools = request.tools;
+    let lease: OllamaQueueLease | null = null;
+    try {
+      if (this.priorityQueue) {
+        lease = await this.priorityQueue.acquire({
+          priority: request.priority ?? OllamaRequestPriority.P0_REALTIME_CHAT,
+          maxWaitMs: request.queueMaxWaitMs,
+          signal: request.signal,
+        });
+      }
+      await this.assertCatVtonIdle();
+    } catch (error) {
+      lease?.release();
+      const allowFallback = request.allowFallback ?? true;
+      if (!allowFallback) {
+        throw error;
+      }
+      const reason =
+        error instanceof OllamaQueueOverloadedError
+          ? error.code
+          : error instanceof Error
+            ? `OLLAMA_ERROR:${error.message}`
+            : 'OLLAMA_UNKNOWN_ERROR';
+      const fallback = this.buildDeterministicFallback(request, reason, startedAt);
+      yield {
+        delta: fallback.content,
+        done: true,
+        model: fallback.model,
+        promptEvalCount: 0,
+        evalCount: 0,
+        totalDurationMs: fallback.totalDurationMs,
+        evalDurationMs: 0,
+        tokensPerSec: 0,
+        costUsd: 0,
+      };
+      return;
     }
-    if (request.jsonSchema) {
-      bodyPayload.format = request.jsonSchema;
-    } else if (request.format) {
-      bodyPayload.format = request.format;
-    }
-
-    const response = await this.circuitBreaker.execute(async () => {
-      const res = await fetch(`${this.baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/x-ndjson',
-        },
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!res.ok || !res.body) {
-        throw new Error(`Ollama streaming /api/chat failed (${res.status})`);
-      }
-      return res;
-    });
-
-    const reader = response.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let insideThink = false;
-    let thinkBuffer = '';
-
-    const filterStreamDelta = (chunk: string, isDone: boolean): string => {
-      if (!chunk && !isDone) return '';
-      if (!insideThink && !thinkBuffer && !chunk.includes('<') && !isDone) {
-        return chunk;
-      }
-      thinkBuffer += chunk;
-      let output = '';
-
-      while (thinkBuffer.length > 0) {
-        if (insideThink) {
-          const closeIdx = thinkBuffer.toLowerCase().indexOf('</think>');
-          if (closeIdx === -1) {
-            // Keep tail in case closing tag is split across chunks
-            thinkBuffer = thinkBuffer.slice(-8);
-            break;
-          }
-          thinkBuffer = thinkBuffer.slice(closeIdx + '</think>'.length);
-          insideThink = false;
-        } else {
-          const openIdx = thinkBuffer.toLowerCase().indexOf('<think>');
-          if (openIdx !== -1) {
-            output += thinkBuffer.slice(0, openIdx);
-            thinkBuffer = thinkBuffer.slice(openIdx + '<think>'.length);
-            insideThink = true;
-          } else if (!isDone && thinkBuffer.includes('<')) {
-            const lastLt = thinkBuffer.lastIndexOf('<');
-            const tail = thinkBuffer.slice(lastLt).toLowerCase();
-            if ('<think>'.startsWith(tail) || '</think>'.startsWith(tail)) {
-              output += thinkBuffer.slice(0, lastLt);
-              thinkBuffer = thinkBuffer.slice(lastLt);
-              break;
-            }
-            output += thinkBuffer;
-            thinkBuffer = '';
-          } else {
-            output += thinkBuffer;
-            thinkBuffer = '';
-          }
-        }
-      }
-
-      if (isDone) {
-        thinkBuffer = '';
-        insideThink = false;
-      }
-      return output.replace(/<\/?think>/gi, '');
-    };
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
+      const targetModel = await this.resolveModelForRequest(request.model);
+      const timeoutMs = request.timeoutMs ?? this.timeoutMs;
+      const bodyPayload: Record<string, unknown> = {
+        model: targetModel,
+        messages: normalizeOllamaChatMessages(request.messages),
+        stream: true,
+        think: request.think ?? false,
+        keep_alive: request.keepAlive ?? this.keepAlive,
+        options: buildOllamaChatOptions(request, this.numCtx),
+      };
+      if (request.tools && request.tools.length > 0) {
+        bodyPayload.tools = request.tools;
+      }
+      if (request.jsonSchema) {
+        bodyPayload.format = request.jsonSchema;
+      } else if (request.format) {
+        bodyPayload.format = request.format;
+      }
+
+      const response = await this.circuitBreaker.execute(async () => {
+        const fetchSignal = request.signal
+          ? AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs);
+        const res = await fetch(`${this.baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/x-ndjson',
+          },
+          body: JSON.stringify(bodyPayload),
+          signal: fetchSignal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`Ollama streaming /api/chat failed (${res.status})`);
         }
-        buffer += decoder.decode(value, { stream: true });
-        let newlineIdx = buffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx).trim();
-          buffer = buffer.slice(newlineIdx + 1);
-          if (line) {
-            try {
-              const parsed = JSON.parse(line) as RawOllamaChatResponse;
-              const toolCalls = Array.isArray(parsed.message?.tool_calls)
-                ? parsed.message.tool_calls
-                    .map((entry) => normalizeToolCallEntry(entry))
-                    .filter((tc): tc is OllamaToolCall => tc !== null)
-                : undefined;
-              const evalCount = Number(parsed.eval_count ?? 0);
-              const durationSec =
-                ((parsed.eval_duration || parsed.total_duration || 0) as number) / 1e9;
-              const cleanDelta = filterStreamDelta(
-                parsed.message?.content ?? '',
-                Boolean(parsed.done),
-              );
-              yield {
-                delta: cleanDelta,
-                done: Boolean(parsed.done),
-                ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
-                model: parsed.model ?? targetModel,
-                ...(parsed.done
-                  ? {
-                      promptEvalCount: Number(parsed.prompt_eval_count ?? 0),
-                      evalCount,
-                      totalDurationMs:
-                        typeof parsed.total_duration === 'number'
-                          ? Number((parsed.total_duration / 1e6).toFixed(2))
-                          : 0,
-                      evalDurationMs:
-                        typeof parsed.eval_duration === 'number'
-                          ? Number((parsed.eval_duration / 1e6).toFixed(2))
-                          : 0,
-                      tokensPerSec:
-                        evalCount > 0 && durationSec > 0
-                          ? Number((evalCount / durationSec).toFixed(2))
-                          : 0,
-                    }
-                  : {}),
-                costUsd: 0,
-              };
-            } catch {
-              // Ignore malformed partial NDJSON lines
+        return res;
+      });
+
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let insideThink = false;
+      let thinkBuffer = '';
+
+      const filterStreamDelta = (chunk: string, isDone: boolean): string => {
+        if (!chunk && !isDone) return '';
+        if (!insideThink && !thinkBuffer && !chunk.includes('<') && !isDone) {
+          return chunk;
+        }
+        thinkBuffer += chunk;
+        let output = '';
+
+        while (thinkBuffer.length > 0) {
+          if (insideThink) {
+            const closeIdx = thinkBuffer.toLowerCase().indexOf('</think>');
+            if (closeIdx === -1) {
+              // Keep tail in case closing tag is split across chunks
+              thinkBuffer = thinkBuffer.slice(-8);
+              break;
+            }
+            thinkBuffer = thinkBuffer.slice(closeIdx + '</think>'.length);
+            insideThink = false;
+          } else {
+            const openIdx = thinkBuffer.toLowerCase().indexOf('<think>');
+            if (openIdx !== -1) {
+              output += thinkBuffer.slice(0, openIdx);
+              thinkBuffer = thinkBuffer.slice(openIdx + '<think>'.length);
+              insideThink = true;
+            } else if (!isDone && thinkBuffer.includes('<')) {
+              const lastLt = thinkBuffer.lastIndexOf('<');
+              const tail = thinkBuffer.slice(lastLt).toLowerCase();
+              if ('<think>'.startsWith(tail) || '</think>'.startsWith(tail)) {
+                output += thinkBuffer.slice(0, lastLt);
+                thinkBuffer = thinkBuffer.slice(lastLt);
+                break;
+              }
+              output += thinkBuffer;
+              thinkBuffer = '';
+            } else {
+              output += thinkBuffer;
+              thinkBuffer = '';
             }
           }
-          newlineIdx = buffer.indexOf('\n');
         }
+
+        if (isDone) {
+          thinkBuffer = '';
+          insideThink = false;
+        }
+        return output.replace(/<\/?think>/gi, '');
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          let newlineIdx = buffer.indexOf('\n');
+          while (newlineIdx !== -1) {
+            const line = buffer.slice(0, newlineIdx).trim();
+            buffer = buffer.slice(newlineIdx + 1);
+            if (line) {
+              try {
+                const parsed = JSON.parse(line) as RawOllamaChatResponse;
+                const toolCalls = Array.isArray(parsed.message?.tool_calls)
+                  ? parsed.message.tool_calls
+                      .map((entry) => normalizeToolCallEntry(entry))
+                      .filter((tc): tc is OllamaToolCall => tc !== null)
+                  : undefined;
+                const evalCount = Number(parsed.eval_count ?? 0);
+                const durationSec =
+                  ((parsed.eval_duration || parsed.total_duration || 0) as number) / 1e9;
+                const cleanDelta = filterStreamDelta(
+                  parsed.message?.content ?? '',
+                  Boolean(parsed.done),
+                );
+                yield {
+                  delta: cleanDelta,
+                  done: Boolean(parsed.done),
+                  ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+                  model: parsed.model ?? targetModel,
+                  ...(parsed.done
+                    ? {
+                        promptEvalCount: Number(parsed.prompt_eval_count ?? 0),
+                        evalCount,
+                        totalDurationMs:
+                          typeof parsed.total_duration === 'number'
+                            ? Number((parsed.total_duration / 1e6).toFixed(2))
+                            : 0,
+                        evalDurationMs:
+                          typeof parsed.eval_duration === 'number'
+                            ? Number((parsed.eval_duration / 1e6).toFixed(2))
+                            : 0,
+                        tokensPerSec:
+                          evalCount > 0 && durationSec > 0
+                            ? Number((evalCount / durationSec).toFixed(2))
+                            : 0,
+                      }
+                    : {}),
+                  costUsd: 0,
+                };
+              } catch {
+                // Ignore malformed partial NDJSON lines
+              }
+            }
+            newlineIdx = buffer.indexOf('\n');
+          }
+        }
+      } finally {
+        reader.releaseLock();
       }
     } finally {
-      reader.releaseLock();
+      lease?.release();
     }
   }
 }
@@ -944,12 +1309,7 @@ export class OllamaModelClient {
 // ============================================================================
 
 function foldVietnameseForEmbedding(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
+  return foldVietnamese(input)
     .replace(/[^a-z0-9\s-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -971,9 +1331,9 @@ const EMBEDDING_DOMAIN_BUCKETS: ReadonlyArray<{
 }> = [
   { bucket: 0, weight: 2.4, terms: ['doi size', 'rma', '7-14', '14 ngay', 'hoan tra', 'hoan tien', '2 chieu'] },
   { bucket: 1, weight: 2.4, terms: ['15 phut', 'xoa cung', 'rieng tu', 'privacy', 'private-tryon', 'thu do', 'try-on'] },
-  { bucket: 2, weight: 2.0, terms: ['bang size', 'so do', 'ao blazer', 'so mi', 'chieu cao', 'can nang', 'nguc', 'vai'] },
-  { bucket: 3, weight: 2.0, terms: ['quan tay', 'chan vay', 'culottes', 'vong eo', 'vong hong', 'cap cao'] },
-  { bucket: 4, weight: 2.0, terms: ['dam du tiec', 'dam midi', 'chiet eo', 'vay di tiec', 'satin'] },
+  { bucket: 2, weight: 2.0, terms: ['bang size', 'so do', 'ao blazer', 'so mi', 'ao thun', 'polo', 'chieu cao', 'can nang', 'nguc', 'vai'] },
+  { bucket: 3, weight: 2.0, terms: ['quan tay', 'quan jeans', 'quan short', 'vong eo', 'vong hong', '29', '30', '31', '32', '34'] },
+  { bucket: 4, weight: 2.0, terms: ['giay loafer', 'sneaker', 'dep eva', 'nuoc hoa', 'edp', '8ml', '50ml', 'balo', 'vi da'] },
   { bucket: 5, weight: 2.0, terms: ['co gian', 'stretch', 'none', 'light', 'high', 'hieu chinh', 'fit'] },
   { bucket: 6, weight: 2.0, terms: ['lua to tam', 'bao quan lua', 'giat tay', 'organza', 'ph trung tinh'] },
   { bucket: 7, weight: 2.0, terms: ['linen', 'huu co', 'gabardine', 'trench', 'bao quan linen'] },
@@ -1065,6 +1425,13 @@ export function embedLocalDeterministic768(
   return normalizeL2Vector(Array.from(vec), dim);
 }
 
+interface EmbeddingCacheEntry {
+  vector: number[];
+  model: string;
+  usedFallback: boolean;
+  expiresAt: number;
+}
+
 export class OllamaEmbeddingClient {
   private readonly baseUrl: string;
   private readonly model: string;
@@ -1072,6 +1439,11 @@ export class OllamaEmbeddingClient {
   private readonly keepAlive: string;
   private readonly timeoutMs: number;
   private readonly offlineMode: boolean;
+  private readonly numGpu: number;
+  private readonly cacheMaxEntries: number;
+  private readonly cacheTtlMs: number;
+  /** In-memory LRU cache keyed by `input.trim()` (Map preserves insertion order = recency). */
+  private readonly cache = new Map<string, EmbeddingCacheEntry>();
 
   constructor(options: OllamaEmbeddingOptions = {}) {
     this.offlineMode = options.offlineMode === true || options.baseUrl === '';
@@ -1094,6 +1466,19 @@ export class OllamaEmbeddingClient {
       (Number.isFinite(envTimeout) && envTimeout > 0
         ? Math.min(envTimeout, 15_000)
         : 10_000);
+    const rawEnvGpu = process.env.OLLAMA_EMBED_NUM_GPU?.trim();
+    const envGpu = rawEnvGpu ? Number(rawEnvGpu) : Number.NaN;
+    this.numGpu =
+      typeof options.numGpu === 'number' && Number.isFinite(options.numGpu)
+        ? Math.trunc(options.numGpu)
+        : Number.isFinite(envGpu)
+          ? Math.trunc(envGpu)
+          : DEFAULT_OLLAMA_EMBED_NUM_GPU;
+    this.cacheMaxEntries = Math.max(
+      0,
+      Math.trunc(options.cacheMaxEntries ?? OLLAMA_EMBED_CACHE_MAX_ENTRIES),
+    );
+    this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? OLLAMA_EMBED_CACHE_TTL_MS);
   }
 
   public getModel(): string {
@@ -1106,6 +1491,67 @@ export class OllamaEmbeddingClient {
 
   public getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  public getNumGpu(): number {
+    return this.numGpu;
+  }
+
+  public getCacheSize(): number {
+    return this.cache.size;
+  }
+
+  /** Clears the in-memory LRU embedding cache (useful for tests / model hot-swap). */
+  public clearCache(): void {
+    this.cache.clear();
+  }
+
+  private static cacheKey(input: string): string {
+    return typeof input === 'string' ? input.trim() : String(input ?? '').trim();
+  }
+
+  private readCache(key: string, now: number): EmbeddingCacheEntry | undefined {
+    if (this.cacheMaxEntries === 0) {
+      return undefined;
+    }
+    const entry = this.cache.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAt <= now) {
+      this.cache.delete(key);
+      return undefined;
+    }
+    // Refresh LRU recency
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  private writeCache(
+    key: string,
+    vector: number[],
+    model: string,
+    usedFallback: boolean,
+    now: number,
+  ): void {
+    if (this.cacheMaxEntries === 0 || this.cacheTtlMs === 0) {
+      return;
+    }
+    this.cache.delete(key);
+    this.cache.set(key, {
+      vector: [...vector],
+      model,
+      usedFallback,
+      expiresAt: now + this.cacheTtlMs,
+    });
+    while (this.cache.size > this.cacheMaxEntries) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.cache.delete(oldestKey);
+    }
   }
 
   public async embed(input: string): Promise<OllamaEmbeddingResult> {
@@ -1135,16 +1581,75 @@ export class OllamaEmbeddingClient {
       };
     }
 
+    const keys = inputs.map((text) => OllamaEmbeddingClient.cacheKey(text));
+    const resolved = new Map<string, EmbeddingCacheEntry>();
+    const missKeys: string[] = [];
+    const missTexts: string[] = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (resolved.has(key) || missKeys.includes(key)) {
+        continue;
+      }
+      const hit = this.readCache(key, startedAt);
+      if (hit) {
+        resolved.set(key, hit);
+      } else {
+        missKeys.push(key);
+        missTexts.push(inputs[i]);
+      }
+    }
+
+    let missModel: string | undefined;
+    let missUsedFallback = false;
+
+    if (missKeys.length > 0) {
+      const computed = await this.computeEmbeddings(missTexts);
+      missModel = computed.model;
+      missUsedFallback = computed.usedFallback;
+      const now = Date.now();
+      for (let i = 0; i < missKeys.length; i += 1) {
+        const entry: EmbeddingCacheEntry = {
+          vector: computed.embeddings[i],
+          model: computed.model,
+          usedFallback: computed.usedFallback,
+          expiresAt: now + this.cacheTtlMs,
+        };
+        resolved.set(missKeys[i], entry);
+        if (computed.cacheable) {
+          this.writeCache(missKeys[i], entry.vector, entry.model, entry.usedFallback, now);
+        }
+      }
+    }
+
+    const entries = keys.map((key) => resolved.get(key) as EmbeddingCacheEntry);
+    const usedFallback = missUsedFallback || entries.some((e) => e.usedFallback);
+    const model = missModel ?? entries[0]?.model ?? this.model;
+
+    return {
+      embeddings: entries.map((e) => [...e.vector]),
+      model,
+      dimension: this.dimension,
+      usedFallback,
+      latencyMs: Date.now() - startedAt,
+      costUsd: 0,
+    };
+  }
+
+  private async computeEmbeddings(inputs: readonly string[]): Promise<{
+    embeddings: number[][];
+    model: string;
+    usedFallback: boolean;
+    cacheable: boolean;
+  }> {
     if (this.offlineMode || !this.baseUrl) {
       return {
         embeddings: inputs.map((text) =>
           embedLocalDeterministic768(text, this.dimension),
         ),
         model: `${this.model}:offline-deterministic-768`,
-        dimension: this.dimension,
         usedFallback: true,
-        latencyMs: Date.now() - startedAt,
-        costUsd: 0,
+        // Deterministic offline vectors are stable -> safe to cache
+        cacheable: true,
       };
     }
 
@@ -1159,6 +1664,7 @@ export class OllamaEmbeddingClient {
           model: this.model,
           input: inputs.length === 1 ? inputs[0] : inputs,
           keep_alive: this.keepAlive,
+          options: { num_gpu: this.numGpu },
         }),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
@@ -1185,28 +1691,22 @@ export class OllamaEmbeddingClient {
         );
       }
 
-      const normalized = rawVectors.map((vec) =>
-        normalizeL2Vector(vec, this.dimension),
-      );
-
       return {
-        embeddings: normalized,
+        embeddings: rawVectors.map((vec) => normalizeL2Vector(vec, this.dimension)),
         model: data.model ?? this.model,
-        dimension: this.dimension,
         usedFallback: false,
-        latencyMs: Date.now() - startedAt,
-        costUsd: 0,
+        cacheable: true,
       };
     } catch {
+      // Transient live failure: serve deterministic fallback but do NOT cache it,
+      // so the next call retries the live Ollama embedder.
       return {
         embeddings: inputs.map((text) =>
           embedLocalDeterministic768(text, this.dimension),
         ),
         model: `${this.model}:offline-deterministic-768`,
-        dimension: this.dimension,
         usedFallback: true,
-        latencyMs: Date.now() - startedAt,
-        costUsd: 0,
+        cacheable: false,
       };
     }
   }

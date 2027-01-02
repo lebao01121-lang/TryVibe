@@ -2,7 +2,18 @@ import { z } from 'zod';
 import { BiAnalyticsRangeSchema } from './analytics';
 import { SupplierPriceTierSchema, SupplierSlaTierSchema } from './b2b-procurement';
 import { PartnerSeasonalDemandSignalDtoSchema } from './marketing-growth';
-import { OrderChannelSchema } from './order-rma';
+import {
+  AdminOrdersRmaKpiCountsDtoSchema,
+  OrderChannelSchema,
+  type AdminOrdersRmaKpiCountsDTO,
+  type AdminOrdersRmaKpiCountsDto,
+} from './order-rma';
+
+export {
+  AdminOrdersRmaKpiCountsDtoSchema,
+  type AdminOrdersRmaKpiCountsDTO,
+  type AdminOrdersRmaKpiCountsDto,
+};
 
 // ============================================================================
 // Stage 9B (P2): Canonical SQL BI Reporting, 6 Fashion Inventory KPIs,
@@ -768,3 +779,56 @@ export type PersonalizedRecommendationsResponse = z.infer<
 >;
 export type PersonalizedRecommendationsResponseDto = PersonalizedRecommendationsResponse;
 export type PersonalizedRecommendationsResponseDTO = PersonalizedRecommendationsResponse;
+
+// ----------------------------------------------------------------------------
+// 8. Stage 1.2 BI: Omnichannel Platform × Product Revenue & Net Payout Breakdown
+// ----------------------------------------------------------------------------
+
+export const PlatformProductRevenueRowDtoSchema = z.object({
+  productId: z.string().min(1).nullable().optional(),
+  productName: z.string().min(1),
+  categorySlug: z.string().nullable().optional(),
+  categoryName: z.string().nullable().optional(),
+  skuId: z.string().min(1).nullable().optional(),
+  skuCode: z.string().min(1),
+  imageUrl: z.string().nullable().optional(),
+  orderChannel: z.string().min(1),
+  soldQty: z.number().int().nonnegative(),
+  grossMerchandiseVnd: z.number().int().nonnegative(),
+  discountAndPlatformFeeVnd: z.number().int().nonnegative(),
+  platformFeeVnd: z.number().int().nonnegative().default(0),
+  discountVnd: z.number().int().nonnegative().default(0),
+  netShopPayoutVnd: z.number().int().nonnegative(),
+  /** Layer-5 Restricted: MUST be null/omitted when costRedacted = true for non-SUPER_ADMIN. */
+  cogsVnd: z.number().int().nonnegative().nullable().optional(),
+  grossProfitVnd: z.number().int().nullable().optional(),
+  costRedacted: z.boolean().optional(),
+});
+export const PlatformProductRevenueRowSchema = PlatformProductRevenueRowDtoSchema;
+export type PlatformProductRevenueRowDto = z.infer<typeof PlatformProductRevenueRowDtoSchema>;
+export type PlatformProductRevenueRowDTO = PlatformProductRevenueRowDto;
+
+export const PlatformProductRevenueQuerySchema = z.object({
+  from: z.string().trim().min(1).max(64).optional(),
+  to: z.string().trim().min(1).max(64).optional(),
+  orderChannel: z.string().trim().min(1).max(40).optional(),
+  categorySlug: z.string().trim().min(1).max(120).optional(),
+  productId: z.string().trim().min(1).max(128).optional(),
+  skuCode: z.string().trim().min(1).max(64).optional(),
+  q: z.string().trim().max(160).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(20),
+});
+export type PlatformProductRevenueQuery = z.infer<typeof PlatformProductRevenueQuerySchema>;
+
+export const PlatformProductRevenueResponseDtoSchema = z.object({
+  items: z.array(PlatformProductRevenueRowDtoSchema),
+  total: z.number().int().nonnegative(),
+  page: z.number().int().min(1).default(1),
+  limit: z.number().int().min(1).default(20),
+  costRedacted: z.boolean(),
+  generatedAt: z.string(),
+});
+export type PlatformProductRevenueResponseDto = z.infer<
+  typeof PlatformProductRevenueResponseDtoSchema
+>;

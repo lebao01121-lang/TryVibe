@@ -144,20 +144,107 @@ const SENSITIVE_KEY_NORMALIZED = new Set<string>([
   'costpricevnd',
   'gianhap',
   'cogs',
+  'wacvnd',
+  'cogswacvnd',
 ]);
+
+const NON_SECRET_METADATA_KEY_SUFFIX_RE =
+  /(?:count|total|length|len|size|limit|max|min|ttl|ttlsec|ttlseconds|ms|sec|seconds|timestamp|updatedat|createdat|expiresat|rotatedat|version|ver|status|enabled|disabled|configured|valid|verified|required|redacted|masked|pct|rate|persec)$/;
+
+const COMPOSITE_SECRET_KEY_RE =
+  /(?:password|passwd|smtppass|dbpass|redispass|mqpass|secret|apikey|privatekey|checksumkey|signingkey|encryptionkey|masterkey|accesstoken|refreshtoken|idtoken|bearertoken|authtoken|csrftoken|apitoken|verifytoken|resettoken|recoverytoken|authorization|cookie|webhooksignature|hmacsignature|recoverycode|otpcode)/;
 
 // Inline Vietnamese phone numbers (03/05/07/08/09 + 8 digits, or +84 + 9 digits)
 const VN_PHONE_INLINE_REGEX = /(?<!\d)(?:\+84\d{9}|0[35789]\d{8})(?!\d)/g;
 const BEARER_TOKEN_INLINE_REGEX = /\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi;
+const BASIC_AUTH_INLINE_REGEX = /\b(Basic\s+)[A-Za-z0-9+/]{8,}=*/gi;
+const CREDENTIALED_URI_INLINE_REGEX =
+  /\b((?:postgres(?:ql)?|redis|rediss|amqp|amqps|https?):\/\/(?:[^:\s/@]+)?):([^@\s/]+)@/gi;
 
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function isSensitiveLogKey(normalizedKey: string, propValue: unknown): boolean {
+  if (propValue === null || propValue === undefined || typeof propValue === 'boolean') {
+    return false;
+  }
+  if (SENSITIVE_KEY_NORMALIZED.has(normalizedKey)) {
+    return true;
+  }
+  if (!normalizedKey || NON_SECRET_METADATA_KEY_SUFFIX_RE.test(normalizedKey)) {
+    return false;
+  }
+  return COMPOSITE_SECRET_KEY_RE.test(normalizedKey);
+}
+
 function scrubStringPii(input: string): string {
   return input
+    .replace(CREDENTIALED_URI_INLINE_REGEX, `$1:${REDACTED_VALUE}@`)
     .replace(VN_PHONE_INLINE_REGEX, REDACTED_PHONE_VALUE)
-    .replace(BEARER_TOKEN_INLINE_REGEX, `$1${REDACTED_VALUE}`);
+    .replace(BEARER_TOKEN_INLINE_REGEX, `$1${REDACTED_VALUE}`)
+    .replace(BASIC_AUTH_INLINE_REGEX, `$1${REDACTED_VALUE}`);
+}
+
+function serializeErrorForLog(err: Error, ancestors: WeakSet<object>): unknown {
+  if (ancestors.has(err)) {
+    return '[Circular]';
+  }
+  ancestors.add(err);
+  try {
+    const errExtra = err as Error & {
+      code?: unknown;
+      statusCode?: unknown;
+      status?: unknown;
+      cause?: unknown;
+    };
+    const serialized: Record<string, unknown> = {
+      name: err.name,
+      message: scrubStringPii(err.message),
+    };
+    if (typeof errExtra.code === 'string' || typeof errExtra.code === 'number') {
+      serialized.code =
+        typeof errExtra.code === 'string' ? scrubStringPii(errExtra.code) : errExtra.code;
+    }
+    if (typeof errExtra.statusCode === 'number') {
+      serialized.statusCode = errExtra.statusCode;
+    } else if (typeof errExtra.status === 'number') {
+      serialized.status = errExtra.status;
+    }
+    if (errExtra.cause !== undefined) {
+      if (errExtra.cause instanceof Error) {
+        if (ancestors.has(errExtra.cause)) {
+          serialized.cause = '[Circular]';
+        } else {
+          const causeExtra = errExtra.cause as Error & { code?: unknown };
+          serialized.cause = {
+            name: errExtra.cause.name,
+            message: scrubStringPii(errExtra.cause.message),
+            ...(typeof causeExtra.code === 'string' || typeof causeExtra.code === 'number'
+              ? {
+                  code:
+                    typeof causeExtra.code === 'string'
+                      ? scrubStringPii(causeExtra.code)
+                      : causeExtra.code,
+                }
+              : {}),
+          };
+        }
+      } else if (typeof errExtra.cause === 'string') {
+        serialized.cause = scrubStringPii(errExtra.cause);
+      } else if (typeof errExtra.cause === 'number' || typeof errExtra.cause === 'boolean') {
+        serialized.cause = errExtra.cause;
+      } else if (errExtra.cause && typeof errExtra.cause === 'object') {
+        serialized.cause = redactRecursive(errExtra.cause, ancestors);
+      }
+    }
+    if (err.stack) {
+      serialized.stack = scrubStringPii(err.stack);
+    }
+    return serialized;
+  } finally {
+    ancestors.delete(err);
+  }
 }
 
 function redactRecursive(value: unknown, ancestors: WeakSet<object>): unknown {
@@ -171,11 +258,7 @@ function redactRecursive(value: unknown, ancestors: WeakSet<object>): unknown {
     return value.toISOString();
   }
   if (value instanceof Error) {
-    return {
-      name: value.name,
-      message: scrubStringPii(value.message),
-      ...(value.stack ? { stack: scrubStringPii(value.stack) } : {}),
-    };
+    return serializeErrorForLog(value, ancestors);
   }
   if (ancestors.has(value)) {
     return '[Circular]';
@@ -191,7 +274,7 @@ function redactRecursive(value: unknown, ancestors: WeakSet<object>): unknown {
     const output: Record<string, unknown> = {};
     for (const [key, propValue] of Object.entries(inputObj)) {
       const normalized = normalizeKey(key);
-      if (SENSITIVE_KEY_NORMALIZED.has(normalized)) {
+      if (isSensitiveLogKey(normalized, propValue)) {
         output[key] = REDACTED_VALUE;
       } else {
         output[key] = redactRecursive(propValue, ancestors);
@@ -221,9 +304,13 @@ export interface CreateLoggerOptions {
 
 export function createLogger(serviceName: string, options: CreateLoggerOptions = {}): Logger {
   const level = options.level ?? process.env.LOG_LEVEL ?? 'info';
-  const redactPaths = [...DEFAULT_REDACT_PATHS, ...(options.extraRedactPaths ?? [])];
+  const extraPaths = options.extraRedactPaths;
   const existingFormatters = options.pinoOptions?.formatters;
   const existingHooks = options.pinoOptions?.hooks;
+  const existingSerializers = options.pinoOptions?.serializers;
+
+  const passthroughOrSerializeError = (val: unknown): unknown =>
+    val instanceof Error ? serializeErrorForLog(val, new WeakSet<object>()) : val;
 
   const loggerOptions: LoggerOptions = {
     ...options.pinoOptions,
@@ -233,10 +320,19 @@ export function createLogger(serviceName: string, options: CreateLoggerOptions =
       env: process.env.NODE_ENV ?? 'development',
     },
     timestamp: pino.stdTimeFunctions.isoTime,
-    redact: {
-      paths: redactPaths,
-      censor: REDACTED_VALUE,
+    serializers: {
+      err: passthroughOrSerializeError,
+      error: passthroughOrSerializeError,
+      ...existingSerializers,
     },
+    ...(extraPaths && extraPaths.length > 0
+      ? {
+          redact: {
+            paths: extraPaths,
+            censor: REDACTED_VALUE,
+          },
+        }
+      : {}),
     formatters: {
       ...existingFormatters,
       log(obj: Record<string, unknown>): Record<string, unknown> {
@@ -247,13 +343,16 @@ export function createLogger(serviceName: string, options: CreateLoggerOptions =
     hooks: {
       ...existingHooks,
       logMethod(inputArgs, method, lvl) {
-        const sanitizedArgs = inputArgs.map((arg) =>
-          typeof arg === 'string'
-            ? scrubStringPii(arg)
-            : arg && typeof arg === 'object'
-              ? redactPiiForLog(arg)
-              : arg,
-        ) as Parameters<typeof method>;
+        // Leave inputArgs[0] object untouched here so formatters.log runs redactPiiForLog strictly ONCE.
+        const sanitizedArgs = inputArgs.map((arg, index) => {
+          if (typeof arg === 'string') {
+            return scrubStringPii(arg);
+          }
+          if (index === 0) {
+            return arg instanceof Error ? { err: serializeErrorForLog(arg, new WeakSet<object>()) } : arg;
+          }
+          return arg && typeof arg === 'object' ? redactPiiForLog(arg) : arg;
+        }) as Parameters<typeof method>;
         if (existingHooks?.logMethod) {
           existingHooks.logMethod.call(this, sanitizedArgs, method, lvl);
           return;

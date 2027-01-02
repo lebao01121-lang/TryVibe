@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { foldVietnamese } from '@atelier/contracts';
 
 export interface SemanticCacheKeyInput {
   intent: string;
@@ -13,12 +14,7 @@ export interface SemanticCacheKeyResult {
 }
 
 function normalizeTextSegment(value: string): string {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
+  return foldVietnamese(value)
     .replace(/[^a-z0-9\s:_-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

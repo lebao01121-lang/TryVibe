@@ -13,12 +13,8 @@ export {
   setIntroActive,
   setAutoTourActive,
   setParticleRainActive,
-  triggerParticleBurst,
-  subscribeParticleBurst,
   type MotionState,
-  type ParticleBurstEvent,
   type MotionStoreListener,
-  type ParticleBurstListener,
 } from './motion-store.js';
 
 export {
@@ -60,11 +56,6 @@ export {
 
 export {
   LiveKpiSparkCard,
-  type KpiSparkBarsConfig,
-  type KpiLaserCurveConfig,
-  type KpiRadialGaugeLegend,
-  type KpiRadialGaugeConfig,
-  type KpiDualStreamBarItem,
   type LiveKpiSparkCardProps,
 } from './telemetry/LiveKpiSparkCard.js';
 

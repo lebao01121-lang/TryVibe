@@ -1,29 +1,22 @@
 name: fashion-atelier-ai-platform-prod
 
 # =============================================================================
-# Fashion Atelier AI Platform (v3.1) — Production Docker Compose Orchestration
+# Fashion Atelier AI Platform (v9.0) — Hardened Production Docker Compose
 #
-# Architecture:
-#   - 7 Base Infrastructure Services (PostgreSQL 16 + pgvector, Redis 7,
-#     Meilisearch v1.11, RabbitMQ 3.13 + Prometheus plugin, MinIO + bucket init,
-#     Mailpit SMTP)
-#   - 1 NGINX TLS 1.2/1.3 Reverse Proxy (:80 / :443)
-#   - 15 Application Containers:
-#       * 2 Next.js Standalone Portals (storefront:3000, admin-portal:3001)
-#       * Zero-Trust BFF + Socket.io Redis Adapter (bff:4000)
-#       * 8-Layer MCP Copilot & Local Ollama Gateway (mcp-copilot:4010)
-#       * 8 Isolated DDD NestJS Microservices (:4001 - :4008)
-#       * Python AI Virtual Try-On API (ai-tryon-api:4009) & Worker (ai-tryon-worker)
-#   - Centralized Observability Stack included via `--profile observability`:
-#       `./observability/docker-compose.observability.yml`
-#       (atelier-otel-collector, atelier-tempo, atelier-prometheus, atelier-grafana)
+# Network Segmentation (V-24 / V-09):
+#   - `atelier_edge_net` (fixed subnet 172.28.0.0/24): NGINX TLS edge + portals +
+#     BFF + services requiring outbound Internet (OAuth, SMTP, Payment/Shipping APIs).
+#   - `atelier_internal_net` (`internal: true`, zero Internet routing): PostgreSQL,
+#     Redis, Meilisearch, RabbitMQ, MinIO, AI workers, internal-only services, and
+#     Observability backends (Prometheus, Tempo, Loki, OTel Collector).
+#   - `atelier-nginx` connects ONLY to `atelier_edge_net` (zero L2/L3 path to DB/stores).
 #
 # Security Policy:
-#   - ZERO hardcoded default passwords anywhere in this file.
+#   - ZERO hardcoded default passwords; pinned image tags (no `:latest`).
+#   - `security_opt: [no-new-privileges:true]` on all containers + `cap_drop: [ALL]`
+#     on all application/stateless containers.
+#   - `atelier-mailpit` is gated behind `--profile dev-mail` (never started in prod).
 #   - Superuser secret (`postgres_password`) is mounted ONLY on `atelier-postgres`.
-#   - Every microservice authenticates with its own least-privilege `svc_*` role
-#     and dedicated `${<SVC>_DB_PASSWORD:?...}` credential from `.env.prod` or CI vault.
-#   - All shared infrastructure secrets are injected via Docker `secrets:` (/run/secrets/*).
 # =============================================================================
 
 include:
@@ -35,10 +28,22 @@ x-prod-logging: &prod-logging
     max-size: "20m"
     max-file: "5"
 
+x-hardened: &hardened
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+x-no-new-privs: &no-new-privs
+  security_opt:
+    - no-new-privileges:true
+
 x-common-otel-env: &common-otel-env
   NODE_ENV: production
+  APP_ENV: production
   INFRA_MODE: docker
   TZ: Asia/Ho_Chi_Minh
+  BIND_HOST: 0.0.0.0
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
   OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-otlp}
   INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?set INTERNAL_SERVICE_SECRET in .env.prod}
@@ -62,12 +67,13 @@ secrets:
 
 services:
   # ===========================================================================
-  # 1. Core Data & Messaging Infrastructure
+  # 1. Core Data & Messaging Infrastructure (STRICTLY `atelier_internal_net`)
   # ===========================================================================
 
   atelier-postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.0-pg16
     container_name: atelier-postgres
+    <<: *no-new-privs
     restart: unless-stopped
     mem_limit: 1024m
     logging: *prod-logging
@@ -77,6 +83,16 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env.prod}
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env.prod}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?set CATALOG_DB_PASSWORD in .env.prod}
+      MEDIA_DB_PASSWORD: ${MEDIA_DB_PASSWORD:?set MEDIA_DB_PASSWORD in .env.prod}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?set INVENTORY_DB_PASSWORD in .env.prod}
+      CART_DB_PASSWORD: ${CART_DB_PASSWORD:?set CART_DB_PASSWORD in .env.prod}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?set ORDER_DB_PASSWORD in .env.prod}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD:?set PAYMENT_DB_PASSWORD in .env.prod}
+      NOTIFY_DB_PASSWORD: ${NOTIFY_DB_PASSWORD:?set NOTIFY_DB_PASSWORD in .env.prod}
+      TRYON_DB_PASSWORD: ${TRYON_DB_PASSWORD:?set TRYON_DB_PASSWORD in .env.prod}
+      RAG_DB_PASSWORD: ${RAG_DB_PASSWORD:?set RAG_DB_PASSWORD in .env.prod}
       TZ: Asia/Ho_Chi_Minh
     command:
       - postgres
@@ -88,7 +104,7 @@ services:
       - work_mem=8MB
     volumes:
       - ../.project-data/volumes/atelier_pgdata:/var/lib/postgresql/data
-      - ./sql/init-isolated-dbs.sql:/docker-entrypoint-initdb.d/01-init-isolated-dbs.sql:ro
+      - ./sql/init-isolated-dbs.sh:/docker-entrypoint-initdb.d/01-init-isolated-dbs.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB:-postgres}\""]
       interval: 10s
@@ -96,22 +112,24 @@ services:
       retries: 10
       start_period: 15s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - postgres
 
+  # shortcut: shared Redis uses volatile-lru + 512m so persistent user:locked/user:perm_ver keys are never evicted; split AUTH_REDIS_URL into dedicated noeviction Redis once cache > 384mb
   atelier-redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     container_name: atelier-redis
+    <<: *no-new-privs
     restart: unless-stopped
-    mem_limit: 384m
+    mem_limit: 512m
     logging: *prod-logging
     secrets:
       - redis_password
     command:
       - /bin/sh
       - -ec
-      - exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$$(tr -d '\r\n' < /run/secrets/redis_password)"
+      - exec redis-server --appendonly yes --maxmemory 384mb --maxmemory-policy volatile-lru --requirepass "$$(tr -d '\r\n' < /run/secrets/redis_password)"
     volumes:
       - ../.project-data/volumes/atelier_redisdata:/data
     healthcheck:
@@ -121,13 +139,14 @@ services:
       retries: 10
       start_period: 5s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - redis
 
   atelier-meilisearch:
-    image: getmeili/meilisearch:v1.11
+    image: getmeili/meilisearch:v1.11.3
     container_name: atelier-meilisearch
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
@@ -151,13 +170,14 @@ services:
       retries: 10
       start_period: 10s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - meilisearch
 
   atelier-rabbitmq:
-    image: rabbitmq:3.13-management-alpine
+    image: rabbitmq:3.13.7-management-alpine
     container_name: atelier-rabbitmq
+    <<: *no-new-privs
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
@@ -181,13 +201,14 @@ services:
       retries: 12
       start_period: 20s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - rabbitmq
 
   atelier-minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
     container_name: atelier-minio
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
@@ -206,13 +227,14 @@ services:
       retries: 10
       start_period: 10s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - minio
 
   atelier-minio-mc:
-    image: minio/mc:latest
+    image: minio/mc:RELEASE.2025-02-21T16-00-46Z
     container_name: atelier-minio-mc
+    <<: *hardened
     restart: "no"
     mem_limit: 64m
     logging: *prod-logging
@@ -229,19 +251,40 @@ services:
         MINIO_PASS="$$(tr -d '\r\n' < /run/secrets/minio_secret_key)"
         mc alias set local http://atelier-minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_PASS"
         mc mb --ignore-existing local/atelier-public
+        mc mb --ignore-existing local/atelier-assets
         mc mb --ignore-existing local/atelier-garments
         mc mb --ignore-existing local/atelier-private-tryon
-        mc anonymous set download local/atelier-public
+        mc mb --ignore-existing local/atelier-documents
+        cat <<'EOF' > /tmp/atelier-public-getobject-only.json
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": { "AWS": ["*"] },
+              "Action": ["s3:GetObject"],
+              "Resource": ["arn:aws:s3:::atelier-public/*"]
+            }
+          ]
+        }
+        EOF
+        mc anonymous set-json /tmp/atelier-public-getobject-only.json local/atelier-public
+        rm -f /tmp/atelier-public-getobject-only.json
         mc anonymous set none local/atelier-garments
         mc anonymous set none local/atelier-private-tryon
+        mc anonymous set none local/atelier-documents
         mc ilm ls local/atelier-private-tryon | grep -q "1d" || mc ilm rule add --expire-days 1 local/atelier-private-tryon
-        echo "Production MinIO buckets configured (private tryon locked + 1d fallback ILM)."
+        echo "Production MinIO buckets configured (5 buckets: public GetObject-only, assets, garments, documents, private-tryon locked + 1d fallback ILM)."
     networks:
-      - atelier_net
+      - atelier_internal_net
 
+  # Opt-in staging/dev mail catcher ONLY (`--profile dev-mail`); NEVER enabled in production
   atelier-mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.22.3
     container_name: atelier-mailpit
+    <<: *hardened
+    profiles:
+      - dev-mail
     restart: unless-stopped
     mem_limit: 128m
     logging: *prod-logging
@@ -254,7 +297,7 @@ services:
       retries: 10
       start_period: 5s
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - mailpit
 
@@ -263,11 +306,12 @@ services:
   # ===========================================================================
 
   auth-customer:
-    image: ${IMAGE_REGISTRY:-atelier}/auth-customer:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/auth-customer:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/auth-customer/Dockerfile
     container_name: atelier-auth-customer
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
@@ -291,29 +335,41 @@ services:
       AUTH_DB_NAME: auth_db
       AUTH_DATABASE_URL: postgresql://${AUTH_DB_USER:-svc_auth}:${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env.prod}@atelier-postgres:5432/auth_db
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
-      JWT_ACCESS_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.prod}
-      JWT_REFRESH_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.prod}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env.prod}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env.prod}
       JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
-      SMTP_HOST: ${SMTP_HOST:-atelier-mailpit}
-      SMTP_PORT: ${SMTP_PORT:-1025}
-      MAILPIT_HOST: atelier-mailpit
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?set MFA_ENCRYPTION_KEY in .env.prod}
+      SEPAY_WEBHOOK_API_KEY: ${SEPAY_WEBHOOK_API_KEY:?set SEPAY_WEBHOOK_API_KEY in .env.prod}
+      TRUST_PROXY_CIDRS: ${TRUST_PROXY_CIDRS:-172.28.0.0/24,127.0.0.1/32}
+      PUBLIC_STOREFRONT_URL: ${PUBLIC_STOREFRONT_URL:-https://tryvibe.vn}
+      SMTP_HOST: ${SMTP_HOST:?set SMTP_HOST in .env.prod}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - auth-customer
+      atelier_internal_net:
         aliases:
           - auth-customer
 
   catalog-lookbook:
-    image: ${IMAGE_REGISTRY:-atelier}/catalog-lookbook:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/catalog-lookbook:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/catalog-lookbook/Dockerfile
     container_name: atelier-catalog-lookbook
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
     secrets:
       - redis_password
       - meilisearch_master_key
+      - minio_secret_key
       - internal_service_secret
     depends_on:
       atelier-postgres:
@@ -334,20 +390,27 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
       MEILISEARCH_HOST: http://atelier-meilisearch:7700
       MEILISEARCH_MASTER_KEY: ${MEILISEARCH_MASTER_KEY:?set MEILISEARCH_MASTER_KEY in .env.prod}
+      MEILISEARCH_MASTER_KEY_FILE: /run/secrets/meilisearch_master_key
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env.prod}
+      MINIO_SECRET_KEY_FILE: /run/secrets/minio_secret_key
+      REVALIDATE_SECRET: ${REVALIDATE_SECRET:?set REVALIDATE_SECRET in .env.prod}
+      STOREFRONT_URL: http://storefront:3000
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - catalog-lookbook
 
   media-pipeline:
-    image: ${IMAGE_REGISTRY:-atelier}/media-pipeline:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/media-pipeline:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/media-pipeline/Dockerfile
     container_name: atelier-media-pipeline
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
@@ -373,19 +436,25 @@ services:
       MINIO_PORT: 9000
       MINIO_USE_SSL: "false"
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env.prod}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env.prod}
       MINIO_SECRET_KEY_FILE: /run/secrets/minio_secret_key
+      MINIO_BUCKET_PUBLIC: atelier-public
+      MINIO_BUCKET_GARMENTS: atelier-garments
+      MINIO_BUCKET_PRIVATE_TRYON: atelier-private-tryon
+      MINIO_BUCKET_DOCUMENTS: atelier-documents
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - media-pipeline
 
   inventory:
-    image: ${IMAGE_REGISTRY:-atelier}/inventory:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/inventory:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/inventory/Dockerfile
     container_name: atelier-inventory
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
@@ -409,16 +478,17 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?set RABBITMQ_USER in .env.prod}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env.prod}@atelier-rabbitmq:5672/
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - inventory
 
   cart-outfit:
-    image: ${IMAGE_REGISTRY:-atelier}/cart-outfit:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/cart-outfit:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/cart-outfit/Dockerfile
     container_name: atelier-cart-outfit
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 256m
     logging: *prod-logging
@@ -439,18 +509,18 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
       CATALOG_SERVICE_URL: http://catalog-lookbook:4002
       INVENTORY_SERVICE_URL: http://inventory:4004
-      PAYMENT_PROMO_SERVICE_URL: http://payment-promo:4007
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - cart-outfit
 
   order-rma:
-    image: ${IMAGE_REGISTRY:-atelier}/order-rma:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/order-rma:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/order-rma/Dockerfile
     container_name: atelier-order-rma
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
@@ -469,31 +539,45 @@ services:
       ORDER_SERVICE_PORT: 4006
       ORDER_DATABASE_URL: postgresql://${ORDER_DB_USER:-svc_order}:${ORDER_DB_PASSWORD:?set ORDER_DB_PASSWORD in .env.prod}@atelier-postgres:5432/order_db
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?set RABBITMQ_USER in .env.prod}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env.prod}@atelier-rabbitmq:5672/
+      GHN_WEBHOOK_SECRET: ${GHN_WEBHOOK_SECRET:?set GHN_WEBHOOK_SECRET in .env.prod}
+      GHTK_WEBHOOK_SECRET: ${GHTK_WEBHOOK_SECRET:?set GHTK_WEBHOOK_SECRET in .env.prod}
+      AHAMOVE_WEBHOOK_SECRET: ${AHAMOVE_WEBHOOK_SECRET:?set AHAMOVE_WEBHOOK_SECRET in .env.prod}
+      VIETTELPOST_WEBHOOK_SECRET: ${VIETTELPOST_WEBHOOK_SECRET:?set VIETTELPOST_WEBHOOK_SECRET in .env.prod}
       INVENTORY_SERVICE_URL: http://inventory:4004
       PAYMENT_SERVICE_URL: http://payment-promo:4007
       CART_SERVICE_URL: http://cart-outfit:4005
       NOTIFY_SERVICE_URL: http://notify-review:4008
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - order-rma
+      atelier_internal_net:
         aliases:
           - order-rma
 
   payment-promo:
-    image: ${IMAGE_REGISTRY:-atelier}/payment-promo:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/payment-promo:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/payment-promo/Dockerfile
     container_name: atelier-payment-promo
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
     secrets:
+      - redis_password
       - rabbitmq_password
+      - minio_secret_key
       - internal_service_secret
     depends_on:
       atelier-postgres:
         condition: service_healthy
+      atelier-redis:
+        condition: service_healthy
       atelier-rabbitmq:
+        condition: service_healthy
+      atelier-minio:
         condition: service_healthy
     environment:
       <<: *common-otel-env
@@ -501,19 +585,37 @@ services:
       PORT: 4007
       PAYMENT_SERVICE_PORT: 4007
       PAYMENT_DATABASE_URL: postgresql://${PAYMENT_DB_USER:-svc_payment}:${PAYMENT_DB_PASSWORD:?set PAYMENT_DB_PASSWORD in .env.prod}@atelier-postgres:5432/payment_db
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?set RABBITMQ_USER in .env.prod}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env.prod}@atelier-rabbitmq:5672/
+      MINIO_ENDPOINT: atelier-minio
+      MINIO_PORT: 9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env.prod}
+      MINIO_SECRET_KEY_FILE: /run/secrets/minio_secret_key
+      SEPAY_WEBHOOK_API_KEY: ${SEPAY_WEBHOOK_API_KEY:?set SEPAY_WEBHOOK_API_KEY in .env.prod}
+      VIETQR_WEBHOOK_SECRET: ${VIETQR_WEBHOOK_SECRET:?set VIETQR_WEBHOOK_SECRET in .env.prod}
+      VNPAY_WEBHOOK_SECRET: ${VNPAY_WEBHOOK_SECRET:?set VNPAY_WEBHOOK_SECRET in .env.prod}
+      MOMO_WEBHOOK_SECRET: ${MOMO_WEBHOOK_SECRET:?set MOMO_WEBHOOK_SECRET in .env.prod}
+      RECEIPT_HMAC_SECRET: ${RECEIPT_HMAC_SECRET:?set RECEIPT_HMAC_SECRET in .env.prod}
+      HERO_PREVIEW_HMAC_SECRET: ${HERO_PREVIEW_HMAC_SECRET:?set HERO_PREVIEW_HMAC_SECRET in .env.prod}
+      AGENCY_VAULT_ENCRYPTION_KEY: ${AGENCY_VAULT_ENCRYPTION_KEY:?set AGENCY_VAULT_ENCRYPTION_KEY in .env.prod}
+      PUBLIC_STOREFRONT_URL: ${PUBLIC_STOREFRONT_URL:-https://tryvibe.vn}
       ORDER_SERVICE_URL: http://order-rma:4006
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - payment-promo
+      atelier_internal_net:
         aliases:
           - payment-promo
 
   notify-review:
-    image: ${IMAGE_REGISTRY:-atelier}/notify-review:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/notify-review:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/notify-review/Dockerfile
     container_name: atelier-notify-review
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
@@ -528,8 +630,6 @@ services:
         condition: service_healthy
       atelier-rabbitmq:
         condition: service_healthy
-      atelier-mailpit:
-        condition: service_healthy
     environment:
       <<: *common-otel-env
       SERVICE_NAME: notify-review
@@ -538,24 +638,34 @@ services:
       NOTIFY_DATABASE_URL: postgresql://${NOTIFY_DB_USER:-svc_notify}:${NOTIFY_DB_PASSWORD:?set NOTIFY_DB_PASSWORD in .env.prod}@atelier-postgres:5432/notify_db
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?set RABBITMQ_USER in .env.prod}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env.prod}@atelier-rabbitmq:5672/
-      SMTP_HOST: ${SMTP_HOST:-atelier-mailpit}
-      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_HOST: ${SMTP_HOST:?set SMTP_HOST in .env.prod}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      PUBLIC_STOREFRONT_URL: ${PUBLIC_STOREFRONT_URL:-https://tryvibe.vn}
       CATALOG_SERVICE_URL: http://catalog-lookbook:4002
+      AI_TRYON_SERVICE_URL: http://ai-tryon-api:4009
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - notify-review
+      atelier_internal_net:
         aliases:
           - notify-review
 
   # ===========================================================================
-  # 3. AI Virtual Try-On (Split API + Standalone RabbitMQ/Auto-Purge Worker)
+  # 3. AI Virtual Try-On (STRICTLY `atelier_internal_net`)
   # ===========================================================================
 
   ai-tryon-api:
-    image: ${IMAGE_REGISTRY:-atelier}/ai-tryon:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/ai-tryon:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/ai-tryon/Dockerfile
     container_name: atelier-ai-tryon-api
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 1024m
     logging: *prod-logging
@@ -600,25 +710,37 @@ services:
       INTERNAL_SERVICE_SECRET_FILE: /run/secrets/internal_service_secret
       BFF_URL: http://bff:4000
       CATALOG_SERVICE_URL: http://catalog-lookbook:4002
-      TRYON_PROVIDER: ${TRYON_PROVIDER:-auto}
+      TRYON_ENGINE_STRATEGY: ${TRYON_ENGINE_STRATEGY:-self_hosted}
+      TRYON_ALLOW_ZEROGPU_FALLBACK: ${TRYON_ALLOW_ZEROGPU_FALLBACK:-false}
+      TRYON_PROVIDER: ${TRYON_PROVIDER:-self_hosted}
+      LOCAL_VTON_WORKER_URL: ${LOCAL_VTON_WORKER_URL:-http://ai-tryon-gpu-worker:4019}
+      LOCAL_VTON_ENDPOINT: ${LOCAL_VTON_ENDPOINT:-http://ai-tryon-gpu-worker:4019}
+      LOCAL_VTON_WORKER_SECRET: ${LOCAL_VTON_WORKER_SECRET:?set LOCAL_VTON_WORKER_SECRET in .env.prod}
+      TRYON_TEMP_ENCRYPTION_KEY: ${TRYON_TEMP_ENCRYPTION_KEY:?set TRYON_TEMP_ENCRYPTION_KEY in .env.prod}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MAIN_MODEL: ${OLLAMA_MAIN_MODEL:-qwen3.5:4b}
+      OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-qwen3.5:4b}
       TRYON_PURGE_TTL_MINUTES: 15
       TRYON_ENABLE_BACKGROUND_PURGE: "false"
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ../.project-data/ai-models:/app/.project-data/ai-models
       - ../.project-data/tmp/ai-tryon-api:/app/.project-data/tmp
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - ai-tryon-api
           - ai-tryon
 
   ai-tryon-worker:
-    image: ${IMAGE_REGISTRY:-atelier}/ai-tryon:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/ai-tryon:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: services/ai-tryon/Dockerfile
     container_name: atelier-ai-tryon-worker
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 1536m
     logging: *prod-logging
@@ -661,33 +783,100 @@ services:
       INTERNAL_SERVICE_SECRET_FILE: /run/secrets/internal_service_secret
       BFF_URL: http://bff:4000
       CATALOG_SERVICE_URL: http://catalog-lookbook:4002
-      TRYON_PROVIDER: ${TRYON_PROVIDER:-auto}
+      TRYON_ENGINE_STRATEGY: ${TRYON_ENGINE_STRATEGY:-self_hosted}
+      TRYON_ALLOW_ZEROGPU_FALLBACK: ${TRYON_ALLOW_ZEROGPU_FALLBACK:-false}
+      TRYON_PROVIDER: ${TRYON_PROVIDER:-self_hosted}
+      LOCAL_VTON_WORKER_URL: ${LOCAL_VTON_WORKER_URL:-http://ai-tryon-gpu-worker:4019}
+      LOCAL_VTON_ENDPOINT: ${LOCAL_VTON_ENDPOINT:-http://ai-tryon-gpu-worker:4019}
+      LOCAL_VTON_WORKER_SECRET: ${LOCAL_VTON_WORKER_SECRET:?set LOCAL_VTON_WORKER_SECRET in .env.prod}
+      TRYON_TEMP_ENCRYPTION_KEY: ${TRYON_TEMP_ENCRYPTION_KEY:?set TRYON_TEMP_ENCRYPTION_KEY in .env.prod}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MAIN_MODEL: ${OLLAMA_MAIN_MODEL:-qwen3.5:4b}
+      OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-qwen3.5:4b}
       TRYON_PURGE_TTL_MINUTES: 15
       TRYON_ENABLE_BACKGROUND_PURGE: "true"
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ../.project-data/ai-models:/app/.project-data/ai-models
       - ../.project-data/tmp/ai-tryon-worker:/app/.project-data/tmp
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - ai-tryon-worker
+
+  ai-tryon-gpu-worker:
+    image: ${IMAGE_REGISTRY:-atelier}/ai-tryon-gpu-worker:${IMAGE_TAG:-v9.0.0}
+    build:
+      context: ..
+      dockerfile: services/ai-tryon-worker/Dockerfile
+    container_name: atelier-ai-tryon-gpu-worker
+    <<: *hardened
+    profiles:
+      - gpu
+    restart: unless-stopped
+    mem_limit: 4096m
+    shm_size: "2gb"
+    logging: *prod-logging
+    environment:
+      APP_ENV: production
+      INFRA_MODE: docker
+      TZ: Asia/Ho_Chi_Minh
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DIFFUSERS_OFFLINE: "1"
+      LOCAL_VTON_OFFLINE_ONLY: "true"
+      LOCAL_VTON_WORKER_HOST: 0.0.0.0
+      LOCAL_VTON_WORKER_PORT: 4019
+      LOCAL_VTON_WORKER_SECRET: ${LOCAL_VTON_WORKER_SECRET:?set LOCAL_VTON_WORKER_SECRET in .env.prod}
+      LOCAL_VTON_MODELS_DIR: /app/.project-data/ai-models
+      TRYON_TMP_DIR: /app/.project-data/tmp
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    expose:
+      - "4019"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ../.project-data/ai-models:/app/.project-data/ai-models:ro
+      - ../.project-data/tmp/ai-tryon-gpu-worker:/app/.project-data/tmp
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4019/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    networks:
+      atelier_internal_net:
+        aliases:
+          - ai-tryon-gpu-worker
 
   # ===========================================================================
   # 4. Zero-Trust BFF Gateway (:4000) & 8-Layer MCP Copilot (:4010)
   # ===========================================================================
 
   bff:
-    image: ${IMAGE_REGISTRY:-atelier}/bff:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/bff:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: apps/bff/Dockerfile
     container_name: atelier-bff
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
     secrets:
       - redis_password
+      - rabbitmq_password
       - internal_service_secret
       - jwt_private_key
     depends_on:
@@ -708,8 +897,13 @@ services:
       SERVICE_NAME: bff
       PORT: 4000
       BFF_PORT: 4000
+      TRUST_PROXY_CIDRS: ${TRUST_PROXY_CIDRS:-172.28.0.0/24,127.0.0.1/32}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?set CORS_ALLOWED_ORIGINS in .env.prod}
+      REVALIDATE_SECRET: ${REVALIDATE_SECRET:?set REVALIDATE_SECRET in .env.prod}
+      GUEST_ORDER_TOKEN_SECRET: ${GUEST_ORDER_TOKEN_SECRET:?set GUEST_ORDER_TOKEN_SECRET in .env.prod}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env.prod}
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
-      JWT_ACCESS_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.prod}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env.prod}
       JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
       AUTH_SERVICE_URL: http://auth-customer:4001
       CATALOG_SERVICE_URL: http://catalog-lookbook:4002
@@ -722,23 +916,29 @@ services:
       TRYON_SERVICE_URL: http://ai-tryon-api:4009
       AI_TRYON_SERVICE_URL: http://ai-tryon-api:4009
       MCP_COPILOT_URL: http://mcp-copilot:4010
-      MAILPIT_HOST: atelier-mailpit
+      STOREFRONT_URL: http://storefront:3000
+      PUBLIC_STOREFRONT_URL: ${PUBLIC_STOREFRONT_URL:-https://tryvibe.vn}
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - bff
+      atelier_internal_net:
         aliases:
           - bff
 
   mcp-copilot:
-    image: ${IMAGE_REGISTRY:-atelier}/mcp-copilot:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/mcp-copilot:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: apps/mcp-copilot/Dockerfile
     container_name: atelier-mcp-copilot
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
     secrets:
       - internal_service_secret
+      - meilisearch_master_key
     depends_on:
       atelier-postgres:
         condition: service_healthy
@@ -748,18 +948,32 @@ services:
       <<: *common-otel-env
       SERVICE_NAME: mcp-copilot
       PORT: 4010
+      MCP_COPILOT_HOST: 0.0.0.0
       MCP_COPILOT_PORT: 4010
       BFF_URL: http://bff:4000
+      AUTH_SERVICE_URL: http://auth-customer:4001
+      AI_TRYON_SERVICE_URL: http://ai-tryon-api:4009
       RAG_VECTOR_DATABASE_URL: postgresql://${RAG_DB_USER:-svc_rag}:${RAG_DB_PASSWORD:?set RAG_DB_PASSWORD in .env.prod}@atelier-postgres:5432/rag_vector_db
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.prod}@atelier-redis:6379/0
+      MEILISEARCH_HOST: http://atelier-meilisearch:7700
+      MEILISEARCH_MASTER_KEY: ${MEILISEARCH_MASTER_KEY:?set MEILISEARCH_MASTER_KEY in .env.prod}
+      CHAT_PII_ENCRYPTION_KEY: ${CHAT_PII_ENCRYPTION_KEY:?set CHAT_PII_ENCRYPTION_KEY in .env.prod}
+      CHAT_STORAGE_MASTER_KEY: ${CHAT_STORAGE_MASTER_KEY:?set CHAT_STORAGE_MASTER_KEY in .env.prod}
+      CHAT_INTEGRITY_HMAC_SECRET: ${CHAT_INTEGRITY_HMAC_SECRET:?set CHAT_INTEGRITY_HMAC_SECRET in .env.prod}
+      CHAT_BLIND_INDEX_SECRET: ${CHAT_BLIND_INDEX_SECRET:?set CHAT_BLIND_INDEX_SECRET in .env.prod}
       AI_PROVIDER: ${AI_PROVIDER:-ollama}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      OLLAMA_MAIN_MODEL: ${OLLAMA_MAIN_MODEL:-qwen2.5:7b}
-      OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-qwen2.5:3b}
+      OLLAMA_MAIN_MODEL: ${OLLAMA_MAIN_MODEL:-qwen3.5:4b}
+      OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-qwen3.5:4b}
       OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      TRYON_ENGINE_STRATEGY: ${TRYON_ENGINE_STRATEGY:-self_hosted}
+      TRYON_ALLOW_ZEROGPU_FALLBACK: ${TRYON_ALLOW_ZEROGPU_FALLBACK:-false}
+      TRYON_PROVIDER: ${TRYON_PROVIDER:-self_hosted}
+      LOCAL_VTON_WORKER_URL: ${LOCAL_VTON_WORKER_URL:-http://ai-tryon-gpu-worker:4019}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      atelier_net:
+      atelier_internal_net:
         aliases:
           - mcp-copilot
 
@@ -768,15 +982,16 @@ services:
   # ===========================================================================
 
   storefront:
-    image: ${IMAGE_REGISTRY:-atelier}/storefront:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/storefront:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: apps/storefront/Dockerfile
       args:
-        NEXT_PUBLIC_BFF_URL: ${STOREFRONT_PUBLIC_BFF_URL:-https://localhost}
-        NEXT_PUBLIC_WS_URL: ${STOREFRONT_PUBLIC_WS_URL:-https://localhost}
+        NEXT_PUBLIC_BFF_URL: ${STOREFRONT_PUBLIC_BFF_URL:-https://tryvibe.vn}
+        NEXT_PUBLIC_WS_URL: ${STOREFRONT_PUBLIC_WS_URL:-https://tryvibe.vn}
         BFF_INTERNAL_URL: http://bff:4000
     container_name: atelier-storefront
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 512m
     logging: *prod-logging
@@ -785,25 +1000,32 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      APP_ENV: production
       HOSTNAME: 0.0.0.0
       PORT: 3000
       BFF_INTERNAL_URL: http://bff:4000
-      NEXT_PUBLIC_BFF_URL: ${STOREFRONT_PUBLIC_BFF_URL:-https://localhost}
-      NEXT_PUBLIC_WS_URL: ${STOREFRONT_PUBLIC_WS_URL:-https://localhost}
+      MINIO_INTERNAL_URL: http://atelier-minio:9000
+      REVALIDATE_SECRET: ${REVALIDATE_SECRET:?set REVALIDATE_SECRET in .env.prod}
+      NEXT_PUBLIC_BFF_URL: ${STOREFRONT_PUBLIC_BFF_URL:-https://tryvibe.vn}
+      NEXT_PUBLIC_WS_URL: ${STOREFRONT_PUBLIC_WS_URL:-https://tryvibe.vn}
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - storefront
+      atelier_internal_net:
         aliases:
           - storefront
 
   admin-portal:
-    image: ${IMAGE_REGISTRY:-atelier}/admin-portal:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-atelier}/admin-portal:${IMAGE_TAG:-v9.0.0}
     build:
       context: ..
       dockerfile: apps/admin-portal/Dockerfile
       args:
-        NEXT_PUBLIC_BFF_URL: ${ADMIN_PUBLIC_BFF_URL:-https://admin.localhost}
-        NEXT_PUBLIC_WS_URL: ${ADMIN_PUBLIC_WS_URL:-https://admin.localhost}
+        NEXT_PUBLIC_BFF_URL: ${ADMIN_PUBLIC_BFF_URL:-https://admin.tryvibe.vn}
+        NEXT_PUBLIC_WS_URL: ${ADMIN_PUBLIC_WS_URL:-https://admin.tryvibe.vn}
     container_name: atelier-admin-portal
+    <<: *hardened
     restart: unless-stopped
     mem_limit: 384m
     logging: *prod-logging
@@ -812,23 +1034,38 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      APP_ENV: production
       HOSTNAME: 0.0.0.0
       PORT: 3001
       BFF_INTERNAL_URL: http://bff:4000
-      NEXT_PUBLIC_BFF_URL: ${ADMIN_PUBLIC_BFF_URL:-https://admin.localhost}
-      NEXT_PUBLIC_WS_URL: ${ADMIN_PUBLIC_WS_URL:-https://admin.localhost}
+      MINIO_INTERNAL_URL: http://atelier-minio:9000
+      NEXT_PUBLIC_BFF_URL: ${ADMIN_PUBLIC_BFF_URL:-https://admin.tryvibe.vn}
+      NEXT_PUBLIC_WS_URL: ${ADMIN_PUBLIC_WS_URL:-https://admin.tryvibe.vn}
     networks:
-      atelier_net:
+      atelier_edge_net:
+        aliases:
+          - admin-portal
+      atelier_internal_net:
         aliases:
           - admin-portal
 
   # ===========================================================================
-  # 6. NGINX TLS 1.2/1.3 Reverse Proxy (:80 / :443)
+  # 6. NGINX TLS 1.2/1.3 Reverse Proxy (:80 / :443) — STRICTLY `atelier_edge_net`
   # ===========================================================================
 
   atelier-nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.27.4-alpine
     container_name: atelier-nginx
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - DAC_READ_SEARCH
+      - CHOWN
+      - SETGID
+      - SETUID
     restart: unless-stopped
     mem_limit: 128m
     logging: *prod-logging
@@ -842,10 +1079,8 @@ services:
     ports:
       - "${NGINX_HTTP_PORT:-80}:80"
       - "${NGINX_HTTPS_PORT:-443}:443"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/certs:/etc/nginx/certs:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q --no-check-certificate -O- https://127.0.0.1/nginx-health | grep -q OK"]
@@ -854,10 +1089,16 @@ services:
       retries: 10
       start_period: 5s
     networks:
-      atelier_net:
+      atelier_edge_net:
         aliases:
           - nginx
 
 networks:
-  atelier_net:
+  atelier_edge_net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  atelier_internal_net:
+    driver: bridge
+    internal: true

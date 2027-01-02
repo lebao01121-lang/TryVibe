@@ -7,11 +7,11 @@ import {
   McpToolName,
   McpToolSchemas,
   Permission,
-  RESTRICTED_COST_FIELDS,
   Role,
   canReadCostPrice,
   hasPermission,
   isLayer5RestrictedFieldKey,
+  redactRestrictedFields,
 } from '@atelier/contracts';
 import {
   TRACEPARENT_HEADER,
@@ -23,6 +23,7 @@ export interface CallerAuthContext {
   bearerToken: string;
   userId: string;
   roles: readonly Role[];
+  permissions?: readonly Permission[];
   supplierId?: string;
   correlationId: string;
   traceparent?: string;
@@ -168,6 +169,9 @@ export class JwtPassThroughContext {
       ...context,
       bearerToken: normalizedToken,
       roles: Object.freeze([...context.roles]),
+      ...(Array.isArray(context.permissions)
+        ? { permissions: Object.freeze([...context.permissions]) }
+        : {}),
     });
 
     return this.storage.run(frozenContext, callback);
@@ -310,8 +314,12 @@ export function authorizeToolCall(
     }
   }
 
-  const missingPermissions = requiredPermissions.filter(
-    (perm) => !hasPermission(context.roles, perm),
+  const isSuperAdmin = context.roles.includes(Role.SUPER_ADMIN);
+  const hasExplicitPermissions = Array.isArray(context.permissions);
+  const missingPermissions = requiredPermissions.filter((perm) =>
+    hasExplicitPermissions && !isSuperAdmin
+      ? !context.permissions!.includes(perm)
+      : !hasPermission(context.roles, perm),
   );
 
   if (missingPermissions.length > 0) {
@@ -346,91 +354,17 @@ export function assertAuthorizedToolCall(
   }
 }
 
-const RESTRICTED_FIELD_SET: ReadonlySet<string> = new Set([
-  ...LAYER5_RESTRICTED_FIELD_KEYS,
-  ...RESTRICTED_COST_FIELDS,
-]);
-
-const RESTRICTED_FIELD_LOWER_SET: ReadonlySet<string> = new Set(
-  Array.from(RESTRICTED_FIELD_SET).map((key) => key.toLowerCase()),
-);
-
-function isRestrictedFieldKey(key: string): boolean {
-  if (!key) {
-    return false;
-  }
-  if (
-    RESTRICTED_FIELD_SET.has(key) ||
-    isLayer5RestrictedFieldKey(key)
-  ) {
-    return true;
-  }
-  return RESTRICTED_FIELD_LOWER_SET.has(key.toLowerCase());
-}
-
-function stripRestrictedRecursive(
-  value: unknown,
-  seen: WeakSet<object>,
-): unknown {
-  if (value === null || value === undefined || typeof value !== 'object') {
-    return value;
-  }
-
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-
-  if (seen.has(value)) {
-    return undefined;
-  }
-  seen.add(value);
-
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item) => stripRestrictedRecursive(item, seen));
-    }
-
-    const record = value as Record<string, unknown>;
-    const cleaned: Record<string, unknown> = {};
-
-    for (const [key, entryValue] of Object.entries(record)) {
-      if (isRestrictedFieldKey(key)) {
-        continue;
-      }
-      cleaned[key] = stripRestrictedRecursive(entryValue, seen);
-    }
-
-    return cleaned;
-  } finally {
-    seen.delete(value);
-  }
-}
+export { redactRestrictedFields };
 
 export function canRolesReadCostFields(
   roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
 ): boolean {
-  const roleList = Array.isArray(roles) ? roles : [roles];
-  if (
-    roleList.includes(Role.SUPER_ADMIN) ||
-    roleList.includes(Role.WAREHOUSE_MANAGER)
-  ) {
-    return true;
-  }
-  return canReadCostPrice(roleList);
-}
-
-export function redactRestrictedFields<T>(
-  payload: T,
-  roles: readonly Role[] | Role,
-): T {
-  if (canRolesReadCostFields(roles)) {
-    return payload;
-  }
-  return stripRestrictedRecursive(payload, new WeakSet<object>()) as T;
+  return canReadCostPrice(roles, grantedPermissions);
 }
 
 const STOREFRONT_INTERNAL_FIELD_SET: ReadonlySet<string> = new Set([
-  ...RESTRICTED_FIELD_SET,
+  ...LAYER5_RESTRICTED_FIELD_KEYS,
   'supplierId',
   'supplier_id',
   'supplierName',
@@ -462,7 +396,7 @@ const STOREFRONT_INTERNAL_FIELD_SET: ReadonlySet<string> = new Set([
 ]);
 
 function isStorefrontInternalKey(key: string): boolean {
-  if (isRestrictedFieldKey(key) || STOREFRONT_INTERNAL_FIELD_SET.has(key)) {
+  if (isLayer5RestrictedFieldKey(key) || STOREFRONT_INTERNAL_FIELD_SET.has(key)) {
     return true;
   }
   const lower = key.toLowerCase();

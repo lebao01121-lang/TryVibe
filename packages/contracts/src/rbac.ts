@@ -91,6 +91,11 @@ export const PortalSchema = z.enum([
   Portal.PARTNER_PORTAL,
 ]);
 
+export const ACTIVE_PORTALS: readonly Portal[] = [
+  Portal.STOREFRONT,
+  Portal.ADMIN_PORTAL,
+] as const;
+
 export const ACTIVE_LOGIN_ROLES: readonly Role[] = [
   Role.SUPER_ADMIN,
   Role.CATALOG_AI_OPERATOR,
@@ -99,21 +104,35 @@ export const ACTIVE_LOGIN_ROLES: readonly Role[] = [
   Role.CUSTOMER,
 ] as const;
 
+export const ASSIGNABLE_ROLES: readonly Role[] = ACTIVE_LOGIN_ROLES;
+
+export const AUTH_PERMISSIONS_UPDATED_EVENT = 'auth:permissions_updated' as const;
+
+export type AuthPermissionsUpdatedReason =
+  | 'ROLES_UPDATED'
+  | 'ROLE_PERMISSIONS_UPDATED'
+  | 'STATUS_UPDATED';
+
+export interface AuthPermissionsUpdatedEventPayload {
+  userId?: string;
+  roleId?: string;
+  roles?: Role[];
+  status?: string;
+  permissionVersion?: number;
+  reason: AuthPermissionsUpdatedReason;
+  updatedAt: string;
+}
+
 /**
  * Architecture v9.0 (2 Portals :3000 & :3001):
  * `SUPPLIER` is preserved in `Role` & `ROLE_DISPLAY_LABELS_VI` strictly for historical
- * `audit_logs` / `IamAuditTab` display, but accounts holding `Role.SUPPLIER` are hard-blocked
- * from logging in, refreshing sessions, or minting new tokens.
+ * `audit_logs` / `IamAuditTab` display. Accounts holding ONLY `[Role.SUPPLIER]` (or empty roles)
+ * are blocked from login, whereas active accounts that carry at least one valid role in
+ * `ACTIVE_LOGIN_ROLES` are allowed even if a legacy `SUPPLIER` link has not yet been pruned.
  */
 export function isLoginAllowedForRoles(roles: readonly Role[] | Role): boolean {
   const roleList: readonly Role[] = typeof roles === 'string' ? [roles] : roles;
-  if (roleList.length === 0) {
-    return false;
-  }
-  if (roleList.includes(Role.SUPPLIER)) {
-    return false;
-  }
-  return roleList.some((role) => ACTIVE_LOGIN_ROLES.includes(role));
+  return roleList.length > 0 && roleList.some((role) => ACTIVE_LOGIN_ROLES.includes(role));
 }
 
 export const ADMIN_PORTAL_ROLES: readonly Role[] = [
@@ -510,6 +529,59 @@ export const STAGE8_MARKETING_RESTRICTED_FIELD_KEYS = [
   'netProfitVnd',
 ] as const;
 
+export const WAVE2_ERP_RESTRICTED_FIELD_KEYS = [
+  // Wave 2 ERP Audit: complete coverage for WAC, Landed Cost, COGS, Seeding COGS, Supplier Margins & Internal Cost keys
+  'wac',
+  'moving_wac_vnd',
+  'movingWacVnd',
+  'opening_wac_vnd',
+  'openingWacVnd',
+  'sku_wac_vnd',
+  'skuWacVnd',
+  'landed_cost',
+  'landedCost',
+  'gross_cogs_vnd',
+  'grossCogsVnd',
+  'realized_cogs_30d_vnd',
+  'realizedCogs30dVnd',
+  'total_seeding_cogs_vnd',
+  'totalSeedingCogsVnd',
+  'supplier_margin_vnd',
+  'supplierMarginVnd',
+  'supplier_margin_pct',
+  'supplierMarginPct',
+  'supplier_gross_profit_vnd',
+  'supplierGrossProfitVnd',
+  'supplier_gross_margin_pct',
+  'supplierGrossMarginPct',
+  'supplier_profit_vnd',
+  'supplierProfitVnd',
+  'internal_cost_vnd',
+  'internalCostVnd',
+  'internal_unit_cost_vnd',
+  'internalUnitCostVnd',
+  'internal_margin_pct',
+  'internalMarginPct',
+  'quoted_unit_cost_vnd',
+  'quotedUnitCostVnd',
+  'proposed_unit_cost_vnd',
+  'proposedUnitCostVnd',
+  'target_unit_cost_vnd',
+  'targetUnitCostVnd',
+  'po_unit_cost_vnd',
+  'poUnitCostVnd',
+  'tier_unit_cost_vnd',
+  'tierUnitCostVnd',
+  'debit_note_total_vnd',
+  'debitNoteTotalVnd',
+  'ending_inventory_value_vnd',
+  'endingInventoryValueVnd',
+  'gross_profit_30d_vnd',
+  'grossProfit30dVnd',
+  'line_return_value_vnd',
+  'lineReturnValueVnd',
+] as const;
+
 export const LAYER5_RESTRICTED_FIELD_KEYS = [
   // Legacy & existing cost/margin keys
   'cost_price',
@@ -553,6 +625,8 @@ export const LAYER5_RESTRICTED_FIELD_KEYS = [
   ...STAGE9B_RESTRICTED_FIELD_KEYS,
   // Stage 8 Marketing Upgrade: Campaign True Net ROAS & KOL Seeding COGS/WAC keys
   ...STAGE8_MARKETING_RESTRICTED_FIELD_KEYS,
+  // Wave 2 ERP Audit: complete WAC, Landed Cost, COGS, Supplier Margin & Internal Cost keys
+  ...WAVE2_ERP_RESTRICTED_FIELD_KEYS,
 ] as const;
 
 export type Layer5RestrictedFieldKey = (typeof LAYER5_RESTRICTED_FIELD_KEYS)[number];
@@ -581,11 +655,76 @@ export function isLayer5RestrictedFieldKey(key: string): boolean {
  */
 export const RESTRICTED_COST_FIELDS = LAYER5_RESTRICTED_FIELD_KEYS;
 
-export function canReadCostPrice(roles: readonly Role[] | Role): boolean {
-  return hasAnyPermission(roles, [
+export function canReadCostPrice(
+  roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
+): boolean {
+  const roleList: readonly Role[] = typeof roles === 'string' ? [roles] : roles;
+  if (Array.isArray(grantedPermissions)) {
+    return (
+      roleList.includes(Role.SUPER_ADMIN) ||
+      grantedPermissions.includes(Permission.FINANCE_COST_PRICE_READ) ||
+      grantedPermissions.includes(Permission.PROCUREMENT_COST_PRICE_READ)
+    );
+  }
+  return hasAnyPermission(roleList, [
     Permission.FINANCE_COST_PRICE_READ,
     Permission.PROCUREMENT_COST_PRICE_READ,
   ]);
+}
+
+function stripLayer5RestrictedRecursive(
+  value: unknown,
+  seen: WeakSet<object>,
+): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+
+  if (seen.has(value)) {
+    return undefined;
+  }
+  seen.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => stripLayer5RestrictedRecursive(item, seen));
+    }
+
+    const record = value as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = {};
+
+    for (const [key, entryValue] of Object.entries(record)) {
+      if (isLayer5RestrictedFieldKey(key)) {
+        continue;
+      }
+      cleaned[key] = stripLayer5RestrictedRecursive(entryValue, seen);
+    }
+
+    return cleaned;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Canonical Layer-5 role-aware field redactor shared across contracts, BFF, and AI harness.
+ * Preserves cost/WAC/Landed Cost/COGS/margin fields ONLY when `canReadCostPrice(roles, grantedPermissions)`
+ * is true; strips 100% of `LAYER5_RESTRICTED_FIELD_KEYS` recursively for all unauthorized callers.
+ */
+export function redactRestrictedFields<T>(
+  payload: T,
+  roles: readonly Role[] | Role,
+  grantedPermissions?: readonly Permission[],
+): T {
+  if (canReadCostPrice(roles, grantedPermissions)) {
+    return payload;
+  }
+  return stripLayer5RestrictedRecursive(payload, new WeakSet<object>()) as T;
 }
 
 export const SUPER_ADMIN_ONLY_STEPUP_PERMISSIONS = [

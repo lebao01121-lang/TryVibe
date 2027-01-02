@@ -34,6 +34,18 @@ openssl rand -hex 32    | tr -d '\n' > infra/secrets/meilisearch_master_key.txt
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out infra/secrets/jwt_private_key.pem
 
 chmod 600 infra/secrets/*.txt infra/secrets/*.pem
+# Grant read-only group access to non-root `atelier` container user (UID/GID 1001) for Docker Compose file-secrets:
+chgrp 1001 infra/secrets/*.txt infra/secrets/*.pem && chmod 640 infra/secrets/*.txt infra/secrets/*.pem
+
+# Pre-create persistent bind-mount directories with matching container UIDs so `cap_drop: [ALL]` services never hit EACCES:
+mkdir -p \
+  .project-data/volumes/{atelier_pgdata,atelier_redisdata,atelier_meilidata,atelier_rmqdata/mnesia,atelier_miniodata,atelier_grafana,atelier_prometheus,atelier_loki,atelier_tempo} \
+  .project-data/ai-models \
+  .project-data/tmp/{ai-tryon-api,ai-tryon-worker,ai-tryon-gpu-worker}
+chown -R 1001:1001 .project-data/tmp/{ai-tryon-api,ai-tryon-worker,ai-tryon-gpu-worker} .project-data/ai-models
+chown -R 472:472   .project-data/volumes/atelier_grafana
+chown -R 65534:65534 .project-data/volumes/atelier_prometheus
+chown -R 10001:10001 .project-data/volumes/{atelier_loki,atelier_tempo}
 ```
 
 ## Isolated Per-Service PostgreSQL Passwords (Least-Privilege Rotation)
@@ -74,6 +86,15 @@ for var in \
 done
 chmod 600 .env.prod
 ```
+
+### 1b. Populate Mandatory Production Application & Security Variables in `.env.prod`
+
+In addition to the 10 `*_DB_PASSWORD` variables above, `infra/docker-compose.prod.yml` fails closed unless `.env.prod` explicitly defines non-default values for:
+
+- **Infrastructure & Broker**: `POSTGRES_USER`, `REDIS_PASSWORD`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_SECRET_KEY`, `MEILISEARCH_MASTER_KEY`, `INTERNAL_SERVICE_SECRET`, `GRAFANA_ADMIN_PASSWORD` (when `--profile observability` is active).
+- **Auth, JWT, MFA & Origins**: `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` (distinct secrets), `MFA_ENCRYPTION_KEY`, `CORS_ALLOWED_ORIGINS` (e.g. `https://tryvibe.vn,https://admin.tryvibe.vn`), `PUBLIC_STOREFRONT_URL` (e.g. `https://tryvibe.vn`), `REVALIDATE_SECRET`, `GUEST_ORDER_TOKEN_SECRET`, `SMTP_HOST` (+ `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`).
+- **Payments, Shipping & Vault**: `SEPAY_WEBHOOK_API_KEY`, `VIETQR_WEBHOOK_SECRET`, `VNPAY_WEBHOOK_SECRET`, `MOMO_WEBHOOK_SECRET`, `RECEIPT_HMAC_SECRET`, `HERO_PREVIEW_HMAC_SECRET`, `AGENCY_VAULT_ENCRYPTION_KEY` (>= 32 bytes), `GHN_WEBHOOK_SECRET`, `GHTK_WEBHOOK_SECRET`, `AHAMOVE_WEBHOOK_SECRET`, `VIETTELPOST_WEBHOOK_SECRET`.
+- **AI Try-On & Chat Crypto**: `LOCAL_VTON_WORKER_SECRET`, `TRYON_TEMP_ENCRYPTION_KEY` (>= 32 bytes), `CHAT_PII_ENCRYPTION_KEY`, `CHAT_STORAGE_MASTER_KEY`, `CHAT_INTEGRITY_HMAC_SECRET`, `CHAT_BLIND_INDEX_SECRET` (each >= 32 bytes).
 
 ### 2. Rotate `svc_*` Role Passwords on Production Bootstrap
 

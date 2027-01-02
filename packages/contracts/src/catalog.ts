@@ -1,21 +1,84 @@
 import { z } from 'zod';
+import { BRAND_IDENTITY } from './brand';
 import { FitPreference, FitPreferenceSchema } from './auth';
 import { ProductFitStatsDtoSchema, VerifiedReviewDtoSchema } from './reviews';
 import { TryOnGarmentCategorySchema } from './tryon';
 
+export const YAME_CANONICAL_FIT_CODES = [
+  'F1_ATHLETIC',
+  'F2_SLIM',
+  'F3_REGULAR',
+  'F4_LOOSE',
+  'F5_BOXY_BAGGY',
+] as const;
+export type YaMeFitCode = (typeof YAME_CANONICAL_FIT_CODES)[number];
+
+export const YAME_FIT_TYPES = [
+  ...YAME_CANONICAL_FIT_CODES,
+  'SLIM',
+  'REGULAR',
+  'RELAXED',
+  'OVERSIZE',
+] as const;
+
 export const FitType = {
+  F1_ATHLETIC: 'F1_ATHLETIC',
+  F2_SLIM: 'F2_SLIM',
+  F3_REGULAR: 'F3_REGULAR',
+  F4_LOOSE: 'F4_LOOSE',
+  F5_BOXY_BAGGY: 'F5_BOXY_BAGGY',
+  F5_BOXYY_BAGGY: 'F5_BOXY_BAGGY',
   SLIM: 'SLIM',
   REGULAR: 'REGULAR',
   RELAXED: 'RELAXED',
   OVERSIZE: 'OVERSIZE',
 } as const;
-export type FitType = (typeof FitType)[keyof typeof FitType];
-export const FitTypeSchema = z.enum([
-  FitType.SLIM,
-  FitType.REGULAR,
-  FitType.RELAXED,
-  FitType.OVERSIZE,
-]);
+export type FitType = (typeof YAME_FIT_TYPES)[number];
+
+export const YAME_FIT_LABELS_VI: Readonly<Record<YaMeFitCode, string>> = {
+  F1_ATHLETIC: 'F1 · Ôm Thể Thao (Athletic)',
+  F2_SLIM: 'F2 · Vừa Vặn Tôn Dáng (Slim)',
+  F3_REGULAR: 'F3 · Suông Tiêu Chuẩn (Regular)',
+  F4_LOOSE: 'F4 · Rộng Thoải Mái (Loose)',
+  F5_BOXY_BAGGY: 'F5 · Rộng Thùng Thình (Boxy / Baggy)',
+} as const;
+
+const LEGACY_FIT_TO_YAME: Readonly<Record<string, YaMeFitCode>> = {
+  F1: 'F1_ATHLETIC',
+  F1_ATHLETIC: 'F1_ATHLETIC',
+  ATHLETIC: 'F1_ATHLETIC',
+  F2: 'F2_SLIM',
+  F2_SLIM: 'F2_SLIM',
+  SLIM: 'F2_SLIM',
+  F3: 'F3_REGULAR',
+  F3_REGULAR: 'F3_REGULAR',
+  REGULAR: 'F3_REGULAR',
+  F4: 'F4_LOOSE',
+  F4_LOOSE: 'F4_LOOSE',
+  LOOSE: 'F4_LOOSE',
+  RELAXED: 'F4_LOOSE',
+  F5: 'F5_BOXY_BAGGY',
+  F5_BOXY_BAGGY: 'F5_BOXY_BAGGY',
+  F5_BOXYY_BAGGY: 'F5_BOXY_BAGGY',
+  F5_SUPER_BOXY_BAGGY: 'F5_BOXY_BAGGY',
+  BOXY: 'F5_BOXY_BAGGY',
+  BAGGY: 'F5_BOXY_BAGGY',
+  OVERSIZE: 'F5_BOXY_BAGGY',
+};
+
+export const normalizeYaMeFitType = (raw: unknown): YaMeFitCode =>
+  LEGACY_FIT_TO_YAME[typeof raw === 'string' ? raw.trim().toUpperCase() : ''] ?? 'F3_REGULAR';
+
+const BaseFitTypeSchema = z.enum(YAME_FIT_TYPES);
+export const FitTypeSchema = z.preprocess(
+  (val) => {
+    if (typeof val !== 'string') return val;
+    const u = val.trim().toUpperCase();
+    if ((YAME_FIT_TYPES as readonly string[]).includes(u)) return u;
+    return LEGACY_FIT_TO_YAME[u] ?? val;
+  },
+  BaseFitTypeSchema,
+);
 
 export const StretchLevel = {
   NONE: 'NONE',
@@ -31,11 +94,54 @@ export const StretchLevelSchema = z.enum([
 
 export const Gender = {
   MEN: 'MEN',
-  WOMEN: 'WOMEN',
   UNISEX: 'UNISEX',
+  /** @deprecated Retained only so archived legacy DB rows do not fail schema parsing. */
+  WOMEN: 'WOMEN',
 } as const;
 export type Gender = (typeof Gender)[keyof typeof Gender];
-export const GenderSchema = z.enum([Gender.MEN, Gender.WOMEN, Gender.UNISEX]);
+export const DEFAULT_CATALOG_GENDER = Gender.MEN;
+export const GenderSchema = z.enum([Gender.MEN, Gender.UNISEX, Gender.WOMEN]);
+
+export const YAME_EXCHANGE_WINDOW_DAYS = 14 as const;
+export const YAME_STANDARD_WARRANTY_DAYS = 365 as const;
+
+export const WarrantyPolicy = {
+  WARRANTY_365D: 'WARRANTY_365D',
+  NONE: 'NONE',
+} as const;
+export type WarrantyPolicy = (typeof WarrantyPolicy)[keyof typeof WarrantyPolicy];
+export const WarrantyPolicySchema = z.enum([
+  WarrantyPolicy.WARRANTY_365D,
+  WarrantyPolicy.NONE,
+]);
+
+export const ExchangePolicy = {
+  EXCHANGE_14D_FULL: 'EXCHANGE_14D_FULL',
+  PROMO_SAME_SKU_SIZE_ONLY: 'PROMO_SAME_SKU_SIZE_ONLY',
+  NON_EXCHANGEABLE_HYGIENE: 'NON_EXCHANGEABLE_HYGIENE',
+} as const;
+export type ExchangePolicy = (typeof ExchangePolicy)[keyof typeof ExchangePolicy];
+export const ExchangePolicySchema = z.enum([
+  ExchangePolicy.EXCHANGE_14D_FULL,
+  ExchangePolicy.PROMO_SAME_SKU_SIZE_ONLY,
+  ExchangePolicy.NON_EXCHANGEABLE_HYGIENE,
+]);
+
+const NO_WARRANTY_RE =
+  /\b(nuoc[-_\s]?hoa|perfume|edp|boxer|quan[-_\s]?lot|do[-_\s]?lot|underwear)\b/i;
+const HYGIENE_NO_EXCHANGE_RE =
+  /\b(nuoc[-_\s]?hoa|perfume|edp|boxer|quan[-_\s]?lot|do[-_\s]?lot|underwear|tat|vo|sock|socks)\b/i;
+
+export function resolveYaMeItemPolicy(
+  categoryOrName: string,
+  discountPct = 0,
+): { warrantyPolicy: WarrantyPolicy; warrantyDays: 0 | 365; exchangePolicy: ExchangePolicy } {
+  const noWarranty = NO_WARRANTY_RE.test(categoryOrName);
+  const exchangePolicy = HYGIENE_NO_EXCHANGE_RE.test(categoryOrName)
+    ? ExchangePolicy.NON_EXCHANGEABLE_HYGIENE
+    : discountPct >= 20 ? ExchangePolicy.PROMO_SAME_SKU_SIZE_ONLY : ExchangePolicy.EXCHANGE_14D_FULL;
+  return { warrantyPolicy: noWarranty ? WarrantyPolicy.NONE : WarrantyPolicy.WARRANTY_365D, warrantyDays: noWarranty ? 0 : 365, exchangePolicy };
+}
 
 export const StockStatusSummary = {
   IN_STOCK: 'IN_STOCK',
@@ -61,25 +167,85 @@ export const ProductStatusSchema = z.enum([
   ProductStatus.ARCHIVED,
 ]);
 
+export const ALL_SIZE_CODES = [
+  'XXS',
+  'XS',
+  'S',
+  'M',
+  'L',
+  'XL',
+  'XXL',
+  '3XL',
+  '26',
+  '27',
+  '28',
+  '29',
+  '30',
+  '31',
+  '32',
+  '33',
+  '34',
+  '35',
+  '36',
+  '38',
+  '39',
+  '40',
+  '41',
+  '42',
+  '43',
+  '44',
+  '45',
+  '38-39',
+  '40-41',
+  '42-43',
+  '44-45',
+  '8ML',
+  '10ML',
+  '50ML',
+  '100ML',
+  'COMBO_3',
+  'COMBO_5',
+  'FREESIZE',
+] as const;
+
 export const SizeCode = {
+  XXS: 'XXS',
   XS: 'XS',
   S: 'S',
   M: 'M',
   L: 'L',
   XL: 'XL',
   XXL: 'XXL',
+  '3XL': '3XL',
+  W28: '28',
+  W29: '29',
+  W30: '30',
+  W31: '31',
+  W32: '32',
+  W33: '33',
+  W34: '34',
+  W35: '35',
+  W36: '36',
+  EU39: '39',
+  EU40: '40',
+  EU41: '41',
+  EU42: '42',
+  EU43: '43',
+  EU44: '44',
+  EU45: '45',
+  SANDAL_38_39: '38-39',
+  SANDAL_40_41: '40-41',
+  SANDAL_42_43: '42-43',
+  SANDAL_44_45: '44-45',
+  VOL_8ML: '8ML',
+  VOL_50ML: '50ML',
+  VOL_100ML: '100ML',
+  COMBO_3: 'COMBO_3',
+  COMBO_5: 'COMBO_5',
   FREESIZE: 'FREESIZE',
 } as const;
-export type SizeCode = (typeof SizeCode)[keyof typeof SizeCode];
-export const SizeCodeSchema = z.enum([
-  SizeCode.XS,
-  SizeCode.S,
-  SizeCode.M,
-  SizeCode.L,
-  SizeCode.XL,
-  SizeCode.XXL,
-  SizeCode.FREESIZE,
-]);
+export type SizeCode = (typeof ALL_SIZE_CODES)[number];
+export const SizeCodeSchema = z.enum(ALL_SIZE_CODES);
 
 export const SubmissionStatus = {
   PENDING_REVIEW: 'PENDING_REVIEW',
@@ -96,6 +262,7 @@ export const SubmissionStatusSchema = z.enum([
 export const CategoryDtoSchema = z.object({
   id: z.string().min(1),
   parentId: z.string().nullable(),
+  parentSlug: z.string().nullable().optional(),
   slug: z.string().min(1),
   name: z.string().min(1),
   description: z.string().nullable().optional(),
@@ -110,6 +277,7 @@ export type CategoryDto = z.infer<typeof CategoryDtoSchema>;
 export const CatalogFacetCountSchema = z.object({
   value: z.string().min(1),
   label: z.string().optional(),
+  parentSlug: z.string().nullable().optional(),
   hex: z.string().optional(),
   count: z.number().int().nonnegative(),
 });
@@ -151,11 +319,13 @@ export const SizeMeasurementRowSchema = z.object({
   heightMaxCm: z.number().min(120).max(230),
   weightMinKg: z.number().min(25).max(200),
   weightMaxKg: z.number().min(25).max(200),
+  chestCm: z.number().nullable().optional(),
   bustCm: z.number().nullable().optional(),
   waistCm: z.number().nullable().optional(),
   hipCm: z.number().nullable().optional(),
   shoulderCm: z.number().nullable().optional(),
   lengthCm: z.number().nullable().optional(),
+  footLengthCm: z.number().nullable().optional(),
 });
 export type SizeMeasurementRow = z.infer<typeof SizeMeasurementRowSchema>;
 
@@ -166,6 +336,7 @@ export const SizeChartDtoSchema = z.object({
   gender: GenderSchema,
   garmentCategory: z.string().min(1),
   fitNote: z.string().nullable().optional(),
+  isProductOverride: z.boolean().optional(),
   rows: z.array(SizeMeasurementRowSchema),
 });
 export type SizeChartDto = z.infer<typeof SizeChartDtoSchema>;
@@ -217,6 +388,10 @@ export const ProductSpuDtoSchema = z.object({
   categoryId: z.string().min(1),
   categorySlug: z.string().min(1),
   categoryName: z.string().min(1),
+  parentCategoryId: z.string().min(1).nullable().optional(),
+  parentCategorySlug: z.string().min(1).nullable().optional(),
+  parentCategoryName: z.string().min(1).nullable().optional(),
+  categorySlugs: z.array(z.string()).optional(),
   slug: z.string().min(1),
   name: z.string().min(1),
   subtitle: z.string().nullable().optional(),
@@ -228,6 +403,8 @@ export const ProductSpuDtoSchema = z.object({
   productLineName: z.string().min(1).nullable().optional(),
   description: z.string(),
   fabricComposition: z.string(),
+  fabricCompositionVi: z.string().nullable().optional(),
+  fitCode: z.string().nullable().optional(),
   fitType: FitTypeSchema,
   stretchLevel: StretchLevelSchema,
   fabricWeight: z.string(),
@@ -235,12 +412,14 @@ export const ProductSpuDtoSchema = z.object({
   isTryonEnabled: z.boolean(),
   tryonGarmentCategory: TryOnGarmentCategorySchema,
   tryonFlatAssetUrl: z.string().nullable(),
+  model3dUrl: z.string().nullable().optional(),
   fitCalibrationNote: z.string().nullable(),
   minPriceVnd: z.number().int().nonnegative(),
   stockStatusSummary: StockStatusSummarySchema,
   status: ProductStatusSchema,
   sizeChartId: z.string().nullable(),
   sizeChart: SizeChartDtoSchema.nullable().optional(),
+  sizeMeasurementsOverride: z.array(SizeMeasurementRowSchema).nullable().optional(),
   occasionSlugs: z.array(z.string()),
   seasonSlugs: z.array(z.string()),
   seoTitle: z.string().nullable().optional(),
@@ -250,6 +429,14 @@ export const ProductSpuDtoSchema = z.object({
   colorHex: z.string().nullable().optional(),
   facetDistribution: CatalogFacetDistributionSchema.nullable().optional(),
   flashSale: CatalogProductFlashSaleBadgeSchema.nullable().optional(),
+  launchedAt: z.string().nullable().optional(),
+  packQty: z.number().int().positive().nullable().optional(),
+  volumeMl: z.number().int().positive().nullable().optional(),
+  physicalWidthCm: z.number().positive().nullable().optional(),
+  warrantyDays: z.number().int().nonnegative().optional(),
+  warrantyPolicy: WarrantyPolicySchema.optional(),
+  exchangePolicy: ExchangePolicySchema.optional(),
+  isNewLaunchTrial: z.boolean().optional(),
   variants: z.array(ProductVariantDtoSchema),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -274,6 +461,7 @@ export const OccasionLookbookItemDtoSchema = z.object({
   lookbookMainUrl: z.string().nullable(),
   heroCutoutUrl: z.string().nullable().optional(),
   tryonFlatPreviewUrl: z.string().nullable(),
+  model3dUrl: z.string().nullable().optional(),
   macroImageUrl: z.string().nullable().optional(),
   isTryonEnabled: z.boolean(),
   slotLabel: z.string().min(1),
@@ -320,7 +508,7 @@ export const SeasonOutfitFormulaSchema = z.enum([
 export type SeasonOutfitFormula = z.infer<typeof SeasonOutfitFormulaSchema>;
 
 export const MaterialOpticalProfileSchema = z.object({
-  sheen: z.enum(['silk', 'linen', 'tweed', 'leather']),
+  sheen: z.enum(['cotton', 'denim', 'tech', 'leather', 'linen', 'silk', 'tweed']),
   specularIntensity: z.number(),
   shadowDepth: z.number(),
 });
@@ -593,10 +781,12 @@ export const SizeRecommendRequestSchema = z
     productSlug: z.string().min(1).optional(),
     heightCm: z.number().min(120).max(230),
     weightKg: z.number().min(25).max(200),
+    chestCm: z.number().min(50).max(180).nullable().optional(),
     bustCm: z.number().min(50).max(180).nullable().optional(),
     waistCm: z.number().min(40).max(170).nullable().optional(),
     hipCm: z.number().min(50).max(190).nullable().optional(),
     shoulderCm: z.number().min(28).max(70).nullable().optional(),
+    footLengthCm: z.number().min(18).max(33).nullable().optional(),
     fitPreference: FitPreferenceSchema.default(FitPreference.REGULAR),
   })
   .refine((value) => Boolean(value.productId || value.productSlug), {
@@ -669,6 +859,7 @@ export const RackGarmentItemDtoSchema = z.object({
   minPriceVnd: z.number().int().nonnegative(),
   isTryonEnabled: z.boolean(),
   tryonGarmentCategory: TryOnGarmentCategorySchema,
+  model3dUrl: z.string().nullable().optional(),
   fitStats: ProductFitStatsDtoSchema.nullable().optional(),
   variants: z.array(RackGarmentVariantDtoSchema),
 });
@@ -807,7 +998,7 @@ export const CreateSizeChartDtoSchema = z.object({
   categoryId: z.string().min(1).nullable().optional(),
   garmentCategory: z.string().trim().min(1).max(80).optional(),
   garmentType: z.string().trim().min(1).max(80).optional(),
-  gender: GenderSchema.default(Gender.UNISEX),
+  gender: GenderSchema.default(Gender.MEN),
   stretchLevel: SizeChartStretchLevelInputSchema.optional(),
   fitNote: z.string().max(1000).nullable().optional(),
   fitNotes: z.string().max(1000).nullable().optional(),
@@ -862,6 +1053,7 @@ export const AttachMediaToProductDtoSchema = z.object({
       'RACK_BACK',
       'STUDIO_LAYER',
       'TRYON_FLAT',
+      'MODEL_3D_GLB',
     ])
     .default('LOOKBOOK_MAIN'),
 });
@@ -872,13 +1064,253 @@ export type AttachMediaToProductDto = z.infer<typeof AttachMediaToProductDtoSche
 // ----------------------------------------------------------------------------
 
 export const DEFAULT_ATELIER_BRAND_ID = '81000000-0000-4000-8000-000000000001';
-export const DEFAULT_ATELIER_BRAND_SLUG = 'tryvibe-atelier';
-export const DEFAULT_SILK_LINEN_LINE_ID = '82000000-0000-4000-8000-000000000001';
-export const DEFAULT_SILK_LINEN_LINE_SLUG = 'lua-to-tam-linen-huu-co';
-export const DEFAULT_EVENING_SATIN_LINE_ID = '82000000-0000-4000-8000-000000000002';
-export const DEFAULT_EVENING_SATIN_LINE_SLUG = 'da-tiec-lua-satin-tweed';
-export const DEFAULT_TAILORED_OFFICE_LINE_ID = '82000000-0000-4000-8000-000000000003';
-export const DEFAULT_TAILORED_OFFICE_LINE_SLUG = 'cong-so-di-san-may-san';
+export const DEFAULT_ATELIER_BRAND_SLUG = BRAND_IDENTITY.defaultBrandSlug;
+export const DEFAULT_YAME_NON_BRANDED_LINE_ID = '82000000-0000-4000-8000-000000000001';
+export const DEFAULT_YAME_NON_BRANDED_LINE_SLUG = 'non-branded';
+export const DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID = '82000000-0000-4000-8000-000000000002';
+export const DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG = 'seventy-seven';
+export const DEFAULT_YAME_THE_CEO_LINE_ID = '82000000-0000-4000-8000-000000000003';
+export const DEFAULT_YAME_THE_CEO_LINE_SLUG = 'the-ceo';
+export const DEFAULT_YAME_Y2010_LINE_ID = '82000000-0000-4000-8000-000000000004';
+export const DEFAULT_YAME_Y2010_LINE_SLUG = 'y2010';
+export const DEFAULT_YAME_THE_NO_STYLE_LINE_ID = '82000000-0000-4000-8000-000000000005';
+export const DEFAULT_YAME_THE_NO_STYLE_LINE_SLUG = 'the-no-style';
+export const DEFAULT_YAME_THE_WEEKEND_LINE_ID = '82000000-0000-4000-8000-000000000006';
+export const DEFAULT_YAME_THE_WEEKEND_LINE_SLUG = 'the-weekend';
+export const DEFAULT_YAME_THE_BEGINNER_LINE_ID = '82000000-0000-4000-8000-000000000007';
+export const DEFAULT_YAME_THE_BEGINNER_LINE_SLUG = 'the-beginner';
+
+export const YAME_DESIGN_LINES = [
+  {
+    id: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    code: 'YAME-NON-BRANDED',
+    slug: DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+    nameVi: 'Non Branded · Thiết Yếu',
+    aliases: ['non-branded', 'non-branded-gu-don-gian', 'the-minimalist'],
+  },
+  {
+    id: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    code: 'YAME-SEVENTY-SEVEN',
+    slug: DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG,
+    nameVi: 'Seventy Seven · Năng Động',
+    aliases: ['seventy-seven', 'seventy-seven-cool-touch'],
+  },
+  {
+    id: DEFAULT_YAME_THE_CEO_LINE_ID,
+    code: 'YAME-THE-CEO',
+    slug: DEFAULT_YAME_THE_CEO_LINE_SLUG,
+    nameVi: 'The CEO · Công Sở Nam',
+    aliases: ['the-ceo', 'the-ceo-lich-lam', 'the-ceo-smart-tailored', 'the-ceo-cong-so'],
+  },
+  {
+    id: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    code: 'YAME-THE-NO-STYLE',
+    slug: DEFAULT_YAME_THE_NO_STYLE_LINE_SLUG,
+    nameVi: 'The No Style · Phóng Khoáng',
+    aliases: ['the-no-style', 'no-style', 'the-no-style-boxy'],
+  },
+  {
+    id: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    code: 'YAME-THE-WEEKEND',
+    slug: DEFAULT_YAME_THE_WEEKEND_LINE_SLUG,
+    nameVi: 'The Weekend · Thư Giãn',
+    aliases: ['the-weekend', 'weekend', 'the-home-body'],
+  },
+  {
+    id: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    code: 'YAME-THE-BEGINNER',
+    slug: DEFAULT_YAME_THE_BEGINNER_LINE_SLUG,
+    nameVi: 'The Beginner · Thể Thao',
+    aliases: ['the-beginner', 'beginner', 'the-trainer', 'trainer'],
+  },
+  {
+    id: DEFAULT_YAME_Y2010_LINE_ID,
+    code: 'YAME-Y2010',
+    slug: DEFAULT_YAME_Y2010_LINE_SLUG,
+    nameVi: '#Y2010 · Phụ Kiện & Nước Hoa',
+    aliases: ['y2010', 'y2010-phu-kien-nuoc-hoa-giay', 'y2010-heritage'],
+  },
+] as const;
+
+export function resolveCanonicalYaMeLineSlug(rawSlug: string | null | undefined): string {
+  const clean = (rawSlug ?? '').trim().toLowerCase().replace(/^#+/, '');
+  if (!clean) return '';
+  for (const line of YAME_DESIGN_LINES) {
+    if (
+      line.slug === clean ||
+      line.aliases.includes(clean as never) ||
+      clean.startsWith(`${line.slug}-`)
+    ) {
+      return line.slug;
+    }
+  }
+  return clean;
+}
+
+export function expandYaMeLineSlugAliases(rawSlug: string | null | undefined): string[] {
+  const clean = (rawSlug ?? '').trim().toLowerCase().replace(/^#+/, '');
+  if (!clean) return [];
+  const canonical = resolveCanonicalYaMeLineSlug(clean);
+  const found = YAME_DESIGN_LINES.find((l) => l.slug === canonical);
+  return found ? Array.from(new Set([found.slug, ...found.aliases, clean])) : [clean];
+}
+
+export const YAME_CATEGORY_HIERARCHY = [
+  {
+    slug: 'ao-thun',
+    name: 'Áo Thun & Polo Nam',
+    children: [
+      { slug: 'ao-thun-co-tron', name: 'Áo Thun Cổ Tròn Nam' },
+      { slug: 'ao-polo-henley', name: 'Áo Polo & Henley Nam' },
+      { slug: 'ao-tank-top', name: 'Áo Tank Top & Ba Lỗ Nam' },
+      { slug: 'ao-thun-det-kim', name: 'Áo Thun Dệt Kim Nam' },
+    ],
+  },
+  {
+    slug: 'ao-so-mi',
+    name: 'Áo Sơ Mi Nam',
+    children: [
+      { slug: 'ao-so-mi-tay-ngan', name: 'Áo Sơ Mi Tay Ngắn & Cổ Cuban' },
+      { slug: 'ao-so-mi-tay-dai', name: 'Áo Sơ Mi Tay Dài Công Sở' },
+    ],
+  },
+  {
+    slug: 'ao-khoac',
+    name: 'Áo Khoác Nam',
+    children: [
+      { slug: 'ao-khoac-du', name: 'Áo Khoác Gió & Dù Trượt Nước' },
+      { slug: 'ao-khoac-thun', name: 'Áo Khoác Hoodie & Sweater Thun' },
+      { slug: 'ao-khoac-jean-kaki', name: 'Áo Khoác Bomber, Jean & Kaki' },
+      { slug: 'ao-khoac-blazer', name: 'Áo Khoác Blazer & Cardigan Nam' },
+    ],
+  },
+  {
+    slug: 'quan-jeans',
+    name: 'Quần Jeans Nam',
+    children: [
+      { slug: 'quan-jeans-slim-regular', name: 'Quần Jeans Slim & Straight (F2–F3)' },
+      { slug: 'quan-jeans-baggy-ong-rong', name: 'Quần Jeans Baggy & Ống Rộng (F4–F5)' },
+      { slug: 'quan-jeans-cong-nghe', name: 'Quần Jeans Công Nghệ Co Giãn' },
+    ],
+  },
+  {
+    slug: 'quan-dai',
+    name: 'Quần Dài & Kaki Nam',
+    children: [
+      { slug: 'quan-dai-lung-thun-jogger', name: 'Quần Dài Lưng Thun & Jogger' },
+      { slug: 'quan-dai-kaki-cargo', name: 'Quần Dài Kaki, Chinos & Cargo' },
+    ],
+  },
+  {
+    slug: 'quan-tay',
+    name: 'Quần Tây Nam',
+    children: [
+      { slug: 'quan-tay-cong-so', name: 'Quần Tây Công Sở Smart-Fit' },
+      { slug: 'quan-tay-ong-suong', name: 'Quần Tây Ống Suông & Ống Rộng' },
+    ],
+  },
+  {
+    slug: 'quan-short',
+    name: 'Quần Short Nam',
+    children: [
+      { slug: 'quan-short-lung-thun', name: 'Quần Short Lưng Thun & Thể Thao' },
+      { slug: 'quan-short-kaki-jeans', name: 'Quần Short Kaki & Jeans Lưng Gài' },
+    ],
+  },
+  {
+    slug: 'giay-dep',
+    name: 'Giày & Dép Nam',
+    children: [
+      { slug: 'giay-nam', name: 'Giày Sneaker & Loafer Nam' },
+      { slug: 'dep-nam', name: 'Dép EVA & Đế Trấu Nam' },
+    ],
+  },
+  {
+    slug: 'nuoc-hoa',
+    name: 'Nước Hoa Nam EDP',
+    children: [{ slug: 'nuoc-hoa-edp', name: 'Nước Hoa Nam Eau De Parfum' }],
+  },
+  {
+    slug: 'phu-kien',
+    name: 'Phụ Kiện Nam',
+    children: [
+      { slug: 'balo', name: 'Balo Laptop & Du Lịch Nam' },
+      { slug: 'tui-deo', name: 'Túi Đeo Chéo & Messenger Nam' },
+      { slug: 'vi-da', name: 'Ví Da & Cardholder RFID Nam' },
+      { slug: 'that-lung', name: 'Thắt Lưng Da Nam' },
+      { slug: 'quan-lot', name: 'Quần Lót Boxer Nam' },
+      { slug: 'tat-vo', name: 'Tất Vớ Khử Mùi Nam' },
+      { slug: 'non-nam', name: 'Nón Lưỡi Trai & Bucket Nam' },
+    ],
+  },
+] as const;
+
+const CATEGORY_FILTER_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  'co-tron': ['ao-thun-co-tron'],
+  'polo-henley': ['ao-polo-henley'],
+  'ao-polo': ['ao-polo-henley'],
+  'tank-det-kim': ['ao-tank-top', 'ao-thun-det-kim'],
+  'so-mi-chong-nhan': ['ao-so-mi-tay-dai', 'ao-so-mi-tay-ngan'],
+  'khoac-gio-bomber': ['ao-khoac-du', 'ao-khoac-thun', 'ao-khoac-jean-kaki', 'ao-khoac-blazer'],
+  'jeans-kaki-tay': [
+    'quan-jeans-slim-regular',
+    'quan-jeans-baggy-ong-rong',
+    'quan-jeans-cong-nghe',
+    'quan-dai-lung-thun-jogger',
+    'quan-dai-kaki-cargo',
+    'quan-tay-cong-so',
+    'quan-tay-ong-suong',
+  ],
+  'giay-dep-nam': ['giay-dep', 'giay-nam', 'dep-nam'],
+  giay: ['giay-nam'],
+  dep: ['dep-nam'],
+  'balo-vi-that-lung': ['balo', 'tui-deo', 'vi-da', 'that-lung', 'non-nam'],
+  'balo-tui': ['balo', 'tui-deo'],
+  'vi-that-lung': ['vi-da', 'that-lung'],
+  'day-nit': ['that-lung'],
+  vi: ['vi-da'],
+  non: ['non-nam'],
+  vo: ['tat-vo'],
+  'boxer-tat-combo': ['quan-lot', 'tat-vo'],
+  ao: ['ao-thun', 'ao-so-mi', 'ao-khoac'],
+  quan: ['quan-jeans', 'quan-dai', 'quan-tay', 'quan-short'],
+};
+
+export function expandYaMeCategoryFilterSlugs(rawSlug: string | null | undefined): string[] {
+  const clean = (rawSlug ?? '').trim().toLowerCase();
+  if (!clean) return [];
+  const directAlias = CATEGORY_FILTER_ALIASES[clean];
+  const roots = directAlias ? [...directAlias] : [clean];
+  const out = new Set<string>(roots);
+
+  // Clicking "Xem tất cả Phụ Kiện Nam" (?category=phu-kien) includes all 3 PHỤ KIỆN Mega-Menu pillars!
+  if (out.has('phu-kien')) {
+    out.add('giay-dep');
+    out.add('nuoc-hoa');
+  }
+
+  for (const parent of YAME_CATEGORY_HIERARCHY) {
+    if (out.has(parent.slug)) {
+      for (const child of parent.children) {
+        out.add(child.slug);
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+/** @deprecated Backward-compatible legacy line constants preserved for Stage 1 contract specs. */
+export const DEFAULT_SILK_LINEN_LINE_ID = DEFAULT_YAME_NON_BRANDED_LINE_ID;
+/** @deprecated */
+export const DEFAULT_SILK_LINEN_LINE_SLUG = 'non-branded-gu-don-gian';
+/** @deprecated */
+export const DEFAULT_EVENING_SATIN_LINE_ID = DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID;
+/** @deprecated */
+export const DEFAULT_EVENING_SATIN_LINE_SLUG = 'seventy-seven-cool-touch';
+/** @deprecated */
+export const DEFAULT_TAILORED_OFFICE_LINE_ID = DEFAULT_YAME_THE_CEO_LINE_ID;
+/** @deprecated */
+export const DEFAULT_TAILORED_OFFICE_LINE_SLUG = 'the-ceo-lich-lam';
 
 export const BrandType = {
   IN_HOUSE_ATELIER: 'IN_HOUSE_ATELIER',
@@ -1086,6 +1518,7 @@ export const ProductLineMerchandisingProductItemSchema = z
     isFlashSale: z.boolean().optional(),
     primaryImageUrl: z.string().nullable(),
     tryonFlatAssetUrl: z.string().nullable().optional(),
+    model3dUrl: z.string().nullable().optional(),
     colorSwatches: z.array(ProductLineMerchandisingColorSwatchSchema).default([]),
     availableQty: z.number().int().nonnegative(),
     inStock: z.boolean(),
@@ -1174,3 +1607,394 @@ export const TryOnLineContextSchema = z.object({
   lineProductIds: z.array(z.string().min(1)).default([]),
 });
 export type TryOnLineContext = z.infer<typeof TryOnLineContextSchema>;
+
+// ----------------------------------------------------------------------------
+// Natural Size Ordering, Fit F1-F5 Measurement Calibration & Vietnamese Display Helpers
+// ----------------------------------------------------------------------------
+
+const NATURAL_ALPHA_SIZE_RANKS: Readonly<Record<string, number>> = {
+  '3XS': 9,
+  XXXS: 9,
+  '2XS': 10,
+  XXS: 10,
+  XS: 11,
+  EXTRASMALL: 11,
+  S: 12,
+  SMALL: 12,
+  M: 13,
+  MEDIUM: 13,
+  L: 14,
+  LARGE: 14,
+  XL: 15,
+  '1XL': 15,
+  EXTRALARGE: 15,
+  XXL: 16,
+  '2XL': 17,
+  '3XL': 18,
+  XXXL: 18,
+  '4XL': 19,
+  XXXXL: 19,
+  '5XL': 20,
+};
+
+function stripViAsciiUpper(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'D')
+    .toUpperCase()
+    .trim();
+}
+
+export function getCanonicalSizeOrderRank(sizeCode: string | null | undefined): number {
+  const cleaned = stripViAsciiUpper(sizeCode).replace(
+    /^(?:SIZE|CO|SZ|KICH\s*CO|KICH\s*THUOC)\b\s*[:#-]?\s*/,
+    '',
+  );
+  if (!cleaned) return 999;
+
+  const dualMatch = /^(?:EU\s*)?(\d{2})\s*[-/_]\s*(\d{2})$/.exec(cleaned);
+  if (dualMatch) return 200 + Number(dualMatch[1]);
+
+  const comboMatch = /^(?:COMBO|PACK)[\s_-]*(\d+)\b/.exec(cleaned);
+  if (comboMatch) return 400 + Number(comboMatch[1]);
+
+  const compact = cleaned.replace(/[\s_-]+/g, '');
+  if (
+    compact === 'FREESIZE' ||
+    compact === 'FREE' ||
+    compact === 'FS' ||
+    compact === 'ONESIZE' ||
+    compact === 'OS'
+  ) {
+    return 900;
+  }
+
+  const alphaRank = NATURAL_ALPHA_SIZE_RANKS[compact];
+  if (alphaRank !== undefined) return alphaRank;
+
+  const volMatch = /^(\d+(?:\.\d+)?)ML$/.exec(compact);
+  if (volMatch) return 300 + Number(volMatch[1]) / 1000;
+
+  const numMatch = /^(?:W|WAIST|EU|GIAY)?(\d{1,3})$/.exec(compact);
+  if (numMatch) return 100 + Number(numMatch[1]);
+
+  return 950;
+}
+
+export function compareSizeCodesNatural(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number {
+  const ra = getCanonicalSizeOrderRank(a);
+  const rb = getCanonicalSizeOrderRank(b);
+  if (ra !== rb) return ra - rb;
+  return (a ?? '').trim().localeCompare((b ?? '').trim(), 'en', {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
+
+export function sortByNaturalSizeOrder<T>(
+  items: readonly T[],
+  getSizeCode: (item: T) => string | null | undefined,
+): T[] {
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const cmp = compareSizeCodesNatural(getSizeCode(a.item), getSizeCode(b.item));
+      return cmp !== 0 ? cmp : a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+export type ProductMeasurementDisplayKind = 'TOP' | 'BOTTOM' | 'FOOTWEAR' | 'ACCESSORY';
+
+export function classifyProductMeasurementKind(input: {
+  categorySlug?: string | null;
+  parentCategorySlug?: string | null;
+  categoryName?: string | null;
+  name?: string | null;
+  tryonGarmentCategory?: string | null;
+  volumeMl?: number | null;
+  physicalWidthCm?: number | null;
+  sizeChart?: { garmentCategory?: string | null } | null;
+}): ProductMeasurementDisplayKind {
+  const cat = stripViAsciiUpper(input.categorySlug);
+  const parent = stripViAsciiUpper(input.parentCategorySlug);
+  const catName = stripViAsciiUpper(input.categoryName);
+  const prodName = stripViAsciiUpper(input.name);
+  const chartCat = stripViAsciiUpper(input.sizeChart?.garmentCategory);
+  const tryonCat = stripViAsciiUpper(input.tryonGarmentCategory);
+  const slugAndChart = `${cat} ${parent} ${chartCat} ${catName}`;
+
+  if (
+    /\b(GIAY|DEP|SHOES|SHOES_MEN|SANDAL|SANDALS|SANDALS_MEN|FOOTWEAR|SNEAKER|LOAFER)\b/.test(
+      slugAndChart.replace(/-/g, '_'),
+    ) ||
+    /^(GIAY|DEP)(-|$)/.test(cat) ||
+    /^(GIAY|DEP)(-|$)/.test(parent) ||
+    (!/\b(AO|QUAN)\b/.test(slugAndChart) &&
+      /\b(GIAY|DEP|SNEAKER|LOAFER|SANDAL)\b/.test(prodName))
+  ) {
+    return 'FOOTWEAR';
+  }
+
+  if (
+    (typeof input.volumeMl === 'number' && input.volumeMl > 0) ||
+    /^(PHU-KIEN|NUOC-HOA|BALO|TUI-DEO|VI-DA|THAT-LUNG|TAT-VO|NON-NAM|QUAN-LOT)$/.test(cat) ||
+    /^(PHU-KIEN|NUOC-HOA)$/.test(parent) ||
+    /\b(ACCESSORIES|PERFUME)\b/.test(chartCat) ||
+    (!/\b(AO|QUAN)\b/.test(slugAndChart) &&
+      ((typeof input.physicalWidthCm === 'number' && input.physicalWidthCm > 0) ||
+        /\b(NUOC\s*HOA|PERFUME|EDP|BALO|BACKPACK|TUI|VI\s*DA|CARDHOLDER|THAT\s*LUNG|DAY\s*NIT|NON|BUCKET|CAP|TAT|VO|SOCK|BOXER|QUAN\s*LOT)\b/.test(
+          prodName,
+        )))
+  ) {
+    return 'ACCESSORY';
+  }
+
+  if (
+    tryonCat === 'LOWER' ||
+    /^QUAN(-|$)/.test(cat) ||
+    /^QUAN(-|$)/.test(parent) ||
+    /\b(BOTTOM|BOTTOMS|TROUSER|TROUSERS|JEANS|SHORTS|SKIRT|PANTS)\b/.test(
+      slugAndChart.replace(/-/g, '_'),
+    ) ||
+    (!/^AO(-|$)/.test(cat) && /\b(QUAN|JEANS|CHINOS|JOGGER|CARGO|SHORT)\b/.test(prodName))
+  ) {
+    return 'BOTTOM';
+  }
+
+  return 'TOP';
+}
+
+function resolveFitTierCode(
+  fitCode?: string | null,
+  fitType?: string | null,
+  productName?: string | null,
+): 'F1' | 'F2' | 'F3' | 'F4' | 'F5' {
+  const parseToken = (raw?: string | null): 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | null => {
+    const u = stripViAsciiUpper(raw);
+    if (!u) return null;
+    if (u.startsWith('F1') || u === 'ATHLETIC') return 'F1';
+    if (u.startsWith('F2') || u === 'SLIM') return 'F2';
+    if (u.startsWith('F3') || u === 'REGULAR') return 'F3';
+    if (u.startsWith('F4') || u === 'LOOSE' || u === 'RELAXED') return 'F4';
+    if (
+      u.startsWith('F5') ||
+      u === 'BOXY' ||
+      u === 'BAGGY' ||
+      u === 'OVERSIZE' ||
+      u === 'OVERSIZED'
+    ) {
+      return 'F5';
+    }
+    return null;
+  };
+
+  const fromCode = parseToken(fitCode);
+  if (fromCode) return fromCode;
+
+  const nameMatch = /\bF([1-5])\b/.exec(stripViAsciiUpper(productName));
+  const fromType = parseToken(fitType);
+  if (nameMatch && (!fromType || fromType === 'F3')) {
+    return `F${nameMatch[1]}` as 'F1' | 'F2' | 'F3' | 'F4' | 'F5';
+  }
+  return fromType ?? 'F3';
+}
+
+function roundHalfCm(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.round(value * 2) / 2;
+}
+
+function resolveShortBaseLengthCm(sizeCode: string): number {
+  const r = getCanonicalSizeOrderRank(sizeCode);
+  if (r <= 11 || (r >= 100 && r <= 128)) return 46;
+  if (r === 12 || r === 129) return 47;
+  if (r === 13 || r === 130) return 48.5;
+  if (r === 14 || r === 131) return 50;
+  if (r === 15 || r === 132) return 51;
+  if (r === 16 || r === 17 || r === 133 || r === 134) return 52;
+  return 53;
+}
+
+function resolveLongPantBaseLengthCm(sizeCode: string): number {
+  const r = getCanonicalSizeOrderRank(sizeCode);
+  if (r <= 11 || (r >= 100 && r <= 128)) return 96;
+  if (r === 12 || r === 129) return 97;
+  if (r === 13 || r === 130) return 99;
+  if (r === 14 || r === 131) return 101;
+  if (r === 15 || r === 132) return 102.5;
+  return 104;
+}
+
+export function calibrateSizeRowsForProductFit(
+  baseRows: readonly SizeMeasurementRow[],
+  opts: {
+    fitCode?: string | null;
+    fitType?: string | null;
+    categorySlug?: string | null;
+    productName?: string | null;
+    garmentCategory?: string | null;
+  } = {},
+): SizeMeasurementRow[] {
+  if (!Array.isArray(baseRows) || baseRows.length === 0) return [];
+
+  const sampleFootwearRow = baseRows.some((r) => {
+    const rank = getCanonicalSizeOrderRank(r.sizeCode);
+    const len = r.footLengthCm ?? r.lengthCm;
+    return (
+      ((rank >= 138 && rank <= 146) || (rank >= 238 && rank <= 246)) &&
+      typeof len === 'number' &&
+      len > 0 &&
+      len <= 35
+    );
+  });
+
+  const kind: ProductMeasurementDisplayKind = sampleFootwearRow
+    ? 'FOOTWEAR'
+    : classifyProductMeasurementKind({
+        categorySlug: opts.categorySlug,
+        name: opts.productName,
+        sizeChart: opts.garmentCategory ? { garmentCategory: opts.garmentCategory } : null,
+      });
+
+  const fitTier = resolveFitTierCode(opts.fitCode, opts.fitType, opts.productName);
+  const combinedText = `${stripViAsciiUpper(opts.categorySlug)} ${stripViAsciiUpper(opts.productName)} ${stripViAsciiUpper(opts.garmentCategory)}`;
+  const isShorts = /\b(SHORT|SHORTS)\b/.test(combinedText.replace(/-/g, ' '));
+  const isLongBottom =
+    kind === 'BOTTOM' &&
+    !isShorts &&
+    /\b(QUAN\s*DAI|QUAN\s*TAY|QUAN\s*JEANS|JOGGER|CARGO|TROUSER|CHINOS)\b/.test(
+      combinedText.replace(/-/g, ' '),
+    );
+
+  const topDeltas: Record<typeof fitTier, { chest: number; shoulder: number; length: number }> = {
+    F1: { chest: -2, shoulder: -1, length: -1 },
+    F2: { chest: -1, shoulder: -0.5, length: -0.5 },
+    F3: { chest: 0, shoulder: 0, length: 0 },
+    F4: { chest: 4, shoulder: 1.5, length: 1.5 },
+    F5: { chest: 8, shoulder: 3, length: 2 },
+  };
+  const bottomDeltas: Record<typeof fitTier, { waist: number; hip: number; length: number }> = {
+    F1: { waist: -1, hip: -2, length: -0.5 },
+    F2: { waist: -0.5, hip: -1, length: 0 },
+    F3: { waist: 0, hip: 0, length: 0 },
+    F4: { waist: 0, hip: 3, length: 1 },
+    F5: { waist: 1, hip: 6, length: 1.5 },
+  };
+
+  const sorted = sortByNaturalSizeOrder(baseRows, (r) => r.sizeCode);
+  return sorted.map((row) => {
+    const isFree = getCanonicalSizeOrderRank(row.sizeCode) === 900;
+    if (kind === 'FOOTWEAR') {
+      const footRaw = row.footLengthCm ?? row.lengthCm ?? null;
+      const footVal =
+        typeof footRaw === 'number' && Number.isFinite(footRaw)
+          ? Math.round(footRaw * 10) / 10
+          : null;
+      return {
+        ...row,
+        chestCm: null,
+        bustCm: null,
+        shoulderCm: null,
+        waistCm: null,
+        hipCm: null,
+        lengthCm: null,
+        footLengthCm: footVal,
+      };
+    }
+
+    if (kind === 'ACCESSORY' || isFree) {
+      return {
+        ...row,
+        chestCm: roundHalfCm(row.chestCm ?? row.bustCm ?? null),
+        shoulderCm: roundHalfCm(row.shoulderCm ?? null),
+        waistCm: roundHalfCm(row.waistCm ?? null),
+        hipCm: roundHalfCm(row.hipCm ?? null),
+        lengthCm: roundHalfCm(row.lengthCm ?? null),
+        footLengthCm: roundHalfCm(row.footLengthCm ?? null),
+      };
+    }
+
+    if (kind === 'BOTTOM') {
+      const d = bottomDeltas[fitTier];
+      let baseLen = row.lengthCm ?? null;
+      if (isShorts && (baseLen === null || baseLen >= 80)) {
+        baseLen = resolveShortBaseLengthCm(row.sizeCode);
+      } else if (isLongBottom && baseLen !== null && baseLen < 65) {
+        baseLen = resolveLongPantBaseLengthCm(row.sizeCode);
+      }
+      return {
+        ...row,
+        chestCm: null,
+        bustCm: null,
+        shoulderCm: null,
+        waistCm: row.waistCm != null ? roundHalfCm(row.waistCm + d.waist) : null,
+        hipCm: row.hipCm != null ? roundHalfCm(row.hipCm + d.hip) : null,
+        lengthCm: baseLen != null ? roundHalfCm(baseLen + d.length) : null,
+        footLengthCm: null,
+      };
+    }
+
+    // kind === 'TOP'
+    const d = topDeltas[fitTier];
+    const baseChest = row.chestCm ?? row.bustCm ?? null;
+    const nextChest = baseChest != null ? roundHalfCm(baseChest + d.chest) : null;
+    return {
+      ...row,
+      chestCm: nextChest,
+      bustCm: null,
+      waistCm: null,
+      hipCm: null,
+      shoulderCm: row.shoulderCm != null ? roundHalfCm(row.shoulderCm + d.shoulder) : null,
+      lengthCm: row.lengthCm != null ? roundHalfCm(row.lengthCm + d.length) : null,
+      footLengthCm: null,
+    };
+  });
+}
+
+export function formatProductFitLabelVi(
+  fitCode?: string | null,
+  fitType?: string | null,
+): string {
+  const tier = resolveFitTierCode(fitCode, fitType);
+  const labels: Record<typeof tier, string> = {
+    F1: 'Phom F1 · Ôm gọn thể thao',
+    F2: 'Phom F2 · Ôm vừa',
+    F3: 'Phom F3 · Tiêu chuẩn',
+    F4: 'Phom F4 · Rộng thoải mái',
+    F5: 'Phom F5 · Rộng Boxy / Baggy',
+  };
+  return labels[tier];
+}
+
+export function formatProductStretchLabelVi(stretchLevel?: string | null): string {
+  const u = stripViAsciiUpper(stretchLevel);
+  if (u === 'SUPER' || u === 'ULTRA' || u === 'MAX') return 'Siêu co giãn';
+  if (u === 'HIGH' || u === 'MEDIUM' || u === '4_WAY' || u === '4C') return 'Co giãn tốt 4 chiều';
+  if (u === 'LIGHT' || u === '2_WAY' || u === '2C') return 'Co giãn nhẹ 2 chiều';
+  return 'Ít co giãn / Giữ phom';
+}
+
+export function formatProductFabricWeightLabelVi(
+  fabricWeight?: string | number | null,
+): string | null {
+  if (fabricWeight === null || fabricWeight === undefined) return null;
+  const raw = String(fabricWeight).trim();
+  if (!raw || /^(?:0+|n\/a|none|null|-+)$/i.test(raw)) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? `${n} gsm` : null;
+  }
+  const gsmMatch = /^(\d+(?:\.\d+)?)\s*gsm$/i.exec(raw);
+  if (gsmMatch) {
+    const n = Number(gsmMatch[1]);
+    return Number.isFinite(n) && n > 0 ? `${gsmMatch[1]} gsm` : null;
+  }
+  if (/^0(?:\.0+)?\s*[a-z/%]+$/i.test(raw)) return null;
+  return raw;
+}

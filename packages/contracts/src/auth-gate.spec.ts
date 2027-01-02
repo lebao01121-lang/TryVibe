@@ -63,10 +63,10 @@ describe('Mandatory Auth Gate & PendingIntent Contracts', () => {
       sizeCode: 'M',
       colorName: 'Kem Ngà',
       quantity: 1,
-      unitPriceVnd: 1_850_000,
-      productTitle: 'Áo Sơ Mi Lụa Tơ Tằm',
+      unitPriceVnd: 282_000,
+      productTitle: 'Áo Sơ Mi Nam Oxford Non-Branded',
       openCartDrawer: true,
-      returnPath: '/san-pham/ao-so-mi-lua',
+      returnPath: '/san-pham/ao-so-mi-nam-oxford',
       createdAt: now,
     });
     expect(addToCart.type).toBe('ADD_TO_CART');

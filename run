@@ -1,5 +1,345 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ==============================================================================
+# TryVibe · fashion-atelier-ai-platform (v9.0) — Cross-Platform `./run`
+# ==============================================================================
+# Auto-discovers toolchains on macOS / Linux / Git Bash / WSL and automatically
+# installs missing local runtime prerequisites (Node.js 22 LTS, pnpm 9.15.4,
+# uv + Python 3.12, and Ollama) into user-space (~/.local, /Applications)
+# without requiring sudo before delegating to `scripts/run.mjs`.
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+ARCH_NAME="$(uname -m 2>/dev/null || echo unknown)"
+
+REQUIRED_NODE_MAJOR=20
+TARGET_PNPM_VERSION="9.15.4"
+TARGET_PYTHON_VERSION="3.12"
+TARGET_UV_VERSION="0.5.14"
+LOCAL_BIN_DIR="$HOME/.local/bin"
+LOCAL_NODE_DIR="$HOME/.local/node"
+
+# ------------------------------------------------------------------------------
+# Logging Helpers
+# ------------------------------------------------------------------------------
+log_info() { printf "  \033[36m[SETUP]\033[0m %s\n" "$*"; }
+log_ok()   { printf "  \033[32m[OK]\033[0m    %s\n" "$*"; }
+log_warn() { printf "  \033[33m[WARN]\033[0m  %s\n" "$*"; }
+log_err()  { printf "  \033[31m[ERR]\033[0m   %s\n" "$*" >&2; }
+
+prepend_path_if_exists() {
+  local dir="$1"
+  if [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]]; then
+    export PATH="$dir:$PATH"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 1. Enrich PATH for macOS / Linux shells (non-login, IDE, Antigravity, etc.)
+# ------------------------------------------------------------------------------
+enrich_path() {
+  prepend_path_if_exists "/usr/local/bin"
+  prepend_path_if_exists "/opt/homebrew/sbin"
+  prepend_path_if_exists "/opt/homebrew/bin"
+  prepend_path_if_exists "/Applications/Ollama.app/Contents/Resources"
+  prepend_path_if_exists "$HOME/Applications/Ollama.app/Contents/Resources"
+  prepend_path_if_exists "$HOME/.volta/bin"
+  prepend_path_if_exists "$HOME/.fnm/current/bin"
+  prepend_path_if_exists "$HOME/.asdf/shims"
+  prepend_path_if_exists "$HOME/.local/share/mise/shims"
+  prepend_path_if_exists "$HOME/.local/share/pnpm"
+  prepend_path_if_exists "$HOME/Library/pnpm"
+
+  # Support existing NVM installations if present
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    local latest_nvm_bin=""
+    latest_nvm_bin="$(ls -d "$HOME/.nvm/versions/node"/v*/bin 2>/dev/null | (sort -V 2>/dev/null || sort) | tail -n 1 || true)"
+    if [[ -n "$latest_nvm_bin" ]]; then
+      prepend_path_if_exists "$latest_nvm_bin"
+    fi
+  fi
+
+  prepend_path_if_exists "$LOCAL_NODE_DIR/bin"
+  prepend_path_if_exists "$LOCAL_BIN_DIR"
+}
+
+persist_shell_path() {
+  [[ "$OS_NAME" == "Darwin" || "$OS_NAME" == "Linux" ]] || return 0
+  local marker_begin="# >>> TryVibe toolchain >>>"
+  local rc_files=("$HOME/.zprofile" "$HOME/.zshrc")
+  if [[ "$OS_NAME" == "Linux" ]]; then
+    rc_files+=("$HOME/.bashrc")
+  fi
+
+  local rc
+  for rc in "${rc_files[@]}"; do
+    if [[ -f "$rc" ]] && grep -Fq "$marker_begin" "$rc" 2>/dev/null; then
+      continue
+    fi
+    touch "$rc" 2>/dev/null || continue
+    cat <<'TRYVIBE_PATH_EOF' >> "$rc" 2>/dev/null || continue
+
+# >>> TryVibe toolchain >>>
+for _tv_dir in \
+  "$HOME/.local/bin" \
+  "$HOME/.local/node/bin" \
+  "$HOME/.local/share/pnpm" \
+  "$HOME/Library/pnpm" \
+  "/opt/homebrew/bin" \
+  "/Applications/Ollama.app/Contents/Resources" \
+  "$HOME/Applications/Ollama.app/Contents/Resources"
+do
+  if [ -d "$_tv_dir" ]; then
+    case ":$PATH:" in
+      *":$_tv_dir:"*) ;;
+      *) export PATH="$_tv_dir:$PATH" ;;
+    esac
+  fi
+done
+unset _tv_dir
+# <<< TryVibe toolchain <<<
+TRYVIBE_PATH_EOF
+  done
+}
+
+# ------------------------------------------------------------------------------
+# 2. Automatic User-Space Installers (macOS & Linux, Zero-Sudo)
+# ------------------------------------------------------------------------------
+node_major_version() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "0"
+    return
+  fi
+  node -p 'Number(process.versions.node.split(".")[0] || 0)' 2>/dev/null || echo "0"
+}
+
+pnpm_major_version() {
+  if ! command -v pnpm >/dev/null 2>&1; then
+    echo "0"
+    return
+  fi
+  local v
+  v="$(pnpm --version 2>/dev/null | head -n 1 || true)"
+  echo "${v%%.*}" | grep -E '^[0-9]+$' || echo "0"
+}
+
+ensure_node() {
+  local cur_major
+  cur_major="$(node_major_version)"
+  if (( cur_major >= REQUIRED_NODE_MAJOR )); then
+    return 0
+  fi
+
+  local os_tag="" arch_tag=""
+  case "$OS_NAME" in
+    Darwin) os_tag="darwin" ;;
+    Linux)  os_tag="linux" ;;
+    *)
+      log_err "Node.js >= ${REQUIRED_NODE_MAJOR} chưa được cài đặt. Hãy cài Node.js 22 LTS tại https://nodejs.org/"
+      exit 1
+      ;;
+  esac
+
+  case "$ARCH_NAME" in
+    arm64|aarch64) arch_tag="arm64" ;;
+    x86_64|amd64)  arch_tag="x64" ;;
+    *)
+      log_err "Kiến trúc CPU chưa hỗ trợ tự động tải Node.js: ${ARCH_NAME}"
+      exit 1
+      ;;
+  esac
+
+  log_info "Chưa tìm thấy Node.js >= ${REQUIRED_NODE_MAJOR} -> đang tự động cài Node.js v22 LTS (${os_tag}-${arch_tag}) vào ${LOCAL_NODE_DIR}..."
+  mkdir -p "$LOCAL_BIN_DIR" "$HOME/.local"
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+
+  local shasums="$tmp_dir/SHASUMS256.txt"
+  if ! curl -fsSL "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt" -o "$shasums"; then
+    rm -rf "$tmp_dir"
+    log_err "Không thể tải danh sách phiên bản Node.js 22 LTS từ nodejs.org."
+    exit 1
+  fi
+
+  local filename expected_sha
+  read -r expected_sha filename < <(grep -E "node-v22\.[0-9]+\.[0-9]+-${os_tag}-${arch_tag}\.tar\.gz$" "$shasums" | head -n 1)
+  if [[ -z "${filename:-}" || -z "${expected_sha:-}" ]]; then
+    rm -rf "$tmp_dir"
+    log_err "Không xác định được gói Node.js 22 LTS cho ${os_tag}-${arch_tag}."
+    exit 1
+  fi
+
+  local archive="$tmp_dir/$filename"
+  log_info "Đang tải ${filename}..."
+  if ! curl -fL --progress-bar "https://nodejs.org/dist/latest-v22.x/${filename}" -o "$archive"; then
+    rm -rf "$tmp_dir"
+    log_err "Tải ${filename} thất bại."
+    exit 1
+  fi
+
+  local actual_sha=""
+  if command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+  fi
+  if [[ -n "$actual_sha" && "$actual_sha" != "$expected_sha" ]]; then
+    rm -rf "$tmp_dir"
+    log_err "SHA256 của ${filename} không khớp! Dự kiến ${expected_sha}, nhận ${actual_sha}."
+    exit 1
+  fi
+
+  rm -rf "$LOCAL_NODE_DIR"
+  mkdir -p "$LOCAL_NODE_DIR"
+  tar -xzf "$archive" --strip-components=1 -C "$LOCAL_NODE_DIR"
+  rm -rf "$tmp_dir"
+
+  for bin_name in node npm npx corepack; do
+    if [[ -x "$LOCAL_NODE_DIR/bin/$bin_name" ]]; then
+      ln -sf "$LOCAL_NODE_DIR/bin/$bin_name" "$LOCAL_BIN_DIR/$bin_name"
+    fi
+  done
+
+  enrich_path
+  persist_shell_path
+  log_ok "Đã cài đặt Node.js $(node -v) & npm $(npm -v) tại ${LOCAL_NODE_DIR}."
+}
+
+ensure_pnpm() {
+  local cur_major
+  cur_major="$(pnpm_major_version)"
+  if (( cur_major >= 9 )); then
+    return 0
+  fi
+
+  log_info "Chưa tìm thấy pnpm >= 9 -> đang cài pnpm@${TARGET_PNPM_VERSION}..."
+  mkdir -p "$LOCAL_BIN_DIR"
+
+  if [[ -w "$LOCAL_NODE_DIR" ]] && [[ -x "$LOCAL_NODE_DIR/bin/npm" ]]; then
+    "$LOCAL_NODE_DIR/bin/npm" install -g "pnpm@${TARGET_PNPM_VERSION}" --no-audit --no-fund
+    if [[ -x "$LOCAL_NODE_DIR/bin/pnpm" ]]; then
+      ln -sf "$LOCAL_NODE_DIR/bin/pnpm" "$LOCAL_BIN_DIR/pnpm"
+    fi
+    if [[ -x "$LOCAL_NODE_DIR/bin/pnpx" ]]; then
+      ln -sf "$LOCAL_NODE_DIR/bin/pnpx" "$LOCAL_BIN_DIR/pnpx"
+    fi
+  else
+    npm install -g "pnpm@${TARGET_PNPM_VERSION}" --prefix "$HOME/.local" --no-audit --no-fund
+  fi
+
+  enrich_path
+  persist_shell_path
+  log_ok "Đã cài đặt pnpm $(pnpm --version)."
+}
+
+ensure_uv_and_python() {
+  mkdir -p "$LOCAL_BIN_DIR"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-$DIR/.project-data/uv-cache}"
+
+  if ! command -v uv >/dev/null 2>&1; then
+    log_info "Chưa tìm thấy \`uv\` (quản lý Python 3.12 cho ai-tryon :4009) -> đang cài đặt uv@${TARGET_UV_VERSION} vào ${LOCAL_BIN_DIR}..."
+    curl -LsSf "https://astral.sh/uv/${TARGET_UV_VERSION}/install.sh" | env UV_INSTALL_DIR="$LOCAL_BIN_DIR" UV_NO_MODIFY_PATH=1 sh
+    enrich_path
+    persist_shell_path
+    log_ok "Đã cài đặt $(uv --version)."
+  fi
+
+  if ! uv python find "$TARGET_PYTHON_VERSION" >/dev/null 2>&1; then
+    log_info "Chưa có Python ${TARGET_PYTHON_VERSION} -> đang cài đặt bằng \`uv python install ${TARGET_PYTHON_VERSION}\`..."
+    uv python install "$TARGET_PYTHON_VERSION"
+    log_ok "Đã cài đặt Python ${TARGET_PYTHON_VERSION} ($(uv python find "$TARGET_PYTHON_VERSION"))."
+  fi
+}
+
+ensure_ollama() {
+  if command -v ollama >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    local app_target=""
+    if [[ -d "/Applications/Ollama.app" ]]; then
+      app_target="/Applications/Ollama.app"
+    elif [[ -d "$HOME/Applications/Ollama.app" ]]; then
+      app_target="$HOME/Applications/Ollama.app"
+    else
+      log_info "Chưa tìm thấy Ollama (Local AI Engine 0₫ cho MCP Copilot :4010) -> đang tải Ollama cho macOS..."
+      local tmp_dir
+      tmp_dir="$(mktemp -d)"
+
+      local zip_path="$tmp_dir/Ollama-darwin.zip"
+      if ! curl -fL --progress-bar "https://ollama.com/download/Ollama-darwin.zip" -o "$zip_path"; then
+        rm -rf "$tmp_dir"
+        log_warn "Không thể tải Ollama cho macOS — bỏ qua cài Ollama tự động (MCP Copilot vẫn có chế độ fallback)."
+        return 0
+      fi
+
+      local dest_dir="/Applications"
+      if [[ ! -w "$dest_dir" ]]; then
+        dest_dir="$HOME/Applications"
+        mkdir -p "$dest_dir"
+      fi
+
+      ditto -xk "$zip_path" "$tmp_dir/extracted"
+      if [[ ! -d "$tmp_dir/extracted/Ollama.app" ]]; then
+        rm -rf "$tmp_dir"
+        log_warn "Không tìm thấy Ollama.app trong gói tải về — bỏ qua cài Ollama tự động."
+        return 0
+      fi
+
+      rm -rf "$dest_dir/Ollama.app"
+      mv "$tmp_dir/extracted/Ollama.app" "$dest_dir/Ollama.app"
+      rm -rf "$tmp_dir"
+      app_target="$dest_dir/Ollama.app"
+    fi
+
+    mkdir -p "$LOCAL_BIN_DIR"
+    if [[ -x "$app_target/Contents/Resources/ollama" ]]; then
+      ln -sf "$app_target/Contents/Resources/ollama" "$LOCAL_BIN_DIR/ollama"
+    fi
+    enrich_path
+    persist_shell_path
+    if command -v ollama >/dev/null 2>&1; then
+      log_ok "Đã cài đặt $(ollama --version) tại ${app_target}."
+    else
+      log_warn "Đã giải nén ${app_target} nhưng chưa tìm thấy binary CLI ollama."
+    fi
+  elif [[ "$OS_NAME" == "Linux" ]]; then
+    log_warn "Ollama chưa được cài trên Linux. Cài thủ công bằng: curl -fsSL https://ollama.com/install.sh | sh (hệ thống vẫn chạy với fallback nếu chưa cài)."
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 3. Parse Flags & Bootstrap Missing Environments
+# ------------------------------------------------------------------------------
+enrich_path
+
+IS_QUERY_ONLY=0
+IS_TRYON_DEV=0
+IS_SETUP=0
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h|--status|--down) IS_QUERY_ONLY=1 ;;
+    --tryon-dev)               IS_TRYON_DEV=1 ;;
+    --setup|--install-deps)    IS_SETUP=1 ;;
+  esac
+done
+
+if [[ "$OS_NAME" == "Darwin" || "$OS_NAME" == "Linux" ]]; then
+  ensure_node
+
+  if (( IS_SETUP == 1 )) || (( IS_QUERY_ONLY == 0 )); then
+    ensure_pnpm
+    ensure_uv_and_python
+    if (( IS_TRYON_DEV == 0 )) || (( IS_SETUP == 1 )); then
+      ensure_ollama
+    fi
+    if (( IS_SETUP == 1 )); then
+      persist_shell_path
+    fi
+  fi
+fi
+
 exec node "$DIR/scripts/run.mjs" "$@"

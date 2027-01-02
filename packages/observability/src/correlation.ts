@@ -29,7 +29,7 @@ export interface CorrelationResponseLike {
 
 export type NextFunctionLike = (err?: unknown) => void;
 
-const MAX_CORRELATION_ID_LENGTH = 128;
+const SAFE_CORRELATION_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 const W3C_TRACEPARENT_REGEX = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i;
 const ZERO_TRACE_ID = '0'.repeat(32);
 const ZERO_SPAN_ID = '0'.repeat(16);
@@ -125,7 +125,7 @@ export function getOrCreateCorrelationId(headers?: HeaderBag): string {
     const candidate = Array.isArray(raw) ? raw[0] : raw;
     if (typeof candidate === 'string') {
       const trimmed = candidate.trim();
-      if (trimmed.length > 0 && trimmed.length <= MAX_CORRELATION_ID_LENGTH) {
+      if (SAFE_CORRELATION_ID_REGEX.test(trimmed)) {
         return trimmed;
       }
     }

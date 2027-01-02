@@ -178,7 +178,7 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
       userId: 'usr-cust-01',
       guestSessionId: null,
       actorRole: Role.CUSTOMER,
-      title: 'Tư vấn đầm lụa đi tiệc tối',
+      title: 'Tư vấn áo sơ mi Oxford đi làm',
       primaryIntent: 'SIZING_AND_STYLING',
       modelName: 'atelier-copilot:v1',
       aiMuted: false,
@@ -207,7 +207,7 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
       confidenceScore: 0.89,
       ragCitations: [citation],
       ragStatus: ChatRagStatus.HIT,
-      productCards: [{ productId: 'prod-1', name: 'Đầm Lụa Satin' }],
+      productCards: [{ productId: 'prod-1', name: 'Áo Sơ Mi Nam Oxford' }],
       actionCards: [],
       modelName: 'atelier-copilot:v1',
       latencyMs: 412,
@@ -261,8 +261,8 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
       rating: ChatFeedbackRating.DOWN,
       qualityLabel: ChatQualityLabel.THIEU_TRI_THUC_RAG,
       reviewerId: 'usr-cat-op-01',
-      note: 'Thiếu thông tin phí chỉnh sửa gấu váy',
-      suggestedAnswer: 'TryVibe hỗ trợ chỉnh sửa gấu váy miễn phí lần đầu tại showroom Hà Nội.',
+      note: 'Thiếu thông tin chính sách bảo hành 365 ngày đường chỉ & khóa kéo',
+      suggestedAnswer: 'TryVibe bảo hành miễn phí 365 ngày đường chỉ, nút áo và khóa kéo cho trang phục nam.',
       promotedRagDocId: 'rag_doc_promoted_01',
       createdAt: '2026-12-01T18:05:00.000Z',
     });
@@ -383,14 +383,14 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
     expect(
       AdminAnnotateMessageSchema.parse({
         qualityLabel: ChatQualityLabel.THIEU_TRI_THUC_RAG,
-        suggestedAnswer: 'Bổ sung quy trình bảo hành nút áo lụa.',
+        suggestedAnswer: 'Bổ sung quy trình bảo hành 365 ngày khóa kéo áo khoác nam.',
       }).qualityLabel,
     ).toBe('THIEU_TRI_THUC_RAG');
 
     expect(
       PromoteMessageToRagSchema.parse({
-        title: 'Chính sách chỉnh sửa gấu váy TryVibe',
-        content: 'TryVibe Atelier miễn phí chỉnh sửa gấu váy 1 lần trong 14 ngày tại showroom.',
+        title: 'Chính sách bảo hành 365 ngày & đổi size 14 ngày TryVibe',
+        content: 'TryVibe hỗ trợ đổi size trong 14 ngày toàn hệ thống và bảo hành 365 ngày đường may.',
         tags: ['chinh-sua', 'hau-mai'],
       }).category,
     ).toBe('FAQ_POLICY');
@@ -424,7 +424,7 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
     ).toBe('APPROVED');
   });
 
-  it('defines all 7 CHAT_SOCKET_EVENTS, room helpers, payload schemas & InternalChatRealtimeEventSchema', () => {
+  it('defines all 9 CHAT_SOCKET_EVENTS, room helpers, payload schemas & InternalChatRealtimeEventSchema', () => {
     expect(ALL_CHAT_SOCKET_EVENTS).toEqual([
       'chat:subscribe',
       'chat:message',
@@ -433,8 +433,10 @@ describe('@atelier/contracts — Stage 9A RBAC Matrix & Chatbot Session Contract
       'chat:handover:taken',
       'chat:handover:released',
       'chat:session:closed',
+      'chat:sla:warning',
+      'chat:stream',
     ]);
-    expect(ALL_CHAT_SOCKET_EVENTS).toHaveLength(7);
+    expect(ALL_CHAT_SOCKET_EVENTS).toHaveLength(9);
     expect(CHAT_ADMIN_QUEUE_ROOM).toBe('admin:chat-queue');
     expect(getChatSessionRoom('sess-001')).toBe('chat:sess-001');
 

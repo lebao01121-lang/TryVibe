@@ -134,7 +134,9 @@ CREATE TABLE IF NOT EXISTS inventory_ledger (
         'ADJUSTMENT',
         'TRANSFER_IN_TRANSIT',
         'TRANSFER_OUT',
-        'TRANSFER_IN'
+        'TRANSFER_IN',
+        'IN_STORE_RESERVE_HOLD',
+        'IN_STORE_RESERVE_RELEASE'
       )
     ),
   reason_code VARCHAR(64),
@@ -192,12 +194,17 @@ BEGIN
         'ADJUSTMENT',
         'TRANSFER_IN_TRANSIT',
         'TRANSFER_OUT',
-        'TRANSFER_IN'
+        'TRANSFER_IN',
+        'IN_STORE_RESERVE_HOLD',
+        'IN_STORE_RESERVE_RELEASE'
       )
     );
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_inventory_ledger_created
+  ON inventory_ledger (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_inventory_ledger_bi_watermark_created_at
   ON inventory_ledger (created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_inventory_ledger_sku
@@ -1126,6 +1133,8 @@ CREATE TABLE IF NOT EXISTS supplier_payment_installments (
   payment_method VARCHAR(32) NOT NULL DEFAULT 'BANK_TRANSFER',
   bank_reference VARCHAR(160) NOT NULL,
   payment_advice_url TEXT,
+  payment_proof_image_url TEXT,
+  payment_proof_object_key TEXT,
   paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   paid_by VARCHAR(128),
   note TEXT,
@@ -1138,6 +1147,10 @@ CREATE INDEX IF NOT EXISTS idx_supplier_payment_installments_payable
 
 ALTER TABLE supplier_payment_installments
   ADD COLUMN IF NOT EXISTS payment_type VARCHAR(24) NOT NULL DEFAULT 'INSTALLMENT';
+ALTER TABLE supplier_payment_installments
+  ADD COLUMN IF NOT EXISTS payment_proof_image_url TEXT;
+ALTER TABLE supplier_payment_installments
+  ADD COLUMN IF NOT EXISTS payment_proof_object_key TEXT;
 
 DO $$
 DECLARE
@@ -1401,3 +1414,218 @@ FROM bi_supplier_profitability_facts;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_mv_bi_supplier_profitability_supplier
   ON mv_bi_supplier_profitability (supplier_id);
+
+-- ==============================================================================
+-- TryVibe v10.0 (Phase 2B — UPG-01 & UPG-02):
+-- Showroom Geo Metadata (Haversine Geo-Fallback) & In-Store Reservation Ledger
+-- ==============================================================================
+
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS is_public_showroom BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS province_city VARCHAR(120) NOT NULL DEFAULT '';
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS district_name VARCHAR(120) NOT NULL DEFAULT '';
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS street_address TEXT NULL;
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS google_maps_url TEXT NULL;
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NULL;
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NULL;
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS opening_hours_vi VARCHAR(160) NULL DEFAULT '09:00 – 21:30 hằng ngày';
+ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS hotline VARCHAR(32) NULL;
+
+CREATE INDEX IF NOT EXISTS idx_warehouses_public_showroom_geo
+  ON warehouses (is_public_showroom, is_active, province_city);
+
+-- Idempotent O2O showroom geo backfill for legacy SHOWROOM warehouses (HN_ATELIER, HCM_SHOWROOM, etc.)
+-- Only updates rows still at unmigrated defaults (is_public_showroom = FALSE and missing geo/address fields)
+-- and coalesces any existing non-empty values so customized showroom metadata is never overwritten.
+UPDATE warehouses
+SET
+  is_public_showroom = TRUE,
+  province_city = COALESCE(
+    NULLIF(TRIM(province_city), ''),
+    NULLIF(TRIM(city), ''),
+    CASE
+      WHEN code = 'HN_ATELIER' OR UPPER(province_code) = 'HN' THEN 'Hà Nội'
+      WHEN code = 'HCM_SHOWROOM' OR UPPER(province_code) = 'HCM' THEN 'TP. Hồ Chí Minh'
+      ELSE province_code
+    END
+  ),
+  district_name = COALESCE(
+    NULLIF(TRIM(district_name), ''),
+    CASE
+      WHEN code = 'HN_ATELIER' THEN 'Quận Hoàn Kiếm'
+      WHEN code = 'HCM_SHOWROOM' THEN 'TP. Thủ Đức'
+      ELSE ''
+    END
+  ),
+  street_address = COALESCE(
+    NULLIF(TRIM(street_address), ''),
+    NULLIF(TRIM(address), ''),
+    CASE
+      WHEN code = 'HN_ATELIER' THEN '28 Phố Tràng Tiền, Quận Hoàn Kiếm, Hà Nội'
+      WHEN code = 'HCM_SHOWROOM' THEN '14 Xuân Thủy, Thảo Điền, TP. Thủ Đức, TP.HCM'
+      ELSE NULL
+    END
+  ),
+  latitude = COALESCE(
+    latitude,
+    CASE
+      WHEN code = 'HN_ATELIER' THEN 21.0245
+      WHEN code = 'HCM_SHOWROOM' THEN 10.8049
+      ELSE NULL
+    END
+  ),
+  longitude = COALESCE(
+    longitude,
+    CASE
+      WHEN code = 'HN_ATELIER' THEN 105.8565
+      WHEN code = 'HCM_SHOWROOM' THEN 106.7347
+      ELSE NULL
+    END
+  ),
+  opening_hours_vi = COALESCE(
+    NULLIF(TRIM(opening_hours_vi), ''),
+    '09:00 – 21:30 hằng ngày'
+  ),
+  hotline = COALESCE(
+    NULLIF(TRIM(hotline), ''),
+    CASE
+      WHEN code = 'HN_ATELIER' THEN '024 3939 6868'
+      WHEN code = 'HCM_SHOWROOM' THEN '028 3899 6868'
+      ELSE NULL
+    END
+  ),
+  google_maps_url = COALESCE(
+    NULLIF(TRIM(google_maps_url), ''),
+    CASE
+      WHEN code = 'HN_ATELIER' THEN 'https://maps.google.com/?q=21.0245,105.8565'
+      WHEN code = 'HCM_SHOWROOM' THEN 'https://maps.google.com/?q=10.8049,106.7347'
+      ELSE NULL
+    END
+  ),
+  updated_at = NOW()
+WHERE type = 'SHOWROOM'
+  AND is_public_showroom = FALSE
+  AND (
+    latitude IS NULL
+    OR longitude IS NULL
+    OR TRIM(province_city) = ''
+    OR TRIM(district_name) = ''
+  );
+
+DO $$
+DECLARE
+  c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'inventory_ledger'::regclass
+      AND contype = 'c'
+      AND (conname = 'inventory_ledger_reason_check' OR pg_get_constraintdef(oid) ILIKE '%INITIAL_SEED%')
+  LOOP
+    EXECUTE format('ALTER TABLE inventory_ledger DROP CONSTRAINT IF EXISTS %I', c.conname);
+  END LOOP;
+  ALTER TABLE inventory_ledger
+    ADD CONSTRAINT inventory_ledger_reason_check CHECK (
+      reason IN (
+        'INITIAL_SEED',
+        'RESERVE',
+        'COMMIT',
+        'OUTBOUND_SHIP',
+        'RELEASE_EXPIRED',
+        'CANCEL_RELEASE',
+        'GRN_INBOUND',
+        'RMA_RESTOCK',
+        'OUTBOUND_RTV',
+        'SHRINKAGE_WRITE_OFF',
+        'ADJUSTMENT',
+        'TRANSFER_IN_TRANSIT',
+        'TRANSFER_OUT',
+        'TRANSFER_IN',
+        'IN_STORE_RESERVE_HOLD',
+        'IN_STORE_RESERVE_RELEASE'
+      )
+    );
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_inventory_ledger_in_store_op
+  ON inventory_ledger (warehouse_id, sku_id, reference_id, reason)
+  WHERE reason IN ('IN_STORE_RESERVE_HOLD', 'IN_STORE_RESERVE_RELEASE')
+    AND reference_id IS NOT NULL;
+
+-- ==============================================================================
+-- TryVibe Supplier Magic-Link Onboarding & Sample Proposals (100% Idempotent, 0 Seed Rows)
+-- ==============================================================================
+
+CREATE TABLE IF NOT EXISTS supplier_portal_tokens (
+  id UUID PRIMARY KEY,
+  supplier_id UUID NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+  token_hash VARCHAR(128) UNIQUE NOT NULL,
+  token_prefix VARCHAR(24) NOT NULL,
+  expires_at TIMESTAMPTZ NULL,
+  revoked_at TIMESTAMPTZ NULL,
+  last_used_at TIMESTAMPTZ NULL,
+  created_by VARCHAR(180) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_supplier_portal_tokens_supplier_revoked
+  ON supplier_portal_tokens (supplier_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS supplier_product_proposals (
+  id UUID PRIMARY KEY,
+  proposal_code VARCHAR(40) UNIQUE NOT NULL,
+  supplier_id UUID NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+  product_name VARCHAR(200) NOT NULL,
+  category_id UUID NULL,
+  category_slug VARCHAR(80) NOT NULL,
+  fabric_composition VARCHAR(300) NULL,
+  supplier_sku_code VARCHAR(80) NULL,
+  proposed_unit_cost_vnd BIGINT NOT NULL CHECK (proposed_unit_cost_vnd > 0),
+  moq INTEGER NOT NULL DEFAULT 10 CHECK (moq > 0),
+  ready_stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (ready_stock_qty >= 0),
+  lead_time_days INTEGER NOT NULL DEFAULT 7 CHECK (lead_time_days > 0),
+  price_tiers_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  colors_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sizes_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  primary_image_url TEXT NULL,
+  supplier_note TEXT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'PENDING_REVIEW'
+    CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')),
+  approved_product_id UUID NULL,
+  review_note TEXT NULL,
+  reviewed_by VARCHAR(180) NULL,
+  reviewed_at TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_supplier_product_proposals_status_created
+  ON supplier_product_proposals (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_supplier_product_proposals_supplier_created
+  ON supplier_product_proposals (supplier_id, created_at DESC);
+
+-- Clean legacy English "YaMe ... Partner A/C" supplier display names idempotently
+UPDATE suppliers
+SET name = 'Công ty TNHH Dệt Lụa Tơ Tằm Bảo Lộc Atelier (Dệt Kim Coolmax & Pique)',
+    updated_at = NOW()
+WHERE code = 'SUP-A-SILK'
+  AND name LIKE 'YaMe %';
+
+UPDATE suppliers
+SET name = 'Công ty TNHH Thời Trang Dệt Kim Couture Sài Gòn (Giày Da, Phụ Kiện & Nước Hoa)',
+    updated_at = NOW()
+WHERE code = 'SUP-C-ATELIER'
+  AND name LIKE 'YaMe %';
+
+-- Backfill supplier_sku_catalog.product_id from stock_levels idempotently
+UPDATE supplier_sku_catalog c
+SET product_id = sl.product_id
+FROM (
+  SELECT DISTINCT ON (sku_id) sku_id, product_id
+  FROM stock_levels
+  WHERE product_id IS NOT NULL
+) sl
+WHERE c.sku_id = sl.sku_id
+  AND c.product_id IS NULL;
+

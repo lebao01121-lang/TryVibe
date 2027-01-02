@@ -1,37 +1,64 @@
 /* ============================================================================
- * @atelier/ui-tokens — Tailwind CSS v4 @theme Definition
+ * @atelier/ui-tokens — Tailwind CSS v4 @theme Definition (YaMe Editorial Retail)
  * Import in app globals.css after `@import "tailwindcss";`
  * ============================================================================ */
 
 @theme {
-  /* Core Editorial Quiet Luxury Palette */
-  --color-ivory: #FBF7EF;
-  --color-cream: #F4EBDA;
-  --color-champagne: #EBD9B4;
-  --color-gold: #B08A4A;
-  --color-gold-hi: #EBCF8F;
-  --color-gold-deep: #8A672C;
-  --color-cocoa: #1C1410;
-  --color-cocoa-2: #2A1E17;
-  --color-ink: #2B2019;
-  --color-muted: #7A6A5B;
+  /* YaMe.vn Editorial Fashion Palette */
+  --color-yame-canvas: #FCFCFC;
+  --color-yame-surface: #FFFFFF;
+  --color-yame-studio: #F5F5F5;
+  --color-yame-studio-alt: #F4F4F4;
+  --color-yame-cream: #FDFCFA;
+  --color-yame-quote: #F1F0EC;
+  --color-yame-footer: #000000;
+  --color-yame-ink: #202020;
+  --color-yame-muted: #666666;
+  --color-yame-subtle: #888888;
+  --color-yame-cta: #1C2024;
+  --color-yame-red: #E60000;
+  --color-yame-gold: #FBB118;
+  --color-yame-divider: #F0F0F0;
+  --color-yame-border: #EEEEEE;
+
+  /* Core Minimalist D2C Retail Palette (Admin & verify:ui compatibility) */
+  --color-retail-bg: #FFFFFF;
+  --color-retail-surface: #F6F6F5;
+  --color-retail-border: #E5E5E3;
+  --color-retail-ink: #111111;
+  --color-retail-muted: #666660;
+  --color-retail-sale: #C81E1E;
+  --color-retail-success: #15803D;
+
+  /* Mapped legacy token names */
+  --color-ivory: #FFFFFF;
+  --color-cream: #F6F6F5;
+  --color-champagne: #E5E5E3;
+  --color-gold: #111111;
+  --color-gold-hi: #3F3F46;
+  --color-gold-deep: #1C2024;
+  --color-cocoa: #111111;
+  --color-cocoa-2: #1C2024;
+  --color-ink: #202020;
+  --color-muted: #666666;
 
   /* Semantic Fashion & Operational Ledger Colors */
-  --color-status-in-stock: #2F5D46;
-  --color-status-low-stock: #B87424;
-  --color-status-out-of-stock: #9A3B3B;
-  --color-status-ai-draft: #8A672C;
+  --color-status-in-stock: #15803D;
+  --color-status-low-stock: #B45309;
+  --color-status-out-of-stock: #C81E1E;
+  --color-status-ai-draft: #3F3F46;
 
-  /* Signature Easing & Elevation */
+  /* Easing & Flat Sharp Retail Elevation */
   --ease-atelier: cubic-bezier(0.22, 0.8, 0.22, 1);
-  --shadow-atelier-gold: 0 10px 40px -12px rgba(176, 138, 74, 0.7);
-  --shadow-atelier-card: 0 30px 80px -30px rgba(0, 0, 0, 0.6);
-  --shadow-atelier-drawer: -30px 0 80px -20px rgba(0, 0, 0, 0.45);
+  --shadow-atelier-gold: none;
+  --shadow-atelier-card: none;
+  --shadow-atelier-drawer: none;
 }
 
 @theme inline {
-  --font-serif: var(--font-cormorant, "Cormorant Garamond"), "Cormorant Garamond", Georgia, serif;
-  --font-sans: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, sans-serif;
-  --font-cursive: var(--font-dancing-script, "Dancing Script"), "Dancing Script", cursive;
-  --font-script: var(--font-dancing-script, "Dancing Script"), "Dancing Script", cursive;
+  --font-sans: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --font-serif: var(--yame-serif, "Cormorant Garamond", "EB Garamond", Georgia, "Times New Roman", serif);
+  --font-yame-serif: var(--yame-serif, "Cormorant Garamond", "EB Garamond", Georgia, "Times New Roman", serif);
+  --font-cursive: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, sans-serif;
+  --font-script: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, sans-serif;
 }

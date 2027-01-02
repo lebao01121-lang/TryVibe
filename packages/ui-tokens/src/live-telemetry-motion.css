@@ -1,80 +1,80 @@
 /* ============================================================================
  * TryVibe Continuous Live Telemetry Motion Core (60 FPS GPU Compositor)
- * Zero-React-Rerender optical motion layer for Admin (:3001), Partner (:3002),
- * and Storefront (:3000). Supports Kem Sáng (Light) & Espresso Tối (Dark).
+ * Zero-React-Rerender optical motion layer for Admin (:3001) and Storefront (:3000).
+ * Supports Minimalist Retail Light (#FFFFFF) & Modern Ops Dark (#0F1012).
  * ============================================================================ */
 
 :root {
-  --telemetry-gold-beam: rgba(176, 138, 74, 0.78);
-  --telemetry-gold-soft: rgba(176, 138, 74, 0.24);
-  --telemetry-gold-bright: #b08a4a;
-  --telemetry-emerald-comet: #059669;
-  --telemetry-emerald-glow: rgba(5, 150, 105, 0.34);
-  --telemetry-crimson-alert: #dc2626;
-  --telemetry-crimson-glow: rgba(220, 38, 38, 0.28);
-  --telemetry-amber-pulse: #d97706;
-  --telemetry-amber-glow: rgba(217, 119, 6, 0.32);
-  --telemetry-scanline: rgba(176, 138, 74, 0.065);
-  --telemetry-sheen-highlight: rgba(255, 250, 238, 0.56);
-  --telemetry-spotlight-color: rgba(176, 138, 74, 0.22);
+  --telemetry-gold-beam: rgba(17, 17, 17, 0.72);
+  --telemetry-gold-soft: rgba(17, 17, 17, 0.14);
+  --telemetry-gold-bright: #111111;
+  --telemetry-emerald-comet: #15803D;
+  --telemetry-emerald-glow: rgba(21, 128, 61, 0.28);
+  --telemetry-crimson-alert: #C81E1E;
+  --telemetry-crimson-glow: rgba(200, 30, 30, 0.24);
+  --telemetry-amber-pulse: #B45309;
+  --telemetry-amber-glow: rgba(180, 83, 9, 0.26);
+  --telemetry-scanline: rgba(17, 17, 17, 0.04);
+  --telemetry-sheen-highlight: rgba(255, 255, 255, 0.72);
+  --telemetry-spotlight-color: rgba(17, 17, 17, 0.08);
   --telemetry-radar-beam: linear-gradient(
     90deg,
-    rgba(176, 138, 74, 0) 0%,
-    rgba(176, 138, 74, 0.045) 45%,
-    rgba(176, 138, 74, 0.14) 50%,
-    rgba(176, 138, 74, 0.03) 56%,
-    rgba(176, 138, 74, 0) 100%
+    rgba(17, 17, 17, 0) 0%,
+    rgba(17, 17, 17, 0.03) 45%,
+    rgba(17, 17, 17, 0.09) 50%,
+    rgba(17, 17, 17, 0.02) 56%,
+    rgba(17, 17, 17, 0) 100%
   );
   --telemetry-sync-gradient: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(176, 138, 74, 0.85) 35%,
-    rgba(5, 150, 105, 0.9) 55%,
-    rgba(235, 207, 143, 0.95) 75%,
+    rgba(17, 17, 17, 0.75) 35%,
+    rgba(21, 128, 61, 0.85) 55%,
+    rgba(63, 63, 70, 0.85) 75%,
     transparent 100%
   );
-  --telemetry-tooltip-bg: rgba(28, 20, 16, 0.92);
-  --telemetry-tooltip-border: rgba(235, 207, 143, 0.38);
-  --telemetry-tooltip-fg: #fbf7ef;
-  --telemetry-surface-ring: rgba(176, 138, 74, 0.22);
-  --telemetry-orbital-stroke: rgba(176, 138, 74, 0.52);
+  --telemetry-tooltip-bg: rgba(17, 17, 17, 0.94);
+  --telemetry-tooltip-border: rgba(255, 255, 255, 0.16);
+  --telemetry-tooltip-fg: #FFFFFF;
+  --telemetry-surface-ring: rgba(17, 17, 17, 0.12);
+  --telemetry-orbital-stroke: rgba(17, 17, 17, 0.36);
 }
 
 .atelier-admin-dark,
 [data-theme='dark'] {
-  --telemetry-gold-beam: rgba(243, 210, 153, 0.88);
-  --telemetry-gold-soft: rgba(243, 210, 153, 0.26);
-  --telemetry-gold-bright: #f3d299;
+  --telemetry-gold-beam: rgba(244, 244, 245, 0.82);
+  --telemetry-gold-soft: rgba(244, 244, 245, 0.18);
+  --telemetry-gold-bright: #F4F4F5;
   --telemetry-emerald-comet: #34d399;
-  --telemetry-emerald-glow: rgba(52, 211, 153, 0.45);
+  --telemetry-emerald-glow: rgba(52, 211, 153, 0.42);
   --telemetry-crimson-alert: #f87171;
-  --telemetry-crimson-glow: rgba(248, 113, 113, 0.42);
+  --telemetry-crimson-glow: rgba(248, 113, 113, 0.38);
   --telemetry-amber-pulse: #fbbf24;
-  --telemetry-amber-glow: rgba(251, 191, 36, 0.42);
-  --telemetry-scanline: rgba(243, 210, 153, 0.07);
-  --telemetry-sheen-highlight: rgba(255, 248, 224, 0.42);
-  --telemetry-spotlight-color: rgba(243, 210, 153, 0.26);
+  --telemetry-amber-glow: rgba(251, 191, 36, 0.38);
+  --telemetry-scanline: rgba(244, 244, 245, 0.05);
+  --telemetry-sheen-highlight: rgba(255, 255, 255, 0.32);
+  --telemetry-spotlight-color: rgba(244, 244, 245, 0.14);
   --telemetry-radar-beam: linear-gradient(
     90deg,
-    rgba(243, 210, 153, 0) 0%,
-    rgba(243, 210, 153, 0.04) 44%,
-    rgba(52, 211, 153, 0.14) 50%,
-    rgba(243, 210, 153, 0.05) 56%,
-    rgba(243, 210, 153, 0) 100%
+    rgba(244, 244, 245, 0) 0%,
+    rgba(244, 244, 245, 0.03) 44%,
+    rgba(52, 211, 153, 0.12) 50%,
+    rgba(244, 244, 245, 0.04) 56%,
+    rgba(244, 244, 245, 0) 100%
   );
   --telemetry-sync-gradient: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(243, 210, 153, 0.9) 30%,
-    rgba(52, 211, 153, 0.95) 55%,
-    rgba(243, 210, 153, 0.9) 80%,
+    rgba(244, 244, 245, 0.85) 30%,
+    rgba(52, 211, 153, 0.92) 55%,
+    rgba(244, 244, 245, 0.85) 80%,
     transparent 100%
   );
-  --telemetry-tooltip-bg: rgba(16, 11, 8, 0.94);
-  --telemetry-tooltip-border: rgba(243, 210, 153, 0.44);
-  --telemetry-tooltip-fg: #fbf7ef;
-  --telemetry-surface-ring: rgba(243, 210, 153, 0.24);
-  --telemetry-orbital-stroke: rgba(243, 210, 153, 0.48);
+  --telemetry-tooltip-bg: rgba(15, 16, 18, 0.96);
+  --telemetry-tooltip-border: rgba(255, 255, 255, 0.18);
+  --telemetry-tooltip-fg: #F4F4F5;
+  --telemetry-surface-ring: rgba(244, 244, 245, 0.16);
+  --telemetry-orbital-stroke: rgba(244, 244, 245, 0.38);
 }
 
 /* ============================================================================

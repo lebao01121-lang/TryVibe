@@ -54,6 +54,87 @@ export const InboundMode = {
 export type InboundMode = (typeof InboundMode)[keyof typeof InboundMode];
 export const InboundModeSchema = z.enum([InboundMode.PLANNED_PO, InboundMode.DIRECT_GRN]);
 
+export const CANONICAL_PO_STATUSES = [
+  'PO_DRAFT',
+  'PO_SENT',
+  'PO_CONFIRMED',
+  'PARTIAL_GRN',
+  'COMPLETED',
+  'CANCELLED',
+] as const;
+
+export const CanonicalPoStatus = {
+  PO_DRAFT: 'PO_DRAFT',
+  PO_SENT: 'PO_SENT',
+  PO_CONFIRMED: 'PO_CONFIRMED',
+  PARTIAL_GRN: 'PARTIAL_GRN',
+  COMPLETED: 'COMPLETED',
+  CANCELLED: 'CANCELLED',
+} as const;
+export type CanonicalPoStatus = (typeof CANONICAL_PO_STATUSES)[number];
+export const CanonicalPoStatusSchema = z.enum(CANONICAL_PO_STATUSES);
+
+/**
+ * Maps all 19 historical bilingual/Stage-6 `PurchaseOrderStatus` DB values onto
+ * the 6 canonical D2C procurement lifecycle stages without breaking legacy rows.
+ */
+export function normalizeCanonicalPoStatus(
+  status: string | null | undefined,
+): CanonicalPoStatus {
+  const normalized = typeof status === 'string' ? status.trim().toUpperCase() : '';
+  switch (normalized) {
+    case 'PO_DRAFT':
+    case 'NHAP_AI':
+      return CanonicalPoStatus.PO_DRAFT;
+    case 'PO_SENT':
+    case 'PO_SENT_ZALO':
+    case 'CHO_NCC_XAC_NHAN':
+    case 'NEGOTIATING':
+      return CanonicalPoStatus.PO_SENT;
+    case 'PO_CONFIRMED':
+    case 'NCC_DA_XAC_NHAN':
+    case 'PARTIALLY_SHIPPED':
+    case 'IN_TRANSIT':
+      return CanonicalPoStatus.PO_CONFIRMED;
+    case 'PARTIAL_GRN':
+    case 'HOAN_TAT_MOT_PHAN':
+      return CanonicalPoStatus.PARTIAL_GRN;
+    case 'COMPLETED':
+    case 'HOAN_TAT':
+    case 'MATCHING_3WAY':
+    case 'AP_APPROVED':
+    case 'VARIANCE_HOLD':
+      return CanonicalPoStatus.COMPLETED;
+    case 'CANCELLED':
+    case 'DA_HUY':
+    case 'SUPPLIER_REJECTED':
+      return CanonicalPoStatus.CANCELLED;
+    default:
+      return CanonicalPoStatus.PO_DRAFT;
+  }
+}
+
+export function isPoStatusEligibleForGrn(status: string | null | undefined): boolean {
+  const canonical = normalizeCanonicalPoStatus(status);
+  return (
+    canonical === CanonicalPoStatus.PO_SENT ||
+    canonical === CanonicalPoStatus.PO_CONFIRMED ||
+    canonical === CanonicalPoStatus.PARTIAL_GRN
+  );
+}
+
+export const ZaloDocumentFormat = {
+  PDF: 'pdf',
+  PNG: 'png',
+} as const;
+export const ZaloDocumentFormatSchema = z.enum(['pdf', 'png']);
+export type ZaloDocumentFormat = z.infer<typeof ZaloDocumentFormatSchema>;
+
+export const ZaloDocumentFormatQuerySchema = z.object({
+  format: ZaloDocumentFormatSchema.default('pdf'),
+});
+export type ZaloDocumentFormatQuery = z.infer<typeof ZaloDocumentFormatQuerySchema>;
+
 export const SupplierInvoiceDocType = {
   VAT_INVOICE: 'VAT_INVOICE',
   INTERNAL_STATEMENT: 'INTERNAL_STATEMENT',
@@ -135,7 +216,8 @@ export const SupplierKycProfileSchema = z.object({
   otifTargetPct: z.coerce.number().min(0).max(100).default(95),
   slaTier: SupplierSlaTierSchema.default(SupplierSlaTier.B),
   contactName: z.string().trim().max(140).nullable().optional(),
-  contactEmail: z.string().trim().email().nullable().optional(),
+  contactEmail: z.union([z.string().trim().email(), z.literal('')]).nullable().optional(),
+  email: z.union([z.string().trim().email(), z.literal('')]).nullable().optional(),
   contactPhone: z.string().trim().max(32).nullable().optional(),
   address: z.string().trim().max(300).nullable().optional(),
   leadTimeDays: z.coerce.number().int().positive().max(180).optional(),
@@ -739,14 +821,23 @@ export const RecordPayableInstallmentSchema = z.object({
   amountVnd: z.coerce.number().int().positive(),
   paymentType: SupplierPaymentTypeSchema.default(SupplierPaymentType.INSTALLMENT),
   bankReference: z.string().trim().min(2).max(140),
+  bankRef: z.string().trim().min(2).max(140).optional(),
   paymentMethod: z.enum(['BANK_TRANSFER', 'CASH', 'OFFSET_DEBIT_NOTE']).default('BANK_TRANSFER'),
   paidAt: z.string().trim().optional(),
-  paymentAdviceUrl: z.string().max(500).nullable().optional(),
+  paymentAdviceUrl: z.string().max(1024).nullable().optional(),
+  paymentProofUrl: z.string().max(1024).nullable().optional(),
+  paymentProofImageUrl: z.string().max(1024).nullable().optional(),
+  paymentProofObjectKey: z.string().max(512).nullable().optional(),
   note: z.string().max(500).optional(),
   actorId: z.string().trim().optional(),
 });
 export type RecordPayableInstallmentInput = z.infer<typeof RecordPayableInstallmentSchema>;
 export type RecordPayableInstallmentDto = RecordPayableInstallmentInput;
+
+export const RecordSupplierPaymentDtoSchema = RecordPayableInstallmentSchema;
+export type RecordSupplierPaymentInput = z.infer<typeof RecordSupplierPaymentDtoSchema>;
+export type RecordSupplierPaymentDto = RecordSupplierPaymentInput;
+export type RecordSupplierPaymentDTO = RecordSupplierPaymentInput;
 
 export const SupplierPaymentInstallmentDtoSchema = z.object({
   id: z.string().min(1),
@@ -756,8 +847,12 @@ export const SupplierPaymentInstallmentDtoSchema = z.object({
   paymentType: SupplierPaymentTypeSchema.optional(),
   amountVnd: z.number().int().positive(),
   bankReference: z.string().min(1),
+  bankRef: z.string().min(1).optional(),
   paymentMethod: z.enum(['BANK_TRANSFER', 'CASH', 'OFFSET_DEBIT_NOTE']),
   paymentAdviceUrl: z.string().nullable().optional(),
+  paymentProofUrl: z.string().max(1024).nullable().optional(),
+  paymentProofImageUrl: z.string().max(1024).nullable().optional(),
+  paymentProofObjectKey: z.string().max(512).nullable().optional(),
   paidAt: z.string(),
   paidBy: z.string().nullable().optional(),
   note: z.string().nullable().optional(),
@@ -867,7 +962,8 @@ export type SupplierSlaSnapshotDto = SupplierSlaSnapshotDTO;
 export const QuickDirectGrnItemSchema = z.object({
   skuId: z.string().trim().min(1),
   skuCode: z.string().trim().min(1).optional(),
-  productName: z.string().max(255).optional(),
+  productId: z.string().trim().min(1).max(120).optional(),
+  productName: z.string().trim().max(255).optional(),
   acceptedQty: z.coerce.number().int().nonnegative(),
   rejectedDefectQty: z.coerce.number().int().nonnegative().default(0),
   unitCostVnd: z.coerce.number().int().nonnegative(),

@@ -16,12 +16,13 @@ CREATE TABLE IF NOT EXISTS size_charts (
   id UUID PRIMARY KEY,
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
-  gender TEXT NOT NULL DEFAULT 'WOMEN',
+  gender TEXT NOT NULL DEFAULT 'MEN',
   garment_group TEXT NOT NULL,
   fit_note TEXT NULL,
   measurements_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 
+ALTER TABLE size_charts ALTER COLUMN gender SET DEFAULT 'MEN';
 ALTER TABLE size_charts ADD COLUMN IF NOT EXISTS category_id UUID NULL REFERENCES categories(id) ON DELETE SET NULL;
 ALTER TABLE size_charts ADD COLUMN IF NOT EXISTS stretch_level TEXT NOT NULL DEFAULT 'NONE';
 ALTER TABLE size_charts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -131,16 +132,17 @@ CREATE TABLE IF NOT EXISTS products (
   slug TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   subtitle TEXT NULL,
-  brand_name TEXT NOT NULL DEFAULT 'TryVibe Atelier',
+  brand_name TEXT NOT NULL DEFAULT 'TryVibe Fashion Store',
   description TEXT NOT NULL,
   fabric_composition TEXT NOT NULL,
-  fit_type TEXT NOT NULL DEFAULT 'REGULAR',
+  fit_type TEXT NOT NULL DEFAULT 'F3_REGULAR',
   stretch_level TEXT NOT NULL DEFAULT 'NONE',
   fabric_weight DOUBLE PRECISION NOT NULL DEFAULT 180,
-  gender TEXT NOT NULL DEFAULT 'WOMEN',
+  gender TEXT NOT NULL DEFAULT 'MEN',
   is_tryon_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   tryon_garment_category TEXT NOT NULL DEFAULT 'NONE',
   tryon_flat_asset_url TEXT NULL,
+  model_3d_url TEXT NULL,
   fit_calibration_note TEXT NULL,
   min_price_vnd INTEGER NOT NULL DEFAULT 0,
   stock_status_summary TEXT NOT NULL DEFAULT 'IN_STOCK',
@@ -153,6 +155,15 @@ CREATE TABLE IF NOT EXISTS products (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE products ALTER COLUMN gender SET DEFAULT 'MEN';
+ALTER TABLE products ALTER COLUMN fit_type SET DEFAULT 'F3_REGULAR';
+ALTER TABLE products ADD COLUMN IF NOT EXISTS fit_code VARCHAR(32) NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS launched_at TIMESTAMPTZ NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS pack_qty INT NOT NULL DEFAULT 1;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_ml INT NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS warranty_days INT NOT NULL DEFAULT 365;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS warranty_policy VARCHAR(32) NOT NULL DEFAULT 'WARRANTY_365D';
+ALTER TABLE products ADD COLUMN IF NOT EXISTS exchange_policy VARCHAR(40) NOT NULL DEFAULT 'EXCHANGE_14D_FULL';
 ALTER TABLE products ADD COLUMN IF NOT EXISTS brand_id UUID NULL REFERENCES brands(id) ON DELETE SET NULL;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS product_line_id UUID NULL REFERENCES brand_product_lines(id) ON DELETE SET NULL;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS fit_stats_jsonb JSONB;
@@ -164,6 +175,7 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS license_id VARCHAR(128) NULL;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS license_expires_at TIMESTAMPTZ NULL;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS tryon_flat_aspect_ratio VARCHAR(16) NULL;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS tryon_flat_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS model_3d_url TEXT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_products_category_status ON products(category_id, status);
 CREATE INDEX IF NOT EXISTS idx_products_min_price ON products(min_price_vnd);
@@ -369,12 +381,12 @@ ALTER TABLE packaging_options ADD COLUMN IF NOT EXISTS back_image_url TEXT NULL;
 CREATE TABLE IF NOT EXISTS homepage_campaigns (
   id UUID PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
-  eyebrow TEXT NOT NULL DEFAULT 'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI',
+  eyebrow TEXT NOT NULL DEFAULT 'YAME.VN · THỜI TRANG NAM · FREESHIP ĐƠN TỪ 50K · BẢO HÀNH 365 NGÀY',
   hero_title TEXT NOT NULL,
   hero_subtitle TEXT NOT NULL,
   atelier_manifesto TEXT NOT NULL,
   cta_label TEXT NOT NULL DEFAULT 'Mua sắm ngay',
-  service_note TEXT NOT NULL DEFAULT 'Sẵn size XS–XL · Đổi size miễn phí 7–14 ngày · Xóa ảnh AI sau 15 phút',
+  service_note TEXT NOT NULL DEFAULT 'Sẵn size S–XXL · Quần 29–36 · Giày 39–45 · Đổi trả 14 ngày · Bảo hành 365 ngày',
   privacy_guarantee_minutes INTEGER NOT NULL DEFAULT 15,
   hero_image_url TEXT NULL,
   intro_jsonb JSONB NULL,
@@ -530,3 +542,269 @@ BEGIN
     ALTER TABLE processed_events ADD PRIMARY KEY (consumer_group, event_id);
   END IF;
 END $$;
+
+-- ==============================================================================
+-- Model Styling & Virtual Lookbook Studio (Chặng 1.2 — Idempotent PostgreSQL 16 DDL)
+-- ==============================================================================
+
+ALTER TABLE products ADD COLUMN IF NOT EXISTS outfit_slot VARCHAR(24);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS gender_affinity VARCHAR(16) NOT NULL DEFAULT 'MALE';
+ALTER TABLE products ALTER COLUMN gender_affinity SET DEFAULT 'MALE';
+ALTER TABLE products ADD COLUMN IF NOT EXISTS fabric_closeup_url TEXT NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS fabric_composition_vi VARCHAR(240) NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS accessory_cutout_url TEXT NULL;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS physical_width_cm NUMERIC(6,2) NULL;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'chk_products_outfit_slot'
+      AND conrelid = 'products'::regclass
+      AND (
+        pg_get_constraintdef(oid) NOT LIKE '%FOOTWEAR%'
+        OR pg_get_constraintdef(oid) NOT LIKE '%HEADWEAR%'
+        OR pg_get_constraintdef(oid) NOT LIKE '%SOCKS%'
+        OR pg_get_constraintdef(oid) NOT LIKE '%COMPANION%'
+      )
+  ) THEN
+    ALTER TABLE products DROP CONSTRAINT chk_products_outfit_slot;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'chk_products_outfit_slot'
+      AND conrelid = 'products'::regclass
+  ) THEN
+    ALTER TABLE products
+      ADD CONSTRAINT chk_products_outfit_slot
+      CHECK (outfit_slot IN ('TOP', 'BOTTOM', 'ONE_PIECE', 'OUTERWEAR', 'FOOTWEAR', 'ACCESSORY', 'HEADWEAR', 'SOCKS', 'COMPANION'));
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'chk_products_gender_affinity'
+      AND conrelid = 'products'::regclass
+  ) THEN
+    ALTER TABLE products
+      ADD CONSTRAINT chk_products_gender_affinity
+      CHECK (gender_affinity IN ('FEMALE', 'MALE', 'UNISEX'));
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_products_outfit_slot_gender
+  ON products (outfit_slot, gender_affinity, status);
+
+-- Idempotent backfill: ONLY touches rows where outfit_slot IS NULL (never overwrites curated values)
+UPDATE products AS p
+SET
+  outfit_slot = CASE
+    WHEN LOWER(COALESCE(p.name, '') || ' ' || COALESCE(p.slug, '') || ' ' || COALESCE(c.slug, '') || ' ' || COALESCE(c.name, ''))
+      ~ '(giày|giay|dép|dep|sneaker|loafer|sandal|oxford|derby|footwear)'
+      THEN 'FOOTWEAR'
+    WHEN LOWER(COALESCE(p.name, '') || ' ' || COALESCE(p.slug, '') || ' ' || COALESCE(c.slug, '') || ' ' || COALESCE(c.name, ''))
+      ~ '(áo khoác|ao khoac|ao-khoac|blazer|trench|cardigan|jacket|bomber|hoodie|overcoat|vest khoác|vest khoac|áo vest|ao vest)'
+      THEN 'OUTERWEAR'
+    WHEN UPPER(COALESCE(p.tryon_garment_category, '')) = 'OVERALL'
+      THEN 'ONE_PIECE'
+    WHEN LOWER(COALESCE(c.slug, '') || ' ' || COALESCE(c.name, '')) ~ '(phu-kien|phu kien|phụ kiện|nuoc-hoa|nước hoa|accessor|perfume)'
+      OR LOWER(COALESCE(p.name, '') || ' ' || COALESCE(p.slug, ''))
+        ~ '(phụ kiện|phu kien|balo|túi|tui-|ví da|vi-da|thắt lưng|that lung|that-lung|nón|non-|tất|tat-|vớ|boxer|quần lót|nước hoa|nuoc-hoa|edp|belt|wallet|backpack)'
+      THEN 'ACCESSORY'
+    WHEN UPPER(COALESCE(p.tryon_garment_category, '')) = 'LOWER'
+      OR LOWER(COALESCE(p.name, '') || ' ' || COALESCE(p.slug, '') || ' ' || COALESCE(c.slug, '') || ' ' || COALESCE(c.name, ''))
+        ~ '(quần|quan-|quan |trouser|pants|jeans|short|kaki|jogger|cargo)'
+      THEN 'BOTTOM'
+    ELSE 'TOP'
+  END,
+  gender_affinity = CASE
+    WHEN UPPER(COALESCE(p.gender, '')) IN ('FEMALE', 'WOMEN', 'WOMAN', 'NU') THEN 'FEMALE'
+    WHEN UPPER(COALESCE(p.gender, '')) IN ('UNISEX', 'ALL', 'NEUTRAL') THEN 'UNISEX'
+    WHEN LOWER(COALESCE(p.name, '') || ' ' || COALESCE(p.slug, '')) ~ '(unisex|nam nữ|nam nu)' THEN 'UNISEX'
+    ELSE 'MALE'
+  END,
+  fabric_composition_vi = COALESCE(p.fabric_composition_vi, LEFT(p.fabric_composition, 240))
+FROM categories AS c
+WHERE p.category_id = c.id
+  AND p.outfit_slot IS NULL;
+
+CREATE TABLE IF NOT EXISTS studio_models (
+  id UUID PRIMARY KEY,
+  code VARCHAR(48) NOT NULL UNIQUE,
+  display_name_vi VARCHAR(120) NOT NULL,
+  gender VARCHAR(16) NOT NULL CHECK (gender IN ('FEMALE', 'MALE')),
+  height_cm INT NOT NULL CHECK (height_cm > 100),
+  weight_kg INT NOT NULL CHECK (weight_kg > 30),
+  stats_label_vi VARCHAR(120) NOT NULL,
+  base_front_image_url TEXT NOT NULL,
+  base_back_image_url TEXT NULL,
+  segformer_mask_url TEXT NULL,
+  pose_keypoints_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb,
+  foreground_hand_mask_url TEXT NULL,
+  accessory_anchors_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb,
+  default_companion_top_id UUID NULL,
+  default_companion_bottom_id UUID NULL,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_models_gender_active_sort
+  ON studio_models (gender, is_active, is_default DESC, sort_order ASC);
+
+CREATE TABLE IF NOT EXISTS lookbook_presets (
+  id UUID PRIMARY KEY,
+  slug VARCHAR(120) NOT NULL UNIQUE,
+  preset_code VARCHAR(48) NOT NULL UNIQUE,
+  title_vi VARCHAR(160) NOT NULL,
+  description_vi TEXT NULL,
+  occasion_tag VARCHAR(32) NOT NULL,
+  outfit_group_id VARCHAR(64) NULL,
+  studio_model_id UUID NOT NULL REFERENCES studio_models(id),
+  model_gender VARCHAR(16) NOT NULL CHECK (model_gender IN ('FEMALE', 'MALE')),
+  front_image_url TEXT NOT NULL,
+  back_image_url TEXT NULL,
+  slots_jsonb JSONB NOT NULL,
+  hotspots_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  suggested_swaps_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  combo_hash VARCHAR(64) NOT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'PUBLISHED', 'ARCHIVED')),
+  sort_order INT NOT NULL DEFAULT 0,
+  created_by UUID NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lookbook_presets_status_occasion_gender_sort
+  ON lookbook_presets (status, occasion_tag, model_gender, sort_order ASC);
+
+CREATE INDEX IF NOT EXISTS idx_lookbook_presets_combo_hash
+  ON lookbook_presets (combo_hash);
+
+CREATE TABLE IF NOT EXISTS model_outfit_combos (
+  id UUID PRIMARY KEY,
+  combo_hash VARCHAR(64) NOT NULL UNIQUE,
+  studio_model_id UUID NOT NULL REFERENCES studio_models(id),
+  top_product_id UUID NULL,
+  bottom_product_id UUID NULL,
+  one_piece_product_id UUID NULL,
+  outerwear_product_id UUID NULL,
+  front_image_url TEXT NOT NULL,
+  back_image_url TEXT NULL,
+  hotspots_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+  render_source VARCHAR(24) NOT NULL DEFAULT 'STUDIO_PHOTO' CHECK (
+    render_source IN ('STUDIO_PHOTO', 'ADMIN_PREBAKE', 'USER_ONDEMAND_CACHE')
+  ),
+  hit_count BIGINT NOT NULL DEFAULT 0,
+  is_verified BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_outfit_combos_model_source
+  ON model_outfit_combos (studio_model_id, render_source);
+
+CREATE INDEX IF NOT EXISTS idx_model_outfit_combos_top
+  ON model_outfit_combos (top_product_id);
+
+CREATE INDEX IF NOT EXISTS idx_model_outfit_combos_bottom
+  ON model_outfit_combos (bottom_product_id);
+
+CREATE INDEX IF NOT EXISTS idx_model_outfit_combos_one_piece
+  ON model_outfit_combos (one_piece_product_id);
+
+-- ==============================================================================
+-- TryVibe v10.0 (Phase 2A — UPG-01): Multi-Channel Listings & Shortlink Deep-Links
+-- ==============================================================================
+
+CREATE TABLE IF NOT EXISTS catalog_channel_listings (
+  id UUID PRIMARY KEY,
+  product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  variant_id UUID NULL,
+  sku_id UUID NULL,
+  storefront_url TEXT NULL,
+  shopee_url TEXT NULL,
+  lazada_url TEXT NULL,
+  tiktok_shop_product_id VARCHAR(128) NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_by VARCHAR(120) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS variant_id UUID NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS sku_id UUID NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS storefront_url TEXT NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS shopee_url TEXT NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS lazada_url TEXT NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS tiktok_shop_product_id VARCHAR(128) NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS updated_by VARCHAR(120) NULL;
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_catalog_channel_listings_product_sku
+  ON catalog_channel_listings (
+    product_id,
+    COALESCE(sku_id, '00000000-0000-0000-0000-000000000000'::uuid)
+  );
+
+CREATE INDEX IF NOT EXISTS idx_catalog_channel_listings_product_active
+  ON catalog_channel_listings (product_id, is_active, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_channel_listings_sku
+  ON catalog_channel_listings (sku_id)
+  WHERE sku_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS channel_shortlinks (
+  code VARCHAR(24) PRIMARY KEY,
+  product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  sku_id UUID NULL,
+  target_channel VARCHAR(32) NOT NULL,
+  target_url TEXT NOT NULL,
+  source_channel VARCHAR(32) NOT NULL DEFAULT 'WEB_STOREFRONT',
+  source_session_id VARCHAR(64) NULL,
+  click_count INTEGER NOT NULL DEFAULT 0,
+  last_clicked_at TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS sku_id UUID NULL;
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS target_channel VARCHAR(32) NOT NULL DEFAULT 'STOREFRONT';
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS target_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS source_channel VARCHAR(32) NOT NULL DEFAULT 'WEB_STOREFRONT';
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS source_session_id VARCHAR(64) NULL;
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS click_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS last_clicked_at TIMESTAMPTZ NULL;
+ALTER TABLE channel_shortlinks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_channel_shortlinks_lookup
+  ON channel_shortlinks (product_id, target_channel, source_channel);
+
+CREATE INDEX IF NOT EXISTS idx_channel_shortlinks_clicks
+  ON channel_shortlinks (click_count DESC, created_at DESC);
+
+-- ==============================================================================
+-- Stage 1 Omnichannel Marketplace SKU Mapping (Shopee Item/Model & TikTok SKU)
+-- ==============================================================================
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS shopee_item_id VARCHAR(128);
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS shopee_model_id VARCHAR(128);
+ALTER TABLE catalog_channel_listings ADD COLUMN IF NOT EXISTS tiktok_shop_sku_id VARCHAR(128);
+
+CREATE INDEX IF NOT EXISTS idx_channel_listings_shopee_item
+  ON catalog_channel_listings (shopee_item_id)
+  WHERE shopee_item_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_channel_listings_tiktok_prod_sku
+  ON catalog_channel_listings (tiktok_shop_product_id, tiktok_shop_sku_id)
+  WHERE tiktok_shop_product_id IS NOT NULL OR tiktok_shop_sku_id IS NOT NULL;
+
+-- ==============================================================================
+-- Per-Product Size Measurements Override (F1-F5 Fit Calibration & Custom Rows)
+-- ==============================================================================
+ALTER TABLE products ADD COLUMN IF NOT EXISTS size_measurements_override_jsonb JSONB NULL;

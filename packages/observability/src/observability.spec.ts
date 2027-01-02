@@ -1,19 +1,27 @@
 import http from 'node:http';
+import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ErrorCode } from '@atelier/contracts';
 import {
   AtelierMetricsRegistry,
+  InvalidInternalSecretError,
+  assertValidInternalSecret,
   buildHealthPayload,
   buildReadinessPayload,
   correlationIdMiddleware,
   createChildTraceparent,
+  createLogger,
   createPrometheusHttpMiddleware,
   createPrometheusMetricsRouteMiddleware,
   getActiveOpenTelemetryHandle,
   getActiveTraceparent,
+  getOrCreateCorrelationId,
   getOrCreateMetricsRegistry,
   getPrometheusMetricsPayload,
+  hasValidInternalSecret,
   initOpenTelemetry,
   injectTraceHeaders,
+  mapHttpStatusToErrorCode,
   normalizeMetricsRoute,
   parseTraceparent,
   redactPiiForLog,
@@ -321,6 +329,28 @@ describe('@atelier/observability — Prometheus Metrics & OpenTelemetry SDK', ()
     expect(health.status).toBe('UP');
     const readiness = buildReadinessPayload('bff', [{ name: 'redis', status: 'up', latencyMs: 1 }]);
     expect(readiness.ready).toBe(true);
+    expect(readiness.status).toBe('UP');
+
+    // Optional skipped local check alongside UP primary checks must NOT trigger false DEGRADED alarm
+    const readinessWithSkipped = buildReadinessPayload('catalog-lookbook', [
+      { name: 'postgresql', status: 'up', latencyMs: 2 },
+      { name: 'rabbitmq-event-bus', status: 'skipped', detail: 'local PGlite mode' },
+    ]);
+    expect(readinessWithSkipped.ready).toBe(true);
+    expect(readinessWithSkipped.status).toBe('UP');
+
+    // All checks skipped -> DEGRADED; any check down -> DOWN
+    expect(
+      buildReadinessPayload('catalog-lookbook', [
+        { name: 'rabbitmq-event-bus', status: 'skipped' },
+      ]).status,
+    ).toBe('DEGRADED');
+    expect(
+      buildReadinessPayload('catalog-lookbook', [
+        { name: 'postgresql', status: 'down' },
+        { name: 'rabbitmq-event-bus', status: 'skipped' },
+      ]).status,
+    ).toBe('DOWN');
 
     const scrubbed = redactPiiForLog({
       phone: '0912345678',
@@ -341,5 +371,156 @@ describe('@atelier/observability — Prometheus Metrics & OpenTelemetry SDK', ()
     expect(payload.body).toContain('service="bff-default"');
     defaultReg.reset();
     setDefaultMetricsRegistry(null);
+  });
+
+  it('redacts composite secrets and credentialed URIs in a single pass while preserving non-secret metrics, booleans, and Error code/cause', () => {
+    const lines: string[] = [];
+    const dest = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const logger = createLogger('bff-redaction-spec', { level: 'info', destination: dest });
+
+    let getterReads = 0;
+    const payload: Record<string, unknown> = {
+      'x-internal-service-secret': 'int_srv_secret_val',
+      sepayWebhookApiKey: 'sepay_live_key_123',
+      payosChecksumKey: 'payos_chk_456',
+      vnpayHashSecret: 'vnp_hash_789',
+      jwtPrivateKey: ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
+      oauthAccessToken: 'ya29.secret',
+      tokenCount: 128,
+      promptTokens: 512,
+      secretConfigured: true,
+      signatureValid: false,
+      dbUri: 'postgresql://svc_auth:dbPass99!@127.0.0.1:5432/auth_db',
+      redisUri: 'rediss://:redisPass88!@cache.tryvibe.vn:6380/0',
+      amqpUri: 'amqp://atelier_mq:mqPass77!@127.0.0.1:5672/vhost',
+      safeUrl: 'https://api.tryvibe.vn:443/v1/orders?email=customer@example.com',
+    };
+    Object.defineProperty(payload, 'singlePassProbe', {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        return 'ok';
+      },
+    });
+
+    const rootCause = Object.assign(new Error('connect ECONNREFUSED postgres://u:pw1@127.0.0.1:5432/db'), {
+      code: 'ECONNREFUSED',
+    });
+    const dbErr = Object.assign(new Error('unique constraint on 0912345678 failed'), {
+      code: '23505',
+      statusCode: 409,
+      cause: rootCause,
+    });
+    payload.err = dbErr;
+
+    logger.info(payload, 'Booting with redis://:inlinePass@127.0.0.1:6379');
+
+    // Proof of single-pass redaction (was >= 2 when both hooks.logMethod and formatters.log ran redactPiiForLog)
+    expect(getterReads).toBe(1);
+    expect(lines).toHaveLength(1);
+
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(parsed['x-internal-service-secret']).toBe('[REDACTED]');
+    expect(parsed.sepayWebhookApiKey).toBe('[REDACTED]');
+    expect(parsed.payosChecksumKey).toBe('[REDACTED]');
+    expect(parsed.vnpayHashSecret).toBe('[REDACTED]');
+    expect(parsed.jwtPrivateKey).toBe('[REDACTED]');
+    expect(parsed.oauthAccessToken).toBe('[REDACTED]');
+
+    // Harmless numeric metrics and boolean flags are NOT over-redacted
+    expect(parsed.tokenCount).toBe(128);
+    expect(parsed.promptTokens).toBe(512);
+    expect(parsed.secretConfigured).toBe(true);
+    expect(parsed.signatureValid).toBe(false);
+
+    // Credentialed URIs redacted cleanly while preserving scheme, user, host, and non-credential URLs
+    expect(parsed.dbUri).toBe('postgresql://svc_auth:[REDACTED]@127.0.0.1:5432/auth_db');
+    expect(parsed.redisUri).toBe('rediss://:[REDACTED]@cache.tryvibe.vn:6380/0');
+    expect(parsed.amqpUri).toBe('amqp://atelier_mq:[REDACTED]@127.0.0.1:5672/vhost');
+    expect(parsed.safeUrl).toBe('https://api.tryvibe.vn:443/v1/orders?email=customer@example.com');
+    expect(parsed.msg).toBe('Booting with redis://:[REDACTED]@127.0.0.1:6379');
+
+    // Error code, statusCode, and safe cause summary preserved & scrubbed
+    const serializedErr = parsed.err as Record<string, unknown>;
+    expect(serializedErr.code).toBe('23505');
+    expect(serializedErr.statusCode).toBe(409);
+    expect(serializedErr.message).toContain('[REDACTED_PHONE]');
+    expect(serializedErr.cause).toEqual({
+      name: 'Error',
+      code: 'ECONNREFUSED',
+      message: 'connect ECONNREFUSED postgres://u:[REDACTED]@127.0.0.1:5432/db',
+    });
+  });
+
+  it('validates internal service secrets in constant time and maps HTTP status codes to ErrorCode', () => {
+    expect(
+      hasValidInternalSecret({ 'x-internal-secret': 's3cr3t_2026!' }, 's3cr3t_2026!'),
+    ).toBe(true);
+    expect(
+      hasValidInternalSecret(
+        {
+          headers: {
+            'x-internal-service-secret': 's3cr3t_2026!',
+            'x-internal-secret': 'mismatch',
+          },
+        },
+        's3cr3t_2026!',
+      ),
+    ).toBe(false);
+
+    expect(() =>
+      assertValidInternalSecret(
+        { 'x-internal-secret': 'dev_fallback' },
+        '',
+        { nodeEnv: 'development', devFallbackSecret: 'dev_fallback' },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidInternalSecret(
+        { 'x-internal-secret': 'dev_fallback' },
+        '',
+        { nodeEnv: 'production', devFallbackSecret: 'dev_fallback' },
+      ),
+    ).toThrow(InvalidInternalSecretError);
+
+    expect(mapHttpStatusToErrorCode(400)).toBe(ErrorCode.VALIDATION_ERROR);
+    expect(mapHttpStatusToErrorCode(413)).toBe(ErrorCode.VALIDATION_ERROR);
+    expect(mapHttpStatusToErrorCode(422)).toBe(ErrorCode.VALIDATION_ERROR);
+    expect(mapHttpStatusToErrorCode(401)).toBe(ErrorCode.UNAUTHORIZED);
+    expect(mapHttpStatusToErrorCode(403)).toBe(ErrorCode.FORBIDDEN);
+    expect(mapHttpStatusToErrorCode(404)).toBe(ErrorCode.NOT_FOUND);
+    expect(mapHttpStatusToErrorCode(409)).toBe(ErrorCode.CONFLICT);
+    expect(mapHttpStatusToErrorCode(429)).toBe(ErrorCode.RATE_LIMITED);
+    expect(mapHttpStatusToErrorCode(502)).toBe(ErrorCode.DEPENDENCY_UNAVAILABLE);
+    expect(mapHttpStatusToErrorCode(503)).toBe(ErrorCode.DEPENDENCY_UNAVAILABLE);
+    expect(mapHttpStatusToErrorCode(500)).toBe(ErrorCode.INTERNAL_ERROR);
+  });
+
+  it('R2-M05: accepts only /^[A-Za-z0-9._:-]{1,128}$/ in X-Correlation-Id and mints fresh UUID on control/ANSI/non-ASCII inputs', () => {
+    expect(getOrCreateCorrelationId({ 'x-correlation-id': '  req_2026:span.01-ok  ' })).toBe(
+      'req_2026:span.01-ok',
+    );
+
+    const uuidV4Regex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const hostileHeaders = [
+      '',
+      'a'.repeat(129),
+      'corr\r\nX-Injected: 1',
+      'corr\u001b[31mANSI',
+      'corr có dấu tiếng Việt',
+      'corr with spaces',
+      'corr;drop=1',
+    ];
+
+    for (const bad of hostileHeaders) {
+      const minted = getOrCreateCorrelationId({ 'x-correlation-id': bad });
+      expect(minted).toMatch(uuidV4Regex);
+    }
   });
 });

@@ -1,85 +1,101 @@
 /* ============================================================================
- * @atelier/ui-tokens — Editorial Quiet Luxury Design Tokens
- * Faithfully ported from reference css/style.css & extended for Fashion Atelier
+ * @atelier/ui-tokens — YaMe.vn Minimalist Editorial & D2C Retail Design Tokens
+ * Light canvas #FCFCFC, white surfaces #FFFFFF, studio backdrop #F5F5F5/#F4F4F4,
+ * editorial cream #FDFCFA & #F1F0EC, pure black footer #000000, sharp 0px corners.
  * ============================================================================ */
 
 :root {
-  /* Core Editorial Quiet Luxury Palette (ported 1:1 from css/style.css) */
-  --ivory: #FBF7EF;
-  --cream: #F4EBDA;
-  --champagne: #EBD9B4;
-  --gold: #B08A4A;
-  --gold-hi: #EBCF8F;
-  --gold-deep: #8A672C;
-  --cocoa: #1C1410;
-  --cocoa-2: #2A1E17;
-  --ink: #2B2019;
-  --muted: #7A6A5B;
+  /* YaMe.vn High-Contrast Fashion Editorial Palette */
+  --yame-canvas: #FCFCFC;
+  --yame-surface: #FFFFFF;
+  --yame-studio: #F5F5F5;
+  --yame-studio-alt: #F4F4F4;
+  --yame-cream: #FDFCFA;
+  --yame-quote: #F1F0EC;
+  --yame-footer: #000000;
+  --yame-ink: #202020;
+  --yame-ink-pure: #000000;
+  --yame-ink-strong: #111111;
+  --yame-muted: #666666;
+  --yame-muted-soft: #888888;
+  --yame-cta: #1C2024;
+  --yame-red: #E60000;
+  --yame-gold: #FBB118;
+  --yame-divider: #F0F0F0;
+  --yame-border: #EEEEEE;
 
-  /* Vietnamese Editorial Typography (aligned with next/font/google CSS vars) */
-  --serif: var(--font-cormorant, "Cormorant Garamond"), "Cormorant Garamond", Georgia, serif;
-  --sans: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, sans-serif;
-  --cursive: var(--font-dancing-script, "Dancing Script"), "Dancing Script", cursive;
-  --script: var(--cursive);
+  /* Core Minimalist Retail Palette (kept for Admin Portal & verify:ui gate) */
+  --retail-bg: #FFFFFF;
+  --retail-surface: #F6F6F5;
+  --retail-border: #E5E5E3;
+  --retail-border-strong: #D4D4D0;
+  --retail-ink: #111111;
+  --retail-ink-soft: #202020;
+  --retail-muted: #666660;
+  --retail-sale: #C81E1E;
+  --retail-success: #15803D;
 
-  /* Signature Motion Curve */
+  /* Semantic aliases mapped cleanly to Minimalist Light */
+  --ivory: #FFFFFF;
+  --cream: #F6F6F5;
+  --champagne: #E5E5E3;
+  --gold: #111111;
+  --gold-hi: #3F3F46;
+  --gold-deep: #1C2024;
+  --cocoa: #111111;
+  --cocoa-2: #1C2024;
+  --ink: #202020;
+  --muted: #666666;
+
+  /* Self-Hosted Vietnamese Sans + Classical Display Serif Typography */
+  --yame-serif: 'Cormorant Garamond', 'EB Garamond', Georgia, 'Times New Roman', serif;
+  --sans: var(--font-be-vietnam-pro, "Be Vietnam Pro"), "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --serif: var(--yame-serif);
+  --cursive: var(--sans);
+  --script: var(--sans);
+
+  /* Crisp Retail Motion Curve */
   --ease: cubic-bezier(0.22, 0.8, 0.22, 1);
-  --duration-fast: 240ms;
-  --duration-base: 450ms;
-  --duration-editorial: 700ms;
+  --duration-fast: 180ms;
+  --duration-base: 280ms;
+  --duration-editorial: 420ms;
 
-  /* Semantic Fashion & Operational Ledger Tokens */
-  --surface-page: var(--ivory);
-  --surface-elevated: var(--cream);
-  --surface-dark: var(--cocoa);
-  --surface-dark-elevated: var(--cocoa-2);
-  --surface-glass-dark: rgba(36, 26, 20, 0.56);
-  --surface-glass-ivory: rgba(251, 247, 239, 0.86);
+  /* Semantic Retail & Operational Surfaces */
+  --surface-page: var(--yame-canvas);
+  --surface-elevated: var(--yame-surface);
+  --surface-dark: #000000;
+  --surface-dark-elevated: #1C2024;
+  --surface-glass-dark: rgba(0, 0, 0, 0.78);
+  --surface-glass-ivory: rgba(255, 255, 255, 0.75);
 
-  --border-gold-subtle: rgba(176, 138, 74, 0.22);
-  --border-gold: rgba(176, 138, 74, 0.42);
-  --border-gold-hi: rgba(235, 207, 143, 0.48);
+  --border-gold-subtle: #F0F0F0;
+  --border-gold: #EEEEEE;
+  --border-gold-hi: #DDDDDD;
 
   /* Stock, Fit & Human-in-the-Loop AI Status Tokens */
-  --status-in-stock: #2F5D46;
-  --status-in-stock-bg: rgba(47, 93, 70, 0.12);
-  --status-low-stock: #B87424;
-  --status-low-stock-bg: rgba(184, 116, 36, 0.14);
-  --status-out-of-stock: #9A3B3B;
-  --status-out-of-stock-bg: rgba(154, 59, 59, 0.12);
-  --status-ai-draft: #8A672C;
-  --status-ai-draft-bg: rgba(176, 138, 74, 0.16);
+  --status-in-stock: #15803D;
+  --status-in-stock-bg: rgba(21, 128, 61, 0.10);
+  --status-low-stock: #B45309;
+  --status-low-stock-bg: rgba(180, 83, 9, 0.12);
+  --status-out-of-stock: #C81E1E;
+  --status-out-of-stock-bg: rgba(200, 30, 30, 0.10);
+  --status-ai-draft: #3F3F46;
+  --status-ai-draft-bg: rgba(63, 63, 70, 0.10);
 
-  /* Elevation & Metallic Shimmer */
-  --shadow-gold: 0 10px 40px -12px rgba(176, 138, 74, 0.7);
-  --shadow-card: 0 30px 80px -30px rgba(0, 0, 0, 0.6);
-  --shadow-drawer: -30px 0 80px -20px rgba(0, 0, 0, 0.45);
-  --gradient-gold-shimmer: linear-gradient(
-    100deg,
-    #9C7535,
-    #E9CF95 22%,
-    #FFF3D6 30%,
-    #D9B46E 40%,
-    #9C7535 58%,
-    #E9CF95 78%,
-    #9C7535
-  );
-  --gradient-gold-button: linear-gradient(
-    120deg,
-    #9C7535,
-    #D9B46E 45%,
-    #F3DFAE 55%,
-    #B08A4A
-  );
+  /* Flat Zero-Shadow Geometry */
+  --shadow-gold: none;
+  --shadow-card: none;
+  --shadow-drawer: none;
+  --gradient-gold-shimmer: linear-gradient(100deg, #111111, #3F3F46 48%, #111111);
+  --gradient-gold-button: linear-gradient(180deg, #1C2024, #000000);
 
-  /* Radii */
-  --radius-arch: 999px 999px 24px 24px;
-  --radius-card: 22px;
-  --radius-control: 14px;
+  /* Strictly Sharp 0px YaMe Geometry */
+  --radius-arch: 0px;
+  --radius-card: 0px;
+  --radius-control: 0px;
   --radius-pill: 999px;
 }
 
-/* Signature Editorial Keyframes (ported 1:1 from css/style.css) */
 @keyframes shimmer {
   0% {
     background-position: 120% 0;
@@ -89,57 +105,20 @@
   }
 }
 
-@keyframes btnsheen {
-  0% {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0 0;
-  }
-}
-
 @keyframes pulse {
   70% {
-    box-shadow: 0 0 0 10px rgba(235, 207, 143, 0);
+    box-shadow: 0 0 0 8px rgba(17, 17, 17, 0);
   }
   to {
-    box-shadow: 0 0 0 0 rgba(235, 207, 143, 0);
+    box-shadow: 0 0 0 0 rgba(17, 17, 17, 0);
   }
 }
 
-@keyframes drip {
-  0% {
-    transform: scaleY(0);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-  to {
-    transform: scaleY(1);
-    opacity: 0;
-  }
-}
-
-@keyframes drift {
-  0% {
-    transform: scale(1.02);
-  }
-  to {
-    transform: scale(1.12) translateY(-2%);
-  }
-}
-
-/* Legacy alias utility */
 .atelier-shimmer-text {
-  background: var(--gradient-gold-shimmer);
-  background-size: 250% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: shimmer 7s linear infinite;
+  color: var(--yame-ink);
+  font-weight: 600;
 }
 
-/* Reduced Motion Accessibility Guard (mirrors css/style.css) */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --duration-fast: 10ms;
@@ -155,17 +134,7 @@
 
   .atelier-shimmer-text,
   .shimmer,
-  .shimmer .ch,
-  .finale__lit,
-  .step__media img,
-  .hero__scroll span,
-  .autoplay__dot,
-  .scard__now {
+  .shimmer .ch {
     animation: none !important;
-  }
-
-  .order__panel,
-  .order__card {
-    transition-duration: 0.01s !important;
   }
 }

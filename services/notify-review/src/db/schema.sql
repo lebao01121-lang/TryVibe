@@ -41,6 +41,10 @@ CREATE INDEX IF NOT EXISTS idx_product_reviews_prod_mod_fit
 CREATE INDEX IF NOT EXISTS idx_product_reviews_prod_created
   ON product_reviews (product_id, created_at DESC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_product_reviews_user_order_product
+  ON product_reviews (user_id, order_id, product_id)
+  WHERE order_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS notification_logs (
   id UUID PRIMARY KEY,
   event_id VARCHAR(128) NOT NULL,
@@ -349,3 +353,31 @@ CREATE INDEX IF NOT EXISTS idx_tryon_demand_events_pending
   ON tryon_demand_events (purchased, tried_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tryon_demand_events_user_sku
   ON tryon_demand_events (user_id, sku_id);
+
+-- ============================================================================
+-- v10.0 (UPG-03): 6-Front Omnichannel Order Confirmation Card Dispatch Logs
+-- Idempotent by idempotency_key (x-outbox-event-id or `${orderCode}:${channel}`)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS omnichannel_order_card_logs (
+  id UUID PRIMARY KEY,
+  idempotency_key VARCHAR(128) UNIQUE NOT NULL,
+  order_code VARCHAR(64) NOT NULL,
+  channel VARCHAR(32) NOT NULL,
+  format_type VARCHAR(48) NOT NULL,
+  delivery_mode VARCHAR(32) NOT NULL,
+  status VARCHAR(24) NOT NULL,
+  formatted_payload_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb,
+  png_preview_base64 TEXT NULL,
+  secondary_zbs_result_jsonb JSONB NULL,
+  error_message TEXT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_omnichannel_order_card_logs_order_created
+  ON omnichannel_order_card_logs (order_code, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_omnichannel_order_card_logs_channel_created
+  ON omnichannel_order_card_logs (channel, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_omnichannel_order_card_logs_created
+  ON omnichannel_order_card_logs (created_at DESC);

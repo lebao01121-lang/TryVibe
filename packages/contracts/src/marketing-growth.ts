@@ -5,6 +5,10 @@ import {
   CopyrightReadinessStatusSchema,
   ProductLineMerchandisingColorSwatchSchema,
 } from './catalog';
+import {
+  optionalHttpUrlSchema,
+  requiredHttpUrlSchema,
+} from './shared-web/common-utils';
 import { TryOnGarmentCategorySchema } from './tryon';
 
 export { LoyaltyTier, LoyaltyTierSchema };
@@ -17,8 +21,87 @@ export { LoyaltyTier, LoyaltyTierSchema };
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// 1. Marketing Campaigns, Flash Sales & Promo Banners
+// 1. Marketing Campaigns, Flash Sales, Promo Banners & Safe CTA URL Guard
 // ----------------------------------------------------------------------------
+
+export const YAME_ALLOWED_CTA_HOSTS = [
+  'yame.vn',
+  'www.yame.vn',
+  'tryvibe.vn',
+  'www.tryvibe.vn',
+  'localhost',
+  '127.0.0.1',
+] as const;
+
+export function isSafeRelativeOrAllowlistedCtaUrl(
+  rawUrl: string | null | undefined,
+  allowedHosts: readonly string[] = YAME_ALLOWED_CTA_HOSTS,
+): boolean {
+  const u = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!u || Array.from(u).some((c) => { const n = c.charCodeAt(0); return n <= 31 || n === 127; })) return false;
+  if (u.startsWith('/')) return !u.startsWith('//') && !u.startsWith('/\\');
+  try {
+    const p = new URL(u);
+    return (p.protocol === 'https:' || p.protocol === 'http:') && allowedHosts.includes(p.hostname.toLowerCase());
+  } catch { return false; }
+}
+
+export const SafeOptionalCtaUrlSchema = z
+  .string()
+  .trim()
+  .max(1000)
+  .refine((val) => !val || isSafeRelativeOrAllowlistedCtaUrl(val), {
+    message: 'ctaUrl must be a safe internal relative path (/...) or an allowlisted HTTP(S) host',
+  })
+  .nullable()
+  .optional();
+
+export const HERO_AUTO_SLIDE_DEFAULT_MS = 5000 as const;
+export const HERO_AUTO_SLIDE_MIN_MS = 2000 as const;
+export const HERO_AUTO_SLIDE_MAX_MS = 30000 as const;
+
+export const HeroAutoSlideIntervalMsSchema = z.coerce
+  .number()
+  .int()
+  .min(HERO_AUTO_SLIDE_MIN_MS)
+  .max(HERO_AUTO_SLIDE_MAX_MS)
+  .default(HERO_AUTO_SLIDE_DEFAULT_MS);
+
+export const HeroCategoryPillLabelSchema = z
+  .string()
+  .trim()
+  .max(64)
+  .nullable()
+  .optional();
+
+export const HeroDisplayMode = {
+  CAROUSEL_SLIDE: 'CAROUSEL_SLIDE',
+  EXCLUSIVE_TAKEOVER: 'EXCLUSIVE_TAKEOVER',
+} as const;
+export type HeroDisplayMode = (typeof HeroDisplayMode)[keyof typeof HeroDisplayMode];
+export const HeroStageDisplayMode = HeroDisplayMode;
+export type HeroStageDisplayMode = HeroDisplayMode;
+
+export function normalizeHeroDisplayMode(raw: unknown): HeroDisplayMode {
+  if (
+    typeof raw === 'string' &&
+    raw.trim().toUpperCase() === HeroDisplayMode.EXCLUSIVE_TAKEOVER
+  ) {
+    return HeroDisplayMode.EXCLUSIVE_TAKEOVER;
+  }
+  return HeroDisplayMode.CAROUSEL_SLIDE;
+}
+
+export const HeroStageDisplayModeSchema = z
+  .string()
+  .transform((val): HeroDisplayMode => normalizeHeroDisplayMode(val))
+  .pipe(
+    z.enum([
+      HeroDisplayMode.CAROUSEL_SLIDE,
+      HeroDisplayMode.EXCLUSIVE_TAKEOVER,
+    ]),
+  );
+export const HeroDisplayModeSchema = HeroStageDisplayModeSchema;
 
 export const CampaignType = {
   SEASONAL_DROP: 'SEASONAL_DROP',
@@ -61,6 +144,12 @@ export const MarketingCampaignDtoSchema = z.object({
   description: z.string().nullable().optional(),
   type: CampaignTypeSchema,
   status: CampaignStatusSchema,
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().default(false),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
+  ctaLabel: z.string().max(120).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   heroBannerUrl: z.string().nullable().optional(),
   mobileBannerUrl: z.string().nullable().optional(),
   themeColorHex: z.string().max(16).nullable().optional(),
@@ -89,6 +178,12 @@ export const CreateCampaignSchema = z.object({
   description: z.string().max(2000).nullable().optional(),
   type: CampaignTypeSchema.default(CampaignType.SEASONAL_DROP),
   status: CampaignStatusSchema.default(CampaignStatus.DRAFT),
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().default(false),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
+  ctaLabel: z.string().trim().max(120).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   heroBannerUrl: z.string().max(1000).nullable().optional(),
   mobileBannerUrl: z.string().max(1000).nullable().optional(),
   themeColorHex: z.string().trim().max(16).nullable().optional(),
@@ -107,7 +202,17 @@ export type CreateCampaignInput = z.infer<typeof CreateCampaignSchema>;
 export type CreateCampaignDto = CreateCampaignInput;
 export type CreateCampaignDTO = CreateCampaignInput;
 
-export const UpdateCampaignSchema = CreateCampaignSchema.partial();
+export const UpdateCampaignSchema = CreateCampaignSchema.partial().extend({
+  displayMode: HeroStageDisplayModeSchema.optional(),
+  autoSlideIntervalMs: z.coerce
+    .number()
+    .int()
+    .min(HERO_AUTO_SLIDE_MIN_MS)
+    .max(HERO_AUTO_SLIDE_MAX_MS)
+    .optional(),
+  includeFallbackInCarousel: z.boolean().optional(),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
+});
 export type UpdateCampaignInput = z.infer<typeof UpdateCampaignSchema>;
 export type UpdateCampaignDto = UpdateCampaignInput;
 export type UpdateCampaignDTO = UpdateCampaignInput;
@@ -278,7 +383,7 @@ export const CreatePromoBannerSchema = z.object({
   title: z.string().trim().min(1).max(160),
   message: z.string().trim().min(1).max(500),
   ctaLabel: z.string().trim().max(80).nullable().optional(),
-  ctaUrl: z.string().trim().max(500).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   badgeText: z.string().trim().max(48).nullable().optional(),
   bgColorHex: z.string().trim().max(16).nullable().optional(),
   textColorHex: z.string().trim().max(16).nullable().optional(),
@@ -385,10 +490,30 @@ export const VoucherCodePoolStatusSchema = z.enum([
   VoucherCodePoolStatus.REVOKED,
 ]);
 
+export const VoucherOfferKind = {
+  PUBLIC: 'PUBLIC',
+  BIRTHDAY: 'BIRTHDAY',
+  CASHBACK: 'CASHBACK',
+  CAMPAIGN: 'CAMPAIGN',
+} as const;
+export type VoucherOfferKind = (typeof VoucherOfferKind)[keyof typeof VoucherOfferKind];
+export const VoucherOfferKindSchema = z.enum([
+  VoucherOfferKind.PUBLIC,
+  VoucherOfferKind.BIRTHDAY,
+  VoucherOfferKind.CASHBACK,
+  VoucherOfferKind.CAMPAIGN,
+]);
+
 export const VoucherCodePoolDtoSchema = z.object({
   id: z.string().min(1),
   promotionId: z.string().min(1),
   code: z.string().min(1),
+  offerKind: VoucherOfferKindSchema.optional(),
+  title: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  discountPercent: z.number().min(0).max(100).nullable().optional(),
+  discountAmountVnd: z.number().int().nonnegative().nullable().optional(),
+  minOrderVnd: z.number().int().nonnegative().optional(),
   status: VoucherCodePoolStatusSchema,
   assignedUserId: z.string().nullable().optional(),
   redeemedByUserId: z.string().nullable().optional(),
@@ -552,6 +677,27 @@ export type TrackAttributionInput = z.infer<typeof TrackAttributionSchema>;
 export type TrackAttributionDto = TrackAttributionInput;
 export type TrackAttributionDTO = TrackAttributionInput;
 
+export const AffiliateAttributionSource = {
+  REF_LINK: 'REF_LINK',
+  VOUCHER: 'VOUCHER',
+  VOUCHER_CODE: 'VOUCHER_CODE',
+  SHORTLINK_UTM: 'SHORTLINK_UTM',
+  MARKETPLACE_CREATOR: 'MARKETPLACE_CREATOR',
+  TIKTOK_CREATOR: 'TIKTOK_CREATOR',
+  SHOPEE_AFFILIATE: 'SHOPEE_AFFILIATE',
+} as const;
+export type AffiliateAttributionSource =
+  (typeof AffiliateAttributionSource)[keyof typeof AffiliateAttributionSource];
+export const AffiliateAttributionSourceSchema = z.enum([
+  AffiliateAttributionSource.REF_LINK,
+  AffiliateAttributionSource.VOUCHER,
+  AffiliateAttributionSource.VOUCHER_CODE,
+  AffiliateAttributionSource.SHORTLINK_UTM,
+  AffiliateAttributionSource.MARKETPLACE_CREATOR,
+  AffiliateAttributionSource.TIKTOK_CREATOR,
+  AffiliateAttributionSource.SHOPEE_AFFILIATE,
+]);
+
 export const AffiliateCommissionStatus = {
   PENDING: 'PENDING',
   APPROVED: 'APPROVED',
@@ -578,9 +724,12 @@ export const AffiliateCommissionDtoSchema = z.object({
   orderId: z.string().min(1),
   orderCode: z.string().min(1),
   customerId: z.string().nullable().optional(),
+  attributionSource: AffiliateAttributionSourceSchema.optional(),
+  appliedTierLabel: z.string().nullable().optional(),
   netOrderBasisVnd: z.number().int().nonnegative(),
   commissionRateBps: z.number().int().min(0).max(5000),
   commissionAmountVnd: z.number().int().nonnegative(),
+  kpiBonusVnd: z.number().int().nonnegative().optional(),
   clawbackAmountVnd: z.number().int().nonnegative().default(0),
   netPayableCommissionVnd: z.number().int().nonnegative().optional(),
   status: AffiliateCommissionStatusSchema,
@@ -684,6 +833,12 @@ export const LoyaltyWalletDtoSchema = z.object({
   lifetimePointsEarned: z.number().int().nonnegative(),
   lifetimePointsRedeemed: z.number().int().nonnegative().optional(),
   lifetimeSpendVnd: z.number().int().nonnegative(),
+  rolling12mSpendVnd: z.number().int().nonnegative().optional(),
+  vipDiscountPct: z.number().int().min(5).max(15).optional(),
+  nextVipDiscountPct: z.number().int().min(5).max(15).nullable().optional(),
+  remainingToNextVipPctVnd: z.number().int().nonnegative().optional(),
+  vipBarcode: z.string().nullable().optional(),
+  vipBarcodeExpiresAt: z.string().nullable().optional(),
   currentTier: LoyaltyTierSchema,
   nextTier: LoyaltyTierSchema.nullable().optional(),
   nextTierThresholdVnd: z.number().int().nonnegative().nullable().optional(),
@@ -699,6 +854,18 @@ export const LoyaltyWalletDtoSchema = z.object({
 });
 export type LoyaltyWalletDTO = z.infer<typeof LoyaltyWalletDtoSchema>;
 export type LoyaltyWalletDto = LoyaltyWalletDTO;
+
+export const PosVipLookupResultDtoSchema = z.object({
+  userId: z.string().min(1),
+  fullName: z.string().min(1),
+  maskedPhone: z.string().min(1),
+  currentTier: LoyaltyTierSchema,
+  vipDiscountPct: z.number().int().min(5).max(15),
+  lifetimeSpendVnd: z.number().int().nonnegative(),
+  rolling12mSpendVnd: z.number().int().nonnegative(),
+  availableVouchers: z.array(VoucherCodePoolDtoSchema).default([]),
+});
+export type PosVipLookupResultDto = z.infer<typeof PosVipLookupResultDtoSchema>;
 
 export const AdminAdjustLoyaltyPointsSchema = z.object({
   pointsDelta: z.coerce.number().int().refine((v) => v !== 0, {
@@ -1261,16 +1428,6 @@ export const HeroSlotKindSchema = z.enum([
   HeroSlotKind.DEFAULT_FALLBACK,
 ]);
 
-export const HeroDisplayMode = {
-  EXCLUSIVE_TAKEOVER: 'EXCLUSIVE_TAKEOVER',
-  CAROUSEL_SLIDE: 'CAROUSEL_SLIDE',
-} as const;
-export type HeroDisplayMode = (typeof HeroDisplayMode)[keyof typeof HeroDisplayMode];
-export const HeroDisplayModeSchema = z.enum([
-  HeroDisplayMode.EXCLUSIVE_TAKEOVER,
-  HeroDisplayMode.CAROUSEL_SLIDE,
-]);
-
 export const OnVideoMissingPolicy = {
   AUTO_UNPUBLISH_HERO: 'AUTO_UNPUBLISH_HERO',
   FALLBACK_TO_POSTER: 'FALLBACK_TO_POSTER',
@@ -1383,6 +1540,7 @@ export const PromotedBrandLineItemSchema = z
     isFlashSale: z.boolean().optional(),
     primaryImageUrl: z.string().nullable().default(null),
     tryonFlatAssetUrl: z.string().nullable().optional(),
+    model3dUrl: z.string().nullable().optional(),
     colorSwatches: z.array(ProductLineMerchandisingColorSwatchSchema).default([]),
     availableQty: z.number().int().nonnegative().default(0),
     inStock: z.boolean().default(true),
@@ -1490,7 +1648,10 @@ export const HeroStageSlotSchema = z.object({
   enableTryonLineCta: z.boolean().default(true),
   featuredLineItems: z.array(HeroFeaturedLineItemSchema).default([]),
   metrics: HeroStageMetricsSummarySchema.nullable().optional(),
-  displayMode: HeroDisplayModeSchema.default(HeroDisplayMode.EXCLUSIVE_TAKEOVER),
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().default(false),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
   priority: z.number().int().default(0),
   eyebrowText: z.string().max(160).nullable().optional(),
   headlineVi: z.string().min(1).max(300),
@@ -1538,15 +1699,18 @@ export const UpsertHeroStageSlotInputSchema = z.object({
   enableHeroFilmstrip: z.boolean().default(true),
   enableTryonLineCta: z.boolean().default(true),
   featuredLineItems: z.array(HeroFeaturedLineItemSchema).max(20).default([]),
-  displayMode: HeroDisplayModeSchema.default(HeroDisplayMode.EXCLUSIVE_TAKEOVER),
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().default(false),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
   priority: z.coerce.number().int().min(-1000).max(10_000).default(10),
   eyebrowText: z.string().trim().max(160).nullable().optional(),
   headlineVi: z.string().trim().min(1).max(300),
   subheadlineVi: z.string().trim().max(600).nullable().optional(),
   primaryCtaLabel: z.string().trim().max(120).nullable().optional(),
-  primaryCtaUrl: z.string().trim().max(1000).nullable().optional(),
+  primaryCtaUrl: SafeOptionalCtaUrlSchema,
   secondaryCtaLabel: z.string().trim().max(120).nullable().optional(),
-  secondaryCtaUrl: z.string().trim().max(1000).nullable().optional(),
+  secondaryCtaUrl: SafeOptionalCtaUrlSchema,
   videoDesktopAssetId: z.string().min(1).nullable().optional(),
   videoDesktopUrl: z.string().trim().max(2000).nullable().optional(),
   videoMobileAssetId: z.string().min(1).nullable().optional(),
@@ -1566,6 +1730,110 @@ export const UpsertHeroStageSlotInputSchema = z.object({
 });
 export type UpsertHeroStageSlotInput = z.infer<typeof UpsertHeroStageSlotInputSchema>;
 export type UpsertHeroStageSlotDto = UpsertHeroStageSlotInput;
+
+export const UpdateHeroStageSlotInputSchema = UpsertHeroStageSlotInputSchema.partial().extend({
+  displayMode: HeroStageDisplayModeSchema.optional(),
+  autoSlideIntervalMs: z.coerce
+    .number()
+    .int()
+    .min(HERO_AUTO_SLIDE_MIN_MS)
+    .max(HERO_AUTO_SLIDE_MAX_MS)
+    .optional(),
+  includeFallbackInCarousel: z.boolean().optional(),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
+});
+export type UpdateHeroStageSlotInput = z.infer<typeof UpdateHeroStageSlotInputSchema>;
+export type UpdateHeroStageSlotDto = UpdateHeroStageSlotInput;
+
+export const CampaignLiveHighlightsDtoSchema = z.object({
+  discountLabel: z.string().trim().max(160),
+  maxDiscountPct: z.number().min(0).max(100).default(0),
+  inStockDesignCount: z.number().int().nonnegative().default(0),
+  voucherCode: z.string().trim().max(64).nullable().default(null),
+  remainingQuota: z.number().int().nonnegative().nullable().default(null),
+  endsAt: z.string().nullable().default(null),
+  statusLabel: z.string().trim().max(160),
+});
+export const CampaignLiveHighlightsSchema = CampaignLiveHighlightsDtoSchema;
+export type CampaignLiveHighlightsDto = z.infer<typeof CampaignLiveHighlightsDtoSchema>;
+export type CampaignLiveHighlightsDTO = CampaignLiveHighlightsDto;
+
+export const ShowcasePromotedProductDtoSchema = z.object({
+  productId: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  imageUrl: z.string().min(1),
+  secondaryImageUrl: z.string().nullable().optional(),
+  basePriceVnd: z.number().int().nonnegative(),
+  salePriceVnd: z.number().int().nonnegative(),
+  discountPct: z.number().min(0).max(100).default(0),
+  availableQty: z.number().int().nonnegative().default(0),
+  tryonEnabled: z.boolean().default(false),
+  defaultSkuId: z.string().min(1).nullable().optional(),
+  defaultSize: z.string().min(1).nullable().optional(),
+});
+export const ShowcasePromotedProductSchema = ShowcasePromotedProductDtoSchema;
+export type ShowcasePromotedProductDto = z.infer<typeof ShowcasePromotedProductDtoSchema>;
+export type ShowcasePromotedProductDTO = ShowcasePromotedProductDto;
+
+export const HeroCarouselSlideDtoSchema = z.object({
+  slotId: z.string().min(1),
+  campaignId: z.string().min(1).nullable().default(null),
+  campaignSlug: z.string().nullable().optional(),
+  campaignName: z.string().nullable().optional(),
+  slotKind: HeroSlotKindSchema.optional(),
+  targetScope: HeroTargetScopeSchema.optional(),
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  priority: z.number().int().default(0),
+  categoryPillLabel: z.string().trim().max(64).nullable().default(null),
+  badgeLabel: z.string().trim().max(160).nullable().default(null),
+  headlineVi: z.string().min(1).max(300),
+  subheadlineVi: z.string().max(600).nullable().default(null),
+  posterImageUrl: z.string().max(2000).nullable().default(null),
+  videoWebmUrl: z.string().max(2000).nullable().default(null),
+  videoMp4Url: z.string().max(2000).nullable().default(null),
+  primaryCtaLabel: z.string().trim().max(120).nullable().default(null),
+  primaryCtaUrl: SafeOptionalCtaUrlSchema,
+  secondaryCtaLabel: z.string().trim().max(120).nullable().default(null),
+  secondaryCtaUrl: SafeOptionalCtaUrlSchema,
+  startsAt: z.string().nullable().default(null),
+  endsAt: z.string().nullable().default(null),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().optional(),
+  showCountdown: z.boolean().optional(),
+  brandSlug: z.string().nullable().default(null),
+  brandName: z.string().nullable().optional(),
+  lineSlug: z.string().nullable().default(null),
+  lineName: z.string().nullable().optional(),
+  liveHighlights: CampaignLiveHighlightsDtoSchema.nullable().default(null),
+  promotedProducts: z.array(ShowcasePromotedProductDtoSchema).default([]),
+});
+export const HeroCarouselSlideSchema = HeroCarouselSlideDtoSchema;
+export type HeroCarouselSlideDto = z.infer<typeof HeroCarouselSlideDtoSchema>;
+export type HeroCarouselSlideDTO = HeroCarouselSlideDto;
+
+export const TrendingShowcaseItemDtoSchema = z.object({
+  rankNumber: z.number().int().positive(),
+  productId: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  brandName: z.string().nullable().optional(),
+  imageUrl: z.string().min(1),
+  secondaryImageUrl: z.string().nullable().optional(),
+  basePriceVnd: z.number().int().nonnegative(),
+  salePriceVnd: z.number().int().nonnegative(),
+  discountPct: z.number().min(0).max(100).default(0),
+  availableQty: z.number().int().nonnegative().default(0),
+  campaignId: z.string().min(1).nullable().optional(),
+  categoryPill: z.string().trim().min(1).max(64),
+  isOnSale: z.boolean().default(false),
+  tryonEnabled: z.boolean().default(false),
+  defaultSkuId: z.string().min(1).nullable().optional(),
+  defaultSize: z.string().min(1).nullable().optional(),
+});
+export const TrendingShowcaseItemSchema = TrendingShowcaseItemDtoSchema;
+export type TrendingShowcaseItemDto = z.infer<typeof TrendingShowcaseItemDtoSchema>;
+export type TrendingShowcaseItemDTO = TrendingShowcaseItemDto;
 
 export const HeroPreviewTokenRequestSchema = z.object({
   campaignId: z.string().min(1).nullable().optional(),
@@ -1587,20 +1855,26 @@ export type HeroPreviewTokenResponse = z.infer<typeof HeroPreviewTokenResponseSc
 
 export const HomeStageResponseSchema = z.object({
   resolvedAt: z.string(),
-  nearestTransitionAt: z.string().nullable(),
+  nearestTransitionAt: z.string().nullable().default(null),
   isPreview: z.boolean().default(false),
   previewAt: z.string().nullable().optional(),
   previewCampaignId: z.string().min(1).nullable().optional(),
   activeSlot: HeroStageSlotSchema,
   fallbackSlot: HeroStageSlotSchema,
   carouselSlots: z.array(HeroStageSlotSchema).default([]),
+  activeSlides: z.array(HeroCarouselSlideDtoSchema).default([]),
+  trendingShowcaseItems: z.array(TrendingShowcaseItemDtoSchema).default([]),
+  autoSlideIntervalMs: HeroAutoSlideIntervalMsSchema,
+  includeFallbackInCarousel: z.boolean().default(false),
   activeCampaign: MarketingCampaignDtoSchema.nullable().optional(),
   promotedBrandLine: PromotedBrandLineDtoSchema.nullable().optional(),
   effectiveMediaMode: z.enum(['VIDEO', 'POSTER']).optional(),
   recommendedTtlSeconds: z.number().int().positive().optional(),
 });
+export const HomeStageResponseDtoSchema = HomeStageResponseSchema;
 export type HomeStageResponse = z.infer<typeof HomeStageResponseSchema>;
 export type HomeStageResponseDto = HomeStageResponse;
+export type HomeStageResponseDTO = HomeStageResponse;
 
 export const CampaignKillSwitchInputSchema = z.object({
   reason: z.string().trim().max(500).optional(),
@@ -1697,6 +1971,7 @@ export const EditorialEmbeddedProductSummarySchema = z.object({
   salePriceVnd: z.number().int().nonnegative().optional(),
   originalPriceVnd: z.number().int().nonnegative().optional(),
   imageUrl: z.string().nullable().optional(),
+  model3dUrl: z.string().nullable().optional(),
   isTryonEnabled: z.boolean().default(false),
   sizes: z.array(LookbookHotspotSizeOptionSchema).default([]),
 });
@@ -1715,7 +1990,7 @@ export const EditorialBlockSchema = z.object({
   productIds: z.array(z.string().min(1)).default([]),
   hotspots: z.array(LookbookHotspotSchema).default([]),
   ctaLabel: z.string().max(120).nullable().optional(),
-  ctaUrl: z.string().max(1000).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   sortOrder: z.coerce.number().int().default(0),
 });
 export type EditorialBlock = z.infer<typeof EditorialBlockSchema>;
@@ -1860,7 +2135,7 @@ export const CreateSocialPostInputSchema = z.object({
   voucherCode: z.string().trim().max(64).nullable().optional(),
   productIds: z.array(z.string().min(1)).max(50).default([]),
   scheduledAt: z.string().nullable().optional(),
-  webhookTargetUrl: z.string().trim().max(2000).nullable().optional(),
+  webhookTargetUrl: optionalHttpUrlSchema(2000).nullable().optional(),
   webhookSecret: z.string().trim().max(256).nullable().optional(),
 });
 export type CreateSocialPostInput = z.infer<typeof CreateSocialPostInputSchema>;
@@ -1872,13 +2147,13 @@ export type UpdateSocialPostDto = UpdateSocialPostInput;
 
 export const PublishSocialPostInputSchema = z.object({
   publishMode: SocialPublishModeSchema.optional(),
-  webhookTargetUrl: z.string().trim().max(2000).nullable().optional(),
+  webhookTargetUrl: optionalHttpUrlSchema(2000).nullable().optional(),
   webhookSecret: z.string().trim().max(256).nullable().optional(),
 });
 export type PublishSocialPostInput = z.infer<typeof PublishSocialPostInputSchema>;
 
 export const TestSocialWebhookInputSchema = z.object({
-  webhookTargetUrl: z.string().trim().url().max(2000),
+  webhookTargetUrl: requiredHttpUrlSchema(2000),
   webhookSecret: z.string().trim().max(256).nullable().optional(),
   samplePayload: z.record(z.unknown()).optional(),
 });
@@ -2008,7 +2283,7 @@ export const CreateKolSeedingShipmentInputSchema = z.object({
 export type CreateKolSeedingShipmentInput = z.infer<typeof CreateKolSeedingShipmentInputSchema>;
 
 export const UpdateKolSeedingDeliverableInputSchema = z.object({
-  contentDeliverableUrl: z.string().trim().url().max(2000).nullable().optional(),
+  contentDeliverableUrl: requiredHttpUrlSchema(2000).nullable().optional(),
   deliverableStatus: KolDeliverableStatusSchema,
   note: z.string().trim().max(500).nullable().optional(),
 });
@@ -2059,9 +2334,12 @@ export const KolPayoutSettlementSchema = z.object({
   periodStart: z.string().nullable().optional(),
   periodEnd: z.string().nullable().optional(),
   commissionIds: z.array(z.string().min(1)).default([]),
+  kpiContractIds: z.array(z.string().min(1)).default([]),
+  videoSubmissionIds: z.array(z.string().min(1)).default([]),
   commissionApprovedVnd: z.number().int().nonnegative(),
   castingFeeVnd: z.number().int().nonnegative().default(0),
   kpiBonusVnd: z.number().int().nonnegative().default(0),
+  viewBonusVnd: z.number().int().nonnegative().default(0),
   grossPayoutVnd: z.number().int().nonnegative(),
   pitTaxWithheldVnd: z.number().int().nonnegative().default(0),
   netPayoutVnd: z.number().int().nonnegative(),
@@ -2091,8 +2369,11 @@ export const CreateKolPayoutSettlementInputSchema = z.object({
   affiliateId: z.string().min(1),
   campaignId: z.string().min(1).nullable().optional(),
   commissionIds: z.array(z.string().min(1)).optional(),
+  kpiContractIds: z.array(z.string().min(1)).optional(),
+  videoSubmissionIds: z.array(z.string().min(1)).optional(),
   castingFeeVnd: z.coerce.number().int().nonnegative().optional(),
   kpiBonusVnd: z.coerce.number().int().nonnegative().optional(),
+  viewBonusVnd: z.coerce.number().int().nonnegative().optional(),
   periodStart: z.string().nullable().optional(),
   periodEnd: z.string().nullable().optional(),
   note: z.string().trim().max(500).nullable().optional(),

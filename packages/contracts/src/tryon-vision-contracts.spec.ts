@@ -4,12 +4,21 @@ import {
   AdminLiveVideoTunnelStatusSchema,
   AdminLiveVideoTunnelUpdateRequestSchema,
   TriEngineVtonRequestSchema,
+  TryOnAnchorPointSchema,
+  TryOnCapabilitiesSchema,
+  TryOnDepthMapResponseSchema,
   TryOnDetectedGarmentLayerSchema,
+  TryOnDeviceBackendSchema,
+  TryOnGarmentAnchorRigSchema,
   TryOnGarmentCategory,
+  TryOnLiveGarmentRigLayerSchema,
+  TryOnLiveGarmentRigResponseSchema,
+  TryOnMotionReelPresetSchema,
   TryOnMultiLayerScanItemSchema,
   TryOnMultiLayerScanRequestSchema,
   TryOnMultiLayerScanResponseSchema,
   TryOnMultiLayerScanSlotSchema,
+  TryOnProviderTier,
   TryOnVisionGarmentAnalysisSchema,
   TryOnVisionInspectRequestSchema,
   TryOnVisionInspectResponseSchema,
@@ -22,7 +31,15 @@ import {
   type AdminLiveVideoTunnelStatus,
   type AdminLiveVideoTunnelUpdateRequest,
   type TriEngineVtonRequest,
+  type TryOnAnchorPoint,
+  type TryOnCapabilitiesDTO,
+  type TryOnDepthMapResponse,
   type TryOnDetectedGarmentLayer,
+  type TryOnDeviceBackend,
+  type TryOnGarmentAnchorRig,
+  type TryOnLiveGarmentRigLayer,
+  type TryOnLiveGarmentRigResponse,
+  type TryOnMotionReelPreset,
   type TryOnMultiLayerScanItem,
   type TryOnMultiLayerScanRequest,
   type TryOnMultiLayerScanResponse,
@@ -124,7 +141,7 @@ describe('@atelier/contracts — Pillar 2 Try-On Vision Inspect Contracts', () =
         silhouetteVi: 'Dáng suông nhẹ tôn vai',
         fabricHintVi: 'Linen pha cao cấp thoáng nhẹ',
         colorNameVi: 'Kem ngà',
-        stylingNoteVi: 'Phối đẹp cùng áo lụa hai dây và quần tây ống suông.',
+        stylingNoteVi: 'Phối đẹp cùng áo thun cổ tròn và quần tây ống đứng.',
       });
 
     const res = TryOnVisionInspectResponseSchema.parse({
@@ -147,9 +164,9 @@ describe('@atelier/contracts — Pillar 2 Try-On Vision Inspect Contracts', () =
       task: 'RESULT_STYLIST',
       imageDataUrl: SAMPLE_IMAGE_DATA_URL,
       privacyConsent: true,
-      garmentSummary: 'Đầm lụa satin midi màu champagne',
-      targetCategory: TryOnGarmentCategory.OVERALL,
-      requiresFullBody: true,
+      garmentSummary: 'Áo khoác bomber nam vải dù chống trượt nước màu đen',
+      targetCategory: TryOnGarmentCategory.UPPER,
+      requiresFullBody: false,
     });
     expect(req.task).toBe('RESULT_STYLIST');
 
@@ -157,12 +174,12 @@ describe('@atelier/contracts — Pillar 2 Try-On Vision Inspect Contracts', () =
       TryOnVisionStylistCritiqueSchema.parse({
         harmonyScore: 95,
         headlineVi: 'Tổng thể hài hòa, tôn dáng thanh thoát theo tinh thần Quiet Luxury.',
-        fitCommentVi: 'Độ rủ thân váy cân đối ở eo và vai, tỉ lệ chiều dài midi vừa vặn.',
-        colorMaterialNoteVi: 'Sắc champagne ánh satin bắt sáng dịu, tôn tông da tự nhiên.',
+        fitCommentVi: 'Độ mở vai và chiều dài thân áo khoác cân đối, chuẩn phom F3 Regular.',
+        colorMaterialNoteVi: 'Tông đen nhám tối giản dễ phối cùng quần jeans hoặc chinos.',
         pairingSuggestionsVi: [
-          'Sandal cao gót quai mảnh màu nude',
-          'Túi clutch da mềm màu nâu trầm',
-          'Khuyên tai ngọc trai tối giản',
+          'Giày Sneaker da trắng đế phẳng size 41–43',
+          'Thắt lưng da bò khóa kim loại xước mờ',
+          'Nước hoa nam EDP No.03 Woody Citrus 50ml',
         ],
       });
 
@@ -389,7 +406,7 @@ describe('@atelier/contracts — Pillar 2 Try-On Vision Inspect Contracts', () =
         detectedLayer,
         {
           slot: 'upper',
-          labelVi: 'Áo sơ mi lụa trắng mặc trong',
+          labelVi: 'Áo thun cổ tròn trắng mặc trong',
         },
         {
           slot: 'lower',
@@ -679,5 +696,98 @@ describe('@atelier/contracts — Pillar 2 Try-On Vision Inspect Contracts', () =
         checkedAt: '',
       }).success,
     ).toBe(false);
+  });
+
+  it('validates Smooth 60 FPS Live Garment Rig, Depth-Anything-V2 Depth Map, depth_orbit preset, and MPS capabilities contracts', () => {
+    const backends: TryOnDeviceBackend[] = ['cuda', 'mps', 'cpu'];
+    for (const backend of backends) {
+      expect(TryOnDeviceBackendSchema.parse(backend)).toBe(backend);
+    }
+    expect(TryOnDeviceBackendSchema.safeParse('tpu').success).toBe(false);
+
+    const presets: TryOnMotionReelPreset[] = [
+      'editorial_sway',
+      'runway_zoom',
+      'gentle_breeze',
+      'depth_orbit',
+    ];
+    for (const preset of presets) {
+      expect(TryOnMotionReelPresetSchema.parse(preset)).toBe(preset);
+    }
+    expect(TryOnMotionReelPresetSchema.safeParse('unknown_preset').success).toBe(false);
+
+    const caps: TryOnCapabilitiesDTO = TryOnCapabilitiesSchema.parse({
+      activeTier: TryOnProviderTier.TIER2_CLOUD_HD_IMAGE,
+      realtimeVideoAvailable: false,
+      hdImageVtonAvailable: true,
+      activeProviders: ['local_gpu_catvton'],
+      requiresPrivacyConsent: true,
+      securityShieldsActive: ['PrivacyConsentAndRoomAuthGuard'],
+      localWorkerOnline: true,
+      weightsReady: true,
+      gpuName: 'Apple Silicon MPS (arm64 Unified Memory)',
+      smoothLiveMirror60Fps: true,
+      depth3dVideoReady: true,
+      deviceBackend: 'mps',
+    });
+    expect(caps.smoothLiveMirror60Fps).toBe(true);
+    expect(caps.depth3dVideoReady).toBe(true);
+    expect(caps.deviceBackend).toBe('mps');
+
+    const anchorPoint: TryOnAnchorPoint = TryOnAnchorPointSchema.parse({ x: 0.32, y: 0.18 });
+    expect(anchorPoint).toEqual({ x: 0.32, y: 0.18 });
+
+    const anchorRig: TryOnGarmentAnchorRig = TryOnGarmentAnchorRigSchema.parse({
+      shoulderLeft: { x: 0.3, y: 0.18 },
+      shoulderRight: { x: 0.7, y: 0.18 },
+      hipLeft: { x: 0.34, y: 0.72 },
+      hipRight: { x: 0.66, y: 0.72 },
+      neckCenter: { x: 0.5, y: 0.14 },
+      sleeveLeftTip: { x: 0.16, y: 0.44 },
+      sleeveRightTip: { x: 0.84, y: 0.44 },
+      garmentBounds: { x0: 0.12, y0: 0.1, x1: 0.88, y1: 0.92 },
+    });
+
+    const layer: TryOnLiveGarmentRigLayer = TryOnLiveGarmentRigLayerSchema.parse({
+      productId: 'spu-ao-lua-01',
+      variantId: 'var-ivory-01',
+      name: 'Áo Sơ Mi Nam Oxford Non-Branded',
+      slot: 'upper',
+      zOrder: 3,
+      sleeveStyle: 'long_sleeve',
+      garmentRgbaDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      anchorRig,
+      meshGrid: { cols: 10, rows: 14 },
+      luminanceMean: 0.84,
+    });
+
+    const rigResponse: TryOnLiveGarmentRigResponse =
+      TryOnLiveGarmentRigResponseSchema.parse({
+        ok: true,
+        layers: [layer],
+        primaryRig: layer,
+        latencyMs: 92,
+        engine: 'SELF_HOSTED_COREML_RIG',
+        zeroPiiRamOnly: true,
+      });
+    expect(rigResponse.ok).toBe(true);
+    expect(rigResponse.primaryRig?.meshGrid).toEqual({ cols: 10, rows: 14 });
+    expect(rigResponse.zeroPiiRamOnly).toBe(true);
+
+    const depthResponse: TryOnDepthMapResponse = TryOnDepthMapResponseSchema.parse({
+      ok: true,
+      depthMapDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      clothMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      personMaskDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      width: 384,
+      height: 512,
+      depthBackend: 'depth_anything_v2_onnx',
+      latencyMs: 185,
+      zeroPiiRamOnly: true,
+    });
+    expect(depthResponse.ok).toBe(true);
+    expect(depthResponse.depthBackend).toBe('depth_anything_v2_onnx');
+    expect(depthResponse.width).toBe(384);
+    expect(depthResponse.height).toBe(512);
   });
 });

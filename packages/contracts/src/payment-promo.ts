@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  OptionalQueryBooleanSchema,
+  requiredHttpUrlSchema,
+} from './shared-web/common-utils';
 import { LoyaltyTierSchema } from './auth';
 import {
   CampaignTrueNetRoasSchema,
@@ -121,7 +125,9 @@ export const EvaluatePromotionLineItemSchema = z.object({
   productId: z.string().min(1).optional(),
   categorySlug: z.string().trim().min(1).nullable().optional(),
   sizeCode: z.string().min(1).optional(),
+  basePriceVnd: z.number().int().nonnegative().optional(),
   unitPriceVnd: z.number().int().nonnegative(),
+  isDeepPromoItem: z.boolean().optional(),
   qty: z.number().int().positive(),
   slot: z.string().nullable().optional(),
   bundleGroupId: z.string().nullable().optional(),
@@ -138,6 +144,7 @@ export const EvaluatePromotionDtoSchema = z.object({
   isNewCustomer: z.boolean().optional(),
   isFirstOrder: z.boolean().optional(),
   loyaltyTier: LoyaltyTierSchema.nullable().optional(),
+  vipDiscountPct: z.number().int().min(0).max(15).optional(),
   loyaltyPointsUsed: z.coerce.number().int().nonnegative().optional(),
   loyaltyDiscountVnd: z.coerce.number().int().nonnegative().optional(),
   comboDistinctSlots: z.number().int().nonnegative().optional(),
@@ -166,6 +173,8 @@ export const EvaluatePromotionResultDtoSchema = z.object({
   reason: z.string().nullable(),
   shippingPromoCode: z.string().nullable().optional(),
   shippingPromotionId: z.string().nullable().optional(),
+  vipDiscountPct: z.number().int().min(0).max(15).optional(),
+  vipDiscountVnd: z.number().int().nonnegative().optional(),
   loyaltyDiscountVnd: z.number().int().nonnegative().optional(),
   stackingGroup: PromotionStackingGroupSchema.nullable().optional(),
   autoAppliedCode: z.string().nullable().optional(),
@@ -411,7 +420,7 @@ export const CreatePaymentIntentDtoSchema = z.object({
   provider: PaymentProviderSchema,
   amountVnd: z.number().int().nonnegative(),
   expiresAt: z.string().optional(),
-  returnUrl: z.string().url().optional(),
+  returnUrl: requiredHttpUrlSchema(2048).optional(),
   customerEmail: z.string().email().nullable().optional(),
 });
 export type CreatePaymentIntentDTO = z.infer<typeof CreatePaymentIntentDtoSchema>;
@@ -570,7 +579,12 @@ export type AdminPaymentTransactionsQuery = z.infer<typeof AdminPaymentTransacti
 export const AdminPaymentWebhooksQuerySchema = z.object({
   provider: z.string().trim().optional(),
   orderCode: z.string().trim().optional(),
-  signatureValid: z.union([z.boolean(), z.string()]).optional(),
+  // shortcut: preserves `''` in output union for `payments.service.ts` `!== ''` TS check while returning boolean | undefined at runtime
+  signatureValid: OptionalQueryBooleanSchema as z.ZodType<
+    boolean | '' | undefined,
+    z.ZodTypeDef,
+    unknown
+  >,
   page: z.coerce.number().int().positive().optional(),
   limit: z.coerce.number().int().positive().max(200).optional(),
 });

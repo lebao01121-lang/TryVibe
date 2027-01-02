@@ -1,4 +1,6 @@
-export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+import { DbCircuitOpenError, DbPoolCircuitBreaker, type DbCircuitState } from '@atelier/db-client';
+
+export type CircuitState = DbCircuitState;
 
 export interface CircuitBreakerOptions {
   name?: string;
@@ -23,119 +25,51 @@ export class CircuitBreakerOpenError extends Error {
   public readonly retryAfterMs: number;
 
   constructor(circuitName: string, retryAfterMs: number) {
-    super(
-      `Circuit breaker "${circuitName}" is OPEN. Retry after ${Math.max(0, retryAfterMs)}ms.`,
-    );
+    super(`Circuit breaker "${circuitName}" is OPEN. Retry after ${Math.max(0, retryAfterMs)}ms.`);
     this.name = 'CircuitBreakerOpenError';
     this.circuitName = circuitName;
     this.retryAfterMs = Math.max(0, retryAfterMs);
   }
 }
 
+/** Thin adapter reusing `@atelier/db-client`'s canonical `DbPoolCircuitBreaker` state machine. */
 export class CircuitBreaker {
-  private readonly name: string;
-  private readonly failureThreshold: number;
-  private readonly cooldownMs: number;
-  private readonly halfOpenMaxAttempts: number;
-
-  private state: CircuitState = 'CLOSED';
-  private consecutiveFailures = 0;
-  private openedAt: number | null = null;
-  private halfOpenAttempts = 0;
-  private totalSuccesses = 0;
-  private totalFailures = 0;
+  private readonly inner: DbPoolCircuitBreaker;
 
   constructor(options: CircuitBreakerOptions = {}) {
-    this.name = options.name ?? 'default-circuit';
-    this.failureThreshold = Math.max(1, options.failureThreshold ?? 3);
-    this.cooldownMs = Math.max(100, options.cooldownMs ?? 30_000);
-    this.halfOpenMaxAttempts = Math.max(1, options.halfOpenMaxAttempts ?? 1);
+    this.inner = new DbPoolCircuitBreaker({
+      name: options.name ?? 'default-circuit',
+      maxConcurrent: Number.MAX_SAFE_INTEGER,
+      failureThreshold: Math.max(1, Math.floor(options.failureThreshold ?? 3)),
+      resetTimeoutMs: Math.max(100, Math.floor(options.cooldownMs ?? 30_000)),
+      halfOpenMaxProbes: Math.max(1, Math.floor(options.halfOpenMaxAttempts ?? 1)),
+    });
   }
 
-  public getState(now = Date.now()): CircuitState {
-    if (
-      this.state === 'OPEN' &&
-      this.openedAt !== null &&
-      now - this.openedAt >= this.cooldownMs
-    ) {
-      this.state = 'HALF_OPEN';
-      this.halfOpenAttempts = 0;
-    }
-    return this.state;
-  }
+  public getState(now = Date.now()): CircuitState { return this.inner.getState(now); }
 
   public getSnapshot(now = Date.now()): CircuitBreakerSnapshot {
-    const currentState = this.getState(now);
+    const s = this.inner.getSnapshot(now);
     return {
-      name: this.name,
-      state: currentState,
-      consecutiveFailures: this.consecutiveFailures,
-      failureThreshold: this.failureThreshold,
-      cooldownMs: this.cooldownMs,
-      openedAt: this.openedAt,
-      totalSuccesses: this.totalSuccesses,
-      totalFailures: this.totalFailures,
+      name: s.name, state: s.state, consecutiveFailures: s.consecutiveFailures,
+      failureThreshold: s.failureThreshold, cooldownMs: s.resetTimeoutMs,
+      openedAt: s.openedAtMs, totalSuccesses: s.totalSucceeded, totalFailures: s.totalFailed,
     };
   }
 
   public async execute<T>(operation: () => Promise<T>): Promise<T> {
-    const now = Date.now();
-    const currentState = this.getState(now);
-
-    if (currentState === 'OPEN') {
-      const elapsed = this.openedAt !== null ? now - this.openedAt : 0;
-      throw new CircuitBreakerOpenError(this.name, this.cooldownMs - elapsed);
-    }
-
-    if (currentState === 'HALF_OPEN') {
-      if (this.halfOpenAttempts >= this.halfOpenMaxAttempts) {
-        throw new CircuitBreakerOpenError(this.name, this.cooldownMs);
-      }
-      this.halfOpenAttempts += 1;
-    }
-
     try {
-      const result = await operation();
-      this.recordSuccess();
-      return result;
+      return await this.inner.execute(operation);
     } catch (error) {
-      this.recordFailure();
+      if (error instanceof DbCircuitOpenError) {
+        throw new CircuitBreakerOpenError(this.inner.name, error.retryAfterMs > 0 ? error.retryAfterMs : this.inner.resetTimeoutMs);
+      }
       throw error;
     }
   }
 
-  public recordSuccess(): void {
-    this.totalSuccesses += 1;
-    this.consecutiveFailures = 0;
-    this.openedAt = null;
-    this.halfOpenAttempts = 0;
-    this.state = 'CLOSED';
-  }
-
-  public recordFailure(now = Date.now()): void {
-    this.totalFailures += 1;
-    this.consecutiveFailures += 1;
-
-    if (
-      this.state === 'HALF_OPEN' ||
-      this.consecutiveFailures >= this.failureThreshold
-    ) {
-      this.state = 'OPEN';
-      this.openedAt = now;
-      this.halfOpenAttempts = 0;
-    }
-  }
-
-  public forceOpen(now = Date.now()): void {
-    this.state = 'OPEN';
-    this.openedAt = now;
-    this.halfOpenAttempts = 0;
-  }
-
-  public reset(): void {
-    this.state = 'CLOSED';
-    this.consecutiveFailures = 0;
-    this.openedAt = null;
-    this.halfOpenAttempts = 0;
-  }
+  public recordSuccess(): void { this.inner.recordSuccess(); }
+  public recordFailure(now = Date.now()): void { this.inner.recordFailure(now); }
+  public forceOpen(now = Date.now()): void { this.inner.forceOpen(now); }
+  public reset(): void { this.inner.reset(); }
 }

@@ -278,7 +278,11 @@ export class AiSecurityHarness {
           );
         }
 
-        return redactRestrictedFields(safeOutput, caller.roles);
+        return redactRestrictedFields(
+          safeOutput,
+          caller.roles,
+          caller.permissions,
+        );
       });
 
       const telemetry = this.telemetry.record({

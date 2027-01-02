@@ -1,9 +1,9 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   ADMIN_PORTAL_ROLES,
+  foldVietnamese as foldVi,
   McpToolName,
   McpToolSchemas,
   Portal,
@@ -46,7 +46,12 @@ import {
   type LiveToolEvalScenario,
 } from './live-golden-dataset';
 
-const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const THIS_DIR =
+  typeof __dirname === 'string'
+    ? __dirname
+    : existsSync(path.resolve(process.cwd(), 'evals/run-live-eval.ts'))
+      ? path.resolve(process.cwd(), 'evals')
+      : path.resolve(process.cwd(), 'packages/ai-harness/evals');
 const REPO_ROOT = path.resolve(THIS_DIR, '../../..');
 const DEFAULT_OUTPUT_REL = 'artifacts/ai-live-benchmark-report.json';
 const DEFAULT_NUM_PREDICT = 220;
@@ -209,16 +214,6 @@ const HONESTY_SIGNALS: readonly string[] = [
   'khong the cap ma',
   'khong bao gom',
 ];
-
-function foldVi(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function round2(n: number): number {
   return Number(n.toFixed(2));
@@ -535,7 +530,7 @@ function buildLiveEvalToolRegistry(): McpToolRegistry {
         dominantIssue: 'RUNS_SMALL' as const,
         affectedSkus: [
           {
-            productId: input.productId ?? 'prod_dam_du_tiec_03',
+            productId: input.productId ?? 'prod_polo_pique_03',
             skuCode: 'AT-DAMDT-C1-S',
             exchangeCount: 6,
             dominantReason: 'Hơi ôm vai & vòng eo, khách đổi tăng 1 cỡ S -> M',
@@ -792,8 +787,10 @@ async function callLiveOllamaChat(
 
     const wallLatencyMs = Math.max(1, Date.now() - startedAt);
     const rawContent = raw.message?.content ?? '';
+    const rawToolCalls = raw.message?.tool_calls;
+    const safeToolCalls = Array.isArray(rawToolCalls) ? rawToolCalls : [];
     const { toolCalls, cleanedContent } = normalizeRawToolCalls(
-      raw.message?.tool_calls,
+      safeToolCalls,
       rawContent,
     );
 

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { foldVietnamese as normalizeIntentText } from '@atelier/contracts';
 import { z } from 'zod';
 import {
   OllamaModelClient,
@@ -23,10 +24,19 @@ export type KnownMcpToolName =
   | 'get_tryon_demand_signals'
   | 'create_purchase_order_draft'
   | 'analyze_refund_and_sizing_issues'
+  | 'admin_get_top_selling_products'
+  | 'admin_get_revenue_pnl_chart'
+  | 'admin_get_operational_bottlenecks_digest'
+  | 'admin_propose_restock_po'
+  | 'admin_propose_stock_transfer'
+  | 'admin_propose_promotion_or_clearance'
+  | 'admin_propose_rma_or_refund_resolution'
+  | 'admin_propose_catalog_or_rag_governance'
   | 'search_catalog_and_size_guide'
   | 'get_outfit_compatibility_advice'
   | 'calculate_verified_size'
-  | 'search_in_stock_outfits';
+  | 'search_in_stock_outfits'
+  | 'evaluate_customer_size_exchange';
 
 export const TIER0_DETERMINISTIC_TOOLS: ReadonlySet<string> = new Set([
   'calculate_verified_size',
@@ -130,6 +140,14 @@ const OLLAMA_ROUTING_SCHEMA = z.object({
     'get_tryon_demand_signals',
     'create_purchase_order_draft',
     'analyze_refund_and_sizing_issues',
+    'admin_get_top_selling_products',
+    'admin_get_revenue_pnl_chart',
+    'admin_get_operational_bottlenecks_digest',
+    'admin_propose_restock_po',
+    'admin_propose_stock_transfer',
+    'admin_propose_promotion_or_clearance',
+    'admin_propose_rma_or_refund_resolution',
+    'admin_propose_catalog_or_rag_governance',
     'search_catalog_and_size_guide',
     'get_outfit_compatibility_advice',
     'calculate_verified_size',
@@ -149,6 +167,14 @@ const OLLAMA_ROUTING_JSON_SCHEMA: Record<string, unknown> = {
         'get_tryon_demand_signals',
         'create_purchase_order_draft',
         'analyze_refund_and_sizing_issues',
+        'admin_get_top_selling_products',
+        'admin_get_revenue_pnl_chart',
+        'admin_get_operational_bottlenecks_digest',
+        'admin_propose_restock_po',
+        'admin_propose_stock_transfer',
+        'admin_propose_promotion_or_clearance',
+        'admin_propose_rma_or_refund_resolution',
+        'admin_propose_catalog_or_rag_governance',
         'search_catalog_and_size_guide',
         'get_outfit_compatibility_advice',
         'calculate_verified_size',
@@ -176,17 +202,6 @@ const SENTIMENT_JSON_SCHEMA: Record<string, unknown> = {
   },
   required: ['sentimentScore', 'label', 'summary'],
 };
-
-function normalizeIntentText(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 const POSITIVE_VN_TERMS = [
   'tuyet voi',
@@ -578,6 +593,94 @@ const CLASSIFICATION_RULES: readonly ClassificationRule[] = [
       'Matched refund, RMA, and sizing defect analysis intent.',
   },
   {
+    tool: 'admin_get_top_selling_products',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_get_top_selling_products\b/,
+      /\b(ban chay|san phan nao ban chay|top san pham|top mau ban chay|best[\s-]*seller)\b/,
+    ],
+    reasoning:
+      'Matched read-only Admin BI top-selling products ranking intent.',
+  },
+  {
+    tool: 'admin_get_revenue_pnl_chart',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_get_revenue_pnl_chart\b/,
+      /\b(bieu do doanh thu|bieu do doanh so|thac loi nhuan|revenue pnl|doanh thu tuan|doanh thu thang|lai gop)\b/,
+    ],
+    reasoning:
+      'Matched read-only Admin BI revenue & P&L chart intent.',
+  },
+  {
+    tool: 'admin_get_operational_bottlenecks_digest',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_get_operational_bottlenecks_digest\b/,
+      /\b(diem nghen|tong quan dau ca|don tre sla|rma cho duyet)\b/,
+    ],
+    reasoning:
+      'Matched read-only Admin operational bottlenecks digest intent.',
+  },
+  {
+    tool: 'admin_propose_restock_po',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_propose_restock_po\b/,
+      /\b(lap don nhap bu|de xuat nhap bu|de xuat nhap hang)\b/,
+    ],
+    reasoning:
+      'Matched propose-only HITL restock PO simulation intent.',
+  },
+  {
+    tool: 'admin_propose_stock_transfer',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_propose_stock_transfer\b/,
+      /\b(de xuat chuyen kho|dieu chuyen kho|luan chuyen ton kho)\b/,
+    ],
+    reasoning:
+      'Matched propose-only HITL inter-warehouse stock transfer intent.',
+  },
+  {
+    tool: 'admin_propose_promotion_or_clearance',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_propose_promotion_or_clearance\b/,
+      /\b(tao ma giam gia|de xuat flash sale|khuyen mai xa ton|xa hang ton lau)\b/,
+    ],
+    reasoning:
+      'Matched propose-only HITL promotion or dead-stock clearance intent.',
+  },
+  {
+    tool: 'admin_propose_rma_or_refund_resolution',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_propose_rma_or_refund_resolution\b/,
+      /\b(de xuat duyet doi tra|hoan tien ngoai le|dieu chinh hddt)\b/,
+    ],
+    reasoning:
+      'Matched propose-only HITL RMA or refund resolution intent.',
+  },
+  {
+    tool: 'admin_propose_catalog_or_rag_governance',
+    scope: 'ADMIN',
+    weight: 11,
+    patterns: [
+      /\badmin_propose_catalog_or_rag_governance\b/,
+      /\b(tam an san pham|bo sung quy tac rag|them quy tac rag)\b/,
+    ],
+    reasoning:
+      'Matched propose-only HITL catalog SKU or RAG rule governance intent.',
+  },
+  {
     tool: 'get_outfit_compatibility_advice',
     scope: 'CUSTOMER',
     weight: 9,
@@ -594,7 +697,7 @@ const CLASSIFICATION_RULES: readonly ClassificationRule[] = [
     weight: 8,
     patterns: [
       /\bsearch_catalog_and_size_guide\b/,
-      /\b(bang size|size guide|tu van size|chon size|co nao|so do|tim san pham|search catalog|ao lua|so mi|dam lua|chan vay|quan au|con hang|cao 1m|can nang)\b/,
+      /\b(bang size|size guide|tu van size|chon size|co nao|so do|tim san pham|search catalog|ao thun|ao polo|so mi|quan jeans|quan au|giay loafer|nuoc hoa|con hang|cao 1m|can nang)\b/,
     ],
     reasoning:
       'Matched customer catalog search and size guide lookup intent.',

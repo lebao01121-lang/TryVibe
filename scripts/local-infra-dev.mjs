@@ -22,35 +22,13 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { loadDotEnv, ROOT_DIR } from './_lib.mjs';
+
 const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
 
 // =============================================================================
 // Shared Utilities
 // =============================================================================
-function loadDotEnv(filePath) {
-  const vars = {};
-  if (!fs.existsSync(filePath)) return vars;
-  const raw = fs.readFileSync(filePath, 'utf8');
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
-    }
-    vars[key] = val;
-  }
-  return vars;
-}
-
 export function isPortOpen(host, port, timeoutMs = 350) {
   return new Promise((resolve) => {
     const socket = new net.Socket();
@@ -228,7 +206,7 @@ function parseRespCommands(buffer) {
       offset = cursor;
     } else {
       // Inline command (e.g., "PING\r\n" or "SET foo bar\n")
-      const lineEnd = buffer.indexOf('\n', offset);
+      let lineEnd = buffer.indexOf('\n', offset);
       if (lineEnd === -1) break;
       let line = buffer.subarray(offset, lineEnd).toString('utf8');
       if (line.endsWith('\r')) line = line.slice(0, -1);
@@ -1411,7 +1389,7 @@ function tokenizeFilter(expr) {
       tokens.push({ type: 'STRING', value: val });
       continue;
     }
-    const start = i;
+    let start = i;
     while (i < s.length && !/[\s()[\],=<>!]/.test(s[i])) {
       i += 1;
     }
@@ -1803,7 +1781,7 @@ function createMeilisearchServer(port) {
           ? Number(params.offset)
           : 0;
 
-    const candidates = [];
+    let candidates = [];
     for (const doc of idx.docs.values()) {
       if (!evaluateFilter(params.filter, doc)) continue;
       if (!foldedQ) {
@@ -2258,7 +2236,33 @@ function listObjectsRecursive(bucketDir, currentDir = bucketDir, prefix = '') {
   return results;
 }
 
-function createMinioServer(port, storageRoot, defaultBuckets, privateBucketName) {
+function isAllowedLocalDevOrigin(rawOrigin) {
+  if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return false;
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '10.0.2.2' ||
+      host === 'tryvibe.local' ||
+      host.endsWith('.tryvibe.local')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function createMinioServer(
+  port,
+  storageRoot,
+  defaultBuckets,
+  privateBucketName,
+  expectedAccessKey = 'atelier_minio',
+) {
   const metaRoot = path.join(storageRoot, '.meta');
   fs.mkdirSync(storageRoot, { recursive: true });
   fs.mkdirSync(metaRoot, { recursive: true });
@@ -2292,18 +2296,35 @@ function createMinioServer(port, storageRoot, defaultBuckets, privateBucketName)
 
   function hasS3Auth(req, url) {
     if (typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0) {
-      return true;
+      const auth = req.headers.authorization.trim();
+      const v4Match = /^AWS4-HMAC-SHA256\s+.*?\bCredential=([^/\s,]+)\/\d{8}\/[^,\s]+.*?\bSignature=([0-9a-f]{16,128})\b/i.exec(auth);
+      if (v4Match) {
+        return !expectedAccessKey || v4Match[1] === expectedAccessKey;
+      }
+      const v2Match = /^AWS\s+([^:\s]+):(\S+)$/i.exec(auth);
+      if (v2Match) {
+        return !expectedAccessKey || v2Match[1] === expectedAccessKey;
+      }
+      return false;
     }
     let signature = '';
+    let amzCredential = '';
+    let v2KeyId = '';
     let amzDate = '';
     let amzExpires = '';
     for (const [k, v] of url.searchParams.entries()) {
       const lower = k.toLowerCase();
-      if (lower === 'x-amz-signature') signature = v.trim();
+      if (lower === 'x-amz-signature' || lower === 'signature') signature = v.trim();
+      else if (lower === 'x-amz-credential') amzCredential = v.trim();
+      else if (lower === 'awsaccesskeyid') v2KeyId = v.trim();
       else if (lower === 'x-amz-date') amzDate = v.trim();
       else if (lower === 'x-amz-expires') amzExpires = v.trim();
     }
     if (!signature) return false;
+    if (expectedAccessKey) {
+      const credKey = amzCredential ? amzCredential.split('/')[0] : v2KeyId;
+      if (!credKey || credKey !== expectedAccessKey) return false;
+    }
     if (amzDate && amzExpires) {
       const signedAt = parseAmzDateMs(amzDate);
       const ttlSec = Number.parseInt(amzExpires, 10);
@@ -2330,24 +2351,27 @@ function createMinioServer(port, storageRoot, defaultBuckets, privateBucketName)
   }
 
   const server = http.createServer(async (req, res) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const originAllowed = reqOrigin ? isAllowedLocalDevOrigin(reqOrigin) : false;
     const requestedHeaders =
       typeof req.headers['access-control-request-headers'] === 'string' &&
       req.headers['access-control-request-headers'].trim().length > 0
         ? req.headers['access-control-request-headers']
         : 'Content-Type, Authorization, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Amz-User-Agent, X-Requested-With';
-    const corsHeaders = {
-      'Access-Control-Allow-Origin': reqOrigin || '*',
-      'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, HEAD, OPTIONS',
-      'Access-Control-Allow-Headers': requestedHeaders,
-      'Access-Control-Expose-Headers': 'ETag, Content-Length, Content-Type, x-amz-request-id',
-      'Access-Control-Max-Age': '600',
-      Vary: 'Origin, Access-Control-Request-Headers',
-      ...(reqOrigin ? { 'Access-Control-Allow-Credentials': 'true' } : {}),
-    };
+    const corsHeaders = originAllowed
+      ? {
+          'Access-Control-Allow-Origin': reqOrigin,
+          'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, HEAD, OPTIONS',
+          'Access-Control-Allow-Headers': requestedHeaders,
+          'Access-Control-Expose-Headers': 'ETag, Content-Length, Content-Type, x-amz-request-id',
+          'Access-Control-Max-Age': '600',
+          'Access-Control-Allow-Credentials': 'true',
+          Vary: 'Origin, Access-Control-Request-Headers',
+        }
+      : { Vary: 'Origin' };
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders);
+      res.writeHead(reqOrigin && !originAllowed ? 403 : 204, corsHeaders);
       res.end();
       return;
     }
@@ -2651,6 +2675,8 @@ function createMinioServer(port, storageRoot, defaultBuckets, privateBucketName)
           ETag: meta.etag,
           'Last-Modified': meta.lastModified,
           'Accept-Ranges': 'bytes',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'X-Content-Type-Options': 'nosniff',
           'x-amz-request-id': crypto.randomUUID(),
           ...corsHeaders,
         });
@@ -2949,13 +2975,18 @@ function createMailpitServers(smtpPort, httpPort) {
   });
 
   const httpServer = http.createServer((req, res) => {
-    const corsHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': '*',
-    };
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const originAllowed = reqOrigin ? isAllowedLocalDevOrigin(reqOrigin) : false;
+    const corsHeaders = originAllowed
+      ? {
+          'Access-Control-Allow-Origin': reqOrigin,
+          'Access-Control-Allow-Methods': 'GET, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Correlation-Id',
+          Vary: 'Origin',
+        }
+      : { Vary: 'Origin' };
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders);
+      res.writeHead(reqOrigin && !originAllowed ? 403 : 204, corsHeaders);
       res.end();
       return;
     }
@@ -3195,8 +3226,7 @@ function createRabbitMqMgmtServer(port, expectedUser, expectedPassword) {
   function checkBasicAuth(req) {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
     if (!authHeader) {
-      // Allow unauthenticated loopback local internal access cleanly
-      return true;
+      return false;
     }
     if (!authHeader.toLowerCase().startsWith('basic ')) {
       return false;
@@ -3219,14 +3249,19 @@ function createRabbitMqMgmtServer(port, expectedUser, expectedPassword) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const corsHeaders = {
-      'Access-Control-Allow-Origin': req.headers.origin || '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Correlation-Id',
-    };
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const originAllowed = reqOrigin ? isAllowedLocalDevOrigin(reqOrigin) : false;
+    const corsHeaders = originAllowed
+      ? {
+          'Access-Control-Allow-Origin': reqOrigin,
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Correlation-Id',
+          Vary: 'Origin',
+        }
+      : { Vary: 'Origin' };
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders);
+      res.writeHead(reqOrigin && !originAllowed ? 403 : 204, corsHeaders);
       res.end();
       return;
     }
@@ -3557,6 +3592,11 @@ function createRabbitMqMgmtServer(port, expectedUser, expectedPassword) {
 // =============================================================================
 // Public API: startLocalInfraIfNeeded(envOverrides)
 // =============================================================================
+export function resolveMailpitSmtpPort(env = process.env) {
+  const parsed = Number.parseInt(String(env?.MAILPIT_SMTP_PORT ?? '').trim() || '1025', 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 1025;
+}
+
 export async function startLocalInfraIfNeeded(envOverrides = {}) {
   const fileEnv = loadDotEnv(path.join(ROOT_DIR, '.env'));
   const env = { ...fileEnv, ...process.env, ...envOverrides };
@@ -3565,17 +3605,22 @@ export async function startLocalInfraIfNeeded(envOverrides = {}) {
   const redisPassword = env.REDIS_PASSWORD || '';
   const meiliPort = Number.parseInt(env.MEILISEARCH_PORT || '7700', 10);
   const minioPort = Number.parseInt(env.MINIO_PORT || '9000', 10);
-  const smtpPort = Number.parseInt(env.SMTP_PORT || '1025', 10);
+  // Dedicated MAILPIT_SMTP_PORT (default 1025) so external Gmail/SES SMTP_PORT (e.g. 587/465)
+  // in .env never hijacks Local Mailpit SMTP.
+  const smtpPort = resolveMailpitSmtpPort(env);
   const mailpitHttpPort = Number.parseInt(env.MAILPIT_UI_PORT || '8025', 10);
   const rabbitMgmtPort = Number.parseInt(env.RABBITMQ_MGMT_PORT || '15672', 10);
   const rabbitUser = env.RABBITMQ_DEFAULT_USER || env.RABBITMQ_USER || 'atelier_mq';
   const rabbitPass = env.RABBITMQ_DEFAULT_PASS || env.RABBITMQ_PASSWORD || 'Atelier_Mq2026!';
 
   const storageRoot = env.LOCAL_MINIO_DIR || path.join(ROOT_DIR, '.local-minio');
+  const minioAccessKey = String(env.MINIO_ROOT_USER || env.MINIO_ACCESS_KEY || 'atelier_minio').trim();
   const defaultBuckets = [
     env.MINIO_BUCKET_PUBLIC || 'atelier-public',
+    env.MINIO_BUCKET_ASSETS || 'atelier-assets',
     env.MINIO_BUCKET_GARMENTS || 'atelier-garments',
     env.MINIO_BUCKET_PRIVATE_TRYON || 'atelier-private-tryon',
+    env.MINIO_BUCKET_DOCUMENTS || 'atelier-documents',
   ];
   const privateBucket = env.MINIO_BUCKET_PRIVATE_TRYON || 'atelier-private-tryon';
 
@@ -3613,7 +3658,13 @@ export async function startLocalInfraIfNeeded(envOverrides = {}) {
   }
 
   if (!minioOpen) {
-    const minio = createMinioServer(minioPort, storageRoot, defaultBuckets, privateBucket);
+    const minio = createMinioServer(
+      minioPort,
+      storageRoot,
+      defaultBuckets,
+      privateBucket,
+      minioAccessKey,
+    );
     await minio.start();
     stoppers.push(() => minio.stop());
     services.minio = { port: minioPort, mode: 'local-dev-harness', started: true };

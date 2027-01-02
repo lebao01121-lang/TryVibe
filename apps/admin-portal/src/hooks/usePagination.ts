@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export const DEFAULT_TABLE_PAGE_SIZE = 15;
+export const STANDARD_TABLE_PAGE_SIZE_OPTIONS: readonly number[] = [
+  10, 20, 50, 100,
+];
 export const DEFAULT_TABLE_PAGE_SIZE_OPTIONS: readonly number[] = [
   10, 15, 20, 50, 100,
 ];
@@ -63,9 +66,11 @@ export function usePagination<T>(
     const base =
       customOptions && customOptions.length > 0
         ? customOptions
-        : normalizedDefaultSize <= 10
+        : normalizedDefaultSize < 10
           ? COMPACT_PAGE_SIZE_OPTIONS
-          : DEFAULT_TABLE_PAGE_SIZE_OPTIONS;
+          : normalizedDefaultSize === 15
+            ? DEFAULT_TABLE_PAGE_SIZE_OPTIONS
+            : STANDARD_TABLE_PAGE_SIZE_OPTIONS;
     const merged = new Set<number>(base.filter((n) => Number.isFinite(n) && n > 0));
     merged.add(normalizedDefaultSize);
     merged.add(pageSizeState);

@@ -15,11 +15,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
+import { loadDotEnv, ROOT_DIR } from './_lib.mjs';
 
 const WARN_BYTES = 50 * 1024 * 1024;
 const FAIL_BYTES = 95 * 1024 * 1024;
@@ -34,6 +30,7 @@ const ALLOWED_EXPLICIT_PATHS = new Set([
 const FORBIDDEN_PATH_PATTERNS = [
   { name: 'REAL_DOTENV', re: /(^|\/)\.env(\.(?!example$).+)?$/i },
   { name: 'SECRETS_DIR', re: /(^|\/)\.secrets\//i },
+  { name: 'INFRA_SECRETS_FILE', re: /(^|\/)infra\/secrets\/(?!(\.gitkeep|README\.md)$)/i },
   { name: 'LOCAL_DATA_DIR', re: /(^|\/)(\.local-pgdata|\.local-minio|\.project-data)\//i },
   { name: 'PRIVATE_KEY_OR_CERT', re: /\.(pem|key|p12|pfx|jks|keystore)$/i },
   { name: 'SSH_KEY', re: /(^|\/)(id_rsa|id_ed25519)(\..*)?$/i },
@@ -79,10 +76,7 @@ function git(args, allowFail = false) {
 }
 
 function readLocalEnvPrivateGuards() {
-  const envPath = path.join(ROOT_DIR, '.env');
-  const guards = [];
-  if (!fs.existsSync(envPath)) return guards;
-  const raw = fs.readFileSync(envPath, 'utf8');
+  const vars = loadDotEnv(path.join(ROOT_DIR, '.env'));
   const sensitiveKeys = [
     'SEPAY_ACCOUNT_NO',
     'VIETQR_ACCOUNT_NO',
@@ -101,19 +95,9 @@ function readLocalEnvPrivateGuards() {
     'TRYVIBE ATELIER',
     'your_sepay_webhook_api_key_here',
   ]);
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    if (!sensitiveKeys.includes(key)) continue;
-    const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
-    if (val.length >= 8 && !placeholders.has(val)) {
-      guards.push({ key, val });
-    }
-  }
-  return guards;
+  return sensitiveKeys
+    .map((key) => ({ key, val: vars[key] ?? '' }))
+    .filter(({ val }) => val.length >= 8 && !placeholders.has(val));
 }
 
 function main() {
@@ -125,6 +109,7 @@ function main() {
     '.env',
     '.env.production',
     '.secrets/jwt/private.pem',
+    'infra/secrets/postgres_password.txt',
     '.local-pgdata/auth_db/PG_VERSION',
     '.local-minio/atelier-private-tryon/test.webp',
     '.project-data/ai-models/tryvibe-vton-lora/tryvibe_catvton_lora.safetensors',
@@ -176,7 +161,7 @@ function main() {
     const abs = path.join(ROOT_DIR, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
     const sz = fs.statSync(abs).size;
-    if (sz > 5 * 1024 * 1024) continue;
+    if (sz > 25 * 1024 * 1024) continue;
 
     const buf = fs.readFileSync(abs);
     if (buf.subarray(0, 4096).includes(0)) continue;

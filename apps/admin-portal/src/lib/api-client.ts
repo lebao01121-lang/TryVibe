@@ -1,14 +1,18 @@
 import {
   ADMIN_PORTAL_ROLES,
   HTTP_HEADERS,
+  Permission,
   Portal,
+  Role,
   canAccessPortal,
+  hasPermission,
   isMfaRequiredForRoles,
   type ApiError,
   type ApiResponse,
   type RefreshResponse,
   type UserSummaryDto,
 } from '@atelier/contracts';
+import { hasControlChars } from './admin-format';
 
 export interface AdminStoredSession {
   accessToken: string;
@@ -37,13 +41,16 @@ export interface ApiFetchResult<T> {
   headers: Headers | null;
 }
 
-const STORAGE_KEY = 'atelier_admin_session_v1';
+const LEGACY_STORAGE_KEY = 'atelier_admin_session_v1';
+const SESSION_HINT_KEY = 'atelier_admin_has_session';
+const REVOKED_NOTICE_KEY = 'atelier_admin_revoked_notice_vi';
 const REFRESH_ENDPOINT = '/api/v1/auth/refresh';
 const JWT_EXPIRY_SKEW_SECONDS = 15;
 const SESSION_EXPIRED_MESSAGE_VI =
   'Phiên đăng nhập quản trị đã hết hạn hoặc thiếu mã xác thực. Vui lòng đăng nhập lại.';
 
 let memorySession: AdminStoredSession | null = null;
+let memoryRevokedNoticeVi: string | null = null;
 let activeRefreshPromise: Promise<string | null> | null = null;
 const sessionListeners = new Set<AdminSessionListener>();
 
@@ -170,6 +177,10 @@ function isPublicAuthPath(path: string): boolean {
     pathname.endsWith('/auth/register') ||
     pathname.endsWith('/auth/forgot-password') ||
     pathname.endsWith('/auth/reset-password') ||
+    pathname.endsWith('/auth/first-run-status') ||
+    pathname.endsWith('/auth/first-run-claim') ||
+    pathname.endsWith('/auth/recovery-reset-password') ||
+    pathname.endsWith('/public/agency-profile') ||
     pathname.includes('/auth/oauth/') ||
     pathname === '/health' ||
     pathname === '/ready'
@@ -181,7 +192,10 @@ function isCredentialVerifyPath(path: string): boolean {
   return (
     pathname.endsWith('/auth/2fa/totp/verify') ||
     pathname.endsWith('/auth/2fa/email-otp/verify') ||
-    pathname.endsWith('/auth/change-password')
+    pathname.endsWith('/auth/change-password') ||
+    pathname.endsWith('/auth/me/profile') ||
+    pathname.endsWith('/auth/me/recovery-codes/regenerate') ||
+    pathname.includes('/admin/agency-settings')
   );
 }
 
@@ -232,28 +246,364 @@ function normalizeUnauthorizedError(
   );
 }
 
+function isLocalHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0'
+  );
+}
+
+function pointsToLocalhost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLocalHostname(parsed.hostname);
+  } catch {
+    return /^(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(
+      rawUrl,
+    );
+  }
+}
+
+let latchedSameOriginProxyBrowserOrigin: string | null = null;
+
+function getBrowserLocationPort(): string {
+  if (typeof window === 'undefined' || !window.location) return '';
+  if (typeof window.location.port === 'string' && window.location.port) {
+    return window.location.port;
+  }
+  const host = window.location.host || '';
+  const colonIdx = host.lastIndexOf(':');
+  return colonIdx > 0 && !host.endsWith(']') ? host.slice(colonIdx + 1) : '';
+}
+
+function isSameOriginProxyLatchedForBrowser(): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  return latchedSameOriginProxyBrowserOrigin === (window.location.origin || '');
+}
+
+export function latchSameOriginBffProxyForBrowser(): boolean {
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    getBrowserLocationPort() !== '4000'
+  ) {
+    latchedSameOriginProxyBrowserOrigin = window.location.origin;
+    return true;
+  }
+  return false;
+}
+
+function shouldFallbackLocalBffToSameOriginProxy(targetUrl: string): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  if (getBrowserLocationPort() === '4000') return false;
+  return pointsToLocalhost(targetUrl);
+}
+
+export function resetSameOriginBffProxyLatch(): void {
+  latchedSameOriginProxyBrowserOrigin = null;
+}
+
+export function resolveAdminOAuthStartBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_BFF_URL?.trim().replace(/\/+$/, '');
+  if (configured && !pointsToLocalhost(configured)) {
+    return configured;
+  }
+  return '';
+}
+
 export function getBffBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_BFF_URL?.trim().replace(/\/+$/, '');
   if (typeof window !== 'undefined') {
-    const host = window.location.hostname;
-    const isLocalBrowser = host === 'localhost' || host === '127.0.0.1';
-    if (!configured) {
-      return isLocalBrowser ? `http://${host}:4000` : 'http://localhost:4000';
+    if (isSameOriginProxyLatchedForBrowser()) {
+      return '';
     }
-    if (isLocalBrowser) {
+    const host = window.location?.hostname || '';
+    const isLocalBrowser = isLocalHostname(host);
+    if (!isLocalBrowser) {
+      if (!configured || pointsToLocalhost(configured)) {
+        return '';
+      }
+      return configured;
+    }
+    if (!configured) {
+      return `http://${host}:4000`;
+    }
+    try {
+      const parsed = new URL(configured);
+      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        parsed.hostname = host;
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // Keep configured URL as-is
+    }
+    return configured;
+  }
+  return (
+    configured ||
+    process.env.BFF_INTERNAL_URL?.trim().replace(/\/+$/, '') ||
+    'http://localhost:4000'
+  );
+}
+
+export function getStorefrontBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_STOREFRONT_URL?.trim().replace(/\/+$/, '');
+  if (typeof window !== 'undefined') {
+    const host = window.location?.hostname || '';
+    if (isLocalHostname(host)) {
+      if (!configured) return `http://${host}:3000`;
       try {
         const parsed = new URL(configured);
-        if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        if (isLocalHostname(parsed.hostname)) {
           parsed.hostname = host;
           return parsed.toString().replace(/\/+$/, '');
         }
       } catch {
         // Keep configured URL as-is
       }
+      return configured;
     }
-    return configured;
+    if (configured && !pointsToLocalhost(configured)) return configured;
+    const proto = window.location.protocol || 'https:';
+    const rawPort = window.location.port || '';
+    if (host.includes('-3001.')) {
+      return `${proto}//${host.replace('-3001.', '-3000.')}`;
+    }
+    if (host.startsWith('admin.') && host.length > 6) {
+      const portPart = rawPort ? `:${rawPort === '3001' ? '3000' : rawPort}` : '';
+      return `${proto}//${host.slice(6)}${portPart}`;
+    }
+    if (host) {
+      const portPart =
+        !rawPort || rawPort === '80' || rawPort === '443'
+          ? ''
+          : `:${rawPort === '3001' ? '3000' : rawPort}`;
+      return `${proto}//${host}${portPart}`;
+    }
   }
-  return configured || 'http://localhost:4000';
+  return configured || 'http://127.0.0.1:3000';
+}
+
+export function buildStorefrontLiveUrl(pathname = '/'): string {
+  const envOrigin = (
+    process.env.NEXT_PUBLIC_STOREFRONT_URL || 'http://localhost:3000'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const base =
+    typeof window !== 'undefined' ? getStorefrontBaseUrl() : envOrigin;
+  const normalizedPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  return `${base}${normalizedPath}`;
+}
+
+/**
+ * Validates and normalizes an Admin media URL (`https?://`, relative `/storage/`,
+ * or verified Storefront static WebP paths `/campaigns/`, `/products/`, `/studio-looks/`).
+ * Rejects dangerous schemes (`data:`, `javascript:`, `vbscript:`, `blob:`) and
+ * backslash / protocol-relative authority bypasses (`//`, `\\`, `%5c`).
+ * Rewrites internal MinIO (:9000) and BFF (:4000) URLs to same-origin proxy paths
+ * (`/storage/...`, `/api/...`, `/bff/...`) when the Admin Portal runs on a non-localhost
+ * origin (e.g. VS Code Dev Tunnels `*.devtunnels.ms`, LAN IP, or production domain).
+ */
+export function normalizeAdminMediaUrl(
+  url: string | null | undefined,
+): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (
+    hasControlChars(trimmed) ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /%5c/i.test(trimmed)
+  ) {
+    return '';
+  }
+
+  if (trimmed.startsWith('/storage/')) {
+    try {
+      const parsed = new URL(trimmed, 'http://localhost');
+      if (
+        parsed.origin !== 'http://localhost' ||
+        !parsed.pathname.startsWith('/storage/')
+      ) {
+        return '';
+      }
+      return trimmed;
+    } catch {
+      return '';
+    }
+  }
+
+  if (
+    trimmed.startsWith('/atelier-public/') ||
+    trimmed.startsWith('/atelier-garments/') ||
+    trimmed.startsWith('/atelier-assets/')
+  ) {
+    try {
+      const rewritten = `/storage${trimmed}`;
+      const parsed = new URL(rewritten, 'http://localhost');
+      if (
+        parsed.origin !== 'http://localhost' ||
+        !parsed.pathname.startsWith('/storage/')
+      ) {
+        return '';
+      }
+      return rewritten;
+    } catch {
+      return '';
+    }
+  }
+
+  if (
+    trimmed.startsWith('/campaigns/') ||
+    trimmed.startsWith('/products/') ||
+    trimmed.startsWith('/studio-looks/')
+  ) {
+    try {
+      const parsed = new URL(trimmed, 'http://localhost');
+      if (
+        parsed.origin !== 'http://localhost' ||
+        (!parsed.pathname.startsWith('/campaigns/') &&
+          !parsed.pathname.startsWith('/products/') &&
+          !parsed.pathname.startsWith('/studio-looks/'))
+      ) {
+        return '';
+      }
+      return `${getStorefrontBaseUrl()}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+      return '';
+    }
+  }
+
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return '';
+  }
+
+  const isRemoteBrowser =
+    typeof window !== 'undefined' &&
+    !isLocalHostname(window.location?.hostname || '');
+
+  if (!isRemoteBrowser) {
+    return trimmed;
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  const isInternalMinio =
+    (isLocalHostname(hostname) ||
+      hostname === 'atelier-minio' ||
+      hostname === 'minio') &&
+    (parsed.port === '9000' || (!parsed.port && hostname === 'atelier-minio'));
+  if (isInternalMinio) {
+    const cleanPath = parsed.pathname.startsWith('/')
+      ? parsed.pathname
+      : `/${parsed.pathname}`;
+    return `/storage${cleanPath}${parsed.search}${parsed.hash}`;
+  }
+
+  const isInternalBff =
+    (isLocalHostname(hostname) || hostname === 'bff') &&
+    parsed.port === '4000';
+  if (isInternalBff) {
+    const cleanPath = parsed.pathname.startsWith('/')
+      ? parsed.pathname
+      : `/${parsed.pathname}`;
+    return `${cleanPath}${parsed.search}${parsed.hash}`;
+  }
+
+  return trimmed;
+}
+
+function getTrustedBrowserOriginFallback(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    if (
+      typeof window.location.origin === 'string' &&
+      /^https?:\/\//i.test(window.location.origin)
+    ) {
+      return window.location.origin;
+    }
+    const proto = window.location.protocol || 'http:';
+    const host = window.location.host || window.location.hostname || 'localhost';
+    if (proto === 'http:' || proto === 'https:') {
+      return `${proto}//${host}`;
+    }
+  }
+  return 'http://localhost';
+}
+
+/**
+ * Resolves a request path/URL strictly within the trusted Admin BFF origin
+ * (`getBffBaseUrl()` or same-origin proxy when `getBffBaseUrl()` is empty).
+ * Returns `null` for any cross-origin, protocol-relative, backslash, or
+ * non-HTTP(S) target so `Authorization` and `X-CSRF-Token` can NEVER leak.
+ */
+export function resolveTrustedAdminBffUrl(pathOrUrl: string): string | null {
+  if (typeof pathOrUrl !== 'string') return null;
+  const trimmed = pathOrUrl.trim();
+  if (!trimmed) return null;
+  if (hasControlChars(trimmed)) return null;
+  if (
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /%5c/i.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const bffBase = getBffBaseUrl();
+  const isAbsolute = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+
+  if (isAbsolute) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    const expectedBase = bffBase || getTrustedBrowserOriginFallback();
+    let expectedOrigin: string;
+    try {
+      expectedOrigin = new URL(expectedBase).origin;
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== expectedOrigin) {
+      return null;
+    }
+    return parsed.toString();
+  }
+
+  const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const candidate = `${bffBase}${normalizedPath}`;
+  try {
+    const originBase = bffBase || getTrustedBrowserOriginFallback();
+    const parsed = new URL(candidate, originBase);
+    if (parsed.origin !== new URL(originBase).origin) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 function generateCorrelationId(): string {
@@ -289,31 +639,63 @@ function readCookie(name: string): string | null {
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
-export function getAdminSession(): AdminStoredSession | null {
-  if (memorySession) {
-    const validMemory = normalizeStoredSession(memorySession);
-    if (validMemory) {
-      memorySession = validMemory;
-      return memorySession;
-    }
-    memorySession = null;
-  }
-  if (typeof window === 'undefined') return null;
+function purgeLegacySessionStorage(): void {
+  if (typeof window === 'undefined') return;
   try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    const normalized = normalizeStoredSession(parsed);
-    if (normalized) {
-      memorySession = normalized;
-      return memorySession;
-    }
-    // Remove corrupted or empty-token session artifacts so protected routes never send headerless requests
-    window.sessionStorage.removeItem(STORAGE_KEY);
+    window.sessionStorage.removeItem(LEGACY_STORAGE_KEY);
   } catch {
-    return null;
+    // Ignore storage errors
   }
-  return null;
+}
+
+export function hasAdminSessionHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage.getItem(SESSION_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function getAdminSession(): AdminStoredSession | null {
+  // Never read tokens from sessionStorage; purge any legacy pre-hardening entry
+  purgeLegacySessionStorage();
+  if (!memorySession) return null;
+  const validMemory = normalizeStoredSession(memorySession);
+  memorySession = validMemory;
+  return memorySession;
+}
+
+export function hasAdminPermission(
+  roles: readonly Role[],
+  permission: Permission,
+  grantedPermissions?: readonly Permission[] | null,
+): boolean {
+  if (!roles || roles.length === 0) return false;
+  if (roles.includes(Role.SUPER_ADMIN)) return true;
+  if (Array.isArray(grantedPermissions)) {
+    return grantedPermissions.includes(permission);
+  }
+  const sessionUser = getAdminSession()?.user;
+  const sessionMatchesRoles =
+    Boolean(sessionUser) &&
+    Array.isArray(sessionUser?.permissions) &&
+    sessionUser!.roles.length === roles.length &&
+    roles.every((r) => sessionUser!.roles.includes(r));
+  if (sessionMatchesRoles) {
+    return sessionUser!.permissions.includes(permission);
+  }
+  return hasPermission(roles, permission);
+}
+
+export function hasAnyAdminPermission(
+  roles: readonly Role[],
+  permissions: readonly Permission[],
+  grantedPermissions?: readonly Permission[] | null,
+): boolean {
+  return permissions.some((perm) =>
+    hasAdminPermission(roles, perm, grantedPermissions),
+  );
 }
 
 export function setAdminSession(
@@ -325,10 +707,12 @@ export function setAdminSession(
   memorySession = normalized;
   if (typeof window !== 'undefined') {
     try {
+      window.sessionStorage.removeItem(LEGACY_STORAGE_KEY);
       if (normalized) {
-        window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+        // Store only a non-secret boolean hint for F5 silent refresh via HttpOnly cookie
+        window.sessionStorage.setItem(SESSION_HINT_KEY, '1');
       } else {
-        window.sessionStorage.removeItem(STORAGE_KEY);
+        window.sessionStorage.removeItem(SESSION_HINT_KEY);
       }
     } catch {
       // Ignore storage errors
@@ -348,7 +732,60 @@ export function setAdminSession(
 export function clearAdminSession(
   reason: 'logout' | 'expired' = 'logout',
 ): void {
+  if (reason === 'logout') {
+    memoryRevokedNoticeVi = null;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.removeItem(REVOKED_NOTICE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
   setAdminSession(null, reason);
+}
+
+export function recordAdminSessionRevokedNoticeVi(messageVi: string): void {
+  const clean = messageVi.trim();
+  if (!clean) return;
+  memoryRevokedNoticeVi = clean;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(REVOKED_NOTICE_KEY, clean);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function consumeAdminSessionRevokedNoticeVi(): string | null {
+  let msg = memoryRevokedNoticeVi;
+  memoryRevokedNoticeVi = null;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const stored = window.sessionStorage.getItem(REVOKED_NOTICE_KEY);
+      if (stored) {
+        window.sessionStorage.removeItem(REVOKED_NOTICE_KEY);
+        if (!msg) msg = stored;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return msg;
+}
+
+export function enforceAdminMfaStepUpOnSession(): void {
+  const current = getAdminSession();
+  if (!current || current.mfaVerified || current.mfaRequired) return;
+  setAdminSession(
+    {
+      ...current,
+      mfaRequired: true,
+      mfaVerified: false,
+    },
+    'updated',
+  );
 }
 
 function getEffectiveCsrfToken(): string | null {
@@ -377,14 +814,44 @@ async function performSilentRefresh(): Promise<string | null> {
         headers.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
       }
 
-      const response = await fetch(`${getBffBaseUrl()}${REFRESH_ENDPOINT}`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        signal: AbortSignal.timeout(10000),
-      });
+      const refreshTarget = `${getBffBaseUrl()}${REFRESH_ENDPOINT}`;
+      let response: Response;
+      try {
+        response = await fetch(refreshTarget, {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch (err) {
+        if (
+          err instanceof TypeError &&
+          shouldFallbackLocalBffToSameOriginProxy(refreshTarget)
+        ) {
+          latchedSameOriginProxyBrowserOrigin = window.location.origin || '';
+          response = await fetch(REFRESH_ENDPOINT, {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            signal: AbortSignal.timeout(10000),
+          });
+        } else {
+          throw err;
+        }
+      }
 
       if (response.status === 401 || response.status === 403) {
+        if (response.status === 403) {
+          const errJson = (await response
+            .clone()
+            .json()
+            .catch(() => null)) as ApiResponse<unknown> | null;
+          if (String(errJson?.error?.code ?? '') === 'ACCOUNT_LOCKED') {
+            recordAdminSessionRevokedNoticeVi(
+              'Tài khoản quản trị của bạn đã bị tạm khóa. Vui lòng liên hệ Quản trị viên.',
+            );
+          }
+        }
         clearAdminSession('expired');
         return null;
       }
@@ -403,9 +870,17 @@ async function performSilentRefresh(): Promise<string | null> {
 
       const current = getAdminSession();
       const refreshedUser = payload.data?.user ?? current?.user ?? null;
+      const hasRolesList = Boolean(
+        refreshedUser && Array.isArray(refreshedUser.roles),
+      );
 
-      // Guard against cross-portal cookie collision (e.g. Storefront customer session on localhost)
+      // Guard against cross-portal cookie collision or demotion from staff to CUSTOMER
       if (!isValidAdminPortalUser(refreshedUser)) {
+        if (hasRolesList) {
+          recordAdminSessionRevokedNoticeVi(
+            'Quyền truy cập Cổng Quản Trị của tài khoản đã được thu hồi (chuyển về vai trò Khách hàng).',
+          );
+        }
         clearAdminSession('expired');
         return null;
       }
@@ -414,13 +889,19 @@ async function performSilentRefresh(): Promise<string | null> {
       const mfaVerified =
         typeof refreshedUser.mfaVerified === 'boolean'
           ? refreshedUser.mfaVerified
-          : (current?.mfaVerified ?? !mfaRequiredByRole);
+          : payload.data?.mfaRequired === true
+            ? false
+            : (current?.mfaVerified ?? !mfaRequiredByRole);
+      const mfaRequired =
+        typeof payload.data?.mfaRequired === 'boolean'
+          ? payload.data.mfaRequired
+          : mfaRequiredByRole && !mfaVerified;
 
       const updated: AdminStoredSession = {
         accessToken: refreshedToken,
         csrfToken:
           payload.data?.csrfToken || current?.csrfToken || csrfToken || '',
-        mfaRequired: mfaRequiredByRole && !mfaVerified,
+        mfaRequired,
         mfaVerified,
         user: {
           ...refreshedUser,
@@ -543,23 +1024,78 @@ async function executeWithAuthRecovery(
     }
   }
 
+  if (response.status === 403 && !skipAuthRefresh && requiresBearer) {
+    const cloned = (await response
+      .clone()
+      .json()
+      .catch(() => null)) as ApiResponse<unknown> | null;
+    const errCode = cloned?.error?.code;
+
+    if (errCode === 'PERMISSION_REVOKED') {
+      const latestToken = getAdminSession()?.accessToken?.trim() || null;
+      if (
+        latestToken &&
+        latestToken !== tokenToUse &&
+        !isJwtExpiringSoon(latestToken, 0)
+      ) {
+        response = await execute(latestToken);
+      } else {
+        const refreshed = await performSilentRefresh();
+        if (refreshed) {
+          response = await execute(refreshed);
+        } else if (!getAdminSession()) {
+          return { response: null, sessionExpired: true };
+        }
+      }
+    }
+
+    if (response.status === 403) {
+      const after403 =
+        errCode === 'PERMISSION_REVOKED'
+          ? ((await response
+              .clone()
+              .json()
+              .catch(() => null)) as ApiResponse<unknown> | null)
+          : cloned;
+      if (after403?.error?.code === 'MFA_REQUIRED') {
+        enforceAdminMfaStepUpOnSession();
+      }
+    }
+  }
+
   return { response, sessionExpired: false };
 }
 
-export async function adminFetch<T>(
+async function adminFetchCore<T>(
   path: string,
-  options: AdminFetchOptions = {},
+  options: AdminFetchOptions,
+  config: {
+    accept: string;
+    defaultTimeoutMs: number;
+    jsonContentType?: boolean;
+    decode: (response: Response) => Promise<ApiFetchResult<T>>;
+  },
 ): Promise<ApiFetchResult<T>> {
   const {
     headers: customHeaders,
     skipAuthRefresh = false,
-    timeoutMs = 12000,
+    timeoutMs = config.defaultTimeoutMs,
     ...rest
   } = options;
 
-  const url = path.startsWith('http')
-    ? path
-    : `${getBffBaseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
+  const url = resolveTrustedAdminBffUrl(path);
+  if (!url) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Đã chặn yêu cầu tới địa chỉ ngoài phạm vi máy chủ quản trị.',
+      },
+      headers: null,
+    };
+  }
 
   const execute = async (overrideToken?: string): Promise<Response> => {
     const session = getAdminSession();
@@ -567,12 +1103,16 @@ export async function adminFetch<T>(
     const csrfToken = getEffectiveCsrfToken();
 
     const reqHeaders = new Headers({
-      Accept: 'application/json',
+      Accept: config.accept,
       [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
       traceparent: generateW3cTraceparent(),
     });
 
-    if (rest.body && !(rest.body instanceof FormData)) {
+    if (
+      config.jsonContentType &&
+      rest.body &&
+      !(rest.body instanceof FormData)
+    ) {
       reqHeaders.set('Content-Type', 'application/json');
     }
     if (token) {
@@ -585,12 +1125,26 @@ export async function adminFetch<T>(
       Object.entries(customHeaders).forEach(([k, v]) => reqHeaders.set(k, v));
     }
 
-    return fetch(url, {
+    const reqInit: RequestInit = {
       ...rest,
       credentials: 'include',
       headers: reqHeaders,
       signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
-    });
+    };
+    try {
+      return await fetch(url, reqInit);
+    } catch (err) {
+      if (
+        err instanceof TypeError &&
+        !rest.signal?.aborted &&
+        path.trim().startsWith('/') &&
+        shouldFallbackLocalBffToSameOriginProxy(url)
+      ) {
+        latchSameOriginBffProxyForBrowser();
+        return fetch(path.trim(), reqInit);
+      }
+      throw err;
+    }
   };
 
   try {
@@ -611,39 +1165,7 @@ export async function adminFetch<T>(
         headers: null,
       };
     }
-
-    const { response } = outcome;
-    let json: ApiResponse<T> | null = null;
-    try {
-      json = (await response.json()) as ApiResponse<T>;
-    } catch {
-      json = null;
-    }
-
-    if (!response.ok || (json && !json.success)) {
-      return {
-        ok: false,
-        status: response.status,
-        data: null,
-        error: normalizeUnauthorizedError(
-          json?.error ?? null,
-          response.status,
-          `Yêu cầu thất bại (HTTP ${response.status})`,
-        ),
-        headers: response.headers,
-      };
-    }
-
-    const extracted =
-      json && 'data' in json ? json.data : ((json as unknown as T) ?? null);
-
-    return {
-      ok: true,
-      status: response.status,
-      data: extracted,
-      error: null,
-      headers: response.headers,
-    };
+    return await config.decode(outcome.response);
   } catch (err) {
     return {
       ok: false,
@@ -659,6 +1181,47 @@ export async function adminFetch<T>(
       headers: null,
     };
   }
+}
+
+export async function adminFetch<T>(
+  path: string,
+  options: AdminFetchOptions = {},
+): Promise<ApiFetchResult<T>> {
+  return adminFetchCore<T>(path, options, {
+    accept: 'application/json',
+    defaultTimeoutMs: 12000,
+    jsonContentType: true,
+    decode: async (response) => {
+      let json: ApiResponse<T> | null = null;
+      try {
+        json = (await response.json()) as ApiResponse<T>;
+      } catch {
+        json = null;
+      }
+      if (!response.ok || (json && !json.success)) {
+        return {
+          ok: false,
+          status: response.status,
+          data: null,
+          error: normalizeUnauthorizedError(
+            json?.error ?? null,
+            response.status,
+            `Yêu cầu thất bại (HTTP ${response.status})`,
+          ),
+          headers: response.headers,
+        };
+      }
+      const extracted =
+        json && 'data' in json ? json.data : ((json as unknown as T) ?? null);
+      return {
+        ok: true,
+        status: response.status,
+        data: extracted,
+        error: null,
+        headers: response.headers,
+      };
+    },
+  });
 }
 
 export interface PaginationMeta {
@@ -751,10 +1314,52 @@ export function extractPaginatedList<T>(
   };
 }
 
-function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+function startsWithCsvFormulaTrigger(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    const code = value.charCodeAt(i);
+    if (code === 0x09 || code === 0x0d) return true;
+    if (code <= 0x20 || /\s/.test(ch)) continue;
+    return '=+-@'.includes(ch);
+  }
+  return false;
+}
+
+export function isSafeExternalHttpUrl(
+  rawUrl: string | null | undefined,
+): rawUrl is string {
+  if (typeof rawUrl !== 'string' || hasControlChars(rawUrl)) {
+    return false;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) {
+    return (
+      !trimmed.startsWith('//') &&
+      !trimmed.startsWith('/\\') &&
+      !trimmed.includes('\\') &&
+      !/%5c/i.test(trimmed)
+    );
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
   let str = String(value);
-  if (typeof value === 'string' && /^[=@+\t\r]/.test(str)) {
+  if (typeof value !== 'boolean' && startsWithCsvFormulaTrigger(str)) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {
@@ -778,216 +1383,78 @@ export async function adminFetchText(
   path: string,
   options: AdminFetchOptions = {},
 ): Promise<ApiFetchResult<string>> {
-  const {
-    headers: customHeaders,
-    skipAuthRefresh = false,
-    timeoutMs = 15000,
-    ...rest
-  } = options;
-
-  const url = path.startsWith('http')
-    ? path
-    : `${getBffBaseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
-
-  const execute = async (overrideToken?: string): Promise<Response> => {
-    const session = getAdminSession();
-    const token = (overrideToken ?? session?.accessToken)?.trim();
-    const csrfToken = getEffectiveCsrfToken();
-
-    const reqHeaders = new Headers({
-      Accept: 'image/svg+xml, text/plain, */*',
-      [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
-      traceparent: generateW3cTraceparent(),
-    });
-    if (token) {
-      reqHeaders.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
-    }
-    if (csrfToken) {
-      reqHeaders.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
-    }
-    if (customHeaders) {
-      Object.entries(customHeaders).forEach(([k, v]) => reqHeaders.set(k, v));
-    }
-
-    return fetch(url, {
-      ...rest,
-      credentials: 'include',
-      headers: reqHeaders,
-      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
-    });
-  };
-
-  try {
-    const outcome = await executeWithAuthRecovery(path, {
-      customHeaders,
-      skipAuthRefresh,
-      execute,
-    });
-    if (outcome.sessionExpired) {
-      return {
-        ok: false,
-        status: 401,
-        data: null,
-        error: {
-          code: 'UNAUTHORIZED',
-          message: SESSION_EXPIRED_MESSAGE_VI,
-        },
-        headers: null,
-      };
-    }
-
-    const { response } = outcome;
-    const text = await response.text();
-    if (!response.ok) {
-      let parsedErr: ApiError | null = null;
-      try {
-        const json = JSON.parse(text) as ApiResponse<unknown>;
-        parsedErr = json?.error ?? null;
-      } catch {
-        parsedErr = null;
+  return adminFetchCore<string>(path, options, {
+    accept: 'image/svg+xml, text/plain, */*',
+    defaultTimeoutMs: 15000,
+    decode: async (response) => {
+      const text = await response.text();
+      if (!response.ok) {
+        let parsedErr: ApiError | null = null;
+        try {
+          parsedErr = (JSON.parse(text) as ApiResponse<unknown>)?.error ?? null;
+        } catch {
+          parsedErr = null;
+        }
+        return {
+          ok: false,
+          status: response.status,
+          data: null,
+          error: normalizeUnauthorizedError(
+            parsedErr,
+            response.status,
+            `Yêu cầu thất bại (HTTP ${response.status})`,
+          ),
+          headers: response.headers,
+        };
       }
       return {
-        ok: false,
+        ok: true,
         status: response.status,
-        data: null,
-        error: normalizeUnauthorizedError(
-          parsedErr,
-          response.status,
-          `Yêu cầu thất bại (HTTP ${response.status})`,
-        ),
+        data: text,
+        error: null,
         headers: response.headers,
       };
-    }
-    return {
-      ok: true,
-      status: response.status,
-      data: text,
-      error: null,
-      headers: response.headers,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      data: null,
-      error: {
-        code: 'DEPENDENCY_UNAVAILABLE',
-        message:
-          err instanceof Error
-            ? `Không thể kết nối BFF: ${err.message}`
-            : 'Không thể kết nối BFF.',
-      },
-      headers: null,
-    };
-  }
+    },
+  });
 }
 
 export async function adminFetchBlob(
   path: string,
   options: AdminFetchOptions = {},
 ): Promise<ApiFetchResult<Blob>> {
-  const {
-    headers: customHeaders,
-    skipAuthRefresh = false,
-    timeoutMs = 20000,
-    ...rest
-  } = options;
-
-  const url = path.startsWith('http')
-    ? path
-    : `${getBffBaseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
-
-  const execute = async (overrideToken?: string): Promise<Response> => {
-    const session = getAdminSession();
-    const token = (overrideToken ?? session?.accessToken)?.trim();
-    const csrfToken = getEffectiveCsrfToken();
-
-    const reqHeaders = new Headers({
-      Accept: 'application/pdf, application/octet-stream, */*',
-      [HTTP_HEADERS.CORRELATION_ID]: generateCorrelationId(),
-      traceparent: generateW3cTraceparent(),
-    });
-    if (token) {
-      reqHeaders.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
-    }
-    if (csrfToken) {
-      reqHeaders.set(HTTP_HEADERS.CSRF_TOKEN, csrfToken);
-    }
-    if (customHeaders) {
-      Object.entries(customHeaders).forEach(([k, v]) => reqHeaders.set(k, v));
-    }
-
-    return fetch(url, {
-      ...rest,
-      credentials: 'include',
-      headers: reqHeaders,
-      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
-    });
-  };
-
-  try {
-    const outcome = await executeWithAuthRecovery(path, {
-      customHeaders,
-      skipAuthRefresh,
-      execute,
-    });
-    if (outcome.sessionExpired) {
-      return {
-        ok: false,
-        status: 401,
-        data: null,
-        error: {
-          code: 'UNAUTHORIZED',
-          message: SESSION_EXPIRED_MESSAGE_VI,
-        },
-        headers: null,
-      };
-    }
-
-    const { response } = outcome;
-    if (!response.ok) {
-      let parsedErr: ApiError | null = null;
-      try {
-        const json = (await response.json()) as ApiResponse<unknown>;
-        parsedErr = json?.error ?? null;
-      } catch {
-        parsedErr = null;
+  return adminFetchCore<Blob>(path, options, {
+    accept: 'application/pdf, application/octet-stream, */*',
+    defaultTimeoutMs: 20000,
+    decode: async (response) => {
+      if (!response.ok) {
+        let parsedErr: ApiError | null = null;
+        try {
+          parsedErr =
+            ((await response.json()) as ApiResponse<unknown>)?.error ?? null;
+        } catch {
+          parsedErr = null;
+        }
+        return {
+          ok: false,
+          status: response.status,
+          data: null,
+          error: normalizeUnauthorizedError(
+            parsedErr,
+            response.status,
+            `Tải tệp thất bại (HTTP ${response.status})`,
+          ),
+          headers: response.headers,
+        };
       }
       return {
-        ok: false,
+        ok: true,
         status: response.status,
-        data: null,
-        error: normalizeUnauthorizedError(
-          parsedErr,
-          response.status,
-          `Tải tệp thất bại (HTTP ${response.status})`,
-        ),
+        data: await response.blob(),
+        error: null,
         headers: response.headers,
       };
-    }
-    const blob = await response.blob();
-    return {
-      ok: true,
-      status: response.status,
-      data: blob,
-      error: null,
-      headers: response.headers,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      data: null,
-      error: {
-        code: 'DEPENDENCY_UNAVAILABLE',
-        message:
-          err instanceof Error
-            ? `Không thể kết nối BFF: ${err.message}`
-            : 'Không thể kết nối BFF.',
-      },
-      headers: null,
-    };
-  }
+    },
+  });
 }
 
 export function downloadUtf8BomCsv(

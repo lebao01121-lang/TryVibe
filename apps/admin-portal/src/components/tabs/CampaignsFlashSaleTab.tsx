@@ -9,12 +9,12 @@ import {
   PromoBannerPlacement,
   Role,
   formatRoleLabelVi,
-  hasPermission,
   type FlashSaleEventDto,
   type FlashSaleItemDto,
   type MarketingCampaignDto,
   type ProductSpuDto,
   type PromoBannerDto,
+  type CatalogSkuDirectoryItemDto,
 } from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
@@ -22,15 +22,32 @@ import {
 } from '@atelier/motion-kit';
 import {
   adminFetch,
+  buildStorefrontLiveUrl,
   extractList,
   getAdminSession,
+  hasAdminPermission,
+  normalizeAdminMediaUrl,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import {
+  formatDateTimeVi as formatDateTimeViBase,
+  formatVnd as FORMAT_VND,
+  slugifyVi,
+  toIsoOrNull,
+  toLocalDtInput as toLocalDateTimeInput,
+} from '@/lib/admin-format';
+import { AdminModalShell } from '@/components/AdminModalShell';
 import { usePagination } from '@/hooks/usePagination';
 import { PaginationBar } from '@/components/PaginationBar';
 import type { AdminTabKey } from '@/lib/admin-navigation';
 import { emitPortalToast } from '../PortalToastBanner';
 import { CampaignMasterWorkspacePanel } from './campaigns/CampaignMasterWorkspacePanel';
+import { SkuVisualCell } from './procurement/SkuVisualCell';
+import {
+  buildCatalogSkuLookupMap,
+  fetchAdminCatalogSkuDirectory,
+  type HumanSkuDisplayMeta,
+} from './procurement/procurement-utils';
 
 export interface CampaignsFlashSaleNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -54,6 +71,7 @@ interface SkuOption {
   skuId: string;
   skuCode: string;
   productId: string;
+  productSlug: string;
   productName: string;
   colorName: string;
   sizeCode: string;
@@ -84,6 +102,7 @@ interface CampaignFormState {
 
 interface FlashSaleDraftItem {
   productId: string;
+  productSlug?: string;
   skuId: string;
   skuCode: string;
   originalPriceVnd: string;
@@ -99,10 +118,53 @@ interface FlashSaleFormState {
   name: string;
   description: string;
   bannerUrl: string;
+  minMarginGuardPct: string;
   status: FlashSaleStatus;
+  notifyEmailOnActive: boolean;
   startsAt: string;
   endsAt: string;
   items: FlashSaleDraftItem[];
+}
+
+interface MarketingEmailBroadcastResult {
+  totalTargeted: number;
+  sentCount: number;
+  suppressedCount: number;
+  scheduledQuietCount: number;
+}
+
+function extractSavedEntityId(raw: unknown, fallbackId: string | null): string {
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.id === 'string' && rec.id.trim()) return rec.id.trim();
+    const inner =
+      rec.data && typeof rec.data === 'object'
+        ? (rec.data as Record<string, unknown>)
+        : null;
+    if (typeof inner?.id === 'string' && inner.id.trim()) {
+      return inner.id.trim();
+    }
+  }
+  return fallbackId?.trim() || '';
+}
+
+function parseMarketingBroadcastResult(
+  raw: unknown,
+): MarketingEmailBroadcastResult {
+  const top = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  const rec =
+    top?.data && typeof top.data === 'object'
+      ? (top.data as Record<string, unknown>)
+      : top;
+  return {
+    totalTargeted: Math.max(0, Math.round(Number(rec?.totalTargeted ?? 0) || 0)),
+    sentCount: Math.max(0, Math.round(Number(rec?.sentCount ?? 0) || 0)),
+    suppressedCount: Math.max(0, Math.round(Number(rec?.suppressedCount ?? 0) || 0)),
+    scheduledQuietCount: Math.max(
+      0,
+      Math.round(Number(rec?.scheduledQuietCount ?? 0) || 0),
+    ),
+  };
 }
 
 interface BannerFormState {
@@ -124,74 +186,36 @@ interface BannerFormState {
   endsAt: string;
 }
 
-const FORMAT_VND = (amount: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
-
-function slugifyVi(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/gi, 'd')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-function toLocalDateTimeInput(iso: string | null | undefined): string {
-  if (!iso) return '';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-}
-
-function toIsoOrNull(localDt: string): string | null {
-  const trimmed = localDt.trim();
-  if (!trimmed) return null;
-  const dt = new Date(trimmed);
-  return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
-}
-
-function formatDateTimeVi(iso: string | null | undefined): string {
-  if (!iso) return 'Không giới hạn';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16);
-  return new Intl.DateTimeFormat('vi-VN', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(dt);
-}
+const formatDateTimeVi = (iso: string | null | undefined): string =>
+  formatDateTimeViBase(iso, { emptyFallback: 'Không giới hạn' });
 
 const CAMPAIGN_TYPE_LABEL: Record<CampaignType, string> = {
-  [CampaignType.SEASONAL_DROP]: 'Mở bán Theo Mùa (Seasonal Drop)',
-  [CampaignType.FLASH_SALE]: 'Flash Sale Giờ Vàng',
-  [CampaignType.CLEARANCE]: 'Xả kho Cuối Mùa (Clearance)',
-  [CampaignType.KOL_COLLAB]: 'Hợp tác KOL / Lookbook',
-  [CampaignType.VIP_PRIVATE]: 'Ưu đãi Riêng VIP',
+  [CampaignType.SEASONAL_DROP]: 'Mở bán theo mùa',
+  [CampaignType.FLASH_SALE]: 'Khuyến mãi giờ vàng',
+  [CampaignType.CLEARANCE]: 'Xả kho cuối mùa',
+  [CampaignType.KOL_COLLAB]: 'Hợp tác KOL & Bộ phối',
+  [CampaignType.VIP_PRIVATE]: 'Ưu đãi riêng khách VIP',
 };
 
 const CAMPAIGN_STATUS_LABEL: Record<CampaignStatus, string> = {
   [CampaignStatus.DRAFT]: 'Bản nháp',
   [CampaignStatus.SCHEDULED]: 'Đã lên lịch',
-  [CampaignStatus.ACTIVE]: 'Đang diễn ra',
+  [CampaignStatus.ACTIVE]: 'Đang chạy',
   [CampaignStatus.PAUSED]: 'Tạm dừng',
   [CampaignStatus.ENDED]: 'Đã kết thúc',
 };
 
 const FLASH_STATUS_LABEL: Record<FlashSaleStatus, string> = {
-  [FlashSaleStatus.SCHEDULED]: 'Sắp diễn ra',
-  [FlashSaleStatus.ACTIVE]: 'Đang mở bán (LIVE)',
+  [FlashSaleStatus.SCHEDULED]: 'Đã lên lịch',
+  [FlashSaleStatus.ACTIVE]: 'Đang chạy',
   [FlashSaleStatus.ENDED]: 'Đã kết thúc',
   [FlashSaleStatus.CANCELLED]: 'Đã hủy',
 };
 
 const BANNER_PLACEMENT_LABEL: Record<PromoBannerPlacement, string> = {
-  [PromoBannerPlacement.TOPBAR_ANNOUNCEMENT]: 'Thanh Thông báo Đỉnh trang (Topbar)',
-  [PromoBannerPlacement.HERO_POPUP]: 'Popup Mở bán (Hero Popup)',
-  [PromoBannerPlacement.COLLECTION_RIBBON]: 'Dải ruy-băng Bộ sưu tập (Ribbon)',
+  [PromoBannerPlacement.TOPBAR_ANNOUNCEMENT]: 'Thanh thông báo đầu trang',
+  [PromoBannerPlacement.HERO_POPUP]: 'Hộp thoại nổi trang chủ',
+  [PromoBannerPlacement.COLLECTION_RIBBON]: 'Dải nhãn bộ sưu tập',
 };
 
 const EMPTY_CAMPAIGN_FORM: CampaignFormState = {
@@ -205,7 +229,7 @@ const EMPTY_CAMPAIGN_FORM: CampaignFormState = {
   status: CampaignStatus.SCHEDULED,
   heroBannerUrl: '',
   mobileBannerUrl: '',
-  themeColorHex: '#B08A4A',
+  themeColorHex: '#111111',
   targetCategorySlugsText: '',
   targetProductIds: [],
   budgetVnd: '',
@@ -223,7 +247,9 @@ const EMPTY_FLASH_FORM: FlashSaleFormState = {
   name: '',
   description: '',
   bannerUrl: '',
+  minMarginGuardPct: '15',
   status: FlashSaleStatus.SCHEDULED,
+  notifyEmailOnActive: false,
   startsAt: '',
   endsAt: '',
   items: [],
@@ -238,8 +264,8 @@ const EMPTY_BANNER_FORM: BannerFormState = {
   ctaLabel: 'Khám phá ngay',
   ctaUrl: '/khuyen-mai',
   badgeText: 'MỚI',
-  bgColorHex: '#1C1410',
-  textColorHex: '#EBCF8F',
+  bgColorHex: '#111111',
+  textColorHex: '#FFFFFF',
   imageUrl: '',
   priority: '10',
   isActive: true,
@@ -264,7 +290,7 @@ export function CampaignsFlashSaleTab({
   const canManage = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE),
+      hasAdminPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE),
     [roles],
   );
   const isSuperAdmin = useMemo(() => roles.includes(Role.SUPER_ADMIN), [roles]);
@@ -304,6 +330,11 @@ export function CampaignsFlashSaleTab({
   const [flashSaving, setFlashSaving] = useState(false);
   const [skuPickerSearch, setSkuPickerSearch] = useState('');
   const [selectedSkuToAdd, setSelectedSkuToAdd] = useState('');
+  const [flashStatusFilter, setFlashStatusFilter] = useState<
+    'ALL' | FlashSaleStatus
+  >('ALL');
+  const [directorySkus, setDirectorySkus] = useState<SkuOption[]>([]);
+  const [catalogSkus, setCatalogSkus] = useState<CatalogSkuDirectoryItemDto[]>([]);
 
   // Banner Modal
   const [bannerModalOpen, setBannerModalOpen] = useState(false);
@@ -312,15 +343,37 @@ export function CampaignsFlashSaleTab({
   const [confirmDeleteBannerId, setConfirmDeleteBannerId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  // Flash Sale Email Broadcast Confirmation Modal
+  const [flashEmailTarget, setFlashEmailTarget] = useState<FlashSaleEventDto | null>(null);
+  const [flashEmailPreviewCount, setFlashEmailPreviewCount] = useState<number | null>(null);
+  const [flashEmailPreviewLoading, setFlashEmailPreviewLoading] = useState(false);
+  const [flashEmailSending, setFlashEmailSending] = useState(false);
+  const [flashEmailError, setFlashEmailError] = useState<string | null>(null);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
-    const [campRes, flashRes, bannerRes, prodRes] = await Promise.all([
+    const [campRes, flashRes, bannerRes, prodRes, catalogSkuRows] = await Promise.all([
       adminFetch<unknown>('/api/v1/admin/campaigns'),
       adminFetch<unknown>('/api/v1/admin/flash-sales'),
       adminFetch<unknown>('/api/v1/admin/promo-banners'),
-      adminFetch<unknown>('/api/v1/admin/products?limit=100'),
+      adminFetch<unknown>('/api/v1/admin/products?limit=200&pageSize=200'),
+      fetchAdminCatalogSkuDirectory(),
     ]);
+
+    setCatalogSkus(catalogSkuRows);
+    setDirectorySkus(
+      catalogSkuRows.map((r) => ({
+        skuId: r.skuId,
+        skuCode: r.skuCode,
+        productId: r.productId,
+        productSlug: '',
+        productName: r.productName,
+        colorName: r.colorName,
+        sizeCode: r.sizeCode,
+        priceVnd: r.retailPriceVnd || 0,
+      })),
+    );
 
     const errors: string[] = [];
     if (campRes.ok) {
@@ -369,16 +422,20 @@ export function CampaignsFlashSaleTab({
   }, [loadAll]);
 
   const skuOptions = useMemo<SkuOption[]>(() => {
-    const out: SkuOption[] = [];
+    const byId = new Map<string, SkuOption>();
+    for (const d of directorySkus) {
+      byId.set(d.skuId, d);
+    }
     for (const prod of products) {
       const variants = Array.isArray(prod.variants) ? prod.variants : [];
       for (const v of variants) {
         const skus = Array.isArray(v.skus) ? v.skus : [];
         for (const sku of skus) {
-          out.push({
+          byId.set(sku.id, {
             skuId: sku.id,
             skuCode: sku.skuCode,
             productId: prod.id,
+            productSlug: prod.slug,
             productName: prod.name,
             colorName: v.colorName,
             sizeCode: sku.sizeCode,
@@ -387,14 +444,59 @@ export function CampaignsFlashSaleTab({
         }
       }
     }
-    return out;
-  }, [products]);
+    return Array.from(byId.values());
+  }, [directorySkus, products]);
 
   const skuById = useMemo(() => {
     const map = new Map<string, SkuOption>();
     skuOptions.forEach((opt) => map.set(opt.skuId, opt));
     return map;
   }, [skuOptions]);
+
+  const skuLookupMap = useMemo(
+    () => buildCatalogSkuLookupMap(catalogSkus),
+    [catalogSkus],
+  );
+
+  const spuThumbById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of catalogSkus) {
+      if (row.productId && row.thumbnailUrl && !map.has(row.productId)) {
+        map.set(row.productId, row.thumbnailUrl);
+      }
+    }
+    for (const prod of products) {
+      if (map.has(prod.id)) continue;
+      const rawProd = prod as unknown as Record<string, unknown>;
+      const direct = normalizeAdminMediaUrl(
+        typeof rawProd.thumbnailUrl === 'string'
+          ? rawProd.thumbnailUrl
+          : typeof rawProd.coverImageUrl === 'string'
+            ? rawProd.coverImageUrl
+            : null,
+      );
+      if (direct) {
+        map.set(prod.id, direct);
+        continue;
+      }
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      for (const v of variants) {
+        const rawV = v as unknown as Record<string, unknown>;
+        const vUrl = normalizeAdminMediaUrl(
+          typeof rawV.frontImageUrl === 'string'
+            ? rawV.frontImageUrl
+            : typeof rawV.thumbnailUrl === 'string'
+              ? rawV.thumbnailUrl
+              : null,
+        );
+        if (vUrl) {
+          map.set(prod.id, vUrl);
+          break;
+        }
+      }
+    }
+    return map;
+  }, [catalogSkus, products]);
 
   const filteredSkuOptions = useMemo(() => {
     const q = skuPickerSearch.trim().toLowerCase();
@@ -429,9 +531,17 @@ export function CampaignsFlashSaleTab({
     defaultPageSize: 10,
     resetDeps: [campaignStatusFilter, campaignTypeFilter, campaignSearch, section],
   });
-  const flashSalesPag = usePagination(flashSales, {
+  const filteredFlashSales = useMemo(
+    () =>
+      flashStatusFilter === 'ALL'
+        ? flashSales
+        : flashSales.filter((f) => f.status === flashStatusFilter),
+    [flashSales, flashStatusFilter],
+  );
+
+  const flashSalesPag = usePagination(filteredFlashSales, {
     defaultPageSize: 10,
-    resetDeps: [section],
+    resetDeps: [section, flashStatusFilter],
   });
   const bannersPag = usePagination(banners, {
     defaultPageSize: 10,
@@ -486,7 +596,7 @@ export function CampaignsFlashSaleTab({
       status: c.status,
       heroBannerUrl: c.heroBannerUrl ?? '',
       mobileBannerUrl: c.mobileBannerUrl ?? '',
-      themeColorHex: c.themeColorHex ?? '#B08A4A',
+      themeColorHex: c.themeColorHex ?? '#111111',
       targetCategorySlugsText: (c.targetCategorySlugs ?? []).join(', '),
       targetProductIds: [...(c.targetProductIds ?? [])],
       budgetVnd: typeof c.budgetVnd === 'number' ? String(c.budgetVnd) : '',
@@ -508,7 +618,7 @@ export function CampaignsFlashSaleTab({
       notify({
         kind: 'error',
         title: 'THIẾU THÔNG TIN',
-        message: 'Vui lòng nhập Tên chiến dịch và Đường dẫn slug.',
+        message: 'Vui lòng nhập Tên chiến dịch và Đường dẫn trang đích.',
       });
       return;
     }
@@ -539,7 +649,7 @@ export function CampaignsFlashSaleTab({
       status: campaignForm.status,
       heroBannerUrl: campaignForm.heroBannerUrl.trim() || null,
       mobileBannerUrl: campaignForm.mobileBannerUrl.trim() || null,
-      themeColorHex: campaignForm.themeColorHex.trim() || '#B08A4A',
+      themeColorHex: campaignForm.themeColorHex.trim() || '#111111',
       targetCategorySlugs: categorySlugs,
       targetProductIds: campaignForm.targetProductIds,
       startsAt: startsIso,
@@ -570,8 +680,8 @@ export function CampaignsFlashSaleTab({
       setCampaignModalOpen(false);
       notify({
         kind: 'success',
-        title: isEdit ? 'CẬP NHẬT CHIẾN DỊCH' : 'TẠO CHIẾN DỊCH MỚI',
-        message: `Đã lưu chiến dịch "${campaignForm.name}" (/khuyen-mai/${slug}).`,
+        title: isEdit ? 'ĐÃ CẬP NHẬT CHIẾN DỊCH' : 'ĐÃ TẠO CHIẾN DỊCH MỚI',
+        message: `Đã lưu chiến dịch "${campaignForm.name}" (/khuyen-mai/${slug}) · Đồng bộ tức thời (< 1s) sang trang bán hàng.`,
       });
       await loadAll();
       onRefreshOverview?.();
@@ -628,6 +738,7 @@ export function CampaignsFlashSaleTab({
   };
 
   const openEditFlashSale = (fs: FlashSaleEventDto) => {
+    const rawFs = fs as unknown as Record<string, unknown>;
     setFlashForm({
       id: fs.id,
       campaignId: fs.campaignId ?? '',
@@ -635,11 +746,17 @@ export function CampaignsFlashSaleTab({
       name: fs.name,
       description: fs.description ?? '',
       bannerUrl: fs.bannerUrl ?? '',
+      minMarginGuardPct:
+        typeof rawFs.minMarginGuardPct === 'number'
+          ? String(rawFs.minMarginGuardPct)
+          : '15',
       status: fs.status,
+      notifyEmailOnActive: fs.status === FlashSaleStatus.ACTIVE,
       startsAt: toLocalDateTimeInput(fs.startsAt),
       endsAt: toLocalDateTimeInput(fs.endsAt),
       items: (fs.items ?? []).map((it) => ({
         productId: it.productId,
+        productSlug: skuById.get(it.skuId)?.productSlug,
         skuId: it.skuId,
         skuCode: it.skuCode ?? skuById.get(it.skuId)?.skuCode ?? it.skuId.slice(0, 12),
         originalPriceVnd: String(it.originalPriceVnd ?? 0),
@@ -671,6 +788,7 @@ export function CampaignsFlashSaleTab({
         ...prev.items,
         {
           productId: opt.productId,
+          productSlug: opt.productSlug,
           skuId: opt.skuId,
           skuCode: opt.skuCode,
           originalPriceVnd: String(opt.priceVnd),
@@ -713,17 +831,45 @@ export function CampaignsFlashSaleTab({
       return;
     }
 
+    const invalidPriceItem = flashForm.items.find((it) => {
+      const orig = Math.round(Number(it.originalPriceVnd || 0));
+      const flash = Math.round(Number(it.flashPriceVnd || 0));
+      return flash <= 0 || orig <= 0 || flash >= orig;
+    });
+    if (invalidPriceItem) {
+      const orig = Math.round(Number(invalidPriceItem.originalPriceVnd || 0));
+      const flash = Math.round(Number(invalidPriceItem.flashPriceVnd || 0));
+      notify({
+        kind: 'error',
+        title: 'GIÁ FLASH SALE KHÔNG HỢP LỆ',
+        message: `Giá Flash của SKU ${invalidPriceItem.skuCode} (${FORMAT_VND(flash)}) phải lớn hơn 0₫ và thấp hơn Giá gốc (${FORMAT_VND(orig)}).`,
+      });
+      return;
+    }
+
+    const parsedMarginGuard = flashForm.minMarginGuardPct.trim()
+      ? Math.min(95, Math.max(0, Number(flashForm.minMarginGuardPct)))
+      : undefined;
+
     const payload = {
       campaignId: flashForm.campaignId || null,
       code: flashForm.code.trim().toUpperCase() || undefined,
       name: flashForm.name.trim(),
       description: flashForm.description.trim() || null,
       bannerUrl: flashForm.bannerUrl.trim() || null,
+      ...(parsedMarginGuard !== undefined && Number.isFinite(parsedMarginGuard)
+        ? { minMarginGuardPct: parsedMarginGuard }
+        : {}),
       status: flashForm.status,
       startsAt: startsIso,
       endsAt: endsIso,
       items: flashForm.items.map((it, idx) => ({
         productId: it.productId,
+        productSlug:
+          it.productSlug ||
+          skuById.get(it.skuId)?.productSlug ||
+          products.find((p) => p.id === it.productId)?.slug ||
+          undefined,
         skuId: it.skuId,
         skuCode: it.skuCode || undefined,
         originalPriceVnd: Math.max(0, Math.round(Number(it.originalPriceVnd || 0))),
@@ -736,7 +882,9 @@ export function CampaignsFlashSaleTab({
 
     setFlashSaving(true);
     const isEdit = Boolean(flashForm.id);
-    const res = await adminFetch<unknown>(
+    const shouldNotifyEmail =
+      flashForm.status === FlashSaleStatus.ACTIVE && flashForm.notifyEmailOnActive;
+    const res = await adminFetch<Record<string, unknown>>(
       isEdit
         ? `/api/v1/admin/flash-sales/${encodeURIComponent(flashForm.id!)}`
         : '/api/v1/admin/flash-sales',
@@ -745,22 +893,148 @@ export function CampaignsFlashSaleTab({
         body: JSON.stringify(payload),
       },
     );
-    setFlashSaving(false);
 
     if (res.ok) {
-      setFlashModalOpen(false);
+      const savedId = extractSavedEntityId(res.data, flashForm.id);
+      if (shouldNotifyEmail && savedId) {
+        const mailRes = await adminFetch<Record<string, unknown>>(
+          `/bff/v1/admin/flash-sales/${encodeURIComponent(savedId)}/notify-email`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ bypassQuietHours: true }),
+            timeoutMs: 90_000,
+          },
+        );
+        setFlashSaving(false);
+        setFlashModalOpen(false);
+        if (mailRes.ok) {
+          const stats = parseMarketingBroadcastResult(mailRes.data);
+          notify({
+            kind: 'success',
+            title: 'ĐÃ LƯU & GỬI EMAIL FLASH SALE',
+            message: `Đã gửi email thông báo Flash Sale tới ${stats.sentCount} khách hàng`,
+          });
+        } else {
+          notify({
+            kind: 'error',
+            title: 'ĐÃ LƯU NHƯNG CHƯA GỬI ĐƯỢC EMAIL',
+            message:
+              mailRes.error?.message ||
+              'Sự kiện Flash Sale đã lưu nhưng chưa thể gửi email thông báo lúc này.',
+          });
+        }
+      } else {
+        setFlashSaving(false);
+        setFlashModalOpen(false);
+        notify({
+          kind: 'success',
+          title: isEdit ? 'ĐÃ CẬP NHẬT FLASH SALE (< 1S)' : 'ĐÃ TẠO SỰ KIỆN FLASH SALE',
+          message: `Đã lưu Flash Sale "${flashForm.name}" (${flashForm.items.length} SKU) · Đồng bộ tức thời (< 1s) giá & suất sang trang bán hàng.`,
+        });
+      }
+      await loadAll();
+      onRefreshOverview?.();
+    } else {
+      setFlashSaving(false);
+      notify({
+        kind: 'error',
+        title: 'LƯU FLASH SALE THẤT BẠI',
+        message: res.error?.message || 'Không thể lưu sự kiện Flash Sale.',
+      });
+    }
+  };
+
+  const openFlashEmailModal = async (evt: FlashSaleEventDto) => {
+    if (!canManage) return;
+    setFlashEmailTarget(evt);
+    setFlashEmailPreviewCount(null);
+    setFlashEmailError(null);
+    setFlashEmailPreviewLoading(true);
+    const res = await adminFetch<Record<string, unknown>>(
+      `/bff/v1/admin/flash-sales/${encodeURIComponent(evt.id)}/notify-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          bypassQuietHours: true,
+          dryRunCountOnly: true,
+        }),
+        timeoutMs: 15_000,
+      },
+    );
+    setFlashEmailPreviewLoading(false);
+    if (res.ok) {
+      const stats = parseMarketingBroadcastResult(res.data);
+      setFlashEmailPreviewCount(stats.totalTargeted);
+    } else {
+      setFlashEmailError(
+        res.error?.message ||
+          'Chưa thể kiểm tra số lượng khách hàng đăng ký nhận tin.',
+      );
+    }
+  };
+
+  const handleConfirmSendFlashEmail = async (
+    event: FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    if (!canManage || !flashEmailTarget) return;
+    setFlashEmailSending(true);
+    setFlashEmailError(null);
+    const res = await adminFetch<Record<string, unknown>>(
+      `/bff/v1/admin/flash-sales/${encodeURIComponent(flashEmailTarget.id)}/notify-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          bypassQuietHours: true,
+          dryRunCountOnly: false,
+        }),
+        timeoutMs: 90_000,
+      },
+    );
+    setFlashEmailSending(false);
+    if (res.ok) {
+      const stats = parseMarketingBroadcastResult(res.data);
+      setFlashEmailTarget(null);
       notify({
         kind: 'success',
-        title: isEdit ? 'CẬP NHẬT FLASH SALE' : 'TẠO SỰ KIỆN FLASH SALE',
-        message: `Đã lưu Flash Sale "${flashForm.name}" với ${flashForm.items.length} SKU giới hạn suất.`,
+        title: 'ĐÃ GỬI EMAIL FLASH SALE',
+        message: `Đã gửi email thông báo Flash Sale tới ${stats.sentCount} khách hàng`,
+      });
+    } else {
+      setFlashEmailError(
+        res.error?.message ||
+          'Không thể gửi email thông báo sự kiện Flash Sale.',
+      );
+    }
+  };
+
+  const handleEndFlashSaleNow = async (fs: FlashSaleEventDto) => {
+    if (!canManage) return;
+    setBusyId(`end-fs-${fs.id}`);
+    const res = await adminFetch<unknown>(
+      `/api/v1/admin/flash-sales/${encodeURIComponent(fs.id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: FlashSaleStatus.ENDED,
+          endsAt: new Date().toISOString(),
+        }),
+      },
+    );
+    setBusyId(null);
+    if (res.ok) {
+      notify({
+        kind: 'info',
+        title: 'ĐÃ KẾT THÚC FLASH SALE (< 1S)',
+        message: `Sự kiện "${fs.name}" đã kết thúc ngay · Đồng bộ tức thời (< 1s) khôi phục giá chuẩn trên trang bán hàng.`,
       });
       await loadAll();
       onRefreshOverview?.();
     } else {
       notify({
         kind: 'error',
-        title: 'LƯU FLASH SALE THẤT BẠI',
-        message: res.error?.message || 'Không thể lưu sự kiện Flash Sale.',
+        title: 'KẾT THÚC THẤT BẠI',
+        message: res.error?.message || 'Không thể kết thúc sự kiện Flash Sale.',
       });
     }
   };
@@ -781,8 +1055,8 @@ export function CampaignsFlashSaleTab({
       ctaLabel: b.ctaLabel ?? '',
       ctaUrl: b.ctaUrl ?? '',
       badgeText: b.badgeText ?? '',
-      bgColorHex: b.bgColorHex ?? '#1C1410',
-      textColorHex: b.textColorHex ?? '#EBCF8F',
+      bgColorHex: b.bgColorHex ?? '#111111',
+      textColorHex: b.textColorHex ?? '#FFFFFF',
       imageUrl: b.imageUrl ?? '',
       priority: String(b.priority ?? 0),
       isActive: b.isActive,
@@ -813,8 +1087,8 @@ export function CampaignsFlashSaleTab({
       ctaLabel: bannerForm.ctaLabel.trim() || null,
       ctaUrl: bannerForm.ctaUrl.trim() || null,
       badgeText: bannerForm.badgeText.trim() || null,
-      bgColorHex: bannerForm.bgColorHex.trim() || '#1C1410',
-      textColorHex: bannerForm.textColorHex.trim() || '#EBCF8F',
+      bgColorHex: bannerForm.bgColorHex.trim() || '#111111',
+      textColorHex: bannerForm.textColorHex.trim() || '#FFFFFF',
       imageUrl: bannerForm.imageUrl.trim() || null,
       priority: Math.round(Number(bannerForm.priority || 0)),
       isActive: bannerForm.isActive,
@@ -900,67 +1174,63 @@ export function CampaignsFlashSaleTab({
   };
 
   // Theme tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
+  const cardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls = 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
 
   const statusBadgeCls = (status: string): string => {
     if (status === 'ACTIVE') {
-      return darkMode
-        ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-        : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]';
+      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
     }
     if (status === 'SCHEDULED') {
-      return darkMode
-        ? 'border-sky-400/45 bg-sky-950/55 text-sky-300'
-        : 'border-sky-600/35 bg-sky-50 text-sky-900';
+      return 'border-blue-500/35 bg-blue-500/15 text-blue-700 dark:text-blue-300';
     }
     if (status === 'PAUSED' || status === 'DRAFT') {
-      return darkMode
-        ? 'border-amber-500/40 bg-amber-950/50 text-amber-300'
-        : 'border-[#D9822B]/40 bg-[#FFF6E5] text-[#9A5B13]';
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300';
     }
-    return darkMode
-      ? 'border-[#7A6A5B]/40 bg-[#261E19] text-[#B4A391]'
-      : 'border-[#7A6A5B]/35 bg-[#F4EBDA]/65 text-[#5C4B41]';
+    return 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
   };
 
   return (
-    <div data-testid="campaigns-flash-sale-tab" className="space-y-6">
-      {/* Header & KPI Strip */}
-      <section className={`rounded-3xl border p-6 ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Marketing &amp; Growth Engine · Atomic Flash Sale &amp; Merchandising
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl font-normal tracking-tight">
-              Chiến dịch Mở bán, Flash Sale &amp; Biểu ngữ Storefront
+    <div data-testid="campaigns-flash-sale-tab" className="space-y-4">
+      {/* Compact ~56px Top Header + Sub-tabs + Inline KPIs */}
+      <section className={`rounded-2xl border px-5 py-3 ${cardCls}`}>
+        <div className="flex min-h-[44px] flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-base font-semibold tracking-tight">
+              Chiến dịch Mở bán, Flash Sale &amp; Biểu ngữ
             </h2>
-            <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Điều phối lịch chiến dịch theo mùa, khung giờ Flash Sale khóa suất nguyên tử (chống
-              bán vượt tồn kho 0% oversell) và thanh thông báo đỉnh trang đồng bộ Storefront.
-            </p>
+            <span className="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <AnimatedTelemetryNumber value={kpis.activeCampaigns} />/{kpis.totalCampaigns} chiến dịch chạy
+            </span>
+            <span className="rounded-full border border-rose-500/35 bg-rose-500/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+              <AnimatedTelemetryNumber value={kpis.activeFlash} /> Flash Sale ·{' '}
+              <AnimatedTelemetryNumber value={kpis.totalFlashSold} />/{kpis.totalFlashQuota} suất
+            </span>
+            <span className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 font-mono text-[11px] font-medium text-blue-700 dark:text-blue-300">
+              <AnimatedTelemetryNumber value={kpis.activeBanners} /> biểu ngữ bật
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={buildStorefrontLiveUrl('/bo-suu-tap')}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="admin-view-on-storefront-link"
+              className="whitespace-nowrap rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+            >
+              Xem trên Storefront ↗
+            </a>
             <button
               type="button"
               onClick={() => void loadAll()}
               disabled={loading}
-              className="rounded-full border border-[#B08A4A]/45 px-4 py-2 text-xs transition-colors hover:bg-[#B08A4A]/10 disabled:opacity-50"
+              className="rounded-xl border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs transition-colors hover:bg-[var(--adm-surface-subtle)] disabled:opacity-50"
             >
               {loading ? 'Đang tải...' : 'Làm mới'}
             </button>
@@ -973,17 +1243,13 @@ export function CampaignsFlashSaleTab({
                   else if (section === 'flash-sales') openCreateFlashSale();
                   else openCreateBanner();
                 }}
-                className={`rounded-full px-5 py-2 text-xs font-semibold uppercase tracking-[0.14em] transition-opacity hover:opacity-90 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                className="rounded-xl bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] transition-opacity hover:opacity-90"
               >
                 {section === 'campaigns' || section === 'workspace'
-                  ? '+ Tạo Chiến dịch'
+                  ? '+ Thêm chiến dịch'
                   : section === 'flash-sales'
-                    ? '+ Tạo Flash Sale'
-                    : '+ Tạo Biểu ngữ'}
+                    ? '+ Thêm Flash Sale'
+                    : '+ Thêm biểu ngữ'}
               </button>
             ) : null}
           </div>
@@ -992,106 +1258,50 @@ export function CampaignsFlashSaleTab({
         {errorMsg ? (
           <div
             role="alert"
-            className="mt-4 rounded-2xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-4 py-2.5 text-xs text-[#8B2E2E]"
+            className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/15 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
             {errorMsg}
           </div>
         ) : null}
 
-        <div className="mt-5 grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Chiến dịch đang chạy
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-3xl font-semibold">
-              <AnimatedTelemetryNumber value={kpis.activeCampaigns} />
-              <span className={`ml-1.5 text-sm font-normal ${mutedCls}`}>
-                / {kpis.totalCampaigns}
-              </span>
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Trang đích /khuyen-mai/[slug]
-            </p>
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--adm-border)] pt-2.5">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['campaigns', `1. Chiến dịch mở bán (${campaigns.length})`],
+                ['workspace', '2. Không gian chiến dịch & Hiệu quả thực thu'],
+                ['flash-sales', `3. Flash Sale & Suất SKU (${flashSales.length})`],
+                ['banners', `4. Biểu ngữ thông báo (${banners.length})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                data-testid={`marketing-subtab-${key}`}
+                onClick={() => setSection(key)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  section === key
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Flash Sale LIVE
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-3xl font-semibold text-rose-500">
-              <AnimatedTelemetryNumber value={kpis.activeFlash} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Tổng {flashSales.length} sự kiện Flash Sale
-            </p>
+          <div className="w-44">
+            <LiveStreamProgressBar
+              percent={
+                kpis.totalFlashQuota > 0
+                  ? Math.round((kpis.totalFlashSold / kpis.totalFlashQuota) * 100)
+                  : 0
+              }
+              tone="gold"
+              height="xs"
+              isDark={darkMode}
+              ariaLabel="Tổng tỷ lệ tiêu thụ suất Flash Sale"
+            />
           </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Suất Flash Sale đã bán
-            </p>
-            <p className={`adm-tabular mt-1.5 font-mono text-3xl font-semibold ${goldTextCls}`}>
-              <AnimatedTelemetryNumber value={kpis.totalFlashSold} />
-              <span className={`ml-1 text-sm font-normal ${mutedCls}`}>
-                / {kpis.totalFlashQuota}
-              </span>
-            </p>
-            <div className="mt-2">
-              <LiveStreamProgressBar
-                percent={
-                  kpis.totalFlashQuota > 0
-                    ? Math.round((kpis.totalFlashSold / kpis.totalFlashQuota) * 100)
-                    : 0
-                }
-                tone="gold"
-                height="xs"
-                isDark={darkMode}
-                ariaLabel="Tổng tỷ lệ tiêu thụ suất Flash Sale"
-              />
-            </div>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Biểu ngữ đang bật
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-3xl font-semibold text-emerald-500">
-              <AnimatedTelemetryNumber value={kpis.activeBanners} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Topbar · Hero Popup · Ribbon
-            </p>
-          </div>
-        </div>
-
-        {/* Sub-tab Switcher */}
-        <div className="mt-5 flex flex-wrap gap-2">
-          {(
-            [
-              ['campaigns', `1. Chiến dịch Mở bán (${campaigns.length})`],
-              ['workspace', '2. Master Workspace · Hero Stage & True Net ROAS'],
-              ['flash-sales', `3. Flash Sale & Suất SKU (${flashSales.length})`],
-              ['banners', `4. Biểu ngữ & Topbar (${banners.length})`],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              data-testid={`marketing-subtab-${key}`}
-              onClick={() => setSection(key)}
-              className={`rounded-full px-4 py-2 text-xs font-medium transition-colors ${
-                section === key
-                  ? darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                  : darkMode
-                    ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                    : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
         </div>
       </section>
 
@@ -1114,7 +1324,7 @@ export function CampaignsFlashSaleTab({
       {/* SECTION 1: MARKETING CAMPAIGNS */}
       {section === 'campaigns' ? (
         <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-6 py-4">
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
@@ -1132,10 +1342,8 @@ export function CampaignsFlashSaleTab({
                   onClick={() => setCampaignStatusFilter(st)}
                   className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                     campaignStatusFilter === st
-                      ? darkMode
-                        ? 'bg-[#EBCF8F] text-[#1C1410]'
-                        : 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'border border-[#B08A4A]/30'
+                      ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                      : 'border border-[var(--adm-border)]'
                   }`}
                 >
                   {lbl}
@@ -1161,7 +1369,7 @@ export function CampaignsFlashSaleTab({
                 type="search"
                 value={campaignSearch}
                 onChange={(e) => setCampaignSearch(e.target.value)}
-                placeholder="Tìm mã, tên, slug..."
+                placeholder="Tìm mã, tên, đường dẫn..."
                 className={`w-52 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
               />
             </div>
@@ -1178,33 +1386,50 @@ export function CampaignsFlashSaleTab({
           ) : (
             <>
             <div className="grid gap-4 p-6 md:grid-cols-2">
-              {campaignsPag.paginatedItems.map((camp) => (
+              {campaignsPag.paginatedItems.map((camp) => {
+                const campBannerThumb =
+                  normalizeAdminMediaUrl(camp.heroBannerUrl) ||
+                  (camp.targetProductIds ?? [])
+                    .map((pid) => spuThumbById.get(pid))
+                    .find((u): u is string => Boolean(u)) ||
+                  null;
+                return (
                 <article
                   key={camp.id}
                   className={`flex flex-col justify-between gap-3 rounded-2xl border p-5 ${subCardCls}`}
                 >
                   <div>
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10.5px] font-bold text-[#EBCF8F]">
-                            {camp.code}
-                          </span>
-                          <span
-                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${statusBadgeCls(camp.status)}`}
-                          >
-                            {CAMPAIGN_STATUS_LABEL[camp.status] ?? camp.status}
-                          </span>
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        {campBannerThumb ? (
+                          <img
+                            src={campBannerThumb}
+                            alt={camp.name}
+                            loading="lazy"
+                            className="h-14 w-12 shrink-0 rounded-xl border border-[var(--adm-border)] object-cover"
+                          />
+                        ) : null}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[10.5px] font-bold text-[var(--adm-surface)]">
+                              {camp.code}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${statusBadgeCls(camp.status)}`}
+                            >
+                              {CAMPAIGN_STATUS_LABEL[camp.status] ?? camp.status}
+                            </span>
+                          </div>
+                          <h3 className="font-editorial mt-2 text-2xl leading-tight">{camp.name}</h3>
+                          <p className={`mt-0.5 font-mono text-[10.5px] ${goldTextCls}`}>
+                            /khuyen-mai/{camp.slug} · {CAMPAIGN_TYPE_LABEL[camp.type] ?? camp.type}
+                          </p>
                         </div>
-                        <h3 className="font-editorial mt-2 text-2xl leading-tight">{camp.name}</h3>
-                        <p className={`mt-0.5 font-mono text-[10.5px] ${goldTextCls}`}>
-                          /khuyen-mai/{camp.slug} · {CAMPAIGN_TYPE_LABEL[camp.type] ?? camp.type}
-                        </p>
                       </div>
                       {camp.themeColorHex ? (
                         <span
-                          title={`Theme ${camp.themeColorHex}`}
-                          className="h-6 w-6 shrink-0 rounded-full border border-[#B08A4A]/45"
+                          title={`Màu chủ đạo ${camp.themeColorHex}`}
+                          className="h-6 w-6 shrink-0 rounded-full border border-[var(--adm-border-strong)]"
                           style={{ backgroundColor: camp.themeColorHex }}
                         />
                       ) : null}
@@ -1226,14 +1451,14 @@ export function CampaignsFlashSaleTab({
                       {(camp.targetCategorySlugs ?? []).map((cat) => (
                         <span
                           key={cat}
-                          className="rounded-full border border-[#B08A4A]/35 px-2 py-0.5 font-mono text-[10px]"
+                          className="rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 font-mono text-[10px]"
                         >
                           #{cat}
                         </span>
                       ))}
                       {(camp.targetProductIds?.length ?? 0) > 0 ? (
-                        <span className={`rounded-full bg-[#B08A4A]/15 px-2 py-0.5 font-mono text-[10px] ${goldTextCls}`}>
-                          {camp.targetProductIds.length} SPU đích
+                        <span className={`rounded-full bg-[var(--adm-surface-subtle)] px-2 py-0.5 font-mono text-[10px] ${goldTextCls}`}>
+                          {camp.targetProductIds.length} sản phẩm áp dụng
                         </span>
                       ) : null}
                       {isSuperAdmin && typeof camp.budgetVnd === 'number' && camp.budgetVnd > 0 ? (
@@ -1244,8 +1469,24 @@ export function CampaignsFlashSaleTab({
                     </div>
                   </div>
 
-                  {canManage ? (
-                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#B08A4A]/20 pt-3">
+                  <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--adm-border)] pt-3">
+                    {camp.status === CampaignStatus.ACTIVE ? (
+                      <a
+                        href={buildStorefrontLiveUrl(
+                          camp.slug
+                            ? `/khuyen-mai/${encodeURIComponent(camp.slug)}`
+                            : '/bo-suu-tap',
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="admin-view-on-storefront-link"
+                        className="whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      >
+                        Xem trên Storefront ↗
+                      </a>
+                    ) : null}
+                    {canManage ? (
+                      <>
                       <button
                         type="button"
                         data-testid={`open-campaign-workspace-${camp.id}`}
@@ -1253,33 +1494,31 @@ export function CampaignsFlashSaleTab({
                           setSelectedWorkspaceCampaignId(camp.id);
                           setSection('workspace');
                         }}
-                        className="rounded-full border border-[#B08A4A] bg-[#B08A4A]/15 px-3 py-1 text-[11px] font-semibold text-[#8A672C] hover:bg-[#B08A4A]/25 dark:text-[#EBCF8F]"
+                        className="rounded-full border border-[var(--adm-text)] bg-[var(--adm-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--adm-text)]"
                       >
-                        Hero Stage &amp; Workspace ROAS
+                        Không gian chiến dịch
                       </button>
                       <button
                         type="button"
                         disabled={busyId === `camp-${camp.id}`}
                         onClick={() => void handleToggleCampaignStatus(camp)}
-                        className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] disabled:opacity-50"
+                        className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px] disabled:opacity-50"
                       >
                         {camp.status === CampaignStatus.ACTIVE ? 'Tạm dừng' : 'Kích hoạt'}
                       </button>
                       <button
                         type="button"
                         onClick={() => openEditCampaign(camp)}
-                        className={`rounded-full px-3.5 py-1 text-[11px] font-medium ${
-                          darkMode
-                            ? 'bg-[#EBCF8F] text-[#1C1410]'
-                            : 'bg-[#1C1410] text-[#EBCF8F]'
-                        }`}
+                        className="rounded-full bg-[var(--adm-text)] px-3.5 py-1 text-[11px] font-medium text-[var(--adm-surface)]"
                       >
                         Chỉnh sửa
                       </button>
-                    </div>
-                  ) : null}
+                      </>
+                    ) : null}
+                  </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
             <PaginationBar
               page={campaignsPag.page}
@@ -1299,11 +1538,41 @@ export function CampaignsFlashSaleTab({
       {/* SECTION 2: FLASH SALES & SKU QUOTAS */}
       {section === 'flash-sales' ? (
         <section className="space-y-4">
+          <div className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 ${cardCls}`}>
+            <span className="text-xs font-semibold">
+              Lọc trạng thái Flash Sale ({filteredFlashSales.length}/{flashSales.length})
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['ALL', 'Tất cả'],
+                  [FlashSaleStatus.ACTIVE, 'Đang diễn ra'],
+                  [FlashSaleStatus.SCHEDULED, 'Sắp mở bán'],
+                  [FlashSaleStatus.ENDED, 'Đã kết thúc'],
+                ] as const
+              ).map(([st, lbl]) => (
+                <button
+                  key={st}
+                  type="button"
+                  data-testid={`flash-sale-status-filter-${st}`}
+                  onClick={() => setFlashStatusFilter(st)}
+                  className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                    flashStatusFilter === st
+                      ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                      : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {loading ? (
             <div className={`rounded-3xl border p-8 text-center text-xs ${cardCls} ${mutedCls}`}>
               Đang tải sự kiện Flash Sale...
             </div>
-          ) : flashSales.length === 0 ? (
+          ) : filteredFlashSales.length === 0 ? (
             <div className={`rounded-3xl border p-10 text-center text-xs ${cardCls} ${mutedCls}`}>
               Chưa có khung giờ Flash Sale nào. Nhấn &ldquo;+ Tạo Flash Sale&rdquo; để thiết lập suất
               giới hạn SKU.
@@ -1323,7 +1592,7 @@ export function CampaignsFlashSaleTab({
                   data-testid={`flash-sale-card-${fs.id}`}
                   className={`overflow-hidden rounded-3xl border ${cardCls}`}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--adm-border)] p-6">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <span
@@ -1332,7 +1601,7 @@ export function CampaignsFlashSaleTab({
                           {FLASH_STATUS_LABEL[fs.status] ?? fs.status}
                         </span>
                         {fs.code ? (
-                          <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] text-[#EBCF8F]">
+                          <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[10px] text-[var(--adm-surface)]">
                             {fs.code}
                           </span>
                         ) : null}
@@ -1347,15 +1616,51 @@ export function CampaignsFlashSaleTab({
                     </div>
 
                     <div className="flex flex-col items-end gap-2">
-                      {canManage ? (
-                        <button
-                          type="button"
-                          onClick={() => openEditFlashSale(fs)}
-                          className="rounded-full border border-[#B08A4A]/45 px-4 py-1.5 text-xs font-medium hover:bg-[#B08A4A]/10"
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <a
+                          href={buildStorefrontLiveUrl('/bo-suu-tap')}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="admin-view-on-storefront-link"
+                          className="whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
                         >
-                          Sửa khung giờ &amp; SKU
-                        </button>
-                      ) : null}
+                          Xem trên Storefront ↗
+                        </a>
+                        {canManage &&
+                        fs.status !== FlashSaleStatus.CANCELLED &&
+                        fs.status !== FlashSaleStatus.ENDED ? (
+                          <button
+                            type="button"
+                            data-testid={`flash-sale-notify-email-btn-${fs.id}`}
+                            onClick={() => void openFlashEmailModal(fs)}
+                            className="whitespace-nowrap rounded-full border border-blue-500/40 bg-blue-500/12 px-3.5 py-1.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+                          >
+                            Gửi Email
+                          </button>
+                        ) : null}
+                        {canManage && fs.status === FlashSaleStatus.ACTIVE ? (
+                          <button
+                            type="button"
+                            data-testid={`end-flash-sale-btn-${fs.id}`}
+                            disabled={busyId === `end-fs-${fs.id}`}
+                            onClick={() => void handleEndFlashSaleNow(fs)}
+                            className="whitespace-nowrap rounded-full border border-rose-500/40 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-600 hover:text-white disabled:opacity-50 dark:text-rose-200"
+                          >
+                            {busyId === `end-fs-${fs.id}`
+                              ? 'Đang dừng...'
+                              : 'Kết thúc ngay'}
+                          </button>
+                        ) : null}
+                        {canManage ? (
+                          <button
+                            type="button"
+                            onClick={() => openEditFlashSale(fs)}
+                            className="rounded-full border border-[var(--adm-border-strong)] px-4 py-1.5 text-xs font-medium hover:bg-[var(--adm-surface-subtle)]"
+                          >
+                            Sửa khung giờ &amp; SKU
+                          </button>
+                        ) : null}
+                      </div>
                       <div className="w-52">
                         <LiveStreamProgressBar
                           percent={overallPct}
@@ -1372,6 +1677,7 @@ export function CampaignsFlashSaleTab({
                   <FlashSaleItemsTable
                     items={items}
                     skuById={skuById}
+                    skuLookupMap={skuLookupMap}
                     tableHeadCls={tableHeadCls}
                     mutedCls={mutedCls}
                     darkMode={darkMode}
@@ -1401,10 +1707,7 @@ export function CampaignsFlashSaleTab({
         <section className={`rounded-3xl border p-6 ${cardCls}`}>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Storefront Promo Banners · /api/v1/admin/promo-banners
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
+              <h3 className="font-editorial text-2xl">
                 Thanh Thông báo &amp; Biểu ngữ Khuyến mãi ({banners.length})
               </h3>
             </div>
@@ -1414,8 +1717,7 @@ export function CampaignsFlashSaleTab({
             <p className={`py-8 text-center text-xs ${mutedCls}`}>Đang tải danh sách biểu ngữ...</p>
           ) : banners.length === 0 ? (
             <p className={`py-8 text-center text-xs ${mutedCls}`}>
-              Chưa có biểu ngữ nào. Nhấn &ldquo;+ Tạo Biểu ngữ&rdquo; để hiển thị Announcement Bar trên
-              Storefront.
+              Chưa có biểu ngữ nào. Nhấn &ldquo;+ Thêm biểu ngữ&rdquo; để hiển thị thanh thông báo đầu trang trên Storefront.
             </p>
           ) : (
             <div className="space-y-4">
@@ -1428,8 +1730,8 @@ export function CampaignsFlashSaleTab({
                   <div
                     className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2 text-xs"
                     style={{
-                      backgroundColor: b.bgColorHex || '#1C1410',
-                      color: b.textColorHex || '#EBCF8F',
+                      backgroundColor: b.bgColorHex || '#111111',
+                      color: b.textColorHex || '#FFFFFF',
                     }}
                   >
                     <div className="flex flex-wrap items-center gap-2">
@@ -1449,7 +1751,7 @@ export function CampaignsFlashSaleTab({
                   <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
                     <div className="space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full border border-[#B08A4A]/40 px-2.5 py-0.5 font-mono text-[10px] font-semibold">
+                        <span className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 font-mono text-[10px] font-semibold">
                           {BANNER_PLACEMENT_LABEL[b.placement] ?? b.placement}
                         </span>
                         <span
@@ -1475,14 +1777,14 @@ export function CampaignsFlashSaleTab({
                           type="button"
                           disabled={busyId === `banner-${b.id}`}
                           onClick={() => void handleToggleBannerActive(b)}
-                          className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px]"
+                          className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px]"
                         >
                           {b.isActive ? 'Tạm ẩn' : 'Bật hiển thị'}
                         </button>
                         <button
                           type="button"
                           onClick={() => openEditBanner(b)}
-                          className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px]"
+                          className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px]"
                         >
                           Sửa
                         </button>
@@ -1492,14 +1794,14 @@ export function CampaignsFlashSaleTab({
                               type="button"
                               disabled={busyId === `banner-del-${b.id}`}
                               onClick={() => void handleDeleteBanner(b)}
-                              className="rounded-full bg-[#8B2E2E] px-3 py-1 text-[10.5px] font-semibold text-white"
+                              className="rounded-full bg-[#C81E1E] px-3 py-1 text-[10.5px] font-semibold text-white"
                             >
                               Xác nhận xóa
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteBannerId(null)}
-                              className="rounded-full border border-[#B08A4A]/40 px-2.5 py-1 text-[10.5px]"
+                              className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
                             >
                               Hủy
                             </button>
@@ -1508,7 +1810,7 @@ export function CampaignsFlashSaleTab({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteBannerId(b.id)}
-                            className="rounded-full border border-[#8B2E2E]/45 px-3 py-1 text-[11px] text-[#8B2E2E] dark:text-rose-300"
+                            className="rounded-full border border-[#C81E1E]/35 px-3 py-1 text-[11px] text-[#C81E1E] dark:text-rose-300"
                           >
                             Xóa
                           </button>
@@ -1518,7 +1820,7 @@ export function CampaignsFlashSaleTab({
                   </div>
                 </article>
               ))}
-              <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+              <div className="overflow-hidden rounded-2xl border border-[var(--adm-border)]">
                 <PaginationBar
                   page={bannersPag.page}
                   pageSize={bannersPag.pageSize}
@@ -1535,808 +1837,908 @@ export function CampaignsFlashSaleTab({
         </section>
       ) : null}
 
-      {/* MODAL 1: CREATE / EDIT CAMPAIGN */}
-      {campaignModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Thiết lập Chiến dịch Marketing"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveCampaign}
-            className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>Marketing Campaign Scheduler</p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {campaignForm.id ? `Chỉnh sửa: ${campaignForm.name}` : 'Tạo Chiến dịch Mở bán Mới'}
-                </h3>
+      {/* DRAWER 1: CREATE / EDIT CAMPAIGN */}
+      <AdminModalShell
+        open={campaignModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Thiết lập chiến dịch mở bán"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        title={campaignForm.id ? `Chỉnh sửa: ${campaignForm.name}` : 'Tạo chiến dịch mở bán mới'}
+        onClose={() => setCampaignModalOpen(false)}
+        onSubmit={handleSaveCampaign}
+        submitLabel="Lưu chiến dịch"
+        submittingLabel="Đang lưu..."
+        submitting={campaignSaving}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className={`rounded-2xl border p-3 text-xs sm:col-span-2 ${subCardCls}`}>
+            <p className={`text-[10.5px] font-semibold uppercase tracking-[0.12em] ${secondaryCls}`}>
+              Mẫu chiến dịch bán lẻ — Chọn nhanh 1 chạm
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {[
+                {
+                  label: 'Mới Mở Bán -20%',
+                  name: 'Mới Mở Bán 7 Ngày — Giảm Ngay -20%',
+                  code: 'LAUNCH20',
+                  subtitle: 'Áo Thun, Polo & Quần Jeans vừa ra mắt giảm 20% trong 7 ngày đầu · Miễn phí giao hàng từ 50.000₫',
+                  cats: 'ao-thun, ao-so-mi, quan-jeans',
+                },
+                {
+                  label: 'Flash Sale Đếm Ngược',
+                  name: 'Flash Sale 20H — Săn Ưu Đãi Giờ Vàng',
+                  code: 'FLASH20H',
+                  subtitle: 'Đếm ngược thời gian thực · Miễn phí giao hàng toàn quốc đơn từ 50.000₫',
+                  cats: 'ao-thun, quan-short, giay-dep',
+                },
+                {
+                  label: 'Xả Kho -30%..-63%',
+                  name: 'Xả Kho Cuối Mùa — Ưu Đãi -30% Đến -63%',
+                  code: 'OUTLET63',
+                  subtitle: 'Sản phẩm ưu đãi ≥20% áp dụng đổi cỡ trong 14 ngày trên cùng mã sản phẩm',
+                  cats: 'ao-khoac, quan-tay, phu-kien',
+                },
+                {
+                  label: 'Gói Tiết Kiệm 3/5 Món',
+                  name: 'Gói Tiết Kiệm — Hộp 3 Món & Hộp 5 Món',
+                  code: 'COMBO35',
+                  subtitle: 'Mua theo hộp tiết kiệm hơn · Miễn phí giao hàng toàn quốc từ 50.000₫',
+                  cats: 'quan-lot-boxer, tat-vo',
+                },
+              ].map((preset) => (
+                <button
+                  key={preset.code}
+                  type="button"
+                  onClick={() =>
+                    setCampaignForm((prev) => ({
+                      ...prev,
+                      name: preset.name,
+                      slug: prev.id ? prev.slug : slugifyVi(preset.name),
+                      code: preset.code,
+                      subtitle: preset.subtitle,
+                      targetCategorySlugsText: preset.cats,
+                    }))
+                  }
+                  className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px] font-medium hover:border-[var(--adm-text)]"
+                >
+                  + {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Tên chiến dịch *</span>
+            <input
+              type="text"
+              required
+              value={campaignForm.name}
+              onChange={(e) => {
+                const nextName = e.target.value;
+                setCampaignForm((prev) => ({
+                  ...prev,
+                  name: nextName,
+                  slug: prev.id ? prev.slug : slugifyVi(nextName),
+                }));
+              }}
+              placeholder="VD: Mở bán Thu Đông — Giảm 20%"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Đường dẫn trang đích (/khuyen-mai/...) *</span>
+            <input
+              type="text"
+              required
+              value={campaignForm.slug}
+              onChange={(e) => setCampaignForm({ ...campaignForm, slug: e.target.value })}
+              placeholder="mo-ban-thu-dong-26"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Mã chiến dịch</span>
+            <input
+              type="text"
+              value={campaignForm.code}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, code: e.target.value.toUpperCase() })
+              }
+              placeholder="VD: DROP26"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Loại chiến dịch</span>
+            <select
+              value={campaignForm.type}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, type: e.target.value as CampaignType })
+              }
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              {Object.values(CampaignType).map((t) => (
+                <option key={t} value={t}>
+                  {CAMPAIGN_TYPE_LABEL[t]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Trạng thái</span>
+            <select
+              value={campaignForm.status}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, status: e.target.value as CampaignStatus })
+              }
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              {Object.values(CampaignStatus).map((st) => (
+                <option key={st} value={st}>
+                  {CAMPAIGN_STATUS_LABEL[st]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Màu chủ đạo</span>
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                type="color"
+                value={campaignForm.themeColorHex || '#111111'}
+                onChange={(e) =>
+                  setCampaignForm({ ...campaignForm, themeColorHex: e.target.value })
+                }
+                className="h-9 w-10 rounded-lg border border-[var(--adm-border-strong)]"
+              />
+              <input
+                type="text"
+                value={campaignForm.themeColorHex}
+                onChange={(e) =>
+                  setCampaignForm({ ...campaignForm, themeColorHex: e.target.value })
+                }
+                className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+              />
+            </div>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm bắt đầu</span>
+            <input
+              type="datetime-local"
+              value={campaignForm.startsAt}
+              onChange={(e) => setCampaignForm({ ...campaignForm, startsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm kết thúc</span>
+            <input
+              type="datetime-local"
+              value={campaignForm.endsAt}
+              onChange={(e) => setCampaignForm({ ...campaignForm, endsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Phụ đề / Khẩu hiệu mở bán</span>
+            <input
+              type="text"
+              value={campaignForm.subtitle}
+              onChange={(e) => setCampaignForm({ ...campaignForm, subtitle: e.target.value })}
+              placeholder="Mới mở bán -20% · Miễn phí giao hàng toàn quốc đơn từ 50.000₫..."
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Mô tả chiến dịch</span>
+            <textarea
+              rows={2}
+              value={campaignForm.description}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, description: e.target.value })
+              }
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>
+              Nhóm danh mục mục tiêu · Phân tách bằng dấu phẩy
+            </span>
+            <input
+              type="text"
+              value={campaignForm.targetCategorySlugsText}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, targetCategorySlugsText: e.target.value })
+              }
+              placeholder="ao-thun, ao-so-mi, quan-jeans, giay-dep"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Đường dẫn ảnh bìa chiến dịch</span>
+            <input
+              type="text"
+              value={campaignForm.heroBannerUrl}
+              onChange={(e) =>
+                setCampaignForm({ ...campaignForm, heroBannerUrl: e.target.value })
+              }
+              placeholder="/campaigns/promo-flash-sale.webp"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          {isSuperAdmin ? (
+            <label className="text-xs sm:col-span-2">
+              <span className={secondaryCls}>
+                Ngân sách chiến dịch nội bộ (VND · dành riêng {formatRoleLabelVi(Role.SUPER_ADMIN)})
+              </span>
+              <input
+                type="number"
+                min={0}
+                value={campaignForm.budgetVnd}
+                onChange={(e) =>
+                  setCampaignForm({ ...campaignForm, budgetVnd: e.target.value })
+                }
+                placeholder="VD: 50000000"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+              />
+            </label>
+          ) : null}
+
+          {/* Target SPUs Picker with Real DB Thumbnails */}
+          <div className="sm:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className={`text-xs ${secondaryCls}`}>
+                Sản phẩm trưng bày ({campaignForm.targetProductIds.length} đã chọn)
+              </span>
+              <input
+                type="search"
+                value={campaignSpuSearch}
+                onChange={(e) => setCampaignSpuSearch(e.target.value)}
+                placeholder="Tìm tên sản phẩm..."
+                className={`w-48 rounded-full border px-3 py-1 text-[11px] outline-none ${inputCls}`}
+              />
+            </div>
+            <div className={`mt-2 overflow-hidden rounded-2xl border ${subCardCls}`}>
+              <div className="grid gap-1.5 p-2.5 sm:grid-cols-2">
+                {campaignSpuPag.paginatedItems.map((prod) => {
+                  const checked = campaignForm.targetProductIds.includes(prod.id);
+                  const thumbUrl = spuThumbById.get(prod.id);
+                  return (
+                    <label
+                      key={prod.id}
+                      className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                        checked
+                          ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                          : 'border-transparent hover:border-[var(--adm-border-strong)]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setCampaignForm((prev) => ({
+                            ...prev,
+                            targetProductIds: prev.targetProductIds.includes(prod.id)
+                              ? prev.targetProductIds.filter((id) => id !== prod.id)
+                              : [...prev.targetProductIds, prod.id],
+                          }))
+                        }
+                        className="accent-[var(--adm-text)]"
+                      />
+                      {thumbUrl ? (
+                        <img
+                          src={thumbUrl}
+                          alt={prod.name}
+                          loading="lazy"
+                          className="h-8 w-7 shrink-0 rounded border border-[var(--adm-border)] object-cover"
+                        />
+                      ) : null}
+                      <span className="truncate" title={prod.name}>{prod.name}</span>
+                    </label>
+                  );
+                })}
               </div>
+              <PaginationBar
+                page={campaignSpuPag.page}
+                pageSize={campaignSpuPag.pageSize}
+                totalItems={campaignSpuPag.totalItems}
+                onPageChange={campaignSpuPag.setPage}
+                onPageSizeChange={campaignSpuPag.setPageSize}
+                pageSizeOptions={campaignSpuPag.pageSizeOptions}
+                itemLabel="sản phẩm"
+                compact
+              />
+            </div>
+          </div>
+        </div>
+      </AdminModalShell>
+
+      {/* DRAWER 2: CREATE / EDIT FLASH SALE */}
+      <AdminModalShell
+        open={flashModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Thiết lập sự kiện Flash Sale"
+        maxWidthClassName="max-w-3xl"
+        eyebrow=""
+        title={flashForm.id ? `Chỉnh sửa Flash Sale: ${flashForm.name}` : 'Tạo khung giờ Flash Sale mới'}
+        onClose={() => setFlashModalOpen(false)}
+        onSubmit={handleSaveFlashSale}
+        submitLabel="Lưu sự kiện Flash Sale"
+        submittingLabel="Đang lưu..."
+        submitting={flashSaving}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Tên sự kiện Flash Sale *</span>
+            <input
+              type="text"
+              required
+              value={flashForm.name}
+              onChange={(e) => setFlashForm({ ...flashForm, name: e.target.value })}
+              placeholder="VD: Flash Sale 20H — Áo Polo, Quần Jeans & Nước hoa"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Gắn với chiến dịch</span>
+            <select
+              value={flashForm.campaignId}
+              onChange={(e) => setFlashForm({ ...flashForm, campaignId: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              <option value="">— Độc lập —</option>
+              {campaigns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.code} · {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Trạng thái</span>
+            <select
+              value={flashForm.status}
+              onChange={(e) => {
+                const nextStatus = e.target.value as FlashSaleStatus;
+                setFlashForm({
+                  ...flashForm,
+                  status: nextStatus,
+                  notifyEmailOnActive: nextStatus === FlashSaleStatus.ACTIVE,
+                });
+              }}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              {Object.values(FlashSaleStatus).map((st) => (
+                <option key={st} value={st}>
+                  {FLASH_STATUS_LABEL[st]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm bắt đầu *</span>
+            <input
+              type="datetime-local"
+              required
+              value={flashForm.startsAt}
+              onChange={(e) => setFlashForm({ ...flashForm, startsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm kết thúc *</span>
+            <input
+              type="datetime-local"
+              required
+              value={flashForm.endsAt}
+              onChange={(e) => setFlashForm({ ...flashForm, endsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>
+              Chốt chặn biên lợi nhuận tối thiểu (%)
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={95}
+              step="0.5"
+              data-testid="flash-sale-margin-guard-input"
+              value={flashForm.minMarginGuardPct}
+              onChange={(e) =>
+                setFlashForm({
+                  ...flashForm,
+                  minMarginGuardPct: e.target.value,
+                })
+              }
+              placeholder="VD: 15"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <div
+            data-testid="flash-sale-notify-email-box"
+            className={`rounded-2xl border p-3.5 text-xs sm:col-span-2 ${
+              flashForm.status === FlashSaleStatus.ACTIVE &&
+              flashForm.notifyEmailOnActive
+                ? 'border-emerald-500/45 bg-emerald-500/10'
+                : subCardCls
+            }`}
+          >
+            <label
+              className={`flex items-start gap-2.5 ${
+                flashForm.status === FlashSaleStatus.ACTIVE
+                  ? 'cursor-pointer'
+                  : 'cursor-not-allowed opacity-85'
+              }`}
+            >
+              <input
+                type="checkbox"
+                data-testid="flash-sale-notify-email-checkbox"
+                checked={
+                  flashForm.status === FlashSaleStatus.ACTIVE &&
+                  flashForm.notifyEmailOnActive
+                }
+                disabled={flashForm.status !== FlashSaleStatus.ACTIVE}
+                onChange={(e) =>
+                  setFlashForm({
+                    ...flashForm,
+                    notifyEmailOnActive: e.target.checked,
+                  })
+                }
+                className="mt-0.5 accent-[var(--adm-text)] disabled:opacity-50"
+              />
+              <div className="space-y-1">
+                <span className="block font-semibold text-[var(--adm-text)]">
+                  Gửi email thông báo sự kiện Flash Sale tới khách hàng đăng ký nhận tin ngay khi mở bán
+                </span>
+                <span className={`block text-[11px] leading-relaxed ${mutedCls}`}>
+                  {flashForm.status === FlashSaleStatus.ACTIVE
+                    ? 'Tự động bật khi chọn trạng thái Đang chạy — ngay sau khi lưu thành công, hệ thống sẽ gửi thư thông báo khung giờ vàng và danh sách sản phẩm giảm giá tới khách hàng đăng ký nhận tin.'
+                    : 'Tự động tắt khi ở trạng thái Đã lên lịch hoặc Đã kết thúc để tránh gửi nhầm sớm. Bạn có thể chuyển sang Đang chạy hoặc bấm nút "Gửi Email" trên thẻ sự kiện khi mở bán.'}
+                </span>
+              </div>
+            </label>
+          </div>
+
+          {/* SKU Item Picker with Real DB Photos */}
+          <div className={`rounded-2xl border p-4 sm:col-span-2 ${subCardCls}`}>
+            <p className={`text-xs font-semibold ${goldTextCls}`}>
+              Danh sách biến thể SKU tham gia Flash Sale ({flashForm.items.length})
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                value={skuPickerSearch}
+                onChange={(e) => setSkuPickerSearch(e.target.value)}
+                placeholder="Lọc mã SKU / tên sản phẩm..."
+                className={`w-48 rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+              />
+              <select
+                value={selectedSkuToAdd}
+                onChange={(e) => setSelectedSkuToAdd(e.target.value)}
+                aria-label="Chọn SKU thêm vào Flash Sale"
+                className={`min-w-[220px] flex-1 rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+              >
+                <option value="">— Chọn biến thể SKU để thêm —</option>
+                {filteredSkuOptions.map((opt) => (
+                  <option key={opt.skuId} value={opt.skuId}>
+                    {opt.skuCode} · {opt.productName} · {opt.colorName} · Cỡ {opt.sizeCode} —{' '}
+                    {FORMAT_VND(opt.priceVnd)}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
-                onClick={() => setCampaignModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
+                onClick={handleAddSkuToFlash}
+                disabled={!selectedSkuToAdd}
+                className="rounded-full bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] disabled:opacity-45"
               >
-                Đóng
+                + Thêm SKU
               </button>
             </div>
 
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <label className="text-xs">
-                <span className={secondaryCls}>Tên chiến dịch *</span>
-                <input
-                  type="text"
-                  required
-                  value={campaignForm.name}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    setCampaignForm((prev) => ({
-                      ...prev,
-                      name: nextName,
-                      slug: prev.id ? prev.slug : slugifyVi(nextName),
-                    }));
-                  }}
-                  placeholder="VD: Bộ Sưu Tập Thu Đông Drop 26"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Slug URL (/khuyen-mai/...) *</span>
-                <input
-                  type="text"
-                  required
-                  value={campaignForm.slug}
-                  onChange={(e) => setCampaignForm({ ...campaignForm, slug: e.target.value })}
-                  placeholder="drop-thu-dong-26"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Mã chiến dịch (Code)</span>
-                <input
-                  type="text"
-                  value={campaignForm.code}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, code: e.target.value.toUpperCase() })
-                  }
-                  placeholder="VD: DROP26"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Loại chiến dịch</span>
-                <select
-                  value={campaignForm.type}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, type: e.target.value as CampaignType })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            <div className="mt-3 space-y-2">
+              {flashDraftItemsPag.paginatedItems.map(({ item: it, idx }) => (
+                <div
+                  key={`${it.skuId}-${idx}`}
+                  className="grid grid-cols-1 items-center gap-2 rounded-xl border border-[var(--adm-border)] p-2.5 sm:grid-cols-[1.5fr_1fr_1fr_0.8fr_0.7fr_auto]"
                 >
-                  {Object.values(CampaignType).map((t) => (
-                    <option key={t} value={t}>
-                      {CAMPAIGN_TYPE_LABEL[t]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Trạng thái</span>
-                <select
-                  value={campaignForm.status}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, status: e.target.value as CampaignStatus })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                >
-                  {Object.values(CampaignStatus).map((st) => (
-                    <option key={st} value={st}>
-                      {CAMPAIGN_STATUS_LABEL[st]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Màu chủ đạo (Theme Hex)</span>
-                <div className="mt-1 flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={campaignForm.themeColorHex || '#B08A4A'}
-                    onChange={(e) =>
-                      setCampaignForm({ ...campaignForm, themeColorHex: e.target.value })
-                    }
-                    className="h-9 w-10 rounded-lg border border-[#B08A4A]/40"
+                  <SkuVisualCell
+                    skuId={it.skuId}
+                    skuCode={it.skuCode}
+                    skuLookupMap={skuLookupMap}
+                    compact
                   />
-                  <input
-                    type="text"
-                    value={campaignForm.themeColorHex}
-                    onChange={(e) =>
-                      setCampaignForm({ ...campaignForm, themeColorHex: e.target.value })
+                  <label className="text-[10px]">
+                    <span className={mutedCls}>Giá gốc (₫)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={it.originalPriceVnd}
+                      onChange={(e) =>
+                        setFlashForm((prev) => ({
+                          ...prev,
+                          items: prev.items.map((row, i) =>
+                            i === idx ? { ...row, originalPriceVnd: e.target.value } : row,
+                          ),
+                        }))
+                      }
+                      className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                    />
+                  </label>
+                  <label className="text-[10px]">
+                    <span className={mutedCls}>Giá Flash (₫) *</span>
+                    <input
+                      type="number"
+                      min={0}
+                      required
+                      value={it.flashPriceVnd}
+                      onChange={(e) =>
+                        setFlashForm((prev) => ({
+                          ...prev,
+                          items: prev.items.map((row, i) =>
+                            i === idx ? { ...row, flashPriceVnd: e.target.value } : row,
+                          ),
+                        }))
+                      }
+                      className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                    />
+                  </label>
+                  <label className="text-[10px]">
+                    <span className={mutedCls}>Số suất *</span>
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={it.flashQuota}
+                      onChange={(e) =>
+                        setFlashForm((prev) => ({
+                          ...prev,
+                          items: prev.items.map((row, i) =>
+                            i === idx ? { ...row, flashQuota: e.target.value } : row,
+                          ),
+                        }))
+                      }
+                      className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                    />
+                  </label>
+                  <label className="text-[10px]">
+                    <span className={mutedCls}>Tối đa / khách</span>
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={it.perUserLimit}
+                      onChange={(e) =>
+                        setFlashForm((prev) => ({
+                          ...prev,
+                          items: prev.items.map((row, i) =>
+                            i === idx ? { ...row, perUserLimit: e.target.value } : row,
+                          ),
+                        }))
+                      }
+                      className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFlashForm((prev) => ({
+                        ...prev,
+                        items: prev.items.filter((_, i) => i !== idx),
+                      }))
                     }
-                    className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                  />
+                    className="rounded-full border border-rose-500/35 px-2.5 py-1 text-[10px] text-rose-700 dark:text-rose-300"
+                  >
+                    Xóa
+                  </button>
                 </div>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Bắt đầu (startsAt)</span>
-                <input
-                  type="datetime-local"
-                  value={campaignForm.startsAt}
-                  onChange={(e) => setCampaignForm({ ...campaignForm, startsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Kết thúc (endsAt)</span>
-                <input
-                  type="datetime-local"
-                  value={campaignForm.endsAt}
-                  onChange={(e) => setCampaignForm({ ...campaignForm, endsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Phụ đề / Khẩu hiệu mở bán</span>
-                <input
-                  type="text"
-                  value={campaignForm.subtitle}
-                  onChange={(e) => setCampaignForm({ ...campaignForm, subtitle: e.target.value })}
-                  placeholder="Lụa tơ tằm Bảo Lộc & kỹ thuật may đo thủ công..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Mô tả chiến dịch</span>
-                <textarea
-                  rows={2}
-                  value={campaignForm.description}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, description: e.target.value })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>
-                  Nhóm danh mục mục tiêu (phân tách bằng dấu phẩy — đồng bộ tín hiệu nhu cầu cho
-                  Partner Portal)
-                </span>
-                <input
-                  type="text"
-                  value={campaignForm.targetCategorySlugsText}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, targetCategorySlugsText: e.target.value })
-                  }
-                  placeholder="ao-so-mi-lua, dam-da-tiec, blazer-may-do"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Ảnh Hero Banner URL</span>
-                <input
-                  type="text"
-                  value={campaignForm.heroBannerUrl}
-                  onChange={(e) =>
-                    setCampaignForm({ ...campaignForm, heroBannerUrl: e.target.value })
-                  }
-                  placeholder="https://..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              {isSuperAdmin ? (
-                <label className="text-xs sm:col-span-2">
-                  <span className={secondaryCls}>
-                    Ngân sách Marketing nội bộ (VND · chỉ {formatRoleLabelVi(Role.SUPER_ADMIN)} xem/sửa)
-                  </span>
-                  <input
-                    type="number"
-                    min={0}
-                    value={campaignForm.budgetVnd}
-                    onChange={(e) =>
-                      setCampaignForm({ ...campaignForm, budgetVnd: e.target.value })
-                    }
-                    placeholder="VD: 50000000"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                  />
-                </label>
-              ) : null}
-
-              {/* Target SPUs Picker */}
-              <div className="sm:col-span-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className={`text-xs ${secondaryCls}`}>
-                    Sản phẩm SPU trưng bày ({campaignForm.targetProductIds.length} đã chọn)
-                  </span>
-                  <input
-                    type="search"
-                    value={campaignSpuSearch}
-                    onChange={(e) => setCampaignSpuSearch(e.target.value)}
-                    placeholder="Tìm SPU..."
-                    className={`w-48 rounded-full border px-3 py-1 text-[11px] outline-none ${inputCls}`}
-                  />
-                </div>
-                <div className={`mt-2 overflow-hidden rounded-2xl border ${subCardCls}`}>
-                  <div className="grid gap-1.5 p-2.5 sm:grid-cols-2">
-                    {campaignSpuPag.paginatedItems.map((prod) => {
-                      const checked = campaignForm.targetProductIds.includes(prod.id);
-                      return (
-                        <label
-                          key={prod.id}
-                          className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
-                            checked
-                              ? darkMode
-                                ? 'border-[#EBCF8F]/60 bg-[#2D2116] text-[#EBCF8F]'
-                                : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                              : 'border-transparent hover:border-[#B08A4A]/35'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setCampaignForm((prev) => ({
-                                ...prev,
-                                targetProductIds: prev.targetProductIds.includes(prod.id)
-                                  ? prev.targetProductIds.filter((id) => id !== prod.id)
-                                  : [...prev.targetProductIds, prod.id],
-                              }))
-                            }
-                            className="accent-[#B08A4A]"
-                          />
-                          <span className="truncate" title={prod.name}>{prod.name}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
+              ))}
+              {flashForm.items.length === 0 ? (
+                <p className={`py-3 text-center text-[11px] ${mutedCls}`}>
+                  Chưa chọn SKU nào. Chọn từ danh sách phía trên để gắn hạn mức Flash Sale.
+                </p>
+              ) : (
+                <div className="overflow-hidden rounded-xl border border-[var(--adm-border)]">
                   <PaginationBar
-                    page={campaignSpuPag.page}
-                    pageSize={campaignSpuPag.pageSize}
-                    totalItems={campaignSpuPag.totalItems}
-                    onPageChange={campaignSpuPag.setPage}
-                    onPageSizeChange={campaignSpuPag.setPageSize}
-                    pageSizeOptions={campaignSpuPag.pageSizeOptions}
-                    itemLabel="sản phẩm SPU"
+                    page={flashDraftItemsPag.page}
+                    pageSize={flashDraftItemsPag.pageSize}
+                    totalItems={flashDraftItemsPag.totalItems}
+                    onPageChange={flashDraftItemsPag.setPage}
+                    onPageSizeChange={flashDraftItemsPag.setPageSize}
+                    pageSizeOptions={flashDraftItemsPag.pageSizeOptions}
+                    itemLabel="SKU"
                     compact
                   />
                 </div>
-              </div>
+              )}
             </div>
-
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setCampaignModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={campaignSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {campaignSaving ? 'Đang lưu...' : 'Lưu Chiến dịch'}
-              </button>
-            </div>
-          </form>
+          </div>
         </div>
-      ) : null}
+      </AdminModalShell>
 
-      {/* MODAL 2: CREATE / EDIT FLASH SALE */}
-      {flashModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Thiết lập Sự kiện Flash Sale"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveFlashSale}
-            className={`max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>Atomic Flash Sale Event Builder</p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {flashForm.id ? `Chỉnh sửa Flash Sale: ${flashForm.name}` : 'Tạo Khung Giờ Flash Sale'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setFlashModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
+      {/* DRAWER 3: CREATE / EDIT PROMO BANNER */}
+      <AdminModalShell
+        open={bannerModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Thiết lập biểu ngữ thông báo"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        title={bannerForm.id ? 'Chỉnh sửa biểu ngữ thông báo' : 'Tạo biểu ngữ thông báo mới'}
+        onClose={() => setBannerModalOpen(false)}
+        onSubmit={handleSaveBanner}
+        submitLabel="Lưu biểu ngữ"
+        submittingLabel="Đang lưu..."
+        submitting={bannerSaving}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="text-xs">
+            <span className={secondaryCls}>Vị trí hiển thị *</span>
+            <select
+              value={bannerForm.placement}
+              onChange={(e) =>
+                setBannerForm({
+                  ...bannerForm,
+                  placement: e.target.value as PromoBannerPlacement,
+                })
+              }
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            >
+              {Object.values(PromoBannerPlacement).map((p) => (
+                <option key={p} value={p}>
+                  {BANNER_PLACEMENT_LABEL[p]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Nhãn nổi bật</span>
+            <input
+              type="text"
+              value={bannerForm.badgeText}
+              onChange={(e) => setBannerForm({ ...bannerForm, badgeText: e.target.value })}
+              placeholder="VD: GIỜ VÀNG 20H"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Tiêu đề biểu ngữ *</span>
+            <input
+              type="text"
+              required
+              value={bannerForm.title}
+              onChange={(e) => setBannerForm({ ...bannerForm, title: e.target.value })}
+              placeholder="VD: Ưu đãi Mở bán Thu Đông 2026"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={secondaryCls}>Thông điệp hiển thị *</span>
+            <input
+              type="text"
+              required
+              value={bannerForm.message}
+              onChange={(e) => setBannerForm({ ...bannerForm, message: e.target.value })}
+              placeholder="Mở bán giảm 20% + Miễn phí vận chuyển toàn quốc cho đơn từ 50.000₫"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Nhãn nút bấm</span>
+            <input
+              type="text"
+              value={bannerForm.ctaLabel}
+              onChange={(e) => setBannerForm({ ...bannerForm, ctaLabel: e.target.value })}
+              placeholder="Khám phá ngay"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Đường dẫn khi nhấn</span>
+            <input
+              type="text"
+              value={bannerForm.ctaUrl}
+              onChange={(e) => setBannerForm({ ...bannerForm, ctaUrl: e.target.value })}
+              placeholder="/khuyen-mai"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Màu nền</span>
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                type="color"
+                value={bannerForm.bgColorHex || '#111111'}
+                onChange={(e) => setBannerForm({ ...bannerForm, bgColorHex: e.target.value })}
+                className="h-9 w-10 rounded-lg border border-[var(--adm-border-strong)]"
+              />
+              <input
+                type="text"
+                value={bannerForm.bgColorHex}
+                onChange={(e) => setBannerForm({ ...bannerForm, bgColorHex: e.target.value })}
+                className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
             </div>
+          </label>
 
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Tên sự kiện Flash Sale *</span>
-                <input
-                  type="text"
-                  required
-                  value={flashForm.name}
-                  onChange={(e) => setFlashForm({ ...flashForm, name: e.target.value })}
-                  placeholder="VD: Flash Sale 20H — Áo Dài & Lụa Cao Cấp"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Gắn với Chiến dịch (tùy chọn)</span>
-                <select
-                  value={flashForm.campaignId}
-                  onChange={(e) => setFlashForm({ ...flashForm, campaignId: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                >
-                  <option value="">— Độc lập —</option>
-                  {campaigns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.code} · {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Trạng thái</span>
-                <select
-                  value={flashForm.status}
-                  onChange={(e) =>
-                    setFlashForm({ ...flashForm, status: e.target.value as FlashSaleStatus })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                >
-                  {Object.values(FlashSaleStatus).map((st) => (
-                    <option key={st} value={st}>
-                      {FLASH_STATUS_LABEL[st]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Bắt đầu (startsAt) *</span>
-                <input
-                  type="datetime-local"
-                  required
-                  value={flashForm.startsAt}
-                  onChange={(e) => setFlashForm({ ...flashForm, startsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Kết thúc (endsAt) *</span>
-                <input
-                  type="datetime-local"
-                  required
-                  value={flashForm.endsAt}
-                  onChange={(e) => setFlashForm({ ...flashForm, endsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              {/* SKU Item Picker */}
-              <div className={`rounded-2xl border p-4 sm:col-span-2 ${subCardCls}`}>
-                <p className={`text-xs font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
-                  Danh sách SKU tham gia Flash Sale ({flashForm.items.length})
-                </p>
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  <input
-                    type="search"
-                    value={skuPickerSearch}
-                    onChange={(e) => setSkuPickerSearch(e.target.value)}
-                    placeholder="Lọc mã SKU / tên sản phẩm..."
-                    className={`w-48 rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
-                  />
-                  <select
-                    value={selectedSkuToAdd}
-                    onChange={(e) => setSelectedSkuToAdd(e.target.value)}
-                    aria-label="Chọn SKU thêm vào Flash Sale"
-                    className={`min-w-[220px] flex-1 rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
-                  >
-                    <option value="">— Chọn biến thể SKU để thêm —</option>
-                    {filteredSkuOptions.map((opt) => (
-                      <option key={opt.skuId} value={opt.skuId}>
-                        {opt.skuCode} · {opt.productName} ({opt.colorName}/{opt.sizeCode}) —{' '}
-                        {FORMAT_VND(opt.priceVnd)}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleAddSkuToFlash}
-                    disabled={!selectedSkuToAdd}
-                    className="rounded-full bg-[#B08A4A] px-4 py-1.5 text-xs font-semibold text-[#16100C] disabled:opacity-45"
-                  >
-                    + Thêm SKU
-                  </button>
-                </div>
-
-                <div className="mt-3 space-y-2">
-                  {flashDraftItemsPag.paginatedItems.map(({ item: it, idx }) => (
-                    <div
-                      key={`${it.skuId}-${idx}`}
-                      className="grid grid-cols-1 items-center gap-2 rounded-xl border border-[#B08A4A]/25 p-2.5 sm:grid-cols-[1.3fr_1fr_1fr_0.8fr_0.7fr_auto]"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-mono text-xs font-bold" title={it.skuCode}>{it.skuCode}</p>
-                        <p
-                          className={`truncate text-[10px] ${mutedCls}`}
-                          title={skuById.get(it.skuId)?.productName || it.productId}
-                        >
-                          {skuById.get(it.skuId)?.productName || it.productId}
-                        </p>
-                      </div>
-                      <label className="text-[10px]">
-                        <span className={mutedCls}>Giá gốc (₫)</span>
-                        <input
-                          type="number"
-                          min={0}
-                          value={it.originalPriceVnd}
-                          onChange={(e) =>
-                            setFlashForm((prev) => ({
-                              ...prev,
-                              items: prev.items.map((row, i) =>
-                                i === idx ? { ...row, originalPriceVnd: e.target.value } : row,
-                              ),
-                            }))
-                          }
-                          className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                        />
-                      </label>
-                      <label className="text-[10px]">
-                        <span className={mutedCls}>Giá Flash (₫) *</span>
-                        <input
-                          type="number"
-                          min={0}
-                          required
-                          value={it.flashPriceVnd}
-                          onChange={(e) =>
-                            setFlashForm((prev) => ({
-                              ...prev,
-                              items: prev.items.map((row, i) =>
-                                i === idx ? { ...row, flashPriceVnd: e.target.value } : row,
-                              ),
-                            }))
-                          }
-                          className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                        />
-                      </label>
-                      <label className="text-[10px]">
-                        <span className={mutedCls}>Suất (Quota) *</span>
-                        <input
-                          type="number"
-                          min={1}
-                          required
-                          value={it.flashQuota}
-                          onChange={(e) =>
-                            setFlashForm((prev) => ({
-                              ...prev,
-                              items: prev.items.map((row, i) =>
-                                i === idx ? { ...row, flashQuota: e.target.value } : row,
-                              ),
-                            }))
-                          }
-                          className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                        />
-                      </label>
-                      <label className="text-[10px]">
-                        <span className={mutedCls}>Max/Khách</span>
-                        <input
-                          type="number"
-                          min={1}
-                          required
-                          value={it.perUserLimit}
-                          onChange={(e) =>
-                            setFlashForm((prev) => ({
-                              ...prev,
-                              items: prev.items.map((row, i) =>
-                                i === idx ? { ...row, perUserLimit: e.target.value } : row,
-                              ),
-                            }))
-                          }
-                          className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setFlashForm((prev) => ({
-                            ...prev,
-                            items: prev.items.filter((_, i) => i !== idx),
-                          }))
-                        }
-                        className="rounded-full border border-[#8B2E2E]/45 px-2.5 py-1 text-[10px] text-[#8B2E2E] dark:text-rose-300"
-                      >
-                        Xóa
-                      </button>
-                    </div>
-                  ))}
-                  {flashForm.items.length === 0 ? (
-                    <p className={`py-3 text-center text-[11px] ${mutedCls}`}>
-                      Chưa chọn SKU nào. Chọn từ danh sách phía trên để gắn hạn mức Flash Sale.
-                    </p>
-                  ) : (
-                    <div className="overflow-hidden rounded-xl border border-[#B08A4A]/20">
-                      <PaginationBar
-                        page={flashDraftItemsPag.page}
-                        pageSize={flashDraftItemsPag.pageSize}
-                        totalItems={flashDraftItemsPag.totalItems}
-                        onPageChange={flashDraftItemsPag.setPage}
-                        onPageSizeChange={flashDraftItemsPag.setPageSize}
-                        pageSizeOptions={flashDraftItemsPag.pageSizeOptions}
-                        itemLabel="SKU"
-                        compact
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
+          <label className="text-xs">
+            <span className={secondaryCls}>Màu chữ</span>
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                type="color"
+                value={bannerForm.textColorHex || '#FFFFFF'}
+                onChange={(e) => setBannerForm({ ...bannerForm, textColorHex: e.target.value })}
+                className="h-9 w-10 rounded-lg border border-[var(--adm-border-strong)]"
+              />
+              <input
+                type="text"
+                value={bannerForm.textColorHex}
+                onChange={(e) => setBannerForm({ ...bannerForm, textColorHex: e.target.value })}
+                className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
             </div>
+          </label>
 
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setFlashModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={flashSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {flashSaving ? 'Đang lưu...' : 'Lưu Sự kiện Flash Sale'}
-              </button>
-            </div>
-          </form>
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm bắt đầu</span>
+            <input
+              type="datetime-local"
+              value={bannerForm.startsAt}
+              onChange={(e) => setBannerForm({ ...bannerForm, startsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thời điểm kết thúc</span>
+            <input
+              type="datetime-local"
+              value={bannerForm.endsAt}
+              onChange={(e) => setBannerForm({ ...bannerForm, endsAt: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={secondaryCls}>Thứ tự ưu tiên hiển thị</span>
+            <input
+              type="number"
+              value={bannerForm.priority}
+              onChange={(e) => setBannerForm({ ...bannerForm, priority: e.target.value })}
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <div className="flex items-end gap-4 pb-2 text-xs">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={bannerForm.isActive}
+                onChange={(e) => setBannerForm({ ...bannerForm, isActive: e.target.checked })}
+                className="accent-[var(--adm-text)]"
+              />
+              <span>Bật hiển thị</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={bannerForm.dismissible}
+                onChange={(e) =>
+                  setBannerForm({ ...bannerForm, dismissible: e.target.checked })
+                }
+                className="accent-[var(--adm-text)]"
+              />
+              <span>Cho phép khách đóng</span>
+            </label>
+          </div>
         </div>
-      ) : null}
+      </AdminModalShell>
 
-      {/* MODAL 3: CREATE / EDIT PROMO BANNER */}
-      {bannerModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Thiết lập Biểu ngữ Storefront"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveBanner}
-            className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>Storefront Promo Banner</p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {bannerForm.id ? 'Chỉnh sửa Biểu ngữ' : 'Tạo Biểu ngữ / Announcement Bar'}
-                </h3>
+      {/* MODAL 4: CONFIRM FLASH SALE EMAIL BROADCAST */}
+      <AdminModalShell
+        open={Boolean(flashEmailTarget)}
+        darkMode={darkMode}
+        layout="modal"
+        testId="flash-sale-notify-email-modal"
+        ariaLabel="Xác nhận gửi email thông báo sự kiện Flash Sale"
+        maxWidthClassName="max-w-lg"
+        eyebrow=""
+        title="Xác nhận gửi Email sự kiện Flash Sale"
+        error={flashEmailError}
+        onClose={() => {
+          if (!flashEmailSending) setFlashEmailTarget(null);
+        }}
+        onSubmit={handleConfirmSendFlashEmail}
+        cancelLabel="Đóng"
+        submitLabel="Xác nhận gửi Email ngay"
+        submittingLabel="Đang gửi Email..."
+        submitting={flashEmailSending}
+        submitDisabled={
+          flashEmailPreviewLoading ||
+          Boolean(flashEmailError) ||
+          flashEmailPreviewCount === 0
+        }
+        submitTestId="confirm-send-flash-sale-email-btn"
+      >
+        {flashEmailTarget ? (
+          <div className="mt-4 space-y-3 text-xs">
+            <div className={`space-y-2 rounded-2xl border p-3.5 ${subCardCls}`}>
+              <div className="flex items-start justify-between gap-2">
+                <span className={mutedCls}>Sự kiện Flash Sale</span>
+                <span className="text-right font-semibold text-[var(--adm-text)]">
+                  {flashEmailTarget.name}
+                  {flashEmailTarget.code ? ` (${flashEmailTarget.code})` : ''}
+                </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setBannerModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <label className="text-xs">
-                <span className={secondaryCls}>Vị trí hiển thị *</span>
-                <select
-                  value={bannerForm.placement}
-                  onChange={(e) =>
-                    setBannerForm({
-                      ...bannerForm,
-                      placement: e.target.value as PromoBannerPlacement,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                >
-                  {Object.values(PromoBannerPlacement).map((p) => (
-                    <option key={p} value={p}>
-                      {BANNER_PLACEMENT_LABEL[p]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Nhãn ngắn (Badge)</span>
-                <input
-                  type="text"
-                  value={bannerForm.badgeText}
-                  onChange={(e) => setBannerForm({ ...bannerForm, badgeText: e.target.value })}
-                  placeholder="VD: FLASH SALE 20H"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Tiêu đề biểu ngữ *</span>
-                <input
-                  type="text"
-                  required
-                  value={bannerForm.title}
-                  onChange={(e) => setBannerForm({ ...bannerForm, title: e.target.value })}
-                  placeholder="VD: Ưu đãi Mở bán Thu Đông 2026"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Thông điệp hiển thị *</span>
-                <input
-                  type="text"
-                  required
-                  value={bannerForm.message}
-                  onChange={(e) => setBannerForm({ ...bannerForm, message: e.target.value })}
-                  placeholder="Giảm thêm 15% + Miễn phí vận chuyển cho đơn từ 2.000.000₫"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Nhãn nút CTA</span>
-                <input
-                  type="text"
-                  value={bannerForm.ctaLabel}
-                  onChange={(e) => setBannerForm({ ...bannerForm, ctaLabel: e.target.value })}
-                  placeholder="Khám phá ngay"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Đường dẫn đích CTA</span>
-                <input
-                  type="text"
-                  value={bannerForm.ctaUrl}
-                  onChange={(e) => setBannerForm({ ...bannerForm, ctaUrl: e.target.value })}
-                  placeholder="/khuyen-mai"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Màu nền (bgColorHex)</span>
-                <div className="mt-1 flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={bannerForm.bgColorHex || '#1C1410'}
-                    onChange={(e) => setBannerForm({ ...bannerForm, bgColorHex: e.target.value })}
-                    className="h-9 w-10 rounded-lg border border-[#B08A4A]/40"
-                  />
-                  <input
-                    type="text"
-                    value={bannerForm.bgColorHex}
-                    onChange={(e) => setBannerForm({ ...bannerForm, bgColorHex: e.target.value })}
-                    className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                  />
-                </div>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Màu chữ (textColorHex)</span>
-                <div className="mt-1 flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={bannerForm.textColorHex || '#EBCF8F'}
-                    onChange={(e) => setBannerForm({ ...bannerForm, textColorHex: e.target.value })}
-                    className="h-9 w-10 rounded-lg border border-[#B08A4A]/40"
-                  />
-                  <input
-                    type="text"
-                    value={bannerForm.textColorHex}
-                    onChange={(e) => setBannerForm({ ...bannerForm, textColorHex: e.target.value })}
-                    className={`flex-1 rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                  />
-                </div>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Bắt đầu (startsAt)</span>
-                <input
-                  type="datetime-local"
-                  value={bannerForm.startsAt}
-                  onChange={(e) => setBannerForm({ ...bannerForm, startsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Kết thúc (endsAt)</span>
-                <input
-                  type="datetime-local"
-                  value={bannerForm.endsAt}
-                  onChange={(e) => setBannerForm({ ...bannerForm, endsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Độ ưu tiên (số lớn hơn đứng trước)</span>
-                <input
-                  type="number"
-                  value={bannerForm.priority}
-                  onChange={(e) => setBannerForm({ ...bannerForm, priority: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <div className="flex items-end gap-4 pb-2 text-xs">
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={bannerForm.isActive}
-                    onChange={(e) => setBannerForm({ ...bannerForm, isActive: e.target.checked })}
-                    className="accent-[#B08A4A]"
-                  />
-                  <span>Bật hiển thị</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={bannerForm.dismissible}
-                    onChange={(e) =>
-                      setBannerForm({ ...bannerForm, dismissible: e.target.checked })
-                    }
-                    className="accent-[#B08A4A]"
-                  />
-                  <span>Cho phép khách đóng</span>
-                </label>
+              <div className="flex items-center justify-between gap-2">
+                <span className={mutedCls}>Trạng thái hiện tại</span>
+                <span className="font-medium text-[var(--adm-text)]">
+                  {FLASH_STATUS_LABEL[flashEmailTarget.status] ??
+                    flashEmailTarget.status}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className={mutedCls}>Sản phẩm giảm giá</span>
+                <span className="font-mono font-semibold tabular-nums text-[var(--adm-text)]">
+                  {(flashEmailTarget.items ?? []).length} biến thể SKU
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className={mutedCls}>Khung giờ ưu đãi</span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--adm-text)]">
+                  {formatDateTimeVi(flashEmailTarget.startsAt)} →{' '}
+                  {formatDateTimeVi(flashEmailTarget.endsAt)}
+                </span>
               </div>
             </div>
 
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setBannerModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={bannerSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {bannerSaving ? 'Đang lưu...' : 'Lưu Biểu ngữ'}
-              </button>
+            <div
+              data-testid="flash-sale-email-recipient-preview"
+              className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-3.5"
+            >
+              <p className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                {flashEmailPreviewLoading
+                  ? 'Đang kiểm tra số lượng khách hàng đăng ký nhận tin...'
+                  : `Dự kiến gửi tới ${flashEmailPreviewCount ?? 0} khách hàng đăng ký nhận tin`}
+              </p>
+              <p className={`mt-1 text-[11px] leading-relaxed ${mutedCls}`}>
+                Thư thông báo được gửi từ <strong>TryVibe Fashion Store</strong>{' '}
+                tới các tài khoản khách hàng đang hoạt động có bật nhận email ưu
+                đãi, kèm cơ chế tự động chống gửi trùng lặp cho cùng sự kiện.
+              </p>
             </div>
-          </form>
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+      </AdminModalShell>
     </div>
   );
 }
@@ -2344,6 +2746,7 @@ export function CampaignsFlashSaleTab({
 interface FlashSaleItemsTableProps {
   items: readonly FlashSaleItemDto[];
   skuById: Map<string, SkuOption>;
+  skuLookupMap: ReadonlyMap<string, HumanSkuDisplayMeta>;
   tableHeadCls: string;
   mutedCls: string;
   darkMode: boolean;
@@ -2352,11 +2755,16 @@ interface FlashSaleItemsTableProps {
 function FlashSaleItemsTable({
   items,
   skuById,
+  skuLookupMap,
   tableHeadCls,
   mutedCls,
   darkMode,
 }: FlashSaleItemsTableProps) {
-  const pag = usePagination(items, { defaultPageSize: 10 });
+  const pag = usePagination(items, {
+    defaultPageSize: 10,
+    pageSizeOptions: [5, 10, 20, 50],
+    resetDeps: [items.length],
+  });
 
   return (
     <>
@@ -2364,14 +2772,14 @@ function FlashSaleItemsTable({
         <table className="w-full text-left text-xs">
           <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
             <tr>
-              <th className="px-5 py-3">SKU &amp; Sản phẩm</th>
+              <th className="px-5 py-3">Sản phẩm &amp; Biến thể SKU</th>
               <th className="whitespace-nowrap px-4 py-3 text-right">Giá niêm yết</th>
               <th className="whitespace-nowrap px-4 py-3 text-right">Giá Flash Sale</th>
               <th className="whitespace-nowrap px-4 py-3 text-center">Giới hạn / Khách</th>
-              <th className="whitespace-nowrap px-5 py-3">Tiến độ Suất (flash_sold / flash_quota)</th>
+              <th className="whitespace-nowrap px-5 py-3">Tiến độ tiêu thụ suất</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#B08A4A]/15">
+          <tbody className="divide-y divide-[var(--adm-border)]">
             {pag.paginatedItems.map((it) => {
               const pct =
                 it.flashQuota > 0
@@ -2386,24 +2794,15 @@ function FlashSaleItemsTable({
                     )
                   : it.discountPct ?? 0;
               const matchedSku = skuById.get(it.skuId);
-              const prodDesc = `${it.productName || matchedSku?.productName || it.productId}${
-                it.sizeCode || matchedSku?.sizeCode
-                  ? ` · Size ${it.sizeCode || matchedSku?.sizeCode}`
-                  : ''
-              }${
-                it.colorName || matchedSku?.colorName
-                  ? ` · ${it.colorName || matchedSku?.colorName}`
-                  : ''
-              }`;
               return (
                 <tr key={it.id || it.skuId}>
                   <td className="px-5 py-3">
-                    <span className="whitespace-nowrap font-mono text-[11px] font-bold">
-                      {it.skuCode || matchedSku?.skuCode || it.skuId.slice(0, 12)}
-                    </span>
-                    <p className={`max-w-[260px] truncate text-[11px] ${mutedCls}`} title={prodDesc}>
-                      {prodDesc}
-                    </p>
+                    <SkuVisualCell
+                      skuId={it.skuId}
+                      skuCode={it.skuCode || matchedSku?.skuCode}
+                      skuLookupMap={skuLookupMap}
+                      compact
+                    />
                   </td>
                   <td className={`adm-tabular whitespace-nowrap px-4 py-3 text-right font-mono line-through tabular-nums ${mutedCls}`}>
                     {FORMAT_VND(it.originalPriceVnd)}

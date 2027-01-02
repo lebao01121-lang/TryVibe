@@ -11,13 +11,16 @@ import {
   BrandProductLineStatus,
   BrandType,
   CopyrightReadinessStatus,
+  YAME_DESIGN_LINES,
+  resolveCanonicalYaMeLineSlug,
   type BrandDto,
   type BrandProductLineDto,
   type ProductLineMerchandisingReadinessDto,
   type ProductSpuDto,
 } from '@atelier/contracts';
-import { adminFetch } from '@/lib/api-client';
+import { adminFetch, normalizeAdminMediaUrl } from '@/lib/api-client';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '@/components/AdminModalShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import {
   BRAND_TYPE_LABELS,
@@ -29,6 +32,7 @@ import {
   formatVndCompact,
   slugifyVi,
 } from '../hero/hero-merchandising-utils';
+import { sortDesignLinesCanonically } from './catalog-styling-meta-utils';
 
 export interface BrandProductLineManagerPanelProps {
   brands: readonly BrandDto[];
@@ -36,6 +40,9 @@ export interface BrandProductLineManagerPanelProps {
   loading: boolean;
   canWrite: boolean;
   darkMode: boolean;
+  fixedSection?: 'BRANDS' | 'DESIGN_LINES';
+  initialBrandFilterId?: string;
+  onSwitchToDesignLinesForBrand?: (brandId: string) => void;
   onReload: () => Promise<void>;
   onNotify: (payload: {
     kind: 'success' | 'error' | 'info';
@@ -119,7 +126,7 @@ const COPYRIGHT_BADGE_TONE_CLS: Readonly<
 > = {
   emerald:
     'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  gold: 'border-[#B08A4A]/50 bg-[#B08A4A]/15 text-[#8A672C] dark:text-[#EBCF8F]',
+  gold: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
   amber:
     'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300',
   rose: 'border-rose-500/55 bg-rose-500/15 text-rose-700 dark:text-rose-300',
@@ -150,6 +157,9 @@ export function BrandProductLineManagerPanel({
   loading,
   canWrite,
   darkMode,
+  fixedSection,
+  initialBrandFilterId,
+  onSwitchToDesignLinesForBrand,
   onReload,
   onNotify,
 }: BrandProductLineManagerPanelProps) {
@@ -161,10 +171,18 @@ export function BrandProductLineManagerPanel({
 
   // Filters for Product Lines table
   const [lineSearch, setLineSearch] = useState('');
-  const [lineBrandFilter, setLineBrandFilter] = useState<string>('ALL');
+  const [lineBrandFilter, setLineBrandFilter] = useState<string>(
+    initialBrandFilterId || 'ALL',
+  );
   const [lineStatusFilter, setLineStatusFilter] = useState<
     'ALL' | BrandProductLineStatus
   >('ALL');
+
+  useEffect(() => {
+    if (initialBrandFilterId) {
+      setLineBrandFilter(initialBrandFilterId);
+    }
+  }, [initialBrandFilterId]);
 
   // Modals
   const [brandModal, setBrandModal] = useState<BrandFormState | null>(null);
@@ -239,7 +257,7 @@ export function BrandProductLineManagerPanel({
 
   const filteredLines = useMemo(() => {
     const q = lineSearch.trim().toLowerCase();
-    return productLines.filter((line) => {
+    const matched = productLines.filter((line) => {
       if (lineBrandFilter !== 'ALL' && line.brandId !== lineBrandFilter) {
         return false;
       }
@@ -248,12 +266,14 @@ export function BrandProductLineManagerPanel({
       }
       if (q) {
         const b = brandById.get(line.brandId);
+        const canonicalSlug = resolveCanonicalYaMeLineSlug(line.slug);
         const hay =
-          `${line.nameVi} ${line.code} ${line.slug} ${line.signatureMaterial ?? ''} ${line.brandName ?? b?.name ?? ''}`.toLowerCase();
+          `${line.nameVi} ${line.code} ${line.slug} ${canonicalSlug} ${line.signatureMaterial ?? ''} ${line.brandName ?? b?.name ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
+    return sortDesignLinesCanonically(matched);
   }, [productLines, lineSearch, lineBrandFilter, lineStatusFilter, brandById]);
 
   const linesPag = usePagination(filteredLines, {
@@ -500,7 +520,7 @@ export function BrandProductLineManagerPanel({
       setAssignLoading(true);
 
       const [prodRes, readinessRes] = await Promise.all([
-        adminFetch<unknown>('/api/v1/admin/products?limit=200&page=1'),
+        adminFetch<unknown>('/api/v1/admin/products?limit=100&page=1'),
         adminFetch<ProductLineMerchandisingReadinessDto>(
           `/api/v1/admin/product-lines/${encodeURIComponent(line.id)}/merchandising-readiness`,
         ),
@@ -553,11 +573,17 @@ export function BrandProductLineManagerPanel({
 
     if (res.ok) {
       const targetName = assigningLine.nameVi;
+      const modeLabelVi =
+        assignMode === 'ADD'
+          ? 'thêm vào dòng'
+          : assignMode === 'REMOVE'
+            ? 'gỡ khỏi dòng'
+            : 'đồng bộ danh sách';
       setAssigningLine(null);
       onNotify({
         kind: 'success',
         title: 'ĐÃ GÁN SẢN PHẨM VÀO DÒNG',
-        message: `Đã cập nhật ${assignSelectedIds.length} sản phẩm cho "${targetName}" (chế độ ${assignMode}).`,
+        message: `Đã cập nhật ${assignSelectedIds.length} sản phẩm cho "${targetName}" (${modeLabelVi}).`,
       });
       await onReload();
     } else {
@@ -572,21 +598,13 @@ export function BrandProductLineManagerPanel({
   };
 
   // Theme Tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-white text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
+  const cardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls = 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
 
   const lineModalBrand = lineModal
     ? brandById.get(lineModal.brandId) ?? null
@@ -600,17 +618,15 @@ export function BrandProductLineManagerPanel({
       {/* ===================================================================== */}
       {/* SECTION 1: BRANDS TABLE                                               */}
       {/* ===================================================================== */}
-      <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 px-6 py-4">
+      {!fixedSection || fixedSection === 'BRANDS' ? (
+      <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-5 py-3.5">
           <div className="min-w-0">
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Quản trị Thương hiệu (Brands) · /api/v1/admin/brands
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl">
+            <h2 className="text-base font-semibold">
               Danh sách Thương hiệu ({filteredBrands.length})
             </h2>
-            <p className={`mt-1 text-xs ${mutedCls}`}>
-              Quản lý thương hiệu nội bộ Atelier, thương hiệu đối tác và bộ sưu tập hợp tác giới hạn dùng làm đích quảng bá Hero &amp; Storefront.
+            <p className={`mt-0.5 text-xs ${mutedCls}`}>
+              Quản lý thương hiệu nội bộ TryVibe, thương hiệu đối tác và bộ sưu tập hợp tác giới hạn trưng bày trên trang bán hàng.
             </p>
           </div>
 
@@ -619,7 +635,7 @@ export function BrandProductLineManagerPanel({
               type="button"
               onClick={() => void onReload()}
               disabled={loading}
-              className="rounded-full border border-[#B08A4A]/45 px-4 py-1.5 text-xs disabled:opacity-50"
+              className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs disabled:opacity-50"
             >
               {loading ? 'Đang tải...' : 'Làm mới'}
             </button>
@@ -628,27 +644,23 @@ export function BrandProductLineManagerPanel({
                 type="button"
                 data-testid="brand-create-btn"
                 onClick={openCreateBrand}
-                className={`rounded-full px-4 py-1.5 text-xs font-semibold uppercase tracking-[0.12em] ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                className="rounded-full bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)]"
               >
-                + Thêm Thương hiệu
+                + Thêm thương hiệu
               </button>
             ) : null}
           </div>
         </div>
 
         {/* Brands Filter Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#B08A4A]/15 px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--adm-border)] px-6 py-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
                 ['ALL', `Tất cả (${brands.length})`],
-                [BrandType.IN_HOUSE_ATELIER, 'Nội bộ Atelier'],
-                [BrandType.PARTNER_BRAND, 'Đối tác'],
-                [BrandType.LIMITED_COLLAB, 'Collab giới hạn'],
+                [BrandType.IN_HOUSE_ATELIER, 'Thương hiệu nội bộ'],
+                [BrandType.PARTNER_BRAND, 'Thương hiệu đối tác'],
+                [BrandType.LIMITED_COLLAB, 'Hợp tác giới hạn'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -657,10 +669,8 @@ export function BrandProductLineManagerPanel({
                 onClick={() => setBrandTypeFilter(key)}
                 className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                   brandTypeFilter === key
-                    ? darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
-                    : 'border border-[#B08A4A]/35'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)]'
                 }`}
               >
                 {label}
@@ -672,13 +682,13 @@ export function BrandProductLineManagerPanel({
             type="search"
             value={brandSearch}
             onChange={(e) => setBrandSearch(e.target.value)}
-            placeholder="Tìm tên thương hiệu, slug, xuất xứ..."
+            placeholder="Tìm tên thương hiệu, đường dẫn, xuất xứ..."
             className={`w-56 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
           />
         </div>
 
         {/* Brands Table */}
-        <div className="w-full overflow-x-auto">
+        <div className="overflow-x-auto w-full">
           <table className="w-full text-left text-xs">
             <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
               <tr>
@@ -692,7 +702,7 @@ export function BrandProductLineManagerPanel({
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#B08A4A]/15">
+            <tbody className="divide-y divide-[var(--adm-border)]">
               {loading ? (
                 <tr>
                   <td colSpan={6} className={`px-6 py-8 text-center ${mutedCls}`}>
@@ -717,12 +727,15 @@ export function BrandProductLineManagerPanel({
                         <div className="flex items-start gap-3">
                           {brand.logoUrl ? (
                             <img
-                              src={brand.logoUrl}
+                              src={
+                                normalizeAdminMediaUrl(brand.logoUrl) ||
+                                brand.logoUrl
+                              }
                               alt={brand.name}
-                              className="h-10 w-10 shrink-0 rounded-xl border border-[#B08A4A]/35 object-cover"
+                              className="h-10 w-10 shrink-0 rounded-xl border border-[var(--adm-border-strong)] object-cover"
                             />
                           ) : (
-                            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#B08A4A]/40 bg-[#1C1410] font-editorial text-sm font-semibold text-[#EBCF8F]">
+                            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--adm-text)] bg-[var(--adm-text)] font-editorial text-sm font-semibold text-[var(--adm-surface)]">
                               {brand.name.slice(0, 2).toUpperCase()}
                             </span>
                           )}
@@ -752,7 +765,7 @@ export function BrandProductLineManagerPanel({
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-3.5 align-top">
-                        <span className="inline-flex whitespace-nowrap rounded-full border border-[#B08A4A]/40 px-2.5 py-0.5 text-[10.5px] font-medium">
+                        <span className="inline-flex whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10.5px] font-medium">
                           {BRAND_TYPE_LABELS[brand.brandType]}
                         </span>
                       </td>
@@ -762,10 +775,10 @@ export function BrandProductLineManagerPanel({
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-3.5 align-top font-mono text-[11px] tabular-nums">
-                        <p>{lineCount} dòng SP</p>
+                        <p>{lineCount} dòng thiết kế</p>
                         {typeof brand.publishedProductCount === 'number' ? (
                           <p className={`text-[10px] ${mutedCls}`}>
-                            {brand.publishedProductCount} SPU mở bán
+                            {brand.publishedProductCount} sản phẩm mở bán
                           </p>
                         ) : null}
                       </td>
@@ -775,7 +788,7 @@ export function BrandProductLineManagerPanel({
                           className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
                             brand.isActive !== false
                               ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                              : 'border-[#7A6A5B]/35 text-[#7A6A5B]'
+                              : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
                           }`}
                         >
                           {brand.isActive !== false ? 'Hoạt động' : 'Đang ẩn'}
@@ -786,10 +799,13 @@ export function BrandProductLineManagerPanel({
                         <div className="flex shrink-0 items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setLineBrandFilter(brand.id)}
-                            className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 px-2.5 py-1 text-[10.5px]"
+                            onClick={() => {
+                              setLineBrandFilter(brand.id);
+                              onSwitchToDesignLinesForBrand?.(brand.id);
+                            }}
+                            className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
                           >
-                            Xem dòng SP
+                            Xem dòng thiết kế
                           </button>
                           {canWrite ? (
                             <button
@@ -797,9 +813,7 @@ export function BrandProductLineManagerPanel({
                               data-testid={`brand-edit-${brand.id}`}
                               onClick={() => openEditBrand(brand)}
                               className={`whitespace-nowrap rounded-full px-3 py-1 text-[10.5px] font-medium ${
-                                darkMode
-                                  ? 'bg-[#EBCF8F]/20 text-[#EBCF8F]'
-                                  : 'bg-[#1C1410] text-[#EBCF8F]'
+                                'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                               }`}
                             >
                               Sửa
@@ -826,43 +840,50 @@ export function BrandProductLineManagerPanel({
           loading={loading}
         />
       </section>
+      ) : null}
 
       {/* ===================================================================== */}
       {/* SECTION 2: PRODUCT LINES TABLE                                        */}
       {/* ===================================================================== */}
-      <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 px-6 py-4">
+      {!fixedSection || fixedSection === 'DESIGN_LINES' ? (
+      <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-5 py-3.5">
           <div className="min-w-0">
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Quản trị Dòng sản phẩm &amp; Bản quyền · /api/v1/admin/product-lines
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl">
-              Danh sách Dòng sản phẩm ({filteredLines.length})
+            <h2 className="text-base font-semibold">
+              Danh sách Dòng Thiết kế Nam ({filteredLines.length} / {YAME_DESIGN_LINES.length} dòng chuẩn)
             </h2>
-            <p className={`mt-1 text-xs ${mutedCls}`}>
-              Mỗi Dòng sản phẩm sở hữu trang Storefront riêng (/thuong-hieu/[brand]/[line]), giá treo 3D độc lập, quản trị bản quyền và liên kết trực tiếp lên Sân khấu Hero.
+            <p className={`mt-0.5 text-xs ${mutedCls}`}>
+              Mỗi Dòng thiết kế có trang trưng bày riêng trên trang bán hàng (/thuong-hieu/[thuong-hieu]/[dong]), giá treo 3D và quản lý hạn bản quyền.
             </p>
           </div>
 
-          {canWrite ? (
-            <button
-              type="button"
-              data-testid="product-line-create-btn"
-              disabled={brands.length === 0}
-              onClick={() => openCreateLine()}
-              className={`shrink-0 rounded-full px-4 py-1.5 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-45 ${
-                darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-              }`}
-            >
-              + Thêm Dòng sản phẩm
-            </button>
-          ) : null}
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {fixedSection === 'DESIGN_LINES' ? (
+              <button
+                type="button"
+                onClick={() => void onReload()}
+                disabled={loading}
+                className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs disabled:opacity-50"
+              >
+                {loading ? 'Đang tải...' : 'Làm mới'}
+              </button>
+            ) : null}
+            {canWrite ? (
+              <button
+                type="button"
+                data-testid="product-line-create-btn"
+                disabled={brands.length === 0}
+                onClick={() => openCreateLine()}
+                className="shrink-0 rounded-full bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] disabled:opacity-45"
+              >
+                + Thêm dòng thiết kế
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {/* Product Lines Filter Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#B08A4A]/15 px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--adm-border)] px-6 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={lineBrandFilter}
@@ -907,7 +928,7 @@ export function BrandProductLineManagerPanel({
         </div>
 
         {/* Product Lines Table */}
-        <div className="w-full overflow-x-auto">
+        <div className="overflow-x-auto w-full">
           <table className="w-full text-left text-xs">
             <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
               <tr>
@@ -922,7 +943,7 @@ export function BrandProductLineManagerPanel({
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#B08A4A]/15">
+            <tbody className="divide-y divide-[var(--adm-border)]">
               {loading ? (
                 <tr>
                   <td colSpan={7} className={`px-6 py-8 text-center ${mutedCls}`}>
@@ -962,7 +983,7 @@ export function BrandProductLineManagerPanel({
                           {line.nameVi}
                         </p>
                         <p className={`mt-0.5 font-mono text-[10.5px] ${goldTextCls}`}>
-                          {line.code}
+                          {line.code} · /{resolveCanonicalYaMeLineSlug(line.slug) || line.slug}
                         </p>
                         <p
                           className={`mt-0.5 max-w-[230px] truncate font-mono text-[10px] ${mutedCls}`}
@@ -1026,7 +1047,7 @@ export function BrandProductLineManagerPanel({
                               ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                               : line.status === BrandProductLineStatus.DRAFT
                                 ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                                : 'border-[#7A6A5B]/35 text-[#7A6A5B]'
+                                : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
                           }`}
                         >
                           {PRODUCT_LINE_STATUS_LABELS[line.status]}
@@ -1041,7 +1062,7 @@ export function BrandProductLineManagerPanel({
                                 type="button"
                                 data-testid={`line-assign-products-${line.id}`}
                                 onClick={() => void openAssignProductsModal(line)}
-                                className="whitespace-nowrap rounded-full border border-[#B08A4A]/50 px-2.5 py-1 text-[10.5px] font-medium hover:bg-[#B08A4A]/15"
+                                className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] font-medium hover:bg-[var(--adm-surface-subtle)]"
                               >
                                 Gán sản phẩm
                               </button>
@@ -1050,9 +1071,7 @@ export function BrandProductLineManagerPanel({
                                 data-testid={`line-edit-${line.id}`}
                                 onClick={() => openEditLine(line)}
                                 className={`whitespace-nowrap rounded-full px-3 py-1 text-[10.5px] font-medium ${
-                                  darkMode
-                                    ? 'bg-[#EBCF8F]/20 text-[#EBCF8F]'
-                                    : 'bg-[#1C1410] text-[#EBCF8F]'
+                                  'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                                 }`}
                               >
                                 Sửa
@@ -1080,550 +1099,465 @@ export function BrandProductLineManagerPanel({
           loading={loading}
         />
       </section>
-
-      {/* ===================================================================== */}
-      {/* MODAL 1: CREATE / EDIT BRAND                                          */}
-      {/* ===================================================================== */}
-      {brandModal ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Quản lý Thương hiệu"
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#0D0805]/70 p-4 sm:p-6 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveBrand}
-            className={`flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border shadow-2xl ${cardCls}`}
-          >
-            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  {brandModal.id
-                    ? 'PATCH /api/v1/admin/brands/:id'
-                    : 'POST /api/v1/admin/brands'}
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {brandModal.id ? 'Chỉnh sửa Thương hiệu' : 'Tạo Thương hiệu mới'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBrandModal(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng ✕
-              </button>
-            </div>
-
-            <div className="adm-modal-scroll min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-6 py-4 text-xs">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Tên Thương hiệu *</span>
-                  <input
-                    type="text"
-                    required
-                    value={brandModal.name}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      setBrandModal((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              name: nextName,
-                              slug: prev.slugTouched
-                                ? prev.slug
-                                : slugifyVi(nextName),
-                            }
-                          : null,
-                      );
-                    }}
-                    placeholder="VD: TryVibe Atelier"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Đường dẫn Slug *</span>
-                  <input
-                    type="text"
-                    required
-                    value={brandModal.slug}
-                    onChange={(e) =>
-                      setBrandModal({
-                        ...brandModal,
-                        slugTouched: true,
-                        slug: e.target.value,
-                      })
-                    }
-                    placeholder="tryvibe-atelier"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Xuất xứ</span>
-                  <input
-                    type="text"
-                    value={brandModal.originCountry}
-                    onChange={(e) =>
-                      setBrandModal({
-                        ...brandModal,
-                        originCountry: e.target.value,
-                      })
-                    }
-                    placeholder="Việt Nam"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Loại Thương hiệu *</span>
-                  <select
-                    value={brandModal.brandType}
-                    onChange={(e) =>
-                      setBrandModal({
-                        ...brandModal,
-                        brandType: e.target.value as BrandType,
-                      })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  >
-                    {Object.values(BrandType).map((bt) => (
-                      <option key={bt} value={bt}>
-                        {BRAND_TYPE_LABELS[bt]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Thứ tự hiển thị</span>
-                  <input
-                    type="number"
-                    value={brandModal.sortOrder}
-                    onChange={(e) =>
-                      setBrandModal({ ...brandModal, sortOrder: e.target.value })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>URL Logo thương hiệu</span>
-                  <input
-                    type="text"
-                    value={brandModal.logoUrl}
-                    onChange={(e) =>
-                      setBrandModal({ ...brandModal, logoUrl: e.target.value })
-                    }
-                    placeholder="https://.../brand-logo.webp"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>URL Ảnh bìa thương hiệu</span>
-                  <input
-                    type="text"
-                    value={brandModal.coverImageUrl}
-                    onChange={(e) =>
-                      setBrandModal({
-                        ...brandModal,
-                        coverImageUrl: e.target.value,
-                      })
-                    }
-                    placeholder="https://.../brand-cover.webp"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Câu chuyện thương hiệu</span>
-                  <textarea
-                    rows={3}
-                    value={brandModal.storyVi}
-                    onChange={(e) =>
-                      setBrandModal({ ...brandModal, storyVi: e.target.value })
-                    }
-                    placeholder="Triết lý thiết kế, nguồn gốc thủ công và di sản chất liệu..."
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
-                  <input
-                    type="checkbox"
-                    checked={brandModal.isActive}
-                    onChange={(e) =>
-                      setBrandModal({
-                        ...brandModal,
-                        isActive: e.target.checked,
-                      })
-                    }
-                    className="accent-[#B08A4A]"
-                  />
-                  <span>Hiển thị công khai trên Storefront</span>
-                </label>
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#B08A4A]/20 px-6 py-4">
-              <button
-                type="button"
-                onClick={() => setBrandModal(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={brandSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {brandSaving ? 'Đang lưu...' : 'Lưu Thương hiệu'}
-              </button>
-            </div>
-          </form>
-        </div>
       ) : null}
 
       {/* ===================================================================== */}
-      {/* MODAL 2: CREATE / EDIT PRODUCT LINE                                   */}
+      {/* DRAWER 1: CREATE / EDIT BRAND                                         */}
       {/* ===================================================================== */}
-      {lineModal ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Quản lý Dòng sản phẩm"
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#0D0805]/70 p-4 sm:p-6 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveLine}
-            className={`flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border shadow-2xl ${cardCls}`}
-          >
-            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  {lineModal.id
-                    ? 'PATCH /api/v1/admin/product-lines/:id'
-                    : 'POST /api/v1/admin/product-lines'}
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {lineModal.id
-                    ? 'Chỉnh sửa Dòng sản phẩm'
-                    : 'Tạo Dòng sản phẩm mới'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLineModal(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng ✕
-              </button>
-            </div>
+      <AdminModalShell
+        open={Boolean(brandModal)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Quản lý Thương hiệu"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        title={brandModal?.id ? 'Chỉnh sửa Thương hiệu' : 'Thêm Thương hiệu mới'}
+        onClose={() => setBrandModal(null)}
+        onSubmit={handleSaveBrand}
+        cancelLabel="Hủy bỏ"
+        submitLabel="Lưu thương hiệu"
+        submittingLabel="Đang lưu..."
+        submitting={brandSaving}
+      >
+        {brandModal ? (
+          <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
+            <div className="grid gap-3.5 sm:grid-cols-2">
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Tên thương hiệu *</span>
+                <input
+                  type="text"
+                  required
+                  value={brandModal.name}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setBrandModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            name: nextName,
+                            slug: prev.slugTouched
+                              ? prev.slug
+                              : slugifyVi(nextName),
+                          }
+                        : null,
+                    );
+                  }}
+                  placeholder="VD: TryVibe Menswear"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
 
-            <div className="adm-modal-scroll min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-6 py-4 text-xs">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Thuộc Thương hiệu *</span>
-                  <select
-                    required
-                    value={lineModal.brandId}
-                    onChange={(e) =>
-                      setLineModal({ ...lineModal, brandId: e.target.value })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  >
-                    <option value="">-- Chọn Thương hiệu --</option>
-                    {brands.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name} ({BRAND_TYPE_LABELS[b.brandType]})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Đường dẫn trang thương hiệu *</span>
+                <input
+                  type="text"
+                  required
+                  value={brandModal.slug}
+                  onChange={(e) =>
+                    setBrandModal({
+                      ...brandModal,
+                      slugTouched: true,
+                      slug: e.target.value,
+                    })
+                  }
+                  placeholder="tryvibe-menswear"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
 
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Tên Dòng sản phẩm *</span>
-                  <input
-                    type="text"
-                    required
-                    value={lineModal.nameVi}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      setLineModal((prev) => {
-                        if (!prev) return null;
-                        const b = brandById.get(prev.brandId);
-                        return {
-                          ...prev,
-                          nameVi: nextName,
-                          slug: prev.slugTouched
-                            ? prev.slug
-                            : slugifyVi(nextName),
-                          code: prev.codeTouched
-                            ? prev.code
-                            : buildProductLineCode(b?.slug, nextName),
-                        };
-                      });
-                    }}
-                    placeholder="VD: Dòng Lụa Tơ Tằm & Linen Hữu Cơ"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Quốc gia xuất xứ</span>
+                <input
+                  type="text"
+                  value={brandModal.originCountry}
+                  onChange={(e) =>
+                    setBrandModal({
+                      ...brandModal,
+                      originCountry: e.target.value,
+                    })
+                  }
+                  placeholder="Việt Nam"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
 
-                <label className="block">
-                  <span className={secondaryCls}>Đường dẫn Slug *</span>
-                  <input
-                    type="text"
-                    required
-                    value={lineModal.slug}
-                    onChange={(e) =>
-                      setLineModal({
-                        ...lineModal,
-                        slugTouched: true,
-                        slug: e.target.value,
-                      })
-                    }
-                    placeholder="lua-to-tam-linen-huu-co"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Mã Code *</span>
-                  <input
-                    type="text"
-                    required
-                    value={lineModal.code}
-                    onChange={(e) =>
-                      setLineModal({
-                        ...lineModal,
-                        codeTouched: true,
-                        code: e.target.value.toUpperCase(),
-                      })
-                    }
-                    placeholder="TVA-SILK-LINEN"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <div className={`rounded-xl border px-3.5 py-2 font-mono text-[11px] sm:col-span-2 ${subCardCls}`}>
-                  <span className={mutedCls}>URL chuẩn Storefront: </span>
-                  <strong className={goldTextCls}>
-                    {buildCanonicalProductLineUrl(
-                      lineModalBrand?.slug,
-                      lineModal.slug || slugifyVi(lineModal.nameVi),
-                    )}
-                  </strong>
-                </div>
-
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Chất liệu đặc trưng</span>
-                  <input
-                    type="text"
-                    value={lineModal.signatureMaterial}
-                    onChange={(e) =>
-                      setLineModal({
-                        ...lineModal,
-                        signatureMaterial: e.target.value,
-                      })
-                    }
-                    placeholder="VD: 100% Lụa Tơ Tằm Bảo Lộc 19 Momme & Linen Hữu Cơ Bỉ"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block sm:col-span-2">
-                  <span className={secondaryCls}>Câu chuyện dòng sản phẩm</span>
-                  <textarea
-                    rows={2}
-                    value={lineModal.storyVi}
-                    onChange={(e) =>
-                      setLineModal({ ...lineModal, storyVi: e.target.value })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className={secondaryCls}>Trạng thái</span>
-                  <select
-                    value={lineModal.status}
-                    onChange={(e) =>
-                      setLineModal({
-                        ...lineModal,
-                        status: e.target.value as BrandProductLineStatus,
-                      })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                  >
-                    {Object.values(BrandProductLineStatus).map((st) => (
-                      <option key={st} value={st}>
-                        {PRODUCT_LINE_STATUS_LABELS[st]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex cursor-pointer items-center gap-2 self-end pb-2">
-                  <input
-                    type="checkbox"
-                    checked={lineModal.enable3dRack}
-                    onChange={(e) =>
-                      setLineModal({
-                        ...lineModal,
-                        enable3dRack: e.target.checked,
-                      })
-                    }
-                    className="accent-[#B08A4A]"
-                  />
-                  <span>Bật giá treo 3D (enable3dRack)</span>
-                </label>
-
-                {/* Copyright Licensing Box */}
-                <div
-                  className={`space-y-2.5 rounded-2xl border p-3.5 sm:col-span-2 ${
-                    lineModalNeedsCopyright
-                      ? darkMode
-                        ? 'border-amber-500/45 bg-amber-950/25'
-                        : 'border-amber-400/55 bg-amber-50/70'
-                      : subCardCls
-                  }`}
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Phân loại thương hiệu *</span>
+                <select
+                  value={brandModal.brandType}
+                  onChange={(e) =>
+                    setBrandModal({
+                      ...brandModal,
+                      brandType: e.target.value as BrandType,
+                    })
+                  }
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
                 >
-                  <p className="text-[11px] font-semibold">
-                    Quản lý Bản quyền / Cấp phép dòng sản phẩm{' '}
-                    {lineModalNeedsCopyright
-                      ? '(Khuyên nhập cho hàng Đối tác / Collab)'
-                      : '(Tùy chọn — hàng nội bộ mặc định miễn bản quyền)'}
-                  </p>
-                  <div className="grid gap-2.5 sm:grid-cols-3">
-                    <label className="block">
-                      <span className={secondaryCls}>Ngày hết hạn bản quyền</span>
-                      <input
-                        type="date"
-                        value={lineModal.ngayHetHan}
-                        onChange={(e) =>
-                          setLineModal({
-                            ...lineModal,
-                            ngayHetHan: e.target.value,
-                          })
-                        }
-                        className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 font-mono text-xs outline-none ${inputCls}`}
-                      />
-                    </label>
-                    <label className="block">
-                      <span className={secondaryCls}>Đơn vị cấp phép</span>
-                      <input
-                        type="text"
-                        value={lineModal.licensorName}
-                        onChange={(e) =>
-                          setLineModal({
-                            ...lineModal,
-                            licensorName: e.target.value,
-                          })
-                        }
-                        placeholder="Tên đối tác cấp phép"
-                        className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
-                      />
-                    </label>
-                    <label className="block">
-                      <span className={secondaryCls}>Mã hợp đồng BQ</span>
-                      <input
-                        type="text"
-                        value={lineModal.licenseCode}
-                        onChange={(e) =>
-                          setLineModal({
-                            ...lineModal,
-                            licenseCode: e.target.value.toUpperCase(),
-                          })
-                        }
-                        placeholder="BQ-2026-01"
-                        className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 font-mono text-xs outline-none ${inputCls}`}
-                      />
-                    </label>
-                  </div>
+                  {Object.values(BrandType).map((bt) => (
+                    <option key={bt} value={bt}>
+                      {BRAND_TYPE_LABELS[bt]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Thứ tự hiển thị</span>
+                <input
+                  type="number"
+                  value={brandModal.sortOrder}
+                  onChange={(e) =>
+                    setBrandModal({ ...brandModal, sortOrder: e.target.value })
+                  }
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Đường dẫn ảnh Logo thương hiệu</span>
+                <input
+                  type="text"
+                  value={brandModal.logoUrl}
+                  onChange={(e) =>
+                    setBrandModal({ ...brandModal, logoUrl: e.target.value })
+                  }
+                  placeholder="/campaigns/brand-tryvibe-men-cover.webp"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Đường dẫn ảnh bìa thương hiệu</span>
+                <input
+                  type="text"
+                  value={brandModal.coverImageUrl}
+                  onChange={(e) =>
+                    setBrandModal({
+                      ...brandModal,
+                      coverImageUrl: e.target.value,
+                    })
+                  }
+                  placeholder="/campaigns/line-seventy-seven.webp"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Câu chuyện thương hiệu</span>
+                <textarea
+                  rows={3}
+                  value={brandModal.storyVi}
+                  onChange={(e) =>
+                    setBrandModal({ ...brandModal, storyVi: e.target.value })
+                  }
+                  placeholder="Triết lý thiết kế, nguồn gốc thủ công và di sản chất liệu..."
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={brandModal.isActive}
+                  onChange={(e) =>
+                    setBrandModal({
+                      ...brandModal,
+                      isActive: e.target.checked,
+                    })
+                  }
+                  className="accent-[var(--adm-text)]"
+                />
+                <span>Hiển thị công khai trên trang bán hàng</span>
+              </label>
+            </div>
+          </div>
+        ) : null}
+      </AdminModalShell>
+
+      {/* ===================================================================== */}
+      {/* DRAWER 2: CREATE / EDIT PRODUCT LINE                                  */}
+      {/* ===================================================================== */}
+      <AdminModalShell
+        open={Boolean(lineModal)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Quản lý Dòng sản phẩm"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        title={
+          lineModal?.id
+            ? 'Chỉnh sửa Dòng thiết kế'
+            : 'Thêm Dòng thiết kế mới'
+        }
+        onClose={() => setLineModal(null)}
+        onSubmit={handleSaveLine}
+        cancelLabel="Hủy bỏ"
+        submitLabel="Lưu dòng thiết kế"
+        submittingLabel="Đang lưu..."
+        submitting={lineSaving}
+      >
+        {lineModal ? (
+          <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
+            <div className="grid gap-3.5 sm:grid-cols-2">
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Thuộc thương hiệu *</span>
+                <select
+                  required
+                  value={lineModal.brandId}
+                  onChange={(e) =>
+                    setLineModal({ ...lineModal, brandId: e.target.value })
+                  }
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                >
+                  <option value="">-- Chọn thương hiệu --</option>
+                  {brands.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({BRAND_TYPE_LABELS[b.brandType]})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Tên dòng thiết kế hiển thị *</span>
+                <input
+                  type="text"
+                  required
+                  value={lineModal.nameVi}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setLineModal((prev) => {
+                      if (!prev) return null;
+                      const b = brandById.get(prev.brandId);
+                      return {
+                        ...prev,
+                        nameVi: nextName,
+                        slug: prev.slugTouched
+                          ? prev.slug
+                          : slugifyVi(nextName),
+                        code: prev.codeTouched
+                          ? prev.code
+                          : buildProductLineCode(b?.slug, nextName),
+                      };
+                    });
+                  }}
+                  placeholder="VD: Dòng Seventy Seven — Thiết Yếu Nam Mặc Hằng Ngày"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Đường dẫn dòng thiết kế *</span>
+                <input
+                  type="text"
+                  required
+                  value={lineModal.slug}
+                  onChange={(e) =>
+                    setLineModal({
+                      ...lineModal,
+                      slugTouched: true,
+                      slug: e.target.value,
+                    })
+                  }
+                  placeholder="seventy-seven"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Mã dòng thiết kế *</span>
+                <input
+                  type="text"
+                  required
+                  value={lineModal.code}
+                  onChange={(e) =>
+                    setLineModal({
+                      ...lineModal,
+                      codeTouched: true,
+                      code: e.target.value.toUpperCase(),
+                    })
+                  }
+                  placeholder="TV-SEVENTY-SEVEN"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                />
+              </label>
+
+              <div className={`rounded-xl border px-3.5 py-2 font-mono text-[11px] sm:col-span-2 ${subCardCls}`}>
+                <span className={mutedCls}>Đường dẫn trang bán hàng: </span>
+                <strong className={goldTextCls}>
+                  {buildCanonicalProductLineUrl(
+                    lineModalBrand?.slug,
+                    lineModal.slug || slugifyVi(lineModal.nameVi),
+                  )}
+                </strong>
+              </div>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Chất liệu đặc trưng</span>
+                <input
+                  type="text"
+                  value={lineModal.signatureMaterial}
+                  onChange={(e) =>
+                    setLineModal({
+                      ...lineModal,
+                      signatureMaterial: e.target.value,
+                    })
+                  }
+                  placeholder="VD: 100% Cotton Compact 2C 240gsm & Pique Thoáng Khí"
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>Câu chuyện dòng thiết kế</span>
+                <textarea
+                  rows={2}
+                  value={lineModal.storyVi}
+                  onChange={(e) =>
+                    setLineModal({ ...lineModal, storyVi: e.target.value })
+                  }
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>Trạng thái trưng bày</span>
+                <select
+                  value={lineModal.status}
+                  onChange={(e) =>
+                    setLineModal({
+                      ...lineModal,
+                      status: e.target.value as BrandProductLineStatus,
+                    })
+                  }
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                >
+                  {Object.values(BrandProductLineStatus).map((st) => (
+                    <option key={st} value={st}>
+                      {PRODUCT_LINE_STATUS_LABELS[st]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 self-end pb-2">
+                <input
+                  type="checkbox"
+                  checked={lineModal.enable3dRack}
+                  onChange={(e) =>
+                    setLineModal({
+                      ...lineModal,
+                      enable3dRack: e.target.checked,
+                    })
+                  }
+                  className="accent-[var(--adm-text)]"
+                />
+                <span>Bật kệ treo 3D trực quan trên trang bán hàng</span>
+              </label>
+
+              {/* Copyright Licensing Box */}
+              <div
+                className={`space-y-2.5 rounded-2xl border p-3.5 sm:col-span-2 ${
+                  lineModalNeedsCopyright
+                    ? 'border-amber-500/45 bg-amber-500/12'
+                    : subCardCls
+                }`}
+              >
+                <p className="text-[11px] font-semibold">
+                  Quản lý Bản quyền / Cấp phép dòng thiết kế{' '}
+                  {lineModalNeedsCopyright
+                    ? '(Khuyên nhập cho hàng Đối tác / Hợp tác giới hạn)'
+                    : '(Tùy chọn — hàng nội bộ mặc định miễn bản quyền)'}
+                </p>
+                <div className="grid gap-2.5 sm:grid-cols-3">
+                  <label className="block">
+                    <span className={secondaryCls}>Ngày hết hạn bản quyền</span>
+                    <input
+                      type="date"
+                      value={lineModal.ngayHetHan}
+                      onChange={(e) =>
+                        setLineModal({
+                          ...lineModal,
+                          ngayHetHan: e.target.value,
+                        })
+                      }
+                      className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 font-mono text-xs outline-none ${inputCls}`}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className={secondaryCls}>Đơn vị cấp phép</span>
+                    <input
+                      type="text"
+                      value={lineModal.licensorName}
+                      onChange={(e) =>
+                        setLineModal({
+                          ...lineModal,
+                          licensorName: e.target.value,
+                        })
+                      }
+                      placeholder="Tên đối tác cấp phép"
+                      className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className={secondaryCls}>Mã hợp đồng bản quyền</span>
+                    <input
+                      type="text"
+                      value={lineModal.licenseCode}
+                      onChange={(e) =>
+                        setLineModal({
+                          ...lineModal,
+                          licenseCode: e.target.value.toUpperCase(),
+                        })
+                      }
+                      placeholder="BQ-2026-01"
+                      className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 font-mono text-xs outline-none ${inputCls}`}
+                    />
+                  </label>
                 </div>
               </div>
             </div>
-
-            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#B08A4A]/20 px-6 py-4">
-              <button
-                type="button"
-                onClick={() => setLineModal(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={lineSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {lineSaving ? 'Đang lưu...' : 'Lưu Dòng sản phẩm'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+      </AdminModalShell>
 
       {/* ===================================================================== */}
-      {/* MODAL 3: BULK ASSIGN PRODUCTS TO PRODUCT LINE                         */}
+      {/* DRAWER 3: BULK ASSIGN PRODUCTS TO PRODUCT LINE                        */}
       {/* ===================================================================== */}
-      {assigningLine ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          data-testid="assign-products-line-modal"
-          aria-label="Gán sản phẩm vào Dòng sản phẩm"
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#0D0805]/72 p-4 sm:p-6 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveAssignedProducts}
-            className={`flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl border shadow-2xl ${cardCls}`}
-          >
-            {/* Pinned Header */}
-            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-              <div className="min-w-0">
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  POST /api/v1/admin/product-lines/:id/assign-products
-                </p>
-                <h3 className="font-editorial mt-0.5 truncate text-2xl">
-                  Gán sản phẩm vào: {assigningLine.nameVi}
-                </h3>
-                <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
-                  Đã chọn{' '}
-                  <strong className={goldTextCls}>
-                    {assignSelectedIds.length}
-                  </strong>{' '}
-                  SPU · Chế độ áp dụng bên dưới quyết định ghi đè, thêm mới hay gỡ bỏ.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAssigningLine(null)}
-                className="shrink-0 rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng ✕
-              </button>
-            </div>
-
+      <AdminModalShell
+        open={Boolean(assigningLine)}
+        darkMode={darkMode}
+        layout="drawer"
+        testId="assign-products-line-modal"
+        ariaLabel="Gán sản phẩm vào Dòng sản phẩm"
+        maxWidthClassName="max-w-4xl"
+        eyebrow=""
+        title={assigningLine ? `Gán sản phẩm vào dòng: ${assigningLine.nameVi}` : ''}
+        headerExtra={
+          assigningLine ? (
+            <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
+              Đã chọn <strong className={goldTextCls}>{assignSelectedIds.length}</strong> sản phẩm · Chọn chế độ áp dụng bên dưới.
+            </p>
+          ) : null
+        }
+        onClose={() => setAssigningLine(null)}
+        onSubmit={handleSaveAssignedProducts}
+        cancelLabel="Hủy bỏ"
+        submitLabel={`Áp dụng (${assignSelectedIds.length} sản phẩm)`}
+        submittingLabel="Đang cập nhật..."
+        submitting={assignSaving}
+        submitTestId="assign-products-submit-btn"
+      >
+        {assigningLine ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {/* Filter & Mode Toolbar */}
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-[#B08A4A]/15 px-6 py-3 text-xs">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-[var(--adm-border)] px-6 py-3 text-xs">
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="search"
                   value={assignSearch}
                   onChange={(e) => setAssignSearch(e.target.value)}
-                  placeholder="Tìm tên SPU, slug, chất liệu..."
+                  placeholder="Tìm tên sản phẩm, đường dẫn, chất liệu..."
                   className={`w-56 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
                 />
                 <select
@@ -1640,7 +1574,7 @@ export function BrandProductLineManagerPanel({
                     Tất cả sản phẩm ({assignCatalogProducts.length})
                   </option>
                   <option value="IN_LINE">
-                    Đang được tick ({assignSelectedIds.length})
+                    Đang được chọn ({assignSelectedIds.length})
                   </option>
                   <option value="UNASSIGNED">Chưa gắn dòng nào</option>
                 </select>
@@ -1655,9 +1589,9 @@ export function BrandProductLineManagerPanel({
                   aria-label="Chế độ gán sản phẩm"
                   className={`rounded-full border px-3 py-1.5 text-xs font-medium outline-none ${inputCls}`}
                 >
-                  <option value="SET">SET — Đồng bộ đúng danh sách đã tick</option>
-                  <option value="ADD">ADD — Thêm các mẫu đã tick vào dòng</option>
-                  <option value="REMOVE">REMOVE — Gỡ các mẫu đã tick khỏi dòng</option>
+                  <option value="SET">Đồng bộ đúng danh sách đã chọn</option>
+                  <option value="ADD">Thêm các mẫu đã chọn vào dòng</option>
+                  <option value="REMOVE">Gỡ các mẫu đã chọn khỏi dòng</option>
                 </select>
                 <button
                   type="button"
@@ -1667,14 +1601,14 @@ export function BrandProductLineManagerPanel({
                       Array.from(new Set([...prev, ...pageIds])),
                     );
                   }}
-                  className="rounded-full border border-[#B08A4A]/40 px-2.5 py-1 text-[11px]"
+                  className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[11px]"
                 >
                   Chọn trang này
                 </button>
                 <button
                   type="button"
                   onClick={() => setAssignSelectedIds([])}
-                  className="rounded-full border border-[#B08A4A]/40 px-2.5 py-1 text-[11px]"
+                  className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[11px]"
                 >
                   Bỏ chọn hết
                 </button>
@@ -1683,19 +1617,19 @@ export function BrandProductLineManagerPanel({
 
             {/* Scrollable Paginated Table */}
             <div className="adm-modal-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain">
-              <div className="w-full overflow-x-auto">
+              <div className="overflow-x-auto w-full">
                 <table className="w-full text-left text-xs">
                   <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                     <tr>
                       <th className="w-10 px-4 py-2.5 text-center">Chọn</th>
-                      <th className="px-4 py-2.5">Sản phẩm (SPU)</th>
+                      <th className="px-4 py-2.5">Sản phẩm</th>
                       <th className="whitespace-nowrap px-4 py-2.5">Danh mục</th>
-                      <th className="px-4 py-2.5">Dòng SP hiện tại</th>
-                      <th className="whitespace-nowrap px-4 py-2.5">Giá từ</th>
+                      <th className="px-4 py-2.5">Dòng hiện tại</th>
+                      <th className="whitespace-nowrap px-4 py-2.5">Giá bán</th>
                       <th className="whitespace-nowrap px-4 py-2.5">Trạng thái</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#B08A4A]/15">
+                  <tbody className="divide-y divide-[var(--adm-border)]">
                     {assignLoading ? (
                       <tr>
                         <td colSpan={6} className={`px-6 py-8 text-center ${mutedCls}`}>
@@ -1716,9 +1650,7 @@ export function BrandProductLineManagerPanel({
                             key={prod.id}
                             className={
                               checked
-                                ? darkMode
-                                  ? 'bg-[#B08A4A]/12'
-                                  : 'bg-[#FBF5E8]/80'
+                                ? 'bg-[var(--adm-surface-subtle)]'
                                 : ''
                             }
                           >
@@ -1728,7 +1660,7 @@ export function BrandProductLineManagerPanel({
                                 checked={checked}
                                 onChange={() => handleToggleAssignProduct(prod.id)}
                                 aria-label={`Chọn ${prod.name}`}
-                                className="h-4 w-4 accent-[#B08A4A]"
+                                className="h-4 w-4 accent-[var(--adm-text)]"
                               />
                             </td>
                             <td className="px-4 py-2.5">
@@ -1764,8 +1696,12 @@ export function BrandProductLineManagerPanel({
                               {formatVndCompact(prod.minPriceVnd)}
                             </td>
                             <td className="whitespace-nowrap px-4 py-2.5">
-                              <span className="rounded-full border border-[#B08A4A]/35 px-2 py-0.5 font-mono text-[10px]">
-                                {prod.status}
+                              <span className="rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 text-[10px] font-medium">
+                                {prod.status === 'PUBLISHED'
+                                  ? 'Đang bán'
+                                  : prod.status === 'ARCHIVED'
+                                    ? 'Lưu trữ'
+                                    : 'Bản nháp'}
                               </span>
                             </td>
                           </tr>
@@ -1777,7 +1713,7 @@ export function BrandProductLineManagerPanel({
               </div>
             </div>
 
-            <div className="shrink-0 border-t border-[#B08A4A]/15">
+            <div className="shrink-0 border-t border-[var(--adm-border)]">
               <PaginationBar
                 compact
                 page={assignPag.page}
@@ -1790,34 +1726,9 @@ export function BrandProductLineManagerPanel({
                 loading={assignLoading}
               />
             </div>
-
-            {/* Pinned Footer */}
-            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#B08A4A]/20 px-6 py-4">
-              <button
-                type="button"
-                onClick={() => setAssigningLine(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={assignSaving}
-                data-testid="assign-products-submit-btn"
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {assignSaving
-                  ? 'Đang cập nhật...'
-                  : `Áp dụng (${assignSelectedIds.length} SPU · ${assignMode})`}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+      </AdminModalShell>
     </div>
   );
 }

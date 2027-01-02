@@ -12,6 +12,9 @@ import {
   type Role,
 } from '@atelier/contracts';
 import { adminFetch, buildQueryString } from '@/lib/api-client';
+import { formatDateTimeVi, formatVnd } from '@/lib/admin-format';
+
+export { formatDateTimeVi, formatVnd };
 
 export interface BiFilterState {
   range: BiAnalyticsRange;
@@ -41,10 +44,6 @@ export interface BiFilterOption {
   code?: string;
 }
 
-export function formatVnd(amount: number): string {
-  return `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
-}
-
 export function formatVndCompact(amount: number): string {
   const abs = Math.abs(amount);
   if (abs >= 1_000_000_000) {
@@ -64,26 +63,15 @@ export function formatShortDateVi(raw: string): string {
   return raw;
 }
 
-export function formatDateTimeVi(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 16);
-  }
-}
-
 export const ORDER_CHANNEL_LABELS_VI: Readonly<Record<string, string>> = {
   [OrderChannel.STOREFRONT]: 'Storefront (Website)',
   [OrderChannel.SHOWROOM_POS]: 'Showroom POS',
   [OrderChannel.TELESALE]: 'Telesale / Tư vấn',
   [OrderChannel.ZALO_OA]: 'Zalo OA',
+  [OrderChannel.TIKTOK_SHOP]: 'TikTok Shop',
+  [OrderChannel.SHOPEE_SHOP]: 'Shopee',
+  [OrderChannel.FACEBOOK_MESSENGER]: 'Facebook Messenger',
+  [OrderChannel.KOL_SEEDING]: 'Tặng mẫu KOL (0₫)',
   [OrderChannel.DRAFT]: 'Đơn nháp',
 };
 
@@ -135,21 +123,21 @@ export function getGmroiBandBadgeMeta(
         labelVi: 'Xuất sắc (EXCELLENT)',
         cls: darkMode
           ? 'border-emerald-400/45 bg-emerald-950/65 text-emerald-300'
-          : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]',
+          : 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]',
       };
     case BiGmroiBand.HEALTHY:
       return {
         labelVi: 'Tốt (HEALTHY)',
         cls: darkMode
-          ? 'border-[#EBCF8F]/45 bg-[#2D2117] text-[#EBCF8F]'
-          : 'border-[#B08A4A]/50 bg-[#F4EBDA] text-[#7A571F]',
+          ? 'border-blue-400/45 bg-blue-950/55 text-blue-300'
+          : 'border-[#1D4ED8]/30 bg-blue-50 text-[#1D4ED8]',
       };
     case BiGmroiBand.WATCH:
       return {
         labelVi: 'Theo dõi (WATCH)',
         cls: darkMode
           ? 'border-amber-400/45 bg-amber-950/55 text-amber-300'
-          : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]',
+          : 'border-[#B45309]/35 bg-[#B45309]/10 text-[#B45309]',
       };
     case BiGmroiBand.LOW:
     default:
@@ -157,7 +145,7 @@ export function getGmroiBandBadgeMeta(
         labelVi: 'Thấp (LOW)',
         cls: darkMode
           ? 'border-rose-400/45 bg-rose-950/55 text-rose-300'
-          : 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]',
+          : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]',
       };
   }
 }
@@ -417,13 +405,14 @@ export async function fetchCanonicalBiPnlWaterfall(
   roles: readonly Role[],
   filters: Partial<BiFilterState> = {},
   timeoutMs = 15_000,
+  signal?: AbortSignal,
 ): Promise<CanonicalBiPnlFetchResult> {
   const callerCanReadCost = canReadCostPrice(roles);
   const qs = buildBiPnlQueryString(filters);
 
   const primary = await adminFetch<BiPnlWaterfallResponseDto>(
     `/api/v1/admin/bi/pnl-waterfall${qs}`,
-    { timeoutMs },
+    { timeoutMs, signal },
   );
 
   if (primary.ok && primary.data && typeof primary.data.gmvVnd === 'number') {
@@ -433,6 +422,16 @@ export async function fetchCanonicalBiPnlWaterfall(
       data: primary.data,
       legacy: null,
       errorMessage: null,
+    };
+  }
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      source: 'none',
+      data: null,
+      legacy: null,
+      errorMessage: 'Đã hủy truy vấn P&L Waterfall do chuyển tab.',
     };
   }
 
@@ -449,7 +448,7 @@ export async function fetchCanonicalBiPnlWaterfall(
 
   const fallback = await adminFetch<PnlWaterfallResponse>(
     `/api/v1/admin/reports/pnl-waterfall${legacyQs}`,
-    { timeoutMs },
+    { timeoutMs, signal },
   );
 
   if (fallback.ok && fallback.data && typeof fallback.data.gmvVnd === 'number') {

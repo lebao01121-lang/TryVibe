@@ -14,11 +14,13 @@ import {
   Role,
   calculateKolPitWithholdingVnd,
   formatRoleLabelVi,
-  hasPermission,
   type AffiliateCommissionDto,
   type AttributionAnalyticsDto,
   type KolAffiliateDto,
   type KolCommissionTierRule,
+  type KolProductKpiContractDto,
+  type KolVideoSubmissionDto,
+  type KolViewRewardRuleDto,
   type MediaAssetDto,
   type ProductSpuDto,
 } from '@atelier/contracts';
@@ -30,13 +32,22 @@ import {
 import {
   adminFetch,
   buildQueryString,
+  buildStorefrontLiveUrl,
   extractList,
   getAdminSession,
+  hasAdminPermission,
+  isSafeExternalHttpUrl,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { formatDateTimeVi, formatVnd as FORMAT_VND } from '@/lib/admin-format';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '@/components/AdminModalShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import { KolKpiContractsPanel } from './affiliates/KolKpiContractsPanel';
+import { KolPortalTokenDrawer } from './affiliates/KolPortalTokenDrawer';
+import { KolVideoViewRewardsPanel } from './affiliates/KolVideoViewRewardsPanel';
+import { computeUnsettledKolBonuses } from './affiliates/kol-affiliate-helpers';
 
 export interface AffiliateReferralNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -53,7 +64,14 @@ export interface AffiliateReferralTabProps {
   onRefreshOverview?: () => void;
 }
 
-type AffSection = 'analytics' | 'directory' | 'seedings' | 'settlements' | 'commissions';
+type AffSection =
+  | 'analytics'
+  | 'directory'
+  | 'kpi-contracts'
+  | 'video-views'
+  | 'seedings'
+  | 'settlements'
+  | 'commissions';
 
 interface CampaignSelectItem {
   id: string;
@@ -137,6 +155,7 @@ interface KolSettlementRowView {
   commissionApprovedVnd: number;
   castingFeeVnd: number;
   kpiBonusVnd: number;
+  viewBonusVnd?: number;
   grossPayoutVnd: number;
   pitWithholdingApplied?: boolean;
   pitTaxWithheldVnd: number;
@@ -177,22 +196,29 @@ const VN_BANK_BINS = [
 ] as const;
 
 const TIER_LABEL: Record<KolTierLevel, string> = {
-  [KolTierLevel.NANO]: 'Tầng 1 · NANO (< 10K)',
-  [KolTierLevel.MICRO]: 'Tầng 2 · MICRO (10K–100K)',
-  [KolTierLevel.MACRO]: 'Tầng 3 · MACRO (100K–500K)',
-  [KolTierLevel.AMBASSADOR]: 'Tầng 4 · AMBASSADOR (Đại sứ)',
+  [KolTierLevel.NANO]: 'Tầng 1 · Nhỏ (< 10K theo dõi)',
+  [KolTierLevel.MICRO]: 'Tầng 2 · Trung bình (10K–100K)',
+  [KolTierLevel.MACRO]: 'Tầng 3 · Lớn (100K–500K)',
+  [KolTierLevel.AMBASSADOR]: 'Tầng 4 · Đại sứ thương hiệu',
 };
 
 const DELIVERABLE_STATUS_LABEL: Record<KolDeliverableStatus, string> = {
-  [KolDeliverableStatus.SENT_SAMPLE]: 'SENT_SAMPLE · Đã gửi mẫu',
-  [KolDeliverableStatus.CONTENT_POSTED]: 'CONTENT_POSTED · Đã trả bài',
-  [KolDeliverableStatus.OVERDUE]: 'OVERDUE · Quá hạn trả bài',
+  [KolDeliverableStatus.SENT_SAMPLE]: 'Đã gửi mẫu',
+  [KolDeliverableStatus.CONTENT_POSTED]: 'Đã đăng bài',
+  [KolDeliverableStatus.OVERDUE]: 'Quá hạn trả bài',
 };
 
 const SETTLEMENT_STATUS_LABEL: Record<KolSettlementStatus, string> = {
-  [KolSettlementStatus.DRAFT]: 'DRAFT · Nháp quyết toán',
-  [KolSettlementStatus.APPROVED]: 'APPROVED · Đã duyệt chi',
-  [KolSettlementStatus.PAID]: 'PAID · Đã tất toán UNC',
+  [KolSettlementStatus.DRAFT]: 'Bản nháp',
+  [KolSettlementStatus.APPROVED]: 'Đã duyệt chi',
+  [KolSettlementStatus.PAID]: 'Đã chi trả',
+};
+
+const AFF_STATUS_LABEL: Record<string, string> = {
+  ACTIVE: 'Đang chạy',
+  PENDING: 'Chờ duyệt',
+  PAUSED: 'Tạm dừng',
+  SUSPENDED: 'Tạm ngưng',
 };
 
 function resolveMediaUrl(asset: MediaAssetDto & { url?: string }): string | null {
@@ -207,25 +233,6 @@ function resolveMediaUrl(asset: MediaAssetDto & { url?: string }): string | null
   return null;
 }
 
-const STOREFRONT_BASE_URL =
-  process.env.NEXT_PUBLIC_STOREFRONT_URL || 'http://127.0.0.1:3000';
-
-const FORMAT_VND = (amount: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
-
-function formatDateTimeVi(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16);
-  return new Intl.DateTimeFormat('vi-VN', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(dt);
-}
-
 const CHANNEL_LABEL: Record<AffiliateChannelType, string> = {
   [AffiliateChannelType.TIKTOK]: 'TikTok',
   [AffiliateChannelType.INSTAGRAM]: 'Instagram',
@@ -235,11 +242,11 @@ const CHANNEL_LABEL: Record<AffiliateChannelType, string> = {
 };
 
 const COMMISSION_STATUS_LABEL: Record<AffiliateCommissionStatus, string> = {
-  [AffiliateCommissionStatus.PENDING]: 'PENDING · Chờ 14 ngày',
-  [AffiliateCommissionStatus.APPROVED]: 'APPROVED · Đủ điều kiện chi trả',
-  [AffiliateCommissionStatus.PAID]: 'PAID · Đã tất toán',
-  [AffiliateCommissionStatus.CLAWBACK_RMA]: 'CLAWBACK_RMA · Thu hồi RMA',
-  [AffiliateCommissionStatus.CANCELLED]: 'CANCELLED · Đơn hủy',
+  [AffiliateCommissionStatus.PENDING]: 'Chờ đối soát 14 ngày',
+  [AffiliateCommissionStatus.APPROVED]: 'Đủ điều kiện chi trả',
+  [AffiliateCommissionStatus.PAID]: 'Đã chi trả',
+  [AffiliateCommissionStatus.CLAWBACK_RMA]: 'Thu hồi do hoàn trả',
+  [AffiliateCommissionStatus.CANCELLED]: 'Đơn đã hủy',
 };
 
 const EMPTY_AFF_FORM: AffiliateFormState = {
@@ -266,7 +273,7 @@ const EMPTY_AFF_FORM: AffiliateFormState = {
   pitWithholdingEnabled: true,
 };
 
-const DONUT_PALETTE = ['#B08A4A', '#2E6B47', '#3B6EA5', '#D9822B', '#8B2E2E', '#6B4E71'];
+const DONUT_PALETTE = ['#111111', '#15803D', '#2563EB', '#B45309', '#C81E1E', '#6D28D9'];
 
 export function AffiliateReferralTab({
   roles: rolesProp,
@@ -284,7 +291,7 @@ export function AffiliateReferralTab({
   const canManageAffiliates = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE),
+      hasAdminPermission(roles, Permission.MARKETING_CAMPAIGN_MANAGE),
     [roles],
   );
   // STRICT Gate: Affiliate Payout Settlement is EXCLUSIVELY SUPER_ADMIN + 2FA!
@@ -300,7 +307,7 @@ export function AffiliateReferralTab({
     [onNotify],
   );
 
-  const [section, setSection] = useState<AffSection>('analytics');
+  const [section, setSection] = useState<AffSection>('directory');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -308,9 +315,15 @@ export function AffiliateReferralTab({
   const [commissions, setCommissions] = useState<AffiliateCommissionDto[]>([]);
   const [analytics, setAnalytics] = useState<AttributionAnalyticsDto | null>(null);
   const [campaigns, setCampaigns] = useState<CampaignSelectItem[]>([]);
+  const [products, setProducts] = useState<ProductSpuDto[]>([]);
   const [skuOptions, setSkuOptions] = useState<SkuOptionItem[]>([]);
   const [seedings, setSeedings] = useState<KolSeedingRowView[]>([]);
   const [settlements, setSettlements] = useState<KolSettlementRowView[]>([]);
+  const [kpiContracts, setKpiContracts] = useState<KolProductKpiContractDto[]>([]);
+  const [viewRules, setViewRules] = useState<KolViewRewardRuleDto[]>([]);
+  const [kolVideos, setKolVideos] = useState<KolVideoSubmissionDto[]>([]);
+  const [portalTokenAffiliate, setPortalTokenAffiliate] =
+    useState<KolAffiliateDto | null>(null);
 
   // Filters
   const [commStatusFilter, setCommStatusFilter] = useState<'ALL' | AffiliateCommissionStatus>('ALL');
@@ -403,14 +416,28 @@ export function AffiliateReferralTab({
       affiliateId: commAffiliateFilter !== 'ALL' ? commAffiliateFilter : undefined,
       limit: 200,
     });
-    const [affRes, commRes, attrRes, campRes, prodRes, seedRes, settleRes] = await Promise.all([
+    const [
+      affRes,
+      commRes,
+      attrRes,
+      campRes,
+      prodRes,
+      seedRes,
+      settleRes,
+      kpiRes,
+      rulesRes,
+      videosRes,
+    ] = await Promise.all([
       adminFetch<unknown>('/api/v1/admin/affiliates'),
       adminFetch<unknown>(`/api/v1/admin/affiliates/commissions${qs}`),
       adminFetch<AttributionAnalyticsDto>('/api/v1/admin/analytics/attribution'),
       adminFetch<unknown>('/api/v1/admin/campaigns?limit=100'),
-      adminFetch<unknown>('/api/v1/admin/products?limit=100'),
+      adminFetch<unknown>('/api/v1/admin/products?limit=200&pageSize=200'),
       adminFetch<unknown>('/api/v1/admin/affiliates/seedings?limit=200'),
       adminFetch<unknown>('/api/v1/admin/affiliates/settlements?limit=200'),
+      adminFetch<unknown>('/api/v1/admin/kol-kpi-contracts?limit=200'),
+      adminFetch<unknown>('/api/v1/admin/kol-view-rules?limit=100'),
+      adminFetch<unknown>('/api/v1/admin/kol-videos?limit=200'),
     ]);
 
     if (affRes.ok) {
@@ -451,6 +478,7 @@ export function AffiliateReferralTab({
 
     if (prodRes.ok) {
       const prods = extractList<ProductSpuDto>(prodRes.data, ['items', 'products', 'list']);
+      setProducts(prods);
       const flattened: SkuOptionItem[] = [];
       for (const p of prods) {
         const variantSkus = (p.variants ?? []).flatMap((v) =>
@@ -487,6 +515,24 @@ export function AffiliateReferralTab({
       );
     }
 
+    if (kpiRes.ok) {
+      setKpiContracts(
+        extractList<KolProductKpiContractDto>(kpiRes.data, ['items', 'contracts', 'list']),
+      );
+    }
+
+    if (rulesRes.ok) {
+      setViewRules(
+        extractList<KolViewRewardRuleDto>(rulesRes.data, ['items', 'rules', 'list']),
+      );
+    }
+
+    if (videosRes.ok) {
+      setKolVideos(
+        extractList<KolVideoSubmissionDto>(videosRes.data, ['items', 'videos', 'list']),
+      );
+    }
+
     setLoading(false);
   }, [commAffiliateFilter, commStatusFilter, utmKolCode]);
 
@@ -496,7 +542,7 @@ export function AffiliateReferralTab({
 
   const generatedUtmUrl = useMemo(() => {
     const cleanPath = utmPath.startsWith('/') ? utmPath : `/${utmPath}`;
-    const base = `${STOREFRONT_BASE_URL.replace(/\/+$/, '')}${cleanPath}`;
+    const base = buildStorefrontLiveUrl(cleanPath);
     const params = new URLSearchParams();
     if (utmSource.trim()) params.set('utm_source', utmSource.trim());
     if (utmMedium.trim()) params.set('utm_medium', utmMedium.trim());
@@ -675,7 +721,7 @@ export function AffiliateReferralTab({
         campaigns.find((c) => c.id === assignCampaignId)?.name ?? 'Chiến dịch';
       const trackingUrl = String(
         res.data.trackingUrl ??
-          `${STOREFRONT_BASE_URL}/bo-suu-tap?ref=${assignModalAff.code}`,
+          `${buildStorefrontLiveUrl('/bo-suu-tap')}?ref=${assignModalAff.code}`,
       );
       const vCode =
         typeof res.data.voucherCode === 'string'
@@ -860,21 +906,37 @@ export function AffiliateReferralTab({
       ),
     [unlockedCommissionsForSettleKol],
   );
+  const unsettledKolBonuses = useMemo(
+    () =>
+      computeUnsettledKolBonuses({
+        affiliateId: settleAffiliateId,
+        campaignId: settleCampaignId || null,
+        kpiContracts,
+        videos: kolVideos,
+      }),
+    [settleAffiliateId, settleCampaignId, kpiContracts, kolVideos],
+  );
   const settlementPreview = useMemo(() => {
     const casting = Math.max(0, Math.round(Number(settleCastingFee || 0)));
-    const kpi = Math.max(0, Math.round(Number(settleKpiBonus || 0)));
-    const gross = unlockedCommissionSumVnd + casting + kpi;
+    const hasExplicitKpiOverride = settleKpiBonus.trim() !== '';
+    const kpi = hasExplicitKpiOverride
+      ? Math.max(0, Math.round(Number(settleKpiBonus || 0)))
+      : unsettledKolBonuses.unsettledKpiBonusVnd;
+    const viewBonus = unsettledKolBonuses.unsettledViewBonusVnd;
+    const gross = unlockedCommissionSumVnd + casting + kpi + viewBonus;
     const pitEnabled = selectedSettleAffiliate?.pitWithholdingEnabled !== false;
     return {
       ...calculateKolPitWithholdingVnd(gross, pitEnabled),
       pitEnabled,
       casting,
       kpi,
+      viewBonus,
     };
   }, [
     unlockedCommissionSumVnd,
     settleCastingFee,
     settleKpiBonus,
+    unsettledKolBonuses,
     selectedSettleAffiliate,
   ]);
 
@@ -885,7 +947,7 @@ export function AffiliateReferralTab({
     setSettlePeriodFrom('');
     setSettlePeriodTo('');
     setSettleCastingFee(String(firstAff?.fixedCastingFeeVnd ?? 0));
-    setSettleKpiBonus('0');
+    setSettleKpiBonus('');
     setSettleNote('');
     setSettlementModalOpen(true);
   };
@@ -894,6 +956,7 @@ export function AffiliateReferralTab({
     event.preventDefault();
     if (!canManageAffiliates || !settleAffiliateId) return;
     setSettleSaving(true);
+    const hasExplicitKpiOverride = settleKpiBonus.trim() !== '';
     const res = await adminFetch<KolSettlementRowView>(
       '/api/v1/admin/affiliates/settlements',
       {
@@ -908,7 +971,11 @@ export function AffiliateReferralTab({
           periodFrom: settlePeriodFrom ? new Date(settlePeriodFrom).toISOString() : null,
           periodTo: settlePeriodTo ? new Date(settlePeriodTo).toISOString() : null,
           castingFeeVnd: Math.max(0, Math.round(Number(settleCastingFee || 0))),
-          kpiBonusVnd: Math.max(0, Math.round(Number(settleKpiBonus || 0))),
+          kpiBonusVnd: hasExplicitKpiOverride
+            ? Math.max(0, Math.round(Number(settleKpiBonus || 0)))
+            : undefined,
+          autoCalculateKpiBonus: true,
+          autoIncludeViewBonus: true,
           pitWithholdingEnabled: selectedSettleAffiliate?.pitWithholdingEnabled !== false,
           note: settleNote.trim() || null,
         }),
@@ -984,14 +1051,14 @@ export function AffiliateReferralTab({
       setMarkPaidUncAssetId(res.data.id || res.data.assetId || null);
       notify({
         kind: 'success',
-        title: 'ĐÃ TẢI LÊN ẢNH ỦY NHIỆM CHI (UNC)',
-        message: `Đã lưu chứng từ ${file.name} (PAYMENT_ADVICE) vào MinIO.`,
+        title: 'ĐÃ TẢI LÊN ẢNH ỦY NHIỆM CHI',
+        message: `Đã lưu chứng từ ${file.name} vào kho lưu trữ chứng từ.`,
       });
     } else {
       notify({
         kind: 'error',
-        title: 'TẢI ẢNH UNC THẤT BẠI',
-        message: res.error?.message || 'Không thể tải ảnh Ủy nhiệm chi lên MinIO.',
+        title: 'TẢI ẢNH CHỨNG TỪ THẤT BẠI',
+        message: res.error?.message || 'Không thể tải ảnh Ủy nhiệm chi lên kho lưu trữ.',
       });
     }
   };
@@ -1003,7 +1070,7 @@ export function AffiliateReferralTab({
       notify({
         kind: 'error',
         title: 'THIẾU CHỨNG TỪ TẤT TOÁN',
-        message: 'Cần nhập Mã giao dịch ngân hàng (bankRefCode) và tải lên ảnh Ủy nhiệm chi (UNC).',
+        message: 'Cần nhập Mã giao dịch ngân hàng và tải lên ảnh Ủy nhiệm chi.',
       });
       return;
     }
@@ -1025,8 +1092,8 @@ export function AffiliateReferralTab({
       setMarkPaidSettlement(null);
       notify({
         kind: 'success',
-        title: 'ĐÃ TẤT TOÁN PHIẾU KOL (PAID · AUDIT LOGGED)',
-        message: `Phiếu ${markPaidSettlement.settlementCode} đã tất toán PAID với mã GD ${markPaidBankRef.trim()}.`,
+        title: 'ĐÃ TẤT TOÁN PHIẾU KOL',
+        message: `Phiếu ${markPaidSettlement.settlementCode} đã tất toán với mã giao dịch ${markPaidBankRef.trim()}.`,
       });
       await loadAll();
       onRefreshOverview?.();
@@ -1072,8 +1139,8 @@ export function AffiliateReferralTab({
       setPayoutNote('');
       notify({
         kind: 'success',
-        title: 'TẤT TOÁN HOA HỒNG KOL (AUDIT LOGGED)',
-        message: `Đã tất toán ${selectedCommissionIds.length} khoản hoa hồng (${FORMAT_VND(selectedPayoutTotalVnd)}) sang PAID.`,
+        title: 'ĐÃ TẤT TOÁN HOA HỒNG KOL',
+        message: `Đã tất toán ${selectedCommissionIds.length} khoản hoa hồng (${FORMAT_VND(selectedPayoutTotalVnd)}).`,
       });
       await loadAll();
       onRefreshOverview?.();
@@ -1143,10 +1210,96 @@ export function AffiliateReferralTab({
     [settlements, settlementStatusFilter, settlementAffiliateFilter],
   );
 
-  const affiliatesPag = usePagination(affiliates, {
+  const [affSearch, setAffSearch] = useState('');
+  const [affStatusFilter, setAffStatusFilter] = useState<
+    'ALL' | 'PENDING' | 'ACTIVE' | 'SUSPENDED'
+  >('ALL');
+  const [approvingAffId, setApprovingAffId] = useState<string | null>(null);
+
+  const isAffiliatePendingReview = (status: string): boolean =>
+    status === 'PENDING' || status === AffiliateStatus.PAUSED;
+
+  const handleQuickApproveAffiliate = async (aff: KolAffiliateDto) => {
+    if (!canManageAffiliates) return;
+    setApprovingAffId(aff.id);
+    const res = await adminFetch<unknown>(
+      `/api/v1/admin/affiliates/${encodeURIComponent(aff.id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status: AffiliateStatus.ACTIVE }),
+      },
+    );
+    setApprovingAffId(null);
+    if (res.ok) {
+      notify({
+        kind: 'success',
+        title: 'ĐÃ DUYỆT HỒ SƠ KOL',
+        message: `Đối tác ${aff.displayName} (${aff.code}) đã chuyển sang trạng thái Đang chạy.`,
+      });
+      await loadAll();
+      onRefreshOverview?.();
+    } else {
+      notify({
+        kind: 'error',
+        title: 'DUYỆT KOL THẤT BẠI',
+        message: res.error?.message || 'Không thể phê duyệt đối tác KOL.',
+      });
+    }
+  };
+
+  const filteredAffiliates = useMemo(() => {
+    const q = affSearch.trim().toLowerCase();
+    return affiliates.filter((a) => {
+      if (affStatusFilter === 'PENDING' && !isAffiliatePendingReview(a.status)) {
+        return false;
+      }
+      if (
+        affStatusFilter !== 'ALL' &&
+        affStatusFilter !== 'PENDING' &&
+        a.status !== affStatusFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        a.code,
+        a.displayName,
+        a.email ?? '',
+        a.phone ?? '',
+        a.socialHandle ?? '',
+        a.linkedVoucherCode ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [affiliates, affSearch, affStatusFilter]);
+
+  const affiliatesPag = usePagination(filteredAffiliates, {
     defaultPageSize: 15,
-    resetDeps: [section],
+    resetDeps: [section, affSearch, affStatusFilter],
   });
+  const [utmDrawerOpen, setUtmDrawerOpen] = useState(false);
+
+  const affiliateByIdMap = useMemo(() => {
+    const map = new Map<string, { code: string; displayName: string }>();
+    for (const a of affiliates) {
+      map.set(a.id, { code: a.code, displayName: a.displayName });
+    }
+    return map;
+  }, [affiliates]);
+
+  const resolveKolFriendlyLabel = (
+    affiliateId: string | null | undefined,
+    affiliateCode?: string | null,
+    affiliateName?: string | null,
+  ): string => {
+    const lookup = affiliateId ? affiliateByIdMap.get(affiliateId) : undefined;
+    const code = affiliateCode || lookup?.code || '';
+    const name = affiliateName || lookup?.displayName || '';
+    if (code && name) return `${code} · ${name}`;
+    return name || code || 'Đối tác KOL';
+  };
   const seedingsPag = usePagination(filteredSeedings, {
     defaultPageSize: 10,
     resetDeps: [seedingStatusFilter, seedingAffiliateFilter, section],
@@ -1161,62 +1314,85 @@ export function AffiliateReferralTab({
   });
 
   // Theme tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
+  const cardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls = 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
 
   const commBadgeCls = (st: AffiliateCommissionStatus): string => {
     switch (st) {
       case AffiliateCommissionStatus.PAID:
-        return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-500';
+        return 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
       case AffiliateCommissionStatus.APPROVED:
-        return 'border-sky-500/45 bg-sky-500/15 text-sky-500';
+        return 'border-blue-500/45 bg-blue-500/15 text-blue-700 dark:text-blue-300';
       case AffiliateCommissionStatus.PENDING:
-        return 'border-[#B08A4A]/45 bg-[#B08A4A]/15 text-[#B08A4A]';
+        return 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300';
       case AffiliateCommissionStatus.CLAWBACK_RMA:
-        return 'border-rose-500/45 bg-rose-500/15 text-rose-500';
+        return 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300';
       default:
-        return 'border-[#7A6A5B]/45 bg-[#7A6A5B]/15 text-[#7A6A5B]';
+        return 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
     }
   };
 
   return (
-    <div data-testid="affiliate-referral-tab" className="space-y-6">
-      {/* Header & ROAS / Attribution KPIs */}
-      <section className={`rounded-3xl border p-6 ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              KOL / Affiliate Network · UTM Attribution · 14-Day Commission &amp; RMA Clawback
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl font-normal tracking-tight">
-              Affiliate KOL, Link UTM &amp; Phân tích ROAS / CAC
+    <div data-testid="affiliate-referral-tab" className="space-y-4">
+      {/* Compact ~56px 1-Line Header + Inline KPIs + Sub-tabs */}
+      <section className={`rounded-2xl border px-4 py-3 ${cardCls}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <h2 className="text-lg font-semibold tracking-tight">
+              Đối tác KOL, Liên kết tiếp thị &amp; Quyết toán hoa hồng
             </h2>
-            <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Theo dõi chuyển đổi theo từng kênh UTM và đối tác KOL (chống tự giới thiệu), mở khóa
-              hoa hồng tự động sau 14 ngày giao hàng, thu hồi chính xác khi có RMA và kiểm soát chi
-              trả 2FA riêng cho Quản trị cao nhất.
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium tabular-nums ${subCardCls}`}>
+                Doanh thu KOL:{' '}
+                <strong>
+                  <AnimatedTelemetryNumber
+                    value={analytics?.totalAttributedRevenueVnd ?? 0}
+                    format="vnd"
+                  />
+                </strong>
+              </span>
+              <span className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium tabular-nums ${subCardCls}`}>
+                Hoa hồng:{' '}
+                <strong>
+                  <AnimatedTelemetryNumber
+                    value={analytics?.totalCommissionVnd ?? 0}
+                    format="vnd"
+                  />
+                </strong>
+              </span>
+              <span className="whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+                Hiệu quả:{' '}
+                <strong>
+                  {typeof analytics?.blendedRoas === 'number'
+                    ? `${analytics.blendedRoas.toFixed(2)}x`
+                    : '—'}
+                </strong>
+              </span>
+              <span className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium tabular-nums ${subCardCls}`}>
+                Đối tác: <strong>{affiliates.length}</strong>
+              </span>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="kol-open-utm-drawer-btn"
+              onClick={() => setUtmDrawerOpen(true)}
+              className="rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-3.5 py-1.5 text-xs font-semibold text-[var(--adm-text)] transition hover:border-[var(--adm-text)]"
+            >
+              Tạo đường dẫn giới thiệu
+            </button>
+            <button
+              type="button"
               onClick={() => void loadAll()}
               disabled={loading}
-              className="rounded-full border border-[#B08A4A]/45 px-4 py-2 text-xs disabled:opacity-50"
+              className="rounded-lg border border-[var(--adm-border-strong)] px-3 py-1.5 text-xs font-medium disabled:opacity-50"
             >
               {loading ? 'Đang tải...' : 'Làm mới'}
             </button>
@@ -1225,13 +1401,9 @@ export function AffiliateReferralTab({
                 type="button"
                 data-testid="affiliate-create-btn"
                 onClick={openCreateAffiliate}
-                className={`rounded-full px-5 py-2 text-xs font-semibold uppercase tracking-[0.14em] ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                className="rounded-lg bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] transition hover:opacity-90"
               >
-                + Thêm KOL / Affiliate
+                + Thêm đối tác KOL
               </button>
             ) : null}
           </div>
@@ -1240,80 +1412,22 @@ export function AffiliateReferralTab({
         {errorMsg ? (
           <div
             role="alert"
-            className="mt-4 rounded-2xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-4 py-2.5 text-xs text-[#8B2E2E]"
+            className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/15 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
             {errorMsg}
           </div>
         ) : null}
 
-        <div className="mt-5 grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-              Doanh thu quy thuộc (UTM / KOL)
-            </p>
-            <p className={`adm-tabular mt-1.5 font-mono text-2xl font-semibold ${goldTextCls}`}>
-              <AnimatedTelemetryNumber
-                value={analytics?.totalAttributedRevenueVnd ?? 0}
-                format="vnd"
-              />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              {analytics?.totalAttributedOrders ?? 0} đơn · {analytics?.totalClicks ?? 0} lượt click
-            </p>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-              Tổng Hoa hồng Ghi nhận
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-2xl font-semibold">
-              <AnimatedTelemetryNumber
-                value={analytics?.totalCommissionVnd ?? 0}
-                format="vnd"
-              />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              {approvedCommissions.length} khoản sẵn sàng tất toán
-            </p>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-              Blended ROAS
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-2xl font-semibold text-emerald-500">
-              {typeof analytics?.blendedRoas === 'number'
-                ? `${analytics.blendedRoas.toFixed(2)}x`
-                : '—'}
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Doanh thu quy thuộc / Chi phí hoa hồng
-            </p>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${mutedCls}`}>
-              CAC Ước tính / Đơn quy thuộc
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-2xl font-semibold">
-              {typeof analytics?.estimatedCacVnd === 'number'
-                ? FORMAT_VND(analytics.estimatedCacVnd)
-                : '—'}
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              {affiliates.length} đối tác KOL / Referral
-            </p>
-          </div>
-        </div>
-
-        <div className="mt-5 flex flex-wrap gap-2">
+        <div className="mt-3 flex flex-wrap gap-2 border-t border-[var(--adm-border)] pt-3">
           {(
             [
-              ['analytics', '1. Phân tích ROAS / CAC & Kênh UTM'],
-              ['directory', `2. Hồ sơ KOL 4 Tầng & Gán Chiến dịch (${affiliates.length})`],
-              ['seedings', `3. Đơn Tặng Mẫu Seeding 0₫ (${seedings.length})`],
-              ['settlements', `4. Phiếu Quyết Toán · TNCN 10% · VietQR (${settlements.length})`],
-              ['commissions', `5. Sổ cái Hoa hồng 14 ngày (${commissions.length})`],
+              ['directory', `Danh bạ KOL (${affiliates.length})`],
+              ['kpi-contracts', `Hợp đồng KPI Sản lượng (${kpiContracts.length})`],
+              ['video-views', `Video & Thưởng View (${kolVideos.length})`],
+              ['seedings', `Đơn tặng mẫu 0₫ (${seedings.length})`],
+              ['settlements', `Quyết toán VietQR (${settlements.length})`],
+              ['commissions', `Sổ hoa hồng (${commissions.length})`],
+              ['analytics', 'Phân tích hiệu quả'],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -1321,14 +1435,10 @@ export function AffiliateReferralTab({
               type="button"
               data-testid={`aff-subtab-${key}`}
               onClick={() => setSection(key)}
-              className={`rounded-full px-4 py-2 text-xs font-medium transition-colors ${
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
                 section === key
-                  ? darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                  : darkMode
-                    ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                    : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
               }`}
             >
               {label}
@@ -1339,19 +1449,18 @@ export function AffiliateReferralTab({
 
       {/* SECTION 1: ROAS / CAC & ATTRIBUTION ANALYTICS */}
       {section === 'analytics' ? (
-        <div className="grid gap-6 lg:grid-cols-2">
+        <div className="grid gap-5 lg:grid-cols-2">
           {/* Donut + Channel Breakdown */}
-          <section className={`rounded-3xl border p-6 ${cardCls}`}>
-            <p className={`ledger-eyebrow ${goldTextCls}`}>Attribution by UTM Source</p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Tỷ trọng Doanh thu theo Nguồn UTM
+          <section className={`rounded-2xl border p-5 ${cardCls}`}>
+            <h3 className="text-base font-semibold">
+              Tỷ trọng doanh thu theo nguồn tiếp thị
             </h3>
 
             {sourceDonutSegments.length > 0 ? (
               <div className="mt-4">
                 <LiveDonutBreakdownChart
                   segments={sourceDonutSegments}
-                  centerLabel="DOANH THU UTM"
+                  centerLabel="DOANH THU"
                   centerUnit="₫"
                   totalOverride={analytics?.totalAttributedRevenueVnd ?? 0}
                   isDark={darkMode}
@@ -1359,7 +1468,7 @@ export function AffiliateReferralTab({
               </div>
             ) : (
               <p className={`py-8 text-center text-xs ${mutedCls}`}>
-                Chưa có dữ liệu đơn hàng quy thuộc UTM trong kỳ.
+                Chưa có dữ liệu đơn hàng từ liên kết tiếp thị trong kỳ.
               </p>
             )}
 
@@ -1376,7 +1485,7 @@ export function AffiliateReferralTab({
                         {row.label || row.key}
                       </span>
                       <span className="adm-tabular whitespace-nowrap font-mono font-semibold tabular-nums">
-                        {FORMAT_VND(row.netRevenueVnd)} · ROAS{' '}
+                        {FORMAT_VND(row.netRevenueVnd)} · Hiệu quả{' '}
                         {typeof row.roas === 'number' ? `${row.roas.toFixed(2)}x` : '—'}
                       </span>
                     </div>
@@ -1386,7 +1495,7 @@ export function AffiliateReferralTab({
                         tone="gold"
                         height="xs"
                         isDark={darkMode}
-                        label={`${row.clicks} clicks · ${row.orders} đơn`}
+                        label={`${row.clicks} lượt nhấp · ${row.orders} đơn`}
                         rightText={`${share}%`}
                       />
                     </div>
@@ -1394,7 +1503,7 @@ export function AffiliateReferralTab({
                 );
               })}
               {bySourcePag.totalItems > 0 ? (
-                <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+                <div className="overflow-hidden rounded-2xl border border-[var(--adm-border)]">
                   <PaginationBar
                     page={bySourcePag.page}
                     pageSize={bySourcePag.pageSize}
@@ -1402,7 +1511,7 @@ export function AffiliateReferralTab({
                     onPageChange={bySourcePag.setPage}
                     onPageSizeChange={bySourcePag.setPageSize}
                     pageSizeOptions={bySourcePag.pageSizeOptions}
-                    itemLabel="nguồn UTM"
+                    itemLabel="nguồn tiếp thị"
                     compact
                   />
                 </div>
@@ -1411,10 +1520,9 @@ export function AffiliateReferralTab({
           </section>
 
           {/* Top Campaigns & Top KOLs */}
-          <section className={`space-y-5 rounded-3xl border p-6 ${cardCls}`}>
+          <section className={`space-y-5 rounded-2xl border p-5 ${cardCls}`}>
             <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>Top KOL Performance</p>
-              <h3 className="font-editorial mt-0.5 text-2xl">Hiệu suất theo Đối tác KOL</h3>
+              <h3 className="text-base font-semibold">Hiệu suất theo đối tác KOL</h3>
               <div className="mt-3 space-y-2">
                 {byKolList.length === 0 ? (
                   <p className={`py-4 text-xs ${mutedCls}`}>
@@ -1432,7 +1540,7 @@ export function AffiliateReferralTab({
                             {kol.label || kol.key}
                           </span>
                           <p className={`whitespace-nowrap font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
-                            {kol.clicks} clicks · {kol.orders} đơn · Hoa hồng{' '}
+                            {kol.clicks} lượt nhấp · {kol.orders} đơn · Hoa hồng{' '}
                             {FORMAT_VND(kol.commissionVnd)}
                           </p>
                         </div>
@@ -1440,13 +1548,13 @@ export function AffiliateReferralTab({
                           <p className={`whitespace-nowrap font-semibold ${goldTextCls}`}>
                             {FORMAT_VND(kol.netRevenueVnd)}
                           </p>
-                          <p className="whitespace-nowrap text-[10px] text-emerald-500">
-                            ROAS {typeof kol.roas === 'number' ? `${kol.roas.toFixed(2)}x` : '—'}
+                          <p className="whitespace-nowrap text-[10px] text-emerald-600 dark:text-emerald-300">
+                            Hiệu quả {typeof kol.roas === 'number' ? `${kol.roas.toFixed(2)}x` : '—'}
                           </p>
                         </div>
                       </div>
                     ))}
-                    <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+                    <div className="overflow-hidden rounded-2xl border border-[var(--adm-border)]">
                       <PaginationBar
                         page={byKolPag.page}
                         pageSize={byKolPag.pageSize}
@@ -1463,13 +1571,12 @@ export function AffiliateReferralTab({
               </div>
             </div>
 
-            <div className="border-t border-[#B08A4A]/20 pt-4">
-              <p className={`ledger-eyebrow ${goldTextCls}`}>Attribution by UTM Campaign</p>
-              <h3 className="font-editorial mt-0.5 text-2xl">Chiến dịch UTM Hiệu quả nhất</h3>
+            <div className="border-t border-[var(--adm-border)] pt-4">
+              <h3 className="text-base font-semibold">Chiến dịch tiếp thị hiệu quả nhất</h3>
               <div className="mt-3 space-y-2">
                 {byCampaignList.length === 0 ? (
                   <p className={`py-4 text-xs ${mutedCls}`}>
-                    Chưa có chiến dịch UTM nào ghi nhận lượt truy cập/đơn hàng.
+                    Chưa có chiến dịch tiếp thị nào ghi nhận lượt truy cập/đơn hàng.
                   </p>
                 ) : (
                   <>
@@ -1486,7 +1593,7 @@ export function AffiliateReferralTab({
                         </span>
                       </div>
                     ))}
-                    <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+                    <div className="overflow-hidden rounded-2xl border border-[var(--adm-border)]">
                       <PaginationBar
                         page={byCampaignPag.page}
                         pageSize={byCampaignPag.pageSize}
@@ -1494,7 +1601,7 @@ export function AffiliateReferralTab({
                         onPageChange={byCampaignPag.setPage}
                         onPageSizeChange={byCampaignPag.setPageSize}
                         pageSizeOptions={byCampaignPag.pageSizeOptions}
-                        itemLabel="chiến dịch UTM"
+                        itemLabel="chiến dịch"
                         compact
                       />
                     </div>
@@ -1506,124 +1613,21 @@ export function AffiliateReferralTab({
         </div>
       ) : null}
 
-      {/* SECTION 2: KOL DIRECTORY & UTM LINK GENERATOR */}
+      {/* SECTION 2 (LIST-FIRST): KOL DIRECTORY & UTM LINK GENERATOR */}
       {section === 'directory' ? (
-        <div className="space-y-6">
-          {/* Interactive UTM Link Generator */}
-          <section className={`rounded-3xl border p-6 ${cardCls}`}>
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Interactive UTM &amp; KOL Referral Link Generator
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Trình tạo Đường dẫn Tracking UTM cho KOL
-            </h3>
-
-            <div className="mt-4 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              <label className="text-xs">
-                <span className={mutedCls}>Mã KOL (ref)</span>
-                <select
-                  value={utmKolCode}
-                  onChange={(e) => setUtmKolCode(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                >
-                  <option value="">(Không gắn KOL)</option>
-                  {affiliates.map((a) => (
-                    <option key={a.id} value={a.code}>
-                      {a.code} · {a.displayName}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={mutedCls}>utm_source</span>
-                <input
-                  type="text"
-                  value={utmSource}
-                  onChange={(e) => setUtmSource(e.target.value)}
-                  placeholder="tiktok"
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={mutedCls}>utm_medium</span>
-                <input
-                  type="text"
-                  value={utmMedium}
-                  onChange={(e) => setUtmMedium(e.target.value)}
-                  placeholder="kol"
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={mutedCls}>utm_campaign</span>
-                <input
-                  type="text"
-                  value={utmCampaign}
-                  onChange={(e) => setUtmCampaign(e.target.value)}
-                  placeholder="drop26"
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={mutedCls}>utm_content</span>
-                <input
-                  type="text"
-                  value={utmContent}
-                  onChange={(e) => setUtmContent(e.target.value)}
-                  placeholder="video_01"
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={mutedCls}>Trang đích</span>
-                <input
-                  type="text"
-                  value={utmPath}
-                  onChange={(e) => setUtmPath(e.target.value)}
-                  placeholder="/bo-suu-tap"
-                  className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-            </div>
-
-            <div className={`mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 ${subCardCls}`}>
-              <code
-                data-testid="generated-utm-url"
-                className="min-w-0 flex-1 break-all font-mono text-xs"
-              >
-                {generatedUtmUrl}
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopyUtmLink()}
-                className={`shrink-0 rounded-full px-4 py-1.5 text-xs font-semibold ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                Sao chép Link
-              </button>
-            </div>
-          </section>
-
+        <div className="space-y-4">
           {/* Tier 1 Result Banner: Tracking Link + Personal KOL Voucher */}
           {lastAssignResult ? (
             <section
               data-testid="kol-assign-campaign-result"
-              className={`rounded-3xl border-2 border-emerald-500/50 p-5 ${subCardCls}`}
+              className={`rounded-2xl border border-emerald-500/50 p-4 ${subCardCls}`}
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-600 dark:text-emerald-300">
-                    ✓ ĐÃ GÁN CHIẾN DỊCH (TẦNG 1) · LINK ?REF= &amp; MÃ VOUCHER RIÊNG
+                  <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    ✓ Đã gán chiến dịch · Liên kết giới thiệu &amp; mã ưu đãi riêng
                   </p>
-                  <h4 className="font-editorial mt-0.5 text-xl">
+                  <h4 className="mt-0.5 text-base font-semibold">
                     {lastAssignResult.affiliateName} ({lastAssignResult.affiliateCode}) →{' '}
                     {lastAssignResult.campaignName}
                   </h4>
@@ -1631,15 +1635,15 @@ export function AffiliateReferralTab({
                 <button
                   type="button"
                   onClick={() => setLastAssignResult(null)}
-                  className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px]"
+                  className="rounded-lg border border-[var(--adm-border-strong)] px-3 py-1 text-[11px]"
                 >
                   Đóng
                 </button>
               </div>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#B08A4A]/30 p-3">
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--adm-border)] p-3">
                   <div className="min-w-0">
-                    <p className={`text-[10px] uppercase ${mutedCls}`}>Link Tracking ?ref=</p>
+                    <p className={`text-[10px] font-semibold ${mutedCls}`}>Đường dẫn giới thiệu</p>
                     <code className="block truncate font-mono text-xs" title={lastAssignResult.trackingUrl}>
                       {lastAssignResult.trackingUrl}
                     </code>
@@ -1648,17 +1652,17 @@ export function AffiliateReferralTab({
                     type="button"
                     onClick={async () => {
                       await navigator.clipboard.writeText(lastAssignResult.trackingUrl).catch(() => undefined);
-                      notify({ kind: 'success', title: 'ĐÃ COPY LINK ?REF=', message: lastAssignResult.trackingUrl });
+                      notify({ kind: 'success', title: 'ĐÃ SAO CHÉP LIÊN KẾT', message: lastAssignResult.trackingUrl });
                     }}
-                    className="shrink-0 rounded-full bg-[#1C1410] px-3 py-1 text-[11px] font-semibold text-[#EBCF8F]"
+                    className="shrink-0 rounded-lg bg-[var(--adm-text)] px-3 py-1 text-[11px] font-semibold text-[var(--adm-surface)]"
                   >
-                    Copy Link
+                    Sao chép liên kết
                   </button>
                 </div>
-                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#B08A4A]/30 p-3">
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--adm-border)] p-3">
                   <div className="min-w-0">
-                    <p className={`text-[10px] uppercase ${mutedCls}`}>Mã Voucher Riêng KOL</p>
-                    <code className="block font-mono text-sm font-bold text-[#8A672C] dark:text-[#EBCF8F]">
+                    <p className={`text-[10px] font-semibold ${mutedCls}`}>Mã ưu đãi riêng KOL</p>
+                    <code className="block font-mono text-sm font-bold text-[var(--adm-text)]">
                       {lastAssignResult.voucherCode || '—'}
                     </code>
                   </div>
@@ -1667,11 +1671,11 @@ export function AffiliateReferralTab({
                       type="button"
                       onClick={async () => {
                         await navigator.clipboard.writeText(lastAssignResult.voucherCode!).catch(() => undefined);
-                        notify({ kind: 'success', title: 'ĐÃ COPY MÃ VOUCHER KOL', message: lastAssignResult.voucherCode! });
+                        notify({ kind: 'success', title: 'ĐÃ SAO CHÉP MÃ ƯU ĐÃI', message: lastAssignResult.voucherCode! });
                       }}
-                      className="shrink-0 rounded-full bg-[#B08A4A] px-3 py-1 text-[11px] font-semibold text-[#1C1410]"
+                      className="shrink-0 rounded-lg bg-[var(--adm-text)] px-3 py-1 text-[11px] font-semibold text-[var(--adm-surface)]"
                     >
-                      Copy Mã
+                      Sao chép mã
                     </button>
                   ) : null}
                 </div>
@@ -1679,43 +1683,77 @@ export function AffiliateReferralTab({
             </section>
           ) : null}
 
-          {/* KOL Directory Table */}
-          <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-            <div className="border-b border-[#B08A4A]/20 px-6 py-4">
-              <h3 className="font-editorial text-2xl">
-                Danh bạ Hồ sơ KOL 4 Tầng &amp; Đặc quyền ({affiliates.length})
+          {/* KOL Directory Table (FIRST!) */}
+          <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-4 py-3">
+              <h3 className="text-base font-semibold">
+                Danh bạ hồ sơ KOL &amp; đặc quyền ({filteredAffiliates.length}/{affiliates.length})
               </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  data-testid="kol-directory-search-input"
+                  value={affSearch}
+                  onChange={(e) => setAffSearch(e.target.value)}
+                  placeholder="Tìm mã KOL, tên, email, SĐT..."
+                  className={`w-56 rounded-lg border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+                />
+                <div className="inline-flex flex-wrap gap-1">
+                  {(
+                    [
+                      ['ALL', 'Tất cả'],
+                      ['PENDING', 'Chờ duyệt'],
+                      ['ACTIVE', 'Đang chạy'],
+                      ['SUSPENDED', 'Tạm ngưng'],
+                    ] as const
+                  ).map(([st, lbl]) => (
+                    <button
+                      key={st}
+                      type="button"
+                      data-testid={`kol-status-filter-${st}`}
+                      onClick={() => setAffStatusFilter(st)}
+                      className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                        affStatusFilter === st
+                          ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                          : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
             <div className="overflow-x-auto w-full">
               <table className="w-full text-left text-xs">
                 <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
-                    <th className="px-5 py-3">Mã &amp; Đối tác KOL</th>
-                    <th className="whitespace-nowrap px-4 py-3">Tầng KOL &amp; Kênh</th>
-                    <th className="whitespace-nowrap px-4 py-3 text-right">Hoa hồng &amp; Cát-xê</th>
-                    <th className="whitespace-nowrap px-4 py-3 text-right">Đơn / Doanh thu</th>
-                    <th className="whitespace-nowrap px-4 py-3">Trạng thái &amp; VIP</th>
-                    <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
+                    <th className="px-4 py-3">Mã &amp; Đối tác KOL</th>
+                    <th className="whitespace-nowrap px-3 py-3">Cấp độ &amp; Kênh</th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">Hoa hồng &amp; Cát-xê</th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">Đơn / Doanh thu</th>
+                    <th className="whitespace-nowrap px-3 py-3">Trạng thái &amp; VIP</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">Thao tác</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#B08A4A]/15">
-                  {affiliates.length === 0 ? (
+                <tbody className="divide-y divide-[var(--adm-border)]">
+                  {filteredAffiliates.length === 0 ? (
                     <tr>
                       <td colSpan={6} className={`px-6 py-8 text-center text-xs ${mutedCls}`}>
-                        Chưa có đối tác KOL nào. Nhấn &ldquo;+ Thêm KOL / Affiliate&rdquo; để đăng ký.
+                        Chưa có đối tác KOL nào. Nhấn &ldquo;+ Thêm đối tác KOL&rdquo; để đăng ký.
                       </td>
                     </tr>
                   ) : (
                     affiliatesPag.paginatedItems.map((aff) => (
-                      <tr key={aff.id}>
-                        <td className="px-5 py-3.5 align-top">
+                      <tr key={aff.id} className="hover:bg-[var(--adm-surface-subtle)]">
+                        <td className="px-4 py-3 align-top">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="inline-block whitespace-nowrap rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[11px] font-bold text-[#EBCF8F]">
+                            <span className="inline-block whitespace-nowrap rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--adm-surface)]">
                               {aff.code}
                             </span>
                             {aff.linkedVoucherCode ? (
-                              <span className="whitespace-nowrap rounded bg-[#B08A4A]/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#8A672C] dark:text-[#EBCF8F]">
-                                Voucher: {aff.linkedVoucherCode}
+                              <span className="whitespace-nowrap rounded bg-[var(--adm-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--adm-text)]">
+                                Mã: {aff.linkedVoucherCode}
                               </span>
                             ) : null}
                           </div>
@@ -1729,76 +1767,117 @@ export function AffiliateReferralTab({
                             {aff.email || aff.phone || '—'}
                           </p>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
-                          <span className="inline-block rounded-full border border-[#B08A4A]/45 bg-[#B08A4A]/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold">
-                            {aff.tierLevel ?? KolTierLevel.MICRO}
+                        <td className="whitespace-nowrap px-3 py-3 align-top">
+                          <span className="inline-block rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-2.5 py-0.5 text-[10.5px] font-semibold">
+                            {TIER_LABEL[aff.tierLevel ?? KolTierLevel.MICRO] ?? aff.tierLevel}
                           </span>
-                          <p className={`mt-1 font-mono text-[10.5px] ${mutedCls}`}>
+                          <p className={`mt-1 text-[10.5px] ${mutedCls}`}>
                             {CHANNEL_LABEL[aff.channelType] ?? aff.channelType}
                             {aff.socialHandle ? ` · ${aff.socialHandle}` : ''}
                           </p>
                         </td>
-                        <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums">
+                        <td className="adm-tabular whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
                           <p className="font-bold">{(aff.commissionRateBps / 100).toFixed(2)}%</p>
                           <p className={`text-[10.5px] ${mutedCls}`}>
                             Cát-xê: {FORMAT_VND(aff.fixedCastingFeeVnd ?? 0)}
                           </p>
                           {aff.pitWithholdingEnabled !== false ? (
-                            <p className="text-[9.5px] text-amber-600 dark:text-amber-300">
-                              TNCN 10% (≥2Tr)
+                            <p className="text-[9.5px] text-amber-700 dark:text-amber-300">
+                              Thuế TNCN 10% (≥2Tr)
                             </p>
                           ) : null}
                         </td>
-                        <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums">
+                        <td className="adm-tabular whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
                           <p className="font-semibold">
                             {FORMAT_VND(aff.totalNetRevenueVnd ?? 0)}
                           </p>
                           <p className={`text-[10.5px] ${mutedCls}`}>
-                            {aff.totalOrders ?? 0} đơn · {aff.totalClicks ?? 0} clicks
+                            {aff.totalOrders ?? 0} đơn · {aff.totalClicks ?? 0} lượt nhấp
                           </p>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
-                          <span className="inline-block rounded-full border border-[#B08A4A]/35 px-2.5 py-0.5 font-mono text-[10px] font-semibold">
-                            {aff.status}
+                        <td className="whitespace-nowrap px-3 py-3 align-top">
+                          <span
+                            className={`inline-block rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
+                              aff.status === AffiliateStatus.ACTIVE
+                                ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                : isAffiliatePendingReview(aff.status)
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  : 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {AFF_STATUS_LABEL[aff.status] ?? aff.status}
                           </span>
                           {aff.diamondPerkGranted ? (
-                            <p className="mt-1 font-mono text-[10px] font-bold text-sky-500">
-                              💎 DIAMOND + AI Try-On
+                            <p className="mt-1 text-[10px] font-bold text-blue-600 dark:text-blue-300">
+                              Hạng Kim Cương + Ưu tiên thử đồ AI
                             </p>
                           ) : null}
                         </td>
-                        <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
+                        <td className="whitespace-nowrap px-4 py-3 text-right align-top">
                           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                             {canManageAffiliates ? (
                               <>
+                                {isAffiliatePendingReview(aff.status) ? (
+                                  <button
+                                    type="button"
+                                    data-testid={`kol-approve-btn-${aff.code}`}
+                                    disabled={approvingAffId === aff.id}
+                                    onClick={() =>
+                                      void handleQuickApproveAffiliate(aff)
+                                    }
+                                    className="whitespace-nowrap rounded-lg bg-emerald-700 px-2.5 py-1 text-[10.5px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    {approvingAffId === aff.id
+                                      ? '...'
+                                      : '✓ Duyệt KOL'}
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  data-testid={`kol-portal-link-btn-${aff.code}`}
+                                  onClick={() => setPortalTokenAffiliate(aff)}
+                                  className="whitespace-nowrap rounded-lg border border-emerald-500/45 bg-emerald-500/12 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+                                >
+                                  Cấp link Cổng KOL
+                                </button>
                                 <button
                                   type="button"
                                   data-testid={`kol-assign-campaign-btn-${aff.code}`}
                                   onClick={() => openAssignCampaignModal(aff)}
-                                  className="whitespace-nowrap rounded-full bg-[#1C1410] px-2.5 py-1 text-[10.5px] font-semibold text-[#EBCF8F]"
+                                  className="whitespace-nowrap rounded-lg bg-[var(--adm-text)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--adm-surface)]"
                                 >
-                                  Gán Chiến dịch
+                                  Gán chiến dịch
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setUtmKolCode(aff.code);
+                                    setUtmDrawerOpen(true);
+                                  }}
+                                  className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
+                                >
+                                  Tạo đường dẫn giới thiệu
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => openCreateSeedingModal(aff)}
-                                  className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 px-2.5 py-1 text-[10.5px]"
+                                  className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
                                 >
-                                  Seeding 0₫
+                                  Tặng mẫu 0₫
                                 </button>
                                 <button
                                   type="button"
                                   data-testid={`kol-vip-perk-btn-${aff.code}`}
                                   disabled={vipPerkBusyId === aff.id}
                                   onClick={() => void handleGrantDiamondVipPerk(aff)}
-                                  className="whitespace-nowrap rounded-full border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[10.5px] font-medium text-sky-600 disabled:opacity-45 dark:text-sky-300"
+                                  className="whitespace-nowrap rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-[10.5px] font-medium text-blue-700 disabled:opacity-45 dark:text-blue-300"
                                 >
-                                  {vipPerkBusyId === aff.id ? '...' : '💎 DIAMOND'}
+                                  {vipPerkBusyId === aff.id ? '...' : 'Đặc quyền VIP'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => openEditAffiliate(aff)}
-                                  className="whitespace-nowrap rounded-full border border-[#B08A4A]/40 px-2.5 py-1 text-[10.5px]"
+                                  className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
                                 >
                                   Sửa
                                 </button>
@@ -1806,10 +1885,13 @@ export function AffiliateReferralTab({
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setUtmKolCode(aff.code)}
-                                className="whitespace-nowrap rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[10.5px]"
+                                onClick={() => {
+                                  setUtmKolCode(aff.code);
+                                  setUtmDrawerOpen(true);
+                                }}
+                                className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-3 py-1 text-[10.5px]"
                               >
-                                Tạo link
+                                Tạo đường dẫn giới thiệu
                               </button>
                             )}
                           </div>
@@ -1834,21 +1916,179 @@ export function AffiliateReferralTab({
         </div>
       ) : null}
 
+      {/* SECTION 2B: STAGE 2 — KOL PRODUCT VOLUME KPI CONTRACTS & 14-DAY ESCROW */}
+      {section === 'kpi-contracts' ? (
+        <KolKpiContractsPanel
+          contracts={kpiContracts}
+          affiliates={affiliates}
+          products={products}
+          campaigns={campaigns}
+          canManage={canManageAffiliates}
+          darkMode={darkMode}
+          loading={loading}
+          onRefresh={loadAll}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {/* SECTION 2C: STAGE 3 — KOL VIDEO VIEW / HASHTAG REWARDS & ANTI-VIEW-BOT */}
+      {section === 'video-views' ? (
+        <KolVideoViewRewardsPanel
+          videos={kolVideos}
+          rules={viewRules}
+          affiliates={affiliates}
+          products={products}
+          campaigns={campaigns}
+          canManage={canManageAffiliates}
+          canApprovePayout={canSettlePayouts}
+          darkMode={darkMode}
+          loading={loading}
+          onRefresh={loadAll}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {/* Slide-Over Drawer: KOL Magic-Link Partner Portal Tokens */}
+      <KolPortalTokenDrawer
+        affiliate={portalTokenAffiliate}
+        darkMode={darkMode}
+        canManage={canManageAffiliates}
+        onClose={() => setPortalTokenAffiliate(null)}
+        onNotify={notify}
+      />
+
+      {/* Slide-Over Drawer: KOL Referral / UTM Link Generator */}
+      <AdminModalShell
+        open={utmDrawerOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        ariaLabel="Công cụ tạo đường dẫn tiếp thị cho KOL"
+        title="Tạo đường dẫn giới thiệu cho KOL"
+        headerExtra={
+          <p className={`mt-0.5 text-xs ${mutedCls}`}>
+            Chọn đối tác KOL, kênh đăng bài và trang sản phẩm đích để sao chép liên kết theo dõi doanh thu tự động.
+          </p>
+        }
+        onClose={() => setUtmDrawerOpen(false)}
+        cancelLabel="Đóng"
+      >
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
+          <div className="grid gap-3.5 sm:grid-cols-2">
+            <label className="block sm:col-span-2">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Đối tác KOL nhận ghi nhận doanh thu
+              </span>
+              <select
+                value={utmKolCode}
+                onChange={(e) => setUtmKolCode(e.target.value)}
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              >
+                <option value="">— Không gắn mã KOL riêng —</option>
+                {affiliates.map((a) => (
+                  <option key={a.id} value={a.code}>
+                    {a.code} · {a.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Nguồn kênh đăng
+              </span>
+              <input
+                type="text"
+                value={utmSource}
+                onChange={(e) => setUtmSource(e.target.value)}
+                placeholder="tiktok"
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Hình thức tiếp thị
+              </span>
+              <input
+                type="text"
+                value={utmMedium}
+                onChange={(e) => setUtmMedium(e.target.value)}
+                placeholder="kol"
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Mã chiến dịch
+              </span>
+              <input
+                type="text"
+                value={utmCampaign}
+                onChange={(e) => setUtmCampaign(e.target.value)}
+                placeholder="drop26"
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Mã bài đăng / video
+              </span>
+              <input
+                type="text"
+                value={utmContent}
+                onChange={(e) => setUtmContent(e.target.value)}
+                placeholder="video_01"
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+
+            <label className="block sm:col-span-2">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>
+                Đường dẫn trang đích trên cửa hàng
+              </span>
+              <input
+                type="text"
+                value={utmPath}
+                onChange={(e) => setUtmPath(e.target.value)}
+                placeholder="/bo-suu-tap"
+                className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+          </div>
+
+          <div className={`space-y-2.5 rounded-2xl border p-4 ${subCardCls}`}>
+            <p className="font-semibold">Đường dẫn giới thiệu hoàn chỉnh</p>
+            <code
+              data-testid="generated-utm-url"
+              className="block break-all rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-3 font-mono text-xs"
+            >
+              {generatedUtmUrl}
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopyUtmLink()}
+              className="w-full rounded-full bg-[var(--adm-text)] px-4 py-2 text-xs font-semibold text-[var(--adm-surface)]"
+            >
+              Sao chép đường dẫn giới thiệu
+            </button>
+          </div>
+        </div>
+      </AdminModalShell>
+
       {/* SECTION 3 (TIER 2): KOL SEEDING 0₫ SHIPMENTS & DELIVERABLES */}
       {section === 'seedings' ? (
         <section
           data-testid="kol-seedings-section"
-          className={`overflow-hidden rounded-3xl border ${cardCls}`}
+          className={`overflow-hidden rounded-2xl border ${cardCls}`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-            <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Tầng 2 · Đơn Tặng Mẫu Seeding 0₫ (orderChannel=KOL_SEEDING) &amp; Layer-5 Cost Redaction
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                Quản lý Đơn Tặng Mẫu Seeding 0₫ &amp; Trả bài ({filteredSeedings.length})
-              </h3>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-4 py-3">
+            <h3 className="text-base font-semibold">
+              Đơn tặng mẫu 0₫ &amp; Theo dõi trả bài ({filteredSeedings.length})
+            </h3>
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={seedingStatusFilter}
@@ -1856,7 +2096,7 @@ export function AffiliateReferralTab({
                   setSeedingStatusFilter(e.target.value as 'ALL' | KolDeliverableStatus)
                 }
                 aria-label="Lọc trạng thái trả bài Seeding"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Mọi trạng thái</option>
                 {Object.values(KolDeliverableStatus).map((st) => (
@@ -1869,7 +2109,7 @@ export function AffiliateReferralTab({
                 value={seedingAffiliateFilter}
                 onChange={(e) => setSeedingAffiliateFilter(e.target.value)}
                 aria-label="Lọc Seeding theo KOL"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Tất cả KOL</option>
                 {affiliates.map((a) => (
@@ -1883,35 +2123,31 @@ export function AffiliateReferralTab({
                   type="button"
                   data-testid="kol-seeding-create-btn"
                   onClick={() => openCreateSeedingModal()}
-                  className={`rounded-full px-4 py-1.5 text-xs font-semibold ${
-                    darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
-                  }`}
+                  className="rounded-lg bg-[var(--adm-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--adm-surface)]"
                 >
-                  + Tạo Đơn Tặng Mẫu Seeding 0₫
+                  + Tạo đơn tặng mẫu 0₫
                 </button>
               ) : null}
             </div>
           </div>
 
-          <div className="w-full overflow-x-auto">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left text-xs">
               <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                 <tr>
-                  <th className="px-5 py-3">Đơn Seeding &amp; KOL</th>
-                  <th className="px-4 py-3">SKU Tặng mẫu &amp; Người nhận</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Giá vốn Seeding (Layer-5)</th>
-                  <th className="whitespace-nowrap px-4 py-3">Link Video Trả bài</th>
-                  <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
-                  <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
+                  <th className="px-4 py-3">Mã đơn &amp; KOL</th>
+                  <th className="px-3 py-3">Sản phẩm tặng &amp; Người nhận</th>
+                  <th className="whitespace-nowrap px-3 py-3 text-right">Giá vốn hàng tặng</th>
+                  <th className="whitespace-nowrap px-3 py-3">Liên kết bài đăng</th>
+                  <th className="whitespace-nowrap px-3 py-3">Trạng thái</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Thao tác</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {filteredSeedings.length === 0 ? (
                   <tr>
                     <td colSpan={6} className={`px-6 py-8 text-center text-xs ${mutedCls}`}>
-                      Chưa có đơn tặng mẫu Seeding 0₫ nào. Nhấn &ldquo;+ Tạo Đơn Tặng Mẫu Seeding 0₫&rdquo; để gửi mẫu cho KOL.
+                      Chưa có đơn tặng mẫu 0₫ nào. Nhấn &ldquo;+ Tạo đơn tặng mẫu 0₫&rdquo; để gửi mẫu cho KOL.
                     </td>
                   </tr>
                 ) : (
@@ -1921,18 +2157,22 @@ export function AffiliateReferralTab({
                       row.costRedacted === true ||
                       !isSuperAdmin ||
                       typeof row.seedingCogsVnd !== 'number';
+                    const seedingKolLabel = resolveKolFriendlyLabel(
+                      row.affiliateId,
+                      row.affiliateCode,
+                      row.affiliateName,
+                    );
                     return (
-                      <tr key={row.id}>
-                        <td className="px-5 py-3.5 align-top">
-                          <span className="whitespace-nowrap rounded bg-[#1C1410] px-2 py-0.5 font-mono text-[11px] font-bold text-[#EBCF8F]">
-                            {row.orderCode || row.id.slice(0, 10)}
+                      <tr key={row.id} className="hover:bg-[var(--adm-surface-subtle)]">
+                        <td className="px-4 py-3 align-top">
+                          <span className="whitespace-nowrap rounded bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--adm-surface)]">
+                            {row.orderCode || `Đơn tặng #${row.id.slice(0, 8).toUpperCase()}`}
                           </span>
                           <p
                             className="mt-1 max-w-[200px] truncate font-semibold"
-                            title={`${row.affiliateCode ?? ''} ${row.affiliateName ?? ''}`}
+                            title={seedingKolLabel}
                           >
-                            {row.affiliateCode ? `${row.affiliateCode} · ` : ''}
-                            {row.affiliateName || row.affiliateId.slice(0, 10)}
+                            {seedingKolLabel}
                           </p>
                           {row.campaignName ? (
                             <p className={`max-w-[200px] truncate text-[10.5px] ${mutedCls}`} title={row.campaignName}>
@@ -1940,7 +2180,7 @@ export function AffiliateReferralTab({
                             </p>
                           ) : null}
                         </td>
-                        <td className="px-4 py-3.5 align-top">
+                        <td className="px-3 py-3 align-top">
                           <p className="max-w-[240px] truncate font-medium" title={row.recipientName || '—'}>
                             {row.recipientName || '—'} · {row.recipientPhone || '—'}
                           </p>
@@ -1948,16 +2188,16 @@ export function AffiliateReferralTab({
                             {row.shippingAddress || '—'}
                           </p>
                           <p className={`mt-1 font-mono text-[10px] ${goldTextCls}`}>
-                            {itemsList.length} dòng SKU · 0₫ Seeding
+                            {itemsList.length} dòng SKU · Đơn 0₫
                           </p>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums">
+                        <td className="whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
                           {isCostRedacted ? (
                             <span
                               data-testid={`seeding-cost-redacted-${row.id}`}
-                              className="inline-flex whitespace-nowrap rounded-full border border-[#B08A4A]/45 bg-[#B08A4A]/15 px-2.5 py-0.5 text-[10px] font-semibold text-[#8A672C] dark:text-[#EBCF8F]"
+                              className="inline-flex whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--adm-text)]"
                             >
-                              🔒 Đã ẩn giá vốn (Layer-5)
+                              Đã ẩn giá vốn
                             </span>
                           ) : (
                             <span className="font-semibold">
@@ -1965,38 +2205,40 @@ export function AffiliateReferralTab({
                             </span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
-                          {row.contentDeliverableUrl ? (
+                        <td className="whitespace-nowrap px-3 py-3 align-top">
+                          {isSafeExternalHttpUrl(row.contentDeliverableUrl) ? (
                             <a
-                              href={row.contentDeliverableUrl}
+                              href={row.contentDeliverableUrl.trim()}
                               target="_blank"
-                              rel="noreferrer"
-                              className="inline-block max-w-[180px] truncate font-mono text-[11px] text-sky-600 underline dark:text-sky-300"
+                              rel="noopener noreferrer"
+                              className="inline-block max-w-[180px] truncate font-mono text-[11px] text-blue-600 underline dark:text-blue-300"
                               title={row.contentDeliverableUrl}
                             >
-                              Xem Video trả bài ↗
+                              Xem video trả bài ↗
                             </a>
                           ) : (
-                            <span className={`text-[11px] ${mutedCls}`}>Chưa nộp link</span>
+                            <span className={`text-[11px] ${mutedCls}`}>
+                              {row.contentDeliverableUrl ? 'Liên kết không hợp lệ' : 'Chưa nộp liên kết'}
+                            </span>
                           )}
                           <p className={`mt-0.5 font-mono text-[10px] ${mutedCls}`}>
                             Hạn: {formatDateTimeVi(row.dueDate || row.dueAt)}
                           </p>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                        <td className="whitespace-nowrap px-3 py-3 align-top">
                           <span
-                            className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
                               row.deliverableStatus === KolDeliverableStatus.CONTENT_POSTED
-                                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                                 : row.deliverableStatus === KolDeliverableStatus.OVERDUE
-                                  ? 'border-rose-500/45 bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                                  : 'border-[#B08A4A]/45 text-[#B08A4A]'
+                                  ? 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                             }`}
                           >
-                            {row.deliverableStatus}
+                            {DELIVERABLE_STATUS_LABEL[row.deliverableStatus] ?? row.deliverableStatus}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
+                        <td className="whitespace-nowrap px-4 py-3 text-right align-top">
                           {canManageAffiliates ? (
                             <button
                               type="button"
@@ -2006,7 +2248,7 @@ export function AffiliateReferralTab({
                                 setDeliverableStatus(row.deliverableStatus);
                                 setDeliverableNotes(row.notes ?? row.note ?? '');
                               }}
-                              className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[10.5px]"
+                              className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-3 py-1 text-[10.5px]"
                             >
                               Cập nhật trả bài
                             </button>
@@ -2036,17 +2278,12 @@ export function AffiliateReferralTab({
       {section === 'settlements' ? (
         <section
           data-testid="kol-settlements-section"
-          className={`overflow-hidden rounded-3xl border ${cardCls}`}
+          className={`overflow-hidden rounded-2xl border ${cardCls}`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-            <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Tầng 3 &amp; 4 · Phiếu Quyết Toán KOL · Khấu trừ TNCN 10% (≥ 2.000.000₫) · VietQR &amp; UNC
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                Phiếu Quyết Toán Đãi Ngộ KOL ({filteredSettlements.length})
-              </h3>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-4 py-3">
+            <h3 className="text-base font-semibold">
+              Phiếu quyết toán đãi ngộ KOL ({filteredSettlements.length})
+            </h3>
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={settlementStatusFilter}
@@ -2054,7 +2291,7 @@ export function AffiliateReferralTab({
                   setSettlementStatusFilter(e.target.value as 'ALL' | KolSettlementStatus)
                 }
                 aria-label="Lọc trạng thái phiếu quyết toán"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Mọi trạng thái</option>
                 {Object.values(KolSettlementStatus).map((st) => (
@@ -2067,7 +2304,7 @@ export function AffiliateReferralTab({
                 value={settlementAffiliateFilter}
                 onChange={(e) => setSettlementAffiliateFilter(e.target.value)}
                 aria-label="Lọc phiếu quyết toán theo KOL"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Tất cả KOL</option>
                 {affiliates.map((a) => (
@@ -2081,119 +2318,128 @@ export function AffiliateReferralTab({
                   type="button"
                   data-testid="kol-settlement-create-btn"
                   onClick={openCreateSettlementModal}
-                  className={`rounded-full px-4 py-1.5 text-xs font-semibold ${
-                    darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
-                  }`}
+                  className="rounded-lg bg-[var(--adm-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--adm-surface)]"
                 >
-                  + Lập Phiếu Quyết Toán KOL
+                  + Lập phiếu quyết toán KOL
                 </button>
               ) : null}
             </div>
           </div>
 
           {!canSettlePayouts ? (
-            <div className="border-b border-amber-500/25 bg-amber-500/10 px-6 py-2.5 text-xs text-amber-700 dark:text-amber-300">
-              🔒 Lưu ý phân quyền: Duyệt phiếu (<code>approve</code>) và Tất toán chi tiền (
-              <code>mark-paid</code>) chỉ dành riêng cho{' '}
-              <strong>{formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA</strong>.
+            <div className="border-b border-amber-500/25 bg-amber-500/15 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+              Lưu ý phân quyền: Duyệt phiếu và xác nhận đã chuyển khoản chỉ dành riêng cho{' '}
+              <strong>{formatRoleLabelVi(Role.SUPER_ADMIN)} (xác thực 2 bước)</strong>.
             </div>
           ) : null}
 
-          <div className="w-full overflow-x-auto">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left text-xs">
               <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                 <tr>
-                  <th className="px-5 py-3">Mã Phiếu &amp; KOL</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Cấu phần (HH + Cát-xê + KPI)</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Thuế TNCN 10% &amp; Thực nhận</th>
-                  <th className="whitespace-nowrap px-4 py-3">VietQR / UNC</th>
-                  <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
-                  <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác (2FA)</th>
+                  <th className="px-4 py-3">Mã Phiếu &amp; KOL</th>
+                  <th className="whitespace-nowrap px-3 py-3 text-right">Cấu phần thu nhập</th>
+                  <th className="whitespace-nowrap px-3 py-3 text-right">Thuế TNCN 10% &amp; Thực nhận</th>
+                  <th className="whitespace-nowrap px-3 py-3">VietQR / Chứng từ</th>
+                  <th className="whitespace-nowrap px-3 py-3">Trạng thái</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Thao tác (2FA)</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {filteredSettlements.length === 0 ? (
                   <tr>
                     <td colSpan={6} className={`px-6 py-8 text-center text-xs ${mutedCls}`}>
-                      Chưa có phiếu quyết toán KOL nào. Nhấn &ldquo;+ Lập Phiếu Quyết Toán KOL&rdquo; để tổng hợp.
+                      Chưa có phiếu quyết toán KOL nào. Nhấn &ldquo;+ Lập phiếu quyết toán KOL&rdquo; để tổng hợp.
                     </td>
                   </tr>
                 ) : (
                   settlementsPag.paginatedItems.map((st) => (
-                    <tr key={st.id}>
-                      <td className="px-5 py-3.5 align-top">
-                        <span className="whitespace-nowrap rounded bg-[#1C1410] px-2 py-0.5 font-mono text-[11px] font-bold text-[#EBCF8F]">
+                    <tr key={st.id} className="hover:bg-[var(--adm-surface-subtle)]">
+                      <td className="px-4 py-3 align-top">
+                        <span className="whitespace-nowrap rounded bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--adm-surface)]">
                           {st.settlementCode}
                         </span>
-                        <p className="mt-1 max-w-[200px] truncate font-semibold" title={st.affiliateName || st.affiliateCode || st.affiliateId}>
-                          {st.affiliateCode ? `${st.affiliateCode} · ` : ''}
-                          {st.affiliateName || st.affiliateId.slice(0, 10)}
+                        <p
+                          className="mt-1 max-w-[200px] truncate font-semibold"
+                          title={resolveKolFriendlyLabel(
+                            st.affiliateId,
+                            st.affiliateCode,
+                            st.affiliateName,
+                          )}
+                        >
+                          {resolveKolFriendlyLabel(
+                            st.affiliateId,
+                            st.affiliateCode,
+                            st.affiliateName,
+                          )}
                         </p>
                         <p className={`font-mono text-[10px] ${mutedCls}`}>
                           {st.bankName || 'Chưa có NH'} · {st.bankAccountNo || '—'}
                         </p>
                       </td>
-                      <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums">
-                        <p>HH 14d: {FORMAT_VND(st.commissionApprovedVnd)}</p>
+                      <td className="adm-tabular whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
+                        <p>Hoa hồng đơn hàng: {FORMAT_VND(st.commissionApprovedVnd)}</p>
                         <p className={`text-[10.5px] ${mutedCls}`}>
-                          Cát-xê: {FORMAT_VND(st.castingFeeVnd)} · KPI: {FORMAT_VND(st.kpiBonusVnd)}
+                          Thưởng đạt KPI sản lượng: {FORMAT_VND(st.kpiBonusVnd)}
                         </p>
-                        <p className="font-semibold">Gross: {FORMAT_VND(st.grossPayoutVnd)}</p>
+                        <p className={`text-[10.5px] ${mutedCls}`}>
+                          Thưởng Lượt xem Video/Hashtag: {FORMAT_VND(st.viewBonusVnd ?? 0)} · Cát-xê:{' '}
+                          {FORMAT_VND(st.castingFeeVnd)}
+                        </p>
+                        <p className="font-semibold">Tổng gộp: {FORMAT_VND(st.grossPayoutVnd)}</p>
                       </td>
-                      <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-right align-top font-mono tabular-nums">
-                        <p className="text-rose-500">
-                          TNCN 10%: -{FORMAT_VND(st.pitTaxWithheldVnd)}
+                      <td className="adm-tabular whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
+                        <p className="text-rose-600 dark:text-rose-300">
+                          Thuế TNCN khấu trừ 10%: -{FORMAT_VND(st.pitTaxWithheldVnd)}
                         </p>
-                        <p className="mt-0.5 text-sm font-bold text-emerald-500">
-                          Thực nhận: {FORMAT_VND(st.netPayoutVnd)}
+                        <p className="mt-0.5 text-sm font-bold text-emerald-600 dark:text-emerald-300">
+                          Thực chi VietQR: {FORMAT_VND(st.netPayoutVnd)}
                         </p>
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
                         <div className="flex items-center gap-2">
                           {st.vietQrImageUrl ? (
                             <img
                               src={st.vietQrImageUrl}
                               alt={`VietQR ${st.settlementCode}`}
-                              className="h-12 w-12 shrink-0 rounded-lg border border-[#B08A4A]/35 bg-white p-0.5"
+                              className="h-12 w-12 shrink-0 rounded-lg border border-[var(--adm-border-strong)] bg-white p-0.5"
                             />
                           ) : null}
                           <div className="font-mono text-[10px]">
                             {st.bankRefCode ? (
-                              <p className="font-semibold text-emerald-600 dark:text-emerald-300">
+                              <p className="font-semibold text-emerald-700 dark:text-emerald-300">
                                 GD: {st.bankRefCode}
                               </p>
                             ) : (
                               <p className={mutedCls}>Chưa chuyển khoản</p>
                             )}
-                            {st.paymentAdviceUrl ? (
+                            {isSafeExternalHttpUrl(st.paymentAdviceUrl) ? (
                               <a
-                                href={st.paymentAdviceUrl}
+                                href={st.paymentAdviceUrl.trim()}
                                 target="_blank"
-                                rel="noreferrer"
-                                className="text-sky-600 underline dark:text-sky-300"
+                                rel="noopener noreferrer"
+                                className="text-blue-600 underline dark:text-blue-300"
                               >
-                                Xem ảnh UNC ↗
+                                Xem ảnh chứng từ ↗
                               </a>
                             ) : null}
                           </div>
                         </div>
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
                         <span
-                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
                             st.status === KolSettlementStatus.PAID
-                              ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                              ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                               : st.status === KolSettlementStatus.APPROVED
-                                ? 'border-sky-500/45 bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                                : 'border-[#B08A4A]/45 text-[#B08A4A]'
+                                ? 'border-blue-500/45 bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                                : 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                           }`}
                         >
-                          {st.status}
+                          {SETTLEMENT_STATUS_LABEL[st.status] ?? st.status}
                         </span>
                       </td>
-                      <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
+                      <td className="whitespace-nowrap px-4 py-3 text-right align-top">
                         <div className="flex shrink-0 items-center justify-end gap-1.5">
                           {st.status === KolSettlementStatus.DRAFT ? (
                             <button
@@ -2202,11 +2448,11 @@ export function AffiliateReferralTab({
                               disabled={!canSettlePayouts || approvingSettlementId === st.id}
                               title={
                                 canSettlePayouts
-                                  ? 'Duyệt phiếu quyết toán KOL (SUPER_ADMIN + 2FA)'
-                                  : 'Chỉ SUPER_ADMIN + 2FA mới được duyệt phiếu quyết toán'
+                                  ? 'Duyệt phiếu quyết toán KOL (Quản trị cao nhất + 2FA)'
+                                  : 'Chỉ Quản trị cao nhất + 2FA mới được duyệt phiếu quyết toán'
                               }
                               onClick={() => void handleApproveSettlement(st)}
-                              className="whitespace-nowrap rounded-full bg-amber-600 px-3 py-1 text-[10.5px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
+                              className="whitespace-nowrap rounded-lg bg-amber-600 px-3 py-1 text-[10.5px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {approvingSettlementId === st.id
                                 ? 'Đang duyệt...'
@@ -2220,8 +2466,8 @@ export function AffiliateReferralTab({
                               disabled={!canSettlePayouts}
                               title={
                                 canSettlePayouts
-                                  ? 'Tải lên ảnh UNC & tất toán PAID (SUPER_ADMIN + 2FA)'
-                                  : 'Chỉ SUPER_ADMIN + 2FA mới được tất toán PAID'
+                                  ? 'Tải lên ảnh Ủy nhiệm chi & xác nhận đã chi trả'
+                                  : 'Chỉ Quản trị cao nhất + 2FA mới được xác nhận chi trả'
                               }
                               onClick={() => {
                                 setMarkPaidSettlement(st);
@@ -2230,13 +2476,13 @@ export function AffiliateReferralTab({
                                 setMarkPaidUncAssetId(null);
                                 setMarkPaidNote('');
                               }}
-                              className="whitespace-nowrap rounded-full bg-[#1E4B32] px-3 py-1 text-[10.5px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
+                              className="whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1 text-[10.5px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
                             >
-                              Tất toán PAID (UNC)
+                              Xác nhận đã chi trả
                             </button>
                           ) : null}
                           {st.status === KolSettlementStatus.PAID ? (
-                            <span className="font-mono text-[10px] text-emerald-500">
+                            <span className="text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-300">
                               ✓ Hoàn tất
                             </span>
                           ) : null}
@@ -2261,18 +2507,13 @@ export function AffiliateReferralTab({
         </section>
       ) : null}
 
-      {/* SECTION 3: COMMISSION LEDGER & SUPER_ADMIN 2FA PAYOUT SETTLEMENT */}
+      {/* SECTION 5: COMMISSION LEDGER */}
       {section === 'commissions' ? (
-        <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-            <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Affiliate Commission Ledger · 14-Day Maturity &amp; RMA Clawback
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                Sổ cái Hoa hồng Đối tác ({commissions.length})
-              </h3>
-            </div>
+        <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-4 py-3">
+            <h3 className="text-base font-semibold">
+              Sổ cái hoa hồng đối tác ({commissions.length})
+            </h3>
 
             <div className="flex flex-wrap items-center gap-2">
               <select
@@ -2281,7 +2522,7 @@ export function AffiliateReferralTab({
                   setCommStatusFilter(e.target.value as 'ALL' | AffiliateCommissionStatus)
                 }
                 aria-label="Lọc trạng thái hoa hồng"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Mọi trạng thái</option>
                 {Object.values(AffiliateCommissionStatus).map((st) => (
@@ -2295,7 +2536,7 @@ export function AffiliateReferralTab({
                 value={commAffiliateFilter}
                 onChange={(e) => setCommAffiliateFilter(e.target.value)}
                 aria-label="Lọc theo KOL"
-                className={`rounded-full border px-3 py-1.5 text-xs ${inputCls}`}
+                className={`rounded-lg border px-3 py-1.5 text-xs ${inputCls}`}
               >
                 <option value="ALL">Tất cả KOL</option>
                 {affiliates.map((a) => (
@@ -2305,26 +2546,53 @@ export function AffiliateReferralTab({
                 ))}
               </select>
 
-              {/* STRICT SUPER_ADMIN + 2FA PAYOUT BUTTON */}
-              {canSettlePayouts ? (
+              {canManageAffiliates ? (
                 <button
                   type="button"
                   data-testid="affiliate-payout-settle-btn"
                   disabled={selectedCommissionIds.length === 0}
                   onClick={() => {
-                    setPayoutBatchRef(`PAYOUT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`);
-                    setPayoutModalOpen(true);
+                    const selectedRows = commissions.filter((c) =>
+                      selectedCommissionIds.includes(c.id),
+                    );
+                    const targetAffId =
+                      selectedRows[0]?.affiliateId || affiliates[0]?.id || '';
+                    const targetAff =
+                      affiliates.find((a) => a.id === targetAffId) ?? null;
+                    const distinctAffs = new Set(
+                      selectedRows.map((r) => r.affiliateId),
+                    );
+                    if (distinctAffs.size > 1) {
+                      notify({
+                        kind: 'info',
+                        title: 'GỘP THEO TỪNG ĐỐI TÁC KOL (THUẾ TNCN 10%)',
+                        message: `Mỗi Phiếu Quyết Toán kê khai thuế TNCN 10% & VietQR cho 1 KOL — đã chọn sẵn hồ sơ ${targetAff?.displayName ?? targetAffId}.`,
+                      });
+                    }
+                    setSettleAffiliateId(targetAffId);
+                    setSettleCampaignId('');
+                    setSettlePeriodFrom('');
+                    setSettlePeriodTo('');
+                    setSettleCastingFee(
+                      String(targetAff?.fixedCastingFeeVnd ?? 0),
+                    );
+                    setSettleKpiBonus('0');
+                    setSettleNote(
+                      `Quyết toán ${selectedRows.filter((r) => r.affiliateId === targetAffId).length} đơn hoa hồng đã mở khóa 14 ngày`,
+                    );
+                    setSection('settlements');
+                    setSettlementModalOpen(true);
                   }}
-                  className="rounded-full bg-[#1E4B32] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                  className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-40"
                 >
-                  Tất toán {selectedCommissionIds.length} khoản ({FORMAT_VND(selectedPayoutTotalVnd)})
+                  Lập phiếu quyết toán ({selectedCommissionIds.length} khoản · {FORMAT_VND(selectedPayoutTotalVnd)})
                 </button>
               ) : (
                 <span
                   data-testid="affiliate-payout-superadmin-lock"
-                  className="rounded-full border border-amber-500/45 bg-amber-500/15 px-3 py-1.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-300"
+                  className="rounded-full border border-amber-500/45 bg-amber-500/15 px-3 py-1 text-[10.5px] font-semibold text-amber-800 dark:text-amber-300"
                 >
-                  🔒 Tất toán Hoa hồng chỉ dành cho {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA
+                  🔒 Tất toán hoa hồng chỉ dành cho {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA
                 </span>
               )}
             </div>
@@ -2336,13 +2604,13 @@ export function AffiliateReferralTab({
                 <tr>
                   <th className="whitespace-nowrap px-4 py-3 text-center">Chọn</th>
                   <th className="px-4 py-3">Đơn hàng &amp; KOL</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Cơ sở tính (Net)</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Hoa hồng / Clawback</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Doanh thu tính hoa hồng</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Hoa hồng / Thu hồi</th>
                   <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
                   <th className="whitespace-nowrap px-5 py-3 text-right">Mở khóa / Đợt chi trả</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {commissions.length === 0 ? (
                   <tr>
                     <td colSpan={6} className={`px-6 py-8 text-center text-xs ${mutedCls}`}>
@@ -2351,30 +2619,51 @@ export function AffiliateReferralTab({
                   </tr>
                 ) : (
                   commissionsPag.paginatedItems.map((c) => {
+                    const settlementRefId = (
+                      c as unknown as { settlementId?: string | null }
+                    ).settlementId;
+                    const hasSettlement = Boolean(settlementRefId);
                     const isSelectable =
-                      canSettlePayouts && c.status === AffiliateCommissionStatus.APPROVED;
-                    const checked = selectedCommissionIds.includes(c.id);
+                      canManageAffiliates &&
+                      c.status === AffiliateCommissionStatus.APPROVED &&
+                      !hasSettlement;
+                    const checked =
+                      !hasSettlement && selectedCommissionIds.includes(c.id);
                     const netPayable =
                       c.netPayableCommissionVnd ??
                       Math.max(0, c.commissionAmountVnd - (c.clawbackAmountVnd || 0));
-                    const kolLabel = `${c.affiliateCode || c.affiliateId.slice(0, 10)}${c.affiliateName ? ` · ${c.affiliateName}` : ''}`;
+                    const kolLabel = resolveKolFriendlyLabel(
+                      c.affiliateId,
+                      c.affiliateCode,
+                      c.affiliateName,
+                    );
                     return (
-                      <tr key={c.id}>
+                      <tr key={c.id} className="hover:bg-[var(--adm-surface-subtle)]">
                         <td className="whitespace-nowrap px-4 py-3 text-center">
-                          <input
-                            type="checkbox"
-                            disabled={!isSelectable}
-                            checked={checked}
-                            aria-label={`Chọn hoa hồng đơn ${c.orderCode}`}
-                            onChange={() =>
-                              setSelectedCommissionIds((prev) =>
-                                prev.includes(c.id)
-                                  ? prev.filter((id) => id !== c.id)
-                                  : [...prev, c.id],
-                              )
-                            }
-                            className="accent-[#B08A4A] disabled:opacity-30"
-                          />
+                          {hasSettlement ? (
+                            <span
+                              data-testid={`commission-settled-lock-${c.id}`}
+                              title="Khoản hoa hồng này đã được gán vào Phiếu Quyết Toán"
+                              className="inline-block rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                            >
+                              Đã gán Phiếu QT
+                            </span>
+                          ) : (
+                            <input
+                              type="checkbox"
+                              disabled={!isSelectable}
+                              checked={checked}
+                              aria-label={`Chọn hoa hồng đơn ${c.orderCode}`}
+                              onChange={() =>
+                                setSelectedCommissionIds((prev) =>
+                                  prev.includes(c.id)
+                                    ? prev.filter((id) => id !== c.id)
+                                    : [...prev, c.id],
+                                )
+                              }
+                              className="accent-[var(--adm-text)] disabled:opacity-30"
+                            />
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <span className="whitespace-nowrap font-mono font-bold tabular-nums">{c.orderCode}</span>
@@ -2389,25 +2678,25 @@ export function AffiliateReferralTab({
                           </p>
                         </td>
                         <td className="adm-tabular whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums">
-                          <p className="font-semibold text-emerald-500">
+                          <p className="font-semibold text-emerald-600 dark:text-emerald-300">
                             {FORMAT_VND(netPayable)}
                           </p>
                           {c.clawbackAmountVnd > 0 ? (
-                            <p className="text-[10px] text-rose-500">
-                              Clawback: -{FORMAT_VND(c.clawbackAmountVnd)}
+                            <p className="text-[10px] text-rose-600 dark:text-rose-300">
+                              Thu hồi: -{FORMAT_VND(c.clawbackAmountVnd)}
                             </p>
                           ) : null}
                         </td>
                         <td className="whitespace-nowrap px-4 py-3">
                           <span
-                            className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${commBadgeCls(c.status)}`}
+                            className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${commBadgeCls(c.status)}`}
                           >
                             {COMMISSION_STATUS_LABEL[c.status] ?? c.status}
                           </span>
                         </td>
                         <td className={`whitespace-nowrap px-5 py-3 text-right font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
                           {c.payoutBatchRef ? (
-                            <p className="font-semibold text-emerald-500">{c.payoutBatchRef}</p>
+                            <p className="font-semibold text-emerald-600 dark:text-emerald-300">{c.payoutBatchRef}</p>
                           ) : (
                             <p>Mở khóa: {formatDateTimeVi(c.unlockAfterAt)}</p>
                           )}
@@ -2433,998 +2722,848 @@ export function AffiliateReferralTab({
         </section>
       ) : null}
 
-      {/* MODAL: CREATE / EDIT KOL AFFILIATE */}
-      {affModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Thiết lập đối tác KOL / Affiliate"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveAffiliate}
-            className={`max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>KOL / Affiliate Partner Profile</p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {affForm.id ? `Cập nhật KOL: ${affForm.code}` : 'Đăng ký Đối tác KOL Mới'}
-                </h3>
-              </div>
+      {/* DRAWER 1: CREATE / EDIT KOL AFFILIATE */}
+      <AdminModalShell
+        open={affModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Thiết lập đối tác KOL / Affiliate"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        title={affForm.id ? `Cập nhật hồ sơ KOL: ${affForm.code}` : 'Đăng ký đối tác KOL mới'}
+        onClose={() => setAffModalOpen(false)}
+        onSubmit={handleSaveAffiliate}
+        submitLabel="Lưu hồ sơ KOL"
+        submittingLabel="Đang lưu..."
+        submitting={affSaving}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã giới thiệu *</span>
+            <input
+              type="text"
+              required
+              value={affForm.code}
+              onChange={(e) => setAffForm({ ...affForm, code: e.target.value.toUpperCase() })}
+              placeholder="VD: KOL01"
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tên đối tác / KOL *</span>
+            <input
+              type="text"
+              required
+              value={affForm.displayName}
+              onChange={(e) => setAffForm({ ...affForm, displayName: e.target.value })}
+              placeholder="VD: Minh Anh"
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Kênh mạng xã hội chính</span>
+            <select
+              value={affForm.channelType}
+              onChange={(e) =>
+                setAffForm({ ...affForm, channelType: e.target.value as AffiliateChannelType })
+              }
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              {Object.values(AffiliateChannelType).map((ch) => (
+                <option key={ch} value={ch}>
+                  {CHANNEL_LABEL[ch]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tỷ lệ hoa hồng (% · tối đa 50%) *</span>
+            <input
+              type="number"
+              step="0.25"
+              min={0}
+              max={50}
+              required
+              value={affForm.commissionRatePct}
+              onChange={(e) => setAffForm({ ...affForm, commissionRatePct: e.target.value })}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tài khoản mạng xã hội</span>
+            <input
+              type="text"
+              value={affForm.socialHandle}
+              onChange={(e) => setAffForm({ ...affForm, socialHandle: e.target.value })}
+              placeholder="@minhanh.style"
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Trạng thái</span>
+            <select
+              value={affForm.status}
+              onChange={(e) =>
+                setAffForm({ ...affForm, status: e.target.value as AffiliateStatus })
+              }
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              {Object.values(AffiliateStatus).map((st) => (
+                <option key={st} value={st}>
+                  {AFF_STATUS_LABEL[st] ?? st}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Email liên hệ</span>
+            <input
+              type="email"
+              value={affForm.email}
+              onChange={(e) => setAffForm({ ...affForm, email: e.target.value })}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Số điện thoại</span>
+            <input
+              type="text"
+              value={affForm.phone}
+              onChange={(e) => setAffForm({ ...affForm, phone: e.target.value })}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Cấp độ đối tác KOL</span>
+            <select
+              value={affForm.tierLevel}
+              onChange={(e) =>
+                setAffForm({ ...affForm, tierLevel: e.target.value as KolTierLevel })
+              }
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              {Object.values(KolTierLevel).map((tier) => (
+                <option key={tier} value={tier}>
+                  {TIER_LABEL[tier]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Cát-xê cố định (₫)</span>
+            <input
+              type="number"
+              min={0}
+              value={affForm.fixedCastingFeeVnd}
+              onChange={(e) =>
+                setAffForm({ ...affForm, fixedCastingFeeVnd: e.target.value })
+              }
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Ngân hàng nhận chuyển khoản VietQR</span>
+            <select
+              value={affForm.bankBin}
+              onChange={(e) => {
+                const bank = VN_BANK_BINS.find((b) => b.bin === e.target.value);
+                setAffForm({
+                  ...affForm,
+                  bankBin: e.target.value,
+                  bankName: bank?.name ?? affForm.bankName,
+                });
+              }}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Chọn ngân hàng —</option>
+              {VN_BANK_BINS.map((b) => (
+                <option key={b.bin} value={b.bin}>
+                  {b.name} ({b.bin})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tên ngân hàng</span>
+            <input
+              type="text"
+              value={affForm.bankName}
+              onChange={(e) => setAffForm({ ...affForm, bankName: e.target.value })}
+              placeholder="Vietcombank / Techcombank"
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Số tài khoản ngân hàng</span>
+            <input
+              type="text"
+              value={affForm.bankAccountNo}
+              onChange={(e) => setAffForm({ ...affForm, bankAccountNo: e.target.value })}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chủ tài khoản ngân hàng</span>
+            <input
+              type="text"
+              value={affForm.bankAccountHolder}
+              onChange={(e) =>
+                setAffForm({ ...affForm, bankAccountHolder: e.target.value.toUpperCase() })
+              }
+              placeholder="NGUYEN THI LINH"
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã số thuế / Số CCCD</span>
+            <input
+              type="text"
+              value={affForm.taxCodeOrCccd}
+              onChange={(e) => setAffForm({ ...affForm, taxCodeOrCccd: e.target.value })}
+              placeholder="079095xxxxxx"
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 pt-5 text-xs">
+            <input
+              type="checkbox"
+              checked={affForm.pitWithholdingEnabled}
+              onChange={(e) =>
+                setAffForm({ ...affForm, pitWithholdingEnabled: e.target.checked })
+              }
+              className="accent-[var(--adm-text)]"
+            />
+            <span>Khấu trừ thuế TNCN 10% khi thu nhập ≥ 2.000.000₫</span>
+          </label>
+
+          {/* Progressive Commission Tiers Editor */}
+          <div className={`space-y-2.5 rounded-2xl border p-3.5 sm:col-span-2 ${subCardCls}`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={`text-xs font-semibold ${goldTextCls}`}>
+                Bậc hoa hồng lũy tiến &amp; thưởng doanh số
+              </span>
               <button
                 type="button"
-                onClick={() => setAffModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
+                onClick={() =>
+                  setAffForm((prev) => ({
+                    ...prev,
+                    commissionTiers: [
+                      ...prev.commissionTiers,
+                      {
+                        minRevenueVnd: '100000000',
+                        maxRevenueVnd: '',
+                        ratePct: '15',
+                        kpiBonusVnd: '5000000',
+                      },
+                    ],
+                  }))
+                }
+                className="rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10.5px]"
               >
-                Đóng
+                + Thêm bậc
               </button>
             </div>
-
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <label className="text-xs">
-                <span className={secondaryCls}>Mã giới thiệu (ref code) *</span>
-                <input
-                  type="text"
-                  required
-                  value={affForm.code}
-                  onChange={(e) => setAffForm({ ...affForm, code: e.target.value.toUpperCase() })}
-                  placeholder="VD: KOL01"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Tên đối tác / KOL *</span>
-                <input
-                  type="text"
-                  required
-                  value={affForm.displayName}
-                  onChange={(e) => setAffForm({ ...affForm, displayName: e.target.value })}
-                  placeholder="VD: Minh Thư Fashionista"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Kênh chính</span>
-                <select
-                  value={affForm.channelType}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, channelType: e.target.value as AffiliateChannelType })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  {Object.values(AffiliateChannelType).map((ch) => (
-                    <option key={ch} value={ch}>
-                      {CHANNEL_LABEL[ch]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Tỷ lệ hoa hồng (% · tối đa 50%) *</span>
-                <input
-                  type="number"
-                  step="0.25"
-                  min={0}
-                  max={50}
-                  required
-                  value={affForm.commissionRatePct}
-                  onChange={(e) => setAffForm({ ...affForm, commissionRatePct: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Social Handle</span>
-                <input
-                  type="text"
-                  value={affForm.socialHandle}
-                  onChange={(e) => setAffForm({ ...affForm, socialHandle: e.target.value })}
-                  placeholder="@minhthu.atelier"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Trạng thái</span>
-                <select
-                  value={affForm.status}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, status: e.target.value as AffiliateStatus })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  {Object.values(AffiliateStatus).map((st) => (
-                    <option key={st} value={st}>
-                      {st}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Email liên hệ</span>
-                <input
-                  type="email"
-                  value={affForm.email}
-                  onChange={(e) => setAffForm({ ...affForm, email: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Số điện thoại</span>
-                <input
-                  type="text"
-                  value={affForm.phone}
-                  onChange={(e) => setAffForm({ ...affForm, phone: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Tầng KOL (tierLevel · 4 Tầng)</span>
-                <select
-                  value={affForm.tierLevel}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, tierLevel: e.target.value as KolTierLevel })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  {Object.values(KolTierLevel).map((tier) => (
-                    <option key={tier} value={tier}>
-                      {TIER_LABEL[tier]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Cát-xê cố định (fixedCastingFeeVnd · ₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={affForm.fixedCastingFeeVnd}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, fixedCastingFeeVnd: e.target.value })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Ngân hàng VietQR (bankBin)</span>
-                <select
-                  value={affForm.bankBin}
-                  onChange={(e) => {
-                    const bank = VN_BANK_BINS.find((b) => b.bin === e.target.value);
-                    setAffForm({
-                      ...affForm,
-                      bankBin: e.target.value,
-                      bankName: bank?.name ?? affForm.bankName,
-                    });
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Chọn ngân hàng BIN —</option>
-                  {VN_BANK_BINS.map((b) => (
-                    <option key={b.bin} value={b.bin}>
-                      {b.name} ({b.bin})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Tên Ngân hàng (bankName)</span>
-                <input
-                  type="text"
-                  value={affForm.bankName}
-                  onChange={(e) => setAffForm({ ...affForm, bankName: e.target.value })}
-                  placeholder="Vietcombank / Techcombank"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Số tài khoản (bankAccountNo)</span>
-                <input
-                  type="text"
-                  value={affForm.bankAccountNo}
-                  onChange={(e) => setAffForm({ ...affForm, bankAccountNo: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Chủ tài khoản (bankAccountHolder)</span>
-                <input
-                  type="text"
-                  value={affForm.bankAccountHolder}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, bankAccountHolder: e.target.value.toUpperCase() })
-                  }
-                  placeholder="NGUYEN THI LINH"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>MST / Số CCCD (taxCodeOrCccd)</span>
-                <input
-                  type="text"
-                  value={affForm.taxCodeOrCccd}
-                  onChange={(e) => setAffForm({ ...affForm, taxCodeOrCccd: e.target.value })}
-                  placeholder="079095xxxxxx"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-center gap-2 pt-5 text-xs">
-                <input
-                  type="checkbox"
-                  checked={affForm.pitWithholdingEnabled}
-                  onChange={(e) =>
-                    setAffForm({ ...affForm, pitWithholdingEnabled: e.target.checked })
-                  }
-                  className="accent-[#B08A4A]"
-                />
-                <span>Khấu trừ Thuế TNCN 10% khi thu nhập ≥ 2.000.000₫</span>
-              </label>
-
-              {/* Progressive Commission Tiers Editor */}
-              <div className={`space-y-2.5 rounded-2xl border p-3.5 sm:col-span-2 ${subCardCls}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className={`text-[11px] font-semibold uppercase tracking-[0.12em] ${goldTextCls}`}>
-                    Bậc Hoa Hồng Lũy Tiến &amp; Thưởng KPI (commissionTiersJsonb)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
+            {affForm.commissionTiers.map((tier, idx) => (
+              <div key={`ct-${idx}`} className="grid grid-cols-2 items-end gap-2 sm:grid-cols-[1fr_1fr_0.7fr_1fr_auto]">
+                <label className="text-[10.5px]">
+                  <span className={mutedCls}>Doanh thu từ (₫)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={tier.minRevenueVnd}
+                    onChange={(e) =>
                       setAffForm((prev) => ({
                         ...prev,
-                        commissionTiers: [
-                          ...prev.commissionTiers,
-                          {
-                            minRevenueVnd: '100000000',
-                            maxRevenueVnd: '',
-                            ratePct: '15',
-                            kpiBonusVnd: '5000000',
-                          },
-                        ],
+                        commissionTiers: prev.commissionTiers.map((r, i) =>
+                          i === idx ? { ...r, minRevenueVnd: e.target.value } : r,
+                        ),
                       }))
                     }
-                    className="rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[10.5px]"
-                  >
-                    + Thêm bậc
-                  </button>
-                </div>
-                {affForm.commissionTiers.map((tier, idx) => (
-                  <div key={`ct-${idx}`} className="grid grid-cols-2 items-end gap-2 sm:grid-cols-[1fr_1fr_0.7fr_1fr_auto]">
-                    <label className="text-[10.5px]">
-                      <span className={mutedCls}>Doanh thu từ (₫)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={tier.minRevenueVnd}
-                        onChange={(e) =>
-                          setAffForm((prev) => ({
-                            ...prev,
-                            commissionTiers: prev.commissionTiers.map((r, i) =>
-                              i === idx ? { ...r, minRevenueVnd: e.target.value } : r,
-                            ),
-                          }))
-                        }
-                        className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                      />
-                    </label>
-                    <label className="text-[10.5px]">
-                      <span className={mutedCls}>Đến (trống=∞)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={tier.maxRevenueVnd}
-                        onChange={(e) =>
-                          setAffForm((prev) => ({
-                            ...prev,
-                            commissionTiers: prev.commissionTiers.map((r, i) =>
-                              i === idx ? { ...r, maxRevenueVnd: e.target.value } : r,
-                            ),
-                          }))
-                        }
-                        className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                      />
-                    </label>
-                    <label className="text-[10.5px]">
-                      <span className={mutedCls}>% HH</span>
-                      <input
-                        type="number"
-                        step="0.25"
-                        min={0}
-                        max={50}
-                        value={tier.ratePct}
-                        onChange={(e) =>
-                          setAffForm((prev) => ({
-                            ...prev,
-                            commissionTiers: prev.commissionTiers.map((r, i) =>
-                              i === idx ? { ...r, ratePct: e.target.value } : r,
-                            ),
-                          }))
-                        }
-                        className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                      />
-                    </label>
-                    <label className="text-[10.5px]">
-                      <span className={mutedCls}>Thưởng KPI (₫)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={tier.kpiBonusVnd}
-                        onChange={(e) =>
-                          setAffForm((prev) => ({
-                            ...prev,
-                            commissionTiers: prev.commissionTiers.map((r, i) =>
-                              i === idx ? { ...r, kpiBonusVnd: e.target.value } : r,
-                            ),
-                          }))
-                        }
-                        className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAffForm((prev) => ({
-                          ...prev,
-                          commissionTiers: prev.commissionTiers.filter((_, i) => i !== idx),
-                        }))
-                      }
-                      className="rounded-full border border-[#8B2E2E]/40 px-2 py-1 text-[10px] text-[#8B2E2E] dark:text-rose-300"
-                    >
-                      Xóa
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="mt-6 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setAffModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={affSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {affSaving ? 'Đang lưu...' : 'Lưu Đối tác KOL'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {/* MODAL: TIER 1 ASSIGN CAMPAIGN (LINK + KOL VOUCHER) */}
-      {assignModalAff ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Gán Chiến dịch và Cấp Link + Mã Voucher KOL"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleAssignCampaignSubmit}
-            className={`w-full max-w-lg rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-3">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>Tầng 1 · Cấp Link ?ref= &amp; Mã Voucher KOL</p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Gán Chiến dịch cho {assignModalAff.displayName} ({assignModalAff.code})
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAssignModalAff(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Chọn Chiến dịch Master *</span>
-                <select
-                  required
-                  value={assignCampaignId}
-                  onChange={(e) => setAssignCampaignId(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Chọn chiến dịch —</option>
-                  {campaigns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.status})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Mã Voucher riêng (VD: LINH10)</span>
-                <input
-                  type="text"
-                  value={assignVoucherCode}
-                  onChange={(e) => setAssignVoucherCode(e.target.value.toUpperCase())}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Loại ưu đãi</span>
-                <select
-                  value={assignDiscountType}
-                  onChange={(e) => setAssignDiscountType(e.target.value as 'PERCENT' | 'FIXED')}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="PERCENT">Phần trăm (%)</option>
-                  <option value="FIXED">Số tiền cố định (₫)</option>
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>
-                  {assignDiscountType === 'PERCENT' ? 'Giảm (%)' : 'Giảm tiền (₫)'}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={assignDiscountValue}
-                  onChange={(e) => setAssignDiscountValue(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Giảm tối đa (₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={assignMaxDiscount}
-                  onChange={(e) => setAssignMaxDiscount(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Đơn tối thiểu (₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={assignMinOrder}
-                  onChange={(e) => setAssignMinOrder(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Cát-xê chiến dịch (₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={assignCastingFee}
-                  onChange={(e) => setAssignCastingFee(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setAssignModalAff(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={assignSaving}
-                className={`rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50 ${
-                  darkMode ? 'bg-[#EBCF8F] text-[#1C1410]' : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {assignSaving ? 'Đang gán...' : 'Cấp Link & Voucher KOL'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {/* MODAL: TIER 2 CREATE SEEDING 0₫ SHIPMENT */}
-      {seedingModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Tạo Đơn Tặng Mẫu Seeding 0₫"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleCreateSeeding}
-            className={`max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-3">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  Tầng 2 · Tạo Đơn Tặng Mẫu Seeding 0₫ (orderChannel=KOL_SEEDING)
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Xuất Kho Tặng Mẫu 0₫ cho KOL
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSeedingModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <label className="text-xs">
-                <span className={secondaryCls}>Đối tác KOL *</span>
-                <select
-                  required
-                  value={seedingAffiliateId}
-                  onChange={(e) => {
-                    setSeedingAffiliateId(e.target.value);
-                    const found = affiliates.find((a) => a.id === e.target.value);
-                    if (found) {
-                      setSeedingRecipientName(found.displayName);
-                      setSeedingRecipientPhone(found.phone ?? '');
+                    className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                  />
+                </label>
+                <label className="text-[10.5px]">
+                  <span className={mutedCls}>Đến (trống=∞)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={tier.maxRevenueVnd}
+                    onChange={(e) =>
+                      setAffForm((prev) => ({
+                        ...prev,
+                        commissionTiers: prev.commissionTiers.map((r, i) =>
+                          i === idx ? { ...r, maxRevenueVnd: e.target.value } : r,
+                        ),
+                      }))
                     }
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Chọn KOL —</option>
-                  {affiliates.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} · {a.displayName}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Chiến dịch gắn kết</span>
-                <select
-                  value={seedingCampaignId}
-                  onChange={(e) => setSeedingCampaignId(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Không gắn chiến dịch —</option>
-                  {campaigns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Chọn Sản phẩm / SKU gửi mẫu *</span>
-                <select
-                  required
-                  value={seedingSkuId}
-                  onChange={(e) => setSeedingSkuId(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Chọn SKU —</option>
-                  {skuOptions.map((s) => (
-                    <option key={s.skuId} value={s.skuId}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Số lượng mẫu *</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  required
-                  value={seedingQty}
-                  onChange={(e) => setSeedingQty(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Hạn nộp Video trả bài</span>
-                <input
-                  type="datetime-local"
-                  value={seedingDueDate}
-                  onChange={(e) => setSeedingDueDate(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>Tên người nhận *</span>
-                <input
-                  type="text"
-                  required
-                  value={seedingRecipientName}
-                  onChange={(e) => setSeedingRecipientName(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs">
-                <span className={secondaryCls}>SĐT người nhận *</span>
-                <input
-                  type="text"
-                  required
-                  value={seedingRecipientPhone}
-                  onChange={(e) => setSeedingRecipientPhone(e.target.value)}
-                  placeholder="0901234567"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Địa chỉ giao hàng Seeding *</span>
-                <input
-                  type="text"
-                  required
-                  value={seedingShippingAddress}
-                  onChange={(e) => setSeedingShippingAddress(e.target.value)}
-                  placeholder="Số nhà, Đường, Phường/Xã, Quận/Huyện, Tỉnh/TP"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-center gap-2 text-xs sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={seedingGrantDiamond}
-                  onChange={(e) => setSeedingGrantDiamond(e.target.checked)}
-                  className="accent-[#B08A4A]"
-                />
-                <span>
-                  Đồng thời nâng đặc quyền <strong>DIAMOND + Ưu tiên AI Try-On</strong> cho KOL (
-                  <code>grantDiamondPerk</code>)
-                </span>
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setSeedingModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={seedingSaving}
-                className={`rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50 ${
-                  darkMode ? 'bg-[#EBCF8F] text-[#1C1410]' : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {seedingSaving ? 'Đang tạo đơn...' : 'Tạo Đơn Seeding 0₫'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {/* MODAL: TIER 2 UPDATE SEEDING DELIVERABLE */}
-      {deliverableModalRow ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Cập nhật Link Video trả bài Seeding"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveDeliverable}
-            className={`w-full max-w-md rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <h3 className="font-editorial text-2xl">
-              Cập nhật Video Trả bài ({deliverableModalRow.orderCode || deliverableModalRow.id.slice(0, 8)})
-            </h3>
-            <div className="mt-4 space-y-3">
-              <label className="block text-xs">
-                <span className={secondaryCls}>Trạng thái trả bài (deliverableStatus)</span>
-                <select
-                  value={deliverableStatus}
-                  onChange={(e) =>
-                    setDeliverableStatus(e.target.value as KolDeliverableStatus)
+                    className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                  />
+                </label>
+                <label className="text-[10.5px]">
+                  <span className={mutedCls}>% Hoa hồng</span>
+                  <input
+                    type="number"
+                    step="0.25"
+                    min={0}
+                    max={50}
+                    value={tier.ratePct}
+                    onChange={(e) =>
+                      setAffForm((prev) => ({
+                        ...prev,
+                        commissionTiers: prev.commissionTiers.map((r, i) =>
+                          i === idx ? { ...r, ratePct: e.target.value } : r,
+                        ),
+                      }))
+                    }
+                    className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                  />
+                </label>
+                <label className="text-[10.5px]">
+                  <span className={mutedCls}>Thưởng đạt mốc (₫)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={tier.kpiBonusVnd}
+                    onChange={(e) =>
+                      setAffForm((prev) => ({
+                        ...prev,
+                        commissionTiers: prev.commissionTiers.map((r, i) =>
+                          i === idx ? { ...r, kpiBonusVnd: e.target.value } : r,
+                        ),
+                      }))
+                    }
+                    className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAffForm((prev) => ({
+                      ...prev,
+                      commissionTiers: prev.commissionTiers.filter((_, i) => i !== idx),
+                    }))
                   }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+                  className="rounded-lg border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300"
                 >
-                  {Object.values(KolDeliverableStatus).map((st) => (
-                    <option key={st} value={st}>
-                      {DELIVERABLE_STATUS_LABEL[st]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block text-xs">
-                <span className={secondaryCls}>Link Video / Bài đăng trả bài (TikTok / Reels / FB)</span>
-                <input
-                  type="url"
-                  value={deliverableUrl}
-                  onChange={(e) => setDeliverableUrl(e.target.value)}
-                  placeholder="https://www.tiktok.com/@kol/video/..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-              <label className="block text-xs">
-                <span className={secondaryCls}>Ghi chú kiểm duyệt</span>
-                <textarea
-                  rows={2}
-                  value={deliverableNotes}
-                  onChange={(e) => setDeliverableNotes(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeliverableModalRow(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={deliverableSaving}
-                className="rounded-full bg-[#1E4B32] px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {deliverableSaving ? 'Đang lưu...' : 'Lưu Trả bài'}
-              </button>
-            </div>
-          </form>
+                  Xóa
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
-      ) : null}
+      </AdminModalShell>
 
-      {/* MODAL: TIER 3 & 4 CREATE KOL SETTLEMENT (LIVE 10% PIT PREVIEW) */}
-      {settlementModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Lập Phiếu Quyết Toán KOL"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleCreateSettlement}
-            className={`max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-3">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  Tầng 3 &amp; 4 · Lập Phiếu Quyết Toán KOL (Tự tính TNCN 10% + VietQR)
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Tổng hợp Chi trả Hoa hồng, Cát-xê &amp; Thưởng KPI
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSettlementModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
+      {/* DRAWER 2: ASSIGN CAMPAIGN (LINK + KOL VOUCHER) */}
+      <AdminModalShell
+        open={Boolean(assignModalAff)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Gán chiến dịch và cấp liên kết + mã ưu đãi KOL"
+        maxWidthClassName="max-w-lg"
+        eyebrow=""
+        title={
+          assignModalAff
+            ? `Gán chiến dịch cho ${assignModalAff.displayName} (${assignModalAff.code})`
+            : ''
+        }
+        onClose={() => setAssignModalAff(null)}
+        onSubmit={handleAssignCampaignSubmit}
+        submitLabel="Cấp liên kết & mã ưu đãi KOL"
+        submittingLabel="Đang gán..."
+        submitting={assignSaving}
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-xs sm:col-span-2">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chọn chiến dịch khuyến mãi *</span>
+            <select
+              required
+              value={assignCampaignId}
+              onChange={(e) => setAssignCampaignId(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Chọn chiến dịch —</option>
+              {campaigns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
 
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <label className="text-xs">
-                <span className={secondaryCls}>Chọn Đối tác KOL *</span>
-                <select
-                  required
-                  value={settleAffiliateId}
-                  onChange={(e) => {
-                    setSettleAffiliateId(e.target.value);
-                    const found = affiliates.find((a) => a.id === e.target.value);
-                    if (found) {
-                      setSettleCastingFee(String(found.fixedCastingFeeVnd ?? 0));
-                    }
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Chọn KOL —</option>
-                  {affiliates.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} · {a.displayName} ({a.tierLevel ?? 'MICRO'})
-                    </option>
-                  ))}
-                </select>
-              </label>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã ưu đãi riêng (VD: LINH10)</span>
+            <input
+              type="text"
+              value={assignVoucherCode}
+              onChange={(e) => setAssignVoucherCode(e.target.value.toUpperCase())}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase ${inputCls}`}
+            />
+          </label>
 
-              <label className="text-xs">
-                <span className={secondaryCls}>Chiến dịch (tùy chọn)</span>
-                <select
-                  value={settleCampaignId}
-                  onChange={(e) => setSettleCampaignId(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                >
-                  <option value="">— Tổng hợp mọi chiến dịch —</option>
-                  {campaigns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Loại ưu đãi</span>
+            <select
+              value={assignDiscountType}
+              onChange={(e) => setAssignDiscountType(e.target.value as 'PERCENT' | 'FIXED')}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="PERCENT">Phần trăm (%)</option>
+              <option value="FIXED">Số tiền cố định (₫)</option>
+            </select>
+          </label>
 
-              <label className="text-xs">
-                <span className={secondaryCls}>Cát-xê cố định (castingFeeVnd · ₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={settleCastingFee}
-                  onChange={(e) => setSettleCastingFee(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>
+              {assignDiscountType === 'PERCENT' ? 'Mức giảm (%)' : 'Mức giảm tiền (₫)'}
+            </span>
+            <input
+              type="number"
+              min={1}
+              value={assignDiscountValue}
+              onChange={(e) => setAssignDiscountValue(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
 
-              <label className="text-xs">
-                <span className={secondaryCls}>Thưởng KPI đạt mốc (kpiBonusVnd · ₫)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={settleKpiBonus}
-                  onChange={(e) => setSettleKpiBonus(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Giảm tối đa (₫)</span>
+            <input
+              type="number"
+              min={0}
+              value={assignMaxDiscount}
+              onChange={(e) => setAssignMaxDiscount(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
 
-              <label className="text-xs">
-                <span className={secondaryCls}>Kỳ đối soát từ</span>
-                <input
-                  type="date"
-                  value={settlePeriodFrom}
-                  onChange={(e) => setSettlePeriodFrom(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Đơn tối thiểu (₫)</span>
+            <input
+              type="number"
+              min={0}
+              value={assignMinOrder}
+              onChange={(e) => setAssignMinOrder(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
 
-              <label className="text-xs">
-                <span className={secondaryCls}>Đến ngày</span>
-                <input
-                  type="date"
-                  value={settlePeriodTo}
-                  onChange={(e) => setSettlePeriodTo(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-
-              {/* Live 10% PIT Tax Withholding Preview */}
-              <div
-                data-testid="kol-settlement-pit-preview"
-                className={`space-y-1.5 rounded-2xl border p-4 font-mono text-xs sm:col-span-2 ${subCardCls}`}
-              >
-                <p className={`text-[10.5px] font-bold uppercase tracking-[0.12em] ${goldTextCls}`}>
-                  Bảng Tạm Tính Quyết Toán &amp; Thuế TNCN 10% (Ngưỡng ≥ {FORMAT_VND(KOL_PIT_THRESHOLD_VND)})
-                </p>
-                <div className="flex justify-between">
-                  <span>Hoa hồng đã mở khóa (sau 14 ngày không RMA · {unlockedCommissionsForSettleKol.length} đơn):</span>
-                  <strong>{FORMAT_VND(unlockedCommissionSumVnd)}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>Cát-xê cố định + Thưởng KPI:</span>
-                  <strong>{FORMAT_VND(settlementPreview.casting + settlementPreview.kpi)}</strong>
-                </div>
-                <div className="flex justify-between border-t border-[#B08A4A]/20 pt-1.5">
-                  <span>Tổng thu nhập trước thuế (Gross):</span>
-                  <strong>{FORMAT_VND(settlementPreview.grossPayoutVnd)}</strong>
-                </div>
-                <div className="flex justify-between text-rose-500">
-                  <span>
-                    Khấu trừ Thuế TNCN 10% ({settlementPreview.pitEnabled ? 'Bật' : 'Tắt'}):
-                  </span>
-                  <strong>-{FORMAT_VND(settlementPreview.pitTaxWithheldVnd)}</strong>
-                </div>
-                <div className="flex justify-between border-t border-[#B08A4A]/25 pt-1.5 text-sm font-bold text-emerald-500">
-                  <span>THỰC NHẬN CHUYỂN KHOẢN (netPayoutVnd):</span>
-                  <span>{FORMAT_VND(settlementPreview.netPayoutVnd)}</span>
-                </div>
-              </div>
-
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Ghi chú kỳ quyết toán</span>
-                <input
-                  type="text"
-                  value={settleNote}
-                  onChange={(e) => setSettleNote(e.target.value)}
-                  placeholder="VD: Quyết toán chiến dịch Thu Đông 2026..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setSettlementModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={settleSaving}
-                className={`rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50 ${
-                  darkMode ? 'bg-[#EBCF8F] text-[#1C1410]' : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {settleSaving ? 'Đang lập phiếu...' : 'Tạo Phiếu Quyết Toán + VietQR'}
-              </button>
-            </div>
-          </form>
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Cát-xê chiến dịch (₫)</span>
+            <input
+              type="number"
+              min={0}
+              value={assignCastingFee}
+              onChange={(e) => setAssignCastingFee(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
         </div>
-      ) : null}
+      </AdminModalShell>
 
-      {/* MODAL: TIER 4 MARK SETTLEMENT PAID (VIETQR + DIRECT MINIO UNC UPLOAD + BANK REF) */}
-      {markPaidSettlement && canSettlePayouts ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Tất toán phiếu quyết toán KOL kèm ảnh Ủy nhiệm chi"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleConfirmMarkPaid}
-            className={`max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
+      {/* DRAWER 3: CREATE SEEDING 0₫ SHIPMENT */}
+      <AdminModalShell
+        open={seedingModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Tạo đơn tặng mẫu 0₫"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        title="Xuất kho tặng mẫu 0₫ cho KOL"
+        onClose={() => setSeedingModalOpen(false)}
+        onSubmit={handleCreateSeeding}
+        submitLabel="Tạo đơn tặng mẫu 0₫"
+        submittingLabel="Đang tạo đơn..."
+        submitting={seedingSaving}
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Đối tác KOL *</span>
+            <select
+              required
+              value={seedingAffiliateId}
+              onChange={(e) => {
+                setSeedingAffiliateId(e.target.value);
+                const found = affiliates.find((a) => a.id === e.target.value);
+                if (found) {
+                  setSeedingRecipientName(found.displayName);
+                  setSeedingRecipientPhone(found.phone ?? '');
+                }
+              }}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Chọn KOL —</option>
+              {affiliates.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.code} · {a.displayName}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chiến dịch gắn kết</span>
+            <select
+              value={seedingCampaignId}
+              onChange={(e) => setSeedingCampaignId(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Không gắn chiến dịch —</option>
+              {campaigns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chọn sản phẩm / SKU gửi mẫu *</span>
+            <select
+              required
+              value={seedingSkuId}
+              onChange={(e) => setSeedingSkuId(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Chọn SKU —</option>
+              {skuOptions.map((s) => (
+                <option key={s.skuId} value={s.skuId}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Số lượng mẫu *</span>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              required
+              value={seedingQty}
+              onChange={(e) => setSeedingQty(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Hạn nộp video trả bài</span>
+            <input
+              type="datetime-local"
+              value={seedingDueDate}
+              onChange={(e) => setSeedingDueDate(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tên người nhận *</span>
+            <input
+              type="text"
+              required
+              value={seedingRecipientName}
+              onChange={(e) => setSeedingRecipientName(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Số điện thoại người nhận *</span>
+            <input
+              type="text"
+              required
+              value={seedingRecipientPhone}
+              onChange={(e) => setSeedingRecipientPhone(e.target.value)}
+              placeholder="0901234567"
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs sm:col-span-2">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Địa chỉ giao hàng mẫu *</span>
+            <input
+              type="text"
+              required
+              value={seedingShippingAddress}
+              onChange={(e) => setSeedingShippingAddress(e.target.value)}
+              placeholder="Số nhà, Đường, Phường/Xã, Quận/Huyện, Tỉnh/TP"
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 text-xs sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={seedingGrantDiamond}
+              onChange={(e) => setSeedingGrantDiamond(e.target.checked)}
+              className="accent-[var(--adm-text)]"
+            />
+            <span>
+              Đồng thời nâng đặc quyền <strong>Hạng Kim Cương + Ưu tiên thử đồ AI</strong> cho KOL
+            </span>
+          </label>
+        </div>
+      </AdminModalShell>
+
+      {/* DRAWER 4: UPDATE SEEDING DELIVERABLE */}
+      <AdminModalShell
+        open={Boolean(deliverableModalRow)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Cập nhật liên kết video trả bài"
+        maxWidthClassName="max-w-md"
+        eyebrow=""
+        title={
+          deliverableModalRow
+            ? `Cập nhật video trả bài (${deliverableModalRow.orderCode || deliverableModalRow.id.slice(0, 8)})`
+            : ''
+        }
+        onClose={() => setDeliverableModalRow(null)}
+        onSubmit={handleSaveDeliverable}
+        submitLabel="Lưu trả bài"
+        submittingLabel="Đang lưu..."
+        submitting={deliverableSaving}
+      >
+        <div className="space-y-3">
+          <label className="block text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Trạng thái trả bài</span>
+            <select
+              value={deliverableStatus}
+              onChange={(e) =>
+                setDeliverableStatus(e.target.value as KolDeliverableStatus)
+              }
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              {Object.values(KolDeliverableStatus).map((st) => (
+                <option key={st} value={st}>
+                  {DELIVERABLE_STATUS_LABEL[st]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Đường dẫn video / bài đăng trả bài (TikTok / Facebook)</span>
+            <input
+              type="url"
+              value={deliverableUrl}
+              onChange={(e) => setDeliverableUrl(e.target.value)}
+              placeholder="https://www.tiktok.com/@kol/video/..."
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+          <label className="block text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Ghi chú kiểm duyệt</span>
+            <textarea
+              rows={2}
+              value={deliverableNotes}
+              onChange={(e) => setDeliverableNotes(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+        </div>
+      </AdminModalShell>
+
+      {/* DRAWER 5: CREATE KOL SETTLEMENT (LIVE 10% PIT PREVIEW) */}
+      <AdminModalShell
+        open={settlementModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Lập phiếu quyết toán KOL"
+        maxWidthClassName="max-w-xl"
+        eyebrow=""
+        title="Lập phiếu quyết toán hoa hồng, cát-xê & thưởng"
+        onClose={() => setSettlementModalOpen(false)}
+        onSubmit={handleCreateSettlement}
+        submitLabel="Tạo phiếu quyết toán + VietQR"
+        submittingLabel="Đang lập phiếu..."
+        submitting={settleSaving}
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chọn đối tác KOL *</span>
+            <select
+              required
+              value={settleAffiliateId}
+              onChange={(e) => {
+                setSettleAffiliateId(e.target.value);
+                const found = affiliates.find((a) => a.id === e.target.value);
+                if (found) {
+                  setSettleCastingFee(String(found.fixedCastingFeeVnd ?? 0));
+                }
+              }}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Chọn KOL —</option>
+              {affiliates.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.code} · {a.displayName}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chiến dịch (tùy chọn)</span>
+            <select
+              value={settleCampaignId}
+              onChange={(e) => setSettleCampaignId(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            >
+              <option value="">— Tổng hợp mọi chiến dịch —</option>
+              {campaigns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Cát-xê cố định (₫)</span>
+            <input
+              type="number"
+              min={0}
+              value={settleCastingFee}
+              onChange={(e) => setSettleCastingFee(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>
+              Thưởng đạt KPI sản lượng ghi đè (để trống = tự động cộng)
+            </span>
+            <input
+              type="number"
+              min={0}
+              value={settleKpiBonus}
+              onChange={(e) => setSettleKpiBonus(e.target.value)}
+              placeholder={`Tự động: ${FORMAT_VND(unsettledKolBonuses.unsettledKpiBonusVnd)}`}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Kỳ đối soát từ ngày</span>
+            <input
+              type="date"
+              value={settlePeriodFrom}
+              onChange={(e) => setSettlePeriodFrom(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          <label className="text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Đến ngày</span>
+            <input
+              type="date"
+              value={settlePeriodTo}
+              onChange={(e) => setSettlePeriodTo(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+
+          {/* Live 10% PIT Tax Withholding Preview */}
+          <div
+            data-testid="kol-settlement-pit-preview"
+            className={`space-y-1.5 rounded-2xl border p-4 font-mono text-xs sm:col-span-2 ${subCardCls}`}
           >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-3">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA · Tất toán PAID &amp; Lưu Chứng từ UNC
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Tất toán Phiếu {markPaidSettlement.settlementCode}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMarkPaidSettlement(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
+            <p className={`text-[11px] font-bold ${goldTextCls}`}>
+              Bảng tạm tính quyết toán &amp; thuế TNCN 10% (Ngưỡng ≥ {FORMAT_VND(KOL_PIT_THRESHOLD_VND)})
+            </p>
+            <div className="flex justify-between">
+              <span>Hoa hồng đơn hàng đã mở khóa (sau 14 ngày · {unlockedCommissionsForSettleKol.length} đơn):</span>
+              <strong>{FORMAT_VND(unlockedCommissionSumVnd)}</strong>
             </div>
+            <div className="flex justify-between">
+              <span>
+                Thưởng đạt KPI sản lượng ({unsettledKolBonuses.eligibleContractCount} hợp đồng):
+              </span>
+              <strong>{FORMAT_VND(settlementPreview.kpi)}</strong>
+            </div>
+            <div className="flex justify-between">
+              <span>
+                Thưởng Lượt xem Video/Hashtag ({unsettledKolBonuses.eligibleVideoCount} video đã duyệt):
+              </span>
+              <strong>{FORMAT_VND(settlementPreview.viewBonus)}</strong>
+            </div>
+            <div className="flex justify-between">
+              <span>Cát-xê cố định:</span>
+              <strong>{FORMAT_VND(settlementPreview.casting)}</strong>
+            </div>
+            <div className="flex justify-between border-t border-[var(--adm-border)] pt-1.5">
+              <span>Tổng gộp trước thuế:</span>
+              <strong>{FORMAT_VND(settlementPreview.grossPayoutVnd)}</strong>
+            </div>
+            <div className="flex justify-between text-rose-600 dark:text-rose-300">
+              <span>
+                Thuế TNCN khấu trừ 10% ({settlementPreview.pitEnabled ? 'Bật' : 'Tắt'}):
+              </span>
+              <strong>-{FORMAT_VND(settlementPreview.pitTaxWithheldVnd)}</strong>
+            </div>
+            <div className="flex justify-between border-t border-[var(--adm-border)] pt-1.5 text-sm font-bold text-emerald-600 dark:text-emerald-300">
+              <span>Thực chi VietQR:</span>
+              <span>{FORMAT_VND(settlementPreview.netPayoutVnd)}</span>
+            </div>
+          </div>
 
+          <label className="text-xs sm:col-span-2">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Ghi chú kỳ quyết toán</span>
+            <input
+              type="text"
+              value={settleNote}
+              onChange={(e) => setSettleNote(e.target.value)}
+              placeholder="VD: Quyết toán chiến dịch Thu Đông 2026..."
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
+        </div>
+      </AdminModalShell>
+
+      {/* DRAWER 6: MARK SETTLEMENT PAID (VIETQR + UNC UPLOAD + BANK REF) */}
+      <AdminModalShell
+        open={Boolean(markPaidSettlement && canSettlePayouts)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Xác nhận đã chi trả phiếu quyết toán KOL kèm ảnh Ủy nhiệm chi"
+        maxWidthClassName="max-w-lg"
+        eyebrow=""
+        title={markPaidSettlement ? `Xác nhận chi trả phiếu ${markPaidSettlement.settlementCode}` : ''}
+        onClose={() => setMarkPaidSettlement(null)}
+        onSubmit={handleConfirmMarkPaid}
+        submitLabel="Xác nhận đã chi trả"
+        submittingLabel="Đang xử lý..."
+        submitting={markPaidSaving}
+        submitDisabled={uploadingUnc}
+      >
+        {markPaidSettlement ? (
+          <>
             {/* Dynamic VietQR Preview */}
-            <div className={`mt-4 flex flex-wrap items-center gap-4 rounded-2xl border p-4 ${subCardCls}`}>
+            <div className={`flex flex-wrap items-center gap-4 rounded-2xl border p-4 ${subCardCls}`}>
               {markPaidSettlement.vietQrImageUrl ? (
                 <img
                   src={markPaidSettlement.vietQrImageUrl}
                   alt={`VietQR ${markPaidSettlement.settlementCode}`}
-                  className="h-32 w-32 shrink-0 rounded-xl border border-[#B08A4A]/40 bg-white p-1"
+                  className="h-32 w-32 shrink-0 rounded-xl border border-[var(--adm-border-strong)] bg-white p-1"
                 />
               ) : (
-                <div className="flex h-32 w-32 shrink-0 items-center justify-center rounded-xl border border-[#B08A4A]/30 text-center text-[10px]">
-                  Chưa có VietQR (bổ sung Bank BIN &amp; STK)
+                <div className="flex h-32 w-32 shrink-0 items-center justify-center rounded-xl border border-[var(--adm-border)] text-center text-[10px]">
+                  Chưa có VietQR (cần bổ sung thông tin ngân hàng)
                 </div>
               )}
               <div className="min-w-0 flex-1 space-y-1 text-xs">
@@ -3438,36 +3577,42 @@ export function AffiliateReferralTab({
                   STK: {markPaidSettlement.bankAccountNo || '—'} ·{' '}
                   {markPaidSettlement.bankAccountHolder || '—'}
                 </p>
-                <p className="font-mono text-sm font-bold text-emerald-500">
-                  Số tiền chuyển: {FORMAT_VND(markPaidSettlement.netPayoutVnd)}
+                <p className="font-mono text-[10.5px]">
+                  Hoa hồng đơn hàng: {FORMAT_VND(markPaidSettlement.commissionApprovedVnd)} · Thưởng đạt KPI sản lượng:{' '}
+                  {FORMAT_VND(markPaidSettlement.kpiBonusVnd)} · Thưởng Lượt xem Video/Hashtag:{' '}
+                  {FORMAT_VND(markPaidSettlement.viewBonusVnd ?? 0)}
                 </p>
-                <p className="font-mono text-[10px] text-rose-500">
-                  (Đã khấu trừ TNCN 10%: -{FORMAT_VND(markPaidSettlement.pitTaxWithheldVnd)})
+                <p className="font-mono text-sm font-bold text-emerald-600 dark:text-emerald-300">
+                  Thực chi VietQR: {FORMAT_VND(markPaidSettlement.netPayoutVnd)}
+                </p>
+                <p className="font-mono text-[10px] text-rose-600 dark:text-rose-300">
+                  (Tổng gộp: {FORMAT_VND(markPaidSettlement.grossPayoutVnd)} · Thuế TNCN khấu trừ 10%: -
+                  {FORMAT_VND(markPaidSettlement.pitTaxWithheldVnd)})
                 </p>
               </div>
             </div>
 
             <div className="mt-4 space-y-3">
               <label className="block text-xs">
-                <span className={secondaryCls}>Mã giao dịch ngân hàng (bankRefCode) *</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã giao dịch ngân hàng *</span>
                 <input
                   type="text"
                   required
                   value={markPaidBankRef}
                   onChange={(e) => setMarkPaidBankRef(e.target.value)}
                   placeholder="VD: FT261204998877"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
                 />
               </label>
 
-              {/* Direct MinIO Upload for PAYMENT_ADVICE (UNC) */}
+              {/* Upload for PAYMENT_ADVICE (UNC) */}
               <div className={`rounded-2xl border p-3.5 text-xs ${subCardCls}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">
-                    Ảnh Ủy nhiệm chi (UNC · PAYMENT_ADVICE → MinIO) *
+                    Ảnh chứng từ Ủy nhiệm chi ngân hàng *
                   </span>
-                  <label className="cursor-pointer rounded-full bg-[#1C1410] px-3.5 py-1 text-[11px] font-semibold text-[#EBCF8F]">
-                    {uploadingUnc ? 'Đang tải UNC...' : '↑ Tải ảnh UNC lên MinIO'}
+                  <label className="cursor-pointer rounded-lg bg-[var(--adm-text)] px-3.5 py-1 text-[11px] font-semibold text-[var(--adm-surface)]">
+                    {uploadingUnc ? 'Đang tải ảnh...' : '↑ Tải ảnh chứng từ lên'}
                     <input
                       type="file"
                       accept="image/webp,image/png,image/jpeg"
@@ -3483,119 +3628,83 @@ export function AffiliateReferralTab({
                 <input
                   type="text"
                   required
+                  aria-label="Đường dẫn ảnh chứng từ Ủy nhiệm chi"
                   value={markPaidUncUrl}
                   onChange={(e) => setMarkPaidUncUrl(e.target.value)}
-                  placeholder="URL ảnh Ủy nhiệm chi (tự điền sau khi tải lên MinIO)"
+                  placeholder="Đường dẫn ảnh Ủy nhiệm chi (tự điền sau khi tải lên)"
                   className={`mt-2 w-full rounded-xl border px-3 py-1.5 font-mono text-[11px] ${inputCls}`}
                 />
                 {markPaidUncUrl ? (
                   <img
                     src={markPaidUncUrl}
-                    alt="Xem trước UNC"
-                    className="mt-2 max-h-36 rounded-xl border border-[#B08A4A]/35 object-contain"
+                    alt="Xem trước chứng từ Ủy nhiệm chi"
+                    className="mt-2 max-h-36 rounded-xl border border-[var(--adm-border-strong)] object-contain"
                   />
                 ) : null}
               </div>
 
               <label className="block text-xs">
-                <span className={secondaryCls}>Ghi chú đối soát</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Ghi chú đối soát</span>
                 <input
                   type="text"
                   value={markPaidNote}
                   onChange={(e) => setMarkPaidNote(e.target.value)}
                   placeholder="Đã đối soát chứng từ chuyển khoản..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
                 />
               </label>
             </div>
+          </>
+        ) : null}
+      </AdminModalShell>
 
-            <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setMarkPaidSettlement(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={markPaidSaving || uploadingUnc}
-                className="rounded-full bg-[#1E4B32] px-5 py-2 text-xs font-semibold uppercase tracking-[0.1em] text-white disabled:opacity-50"
-              >
-                {markPaidSaving ? 'Đang tất toán...' : 'Xác nhận Tất toán PAID'}
-              </button>
-            </div>
-          </form>
+      {/* DRAWER 7: CONFIRM PAYOUT SETTLEMENT */}
+      <AdminModalShell
+        open={Boolean(payoutModalOpen && canSettlePayouts)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Xác nhận tất toán hoa hồng KOL"
+        maxWidthClassName="max-w-md"
+        eyebrow=""
+        title="Xác nhận tất toán hoa hồng"
+        onClose={() => setPayoutModalOpen(false)}
+        onSubmit={handleConfirmPayout}
+        submitLabel="Xác nhận tất toán"
+        submittingLabel="Đang xử lý..."
+        submitting={payoutSaving}
+      >
+        <p className={`text-xs leading-relaxed ${secondaryCls}`}>
+          Bạn đang tất toán <strong>{selectedCommissionIds.length} khoản hoa hồng</strong> đủ
+          điều kiện chi trả với tổng số tiền{' '}
+          <strong className="font-mono text-emerald-600 dark:text-emerald-300">
+            {FORMAT_VND(selectedPayoutTotalVnd)}
+          </strong>
+          . Hành động này sẽ được lưu vào nhật ký kiểm toán.
+        </p>
+
+        <div className="mt-4 space-y-3">
+          <label className="block text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã đợt chi trả *</span>
+            <input
+              type="text"
+              required
+              value={payoutBatchRef}
+              onChange={(e) => setPayoutBatchRef(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
+            />
+          </label>
+          <label className="block text-xs">
+            <span className={`mb-1 block font-semibold ${secondaryCls}`}>Ghi chú chuyển khoản / Đối soát</span>
+            <textarea
+              rows={2}
+              value={payoutNote}
+              onChange={(e) => setPayoutNote(e.target.value)}
+              placeholder="Số chứng từ / ghi chú đợt thanh toán..."
+              className={`w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+            />
+          </label>
         </div>
-      ) : null}
-
-      {/* MODAL: CONFIRM SUPER_ADMIN + 2FA PAYOUT SETTLEMENT */}
-      {payoutModalOpen && canSettlePayouts ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Xác nhận tất toán hoa hồng Affiliate"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleConfirmPayout}
-            className={`w-full max-w-md rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA · Audit Logged Payout
-            </p>
-            <h3 className="font-editorial mt-1 text-2xl">Xác nhận Tất toán Hoa hồng</h3>
-            <p className={`mt-2 text-xs leading-relaxed ${secondaryCls}`}>
-              Bạn đang tất toán <strong>{selectedCommissionIds.length} khoản hoa hồng</strong> ở
-              trạng thái <code>APPROVED</code> với tổng số tiền chi trả{' '}
-              <strong className="font-mono text-emerald-500">
-                {FORMAT_VND(selectedPayoutTotalVnd)}
-              </strong>
-              . Hành động này sẽ ghi sổ <code>audit_logs</code>.
-            </p>
-
-            <div className="mt-4 space-y-3">
-              <label className="block text-xs">
-                <span className={secondaryCls}>Mã lô thanh toán (payoutBatchRef) *</span>
-                <input
-                  type="text"
-                  required
-                  value={payoutBatchRef}
-                  onChange={(e) => setPayoutBatchRef(e.target.value)}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-                />
-              </label>
-              <label className="block text-xs">
-                <span className={secondaryCls}>Ghi chú chuyển khoản / Đối soát</span>
-                <textarea
-                  rows={2}
-                  value={payoutNote}
-                  onChange={(e) => setPayoutNote(e.target.value)}
-                  placeholder="Số UNC / ghi chú đợt thanh toán..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-                />
-              </label>
-            </div>
-
-            <div className="mt-6 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPayoutModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={payoutSaving}
-                className="rounded-full bg-[#1E4B32] px-5 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white disabled:opacity-50"
-              >
-                {payoutSaving ? 'Đang tất toán...' : 'Xác nhận Tất toán'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+      </AdminModalShell>
     </div>
   );
 }

@@ -137,7 +137,7 @@ export function PaginationBar({
                   onPageSizeChange(next);
                 }
               }}
-              className={`adm-tabular rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] outline-none transition hover:border-[#B08A4A] focus:border-[#B08A4A] disabled:opacity-50 ${
+              className={`adm-tabular rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] outline-none transition hover:border-[var(--adm-text)] focus:border-[var(--adm-text)] disabled:opacity-50 ${
                 compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1 text-[11px]'
               }`}
             >
@@ -156,7 +156,7 @@ export function PaginationBar({
             aria-label="Trang trước"
             disabled={loading || safePage <= 1}
             onClick={() => onPageChange(Math.max(1, safePage - 1))}
-            className={`whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] transition hover:border-[#B08A4A] hover:bg-[#B08A4A]/15 disabled:cursor-not-allowed disabled:opacity-45 ${
+            className={`whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] transition hover:border-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)] disabled:cursor-not-allowed disabled:opacity-45 ${
               compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1 text-[11px]'
             }`}
           >
@@ -184,12 +184,12 @@ export function PaginationBar({
                   disabled={loading}
                   aria-current={isActive ? 'page' : undefined}
                   onClick={() => onPageChange(token)}
-                  className={`adm-tabular min-w-[28px] rounded-full border font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  className={`adm-tabular min-w-[28px] rounded-lg border font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
                     compact ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-[11px]'
                   } ${
                     isActive
-                      ? 'border-[#B08A4A] bg-[#1C1410] text-[#EBCF8F] shadow-sm'
-                      : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:border-[#B08A4A] hover:bg-[#B08A4A]/15'
+                      ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)] shadow-2xs'
+                      : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:border-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]'
                   }`}
                 >
                   {token}
@@ -207,7 +207,7 @@ export function PaginationBar({
             aria-label="Trang sau"
             disabled={loading || safePage >= totalPages}
             onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
-            className={`whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] transition hover:border-[#B08A4A] hover:bg-[#B08A4A]/15 disabled:cursor-not-allowed disabled:opacity-45 ${
+            className={`whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] font-medium text-[var(--adm-text)] transition hover:border-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)] disabled:cursor-not-allowed disabled:opacity-45 ${
               compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1 text-[11px]'
             }`}
           >

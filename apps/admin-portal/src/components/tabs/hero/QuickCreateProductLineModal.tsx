@@ -148,18 +148,12 @@ export function QuickCreateProductLineModal({
     });
   };
 
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/40 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/30 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
+  const cardCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
 
   return (
     <div
@@ -168,14 +162,14 @@ export function QuickCreateProductLineModal({
       data-modal-layer="nested"
       data-testid="quick-create-product-line-modal"
       aria-label="Tạo nhanh Dòng sản phẩm"
-      className="fixed inset-0 z-[85] flex items-center justify-center bg-[#0D0805]/75 p-4 sm:p-6 backdrop-blur-xs"
+      className="fixed inset-0 z-[85] flex items-center justify-center bg-black/60 p-4 sm:p-6 backdrop-blur-xs"
     >
       <form
         onSubmit={handleSubmit}
         className={`flex max-h-[86vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border shadow-2xl ${cardCls}`}
       >
         {/* Pinned Header */}
-        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--adm-border)] px-6 py-4">
           <div className="min-w-0">
             <p className={`ledger-eyebrow ${goldTextCls}`}>
               Tạo nhanh Dòng sản phẩm · {brand.name}
@@ -191,7 +185,7 @@ export function QuickCreateProductLineModal({
           <button
             type="button"
             onClick={onClose}
-            className="shrink-0 rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs transition-colors hover:border-[#B08A4A]"
+            className="shrink-0 rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-xs transition-colors hover:border-[var(--adm-text)]"
           >
             Đóng ✕
           </button>
@@ -207,7 +201,7 @@ export function QuickCreateProductLineModal({
               autoFocus
               value={nameVi}
               onChange={(e) => handleNameChange(e.target.value)}
-              placeholder="VD: Dòng Lụa Tơ Tằm & Linen Hữu Cơ"
+              placeholder="VD: Dòng Seventy Seven — Thiết Yếu Nam Mặc Hằng Ngày"
               className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
             />
           </label>
@@ -223,7 +217,7 @@ export function QuickCreateProductLineModal({
                   setSlugTouched(true);
                   setSlug(e.target.value);
                 }}
-                placeholder="lua-to-tam-linen-huu-co"
+                placeholder="seventy-seven"
                 className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
               />
             </label>
@@ -237,7 +231,7 @@ export function QuickCreateProductLineModal({
                   setCodeTouched(true);
                   setCode(e.target.value.toUpperCase());
                 }}
-                placeholder="TVA-SILK-LINEN"
+                placeholder="YM-SEVENTY-SEVEN"
                 className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
               />
             </label>
@@ -254,7 +248,7 @@ export function QuickCreateProductLineModal({
               type="text"
               value={signatureMaterial}
               onChange={(e) => setSignatureMaterial(e.target.value)}
-              placeholder="VD: 100% Lụa Tơ Tằm Bảo Lộc 19 Momme & Linen Bỉ"
+              placeholder="VD: 100% Cotton Compact 2C 240gsm & Pique Thoáng Khí"
               className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
             />
           </label>
@@ -294,7 +288,7 @@ export function QuickCreateProductLineModal({
                 type="checkbox"
                 checked={enable3dRack}
                 onChange={(e) => setEnable3dRack(e.target.checked)}
-                className="accent-[#B08A4A]"
+                className="accent-[var(--adm-text)]"
               />
               <span>Bật giá treo 3D riêng trên trang Dòng SP</span>
             </label>
@@ -303,9 +297,7 @@ export function QuickCreateProductLineModal({
           {needsCopyrightPrompt ? (
             <div
               className={`space-y-2.5 rounded-2xl border p-3.5 ${
-                darkMode
-                  ? 'border-amber-500/40 bg-amber-950/25'
-                  : 'border-amber-400/50 bg-amber-50/75'
+                darkMode ? 'border-amber-500/40 bg-amber-950/25' : 'border-amber-400/50 bg-amber-50/75'
               }`}
             >
               <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
@@ -337,11 +329,11 @@ export function QuickCreateProductLineModal({
         </div>
 
         {/* Pinned Footer */}
-        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#B08A4A]/20 px-6 py-4">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--adm-border)] px-6 py-4">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs transition-colors hover:border-[#B08A4A]"
+            className="rounded-full border border-[var(--adm-border-strong)] px-4 py-2 text-xs transition-colors hover:border-[var(--adm-text)]"
           >
             Hủy
           </button>
@@ -350,9 +342,7 @@ export function QuickCreateProductLineModal({
             disabled={saving}
             data-testid="quick-create-line-submit"
             className={`rounded-full px-5 py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-              darkMode
-                ? 'bg-[#EBCF8F] text-[#1C1410]'
-                : 'bg-[#1C1410] text-[#EBCF8F]'
+              'bg-[var(--adm-text)] text-[var(--adm-surface)]'
             }`}
           >
             {saving ? 'Đang tạo...' : 'Tạo & Chọn ngay'}

@@ -1,12 +1,19 @@
 'use client';
 
-import { useCallback, useMemo, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   OrderStatus,
   ShippingMethod,
   type OrderDTO,
   type OrderShipmentDTO,
   type PickingListDTO,
+  type Role,
   type WarehouseDto,
 } from '@atelier/contracts';
 import {
@@ -25,15 +32,26 @@ import {
   ORDER_STATUS_STYLE,
   SHIPMENT_STATUS_STYLE,
   SHIPPING_METHOD_LABELS,
+  cleanOrderColorName,
   formatDateTime,
   formatWarehouseLabel,
+  getDistinctAssignedWarehouses,
   getOrderShipments,
+  maskPhoneForOrderStaff,
   parseRealQrSvgToDataUrl,
+  shouldMaskOrderStaffCustomerPii,
 } from './order-utils';
+import type { HumanSkuDisplayMeta } from '../procurement/procurement-utils';
+import { OrderGarmentThumb } from './OrderGarmentThumb';
 
 export interface ShipmentsAwbPanelProps {
   orders: readonly OrderDTO[];
   warehouses: readonly WarehouseDto[];
+  skuLookupMap?: ReadonlyMap<string, HumanSkuDisplayMeta> | null;
+  compactHeader?: boolean;
+  roles?: readonly Role[];
+  maskCustomerPii?: boolean;
+  initialSearch?: string;
   onRefresh: () => Promise<void>;
 }
 
@@ -42,15 +60,18 @@ const CARRIER_OPTIONS: readonly ShippingMethod[] = [
   ShippingMethod.GHTK,
   ShippingMethod.AHAMOVE_2H,
   ShippingMethod.VIETTEL_POST,
-  ShippingMethod.PICKUP,
 ];
 
 function PickingListWarehouseGroup({
   orderCode,
   group,
+  warehouses,
+  skuLookupMap,
 }: {
   orderCode: string;
   group: PickingListDTO['warehouses'][number];
+  warehouses?: readonly WarehouseDto[];
+  skuLookupMap?: ReadonlyMap<string, HumanSkuDisplayMeta> | null;
 }) {
   const itemsPag = usePagination(group.items, {
     defaultPageSize: 10,
@@ -59,58 +80,68 @@ function PickingListWarehouseGroup({
   });
 
   return (
-    <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4">
+    <div className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <span className="rounded bg-[#1C1410] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[#EBCF8F]">
-            {group.warehouseCode}
-          </span>{' '}
-          <strong className="text-[#1C1410]">
-            {group.warehouseName || group.warehouseCode}
+          <strong className="text-xs font-semibold text-[var(--adm-text)]">
+            {group.warehouseName ||
+              formatWarehouseLabel(group.warehouseCode, warehouses)}
           </strong>
           {group.warehouseAddress ? (
-            <p className="mt-0.5 text-[11px] text-[#7A6A5B]">
+            <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
               {group.warehouseAddress}
             </p>
           ) : null}
         </div>
-        <span className="whitespace-nowrap font-mono text-[11px] tabular-nums text-[#8A672C]">
-          {group.trackingCode ? `AWB: ${group.trackingCode} · ` : ''}
+        <span className="whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--adm-text)]">
+          {group.trackingCode ? `Vận đơn: ${group.trackingCode} · ` : ''}
           Tổng: {group.totalQty} sp
         </span>
       </div>
 
-      <div className="mt-3 w-full overflow-x-auto">
+      <div className="mt-3 overflow-x-auto w-full">
         <table className="w-full text-left text-[11px]">
-          <thead className="border-b border-[#B08A4A]/25 text-[10px] uppercase tracking-[0.1em] text-[#8A672C]">
+          <thead className="border-b border-[var(--adm-border)] text-[10px] uppercase tracking-[0.1em] text-[var(--adm-text-muted)]">
             <tr>
-              <th className="whitespace-nowrap py-2 pr-2">SKU</th>
-              <th className="whitespace-nowrap py-2 pr-2">Sản phẩm</th>
+              <th className="whitespace-nowrap py-2 pr-2">Sản phẩm &amp; SKU</th>
               <th className="whitespace-nowrap py-2 pr-2">Vị trí kệ / Lô</th>
               <th className="whitespace-nowrap py-2 text-right">SL soạn</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#B08A4A]/15 font-mono">
+          <tbody className="divide-y divide-[var(--adm-border)] font-mono">
             {itemsPag.paginatedItems.map((item) => {
-              const fullProductText = `${item.productName} (${item.colorName} · ${item.sizeCode})`;
+              const cleanColor = cleanOrderColorName(item.colorName);
+              const fullProductText = `${item.productName} (${cleanColor} · ${item.sizeCode})`;
               return (
                 <tr key={item.orderItemId}>
-                  <td className="whitespace-nowrap py-2 pr-2 font-semibold tabular-nums text-[#1C1410]">
-                    {item.skuCode}
+                  <td className="py-2 pr-2 font-sans">
+                    <div className="flex items-center gap-2.5">
+                      <OrderGarmentThumb
+                        skuId={item.skuId}
+                        skuCode={item.skuCode}
+                        alt={item.productName}
+                        skuLookupMap={skuLookupMap}
+                      />
+                      <div className="min-w-0">
+                        <p
+                          className="max-w-[260px] truncate font-medium text-[var(--adm-text)]"
+                          title={fullProductText}
+                        >
+                          {item.productName}
+                        </p>
+                        <p className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-[var(--adm-text-muted)]">
+                          {cleanColor} · Cỡ {item.sizeCode} · {item.skuCode}
+                        </p>
+                      </div>
+                    </div>
                   </td>
-                  <td
-                    className="max-w-[260px] truncate py-2 pr-2 font-sans"
-                    title={fullProductText}
-                  >
-                    {fullProductText}
-                  </td>
-                  <td className="whitespace-nowrap py-2 pr-2 text-[#5C4B41]">
+                  <td className="whitespace-nowrap py-2 pr-2 text-[var(--adm-text-muted)]">
                     {item.binLocation || 'Kệ chính'}
                     {item.supplierBatchCode
                       ? ` · Lô ${item.supplierBatchCode}`
                       : ''}
                   </td>
-                  <td className="adm-tabular whitespace-nowrap py-2 text-right font-bold tabular-nums text-[#1C1410]">
+                  <td className="adm-tabular whitespace-nowrap py-2 text-right font-bold tabular-nums text-[var(--adm-text)]">
                     {item.qty}
                   </td>
                 </tr>
@@ -135,15 +166,99 @@ function PickingListWarehouseGroup({
   );
 }
 
+export function PickingListPrintModal({
+  pickingList,
+  warehouses,
+  skuLookupMap,
+  onClose,
+}: {
+  pickingList: PickingListDTO | null;
+  warehouses?: readonly WarehouseDto[];
+  skuLookupMap?: ReadonlyMap<string, HumanSkuDisplayMeta> | null;
+  onClose: () => void;
+}) {
+  if (!pickingList) return null;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Phiếu soạn hàng xuất kho"
+      data-testid="picking-list-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+    >
+      <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] p-6 shadow-2xl text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--adm-border)] pb-3">
+          <div>
+            <p className="ledger-eyebrow text-[var(--adm-text-muted)]">
+              Phiếu soạn hàng xuất kho
+            </p>
+            <h3 className="font-editorial text-2xl text-[var(--adm-text)]">
+              Phiếu Soạn Hàng · {pickingList.orderCode}
+            </h3>
+            <p className="text-[11px] text-[var(--adm-text-muted)]">
+              Người nhận: {pickingList.recipientName} ·{' '}
+              {pickingList.shippingAddressSummary} · Tổng{' '}
+              <strong>{pickingList.totalItemsQty}</strong> sp
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--adm-text)] px-4 py-2 text-xs font-medium text-[var(--adm-surface)]"
+            >
+              <PrinterIcon size={13} />
+              In phiếu soạn hàng
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-2 text-xs text-[var(--adm-text-muted)]"
+            >
+              Đóng
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          {pickingList.warehouses.map((group) => (
+            <PickingListWarehouseGroup
+              key={group.warehouseCode}
+              orderCode={pickingList.orderCode}
+              group={group}
+              warehouses={warehouses}
+              skuLookupMap={skuLookupMap}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ShipmentsAwbPanel({
   orders,
   warehouses,
+  skuLookupMap,
+  compactHeader = false,
+  roles,
+  maskCustomerPii,
+  initialSearch,
   onRefresh,
 }: ShipmentsAwbPanelProps) {
-  const [search, setSearch] = useState('');
+  const shouldMaskPii =
+    maskCustomerPii ?? (roles ? shouldMaskOrderStaffCustomerPii(roles) : false);
+  const [search, setSearch] = useState(initialSearch ?? '');
+  const [selectedOrderCodes, setSelectedOrderCodes] = useState<string[]>([]);
   const [shipmentFilter, setShipmentFilter] = useState<
     'ALL' | 'UNSHIPPED' | 'READY' | 'IN_TRANSIT' | 'DELIVERED'
   >('ALL');
+
+  useEffect(() => {
+    if (initialSearch !== undefined) {
+      setSearch(initialSearch);
+    }
+  }, [initialSearch]);
   const [detailOrderCode, setDetailOrderCode] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
@@ -231,10 +346,12 @@ export function ShipmentsAwbPanel({
 
   const openShipDialog = (order: OrderDTO, shipment?: OrderShipmentDTO) => {
     setShippingTarget({ order, shipment });
+    const rawCarrier =
+      (shipment?.carrier as ShippingMethod) || order.shippingMethod;
     setShipCarrier(
-      (shipment?.carrier as ShippingMethod) ||
-        order.shippingMethod ||
-        ShippingMethod.VIETTEL_POST,
+      rawCarrier && rawCarrier !== ShippingMethod.PICKUP
+        ? rawCarrier
+        : ShippingMethod.VIETTEL_POST,
     );
     setShipWeightGrams(shipment?.weightGrams || 650);
     setShipWarehouseCode(
@@ -246,6 +363,38 @@ export function ShipmentsAwbPanel({
     setShipTrackingOverride('');
     setShipNote('');
     setFeedback(null);
+  };
+
+  const handleConfirmPickupHandover = async (order: OrderDTO) => {
+    setBusyKey(`pickup-${order.orderCode}`);
+    setFeedback(null);
+    const res = await adminFetch<unknown>(
+      `/api/v1/admin/orders/${encodeURIComponent(order.orderCode)}/deliver`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          note: 'Khách đã nhận hàng trực tiếp tại cửa hàng',
+        }),
+      },
+    );
+    setBusyKey(null);
+    if (res.ok) {
+      const msg = `Đã xác nhận khách nhận hàng trực tiếp tại cửa hàng cho đơn ${order.orderCode}.`;
+      setFeedback({ kind: 'success', message: msg });
+      emitPortalToast({
+        kind: 'success',
+        title: 'BÀN GIAO TẠI CỬA HÀNG',
+        message: msg,
+      });
+      await onRefresh();
+    } else {
+      setFeedback({
+        kind: 'error',
+        message:
+          res.error?.message ||
+          `Không thể xác nhận bàn giao tại quầy cho đơn ${order.orderCode}.`,
+      });
+    }
   };
 
   const handleConfirmShip = async (event: FormEvent<HTMLFormElement>) => {
@@ -273,7 +422,7 @@ export function ShipmentsAwbPanel({
     );
 
     if (res.ok) {
-      const msg = `Đã bàn giao vận đơn đơn ${order.orderCode} qua ${SHIPPING_METHOD_LABELS[shipCarrier]} (kho ${shipWarehouseCode || 'mặc định'}).`;
+      const msg = `Đã bàn giao vận đơn đơn ${order.orderCode} qua ${SHIPPING_METHOD_LABELS[shipCarrier]} (${formatWarehouseLabel(shipWarehouseCode, warehouses)}).`;
       setFeedback({ kind: 'success', message: msg });
       emitPortalToast({ kind: 'success', title: 'GIAO VẬN ĐA KHO', message: msg });
       setShippingTarget(null);
@@ -332,7 +481,7 @@ export function ShipmentsAwbPanel({
         } else {
           setFeedback({
             kind: 'error',
-            message: 'Phản hồi QR ISO/IEC 18004 không chứa dữ liệu SVG hợp lệ.',
+            message: 'Dữ liệu mã QR vận đơn không hợp lệ.',
           });
         }
       } else {
@@ -340,7 +489,7 @@ export function ShipmentsAwbPanel({
           kind: 'error',
           message:
             res.error?.message ||
-            `Không thể tải mã QR ISO/IEC 18004 cho vận đơn ${shipment.trackingCode}.`,
+            `Không thể tải mã QR cho vận đơn ${shipment.trackingCode}.`,
         });
       }
       setBusyKey(null);
@@ -360,19 +509,19 @@ export function ShipmentsAwbPanel({
     if (res.ok && res.data) {
       triggerBlobDownload(
         res.data,
-        `AWB-${orderCode}-${shipment.trackingCode}.pdf`,
+        `Van-don-${orderCode}-${shipment.trackingCode}.pdf`,
       );
       emitPortalToast({
         kind: 'success',
-        title: 'TẢI PHIẾU AWB PDF',
-        message: `Đã tải nhãn vận đơn thật (ISO/IEC 18004 QR) ${shipment.trackingCode}.pdf.`,
+        title: 'TẢI NHÃN VẬN ĐƠN PDF',
+        message: `Đã tải nhãn vận đơn kèm mã QR ${shipment.trackingCode}.pdf.`,
       });
     } else {
       setFeedback({
         kind: 'error',
         message:
           res.error?.message ||
-          `Tải AWB PDF cho vận đơn ${shipment.trackingCode} thất bại.`,
+          `Tải nhãn vận đơn PDF cho kiện ${shipment.trackingCode} thất bại.`,
       });
     }
     setBusyKey(null);
@@ -392,7 +541,7 @@ export function ShipmentsAwbPanel({
       emitPortalToast({
         kind: 'info',
         title: 'HỦY VẬN ĐƠN',
-        message: `Đã gửi hủy vận đơn ${shipment.trackingCode} tới ${shipment.carrier}.`,
+        message: `Đã gửi yêu cầu hủy vận đơn ${shipment.trackingCode} tới ${SHIPPING_METHOD_LABELS[shipment.carrier as ShippingMethod] || shipment.carrier}.`,
       });
       await onRefresh();
     } else {
@@ -418,73 +567,247 @@ export function ShipmentsAwbPanel({
         kind: 'error',
         message:
           res.error?.message ||
-          `Chưa thể tạo Picking List cho đơn ${orderCode}.`,
+          `Chưa thể tạo phiếu soạn hàng cho đơn ${orderCode}.`,
       });
     }
     setBusyKey(null);
   };
 
+  const selectedShipmentOrders = useMemo(
+    () => orders.filter((o) => selectedOrderCodes.includes(o.orderCode)),
+    [orders, selectedOrderCodes],
+  );
+
+  const eligibleBulkAwbOrders = useMemo(
+    () =>
+      selectedShipmentOrders.filter((order) => {
+        if (order.shippingMethod === ShippingMethod.PICKUP) return false;
+        if (
+          order.status !== OrderStatus.CONFIRMED &&
+          order.status !== OrderStatus.PACKING
+        ) {
+          return false;
+        }
+        const shipments = getOrderShipments(order);
+        const distinctWhs = getDistinctAssignedWarehouses(order);
+        if (distinctWhs.length > 1 && shipments.length < distinctWhs.length) {
+          return false;
+        }
+        return shipments.length === 0;
+      }),
+    [selectedShipmentOrders],
+  );
+
+  const allPageRowsSelected =
+    ordersPag.paginatedItems.length > 0 &&
+    ordersPag.paginatedItems.every((o) =>
+      selectedOrderCodes.includes(o.orderCode),
+    );
+
+  const togglePageSelection = () => {
+    const pageCodes = ordersPag.paginatedItems.map((o) => o.orderCode);
+    if (allPageRowsSelected) {
+      setSelectedOrderCodes((prev) =>
+        prev.filter((c) => !pageCodes.includes(c)),
+      );
+    } else {
+      setSelectedOrderCodes((prev) =>
+        Array.from(new Set([...prev, ...pageCodes])),
+      );
+    }
+  };
+
+  const toggleSingleOrderSelection = (orderCode: string) => {
+    setSelectedOrderCodes((prev) =>
+      prev.includes(orderCode)
+        ? prev.filter((c) => c !== orderCode)
+        : [...prev, orderCode],
+    );
+  };
+
+  const handleBulkCreateAwb = async () => {
+    if (eligibleBulkAwbOrders.length === 0) return;
+    setBusyKey('bulk-awb');
+    setFeedback(null);
+    let okCount = 0;
+    const defaultWh = warehouses[0]?.code || 'CENTRAL_WH';
+    for (const ord of eligibleBulkAwbOrders) {
+      const carrier =
+        ord.shippingMethod && ord.shippingMethod !== ShippingMethod.PICKUP
+          ? ord.shippingMethod
+          : ShippingMethod.GHN;
+      const whCode = ord.items[0]?.assignedWarehouseCode || defaultWh;
+      const res = await adminFetch<unknown>(
+        `/api/v1/admin/orders/${encodeURIComponent(ord.orderCode)}/ship`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            carrier,
+            shippingMethod: carrier,
+            weightGrams: 650,
+            warehouseCode: whCode,
+          }),
+        },
+      );
+      if (res.ok) okCount += 1;
+    }
+    setBusyKey(null);
+    if (okCount > 0) {
+      const skipped = selectedShipmentOrders.length - okCount;
+      const msg =
+        skipped > 0
+          ? `Đã tạo mã vận đơn hàng loạt cho ${okCount} đơn (bỏ qua ${skipped} đơn đa kho chưa tách / đã có vận đơn / nhận tại quầy).`
+          : `Đã tạo mã vận đơn hàng loạt thành công cho ${okCount} đơn giao vận.`;
+      setFeedback({ kind: 'success', message: msg });
+      emitPortalToast({
+        kind: 'success',
+        title: 'TẠO VẬN ĐƠN HÀNG LOẠT',
+        message: msg,
+      });
+      setSelectedOrderCodes([]);
+      await onRefresh();
+    } else {
+      setFeedback({
+        kind: 'error',
+        message:
+          'Không thể tạo vận đơn hàng loạt. Vui lòng kiểm tra trạng thái đơn và tồn kho xuất.',
+      });
+    }
+  };
+
+  const handleBulkOpenPickingList = async () => {
+    if (selectedShipmentOrders.length === 0) return;
+    setBusyKey('bulk-picking');
+    setFeedback(null);
+    const responses = await Promise.all(
+      selectedShipmentOrders.map((ord) =>
+        adminFetch<PickingListDTO>(
+          `/api/v1/admin/orders/${encodeURIComponent(ord.orderCode)}/picking-list`,
+        ),
+      ),
+    );
+    setBusyKey(null);
+    const validLists = responses
+      .filter((r): r is typeof r & { data: PickingListDTO } =>
+        Boolean(r.ok && r.data),
+      )
+      .map((r) => r.data);
+    if (validLists.length === 0) {
+      setFeedback({
+        kind: 'error',
+        message: 'Chưa thể nạp phiếu nhặt hàng gộp cho các đơn đã chọn.',
+      });
+      return;
+    }
+    if (validLists.length === 1) {
+      setPickingList(validLists[0]!);
+      return;
+    }
+    const whMap = new Map<
+      string,
+      PickingListDTO['warehouses'][number]
+    >();
+    let totalItemsQty = 0;
+    for (const pl of validLists) {
+      totalItemsQty += pl.totalItemsQty || 0;
+      for (const wh of pl.warehouses) {
+        const existing = whMap.get(wh.warehouseCode);
+        const annotatedItems = wh.items.map((it) => ({
+          ...it,
+          orderItemId: `${pl.orderCode}-${it.orderItemId}`,
+          productName: `[${pl.orderCode}] ${it.productName}`,
+        }));
+        if (existing) {
+          existing.items = [...existing.items, ...annotatedItems];
+          existing.totalQty += wh.totalQty;
+        } else {
+          whMap.set(wh.warehouseCode, {
+            ...wh,
+            trackingCode: null,
+            items: annotatedItems,
+          });
+        }
+      }
+    }
+    setPickingList({
+      ...validLists[0]!,
+      orderCode: `GỘP ${validLists.length} ĐƠN`,
+      generatedAt: new Date().toISOString(),
+      recipientName: `${validLists.length} khách nhận (${validLists
+        .slice(0, 3)
+        .map((l) => l.orderCode)
+        .join(', ')}${validLists.length > 3 ? '...' : ''})`,
+      shippingAddressSummary: 'Phiếu nhặt hàng gộp theo kho xuất',
+      totalItemsQty,
+      warehouses: Array.from(whMap.values()),
+    });
+  };
+
   return (
     <section
       data-testid="orders-shipments-awb-panel"
-      className="overflow-hidden rounded-3xl border border-[#B08A4A]/30 bg-white"
+      className="overflow-hidden rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface)]"
     >
-      <div className="border-b border-[#B08A4A]/20 p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className="ledger-eyebrow text-[#8A672C]">
-              Giao vận đa kho · In nhãn PDF &amp; Phiếu nhặt hàng
-            </p>
-            <h3 className="font-editorial mt-1 text-2xl text-[#1C1410]">
-              Giao vận &amp; Mã vận đơn ({filteredOrders.length} đơn)
-            </h3>
-            <p className="mt-1 text-xs text-[#7A6A5B]">
-              Tách kiện theo kho, bàn giao cho hãng vận chuyển, tải nhãn dán kiện
-              PDF kèm mã QR và in phiếu nhặt hàng.
-            </p>
+      <div className="border-b border-[var(--adm-border)] px-5 py-4">
+        {!compactHeader ? (
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <p className="ledger-eyebrow text-[var(--adm-text-muted)]">
+                Giao vận đa kho · In nhãn PDF &amp; Phiếu nhặt hàng
+              </p>
+              <h3 className="font-editorial mt-1 text-2xl text-[var(--adm-text)]">
+                Giao vận &amp; Mã vận đơn ({filteredOrders.length} đơn)
+              </h3>
+              <p className="mt-1 text-xs text-[var(--adm-text-muted)]">
+                Tách kiện theo kho, bàn giao cho hãng vận chuyển, tải nhãn dán kiện
+                PDF kèm mã QR và in phiếu nhặt hàng.
+              </p>
+            </div>
           </div>
+        ) : null}
 
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <input
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Tìm mã đơn, mã vận đơn, kho, hãng VC..."
-            className="w-72 rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] px-4 py-1.5 text-xs text-[#1C1410] outline-none focus:border-[#1C1410]"
+            placeholder="Tìm mã đơn, mã vận đơn, kho, hãng vận chuyển..."
+            className="w-72 rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-4 py-1.5 text-xs text-[var(--adm-text)] outline-none focus:border-[var(--adm-text)]"
           />
-        </div>
 
-        <div className="mt-4 flex flex-wrap gap-1.5">
-          {(
-            [
-              ['ALL', 'Tất cả'],
-              ['UNSHIPPED', 'Chưa tạo vận đơn'],
-              ['READY', 'Chờ lấy hàng'],
-              ['IN_TRANSIT', 'Đang giao'],
-              ['DELIVERED', 'Đã giao'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setShipmentFilter(key)}
-              className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
-                shipmentFilter === key
-                  ? 'bg-[#1C1410] text-[#EBCF8F]'
-                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#1C1410]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['ALL', 'Tất cả'],
+                ['UNSHIPPED', 'Chưa tạo vận đơn'],
+                ['READY', 'Chờ lấy hàng'],
+                ['IN_TRANSIT', 'Đang giao'],
+                ['DELIVERED', 'Đã giao'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setShipmentFilter(key)}
+                className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                  shipmentFilter === key
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] hover:border-[var(--adm-text)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {feedback ? (
           <div
             role="status"
-            className={`mt-4 rounded-2xl border px-4 py-3 text-xs ${
+            className={`mt-3 rounded-2xl border px-4 py-2.5 text-xs ${
               feedback.kind === 'success'
-                ? 'border-[#2E6B47]/35 bg-[#F2FBF6] text-[#1E4B32]'
-                : 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]'
+                ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300'
             }`}
           >
             {feedback.message}
@@ -492,58 +815,81 @@ export function ShipmentsAwbPanel({
         ) : null}
       </div>
 
-      {/* Top compact pagination summary */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/15 bg-[#FBF7EF]/60 px-6 py-2 text-[11px] text-[#5C4B41]">
-        <span className="tabular-nums">
-          {filteredOrders.length === 0
-            ? 'Không có đơn giao vận nào khớp bộ lọc'
-            : `Hiển thị ${ordersPag.startIndex + 1}–${ordersPag.endIndex} / tổng ${ordersPag.totalItems} đơn giao vận`}
-        </span>
-        {ordersPag.totalPages > 1 ? (
-          <div className="flex items-center gap-1.5 tabular-nums">
+      {selectedOrderCodes.length > 0 ? (
+        <div
+          data-testid="shipments-bulk-action-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--adm-border)] bg-blue-500/12 px-5 py-2.5 text-xs text-blue-700 dark:text-blue-300"
+        >
+          <span className="font-medium">
+            Đã chọn <strong>{selectedOrderCodes.length}</strong> đơn giao vận
+            {eligibleBulkAwbOrders.length < selectedOrderCodes.length
+              ? ` (${eligibleBulkAwbOrders.length} đơn một kho sẵn sàng tạo vận đơn ngay)`
+              : ''}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              aria-label="Trang trước"
-              disabled={ordersPag.page <= 1}
-              onClick={() => ordersPag.setPage(ordersPag.page - 1)}
-              className="rounded-full border border-[#B08A4A]/40 bg-white px-2.5 py-0.5 text-[11px] disabled:opacity-40"
+              data-testid="btn-bulk-picking-list"
+              disabled={busyKey === 'bulk-picking'}
+              onClick={() => void handleBulkOpenPickingList()}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-blue-500/40 bg-[var(--adm-surface)] px-3.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-600 hover:text-white disabled:opacity-50 dark:text-blue-300"
             >
-              ← Trước
+              <PrinterIcon size={12} />
+              {busyKey === 'bulk-picking'
+                ? 'Đang gộp phiếu...'
+                : `In phiếu nhặt gộp (${selectedOrderCodes.length})`}
             </button>
-            <span className="font-mono font-semibold text-[#1C1410]">
-              Trang {ordersPag.page}/{ordersPag.totalPages}
-            </span>
             <button
               type="button"
-              aria-label="Trang sau"
-              disabled={ordersPag.page >= ordersPag.totalPages}
-              onClick={() => ordersPag.setPage(ordersPag.page + 1)}
-              className="rounded-full border border-[#B08A4A]/40 bg-white px-2.5 py-0.5 text-[11px] disabled:opacity-40"
+              data-testid="btn-bulk-create-awb"
+              disabled={
+                eligibleBulkAwbOrders.length === 0 || busyKey === 'bulk-awb'
+              }
+              onClick={() => void handleBulkCreateAwb()}
+              className="whitespace-nowrap rounded-full bg-[#15803D] px-3.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-45"
             >
-              Sau →
+              {busyKey === 'bulk-awb'
+                ? 'Đang tạo vận đơn...'
+                : `Tạo vận đơn hàng loạt (${eligibleBulkAwbOrders.length})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedOrderCodes([])}
+              className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-1 text-[11px] text-[var(--adm-text-muted)]"
+            >
+              Bỏ chọn
             </button>
           </div>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
 
       {/* Compact Shipments Table */}
-      <div className="w-full overflow-x-auto">
-        <table className="w-full min-w-[900px] text-left text-xs">
-          <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.12em] text-[#8A672C]">
+      <div className="overflow-x-auto w-full">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[10px] uppercase tracking-[0.12em] text-[var(--adm-text-muted)]">
             <tr>
-              <th className="whitespace-nowrap px-5 py-3">Mã đơn</th>
-              <th className="px-4 py-3">Khách nhận</th>
-              <th className="px-4 py-3">Kiện hàng &amp; Mã vận đơn</th>
-              <th className="whitespace-nowrap px-4 py-3 text-right">Thu hộ COD</th>
-              <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
+              <th className="w-9 px-3 py-3">
+                <input
+                  type="checkbox"
+                  aria-label="Chọn tất cả đơn giao vận trên trang"
+                  checked={allPageRowsSelected}
+                  onChange={togglePageSelection}
+                  className="h-3.5 w-3.5 accent-[var(--adm-text)]"
+                />
+              </th>
+              <th className="whitespace-nowrap px-3 py-3">Đơn &amp; Sản phẩm</th>
+              <th className="px-3 py-3">Khách nhận</th>
+              <th className="px-3 py-3">Kiện hàng &amp; Mã vận đơn</th>
+              <th className="whitespace-nowrap px-3 py-3 text-right">Thu hộ COD</th>
+              <th className="whitespace-nowrap px-4 py-3 text-right">Thao tác</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#B08A4A]/15">
+          <tbody className="divide-y divide-[var(--adm-border)]">
             {filteredOrders.length === 0 ? (
               <tr>
                 <td
-                  colSpan={5}
-                  className="px-6 py-10 text-center text-xs text-[#7A6A5B]"
+                  colSpan={6}
+                  className="px-6 py-10 text-center text-xs text-[var(--adm-text-muted)]"
                 >
                   Chưa có đơn hàng nào khớp bộ lọc giao vận.
                 </td>
@@ -551,9 +897,15 @@ export function ShipmentsAwbPanel({
             ) : (
               ordersPag.paginatedItems.map((order) => {
                 const shipments = getOrderShipments(order);
+                const distinctWarehouses = getDistinctAssignedWarehouses(order);
+                const needsMultiWhSplit =
+                  distinctWarehouses.length > 1 &&
+                  shipments.length < distinctWarehouses.length;
+                const isCounterPickup =
+                  order.shippingMethod === ShippingMethod.PICKUP;
                 const statusMeta = ORDER_STATUS_STYLE[order.status] ?? {
                   label: order.status,
-                  cls: 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410]',
+                  cls: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
                 };
                 const canDispatchOrSplit =
                   order.status === OrderStatus.CONFIRMED ||
@@ -567,63 +919,120 @@ export function ShipmentsAwbPanel({
                 const codBadge = firstCodStatus
                   ? COD_RECONCILIATION_STYLE[firstCodStatus]
                   : null;
+                const firstItem = order.items[0];
+                const extraItems = Math.max(0, order.items.length - 1);
 
                 return (
-                  <tr key={order.id} className="hover:bg-[#FBF7EF]">
-                    <td className="whitespace-nowrap px-5 py-3.5 align-top">
-                      <p className="font-mono text-xs font-bold text-[#1C1410]">
-                        {order.orderCode}
-                      </p>
-                      <span
-                        className={`mt-1 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusMeta.cls}`}
-                      >
-                        {statusMeta.label}
-                      </span>
+                  <tr key={order.id} className="hover:bg-[var(--adm-surface-subtle)]">
+                    <td className="w-9 px-3 py-3 align-top">
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn đơn giao vận ${order.orderCode}`}
+                        checked={selectedOrderCodes.includes(order.orderCode)}
+                        onChange={() =>
+                          toggleSingleOrderSelection(order.orderCode)
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 accent-[var(--adm-text)]"
+                      />
+                    </td>
+                    <td className="px-3 py-3 align-top">
+                      <div className="flex items-start gap-2.5">
+                        <OrderGarmentThumb
+                          skuId={firstItem?.skuId}
+                          skuCode={firstItem?.skuCode}
+                          fallbackImageUrl={firstItem?.imageUrl}
+                          alt={firstItem?.productName}
+                          skuLookupMap={skuLookupMap}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="whitespace-nowrap font-mono text-xs font-bold tabular-nums text-[var(--adm-text)]">
+                              {order.orderCode}
+                            </span>
+                            <span
+                              className={`whitespace-nowrap inline-flex rounded-full border px-2 py-0.5 text-[10px] font-medium tabular-nums ${statusMeta.cls}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                          {firstItem ? (
+                            <>
+                              <p
+                                className="mt-0.5 max-w-[190px] truncate text-[11px] font-medium text-[var(--adm-text)]"
+                                title={`${firstItem.productName} (${cleanOrderColorName(firstItem.colorName)} · Cỡ ${firstItem.sizeCode})`}
+                              >
+                                {firstItem.productName}
+                              </p>
+                              <p className="max-w-[190px] truncate font-mono text-[10px] tabular-nums text-[var(--adm-text-muted)]">
+                                {cleanOrderColorName(firstItem.colorName)} · Cỡ{' '}
+                                {firstItem.sizeCode} · {firstItem.skuCode}
+                                {extraItems > 0 ? ` (+${extraItems})` : ''}
+                              </p>
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
                     </td>
 
-                    <td className="px-4 py-3.5 align-top">
+                    <td className="px-3 py-3 align-top">
                       <p
-                        className="max-w-[180px] truncate font-medium text-[#1C1410]"
+                        className="max-w-[165px] truncate font-medium text-[var(--adm-text)]"
                         title={order.shippingAddress?.recipientName || ''}
                       >
                         {order.shippingAddress?.recipientName || '—'}
                       </p>
                       <p
-                        className="mt-0.5 max-w-[180px] truncate text-[11px] text-[#7A6A5B]"
-                        title={`${order.shippingAddress?.phone ?? ''} · ${order.shippingAddress?.districtName ?? ''}, ${order.shippingAddress?.provinceName ?? ''}`}
+                        className="mt-0.5 max-w-[165px] truncate text-[11px] text-[var(--adm-text-muted)]"
+                        title={`${shouldMaskPii ? maskPhoneForOrderStaff(order.shippingAddress?.phone) : (order.shippingAddress?.phone ?? '')} · ${order.shippingAddress?.districtName ?? ''}, ${order.shippingAddress?.provinceName ?? ''}`}
                       >
-                        {order.shippingAddress?.phone} ·{' '}
-                        {order.shippingAddress?.provinceName}
+                        {shouldMaskPii
+                          ? maskPhoneForOrderStaff(order.shippingAddress?.phone)
+                          : order.shippingAddress?.phone || '—'}{' '}
+                        · {order.shippingAddress?.provinceName}
                       </p>
                     </td>
 
-                    <td className="px-4 py-3.5 align-top">
+                    <td className="px-3 py-3 align-top">
+                      {needsMultiWhSplit ? (
+                        <div
+                          data-testid={`awb-multi-wh-warning-${order.orderCode}`}
+                          className="mb-1.5 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[10.5px] font-medium text-amber-800 dark:text-amber-300"
+                        >
+                          Đơn thuộc {distinctWarehouses.length} kho (
+                          {distinctWarehouses
+                            .map((code) => formatWarehouseLabel(code, warehouses))
+                            .join(' + ')}
+                          ) — cần bấm <strong>Tách kho</strong> trước khi tạo vận đơn!
+                        </div>
+                      ) : null}
                       {shipments.length === 0 ? (
-                        <span className="text-[11px] text-[#7A6A5B]">
-                          Chưa tạo vận đơn
+                        <span className="text-[11px] text-[var(--adm-text-muted)]">
+                          {isCounterPickup
+                            ? 'Nhận trực tiếp tại cửa hàng (không qua hãng vận chuyển)'
+                            : 'Chưa tạo vận đơn'}
                         </span>
                       ) : (
                         <div className="space-y-1.5">
                           {shipments.map((sh) => {
                             const shStatus = SHIPMENT_STATUS_STYLE[sh.status] ?? {
                               label: sh.status,
-                              cls: 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410]',
+                              cls: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
                             };
                             return (
                               <div
                                 key={sh.id}
                                 className="flex flex-wrap items-center gap-1.5"
                               >
-                                <span className="font-mono text-[11px] font-bold text-[#1C1410]">
+                                <span className="whitespace-nowrap font-mono text-[11px] font-bold tabular-nums text-[var(--adm-text)]">
                                   {sh.trackingCode}
                                 </span>
-                                <span className="rounded bg-[#FBF7EF] px-1.5 py-0.5 text-[10px] text-[#8A672C]">
+                                <span className="whitespace-nowrap rounded bg-[var(--adm-surface-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--adm-text)]">
                                   {SHIPPING_METHOD_LABELS[
                                     sh.carrier as ShippingMethod
                                   ] || sh.carrier}
                                 </span>
                                 <span
-                                  className={`rounded-full border px-2 py-0 text-[9.5px] font-medium ${shStatus.cls}`}
+                                  className={`whitespace-nowrap rounded-full border px-2 py-0 text-[9.5px] font-medium tabular-nums ${shStatus.cls}`}
                                 >
                                   {shStatus.label}
                                 </span>
@@ -634,7 +1043,7 @@ export function ShipmentsAwbPanel({
                                   onClick={() =>
                                     void handleLoadRealQr(order.orderCode, sh)
                                   }
-                                  className="rounded-full border border-[#B08A4A]/45 bg-white px-2 py-0.5 text-[9.5px] font-medium text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                                  className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--adm-text)] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
                                 >
                                   QR
                                 </button>
@@ -648,7 +1057,7 @@ export function ShipmentsAwbPanel({
                                       sh,
                                     )
                                   }
-                                  className="rounded-full bg-[#1C1410] px-2 py-0.5 text-[9.5px] font-medium text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+                                  className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--adm-surface)] hover:opacity-90 disabled:opacity-50"
                                 >
                                   ↓ Nhãn PDF
                                 </button>
@@ -659,10 +1068,10 @@ export function ShipmentsAwbPanel({
                       )}
                     </td>
 
-                    <td className="whitespace-nowrap px-4 py-3.5 text-right align-top tabular-nums">
+                    <td className="whitespace-nowrap px-3 py-3 text-right align-top tabular-nums">
                       {totalCod > 0 ? (
                         <>
-                          <p className="font-mono font-bold text-[#8B2E2E]">
+                          <p className="font-mono font-bold text-rose-600 dark:text-rose-400">
                             {FORMAT_VND(totalCod)}
                           </p>
                           {codBadge ? (
@@ -674,13 +1083,13 @@ export function ShipmentsAwbPanel({
                           ) : null}
                         </>
                       ) : (
-                        <span className="text-[11px] text-[#7A6A5B]">
+                        <span className="text-[11px] text-[var(--adm-text-muted)]">
                           Không COD
                         </span>
                       )}
                     </td>
 
-                    <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
+                    <td className="whitespace-nowrap px-4 py-3 text-right align-top">
                       <div className="inline-flex shrink-0 items-center justify-end gap-1.5">
                         <button
                           type="button"
@@ -689,39 +1098,59 @@ export function ShipmentsAwbPanel({
                           onClick={() =>
                             void handleOpenPickingList(order.orderCode)
                           }
-                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#B08A4A]/50 bg-white px-2.5 py-1 text-[10.5px] font-medium text-[#1C1410] hover:bg-[#F4EBDA]"
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]"
                         >
                           <PrinterIcon size={11} />
                           Phiếu nhặt
                         </button>
 
                         {canDispatchOrSplit ? (
-                          <>
+                          isCounterPickup ? (
                             <button
                               type="button"
-                              data-testid={`btn-split-shipments-${order.orderCode}`}
-                              disabled={busyKey === `split-${order.orderCode}`}
-                              onClick={() => void handleSplitShipments(order)}
-                              className="whitespace-nowrap rounded-full border border-[#8A672C] bg-[#FFF8EB] px-2.5 py-1 text-[10.5px] font-medium text-[#8A5A12] hover:bg-[#8A672C] hover:text-white disabled:opacity-50"
+                              data-testid={`btn-pickup-handover-${order.orderCode}`}
+                              disabled={busyKey === `pickup-${order.orderCode}`}
+                              onClick={() =>
+                                void handleConfirmPickupHandover(order)
+                              }
+                              className="whitespace-nowrap rounded-full bg-[#15803D] px-3 py-1 text-[10.5px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
                             >
-                              Tách kho
+                              ✓ Khách nhận tại quầy
                             </button>
-                            <button
-                              type="button"
-                              data-testid={`btn-ship-dialog-${order.orderCode}`}
-                              onClick={() => openShipDialog(order)}
-                              className="whitespace-nowrap rounded-full bg-[#1C1410] px-3 py-1 text-[10.5px] font-semibold text-[#EBCF8F]"
-                            >
-                              Giao vận
-                            </button>
-                          </>
+                          ) : (
+                            <>
+                              {distinctWarehouses.length > 1 ? (
+                                <button
+                                  type="button"
+                                  data-testid={`btn-split-shipments-${order.orderCode}`}
+                                  disabled={busyKey === `split-${order.orderCode}`}
+                                  onClick={() => void handleSplitShipments(order)}
+                                  className={`whitespace-nowrap rounded-full border px-2.5 py-1 text-[10.5px] font-semibold hover:opacity-90 disabled:opacity-50 ${
+                                    needsMultiWhSplit
+                                      ? 'border-amber-600 bg-amber-600 text-white'
+                                      : 'border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  }`}
+                                >
+                                  ⇄ Tách kho ({distinctWarehouses.length})
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                data-testid={`btn-ship-dialog-${order.orderCode}`}
+                                onClick={() => openShipDialog(order)}
+                                className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-3 py-1 text-[10.5px] font-semibold text-[var(--adm-surface)]"
+                              >
+                                Tạo vận đơn
+                              </button>
+                            </>
+                          )
                         ) : null}
 
                         {shipments.length > 0 ? (
                           <button
                             type="button"
                             onClick={() => setDetailOrderCode(order.orderCode)}
-                            className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 bg-[#FBF7EF] px-2.5 py-1 text-[10.5px] font-medium text-[#1C1410] hover:border-[#1C1410]"
+                            className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--adm-text)] hover:border-[var(--adm-text)]"
                           >
                             Chi tiết
                           </button>
@@ -752,26 +1181,28 @@ export function ShipmentsAwbPanel({
           role="dialog"
           aria-modal="true"
           aria-label={`Chi tiết vận đơn ${detailOrder.orderCode}`}
-          className="fixed inset-0 z-50 flex justify-end bg-[#1C1410]/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs"
           onClick={(e) => {
             if (e.target === e.currentTarget) setDetailOrderCode(null);
           }}
         >
-          <div className="flex h-full w-full max-w-xl flex-col bg-[#FFFDF9] text-[#1C1410] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#B08A4A]/25 bg-[#FBF7EF] px-6 py-4">
+          <div className="flex h-full w-full max-w-xl flex-col bg-[var(--adm-surface)] text-[var(--adm-text)] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] px-6 py-4">
               <div>
                 <h4 className="font-mono text-base font-bold">
                   Chi tiết vận đơn · {detailOrder.orderCode}
                 </h4>
-                <p className="mt-0.5 text-xs text-[#7A6A5B]">
+                <p className="mt-0.5 text-xs text-[var(--adm-text-muted)]">
                   {detailOrder.shippingAddress?.recipientName} ·{' '}
-                  {detailOrder.shippingAddress?.phone}
+                  {shouldMaskPii
+                    ? maskPhoneForOrderStaff(detailOrder.shippingAddress?.phone)
+                    : detailOrder.shippingAddress?.phone || '—'}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setDetailOrderCode(null)}
-                className="rounded-full border border-[#B08A4A]/40 bg-white px-3 py-1 text-xs"
+                className="rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-1 text-xs"
               >
                 Đóng ✕
               </button>
@@ -781,17 +1212,17 @@ export function ShipmentsAwbPanel({
               {getOrderShipments(detailOrder).map((sh) => {
                 const shStatus = SHIPMENT_STATUS_STYLE[sh.status] ?? {
                   label: sh.status,
-                  cls: 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410]',
+                  cls: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
                 };
                 return (
                   <div
                     key={sh.id}
-                    className="rounded-2xl border border-[#B08A4A]/30 bg-white p-4"
+                    className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-4"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-sm font-bold text-[#1C1410]">
+                          <span className="font-mono text-sm font-bold text-[var(--adm-text)]">
                             {sh.trackingCode}
                           </span>
                           <span
@@ -800,7 +1231,7 @@ export function ShipmentsAwbPanel({
                             {shStatus.label}
                           </span>
                         </div>
-                        <p className="mt-1 text-[11px] text-[#7A6A5B]">
+                        <p className="mt-1 text-[11px] text-[var(--adm-text-muted)]">
                           Kho:{' '}
                           <strong>
                             {formatWarehouseLabel(sh.warehouseCode, warehouses)}
@@ -819,7 +1250,7 @@ export function ShipmentsAwbPanel({
                         <button
                           type="button"
                           onClick={() => openShipDialog(detailOrder, sh)}
-                          className="rounded-full border border-[#B08A4A]/45 px-2.5 py-1 text-[10.5px] text-[#8A672C] hover:bg-[#F4EBDA]"
+                          className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]"
                         >
                           Đổi hãng VC
                         </button>
@@ -828,7 +1259,7 @@ export function ShipmentsAwbPanel({
                             type="button"
                             disabled={busyKey === `cancel-sh-${sh.id}`}
                             onClick={() => void handleCancelShipment(sh)}
-                            className="rounded-full border border-[#8B2E2E]/40 px-2.5 py-1 text-[10.5px] text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white"
+                            className="rounded-full border border-[#C81E1E]/35 px-2.5 py-1 text-[10.5px] text-[#C81E1E] hover:bg-[#C81E1E] hover:text-white"
                           >
                             Hủy kiện
                           </button>
@@ -837,40 +1268,56 @@ export function ShipmentsAwbPanel({
                     </div>
 
                     {sh.items && sh.items.length > 0 ? (
-                      <div className="mt-3 space-y-1 border-t border-[#B08A4A]/15 pt-2.5">
-                        <p className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[#8A672C]">
+                      <div className="mt-3 space-y-2 border-t border-[var(--adm-border)] pt-2.5">
+                        <p className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[var(--adm-text-muted)]">
                           Sản phẩm trong kiện
                         </p>
                         {sh.items.map((it) => (
-                          <p key={it.id} className="text-[11px] text-[#5C4B41]">
-                            • {it.productName || it.skuCode || it.skuId.slice(0, 12)}
-                            {it.sizeCode ? ` (Size ${it.sizeCode})` : ''} ×{' '}
-                            <strong>{it.qty}</strong>
-                          </p>
+                          <div
+                            key={it.id}
+                            className="flex items-center gap-2.5 text-[11px]"
+                          >
+                            <OrderGarmentThumb
+                              skuId={it.skuId}
+                              skuCode={it.skuCode}
+                              alt={it.productName}
+                              skuLookupMap={skuLookupMap}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-[var(--adm-text)]">
+                                {it.productName || it.skuCode || it.skuId.slice(0, 12)}
+                              </p>
+                              <p className="font-mono text-[10.5px] text-[var(--adm-text-muted)]">
+                                {it.skuCode || '—'}
+                                {it.sizeCode ? ` · Cỡ ${it.sizeCode}` : ''} ×{' '}
+                                <strong>{it.qty}</strong>
+                              </p>
+                            </div>
+                          </div>
                         ))}
                       </div>
                     ) : null}
 
                     {sh.trackingEvents && sh.trackingEvents.length > 0 ? (
-                      <div className="mt-3 border-t border-[#B08A4A]/15 pt-2.5">
-                        <p className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[#8A672C]">
+                      <div className="mt-3 border-t border-[var(--adm-border)] pt-2.5">
+                        <p className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[var(--adm-text-muted)]">
                           Hành trình vận đơn ({sh.trackingEvents.length})
                         </p>
-                        <ol className="mt-1.5 space-y-1.5 border-l-2 border-[#B08A4A]/35 pl-3">
+                        <ol className="mt-1.5 space-y-1.5 border-l-2 border-[var(--adm-border-strong)] pl-3">
                           {sh.trackingEvents.map((ev, idx) => (
                             <li
                               key={ev.id || `${sh.id}-ev-${idx}`}
                               className="text-[11px]"
                             >
-                              <span className="font-semibold text-[#1C1410]">
+                              <span className="font-semibold text-[var(--adm-text)]">
                                 {SHIPMENT_STATUS_STYLE[ev.status]?.label ??
                                   ev.status}
                               </span>{' '}
-                              <span className="font-mono text-[10px] text-[#7A6A5B]">
+                              <span className="font-mono text-[10px] text-[var(--adm-text-muted)]">
                                 · {formatDateTime(ev.occurredAt)}
                               </span>
                               {ev.description || ev.location ? (
-                                <p className="text-[10.5px] text-[#5C4B41]">
+                                <p className="text-[10.5px] text-[var(--adm-text-muted)]">
                                   {[ev.description, ev.location]
                                     .filter(Boolean)
                                     .join(' · ')}
@@ -896,33 +1343,33 @@ export function ShipmentsAwbPanel({
           aria-modal="true"
           aria-label="Giao vận đơn hàng"
           data-testid="admin-ship-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
         >
           <form
             onSubmit={handleConfirmShip}
-            className="w-full max-w-lg rounded-3xl border border-[#B08A4A]/45 bg-[#FBF7EF] p-6 shadow-2xl text-xs"
+            className="w-full max-w-lg rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] p-6 shadow-2xl text-xs"
           >
-            <p className="ledger-eyebrow text-[#8A672C]">
-              Dispatch Shipment · {shippingTarget.order.orderCode}
+            <p className="ledger-eyebrow text-[var(--adm-text-muted)]">
+              Xuất kho bàn giao vận chuyển · {shippingTarget.order.orderCode}
               {shippingTarget.shipment
                 ? ` · Kiện ${shippingTarget.shipment.trackingCode}`
                 : ''}
             </p>
-            <h3 className="font-editorial mt-1 text-3xl text-[#1C1410]">
+            <h3 className="font-editorial mt-1 text-2xl text-[var(--adm-text)]">
               Bàn giao Hãng Vận Chuyển
             </h3>
 
             <div className="mt-4 space-y-3">
               <label className="block">
-                <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                  Hãng vận chuyển (4 Carriers + Pickup)
+                <span className="font-medium text-[var(--adm-text)]">
+                  Đơn vị vận chuyển
                 </span>
                 <select
                   value={shipCarrier}
                   onChange={(e) =>
                     setShipCarrier(e.target.value as ShippingMethod)
                   }
-                  className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 text-xs"
+                  className="mt-1 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-2 text-xs"
                 >
                   {CARRIER_OPTIONS.map((c) => (
                     <option key={c} value={c}>
@@ -934,8 +1381,8 @@ export function ShipmentsAwbPanel({
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                    Khối lượng kiện (gram)
+                  <span className="font-medium text-[var(--adm-text)]">
+                    Khối lượng kiện (g)
                   </span>
                   <input
                     type="number"
@@ -944,22 +1391,22 @@ export function ShipmentsAwbPanel({
                     required
                     value={shipWeightGrams}
                     onChange={(e) => setShipWeightGrams(Number(e.target.value))}
-                    className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 font-mono text-xs"
+                    className="mt-1 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-2 font-mono text-xs"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                    Kho xuất hàng (Origin)
+                  <span className="font-medium text-[var(--adm-text)]">
+                    Kho xuất hàng
                   </span>
                   <select
                     value={shipWarehouseCode}
                     onChange={(e) => setShipWarehouseCode(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 font-mono text-xs"
+                    className="mt-1 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-2 text-xs"
                   >
                     {warehouses.map((wh) => (
                       <option key={wh.code} value={wh.code}>
-                        {wh.code} · {wh.name}
+                        {formatWarehouseLabel(wh.code, warehouses)}
                       </option>
                     ))}
                   </select>
@@ -967,28 +1414,28 @@ export function ShipmentsAwbPanel({
               </div>
 
               <label className="block">
-                <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                  Mã vận đơn thủ công (trackingCodeOverride — tùy chọn)
+                <span className="font-medium text-[var(--adm-text)]">
+                  Mã vận đơn tự nhập (tùy chọn)
                 </span>
                 <input
                   type="text"
                   value={shipTrackingOverride}
                   onChange={(e) => setShipTrackingOverride(e.target.value)}
-                  placeholder="Để trống để hệ thống tự sinh qua Adapter (VD: VTP-2026-...)"
-                  className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 font-mono text-xs"
+                  placeholder="Để trống để hệ thống tự cấp mã vận đơn (VD: VTP-2026-...)"
+                  className="mt-1 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-2 font-mono text-xs"
                 />
               </label>
 
               <label className="block">
-                <span className="uppercase tracking-[0.12em] text-[#8A672C]">
-                  Ghi chú giao vận
+                <span className="font-medium text-[var(--adm-text)]">
+                  Ghi chú đóng gói &amp; giao vận
                 </span>
                 <input
                   type="text"
                   value={shipNote}
                   onChange={(e) => setShipNote(e.target.value)}
-                  placeholder="VD: Hàng dễ nhàu, giữ phẳng hộp lụa..."
-                  className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-white px-3 py-2 text-xs"
+                  placeholder="VD: Đóng gói chống ẩm cho trang phục..."
+                  className="mt-1 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3 py-2 text-xs"
                 />
               </label>
             </div>
@@ -997,14 +1444,14 @@ export function ShipmentsAwbPanel({
               <button
                 type="button"
                 onClick={() => setShippingTarget(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-[#5C4B41]"
+                className="rounded-full border border-[var(--adm-border-strong)] px-4 py-2 text-[var(--adm-text-muted)]"
               >
                 Hủy
               </button>
               <button
                 type="submit"
                 disabled={busyKey === `ship-${shippingTarget.order.orderCode}`}
-                className="rounded-full bg-[#1C1410] px-6 py-2 font-medium uppercase tracking-[0.14em] text-[#EBCF8F] disabled:opacity-50"
+                className="rounded-full bg-[var(--adm-text)] px-6 py-2 font-medium uppercase tracking-[0.14em] text-[var(--adm-surface)] disabled:opacity-50"
               >
                 {busyKey === `ship-${shippingTarget.order.orderCode}`
                   ? 'Đang bàn giao...'
@@ -1015,29 +1462,33 @@ export function ShipmentsAwbPanel({
         </div>
       ) : null}
 
-      {/* REAL ISO/IEC 18004 QR PREVIEW MODAL */}
+      {/* QR PREVIEW MODAL */}
       {qrPreview ? (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Mã QR ISO/IEC 18004 vận đơn thật"
+          aria-label="Mã QR vận đơn"
           data-testid="real-qr-svg-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
         >
-          <div className="w-full max-w-md rounded-3xl border border-[#B08A4A]/45 bg-white p-6 text-center shadow-2xl">
-            <p className="ledger-eyebrow text-[#8A672C]">
-              ISO/IEC 18004 QR · {qrPreview.shipment.carrier}
+          <div className="w-full max-w-md rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] p-6 text-center shadow-2xl">
+            <p className="ledger-eyebrow text-[var(--adm-text-muted)]">
+              Mã QR vận đơn ·{' '}
+              {SHIPPING_METHOD_LABELS[
+                qrPreview.shipment.carrier as ShippingMethod
+              ] || qrPreview.shipment.carrier}
             </p>
-            <h3 className="font-editorial mt-1 text-2xl text-[#1C1410]">
+            <h3 className="font-editorial mt-1 text-2xl text-[var(--adm-text)]">
               Vận đơn {qrPreview.shipment.trackingCode}
             </h3>
-            <p className="mt-0.5 font-mono text-[11px] text-[#7A6A5B]">
-              Đơn {qrPreview.orderCode} · Kho {qrPreview.shipment.warehouseCode}
+            <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
+              Đơn <span className="font-mono">{qrPreview.orderCode}</span> ·{' '}
+              {formatWarehouseLabel(qrPreview.shipment.warehouseCode, warehouses)}
             </p>
-            <div className="mx-auto mt-4 inline-flex rounded-2xl border border-[#EBD9B4] bg-white p-4 shadow-sm">
+            <div className="mx-auto mt-4 inline-flex rounded-2xl border border-[var(--adm-border)] bg-white p-4 shadow-sm">
               <img
                 src={qrPreview.svgDataUrl}
-                alt={`Mã QR ISO/IEC 18004 cho vận đơn ${qrPreview.shipment.trackingCode}`}
+                alt={`Mã QR cho vận đơn ${qrPreview.shipment.trackingCode}`}
                 width={200}
                 height={200}
                 className="h-[200px] w-[200px] object-contain"
@@ -1052,14 +1503,14 @@ export function ShipmentsAwbPanel({
                     qrPreview.shipment,
                   )
                 }
-                className="rounded-full bg-[#1C1410] px-5 py-2 text-xs font-medium text-[#EBCF8F]"
+                className="rounded-full bg-[var(--adm-text)] px-5 py-2 text-xs font-medium text-[var(--adm-surface)]"
               >
-                ↓ Tải AWB PDF chuẩn in
+                ↓ Tải nhãn vận đơn PDF
               </button>
               <button
                 type="button"
                 onClick={() => setQrPreview(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs text-[#5C4B41]"
+                className="rounded-full border border-[var(--adm-border-strong)] px-4 py-2 text-xs text-[var(--adm-text-muted)]"
               >
                 Đóng
               </button>
@@ -1068,61 +1519,12 @@ export function ShipmentsAwbPanel({
         </div>
       ) : null}
 
-      {/* PICKING LIST PRINT MODAL */}
-      {pickingList ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Phiếu soạn hàng Picking List"
-          data-testid="picking-list-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1410]/75 p-4 backdrop-blur-sm"
-        >
-          <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-3xl border border-[#B08A4A]/45 bg-white p-6 shadow-2xl text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/25 pb-3">
-              <div>
-                <p className="ledger-eyebrow text-[#8A672C]">
-                  Warehouse Picking List &amp; Packing Slip
-                </p>
-                <h3 className="font-editorial text-3xl text-[#1C1410]">
-                  Phiếu Soạn Hàng · {pickingList.orderCode}
-                </h3>
-                <p className="text-[11px] text-[#7A6A5B]">
-                  Người nhận: {pickingList.recipientName} ·{' '}
-                  {pickingList.shippingAddressSummary} · Tổng{' '}
-                  <strong>{pickingList.totalItemsQty}</strong> sp
-                </p>
-              </div>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1C1410] px-4 py-2 text-xs font-medium text-[#EBCF8F]"
-                >
-                  <PrinterIcon size={13} />
-                  In Picking List
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPickingList(null)}
-                  className="rounded-full border border-[#B08A4A]/40 px-3.5 py-2 text-xs text-[#5C4B41]"
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
-
-            <div className="mt-4 space-y-4">
-              {pickingList.warehouses.map((group) => (
-                <PickingListWarehouseGroup
-                  key={group.warehouseCode}
-                  orderCode={pickingList.orderCode}
-                  group={group}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <PickingListPrintModal
+        pickingList={pickingList}
+        warehouses={warehouses}
+        skuLookupMap={skuLookupMap}
+        onClose={() => setPickingList(null)}
+      />
     </section>
   );
 }

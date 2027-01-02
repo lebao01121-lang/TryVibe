@@ -1,6 +1,12 @@
 'use client';
 
-import { getAdminSession, getBffBaseUrl } from './api-client';
+import {
+  getAdminSession,
+  getBffBaseUrl,
+  latchSameOriginBffProxyForBrowser,
+  resetSameOriginBffProxyLatch,
+  subscribeAdminSession,
+} from './api-client';
 
 export type ChatRealtimeConnectionState =
   | 'disconnected'
@@ -23,6 +29,67 @@ export interface ChatRealtimeClientOptions {
  * extra lockfile dependencies while supporting full room subscription, typing,
  * handover events, ping/pong keepalive, and exponential-backoff reconnect.
  */
+function isLocalRealtimeHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0'
+  );
+}
+
+function pointsToLocalRealtimeHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLocalRealtimeHost(parsed.hostname);
+  } catch {
+    return /^(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(
+      rawUrl,
+    );
+  }
+}
+
+function pointsToLocalPort4000(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLocalRealtimeHost(parsed.hostname) && parsed.port === '4000';
+  } catch {
+    return /^(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):4000(?:\/|$)/i.test(
+      rawUrl,
+    );
+  }
+}
+
+export function resolveAdminRealtimeSocketUrl(): string {
+  const explicitRaw = process.env.NEXT_PUBLIC_REALTIME_URL?.trim().replace(
+    /\/+$/,
+    '',
+  );
+  const hasWindow = typeof window !== 'undefined' && Boolean(window.location);
+  const browserHostname = hasWindow ? window.location.hostname || '' : '';
+  const isRemoteBrowser = hasWindow && !isLocalRealtimeHost(browserHostname);
+  const bffBase = getBffBaseUrl();
+  const ignoreLocalExplicit = hasWindow && (!bffBase || isRemoteBrowser);
+
+  const explicit =
+    explicitRaw && !(ignoreLocalExplicit && pointsToLocalRealtimeHost(explicitRaw))
+      ? explicitRaw
+      : '';
+
+  const httpBase = explicit || bffBase;
+  if (!httpBase) {
+    if (hasWindow && window.location.host) {
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${window.location.host}/socket.io/?EIO=4&transport=websocket`;
+    }
+    return 'ws://localhost:4000/socket.io/?EIO=4&transport=websocket';
+  }
+
+  const wsBase = httpBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+  return `${wsBase}/socket.io/?EIO=4&transport=websocket`;
+}
+
 export class AdminChatRealtimeClient {
   private readonly namespace: string;
   private readonly onStateChange?: (state: ChatRealtimeConnectionState) => void;
@@ -32,6 +99,8 @@ export class AdminChatRealtimeClient {
   private ws: WebSocket | null = null;
   private disposed = false;
   private connected = false;
+  private lastAuthToken = '';
+  private unsubscribeSession: (() => void) | null = null;
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private readonly listeners = new Map<string, Set<ChatRealtimeEventHandler>>();
@@ -49,12 +118,27 @@ export class AdminChatRealtimeClient {
       return;
     }
     this.disposed = false;
+    if (!this.unsubscribeSession) {
+      this.unsubscribeSession = subscribeAdminSession((session) => {
+        if (this.disposed) return;
+        const nextToken = session?.accessToken?.trim() || '';
+        if (nextToken === this.lastAuthToken) return;
+        if (this.reconnectTimer !== null) {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.openSocket(this.connected);
+      });
+    }
     this.openSocket(false);
   }
 
   public disconnect(): void {
     this.disposed = true;
     this.connected = false;
+    this.lastAuthToken = '';
+    this.unsubscribeSession?.();
+    this.unsubscribeSession = null;
     this.pendingEmits.length = 0;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
@@ -109,11 +193,8 @@ export class AdminChatRealtimeClient {
     return this.connected;
   }
 
-  private resolveSocketUrl(): string {
-    const explicit = process.env.NEXT_PUBLIC_REALTIME_URL?.trim().replace(/\/+$/, '');
-    const httpBase = explicit || getBffBaseUrl();
-    const wsBase = httpBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-    return `${wsBase}/socket.io/?EIO=4&transport=websocket`;
+  public resolveSocketUrl(): string {
+    return resolveAdminRealtimeSocketUrl();
   }
 
   private openSocket(isReconnect: boolean): void {
@@ -131,10 +212,15 @@ export class AdminChatRealtimeClient {
     this.connected = false;
     this.onStateChange?.(isReconnect ? 'reconnecting' : 'connecting');
 
+    const targetUrl = this.resolveSocketUrl();
+    let everConnected = false;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.resolveSocketUrl());
+      ws = new WebSocket(targetUrl);
     } catch {
+      if (!this.disposed && pointsToLocalPort4000(targetUrl)) {
+        latchSameOriginBffProxyForBrowser();
+      }
       this.scheduleReconnect('websocket_construct_failed');
       return;
     }
@@ -144,14 +230,31 @@ export class AdminChatRealtimeClient {
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
       this.handleRawFrame(event.data);
+      if (this.connected) {
+        everConnected = true;
+      }
     };
 
     ws.onerror = () => {
+      if (!this.disposed && !everConnected && !this.connected) {
+        if (pointsToLocalPort4000(targetUrl)) {
+          latchSameOriginBffProxyForBrowser();
+        } else if (pointsToLocalRealtimeHost(targetUrl)) {
+          resetSameOriginBffProxyLatch();
+        }
+      }
       // onclose will trigger backoff reconnect
     };
 
     ws.onclose = () => {
       const wasConnected = this.connected;
+      if (!this.disposed && !everConnected && !wasConnected) {
+        if (pointsToLocalPort4000(targetUrl)) {
+          latchSameOriginBffProxyForBrowser();
+        } else if (pointsToLocalRealtimeHost(targetUrl)) {
+          resetSameOriginBffProxyLatch();
+        }
+      }
       this.connected = false;
       if (this.ws === ws) {
         this.ws = null;
@@ -170,12 +273,11 @@ export class AdminChatRealtimeClient {
 
     // Engine.IO OPEN ("0{...}") -> send Socket.IO CONNECT to /realtime with Bearer JWT
     if (raw.startsWith('0')) {
-      const session = getAdminSession();
-      const authPayload = session?.accessToken
-        ? JSON.stringify({ token: session.accessToken })
-        : '';
+      const token = getAdminSession()?.accessToken?.trim() || '';
+      this.lastAuthToken = token;
+      const authSuffix = token ? `,${JSON.stringify({ token })}` : '';
       try {
-        this.ws?.send(`40${this.namespace},${authPayload}`);
+        this.ws?.send(`40${this.namespace}${authSuffix}`);
       } catch {
         // Ignore write race
       }
@@ -269,7 +371,10 @@ export class AdminChatRealtimeClient {
   private scheduleReconnect(_reason: string): void {
     if (this.disposed || this.reconnectTimer !== null) return;
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(15_000, 1_200 * Math.pow(1.75, Math.min(this.reconnectAttempts - 1, 5)));
+    const delayMs =
+      this.reconnectAttempts <= 2
+        ? 350 * this.reconnectAttempts
+        : Math.min(15_000, 1_200 * Math.pow(1.75, Math.min(this.reconnectAttempts - 2, 5)));
     this.onStateChange?.('reconnecting');
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;

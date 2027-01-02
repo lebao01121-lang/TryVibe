@@ -346,35 +346,37 @@ export function BiPnlWaterfallPanel({
 
   // Luxury Atelier Theme Tokens
   const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
+    ? 'border-white/10 bg-[#17181C] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
   const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
+    ? 'border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
   const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#16100C] text-[#FBF7EF] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] focus:border-[#8A672C]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
+    ? 'border-white/20 bg-[#17181C] text-[#F4F4F5] focus:border-white/20'
+    : 'border-[var(--adm-border-strong)] bg-white text-[var(--adm-text)] focus:border-[var(--adm-border-strong)]';
+    const mutedCls = darkMode ? 'text-[#A1A1AA]' : 'text-[var(--adm-text-muted)]';
+    const goldTextCls = darkMode ? 'text-[#F4F4F5]' : 'text-[var(--adm-text-muted)]';
 
   const getBarToneCls = (tone: WaterfallBarRow['tone']): string => {
     switch (tone) {
       case 'gold':
-        return 'bg-gradient-to-r from-[#8A672C] via-[#B08A4A] to-[#EBCF8F]';
+        return darkMode
+          ? 'bg-gradient-to-r from-zinc-400 to-zinc-100'
+          : 'bg-gradient-to-r from-[#111111] to-[#3F3F46]';
       case 'ink':
         return darkMode
-          ? 'bg-gradient-to-r from-[#C8A15E] to-[#EBCF8F]'
-          : 'bg-gradient-to-r from-[#1C1410] to-[#3B2B22]';
+          ? 'bg-gradient-to-r from-zinc-300 to-white'
+          : 'bg-gradient-to-r from-[#18181B] to-[#52525B]';
       case 'emerald':
-        return 'bg-gradient-to-r from-[#1E6B47] to-[#34D399]';
+      return 'bg-gradient-to-r from-[#15803D] to-[#22C55E]';
       case 'deep-emerald':
-        return 'bg-gradient-to-r from-[#0F5132] via-[#1E6B47] to-[#B08A4A]';
+      return 'bg-gradient-to-r from-[#166534] to-[#15803D]';
       case 'amber':
-        return 'bg-gradient-to-r from-[#D9822B] to-[#F5B041]';
+      return 'bg-gradient-to-r from-[#B45309] to-[#D97706]';
       case 'rose':
-        return 'bg-gradient-to-r from-[#9E3535] to-[#E06C6C]';
+      return 'bg-gradient-to-r from-[#C81E1E] to-[#EF4444]';
       default:
-        return darkMode ? 'bg-[#2C2017]' : 'bg-[#EAE0CE]';
+    return darkMode ? 'bg-[#27272A]' : 'bg-[#E5E5E3]';
     }
   };
 
@@ -408,8 +410,8 @@ export function BiPnlWaterfallPanel({
             onClick={() => void handleRefreshBiFacts()}
             className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold transition-opacity disabled:opacity-50 ${
               darkMode
-                ? 'bg-[#EBCF8F] text-[#1C1410] hover:bg-[#F5DDA7]'
-                : 'bg-[#1C1410] text-[#EBCF8F] hover:opacity-90'
+                ? 'bg-white text-[#111111] hover:bg-zinc-200'
+                : 'bg-[var(--adm-text)] text-[var(--adm-surface)] hover:opacity-90'
             }`}
           >
             <RefreshIcon
@@ -432,10 +434,10 @@ export function BiPnlWaterfallPanel({
               isReconciled
                 ? darkMode
                   ? 'border-emerald-400/40 bg-emerald-950/60 text-emerald-300'
-                  : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]'
+                : 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]'
                 : darkMode
                   ? 'border-amber-400/45 bg-amber-950/60 text-amber-300'
-                  : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]'
+                  : 'border-[#B45309]/35 bg-[#B45309]/10 text-[#B45309]'
             }`}
           >
             <CheckCircleIcon size={13} />
@@ -447,8 +449,8 @@ export function BiPnlWaterfallPanel({
           <span
             className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
               darkMode
-                ? 'border-[#EBCF8F]/40 bg-[#2C2017] text-[#EBCF8F]'
-                : 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#7A571F]'
+                ? 'border-white/20 bg-[#202227] text-[#F4F4F5]'
+                : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
             }`}
           >
             0 cắt cụt (truncated: false)
@@ -457,7 +459,7 @@ export function BiPnlWaterfallPanel({
           {pnlData ? (
             <span className={`font-mono text-[11px] ${mutedCls}`}>
               Hợp lệ:{' '}
-              <strong className={darkMode ? 'text-[#FBF7EF]' : 'text-[#1C1410]'}>
+                <strong className={darkMode ? 'text-[#F4F4F5]' : 'text-[var(--adm-text)]'}>
                 <AnimatedTelemetryNumber value={pnlData.totalValidOrders} />
               </strong>{' '}
               đơn · Loại trừ phi doanh thu:{' '}
@@ -500,7 +502,7 @@ export function BiPnlWaterfallPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-full border border-[#B08A4A]/35 p-0.5">
+            <div className="inline-flex rounded-full border border-[var(--adm-border-strong)] p-0.5">
               {(
                 [
                   [BiAnalyticsRange.D7, '7 ngày'],
@@ -526,8 +528,8 @@ export function BiPnlWaterfallPanel({
                     className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                       active
                         ? darkMode
-                          ? 'bg-[#EBCF8F] text-[#1C1410]'
-                          : 'bg-[#1C1410] text-[#EBCF8F]'
+                          ? 'bg-white text-[#111111]'
+                          : 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                         : mutedCls
                     }`}
                   >
@@ -541,7 +543,7 @@ export function BiPnlWaterfallPanel({
               <button
                 type="button"
                 onClick={handleResetFilters}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px] font-medium hover:border-[#B08A4A]"
+                className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px] font-medium hover:border-[var(--adm-border-strong)]"
               >
                 Xóa lọc
               </button>
@@ -722,11 +724,11 @@ export function BiPnlWaterfallPanel({
                   className={`block w-full rounded-2xl border p-3.5 text-left transition-all ${
                     isSelected
                       ? darkMode
-                        ? 'border-[#EBCF8F]/70 bg-[#2B1F16]'
-                        : 'border-[#B08A4A] bg-white shadow-xs'
+                        ? 'border-white/20 bg-[#202227]'
+                        : 'border-[var(--adm-border-strong)] bg-white shadow-xs'
                       : darkMode
-                        ? 'border-[#B08A4A]/20 bg-[#1B140F] hover:border-[#EBCF8F]/40'
-                        : 'border-[#B08A4A]/18 bg-white/80 hover:border-[#B08A4A]/50'
+                        ? 'border-white/10 bg-[#17181C] hover:border-white/20'
+                        : 'border-[var(--adm-border)] bg-white/80 hover:border-[var(--adm-border-strong)]'
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -736,15 +738,15 @@ export function BiPnlWaterfallPanel({
                           className={`rounded-full px-2 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.12em] ${
                             row.kind === 'redacted'
                               ? darkMode
-                                ? 'bg-[#2C2017] text-[#EBCF8F]'
-                                : 'bg-[#FFF8EB] text-[#8A672C]'
+ ? 'bg-[#202227] text-[#F4F4F5]'
+                              : 'bg-[#B45309]/10 text-[var(--adm-text-muted)]'
                               : row.kind === 'deduction'
                                 ? darkMode
                                   ? 'bg-amber-950/60 text-amber-300'
-                                  : 'bg-[#FFF6E5] text-[#9A5B13]'
+                                : 'bg-[#B45309]/10 text-[#B45309]'
                                 : darkMode
-                                  ? 'bg-[#2E2216] text-[#EBCF8F]'
-                                  : 'bg-[#F4EBDA] text-[#7A571F]'
+                                  ? 'bg-[#202227] text-[#F4F4F5]'
+                                  : 'bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
                           }`}
                         >
                           {row.stepTag}
@@ -756,7 +758,7 @@ export function BiPnlWaterfallPanel({
 
                     <div className="shrink-0 text-right">
                       {row.kind === 'redacted' ? (
-                        <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#B08A4A]">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[var(--adm-text-muted)]">
                           <ShieldLockIcon size={14} />
                           Ẩn theo Layer 5 RBAC
                         </span>
@@ -767,11 +769,11 @@ export function BiPnlWaterfallPanel({
                               row.kind === 'deduction'
                                 ? darkMode
                                   ? 'text-amber-300'
-                                  : 'text-[#9A5B13]'
+                                : 'text-[#B45309]'
                                 : row.tone === 'emerald' || row.tone === 'deep-emerald'
                                   ? darkMode
                                     ? 'text-emerald-300'
-                                    : 'text-[#1E4B32]'
+                                  : 'text-[#15803D]'
                                   : goldTextCls
                             }`}
                           >
@@ -796,11 +798,11 @@ export function BiPnlWaterfallPanel({
                   {/* Stepped Horizontal Waterfall Track */}
                   <div
                     className={`relative mt-2.5 h-3 w-full overflow-hidden rounded-full ${
-                      darkMode ? 'bg-[#120D0A]' : 'bg-[#EFE6D6]'
+                    darkMode ? 'bg-[#17181C]' : 'bg-[var(--adm-surface-subtle)]'
                     }`}
                   >
                     {row.kind === 'redacted' ? (
-                      <div className="h-full w-full bg-[repeating-linear-gradient(45deg,rgba(176,138,74,0.12),rgba(176,138,74,0.12)_8px,transparent_8px,transparent_16px)]" />
+                      <div className="h-full w-full bg-[repeating-linear-gradient(45deg,rgba(113,113,122,0.18),rgba(113,113,122,0.18)_8px,transparent_8px,transparent_16px)]" />
                     ) : (
                       <div
                         style={{
@@ -822,8 +824,8 @@ export function BiPnlWaterfallPanel({
           <div
             className={`mt-4 rounded-xl border p-3.5 text-xs ${
               darkMode
-                ? 'border-[#EBCF8F]/35 bg-[#16100C]'
-                : 'border-[#B08A4A]/35 bg-[#FFFDF9]'
+                ? 'border-white/20 bg-[#17181C]'
+                : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)]'
             }`}
           >
             <p className={`font-mono text-[10px] font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
@@ -834,7 +836,7 @@ export function BiPnlWaterfallPanel({
                 <div
                   key={d.label}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
-                    darkMode ? 'border-[#B08A4A]/20 bg-[#231912]' : 'border-[#B08A4A]/18 bg-[#FBF7EF]'
+                  darkMode ? 'border-white/10 bg-[#202227]' : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)]'
                   }`}
                 >
                   <span className={mutedCls}>{d.label}</span>

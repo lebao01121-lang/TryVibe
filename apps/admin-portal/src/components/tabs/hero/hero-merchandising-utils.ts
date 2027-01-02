@@ -1,12 +1,27 @@
 import {
+  formatDateTimeVi,
+  formatVnd,
+  slugifyVi,
+} from '@/lib/admin-format';
+
+export { slugifyVi };
+
+import {
   BrandProductLineStatus,
   BrandType,
   CopyrightReadinessStatus,
+  HERO_AUTO_SLIDE_DEFAULT_MS,
+  HERO_AUTO_SLIDE_MAX_MS,
+  HERO_AUTO_SLIDE_MIN_MS,
+  HeroDisplayMode,
+  HeroSlotKind,
   HeroSlotStatus,
   HeroTargetScope,
+  normalizeHeroDisplayMode,
   type HeroFeaturedLineItem,
   type HeroStageMetricsSummary,
   type HeroStageSlotDto,
+  type HomeStageResponse,
   type ProductLineMerchandisingReadinessDto,
 } from '@atelier/contracts';
 
@@ -128,16 +143,6 @@ export const COPYRIGHT_STATUS_META: Readonly<
   },
 };
 
-export function slugifyVi(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/gi, 'd')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
 export function buildProductLineCode(
   brandSlug: string | null | undefined,
   lineNameVi: string,
@@ -205,20 +210,11 @@ export function buildSuggestedLineCtaLabel(
 }
 
 export function formatVnDateOnly(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso.slice(0, 10);
-  return new Intl.DateTimeFormat('vi-VN', {
-    timeZone: 'Asia/Ho_Chi_Minh',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  }).format(dt);
+  return formatDateTimeVi(iso, { variant: 'dateOnlyVn' });
 }
 
 export function formatVndCompact(amount: number | null | undefined): string {
-  if (typeof amount !== 'number' || !Number.isFinite(amount)) return '—';
-  return `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
+  return formatVnd(amount);
 }
 
 export function evaluateHeroPublishGuard({
@@ -432,5 +428,232 @@ export function formatHeroMetricsSummary(
     tryonLaunches,
     ctrPct,
     ctrLabel: `${ctrPct.toFixed(1)}%`,
+  };
+}
+
+export const HERO_DISPLAY_MODE_LABELS: Readonly<Record<HeroDisplayMode, string>> = {
+  [HeroDisplayMode.CAROUSEL_SLIDE]:
+    'Băng chuyền trượt đa chiến dịch (Tự trượt 5s)',
+  [HeroDisplayMode.EXCLUSIVE_TAKEOVER]: 'Độc chiếm sân khấu đơn',
+};
+
+export const SHOWCASE_CATEGORY_PILL_PRESETS = [
+  '⚡ Flash Sale',
+  'Bộ Sưu Tập Mới',
+  'Dòng Sản Phẩm Thương Hiệu',
+  'Ưu Đãi VIP',
+] as const;
+
+export function clampAutoSlideIntervalMs(raw: unknown): number {
+  const parsed = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return HERO_AUTO_SLIDE_DEFAULT_MS;
+  return Math.min(
+    HERO_AUTO_SLIDE_MAX_MS,
+    Math.max(HERO_AUTO_SLIDE_MIN_MS, Math.round(parsed)),
+  );
+}
+
+export function formatAutoSlideIntervalVi(ms: number | null | undefined): string {
+  const safe = clampAutoSlideIntervalMs(ms);
+  const sec = Number((safe / 1000).toFixed(1));
+  return `${sec}s (${safe.toLocaleString('vi-VN')}ms)`;
+}
+
+export interface AdminRotationPreviewSlide {
+  slideNumber: number;
+  slotId: string;
+  headlineVi: string;
+  campaignName: string | null;
+  categoryPillLabel: string;
+  posterImageUrl: string | null;
+  priority: number;
+  displayMode: HeroDisplayMode;
+  autoSlideIntervalMs: number;
+  endsAt: string | null;
+  isFallback: boolean;
+}
+
+export interface AdminCarouselRotationPreview {
+  slides: AdminRotationPreviewSlide[];
+  effectiveMode: HeroDisplayMode;
+  effectiveIntervalMs: number;
+  isAutoSliding: boolean;
+  includeFallbackActive: boolean;
+  overriddenCount: number;
+  takeoverWarningVi: string | null;
+  sequenceSummaryText: string;
+}
+
+function inferDefaultCategoryPill(slot: {
+  categoryPillLabel?: string | null;
+  targetScope?: HeroTargetScope | null;
+  slotKind?: HeroSlotKind | null;
+}): string {
+  const explicit = slot.categoryPillLabel?.trim();
+  if (explicit) return explicit;
+  if (slot.targetScope === HeroTargetScope.FLASH_SALE_CAMPAIGN) return '⚡ Flash Sale';
+  if (slot.targetScope === HeroTargetScope.SEASONAL_COLLECTION) return 'Bộ Sưu Tập Mới';
+  if (slot.slotKind === HeroSlotKind.DEFAULT_FALLBACK) return 'Dòng Sản Phẩm Thương Hiệu';
+  return 'Dòng Sản Phẩm Thương Hiệu';
+}
+
+function parseEndsAtSortMs(endsAt: string | null | undefined): number {
+  if (!endsAt) return Number.POSITIVE_INFINITY;
+  const ms = Date.parse(endsAt);
+  return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+}
+
+export function resolveAdminCarouselRotationPreview(params: {
+  stageSlots?: readonly HeroStageSlotDto[];
+  liveStage?: HomeStageResponse | null;
+  nowMs?: number;
+}): AdminCarouselRotationPreview {
+  const nowMs = params.nowMs ?? Date.now();
+  const stageSlots = params.stageSlots ?? [];
+  const liveStage = params.liveStage ?? null;
+
+  const isSlotLiveAtNow = (slot: HeroStageSlotDto): boolean => {
+    if (slot.status !== HeroSlotStatus.ACTIVE) return false;
+    if (slot.slotKind === HeroSlotKind.DEFAULT_FALLBACK) return true;
+    const startMs = slot.startsAt ? Date.parse(slot.startsAt) : Number.NEGATIVE_INFINITY;
+    const endMs = slot.endsAt ? Date.parse(slot.endsAt) : Number.POSITIVE_INFINITY;
+    if (Number.isFinite(startMs) && startMs > nowMs) return false;
+    if (Number.isFinite(endMs) && endMs <= nowMs) return false;
+    return true;
+  };
+
+  const orderedCampaigns = stageSlots
+    .filter(
+      (s) => s.slotKind === HeroSlotKind.CAMPAIGN_TAKEOVER && isSlotLiveAtNow(s),
+    )
+    .sort((a, b) => {
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      const endDiff = parseEndsAtSortMs(a.endsAt) - parseEndsAtSortMs(b.endsAt);
+      if (endDiff !== 0) return endDiff;
+      return a.id.localeCompare(b.id);
+    });
+
+  const fallbackSlot =
+    stageSlots
+      .filter(
+        (s) => s.slotKind === HeroSlotKind.DEFAULT_FALLBACK && isSlotLiveAtNow(s),
+      )
+      .sort((a, b) => b.priority - a.priority)[0] ??
+    liveStage?.fallbackSlot ??
+    null;
+
+  const toSlide = (
+    slot: HeroStageSlotDto,
+    slideNumber: number,
+  ): AdminRotationPreviewSlide => ({
+    slideNumber,
+    slotId: slot.id,
+    headlineVi: slot.headlineVi || slot.campaignName || `Slide #${slideNumber}`,
+    campaignName: slot.campaignName ?? null,
+    categoryPillLabel: inferDefaultCategoryPill(slot),
+    posterImageUrl: slot.posterImageUrl ?? null,
+    priority: slot.priority ?? 0,
+    displayMode: normalizeHeroDisplayMode(slot.displayMode),
+    autoSlideIntervalMs: clampAutoSlideIntervalMs(slot.autoSlideIntervalMs),
+    endsAt: slot.endsAt ?? null,
+    isFallback: slot.slotKind === HeroSlotKind.DEFAULT_FALLBACK,
+  });
+
+  if (orderedCampaigns.length > 0) {
+    const top = orderedCampaigns[0]!;
+    const topMode = normalizeHeroDisplayMode(top.displayMode);
+    if (topMode === HeroDisplayMode.EXCLUSIVE_TAKEOVER) {
+      const overriddenCount = Math.max(0, orderedCampaigns.length - 1);
+      const slide = toSlide(top, 1);
+      return {
+        slides: [slide],
+        effectiveMode: HeroDisplayMode.EXCLUSIVE_TAKEOVER,
+        effectiveIntervalMs: slide.autoSlideIntervalMs,
+        isAutoSliding: false,
+        includeFallbackActive: false,
+        overriddenCount,
+        takeoverWarningVi:
+          overriddenCount > 0
+            ? `Chế độ "Độc chiếm sân khấu đơn" của "${top.campaignName || top.headlineVi}" (P=${top.priority}) đang tạm ẩn ${overriddenCount} chiến dịch chạy song song khỏi băng chuyền trượt.`
+            : null,
+        sequenceSummaryText: 'Slide #1',
+      };
+    }
+
+    const carouselSlots = orderedCampaigns
+      .filter(
+        (s) => normalizeHeroDisplayMode(s.displayMode) === HeroDisplayMode.CAROUSEL_SLIDE,
+      )
+      .slice(0, 6);
+    const includeFallbackActive = Boolean(
+      carouselSlots.some((s) => s.includeFallbackInCarousel) ||
+        fallbackSlot?.includeFallbackInCarousel ||
+        liveStage?.includeFallbackInCarousel,
+    );
+    const merged =
+      includeFallbackActive && fallbackSlot && carouselSlots.length < 6
+        ? [...carouselSlots, fallbackSlot]
+        : carouselSlots;
+    const slides = merged.map((s, idx) => toSlide(s, idx + 1));
+    const effectiveIntervalMs = clampAutoSlideIntervalMs(
+      slides[0]?.autoSlideIntervalMs ?? liveStage?.autoSlideIntervalMs,
+    );
+    return {
+      slides,
+      effectiveMode: HeroDisplayMode.CAROUSEL_SLIDE,
+      effectiveIntervalMs,
+      isAutoSliding: slides.length >= 2,
+      includeFallbackActive,
+      overriddenCount: 0,
+      takeoverWarningVi: null,
+      sequenceSummaryText: slides.map((s) => `Slide #${s.slideNumber}`).join(' → '),
+    };
+  }
+
+  if (liveStage?.activeSlides && liveStage.activeSlides.length > 0) {
+    const slides: AdminRotationPreviewSlide[] = liveStage.activeSlides
+      .slice(0, 6)
+      .map((s, idx) => ({
+        slideNumber: idx + 1,
+        slotId: s.slotId,
+        headlineVi: s.headlineVi || s.campaignName || `Slide #${idx + 1}`,
+        campaignName: s.campaignName ?? null,
+        categoryPillLabel: s.categoryPillLabel?.trim() || 'Dòng Sản Phẩm Thương Hiệu',
+        posterImageUrl: s.posterImageUrl ?? null,
+        priority: s.priority ?? 0,
+        displayMode: normalizeHeroDisplayMode(s.displayMode),
+        autoSlideIntervalMs: clampAutoSlideIntervalMs(s.autoSlideIntervalMs),
+        endsAt: s.endsAt ?? null,
+        isFallback: s.slotKind === HeroSlotKind.DEFAULT_FALLBACK,
+      }));
+    const topMode = slides[0]?.displayMode ?? HeroDisplayMode.CAROUSEL_SLIDE;
+    return {
+      slides,
+      effectiveMode: topMode,
+      effectiveIntervalMs: clampAutoSlideIntervalMs(
+        liveStage.autoSlideIntervalMs ?? slides[0]?.autoSlideIntervalMs,
+      ),
+      isAutoSliding: topMode === HeroDisplayMode.CAROUSEL_SLIDE && slides.length >= 2,
+      includeFallbackActive: Boolean(liveStage.includeFallbackInCarousel),
+      overriddenCount: 0,
+      takeoverWarningVi: null,
+      sequenceSummaryText: slides.map((s) => `Slide #${s.slideNumber}`).join(' → '),
+    };
+  }
+
+  const singleSlot = fallbackSlot ?? liveStage?.activeSlot ?? null;
+  const fallbackSlides = singleSlot ? [toSlide(singleSlot, 1)] : [];
+  return {
+    slides: fallbackSlides,
+    effectiveMode:
+      fallbackSlides[0]?.displayMode ?? HeroDisplayMode.CAROUSEL_SLIDE,
+    effectiveIntervalMs: clampAutoSlideIntervalMs(
+      fallbackSlides[0]?.autoSlideIntervalMs ?? liveStage?.autoSlideIntervalMs,
+    ),
+    isAutoSliding: false,
+    includeFallbackActive: false,
+    overriddenCount: 0,
+    takeoverWarningVi: null,
+    sequenceSummaryText: fallbackSlides.length > 0 ? 'Slide #1' : 'Chưa có slide',
   };
 }

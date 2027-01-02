@@ -9,7 +9,6 @@ import {
   ReceiptType,
   Role,
   SupplierInvoiceDocType,
-  hasPermission,
   numberToVietnameseDongWords,
   type EInvoiceDTO,
   type EInvoiceSeriesDTO,
@@ -23,9 +22,11 @@ import {
   buildQueryString,
   extractList,
   extractPaginatedList,
+  hasAdminPermission,
   triggerBlobDownload,
   type PaginationMeta,
 } from '@/lib/api-client';
+import { AdminModalShell } from '../../AdminModalShell';
 import { PaginationBar } from '../../PaginationBar';
 import { emitPortalToast } from '../../PortalToastBanner';
 import {
@@ -45,32 +46,37 @@ import {
   buildPublicReceiptVerifyUrl,
   formatDateTimeVi,
   formatInvoiceDisplayNo,
+  formatPaymentMethodVi,
   type FinanceNotifyPayload,
 } from './einvoice-utils';
 
 export interface EInvoiceFinancePanelProps {
   roles: readonly Role[];
   darkMode?: boolean;
+  standaloneHeaderTitle?: string;
   onNotify?: (payload: FinanceNotifyPayload) => void;
   onRefreshOverview?: () => void;
 }
 
+type EInvoiceDocTab = 'RECEIPTS' | 'EINVOICES';
+
 export function EInvoiceFinancePanel({
   roles,
   darkMode = false,
+  standaloneHeaderTitle,
   onNotify,
   onRefreshOverview,
 }: EInvoiceFinancePanelProps) {
   const canReadEInvoice = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasPermission(roles, Permission.EINVOICE_READ),
+      hasAdminPermission(roles, Permission.EINVOICE_READ),
     [roles],
   );
   const canManageEInvoice = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasPermission(roles, Permission.EINVOICE_MANAGE),
+      hasAdminPermission(roles, Permission.EINVOICE_MANAGE),
     [roles],
   );
 
@@ -81,6 +87,10 @@ export function EInvoiceFinancePanel({
     },
     [onNotify],
   );
+
+  // Active single-table view + Series config drawer state
+  const [activeDocTab, setActiveDocTab] = useState<EInvoiceDocTab>('RECEIPTS');
+  const [showSeriesDrawer, setShowSeriesDrawer] = useState(false);
 
   // Series state
   const [seriesList, setSeriesList] = useState<EInvoiceSeriesDTO[]>([]);
@@ -153,7 +163,7 @@ export function EInvoiceFinancePanel({
     } else {
       setSeriesError(
         res.error?.message ||
-          'Chưa thể tải cấu hình dải ký hiệu HĐĐT từ payment-promo (:4007).',
+          'Chưa thể tải cấu hình dải ký hiệu hóa đơn điện tử.',
       );
     }
     setSeriesLoading(false);
@@ -199,7 +209,7 @@ export function EInvoiceFinancePanel({
     } else {
       setReceiptsError(
         res.error?.message ||
-          'Chưa thể tải danh sách Biên lai Mua hàng từ payment-promo (:4007).',
+          'Chưa thể tải danh sách Biên lai Mua hàng.',
       );
     }
     setReceiptsLoading(false);
@@ -255,7 +265,7 @@ export function EInvoiceFinancePanel({
     } else {
       setEinvoicesError(
         res.error?.message ||
-          'Chưa thể tải danh sách Hóa đơn Điện tử từ payment-promo (:4007).',
+          'Chưa thể tải danh sách Hóa đơn Điện tử.',
       );
     }
     setEinvoicesLoading(false);
@@ -263,6 +273,49 @@ export function EInvoiceFinancePanel({
     canReadEInvoice,
     invPage,
     invLimit,
+    invStatusFilter,
+    invKindFilter,
+    invOrderSearch,
+    invMstSearch,
+    invDateFrom,
+    invDateTo,
+  ]);
+
+  const [fullPeriodOutputVatVnd, setFullPeriodOutputVatVnd] = useState<
+    number | null
+  >(null);
+
+  const loadFullPeriodOutputVat = useCallback(async () => {
+    if (!canReadEInvoice) return;
+    const qs = buildQueryString({
+      page: 1,
+      limit: 500,
+      status: invStatusFilter !== 'ALL' ? invStatusFilter : undefined,
+      invoiceKind: invKindFilter !== 'ALL' ? invKindFilter : undefined,
+      orderCode: invOrderSearch.trim() || undefined,
+      buyerTaxCode: invMstSearch.trim() || undefined,
+      dateFrom: invDateFrom || undefined,
+      dateTo: invDateTo || undefined,
+    });
+    const res = await adminFetch<unknown>(`/api/v1/admin/einvoices${qs}`);
+    if (!res.ok) return;
+    const parsed = extractPaginatedList<EInvoiceDTO>(
+      res.data,
+      ['items', 'einvoices', 'invoices', 'list'],
+      500,
+    );
+    if (parsed.items.length >= parsed.pagination.total) {
+      setFullPeriodOutputVatVnd(
+        parsed.items.reduce(
+          (acc, e) => acc + (Number(e.vatAmountVnd ?? 0) || 0),
+          0,
+        ),
+      );
+    } else {
+      setFullPeriodOutputVatVnd(null);
+    }
+  }, [
+    canReadEInvoice,
     invStatusFilter,
     invKindFilter,
     invOrderSearch,
@@ -306,6 +359,10 @@ export function EInvoiceFinancePanel({
   useEffect(() => {
     void loadEInvoices();
   }, [loadEInvoices]);
+
+  useEffect(() => {
+    void loadFullPeriodOutputVat();
+  }, [loadFullPeriodOutputVat]);
 
   const handleDownloadReceiptPdf = async (receipt: PaymentReceiptDTO) => {
     setBusyKey(`receipt-pdf-${receipt.id}`);
@@ -559,9 +616,13 @@ export function EInvoiceFinancePanel({
   );
 
   const inputVatStats = useMemo(() => {
-    const vatInvoices = supplierInputInvoices.filter(
-      (i) => i.docType !== SupplierInvoiceDocType.INTERNAL_STATEMENT,
-    );
+    const vatInvoices = supplierInputInvoices.filter((i) => {
+      if (i.docType === SupplierInvoiceDocType.INTERNAL_STATEMENT) return false;
+      const dt = (i.invoiceDate || i.createdAt || '').slice(0, 10);
+      if (invDateFrom && dt && dt < invDateFrom) return false;
+      if (invDateTo && dt && dt > invDateTo) return false;
+      return true;
+    });
     const deductibleVatVnd = vatInvoices.reduce(
       (acc, i) => acc + (Number(i.vatAmountVnd ?? 0) || 0),
       0,
@@ -570,12 +631,26 @@ export function EInvoiceFinancePanel({
       (acc, e) => acc + (Number(e.vatAmountVnd ?? 0) || 0),
       0,
     );
+    const outputVatFullVnd =
+      einvoices.length >= einvoicePagination.total
+        ? outputVatOnPageVnd
+        : fullPeriodOutputVatVnd;
     return {
       vatInvoiceCount: vatInvoices.length,
       deductibleVatVnd,
-      netVatPreviewVnd: outputVatOnPageVnd - deductibleVatVnd,
+      outputVatOnPageVnd,
+      outputVatFullVnd,
+      netVatPreviewVnd:
+        outputVatFullVnd !== null ? outputVatFullVnd - deductibleVatVnd : null,
     };
-  }, [supplierInputInvoices, einvoices]);
+  }, [
+    supplierInputInvoices,
+    einvoices,
+    einvoicePagination.total,
+    fullPeriodOutputVatVnd,
+    invDateFrom,
+    invDateTo,
+  ]);
 
   const signedCount = useMemo(
     () =>
@@ -587,190 +662,213 @@ export function EInvoiceFinancePanel({
     [einvoices],
   );
 
-  // Theme tokens matching PaymentLedgerTab Luxury Atelier palette
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
-  const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+  // Modern Retail Ops semantic theme tokens
+  const cardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = darkMode ? 'text-zinc-300' : 'text-zinc-600';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls =
+    'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls =
+    'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+  const rowHoverCls = 'hover:bg-[var(--adm-surface-subtle)]/75';
 
   if (!canReadEInvoice) {
     return (
-      <section className={`rounded-3xl border p-6 text-xs ${cardCls}`}>
-        <p className={`ledger-eyebrow ${goldTextCls}`}>RBAC · Zero-Trust Tax Guard</p>
+      <section className={`rounded-xl border p-6 text-xs ${cardCls}`}>
+        <p className={`ledger-eyebrow ${goldTextCls}`}>Phân quyền chứng từ thuế</p>
         <h3 className="font-editorial mt-1 text-2xl">
           Không có quyền truy cập Biên lai &amp; Hóa đơn Điện tử
         </h3>
         <p className={`mt-1 ${mutedCls}`}>
-          Tài khoản cần quyền <code>einvoice.read</code> hoặc{' '}
-          <code>einvoice.manage</code> để xem và tải chứng từ thuế.
+          Tài khoản cần được cấp quyền xem hoặc quản lý hóa đơn điện tử để truy cập và tải chứng từ thuế.
         </p>
       </section>
     );
   }
 
   return (
-    <div data-testid="einvoice-finance-panel" className="space-y-6">
-      {/* Top Tax Summary & RBAC Mode Banner */}
-      <section className={`rounded-3xl border p-6 ${cardCls}`}>
+    <div data-testid="einvoice-finance-panel" className="space-y-4">
+      {/* Top Tax Summary, 2-Pill Single-Table Switcher & Series Drawer Trigger */}
+      <section className={`rounded-xl border p-5 ${cardCls}`}>
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <p className={`ledger-eyebrow ${goldTextCls}`}>
-                NĐ 123/2020/NĐ-CP · Thông tư 78/2021/TT-BTC · Biên lai QR HMAC
+                NĐ 123/2020/NĐ-CP · Thông tư 78/2021/TT-BTC · Biên lai mã QR xác thực
               </p>
               <span
                 data-testid="einvoice-rbac-mode-badge"
-                className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
                   canManageEInvoice
                     ? darkMode
                       ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-                      : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]'
+                      : 'border-[#15803D]/35 bg-[#ECFDF5] text-[#15803D]'
                     : darkMode
                       ? 'border-amber-500/45 bg-amber-950/50 text-amber-300'
-                      : 'border-[#D9822B]/40 bg-[#FFF6E5] text-[#9A5B13]'
+                      : 'border-[#B45309]/35 bg-[#FFFBEB] text-[#B45309]'
                 }`}
               >
                 {canManageEInvoice
-                  ? 'einvoice.manage · Toàn quyền quản trị HĐĐT'
-                  : 'einvoice.read · Chỉ đọc, tải PDF/XML, gửi email & Audit'}
+                  ? 'Toàn quyền phát hành & điều chỉnh hóa đơn'
+                  : 'Chế độ tra cứu, tải PDF/XML & gửi lại email'}
               </span>
             </div>
             <h3 className="font-editorial mt-1 text-2xl font-normal tracking-tight">
-              Trung tâm Biên lai Mua hàng &amp; Hóa đơn Điện tử GTGT
+              {standaloneHeaderTitle ||
+                'Trung tâm Biên lai Mua hàng & Hóa đơn Điện tử GTGT'}
             </h3>
             <p className={`mt-0.5 text-xs ${mutedCls}`}>
-              Quản trị dải ký hiệu liên tục chống nhảy số, biên lai điện tử kèm mã QR
-              xác thực HMAC-SHA256 và hóa đơn GTGT chuẩn XML Thông tư 78 bất biến.
+              Quản lý biên lai mua hàng điện tử kèm mã QR tra cứu và hóa đơn thuế GTGT chuẩn Thông tư 78.
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void refreshAll()}
-            className={`rounded-full border px-4 py-2 text-xs font-medium ${
-              darkMode
-                ? 'border-[#B08A4A]/45 bg-[#231912] text-[#EBCF8F]'
-                : 'border-[#B08A4A]/45 bg-[#FBF7EF] text-[#1C1410] hover:bg-[#F4EBDA]'
-            }`}
-          >
-            Làm mới chứng từ thuế
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="einvoice-open-series-drawer-btn"
+              onClick={() => setShowSeriesDrawer(true)}
+              className="rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-4 py-2 text-xs font-semibold text-[var(--adm-text)] hover:opacity-85"
+            >
+              Cấu hình ký hiệu hóa đơn ({seriesList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => void refreshAll()}
+              className="rounded-full bg-[var(--adm-text)] px-4 py-2 text-xs font-semibold text-[var(--adm-surface)] hover:opacity-90"
+            >
+              Làm mới chứng từ
+            </button>
+          </div>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
+          <div className={`telemetry-spotlight-card rounded-2xl border p-3.5 ${subCardCls}`}>
             <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
               Dải ký hiệu đang hoạt động
             </p>
-            <p className="adm-tabular mt-1.5 font-mono text-xl font-semibold">
+            <p className="adm-tabular mt-1 font-mono text-xl font-semibold">
               {activeSeries ? activeSeries.symbol : '—'}
             </p>
-            <p className={`mt-1 font-mono text-[11px] ${secondaryCls}`}>
+            <p className={`mt-0.5 font-mono text-[11px] ${secondaryCls}`}>
               {activeSeries
                 ? `Số hiện tại: ${String(activeSeries.currentSeq).padStart(8, '0')} · VAT ${activeSeries.defaultVatRatePct}%`
-                : 'Chưa có dải ký hiệu active'}
+                : 'Chưa bật dải ký hiệu hoạt động'}
             </p>
           </div>
 
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
+          <div className={`telemetry-spotlight-card rounded-2xl border p-3.5 ${subCardCls}`}>
             <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
               Tổng Biên lai (BL)
             </p>
-            <p className="adm-tabular mt-1.5 font-mono text-2xl font-semibold">
+            <p className="adm-tabular mt-1 font-mono text-2xl font-semibold">
               <AnimatedTelemetryNumber value={receiptPagination.total} />
             </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
+            <p className={`mt-0.5 text-[11px] ${secondaryCls}`}>
               Thanh toán · Thu hộ COD · Hoàn tiền
             </p>
           </div>
 
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
+          <div className={`telemetry-spotlight-card rounded-2xl border p-3.5 ${subCardCls}`}>
             <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
               Tổng Hóa đơn Điện tử
             </p>
-            <p className={`adm-tabular mt-1.5 font-mono text-2xl font-semibold ${goldTextCls}`}>
+            <p className={`adm-tabular mt-1 font-mono text-2xl font-semibold ${goldTextCls}`}>
               <AnimatedTelemetryNumber value={einvoicePagination.total} />
             </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Gốc · Điều chỉnh tăng/giảm · Thay thế
+            <p className={`mt-0.5 text-[11px] ${secondaryCls}`}>
+              Hóa đơn gốc · Điều chỉnh · Thay thế
             </p>
           </div>
 
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
+          <div className={`telemetry-spotlight-card rounded-2xl border p-3.5 ${subCardCls}`}>
             <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Đã cấp mã CQT (trên trang)
+              Đã cấp mã Cơ quan Thuế
             </p>
             <p
-              className={`adm-tabular mt-1.5 font-mono text-2xl font-semibold ${
-                darkMode ? 'text-emerald-300' : 'text-[#1E4B32]'
+              className={`adm-tabular mt-1 font-mono text-2xl font-semibold ${
+                darkMode ? 'text-emerald-300' : 'text-[#15803D]'
               }`}
             >
               <AnimatedTelemetryNumber value={signedCount} />
             </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Khóa bất biến PostgreSQL Trigger + SHA-256
+            <p className={`mt-0.5 text-[11px] ${secondaryCls}`}>
+              Đã khóa bảo mật chứng từ
             </p>
           </div>
         </div>
+
+        {/* Clean 2-Pill View Switcher: strictly 1 table visible at a time */}
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--adm-border)] pt-3.5">
+          <button
+            type="button"
+            data-testid="einvoice-doc-pill-receipts"
+            onClick={() => setActiveDocTab('RECEIPTS')}
+            className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+              activeDocTab === 'RECEIPTS'
+                ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] hover:text-[var(--adm-text)]'
+            }`}
+          >
+            1. Biên lai mua hàng ({receiptPagination.total})
+          </button>
+          <button
+            type="button"
+            data-testid="einvoice-doc-pill-einvoices"
+            onClick={() => setActiveDocTab('EINVOICES')}
+            className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+              activeDocTab === 'EINVOICES'
+                ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] hover:text-[var(--adm-text)]'
+            }`}
+          >
+            2. Hóa đơn thuế GTGT ({einvoicePagination.total})
+          </button>
+        </div>
       </section>
 
-      {/* SECTION 1: Dải ký hiệu & Nhà cung cấp HĐĐT */}
-      <section
-        data-testid="einvoice-series-section"
-        className={`rounded-3xl border p-6 ${cardCls}`}
-      >
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              E-Invoice Series &amp; Providers · einvoice_series
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Dải ký hiệu &amp; Nhà cung cấp HĐĐT ({seriesList.length})
-            </h3>
-          </div>
-
-          {canManageEInvoice ? (
+      {/* SLIDE-OVER DRAWER: Cấu hình ký hiệu hóa đơn */}
+      <AdminModalShell
+        open={showSeriesDrawer}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Cấu hình ký hiệu hóa đơn điện tử"
+        testId="einvoice-series-section"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        title={`Dải ký hiệu & Nhà cung cấp HĐĐT (${seriesList.length})`}
+        headerActions={
+          canManageEInvoice ? (
             <button
               type="button"
               data-testid="einvoice-create-series-btn"
               onClick={() => setShowCreateSeriesModal(true)}
-              className={`rounded-full px-4 py-2 text-xs font-semibold uppercase tracking-[0.14em] ${
-                darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-              }`}
+              className="rounded-full bg-[var(--adm-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--adm-surface)] hover:opacity-90"
             >
               + Tạo dải số mới
             </button>
-          ) : null}
-        </div>
-
+          ) : undefined
+        }
+        onClose={() => setShowSeriesDrawer(false)}
+        cancelLabel="Đóng"
+      >
         {seriesError ? (
-          <p className="mt-4 rounded-2xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-4 py-3 text-xs text-[#8B2E2E] dark:bg-rose-950/40 dark:text-rose-200">
+          <p className="rounded-2xl border border-[#C81E1E]/35 bg-[#FEF2F2] px-4 py-3 text-xs text-[#C81E1E] dark:bg-rose-950/40 dark:text-rose-200">
             {seriesError}
           </p>
         ) : seriesLoading ? (
-          <p className={`mt-4 text-xs ${mutedCls}`}>
+          <p className={`text-xs ${mutedCls}`}>
             Đang tải cấu hình dải ký hiệu hóa đơn điện tử...
           </p>
         ) : seriesList.length === 0 ? (
-          <p className={`mt-4 rounded-2xl border p-6 text-center text-xs ${subCardCls} ${mutedCls}`}>
-            Chưa có dải ký hiệu HĐĐT nào được cấu hình.
+          <p className={`rounded-2xl border p-6 text-center text-xs ${subCardCls} ${mutedCls}`}>
+            Chưa có dải ký hiệu hóa đơn điện tử nào được cấu hình.
           </p>
         ) : (
-          <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="space-y-3">
             {seriesList.map((series) => (
               <article
                 key={series.id}
@@ -782,39 +880,39 @@ export function EInvoiceFinancePanel({
                       <span className="font-mono text-base font-bold">
                         {series.symbol}
                       </span>
-                      <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] text-[#EBCF8F]">
+                      <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[10px] text-[var(--adm-surface)]">
                         Mẫu {series.formCode}
                       </span>
                     </div>
-                    <p className={`mt-0.5 font-mono text-[10.5px] ${goldTextCls}`}>
-                      {EINVOICE_PROVIDER_LABEL[series.provider] || series.provider}
+                    <p className={`mt-0.5 text-[11px] ${goldTextCls}`}>
+                      {EINVOICE_PROVIDER_LABEL[series.provider] || 'Tổ chức hóa đơn điện tử'}
                     </p>
                   </div>
                   <span
-                    className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
                       series.isActive
                         ? darkMode
                           ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-                          : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]'
-                        : 'border-[#B08A4A]/35 opacity-75'
+                          : 'border-[#15803D]/35 bg-[#ECFDF5] text-[#15803D]'
+                        : 'border-[var(--adm-border-strong)] opacity-75'
                     }`}
                   >
                     {series.isActive ? 'Đang dùng' : 'Tạm ngưng'}
                   </span>
                 </div>
 
-                <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl border border-[#B08A4A]/20 bg-white/75 p-2.5 font-mono text-[11px] dark:bg-[#140E0A]">
+                <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-2.5 font-mono text-[11px]">
                   <div>
-                    <span className={`block text-[9.5px] uppercase ${mutedCls}`}>
-                      Số hiện tại (currentSeq)
+                    <span className={`block font-sans text-[10px] ${mutedCls}`}>
+                      Số hóa đơn hiện tại
                     </span>
                     <strong className="adm-tabular">
                       {String(series.currentSeq).padStart(8, '0')}
                     </strong>
                   </div>
                   <div>
-                    <span className={`block text-[9.5px] uppercase ${mutedCls}`}>
-                      Thuế suất VAT
+                    <span className={`block font-sans text-[10px] ${mutedCls}`}>
+                      Thuế suất VAT mặc định
                     </span>
                     <strong className={goldTextCls}>
                       {series.defaultVatRatePct}%
@@ -825,9 +923,9 @@ export function EInvoiceFinancePanel({
                 <div className={`mt-2.5 space-y-0.5 text-[11px] ${secondaryCls}`}>
                   <p className="font-medium">{series.sellerLegalName}</p>
                   <p className="font-mono text-[10.5px]">
-                    MST: <strong>{series.sellerTaxCode}</strong>
+                    Mã số thuế: <strong>{series.sellerTaxCode}</strong>
                     {series.taxAuthorityRegNo
-                      ? ` · ĐK CQT: ${series.taxAuthorityRegNo}`
+                      ? ` · Mã đăng ký thuế: ${series.taxAuthorityRegNo}`
                       : ''}
                   </p>
                   <p className={`line-clamp-1 text-[10.5px] ${mutedCls}`}>
@@ -838,17 +936,18 @@ export function EInvoiceFinancePanel({
             ))}
           </div>
         )}
-      </section>
+      </AdminModalShell>
 
-      {/* SECTION 2: Bảng Biên lai Mua hàng (BL-2026-...) */}
+      {/* VIEW 1: Bảng Biên lai Mua hàng (BL-2026-...) */}
+      {activeDocTab === 'RECEIPTS' ? (
       <section
         data-testid="admin-receipts-section"
-        className={`overflow-hidden rounded-3xl border ${cardCls}`}
+        className={`overflow-hidden rounded-xl border ${cardCls}`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--adm-border)] px-6 py-4">
           <div>
             <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Purchase Receipts · payment_receipts (ISO/IEC 18004 QR + HMAC-SHA256)
+              Biên lai bán lẻ kèm mã QR xác thực chống giả mạo
             </p>
             <h3 className="font-editorial mt-0.5 text-2xl">
               Bảng Biên lai Mua hàng ({receiptPagination.total})
@@ -866,12 +965,12 @@ export function EInvoiceFinancePanel({
               className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
             >
               <option value="ALL">Mọi loại biên lai</option>
-              <option value={ReceiptType.PAYMENT}>Thanh toán (PAYMENT)</option>
+              <option value={ReceiptType.PAYMENT}>Biên lai thanh toán</option>
               <option value={ReceiptType.COD_COLLECTED}>
-                Thu hộ COD (COD_COLLECTED)
+                Biên lai thu hộ COD
               </option>
               <option value={ReceiptType.REFUND_VOUCHER}>
-                Hoàn tiền (REFUND_VOUCHER)
+                Chứng từ hoàn tiền
               </option>
             </select>
 
@@ -910,7 +1009,7 @@ export function EInvoiceFinancePanel({
         </div>
 
         {receiptsError ? (
-          <div className="p-6 text-xs text-[#8B2E2E] dark:text-rose-300">
+          <div className="p-6 text-xs text-[#C81E1E] dark:text-rose-300">
             {receiptsError}
           </div>
         ) : receiptsLoading ? (
@@ -922,7 +1021,7 @@ export function EInvoiceFinancePanel({
             Chưa có biên lai nào khớp bộ lọc hiện tại.
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left text-xs">
               <thead
                 className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}
@@ -937,7 +1036,7 @@ export function EInvoiceFinancePanel({
                   <th className="px-5 py-3 text-right">Chứng từ &amp; Xác thực QR</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {receipts.map((receipt) => {
                   const typeMeta =
                     RECEIPT_TYPE_META[receipt.receiptType] ??
@@ -974,9 +1073,9 @@ export function EInvoiceFinancePanel({
                         </span>
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
-                        <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#EBCF8F]">
-                          {receipt.paymentMethod}
+                      <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                        <span className="inline-block whitespace-nowrap rounded-md bg-[var(--adm-text)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--adm-surface)]">
+                          {formatPaymentMethodVi(receipt.paymentMethod)}
                         </span>
                       </td>
 
@@ -1001,8 +1100,8 @@ export function EInvoiceFinancePanel({
                             onClick={() => void handleDownloadReceiptPdf(receipt)}
                             className={`rounded-full border px-3 py-1 font-mono text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
                               darkMode
-                                ? 'border-[#EBCF8F]/45 text-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]'
-                                : 'border-[#1C1410] bg-white text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]'
+                                ? 'border-[var(--adm-border-strong)] text-[var(--adm-text)] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]'
+                                : 'border-[var(--adm-text)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]'
                             }`}
                           >
                             {busyKey === `receipt-pdf-${receipt.id}`
@@ -1017,10 +1116,10 @@ export function EInvoiceFinancePanel({
                             className={`rounded-full border px-3 py-1 text-[10.5px] font-medium transition-colors ${
                               darkMode
                                 ? 'border-emerald-500/45 bg-emerald-950/45 text-emerald-300 hover:bg-emerald-900/60'
-                                : 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32] hover:bg-[#D7F1E2]'
+                                : 'border-[#15803D]/35 bg-[#ECFDF5] text-[#15803D] hover:bg-[#D1FAE5]'
                             }`}
                           >
-                            Xác thực QR ↗
+                            Xác thực mã QR
                           </a>
                         </div>
                       </td>
@@ -1046,40 +1145,42 @@ export function EInvoiceFinancePanel({
           itemLabel="biên lai"
         />
       </section>
+      ) : null}
 
-      {/* SECTION 3: Bảng Hóa đơn Điện tử (1C26TTR-...) */}
+      {/* VIEW 2: Bảng Hóa đơn Điện tử GTGT */}
+      {activeDocTab === 'EINVOICES' ? (
       <section
         data-testid="admin-einvoices-section"
-        className={`overflow-hidden rounded-3xl border ${cardCls}`}
+        className={`overflow-hidden rounded-xl border ${cardCls}`}
       >
-        <div className="space-y-3 border-b border-[#B08A4A]/20 px-6 py-4">
+        <div className="space-y-3 border-b border-[var(--adm-border)] px-6 py-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Electronic Tax Invoices · einvoices (NĐ 123 / TT 78)
+                Hóa đơn thuế GTGT chuẩn Nghị định 123 &amp; Thông tư 78
               </p>
               <h3 className="font-editorial mt-0.5 text-2xl">
-                Bảng Hóa đơn Điện tử ({einvoicePagination.total})
+                Bảng Hóa đơn Thuế GTGT ({einvoicePagination.total})
               </h3>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               {/* Export Tax Package (XML/JSON) — available to einvoice.read */}
-              <div className="inline-flex items-center overflow-hidden rounded-full border border-[#B08A4A]/45">
+              <div className="inline-flex items-center overflow-hidden rounded-full border border-[var(--adm-border-strong)]">
                 <select
                   aria-label="Định dạng gói kê khai thuế"
                   value={exportFormat}
                   onChange={(e) =>
                     setExportFormat(e.target.value as 'json' | 'xml')
                   }
-                  className={`border-r border-[#B08A4A]/30 bg-transparent px-3 py-1.5 font-mono text-[11px] outline-none ${
-                    darkMode ? 'text-[#EBCF8F]' : 'text-[#1C1410]'
+                  className={`border-r border-[var(--adm-border)] bg-transparent px-3 py-1.5 font-mono text-[11px] outline-none ${
+                    'text-[var(--adm-text)]'
                   }`}
                 >
-                  <option value="json" className="text-[#1C1410]">
+                  <option value="json" className="text-[var(--adm-text)]">
                     JSON
                   </option>
-                  <option value="xml" className="text-[#1C1410]">
+                  <option value="xml" className="text-[var(--adm-text)]">
                     XML
                   </option>
                 </select>
@@ -1089,9 +1190,7 @@ export function EInvoiceFinancePanel({
                   disabled={busyKey === `export-${exportFormat}`}
                   onClick={() => void handleExportTaxPackage(exportFormat)}
                   className={`px-3.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
-                    darkMode
-                      ? 'bg-[#231912] text-[#EBCF8F] hover:bg-[#32241A]'
-                      : 'bg-[#FBF7EF] text-[#1C1410] hover:bg-[#F4EBDA]'
+                    'bg-[var(--adm-surface-subtle)] text-[var(--adm-text)] hover:opacity-80'
                   }`}
                 >
                   {busyKey === `export-${exportFormat}`
@@ -1108,7 +1207,7 @@ export function EInvoiceFinancePanel({
                 className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
                   darkMode
                     ? 'border-emerald-500/45 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-900/60'
-                    : 'border-[#2E6B47]/45 bg-[#EBF9F1] text-[#1E4B32] hover:bg-[#DCF3E6]'
+                    : 'border-[#15803D]/35 bg-[#ECFDF5] text-[#15803D] hover:bg-[#D1FAE5]'
                 }`}
               >
                 {busyKey === 'export-combined-vat'
@@ -1122,9 +1221,7 @@ export function EInvoiceFinancePanel({
                   data-testid="einvoice-issue-by-order-btn"
                   onClick={() => setShowIssueByOrderModal(true)}
                   className={`rounded-full px-4 py-2 text-xs font-semibold uppercase tracking-[0.14em] ${
-                    darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
+                    'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                   }`}
                 >
                   + Phát hành HĐĐT mới
@@ -1144,10 +1241,10 @@ export function EInvoiceFinancePanel({
               }}
               className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
             >
-              <option value="ALL">Mọi trạng thái HĐĐT</option>
+              <option value="ALL">Mọi trạng thái hóa đơn</option>
               {Object.values(EInvoiceStatus).map((st) => (
                 <option key={st} value={st}>
-                  {st} · {EINVOICE_STATUS_META[st].label}
+                  {EINVOICE_STATUS_META[st].label}
                 </option>
               ))}
             </select>
@@ -1162,15 +1259,15 @@ export function EInvoiceFinancePanel({
               className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
             >
               <option value="ALL">Mọi loại hóa đơn</option>
-              <option value={EInvoiceKind.ORIGINAL}>ORIGINAL · HĐ Gốc</option>
+              <option value={EInvoiceKind.ORIGINAL}>Hóa đơn gốc</option>
               <option value={EInvoiceKind.ADJUSTMENT_DECREASE}>
-                ADJUSTMENT_DECREASE · Điều chỉnh giảm
+                Điều chỉnh giảm
               </option>
               <option value={EInvoiceKind.ADJUSTMENT_INCREASE}>
-                ADJUSTMENT_INCREASE · Điều chỉnh tăng
+                Điều chỉnh tăng
               </option>
               <option value={EInvoiceKind.REPLACEMENT}>
-                REPLACEMENT · Thay thế
+                Hóa đơn thay thế
               </option>
             </select>
 
@@ -1217,10 +1314,48 @@ export function EInvoiceFinancePanel({
               className={`w-44 rounded-full border px-3.5 py-1.5 font-mono text-xs outline-none ${inputCls}`}
             />
           </div>
+
+          <div
+            data-testid="einvoice-vat-scope-summary"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-2.5 font-mono text-[11px] tabular-nums ${subCardCls}`}
+          >
+            <span>
+              {inputVatStats.outputVatFullVnd !== null ? (
+                <>
+                  VAT Đầu ra (toàn kỳ {einvoicePagination.total} HĐ):{' '}
+                  <strong>{FORMAT_VND(inputVatStats.outputVatFullVnd)}</strong>
+                </>
+              ) : (
+                <>
+                  VAT Đầu ra (trang hiện tại {einvoices.length}/
+                  {einvoicePagination.total} HĐ):{' '}
+                  <strong>{FORMAT_VND(inputVatStats.outputVatOnPageVnd)}</strong>
+                </>
+              )}
+            </span>
+            <span>
+              VAT Đầu vào khấu trừ ({inputVatStats.vatInvoiceCount} HĐ xưởng cùng kỳ):{' '}
+              <strong className="text-[#15803D] dark:text-emerald-300">
+                {FORMAT_VND(inputVatStats.deductibleVatVnd)}
+              </strong>
+            </span>
+            <span>
+              {inputVatStats.netVatPreviewVnd !== null ? (
+                <>
+                  VAT GTGT tạm tính phải nộp (toàn kỳ):{' '}
+                  <strong>{FORMAT_VND(inputVatStats.netVatPreviewVnd)}</strong>
+                </>
+              ) : (
+                <span className={mutedCls}>
+                  Xuất &ldquo;Bảng kê Đầu ra + Đầu vào&rdquo; để đối trừ VAT ròng toàn kỳ
+                </span>
+              )}
+            </span>
+          </div>
         </div>
 
         {einvoicesError ? (
-          <div className="p-6 text-xs text-[#8B2E2E] dark:text-rose-300">
+          <div className="p-6 text-xs text-[#C81E1E] dark:text-rose-300">
             {einvoicesError}
           </div>
         ) : einvoicesLoading ? (
@@ -1232,7 +1367,7 @@ export function EInvoiceFinancePanel({
             Chưa có hóa đơn điện tử nào khớp bộ lọc hiện tại.
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left text-xs">
               <thead
                 className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}
@@ -1245,7 +1380,7 @@ export function EInvoiceFinancePanel({
                   <th className="px-5 py-3 text-right">Thao tác</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {einvoices.map((inv) => {
                   const statusMeta =
                     EINVOICE_STATUS_META[inv.status] ??
@@ -1289,7 +1424,7 @@ export function EInvoiceFinancePanel({
                           </span>
                           {inv.parentInvoiceNumber ? (
                             <span
-                              className={`rounded-full border border-[#B08A4A]/35 px-2 py-0.5 font-mono text-[9.5px] ${mutedCls}`}
+                              className={`rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 font-mono text-[9.5px] ${mutedCls}`}
                             >
                               Gốc:{' '}
                               {formatInvoiceDisplayNo(
@@ -1299,7 +1434,7 @@ export function EInvoiceFinancePanel({
                             </span>
                           ) : null}
                           {inv.rmaId ? (
-                            <span className="rounded-full border border-rose-500/35 px-2 py-0.5 font-mono text-[9.5px] text-[#8B2E2E] dark:text-rose-300">
+                            <span className="rounded-full border border-rose-500/35 px-2 py-0.5 font-mono text-[9.5px] text-[#C81E1E] dark:text-rose-300">
                               RMA
                             </span>
                           ) : null}
@@ -1364,7 +1499,7 @@ export function EInvoiceFinancePanel({
                           </p>
                         ) : null}
                         {inv.form04ssRef ? (
-                          <p className="font-mono text-[10px] text-[#8B2E2E] dark:text-rose-300">
+                          <p className="font-mono text-[10px] text-[#C81E1E] dark:text-rose-300">
                             04/SS: {inv.form04ssRef}
                           </p>
                         ) : null}
@@ -1384,8 +1519,8 @@ export function EInvoiceFinancePanel({
                                 }
                                 className={`rounded-full border px-2.5 py-1 font-mono text-[10px] font-medium disabled:opacity-50 ${
                                   darkMode
-                                    ? 'border-[#EBCF8F]/45 text-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]'
-                                    : 'border-[#1C1410] bg-white text-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F]'
+                                    ? 'border-[var(--adm-border-strong)] text-[var(--adm-text)] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]'
+                                    : 'border-[var(--adm-text)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]'
                                 }`}
                               >
                                 ↓ PDF
@@ -1399,8 +1534,8 @@ export function EInvoiceFinancePanel({
                                 }
                                 className={`rounded-full border px-2.5 py-1 font-mono text-[10px] font-medium disabled:opacity-50 ${
                                   darkMode
-                                    ? 'border-[#B08A4A]/45 text-[#DFD2C2] hover:bg-[#2E2118]'
-                                    : 'border-[#B08A4A]/50 bg-[#FBF7EF] text-[#5C431C] hover:bg-[#F4EBDA]'
+                                    ? 'border-[var(--adm-border-strong)] text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]'
+                                    : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] hover:bg-[var(--adm-surface-subtle)]'
                                 }`}
                               >
                                 ↓ XML
@@ -1413,7 +1548,7 @@ export function EInvoiceFinancePanel({
                                 className={`rounded-full border px-2.5 py-1 text-[10px] font-medium disabled:opacity-50 ${
                                   darkMode
                                     ? 'border-sky-500/45 text-sky-300 hover:bg-sky-950/50'
-                                    : 'border-[#2E5A8B]/40 bg-[#F2F7FC] text-[#1E4066] hover:bg-[#E2EEF9]'
+                                    : 'border-[#1D4ED8]/35 bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE]'
                                 }`}
                               >
                                 {busyKey === `inv-resend-${inv.id}`
@@ -1427,13 +1562,13 @@ export function EInvoiceFinancePanel({
                             type="button"
                             data-testid={`einvoice-audit-btn-${inv.id}`}
                             onClick={() => setAuditTarget(inv)}
-                            className={`rounded-full border px-2.5 py-1 font-mono text-[10px] ${
+                            className={`rounded-full border px-2.5 py-1 text-[10px] font-medium ${
                               darkMode
-                                ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:bg-[#2A1E17]'
-                                : 'border-[#B08A4A]/45 text-[#5C4B41] hover:bg-[#F4EBDA]'
+                                ? 'border-[var(--adm-border-strong)] text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]'
+                                : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)] hover:bg-[var(--adm-surface-subtle)]'
                             }`}
                           >
-                            Audit / SHA256
+                            Kiểm tra toàn vẹn
                           </button>
 
                           {/* STRICT SUPER_ADMIN (einvoice.manage) ONLY mutations */}
@@ -1442,7 +1577,7 @@ export function EInvoiceFinancePanel({
                               type="button"
                               data-testid={`einvoice-issue-btn-${inv.id}`}
                               onClick={() => setIssueTarget(inv)}
-                              className="rounded-full bg-[#1E4B32] px-3 py-1 text-[10px] font-semibold text-white hover:opacity-90"
+                              className="rounded-full bg-[#15803D] px-3 py-1 text-[10px] font-semibold text-white hover:opacity-90"
                             >
                               Phát hành
                             </button>
@@ -1456,7 +1591,7 @@ export function EInvoiceFinancePanel({
                               className={`rounded-full border px-2.5 py-1 text-[10px] font-medium ${
                                 darkMode
                                   ? 'border-amber-500/45 bg-amber-950/40 text-amber-200 hover:bg-amber-900/60'
-                                  : 'border-[#B08A4A]/55 bg-[#FFF8EB] text-[#8A5A12] hover:bg-[#F4EBDA]'
+                                  : 'border-[var(--adm-border-strong)] bg-[#FFFBEB] text-[#B45309] hover:bg-[var(--adm-surface-subtle)]'
                               }`}
                             >
                               Điều chỉnh
@@ -1470,8 +1605,8 @@ export function EInvoiceFinancePanel({
                               onClick={() => setReplaceTarget(inv)}
                               className={`rounded-full border px-2.5 py-1 text-[10px] font-medium ${
                                 darkMode
-                                  ? 'border-[#EBCF8F]/40 bg-[#2C2015] text-[#EBCF8F]'
-                                  : 'border-[#8A672C]/45 bg-white text-[#8A672C] hover:bg-[#F4EBDA]'
+                                  ? 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]'
+                                  : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]'
                               }`}
                             >
                               Thay thế
@@ -1483,7 +1618,7 @@ export function EInvoiceFinancePanel({
                               type="button"
                               data-testid={`einvoice-cancel-btn-${inv.id}`}
                               onClick={() => setCancelTarget(inv)}
-                              className="rounded-full border border-[#8B2E2E]/50 bg-[#FFF5F4] px-2.5 py-1 text-[10px] font-medium text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white dark:bg-rose-950/60 dark:text-rose-200"
+                              className="rounded-full border border-[#C81E1E]/35 bg-[#FEF2F2] px-2.5 py-1 text-[10px] font-medium text-[#C81E1E] hover:bg-[#C81E1E] hover:text-white dark:bg-rose-950/60 dark:text-rose-200"
                             >
                               Hủy 04/SS
                             </button>
@@ -1512,6 +1647,7 @@ export function EInvoiceFinancePanel({
           itemLabel="hóa đơn điện tử"
         />
       </section>
+      ) : null}
 
       {/* STRICT SUPER_ADMIN (einvoice.manage) ONLY Modals */}
       {canManageEInvoice ? (

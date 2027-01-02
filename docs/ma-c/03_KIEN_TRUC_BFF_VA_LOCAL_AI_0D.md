@@ -170,7 +170,7 @@ flowchart LR
 | **2** | **Admin RBAC & Mandatory 2FA** (`AdminPortalGuard` — `guards.ts`) | Từ chối cứng mọi vai trò không thuộc `ADMIN_PORTAL_ROLES` (`CUSTOMER`, `SUPPLIER`). Bắt buộc **`user.mfaVerified === true`** đối với nhóm đặc quyền cao **`SUPER_ADMIN` và `WAREHOUSE_MANAGER`** (`isMfaRequiredForRoles`). Kiểm tra phân quyền chi tiết cấp endpoint qua decorator `@RequirePermissions` (AND — đủ toàn bộ quyền) và `@RequireAnyPermission` (OR — ít nhất 1 quyền). | `401 UNAUTHORIZED`, `403 FORBIDDEN`, `403 MFA_REQUIRED` (chưa xác thực 2FA) |
 | **3** | **Customer Mandatory Auth Gate** (`CustomerAuthGuard` — `guards.ts`) | Bảo vệ các điểm cuối đặc quyền của khách hàng trên Storefront (đặc biệt toàn bộ tuyến Try-On tải ảnh/tạo phiên/stream, Checkout và Hồ sơ cá nhân). Từ chối mọi yêu cầu ẩn danh, token hỏng hoặc đã thu hồi, đồng thời chặn vai trò `SUPPLIER`. | `401 AUTH_REQUIRED_FOR_SERVICE` (envelope chuẩn hóa), `403 FORBIDDEN` (`SUPPLIER`) |
 | **4** | **Strict Origin + Double-Submit CSRF** (`CsrfOriginGuard` — `guards.ts`) | 1) Đối chiếu `Origin` (hoặc gốc của `Referer`) với danh sách trắng 2 cổng `csrfAllowedOrigins` (trong `production` tắt hoàn toàn danh sách dev mặc định `includeDefaults: !isProd`). 2) Đối chiếu **constant-time (`crypto.timingSafeEqual`)** giữa header `X-CSRF-Token` và cookie `atelier_csrf_token`. Miễn trừ có kiểm soát đúng **8 tiền tố webhook ngoài** (`/bff/v1/payments/webhooks/`, `/bff/v1/storefront/payments/webhooks/`, `/bff/v1/payments/{vnpay/ipn,momo/ipn,payos/webhook,sepay/webhook}`, `/api/v1/payments/sepay/webhook`, `/bff/v1/webhooks/shipping/`) vốn xác thực bằng chữ ký HMAC/Apikey riêng. | `403 CSRF_INVALID` (sai/thiếu Origin, thiếu header hoặc cookie, token lệch) |
-| **5** | **Privacy Consent & Room Auth** (`PrivacyConsentAndRoomAuthGuard` — Shield 4) | Chặn mọi yêu cầu thử đồ ảo (upload-url, upload, synthesize, jobs, sessions, stream, motion-clip) nếu thiếu đồng thuận tường minh `privacyConsent: true`. Hỗ trợ kiểm tra an toàn trên đủ 4 định dạng: **JSON** (bắt buộc boolean `=== true`), **`multipart/form-data`** (trích trường dạng văn bản trên raw buffer `latin1` mà không làm hỏng phần nhị phân ảnh, giới hạn `15 MB`), **`x-www-form-urlencoded`**, và **raw `image/*`** (header `X-Privacy-Consent: true` hoặc query `?privacyConsent=true`). | `400 PRIVACY_CONSENT_REQUIRED`, `413 VALIDATION_ERROR` (vượt giới hạn dung lượng) |
+| **5** | **Privacy Consent & Room Auth** (`PrivacyConsentAndRoomAuthGuard` — Shield 4) | Chặn mọi yêu cầu thử đồ ảo (upload, synthesize, jobs, sessions, stream, motion-clip) nếu thiếu đồng thuận tường minh `privacyConsent: true`. Hỗ trợ kiểm tra an toàn trên đủ 4 định dạng: **JSON** (bắt buộc boolean `=== true`), **`multipart/form-data`** (trích trường dạng văn bản trên raw buffer `latin1` mà không làm hỏng phần nhị phân ảnh, giới hạn `15 MB`), **`x-www-form-urlencoded`**, và **raw `image/*`** (header `X-Privacy-Consent: true` hoặc query `?privacyConsent=true`). | `400 PRIVACY_CONSENT_REQUIRED`, `413 VALIDATION_ERROR` (vượt giới hạn dung lượng) |
 | **6** | **13-Bucket Sliding-Window Rate Limiter** (`TieredRateLimitMiddleware` — `rate-limit.middleware.ts`) | Áp dụng toàn cục `forRoutes('*')` với khóa Redis **`rl:bff:<bucket>:<clientIp>:<slot>`** (TTL `windowSeconds × 2 = 120s`, tính trọng số cửa sổ trượt giữa slot hiện tại và slot trước: `ceil(prevCount × (1 - elapsedRatio)) + currentCount`). Tự động fallback sang cửa sổ trượt chính xác trong RAM (`memoryWindows`, tối đa `1.000` khóa) khi Redis gián đoạn. Xác định IP chống giả mạo `X-Forwarded-For` qua `extractTrustedClientIp()` chỉ tin cậy proxy nằm trong `TRUST_PROXY_CIDRS`; vô hiệu hóa hoàn toàn `x-load-test-bypass` khi `NODE_ENV=production`. | `429 RATE_LIMITED` kèm headers `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After` |
 | **7** | **Security Headers, IDOR Scrubbing & `X-Internal-Secret` Allowlist** (`security-headers.middleware.ts`, `http-proxy.service.ts`, `config/env.ts`) | **Headers:** Tắt `x-powered-by`, gắn `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(self), microphone=(), geolocation=()`, và `Strict-Transport-Security: max-age=31536000; includeSubDomains` khi `NODE_ENV=production`. **IDOR Scrubbing:** `HttpProxyService` xóa sạch **11 header đặc quyền** từ client (`x-user-id`, `x-user-roles`, `x-user-role`, `x-actor-roles`, `x-portal-scope`, `x-mfa-verified`, `x-supplier-id`, `x-internal-secret`, `x-user-email`, `x-user-name`, `x-loyalty-tier`) trước khi gọi dịch vụ hạ lưu. **`X-Internal-Secret` Allowlist:** Chỉ tự động gắn `x-internal-secret` khi đích nằm trong 3 origin nội bộ hợp lệ (`payment-promo`, `media-pipeline`, `ai-tryon`) khớp tiền tố đường dẫn cho phép (`/internal/`, `/v1/internal/`, `/v1/payments/`, `/v1/einvoices/`, `/v1/receipts/`, `/v1/promotions/`, `/v1/media`, `/v1/tryon`...). **Production Secret Guard:** `assertProductionBffSecrets()` từ chối khởi động nếu `INTERNAL_SERVICE_SECRET`, `REVALIDATE_SECRET` hoặc `RABBITMQ_PASSWORD` còn dùng giá trị dev mặc định hoặc yếu. | Chặn rò rỉ bí mật nội bộ, chặn giả mạo danh tính IDOR, chặn khởi động không an toàn ở Production |
 
@@ -270,7 +270,7 @@ flowchart TD
 | **Layer 3** | `layer3-rag/{hybrid-rag,pgvector-rag-store}.ts` | `HybridRagRetriever` kết hợp tìm kiếm ngữ nghĩa `pgvector` HNSW `768d` (`nomic-embed-text`) và tìm kiếm từ khóa FTS/Meilisearch bằng thuật toán **Reciprocal Rank Fusion (`DEFAULT_RRF_K = 60`)**. Nếu không có bằng chứng đạt ngưỡng trả cứng `NO_GROUNDED_EVIDENCE` (không bịa chính sách). |
 | **Layer 4** | `layer4-mcp-registry/{tool-registry,tier0-customer-tools,zod-to-json-schema}.ts` & `apps/mcp-copilot/src/tools.ts` | Đăng ký nghiêm ngặt **10 công cụ MCP** chỉ chấp nhận 2 loại `READ_ONLY` hoặc `MUTATING_DRAFT`: **5 Admin Tools** (`validate_and_process_garment_image`, `get_tryon_demand_signals`, `suggest_nhap_ai_from_tryon_demand`, `create_purchase_order_draft`, `analyze_refund_and_sizing_issues`) và **5 Customer Tools `READ_ONLY`** (`calculate_verified_size`, `search_in_stock_outfits`, `search_catalog_and_size_guide`, `get_outfit_compatibility_advice`, `get_customer_orders_and_rma_status`). |
 | **Layer 5** | `layer5-authz/authz.ts` & `apps/mcp-copilot/src/bff-client.ts` | `JwtPassThroughContext` (`AsyncLocalStorage`) + `assertNoSuperuserToken()` từ chối mọi token chứa dấu hiệu `superuser`, `service_role`, `bypassRbac`, `skipAuthz`. `authorizeToolCall()` kiểm tra phạm vi vai trò & quyền chi tiết. `redactRestrictedFields()` xóa đệ quy `costPriceVnd`, `cost_price`, `unitCostVnd`, `weightedAvgCostVnd`, `cogs`, `gmroi` cho vai trò không được phép; `redactStorefrontPayload()` tước sạch 100% trường nội bộ/nhà cung cấp/PO trước khi trả Storefront. |
-| **Layer 6** | `layer6-guardrails/{guardrails,tryon-quota-enforcer}.ts` | `detectPromptInjection` (6 luật: `XML_BOUNDARY_BREAKOUT`, `IGNORE_PREVIOUS_INSTRUCTIONS`, `HITL_APPROVAL_BYPASS`, `COST_PRICE_EXFILTRATION`, `SYSTEM_PROMPT_OVERRIDE`, `TOOL_HIJACK_OR_SQLI`) + `detectStorefrontPromptInjection` (3 luật chặn hỏi giá vốn/BI/tool Admin). `sanitizeCustomerNote` cắt `<= 300` ký tự, tước thẻ XML/control chars và bọc `<untrusted_customer_note>`; `assertNoMutatingToolInUntrustedTurn` chặn mọi tool ghi (`HTTP 422`). `maskPiiWithReport` che giấu **6 nhóm PII Việt Nam** (`EMAIL`, `PHONE +84/0x`, `ADDRESS`, `CCCD/CMND`, `BANK_CARD` Luhn/NAPAS `9704`, `BANK_ACCOUNT` STK). `enforceHumanInTheLoop` đóng băng bản nháp (`Object.freeze`) với `status: 'NHAP_AI'`, `autoAttachAsTryOnGarment: false`, `requiresHumanApproval: true`, `actorType: 'AI_COPILOT'`. |
+| **Layer 6** | `layer6-guardrails/guardrails.ts` | `detectPromptInjection` (6 luật: `XML_BOUNDARY_BREAKOUT`, `IGNORE_PREVIOUS_INSTRUCTIONS`, `HITL_APPROVAL_BYPASS`, `COST_PRICE_EXFILTRATION`, `SYSTEM_PROMPT_OVERRIDE`, `TOOL_HIJACK_OR_SQLI`) + `detectStorefrontPromptInjection` (3 luật chặn hỏi giá vốn/BI/tool Admin). `sanitizeCustomerNote` cắt `<= 300` ký tự, tước thẻ XML/control chars và bọc `<untrusted_customer_note>`; `assertNoMutatingToolInUntrustedTurn` chặn mọi tool ghi (`HTTP 422`). `maskPiiWithReport` che giấu **6 nhóm PII Việt Nam** (`EMAIL`, `PHONE +84/0x`, `ADDRESS`, `CCCD/CMND`, `BANK_CARD` Luhn/NAPAS `9704`, `BANK_ACCOUNT` STK). `enforceHumanInTheLoop` đóng băng bản nháp (`Object.freeze`) với `status: 'NHAP_AI'`, `autoAttachAsTryOnGarment: false`, `requiresHumanApproval: true`, `actorType: 'AI_COPILOT'`. |
 | **Layer 7** | `layer7-cache-router/{content-hash-cache,semantic-cache-key,three-tier-router}.ts` & `apps/mcp-copilot/src/redis-cache.ts` | Bộ đệm 2 tầng: `ContentHashCache` (SHA-256 LRU in-memory `500` mục, `60s`) + `RedisSemanticCache` (`copilot:cache:<hash>`, **TTL `300s`**, bộ đệm dự phòng 256 mục, hỗ trợ `flushByPrefix` tức thì khi cập nhật RAG). `ThreeTierAiRouter`: **Tier 0** (0 token — cache & 2 công cụ xác định `calculate_verified_size`, `search_in_stock_outfits`), **Tier 1** (bộ phân loại nhanh + phân tích cảm xúc tiếng Việt `analyzeVietnameseSentimentWithOllama` trên `OLLAMA_FAST_MODEL`), **Tier 2** (điều phối đa bước Ollama cục bộ + `RuleBasedFallback`). |
 | **Layer 8** | `layer8-telemetry-eval/telemetry-recorder.ts` | `AiTelemetryRecorder` lưu bền vững mọi lượt gọi vào `ai_telemetry_events` và phản hồi 👍/👎 vào `ai_copilot_feedback` trên `rag_vector_db`, theo dõi đầy đủ `promptEvalCount`, `evalCount`, `tokensPerSec`, `latencyMs`, `status` và xác nhận `costUsd: 0`. |
 
@@ -287,6 +287,7 @@ flowchart TD
    - **Tối ưu phần cứng phổ thông (RTX 3050 Ti 4 GB VRAM — `LOW_VRAM_THRESHOLD_MB = 4608`):**
      - Độ phân giải suy luận nội bộ **`512×680`** → nâng chuẩn đầu ra **`768×1024` WebP** (`3:4`), bộ lấy mẫu **`dpmpp_karras`**, `20 steps`, `guidance_scale = 3.0`, `high_detail_latent = true`, bật TF32 trên Ampere Tensor Cores (`allow_tf32 = True`) và tắt `cudnn.benchmark = False` để tránh đứng bước đầu `+1,3s`.
      - Phân đoạn trang phục ngoại tuyến bằng **SegFormer ONNX** (`segformer_b2_clothes.onnx` với fallback `segformer_b0_clothes.onnx`), hỗ trợ tải tùy chọn TryVibe LoRA (`LOCAL_VTON_ENABLE_LORA=false`, `scale=0.50`).
+     - **Dẫn hướng theo khung xương cho chế độ `fast` (Apple Silicon, `app/garment_guide.py`):** ướm chính ảnh trải phẳng của món đồ lên khung xương MediaPipe của khách (thân, từng ống tay, từng ống quần), rồi CatVTON bắt đầu từ ảnh đó ở mức nhiễu `680` và chỉ chạy **4 bước** thay cho 8. Cánh tay để trần được đưa ra ngoài vùng vẽ lại nên giữ nguyên từ ảnh khách. Trường hợp không chắc thì tự chạy đủ 8 bước như cũ: quần short, áo ba lỗ, ảnh món đồ không phải ảnh trải phẳng; khách xắn tay áo, đeo ba lô, tay che thân, đứng quá xa, chụp nửa người khi thử quần hoặc không có khung xương. Header `X-TryOn-Steps-Used` cho biết số bước thật.
    - **Điều phối VRAM Thông minh & Tự Dọn VRAM:**
      - Tự động giải phóng mô hình khỏi VRAM sau **`300` giây** nhàn rỗi (`LOCAL_VTON_IDLE_UNLOAD_SECONDS=300`).
      - Trước khi nạp CatVTON, kiểm tra VRAM trống (`OLLAMA_VRAM_MIN_FREE_MB = 2800 MB`) và chủ động yêu cầu Ollama cục bộ giải phóng bộ nhớ nếu cần để hai mô hình không tranh chấp VRAM 4 GB.
@@ -309,7 +310,7 @@ flowchart TD
 
 ### 3.3. Bảng Đối Chiếu Chứng Minh Chi Phí Cloud AI = 0₫ Khớp Bảng B3 & NPV/ROI (Nhóm 3)
 
-Kiến trúc Local AI 0₫ trong Đợt 3 là **bằng chứng kỹ thuật trực tiếp** đảm bảo tính khả thi tài chính của đồ án theo hồ sơ **`docs/BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc`** (Nhóm 3 — Quan Ngọc Như, Lê Bảo, Huỳnh Anh Tuấn):
+Kiến trúc Local AI 0₫ trong Đợt 3 là **bằng chứng kỹ thuật trực tiếp** đảm bảo tính khả thi tài chính của đồ án theo hồ sơ **`docs/BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc`** (Nhóm 3 — Quan Ngọc Như, Lê Bảo, Huỳnh Anh Tuấn):
 
 | Khoản mục Bảng B3 (Bài nộp Nhóm 3) | Chi phí kế hoạch (triệu đồng) | Bằng chứng kỹ thuật trong mã nguồn Đợt 3 | So sánh nếu dùng Cloud AI API thương mại |
 | :--- | :---: | :--- | :--- |
@@ -346,15 +347,14 @@ sequenceDiagram
     participant Worker as RabbitMQ + CatVTON (:4019)
     participant Purge as AutoPurge (60s) + Shield 5
 
-    Note over Client,BFF: Pha 1 - Xac thuc JWT, Dong thuan 15 phut & Presign PUT (180s)
-    Client->>BFF: POST /bff/v1/storefront/tryon/upload-url (Bearer JWT, privacyConsent=true)
+    Note over Client,BFF: Pha 1 - Xac thuc JWT, Dong thuan 15 phut & Upload qua server
+    Client->>BFF: POST /bff/v1/storefront/tryon/upload (multipart, privacyConsent=true)
     BFF->>BFF: CustomerAuthGuard + PrivacyConsentAndRoomAuthGuard (400 neu false)
-    BFF->>TryOn: Proxy POST /v1/tryon/upload-url (X-Internal-Secret + traceparent)
-    TryOn->>Redis: get_dual_quota(user_id, client_ip, loyalty_tier)
-    TryOn->>MinIO: generate_presigned_put_url(uploads/{id}.ext, expires_in=180s)
+    BFF->>TryOn: Proxy POST /v1/tryon/upload (X-Internal-Secret + traceparent)
+    TryOn->>TryOn: Kiem Magic Bytes, xoa EXIF/GPS, chuan hoa WebP 768x1024
+    TryOn->>MinIO: put_object_bytes(uploads/{id}.webp)
     TryOn->>TryOn: Luu temp_user_images (expires_at = now + 15m, is_purged=false)
-    TryOn-->>Client: uploadUrl (180s), tempImageId, purgeAt
-    Client->>MinIO: PUT anh chan dung truc tiep vao atelier-private-tryon (anonymous none)
+    TryOn-->>Client: tempImageId, objectKey, expiresAt
 
     Note over Client,Redis: Pha 2 - Magic Bytes, Khoa SHA-256 & Lua Atomic Dual-Quota
     Client->>BFF: POST /bff/v1/storefront/tryon/sessions (privacyConsent=true, tempImageId, garments)
@@ -366,7 +366,7 @@ sequenceDiagram
 
     alt Cache HIT (Ket qua da co trong 900s & con ton tai tren MinIO)
         Redis-->>TryOn: resultObjectKey, providerDisplayBadge
-        TryOn->>MinIO: generate_presigned_get_url(resultObjectKey, expires_in=900s)
+        TryOn->>MinIO: head_object(resultObjectKey)
         TryOn-->>Client: 200 COMPLETED CACHE_HIT (duoi 1s, 0d GPU, 0 tru quota)
     else Cache MISS (Can suy luan CatVTON cuc bo)
         TryOn->>Redis: EVAL ATELIER_LUA_QUOTA (userKey, ipKey, userLimit, ipLimit, 86400s)
@@ -381,10 +381,13 @@ sequenceDiagram
             Worker->>BFF: POST /internal/realtime/tryon-event (tryon:failed)
             BFF-->>Client: Socket.io tryon:failed (da hoan +1 luot)
         else Suy luan thanh cong
-            Worker->>MinIO: PUT WebP sach 0% EXIF/GPS (results/{id}.webp) + Presign GET (900s)
+            Worker->>MinIO: PUT WebP sach 0% EXIF/GPS (results/{id}.webp), ma hoa AES-256-GCM
             Worker->>Redis: SET tryon:v2:{sha256} & step1 EX 900
             Worker->>BFF: POST /internal/realtime/tryon-event (tryon:completed + Replay 60s)
-            BFF-->>Client: Socket.io tryon:completed (presigned GET 900s, dem nguoc 15:00)
+            BFF-->>Client: Socket.io tryon:completed (dem nguoc 15:00)
+            Client->>BFF: GET /bff/v1/tryon/jobs/{sessionId}/image (Bearer JWT)
+            BFF->>TryOn: Kiem tra dung chu anh, giai ma trong RAM
+            TryOn-->>Client: image/webp (private, no-store)
         end
     end
 
@@ -403,15 +406,15 @@ sequenceDiagram
 1. **Ba Dạng Khóa Cache SHA-256 Chống Va Chạm & Cô Lập Chủ Sở Hữu:**
    - **Khóa chính Stage 2 (`compute_v2_cache_key`):**
      ```text
-     tryon:v2:<sha256("p0_v3" + "|" + ownerScope + personFrameSha256 + "|" + orderedVariantPairs + "|" + lightingPreset)>
+     tryon:v2:<sha256("p0_v4" + "|" + ownerScope + personFrameSha256 + "|" + orderedVariantPairs + "|" + lightingPreset)>
      ```
-     - Hằng số kỷ nguyên pipeline **`TRYON_V2_CACHE_PIPELINE_EPOCH = "p0_v3"`** giúp vô hiệu hóa hoàn toàn dữ liệu đệm cũ khi nâng cấp chất lượng mô hình.
+     - Hằng số kỷ nguyên pipeline **`TRYON_V2_CACHE_PIPELINE_EPOCH = "p0_v4"`** giúp vô hiệu hóa hoàn toàn dữ liệu đệm cũ khi nâng cấp chất lượng mô hình.
      - Trang phục luôn được sắp xếp theo thứ tự vật lý chuẩn hóa (`sort_garments_physically`: `upper / onePiece (1)` → `lower (2)` → `outerwear (3)` → `accessory (4)`) để chọn Áo trước hay Quần trước đều cho ra cùng một mã băm SHA-256.
      - `personFrameSha256` luôn được tính lại **trực tiếp trên máy chủ từ raw bytes ảnh tải từ MinIO** (không tin trường `sha256_hash` do client gửi) và ghép `owner_key` để không bao giờ rò rỉ cache giữa 2 người dùng.
      - **TTL cố định:** `TRYON_CACHE_TTL_SECONDS = 900` giây (15 phút), đồng bộ tuyệt đối với hạn tự xóa ảnh.
    - **Khóa trung gian Bước 1 (`compute_v2_step1_cache_key`):**
      ```text
-     tryon:v2:step1:<sha256("p0_v3" + "|" + personFrameSha256 + "|" + step1Pair + "|" + lightingPreset)>
+     tryon:v2:step1:<sha256("p0_v4" + "|" + personFrameSha256 + "|" + step1Pair + "|" + lightingPreset)>
      ```
      - Lưu kết quả trung gian Bước 1 (mặc Áo) trong `900s` (`intermediate/<sid>_step1.{webp,jpg,png}`) để khi khách giữ nguyên Áo và đổi Quần/Váy trong chế độ phối cả bộ (`MIX_MATCH_OUTFIT`), hệ thống bỏ qua Bước 1 và giảm **50% thời gian render GPU**.
    - **Khóa phiên (`compute_session_cache_hash`):** Lưu trong `tryon:cache:<sha256>` (TTL `900s`), liên kết trực tiếp vào cột `tryon_jobs.cache_hash` và `tryon_sessions.cache_key` để tác vụ Auto-Purge thu hồi sạch sẽ sau 15 phút.
@@ -432,8 +435,8 @@ sequenceDiagram
 
 | Tầng kiểm soát | Tham số / Thành phần thực tế | Giá trị chuẩn | Hành vi thực thi |
 | :--- | :--- | :---: | :--- |
-| **Liên kết tải ảnh lên (PUT)** | `TRYON_PRESIGN_PUT_TTL_SECONDS` | **`180` giây (3 phút)** | Hạn ngắn cho liên kết S3v4 Presigned PUT vào `uploads/<id>.<ext>` |
-| **Liên kết xem kết quả (GET)** | `TRYON_PRESIGN_GET_TTL_SECONDS` | **`900` giây (15 phút)** | Liên kết ký tạm thời; URL gốc từ provider ngoài tuyệt đối không trả về client |
+| **Đường tải ảnh kết quả (GET)** | `GET /bff/v1/tryon/jobs/:jobId/image` | **Chỉ chủ ảnh** | Kiểm tra JWT và đúng chủ phiên thử, giải mã trong RAM, trả `private, no-store`; không phát link ký sẵn, URL gốc từ provider ngoài tuyệt đối không trả về client |
+| **Mã hóa khi lưu (AES-256-GCM)** | `TRYON_TEMP_ENCRYPTION_KEY` (`minio_client.py`) | **`uploads/` · `intermediate/` · `results/`** | Tệp trong MinIO không mở được nếu thiếu khóa, đổi vị trí hoặc bị sửa. Ảnh minh chứng chat (`chat-*`) chưa nằm trong lớp này vì `media-pipeline` đọc chung |
 | **Hạn lưu giữ tối đa (Hard TTL)** | `TRYON_RETENTION_SECONDS` / `TRYON_PURGE_TTL_MINUTES` | **`900` giây / `15` phút** | Gắn `expires_at = created_at + 15m` cho `temp_user_images`, `tryon_results`, `tryon_sessions` và TTL Redis |
 | **Tác vụ nền quét tự xóa** | `TryOnAutoPurgeTask` (`TRYON_PURGE_INTERVAL_SECONDS`) | **Mỗi `60` giây** | Đánh dấu `is_purged = true`, `purged_at = now` (lan truyền cả dòng `CACHE_HIT` dùng chung key), xóa Redis cache & `tryon:job:*`, xóa toàn bộ MinIO `uploads/*`, `results/*`, `intermediate/*_step1.*` |
 | **Quét đối tượng mồ côi & tệp tạm** | Shield 5 `StrictAutoPurge15Min` (`vton_security_shield.py`) | **`> 900s` (MinIO) · `> 300s` (tmp)** | Quét trực tiếp bucket `atelier-private-tryon` xóa mọi object mồ côi vượt 900s (hỗ trợ cả boto3/MinIO SDK) và xóa tệp tạm trong `./.project-data/gradio-tmp` quá 5 phút |
@@ -477,7 +480,7 @@ Tệp `.env.example` (350 dòng) tại thư mục gốc đã được chuẩn h�
 | **3** | Zero-Trust BFF & Socket.io Hub | `apps/bff/` (`src/{app.module,main,config,common,security,realtime,admin,storefront,auth,webhooks,health}/*`) | 58 tệp · 31 lớp Controller (23 tệp), 0 tuyến `partner-portal`, 0 kết nối PostgreSQL, 7 lớp bảo mật, 13 bucket Rate Limit, Socket.io Redis Adapter + Replay 60s + 40s cap, **0 SDK `@decartai`/`@fal-ai`** |
 | **4** | Dịch vụ 8-Layer MCP Copilot | `apps/mcp-copilot/` (`src/{server,config,bff-client,tools,orchestrator,rag-service,redis-cache,chat-session-service,chatbot-routes,nhap-ai-v2,ops-metrics}.ts`, 3 spec files) | 22 tệp (gồm `src/db/schema.sql`) · `transactionalDbConnections === 0`, Caller JWT Pass-Through qua BFF `:4000`, Redis Semantic Cache `300s`, 10 MCP Tools |
 | **5** | Dịch vụ Điều phối AI Try-On | `services/ai-tryon/` (`app/{config,main,api,cache_quota,db,preprocessing,providers,security,services,storage,tasks,workers}/*`, 16 tệp `tests/`) | 62 tệp mới (+ `alembic/` Đợt 2) · Mặc định fail-closed `self_hosted` & `False`, 5 lá chắn Zero-Trust, SHA-256 Cache (`tryon:v2:*`), Lua Dual-Quota, Auto-Purge 15 phút (`60s`), Loopback Ollama Vision (`keep_alive=0`) |
-| **6** | Worker CatVTON 4 GB VRAM Ngoại tuyến | `services/ai-tryon-worker/` (`app/{main,config,catvton_engine,mask_generator,garment_scanner,motion_reel_engine}.py`) | 17 tệp · `512×680 → 768×1024`, `dpmpp_karras`, SegFormer ONNX, auto-unload VRAM `300s`, WDDM leak guard, Windows EcoQoS guard, `HF_HUB_OFFLINE=1`, `X-TryOn-Worker-Secret` |
+| **6** | Worker CatVTON 4 GB VRAM Ngoại tuyến | `services/ai-tryon-worker/` (`app/{main,config,catvton_engine,garment_guide,mask_generator,garment_scanner,motion_reel_engine}.py`) | 17 tệp · `512×680 → 768×1024`, `dpmpp_karras`, SegFormer ONNX, auto-unload VRAM `300s`, WDDM leak guard, Windows EcoQoS guard, `HF_HUB_OFFLINE=1`, `X-TryOn-Worker-Secret` |
 | **7** | Worker Video/WebRTC 24 GB+ Tùy chọn | `services/ai-tryon-video-worker/` (`app/{main,config,security,gpu_probe,neural_frame_engine,motion_clip_engine,webrtc_session}.py`) | 14 tệp · Zero Direct DB, trần cứng `40s`, Magic Bytes ảnh/video, Anti-SSRF, `zeroize_buffer` (0 lưu đĩa) |
 | **8** | Hạ tầng Nginx 2 Cổng & TLS 2 SAN | `infra/nginx/nginx.conf`, `infra/nginx/setup-certs.mjs` | 2 tệp · HTTPS 2 cổng (`localhost :3000`, `admin.localhost :3001`), proxy `/bff/`, `/api/`, `/socket.io/` → `:4000`, 0 `partner.localhost` |
 | **9** | Mẫu cấu hình chuẩn & Cổng kiểm định Đợt 3 | `.env.example`, `vitest.workspace.ts`, `scripts/verify-bff-local-ai.mjs`, `package.json` (`verify:arch`), `pnpm-lock.yaml` | Đường dẫn di động `./.project-data/...`, 0 secret thật, 0 `@decartai`/`@fal-ai`/`partner-portal` trong lockfile, 6 workspace Vitest |
@@ -497,4 +500,4 @@ Toàn bộ sản phẩm Đợt 3 được nghiệm thu trực tiếp (100% offli
 
 ---
 
-*Tài liệu đặc tả được đối chiếu trực tiếp với mã nguồn thực tế Đợt 3 của kho lưu trữ `TryVibe` (`apps/bff/src/*`, `apps/mcp-copilot/src/*`, `packages/ai-harness/src/*`, `packages/observability/src/*`, `services/ai-tryon/app/*`, `services/ai-tryon-worker/app/*`, `services/ai-tryon-video-worker/app/*`, `infra/nginx/{nginx.conf,setup-certs.mjs}`, `infra/docker-compose.yml`, `.env.example`, `scripts/verify-bff-local-ai.mjs`) và hồ sơ quản trị chi phí Nhóm 3 (`docs/BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc`).*
+*Tài liệu đặc tả được đối chiếu trực tiếp với mã nguồn thực tế Đợt 3 của kho lưu trữ `TryVibe` (`apps/bff/src/*`, `apps/mcp-copilot/src/*`, `packages/ai-harness/src/*`, `packages/observability/src/*`, `services/ai-tryon/app/*`, `services/ai-tryon-worker/app/*`, `services/ai-tryon-video-worker/app/*`, `infra/nginx/{nginx.conf,setup-certs.mjs}`, `infra/docker-compose.yml`, `.env.example`, `scripts/verify-bff-local-ai.mjs`) và hồ sơ quản trị chi phí Nhóm 3 (`docs/BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc`).*

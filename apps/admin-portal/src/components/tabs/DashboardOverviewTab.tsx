@@ -16,7 +16,6 @@ import {
   RmaStatus,
   RmaType,
   Role,
-  hasPermission,
   type BiPnlWaterfallResponseDto,
   type OrderDTO,
   type ProductSpuDto,
@@ -31,7 +30,6 @@ import {
   LiveDonutBreakdownChart,
   LiveEcgIcon,
   LiveKpiSparkCard,
-  LiveServiceClusterStrip,
   LiveStackedHealthBar,
 } from '@atelier/motion-kit';
 import type { AdminLiveOverviewData } from '@/lib/admin-overview';
@@ -39,7 +37,13 @@ import {
   canAccessAdminTab,
   type AdminTabKey,
 } from '@/lib/admin-navigation';
-import { adminFetch } from '@/lib/api-client';
+import {
+  adminFetch,
+  extractList as extractListBase,
+  hasAdminPermission,
+} from '@/lib/api-client';
+import { dispatchAdminNavigate } from '@/lib/admin-cross-tab-intent';
+import { formatDateTimeVi, formatVnd } from '@/lib/admin-format';
 import {
   AdminNavIcon,
   BoxIcon,
@@ -69,26 +73,8 @@ export interface DashboardOverviewTabProps {
   refreshNonce: number;
   syncTick?: number;
   darkMode?: boolean;
+  pendingCskhCount?: number;
   onLiveBadgesChange?: (badges: DashboardLiveBadges) => void;
-}
-
-interface HealthClusterNode {
-  name: string;
-  port?: number | string;
-  status: string;
-  latencyMs?: number;
-}
-
-interface HealthClusterSnapshot {
-  checkedAt?: string;
-  overallStatus?: string;
-  services?: HealthClusterNode[];
-  infra?: HealthClusterNode[];
-  ollama?: {
-    reachable?: boolean;
-    activeMainModel?: string;
-    loadedModels?: string[];
-  };
 }
 
 interface AiFunnelSnapshot {
@@ -149,13 +135,6 @@ interface TryOnDemandSummarySnapshot {
   dailyTryOns?: Record<string, number>;
 }
 
-interface DlqSnapshot {
-  queues?: Array<{
-    name: string;
-    messageCount: number;
-  }>;
-}
-
 type TimeframeKey = '7d' | '14d' | 'all';
 
 interface ActivityBucket {
@@ -190,33 +169,55 @@ interface CategorySlice {
   color: string;
 }
 
-function extractList<T>(data: unknown): T[] {
-  if (Array.isArray(data)) return data as T[];
-  if (data && typeof data === 'object') {
-    const obj = data as Record<string, unknown>;
-    for (const key of [
-      'items',
-      'list',
-      'rows',
-      'orders',
-      'rmas',
-      'requests',
-      'products',
-      'purchaseOrders',
-      'ledger',
-      'users',
-    ]) {
-      if (Array.isArray(obj[key])) {
-        return obj[key] as T[];
-      }
-    }
-  }
-  return [];
+interface DashboardFinancialPulseSnapshot {
+  monthLabel: string;
+  monthNetRevenueVnd: number;
+  monthValidOrders: number;
+  monthInboundCompletedVnd: number;
+  inventoryValuationVnd: number;
+  monthCashInVnd: number;
+  monthCashOutVnd: number;
+  monthNetCashflowVnd: number;
 }
 
-function formatVnd(amount: number): string {
-  return `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
+function getCurrentVnMonthMeta(): { monthKey: string; monthLabel: string } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+  })
+    .format(new Date())
+    .split('-');
+  const year = parts[0] || '2026';
+  const month = parts[1] || '01';
+  return {
+    monthKey: `${year}-${month}`,
+    monthLabel: `Tháng ${month}/${year}`,
+  };
 }
+
+function unwrapReportPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if ('kpis' in rec || 'series' in rec) return rec;
+  if (rec.data && typeof rec.data === 'object') {
+    return rec.data as Record<string, unknown>;
+  }
+  return null;
+}
+
+const OVERVIEW_LIST_KEYS = [
+  'orders',
+  'rmas',
+  'requests',
+  'products',
+  'purchaseOrders',
+  'ledger',
+  'users',
+] as const;
+
+const extractList = <T,>(data: unknown): T[] =>
+  extractListBase<T>(data, OVERVIEW_LIST_KEYS);
 
 function formatClock(date: Date): string {
   return new Intl.DateTimeFormat('vi-VN', {
@@ -225,19 +226,8 @@ function formatClock(date: Date): string {
   }).format(date);
 }
 
-function formatShortDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 16);
-  }
-}
+const formatShortDateTime = (iso: string | null | undefined): string =>
+  formatDateTimeVi(iso, { variant: 'noYear' });
 
 function toDayKey(date: Date): string {
   const y = date.getFullYear();
@@ -250,11 +240,6 @@ function formatDayLabel(dayKey: string): string {
   const parts = dayKey.split('-');
   if (parts.length !== 3) return dayKey;
   return `${parts[2]}/${parts[1]}`;
-}
-
-function normalizeNodeUp(status: string | undefined): boolean {
-  const s = String(status ?? '').toUpperCase();
-  return s === 'UP' || s === 'OK' || s === 'HEALTHY';
 }
 
 function resolveOrderStatusMeta(status: OrderStatus): {
@@ -326,57 +311,18 @@ const RMA_TYPE_VI: Record<RmaType, string> = {
   [RmaType.SIZE_EXCHANGE]: 'Đổi size',
   [RmaType.COLOR_EXCHANGE]: 'Đổi màu',
   [RmaType.RETURN_REFUND]: 'Hoàn tiền',
+  [RmaType.WARRANTY_REPAIR]: 'Bảo hành sửa chữa',
 };
 
 function classifyProductCategory(product: ProductSpuDto): string {
   const hay =
     `${product.categorySlug ?? ''} ${product.categoryName ?? ''} ${product.name ?? ''}`.toLowerCase();
-  if (
-    hay.includes('blazer') ||
-    hay.includes('khoac') ||
-    hay.includes('khoác') ||
-    hay.includes('trench') ||
-    hay.includes('coat') ||
-    hay.includes('jacket') ||
-    hay.includes('vest')
-  ) {
-    return 'blazer';
-  }
-  if (
-    hay.includes('dam') ||
-    hay.includes('đầm') ||
-    hay.includes('vay-du-tiec') ||
-    hay.includes('váy dự tiệc') ||
-    hay.includes('dress') ||
-    hay.includes('gown')
-  ) {
-    return 'dress';
-  }
-  if (
-    hay.includes('quan') ||
-    hay.includes('quần') ||
-    hay.includes('chan-vay') ||
-    hay.includes('chân váy') ||
-    hay.includes('skirt') ||
-    hay.includes('trouser') ||
-    hay.includes('pant')
-  ) {
-    return 'bottom';
-  }
-  if (
-    hay.includes('phu-kien') ||
-    hay.includes('phụ kiện') ||
-    hay.includes('khan') ||
-    hay.includes('khăn') ||
-    hay.includes('tui') ||
-    hay.includes('túi') ||
-    hay.includes('that-lung') ||
-    hay.includes('belt') ||
-    hay.includes('accessory')
-  ) {
-    return 'accessory';
-  }
-  return 'tops';
+  if (/(nuoc-hoa|nước hoa|perfume|edp|fragrance)/.test(hay)) return 'perfume';
+  if (/(giay|giày|dep|dép|loafer|sneaker|sandal|shoe)/.test(hay)) return 'footwear';
+  if (/(khoac|khoác|blazer|bomber|jacket|cardigan|coat|vest)/.test(hay)) return 'outerwear';
+  if (/(quan|quần|jeans|denim|trouser|chino|short|pant)/.test(hay) && !/(lot|lót|boxer)/.test(hay)) return 'bottoms';
+  if (/(phu-kien|phụ kiện|balo|tui|túi|vi-da|ví|that-lung|thắt lưng|non|nón|tat|tất|vo|vớ|boxer|belt|wallet|bag|cap|sock)/.test(hay)) return 'accessories';
+  return 'mens_tops';
 }
 
 const CATEGORY_BUCKETS: ReadonlyArray<{
@@ -385,37 +331,64 @@ const CATEGORY_BUCKETS: ReadonlyArray<{
   lightColor: string;
   darkColor: string;
 }> = [
-  {
-    key: 'tops',
-    label: 'Áo & Sơ mi',
-    lightColor: '#B08A4A',
-    darkColor: '#EBCF8F',
-  },
-  {
-    key: 'blazer',
-    label: 'Blazer & Khoác',
-    lightColor: '#2B2019',
-    darkColor: '#C59A55',
-  },
-  {
-    key: 'dress',
-    label: 'Đầm dự tiệc',
-    lightColor: '#8C5639',
-    darkColor: '#D98C5F',
-  },
-  {
-    key: 'bottom',
-    label: 'Quần & Chân váy',
-    lightColor: '#3A6B52',
-    darkColor: '#5EB286',
-  },
-  {
-    key: 'accessory',
-    label: 'Phụ kiện',
-    lightColor: '#7A6A5B',
-    darkColor: '#9D8C7B',
-  },
+  { key: 'mens_tops', label: 'Áo Nam', lightColor: '#111111', darkColor: '#F4F4F5' },
+  { key: 'bottoms', label: 'Quần & Jeans', lightColor: '#B45309', darkColor: '#FBBF24' },
+  { key: 'outerwear', label: 'Áo Khoác', lightColor: '#15803D', darkColor: '#34D399' },
+  { key: 'footwear', label: 'Giày Dép', lightColor: '#1D4ED8', darkColor: '#60A5FA' },
+  { key: 'perfume', label: 'Nước Hoa', lightColor: '#7C3AED', darkColor: '#C4B5FD' },
+  { key: 'accessories', label: 'Phụ Kiện', lightColor: '#666660', darkColor: '#A1A1AA' },
 ];
+
+function createScopedTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const scoped = new AbortController();
+  const onParentAbort = () => {
+    scoped.abort(parentSignal.reason);
+  };
+  if (parentSignal.aborted) {
+    scoped.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    scoped.abort();
+  }, timeoutMs);
+  return {
+    signal: scoped.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function fetchWithDashboardSignal<T>(
+  path: string,
+  parentSignal: AbortSignal,
+  timeoutMs = 12_000,
+) {
+  const { signal, cleanup } = createScopedTimeoutSignal(parentSignal, timeoutMs);
+  try {
+    return await adminFetch<T>(path, { signal, timeoutMs });
+  } finally {
+    cleanup();
+  }
+}
+
+async function fetchPnlWithDashboardSignal(
+  roles: readonly Role[],
+  parentSignal: AbortSignal,
+  timeoutMs = 12_000,
+) {
+  const { signal, cleanup } = createScopedTimeoutSignal(parentSignal, timeoutMs);
+  try {
+    return await fetchCanonicalBiPnlWaterfall(roles, {}, timeoutMs, signal);
+  } finally {
+    cleanup();
+  }
+}
 
 export function DashboardOverviewTab({
   roles,
@@ -427,6 +400,7 @@ export function DashboardOverviewTab({
   refreshNonce,
   syncTick = 0,
   darkMode = false,
+  pendingCskhCount = 0,
   onLiveBadgesChange,
 }: DashboardOverviewTabProps) {
   const [orders, setOrders] = useState<OrderDTO[]>([]);
@@ -437,12 +411,20 @@ export function DashboardOverviewTab({
   const [stockLevels, setStockLevels] = useState<StockLevelAdminDto[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderDTO[]>([]);
   const [users, setUsers] = useState<UserSummaryDto[]>([]);
-  const [healthCluster, setHealthCluster] =
-    useState<HealthClusterSnapshot | null>(null);
   const [aiFunnel, setAiFunnel] = useState<AiFunnelSnapshot | null>(null);
   const [tryOnDemand, setTryOnDemand] =
     useState<TryOnDemandSummarySnapshot | null>(null);
-  const [dlqCount, setDlqCount] = useState<number>(0);
+  const [financialPulse, setFinancialPulse] =
+    useState<DashboardFinancialPulseSnapshot>(() => ({
+      monthLabel: getCurrentVnMonthMeta().monthLabel,
+      monthNetRevenueVnd: 0,
+      monthValidOrders: 0,
+      monthInboundCompletedVnd: 0,
+      inventoryValuationVnd: 0,
+      monthCashInVnd: 0,
+      monthCashOutVnd: 0,
+      monthNetCashflowVnd: 0,
+    }));
 
   const [loading, setLoading] = useState(true);
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string>(() =>
@@ -455,129 +437,297 @@ export function DashboardOverviewTab({
   );
   const prevQueueIdsRef = useRef<Set<string>>(new Set());
   const hasLoadedOnceRef = useRef(false);
+  const dashboardAbortRef = useRef<AbortController | null>(null);
+  const dashboardInFlightRef = useRef(false);
+  const lastDashboardSyncAtRef = useRef<number>(0);
 
-  const canReadOrders = hasPermission(roles, Permission.ORDER_READ);
-  const canManageRma = hasPermission(roles, Permission.ORDER_RMA_MANAGE);
-  const canReadCatalog = hasPermission(roles, Permission.CATALOG_PRODUCT_READ);
-  const canReadInventory = hasPermission(
+  const canReadOrders = hasAdminPermission(roles, Permission.ORDER_READ);
+  const canManageRma = hasAdminPermission(roles, Permission.ORDER_RMA_MANAGE);
+  const canReadCatalog = hasAdminPermission(roles, Permission.CATALOG_PRODUCT_READ);
+  const canReadInventory = hasAdminPermission(
     roles,
     Permission.INVENTORY_STOCK_READ,
   );
-  const canReadPo = hasPermission(roles, Permission.INVENTORY_PO_READ);
-  const canReadOpsCluster =
-    hasPermission(roles, Permission.ADMIN_AUDIT_READ) ||
-    hasPermission(roles, Permission.INVENTORY_STOCK_READ);
+  const canReadPo = hasAdminPermission(roles, Permission.INVENTORY_PO_READ);
   const canReadAiFunnel =
-    hasPermission(roles, Permission.ADMIN_AUDIT_READ) ||
-    hasPermission(roles, Permission.TRYON_SIGNALS_READ) ||
-    hasPermission(roles, Permission.INVENTORY_STOCK_READ);
-  const canReadTryOn = hasPermission(roles, Permission.TRYON_SIGNALS_READ);
+    hasAdminPermission(roles, Permission.ADMIN_AUDIT_READ) ||
+    hasAdminPermission(roles, Permission.TRYON_SIGNALS_READ) ||
+    hasAdminPermission(roles, Permission.INVENTORY_STOCK_READ);
+  const canReadTryOn = hasAdminPermission(roles, Permission.TRYON_SIGNALS_READ);
   const canReadUsers =
     roles.includes(Role.SUPER_ADMIN) &&
-    hasPermission(roles, Permission.ADMIN_RBAC_MANAGE);
-  const canReadDlq =
-    roles.includes(Role.SUPER_ADMIN) &&
-    hasPermission(roles, Permission.ADMIN_AUDIT_READ);
+    hasAdminPermission(roles, Permission.ADMIN_RBAC_MANAGE);
+  const canReadInboundPulse =
+    (roles.includes(Role.SUPER_ADMIN) ||
+      roles.includes(Role.WAREHOUSE_MANAGER)) &&
+    canReadPo;
+  const canReadCashflowPulse = canAccessAdminTab(roles, 'cashflow-ledger');
+
+  // Hydrate real-data monthly financial pulse strip (zero fake/fallback numbers)
+  useEffect(() => {
+    let cancelled = false;
+    const { monthKey, monthLabel } = getCurrentVnMonthMeta();
+    void Promise.all([
+      canAccessAdminTab(roles, 'analytics-bi')
+        ? adminFetch<unknown>(
+            '/api/v1/admin/reports/revenue-timeline?granularity=month',
+            { timeoutMs: 12_000 },
+          )
+        : Promise.resolve(null),
+      canReadInboundPulse
+        ? adminFetch<unknown>(
+            '/api/v1/admin/reports/inbound-timeline?granularity=month',
+            { timeoutMs: 12_000 },
+          )
+        : Promise.resolve(null),
+      canReadCashflowPulse
+        ? adminFetch<unknown>(
+            '/api/v1/admin/reports/cashflow-ledger?granularity=month',
+            { timeoutMs: 12_000 },
+          )
+        : Promise.resolve(null),
+    ]).then(([revRes, inbRes, cfRes]) => {
+      if (cancelled) return;
+      const revData = revRes?.ok ? unwrapReportPayload(revRes.data) : null;
+      const inbData = inbRes?.ok ? unwrapReportPayload(inbRes.data) : null;
+      const cfData = cfRes?.ok ? unwrapReportPayload(cfRes.data) : null;
+
+      const findMonthBucket = (
+        payload: Record<string, unknown> | null,
+      ): Record<string, unknown> | null => {
+        if (!payload || !Array.isArray(payload.series)) return null;
+        return (
+          (payload.series as Array<Record<string, unknown>>).find(
+            (b) => String(b.bucketKey ?? '') === monthKey,
+          ) ?? null
+        );
+      };
+
+      const revBucket = findMonthBucket(revData);
+      const revKpis = (revData?.kpis as Record<string, unknown> | undefined) ?? {};
+      const inbBucket = findMonthBucket(inbData);
+      const inbKpis = (inbData?.kpis as Record<string, unknown> | undefined) ?? {};
+      const cfBucket = findMonthBucket(cfData);
+      const cfKpis = (cfData?.kpis as Record<string, unknown> | undefined) ?? {};
+
+      setFinancialPulse({
+        monthLabel,
+        monthNetRevenueVnd: Number(
+          revBucket?.netRevenueVnd ?? revKpis.netRevenueVnd ?? 0,
+        ) || 0,
+        monthValidOrders: Number(
+          revBucket?.validOrderCount ?? revKpis.validOrderCount ?? 0,
+        ) || 0,
+        monthInboundCompletedVnd: Number(
+          inbBucket?.completedInboundVnd ?? inbKpis.completedInboundVnd ?? 0,
+        ) || 0,
+        inventoryValuationVnd: Number(inbKpis.inventoryValuationVnd ?? 0) || 0,
+        monthCashInVnd: Number(
+          cfBucket?.cashInVnd ?? cfKpis.totalCashInVnd ?? 0,
+        ) || 0,
+        monthCashOutVnd: Number(
+          cfBucket?.cashOutVnd ?? cfKpis.totalCashOutVnd ?? 0,
+        ) || 0,
+        monthNetCashflowVnd: Number(
+          cfBucket?.netCashflowVnd ?? cfKpis.netCashflowVnd ?? 0,
+        ) || 0,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    roles,
+    canReadInboundPulse,
+    canReadCashflowPulse,
+    refreshNonce,
+    syncTick,
+  ]);
 
   const loadDashboardData = useCallback(
     async (silent = false) => {
+      if (
+        silent &&
+        ((typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden') ||
+          dashboardInFlightRef.current)
+      ) {
+        return;
+      }
+
+      dashboardAbortRef.current?.abort();
+      const abortController = new AbortController();
+      dashboardAbortRef.current = abortController;
+      dashboardInFlightRef.current = true;
+      const { signal } = abortController;
+      lastDashboardSyncAtRef.current = Date.now();
+
       if (!silent) {
         setLoading(true);
       }
 
-    const [
-      pnlRes,
-      ordersRes,
-      rmaRes,
-      productsRes,
-      stockRes,
-      poRes,
-      clusterRes,
-      funnelRes,
-      tryOnRes,
-      usersRes,
-      dlqRes,
-    ] = await Promise.all([
-      fetchCanonicalBiPnlWaterfall(roles, {}, 12_000),
-      canReadOrders ? adminFetch<unknown>('/api/v1/admin/orders') : null,
-      canReadOrders ? adminFetch<unknown>('/api/v1/admin/rma') : null,
-      canReadCatalog
-        ? adminFetch<unknown>('/api/v1/admin/products?pageSize=50')
-        : null,
-      canReadInventory
-        ? adminFetch<unknown>('/api/v1/admin/inventory/stock-levels')
-        : null,
-      canReadPo
-        ? adminFetch<unknown>('/api/v1/admin/procurement/purchase-orders')
-        : null,
-      canReadOpsCluster
-        ? adminFetch<HealthClusterSnapshot>(
-            '/api/v1/admin/ops/health-cluster',
-            { timeoutMs: 12_000 },
-          )
-        : null,
-      canReadAiFunnel
-        ? adminFetch<AiFunnelSnapshot>('/api/v1/admin/ops/ai-funnel', {
-            timeoutMs: 12_000,
-          })
-        : null,
-      canReadTryOn
-        ? adminFetch<TryOnDemandSummarySnapshot>(
-            '/api/v1/admin/tryon/demand-summary',
-            { timeoutMs: 10_000 },
-          )
-        : null,
-      canReadUsers ? adminFetch<unknown>('/api/v1/admin/users') : null,
-      canReadDlq
-        ? adminFetch<DlqSnapshot>('/api/v1/admin/ops/dlq', { timeoutMs: 8_000 })
-        : null,
-    ]);
+      try {
+        const [
+          pnlRes,
+          ordersRes,
+          rmaRes,
+          productsRes,
+          stockRes,
+          poRes,
+          funnelRes,
+          tryOnRes,
+          usersRes,
+        ] = await Promise.all([
+          fetchPnlWithDashboardSignal(roles, signal, 12_000),
+          canReadOrders
+            ? fetchWithDashboardSignal<unknown>('/api/v1/admin/orders', signal)
+            : null,
+          canReadOrders
+            ? fetchWithDashboardSignal<unknown>('/api/v1/admin/rma', signal)
+            : null,
+          canReadCatalog
+            ? fetchWithDashboardSignal<unknown>(
+                '/api/v1/admin/products?limit=200&pageSize=200',
+                signal,
+              )
+            : null,
+          canReadInventory
+            ? fetchWithDashboardSignal<unknown>(
+                '/api/v1/admin/inventory/stock-levels?limit=2500',
+                signal,
+              )
+            : null,
+          canReadPo
+            ? fetchWithDashboardSignal<unknown>(
+                '/api/v1/admin/procurement/purchase-orders',
+                signal,
+              )
+            : null,
+          canReadAiFunnel
+            ? fetchWithDashboardSignal<AiFunnelSnapshot>(
+                '/api/v1/admin/ops/ai-funnel',
+                signal,
+                12_000,
+              )
+            : null,
+          canReadTryOn
+            ? fetchWithDashboardSignal<TryOnDemandSummarySnapshot>(
+                '/api/v1/admin/tryon/demand-summary',
+                signal,
+                10_000,
+              )
+            : null,
+          canReadUsers
+            ? fetchWithDashboardSignal<unknown>('/api/v1/admin/users', signal)
+            : null,
+        ]);
 
-    if (pnlRes?.ok && pnlRes.data) setPnlWaterfall(pnlRes.data);
-    if (ordersRes?.ok) setOrders(extractList<OrderDTO>(ordersRes.data));
-    if (rmaRes?.ok) setRmas(extractList<RmaRequestDTO>(rmaRes.data));
-    if (productsRes?.ok)
-      setProducts(extractList<ProductSpuDto>(productsRes.data));
-    if (stockRes?.ok)
-      setStockLevels(extractList<StockLevelAdminDto>(stockRes.data));
-    if (poRes?.ok)
-      setPurchaseOrders(extractList<PurchaseOrderDTO>(poRes.data));
-    if (clusterRes?.ok && clusterRes.data) setHealthCluster(clusterRes.data);
-    if (funnelRes?.ok && funnelRes.data) setAiFunnel(funnelRes.data);
-    if (tryOnRes?.ok && tryOnRes.data) setTryOnDemand(tryOnRes.data);
-    if (usersRes?.ok) setUsers(extractList<UserSummaryDto>(usersRes.data));
-    if (dlqRes?.ok && dlqRes.data) {
-      const totalMsgs = (dlqRes.data.queues ?? []).reduce(
-        (sum, q) => sum + (Number(q.messageCount) || 0),
-        0,
-      );
-      setDlqCount(totalMsgs);
-    }
+        if (signal.aborted || dashboardAbortRef.current !== abortController) {
+          return;
+        }
 
-    setLastUpdatedLabel(formatClock(new Date()));
-    hasLoadedOnceRef.current = true;
-    setLoading(false);
-  }, [
-    roles,
-    canReadOrders,
-    canReadCatalog,
-    canReadInventory,
-    canReadPo,
-    canReadOpsCluster,
-    canReadAiFunnel,
-    canReadTryOn,
-    canReadUsers,
-    canReadDlq,
-  ]);
+        if (pnlRes?.ok && pnlRes.data) setPnlWaterfall(pnlRes.data);
+        if (ordersRes?.ok) setOrders(extractList<OrderDTO>(ordersRes.data));
+        if (rmaRes?.ok) setRmas(extractList<RmaRequestDTO>(rmaRes.data));
+        if (productsRes?.ok)
+          setProducts(extractList<ProductSpuDto>(productsRes.data));
+        if (stockRes?.ok)
+          setStockLevels(extractList<StockLevelAdminDto>(stockRes.data));
+        if (poRes?.ok)
+          setPurchaseOrders(extractList<PurchaseOrderDTO>(poRes.data));
+        if (funnelRes?.ok && funnelRes.data) setAiFunnel(funnelRes.data);
+        if (tryOnRes?.ok && tryOnRes.data) setTryOnDemand(tryOnRes.data);
+        if (usersRes?.ok) setUsers(extractList<UserSummaryDto>(usersRes.data));
+
+        setLastUpdatedLabel(formatClock(new Date()));
+        hasLoadedOnceRef.current = true;
+        setLoading(false);
+      } finally {
+        if (dashboardAbortRef.current === abortController) {
+          dashboardAbortRef.current = null;
+          dashboardInFlightRef.current = false;
+        }
+      }
+    },
+    [
+      roles,
+      canReadOrders,
+      canReadCatalog,
+      canReadInventory,
+      canReadPo,
+      canReadAiFunnel,
+      canReadTryOn,
+      canReadUsers,
+    ],
+  );
+
+  // Abort any in-flight dashboard fetches immediately when switching tabs or unmounting
+  useEffect(() => {
+    return () => {
+      dashboardAbortRef.current?.abort();
+      dashboardAbortRef.current = null;
+      dashboardInFlightRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     void loadDashboardData(false);
   }, [loadDashboardData, refreshNonce]);
 
   useEffect(() => {
-    if (syncTick <= 0) return;
+    if (syncTick <= 0 || dashboardInFlightRef.current) return;
+    if (Date.now() - lastDashboardSyncAtRef.current < 55_000) {
+      return;
+    }
     void loadDashboardData(true);
   }, [loadDashboardData, syncTick]);
+
+  // 60s background auto-sync on DashboardOverviewTab (eliminating 15s burst congestion):
+  // - Pauses ONLY when `document.visibilityState === 'hidden'` (multi-window / DevTools /
+  //   2-monitor operations stay live without window-focus gating).
+  // - Skips overlapping ticks when a previous refresh wave is still in-flight.
+  useEffect(() => {
+    const pollTimer = window.setInterval(() => {
+      if (
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden') ||
+        dashboardInFlightRef.current
+      ) {
+        return;
+      }
+      if (Date.now() - lastDashboardSyncAtRef.current < 55_000) {
+        return;
+      }
+      void loadDashboardData(true);
+    }, 60_000);
+
+    return () => {
+      window.clearInterval(pollTimer);
+    };
+  }, [loadDashboardData]);
+
+  // Throttled (>= 60_000 ms) single refresh when browser tab returns to `'visible'`
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return undefined;
+    }
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        dashboardInFlightRef.current
+      ) {
+        return;
+      }
+      if (Date.now() - lastDashboardSyncAtRef.current < 60_000) {
+        return;
+      }
+      void loadDashboardData(true);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [loadDashboardData]);
 
   // Derived operational KPIs
   const metrics = useMemo(() => {
@@ -650,23 +800,16 @@ export function DashboardOverviewTab({
     ).length;
     const totalRmas = Math.max(rmas.length, aiFunnel?.orders?.totalRmas ?? 0);
 
-    const effectiveDoneCount =
-      orders.length > 0
-        ? completedOrders
-        : Number(aiFunnel?.orders?.deliveredOrders ?? 0);
+    const sqlTotalOrders = Number(aiFunnel?.orders?.totalOrders ?? 0);
+    const sqlDeliveredOrders = Number(aiFunnel?.orders?.deliveredOrders ?? 0);
     const orderCompletionPct =
-      totalOrders > 0
-        ? Math.min(
-            100,
-            Math.round(
-              ((effectiveDoneCount +
-                orders.filter((o) => o.status === OrderStatus.CONFIRMED)
-                  .length) /
-                totalOrders) *
-                100,
-            ),
-          )
-        : 0;
+      sqlTotalOrders > 0 && sqlTotalOrders >= orders.length && sqlDeliveredOrders > 0
+        ? Math.min(100, Math.round((sqlDeliveredOrders / sqlTotalOrders) * 100))
+        : orders.length > 0
+          ? Math.min(100, Math.round((completedOrders / orders.length) * 100))
+          : totalOrders > 0
+            ? Math.min(100, Math.round((sqlDeliveredOrders / totalOrders) * 100))
+            : 0;
     const slaCompletionPct =
       totalOrders > 0
         ? Math.max(
@@ -725,20 +868,37 @@ export function DashboardOverviewTab({
         0,
     );
 
-    // Inventory metrics (aggregate by unique warehouse+sku rows or fallback to products)
+    // Inventory metrics (aggregate by distinct skuId across warehouses to match /v1/inventory/ops/summary)
     let outOfStockCount = 0;
     let lowStockCount = 0;
     let healthyStockCount = 0;
     let totalAvailableUnits = 0;
+    let distinctSkuCount = 0;
     const warehouseCodes = new Set<string>();
 
     if (stockLevels.length > 0) {
+      const bySku = new Map<string, { avail: number; threshold: number }>();
       for (const row of stockLevels) {
         warehouseCodes.add(row.warehouseCode);
-        totalAvailableUnits += Number(row.availableQty) || 0;
-        if (row.availableQty <= 0) {
+        const qty = Math.max(0, Number(row.availableQty) || 0);
+        totalAvailableUnits += qty;
+        const rowThreshold =
+          typeof row.safetyThreshold === 'number' && row.safetyThreshold >= 0
+            ? row.safetyThreshold
+            : 3;
+        const existing = bySku.get(row.skuId);
+        if (existing) {
+          existing.avail += qty;
+          existing.threshold = Math.min(existing.threshold, rowThreshold);
+        } else {
+          bySku.set(row.skuId, { avail: qty, threshold: rowThreshold });
+        }
+      }
+      distinctSkuCount = bySku.size;
+      for (const agg of bySku.values()) {
+        if (agg.avail <= 0) {
           outOfStockCount += 1;
-        } else if (row.availableQty <= 3 || row.lowStockWarning) {
+        } else if (agg.avail <= agg.threshold) {
           lowStockCount += 1;
         } else {
           healthyStockCount += 1;
@@ -759,8 +919,8 @@ export function DashboardOverviewTab({
     }
 
     const totalSkuRows =
-      stockLevels.length > 0
-        ? stockLevels.length
+      distinctSkuCount > 0
+        ? distinctSkuCount
         : outOfStockCount + lowStockCount + healthyStockCount;
 
     // Procurement & IAM metrics
@@ -787,33 +947,19 @@ export function DashboardOverviewTab({
       ),
     ).length;
 
-    // Services health
-    const clusterServices = healthCluster?.services ?? [];
-    const servicesTotal =
-      clusterServices.length > 0
-        ? clusterServices.length
-        : (liveOverview?.ledger.modules.length ?? 11);
-    const servicesReady =
-      clusterServices.length > 0
-        ? clusterServices.filter((s) => normalizeNodeUp(s.status)).length
-        : liveOverview
-          ? liveOverview.ledger.modules.filter((m) => m.status === 'active')
-              .length
-          : bffOnline
-            ? servicesTotal
-            : 0;
-
-    const ollamaModel =
-      aiFunnel?.localAi?.activeMainModel ??
-      healthCluster?.ollama?.activeMainModel ??
-      'qwen3.5:4b';
+    const servicesTotal = liveOverview?.ledger.modules.length ?? 11;
+    const servicesReady = liveOverview
+      ? liveOverview.ledger.modules.filter((m) => m.status === 'active').length
+      : bffOnline
+        ? servicesTotal
+        : 0;
 
     const rmaRatePct =
       totalOrders > 0 ? Number(((totalRmas / totalOrders) * 100).toFixed(1)) : 0;
 
     return {
       totalOrders,
-      completedOrders: effectiveDoneCount,
+      completedOrders: Math.max(completedOrders, sqlDeliveredOrders),
       activeInProgressOrders,
       pendingOrdersCount,
       latePaymentOrders,
@@ -842,7 +988,6 @@ export function DashboardOverviewTab({
       internalStaffCount,
       servicesReady,
       servicesTotal,
-      ollamaModel,
     };
   }, [
     orders,
@@ -852,7 +997,6 @@ export function DashboardOverviewTab({
     stockLevels,
     purchaseOrders,
     users,
-    healthCluster,
     aiFunnel,
     tryOnDemand,
     liveOverview,
@@ -925,7 +1069,10 @@ export function DashboardOverviewTab({
     }
 
     for (const day of Object.keys(dailyTryOns)) {
-      earliestTs = Math.min(earliestTs, Date.parse(day));
+      const parsed = Date.parse(day);
+      if (!Number.isNaN(parsed)) {
+        earliestTs = Math.min(earliestTs, parsed);
+      }
     }
 
     if (timeframe === 'all') {
@@ -1032,7 +1179,8 @@ export function DashboardOverviewTab({
 
   const recentQueuePag = usePagination(recentQueue, {
     defaultPageSize: 6,
-    pageSizeOptions: [6, 10, 20],
+    pageSizeOptions: [6, 10, 20, 50],
+    resetDeps: [timeframe],
   });
 
   // Category Donut slices from live products
@@ -1137,25 +1285,6 @@ export function DashboardOverviewTab({
     [categorySlices],
   );
 
-  const clusterServiceNodes = useMemo(() => {
-    const raw = healthCluster?.services ?? [];
-    if (raw.length > 0) {
-      return raw.slice(0, 11).map((svc, idx) => ({
-        id: `${svc.name}-${idx}`,
-        label: svc.name.replace(/^atelier-|^tryvibe-/i, ''),
-        online: normalizeNodeUp(svc.status),
-        latencyMs: svc.latencyMs ?? null,
-      }));
-    }
-    const fallbackMods = liveOverview?.ledger.modules ?? [];
-    return fallbackMods.slice(0, 11).map((m, idx) => ({
-      id: `${m.label}-${idx}`,
-      label: m.label,
-      online: m.status === 'active',
-      latencyMs: null,
-    }));
-  }, [healthCluster?.services, liveOverview?.ledger.modules]);
-
   // Order status bar distribution for Row 4 Right
   const statusBar = useMemo(() => {
     const done = metrics.completedOrders;
@@ -1193,55 +1322,60 @@ export function DashboardOverviewTab({
     metrics.latePaymentOrders,
   ]);
 
-  // Semantic theme tokens (Default Warm Atelier Light vs Optional Dark Espresso)
+  // Modern Retail Ops semantic theme tokens (Crisp Light #F6F6F7/#FFFFFF & Dark #0F1012/#17181C)
   const ui = darkMode
     ? {
-        card: 'border-[#B08A4A]/25 bg-[#1B140F] shadow-[0_8px_28px_rgba(0,0,0,0.28)]',
+        card: 'border-[var(--adm-border)] bg-[var(--adm-surface)] shadow-sm',
         cardInteractive:
-          'border-[#B08A4A]/25 bg-[#1B140F] hover:border-[#EBCF8F]/45 shadow-[0_8px_28px_rgba(0,0,0,0.28)]',
-        subCard: 'border-[#B08A4A]/20 bg-[#241B14]',
-        divider: 'border-[#B08A4A]/18',
-        heading: 'text-[#FBF7EF]',
-        body: 'text-[#E3D3BC]',
-        muted: 'text-[#A8947D]',
-        goldText: 'text-[#EBCF8F]',
-        iconBox: 'border-[#B08A4A]/30 bg-[#2A1F17] text-[#EBCF8F]',
-        pillGold: 'border-[#EBCF8F]/35 bg-[#2D2117] text-[#EBCF8F]',
+          'border-[var(--adm-border)] bg-[var(--adm-surface)] hover:border-[var(--adm-border-strong)] shadow-sm',
+        subCard: 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)]',
+        divider: 'border-[var(--adm-border)]',
+        heading: 'text-[var(--adm-text)]',
+        body: 'text-zinc-300',
+        muted: 'text-[var(--adm-text-muted)]',
+        goldText: 'text-[var(--adm-text)]',
+        iconBox:
+          'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
+        pillGold: 'border-white/20 bg-white/10 text-[#F4F4F5]',
         pillEmerald: 'border-emerald-500/35 bg-emerald-950/60 text-emerald-300',
         pillAmber: 'border-amber-500/35 bg-amber-950/60 text-amber-300',
         pillRose: 'border-rose-500/35 bg-rose-950/60 text-rose-300',
-        pillNeutral: 'border-[#B08A4A]/20 bg-[#261D16] text-[#C8B8A2]',
-        tabActive: 'bg-[#C8A15E] text-[#17100B] font-semibold',
+        pillNeutral:
+          'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]',
+        tabActive:
+          'bg-[var(--adm-text)] text-[var(--adm-surface)] font-semibold',
         tabIdle:
-          'border border-[#B08A4A]/25 bg-[#241B14] text-[#C8B8A2] hover:border-[#EBCF8F]/45 hover:text-[#FBF7EF]',
-        chartGrid: 'rgba(235, 207, 143, 0.12)',
-        chartAxis: '#A8947D',
-        ringTrack: 'rgba(235, 207, 143, 0.16)',
-        tooltipBg: 'border-[#EBCF8F]/40 bg-[#140E0A]/95 text-[#FBF7EF]',
+          'border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] hover:border-[var(--adm-border-strong)] hover:text-[var(--adm-text)]',
+        chartGrid: 'rgba(255, 255, 255, 0.09)',
+        chartAxis: '#A1A1AA',
+        ringTrack: 'rgba(255, 255, 255, 0.12)',
+        tooltipBg: 'border-white/20 bg-[#17181C]/95 text-[#F4F4F5]',
       }
     : {
-        card: 'border-[#B08A4A]/25 bg-[#FFFDF9] shadow-[0_2px_10px_rgba(28,20,16,0.04)]',
+        card: 'border-[var(--adm-border)] bg-[var(--adm-surface)] shadow-2xs',
         cardInteractive:
-          'border-[#B08A4A]/25 bg-[#FFFDF9] hover:border-[#B08A4A]/60 shadow-[0_2px_10px_rgba(28,20,16,0.04)] hover:shadow-[0_6px_18px_rgba(28,20,16,0.07)]',
-        subCard: 'border-[#B08A4A]/20 bg-[#FBF7EF]',
-        divider: 'border-[#B08A4A]/18',
-        heading: 'text-[#1C1410]',
-        body: 'text-[#4A3B31]',
-        muted: 'text-[#7A6A5B]',
-        goldText: 'text-[#8A672C]',
-        iconBox: 'border-[#B08A4A]/30 bg-[#F4EBDA] text-[#8A672C]',
-        pillGold: 'border-[#B08A4A]/40 bg-[#F4EBDA] text-[#7A571F]',
-        pillEmerald: 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]',
-        pillAmber: 'border-[#D9822B]/40 bg-[#FFF6E5] text-[#9A5B13]',
-        pillRose: 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]',
-        pillNeutral: 'border-[#B08A4A]/25 bg-[#F4EBDA]/70 text-[#5C4B41]',
-        tabActive: 'bg-[#1C1410] text-[#EBCF8F] font-semibold',
+          'border-[var(--adm-border)] bg-[var(--adm-surface)] hover:border-[var(--adm-border-strong)] shadow-2xs hover:shadow-xs',
+        subCard: 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)]',
+        divider: 'border-[var(--adm-border)]',
+        heading: 'text-[var(--adm-text)]',
+        body: 'text-zinc-700',
+        muted: 'text-[var(--adm-text-muted)]',
+        goldText: 'text-[var(--adm-text)]',
+        iconBox:
+          'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
+        pillGold: 'border-[#D4D4D0] bg-[#F6F6F5] text-[#111111]',
+        pillEmerald: 'border-[#15803D]/30 bg-[#ECFDF5] text-[#15803D]',
+        pillAmber: 'border-[#B45309]/30 bg-[#FFFBEB] text-[#B45309]',
+        pillRose: 'border-[#C81E1E]/30 bg-[#FEF2F2] text-[#C81E1E]',
+        pillNeutral:
+          'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]',
+        tabActive: 'bg-[#111111] text-white font-semibold',
         tabIdle:
-          'border border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#1C1410]/50 hover:text-[#1C1410]',
-        chartGrid: 'rgba(176, 138, 74, 0.16)',
-        chartAxis: '#7A6A5B',
-        ringTrack: 'rgba(176, 138, 74, 0.18)',
-        tooltipBg: 'border-[#B08A4A]/50 bg-[#1C1410] text-[#FBF7EF]',
+          'border border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text-muted)] hover:border-[var(--adm-border-strong)] hover:text-[var(--adm-text)]',
+        chartGrid: 'rgba(17, 17, 17, 0.08)',
+        chartAxis: '#666660',
+        ringTrack: 'rgba(17, 17, 17, 0.10)',
+        tooltipBg: 'border-[#111111]/20 bg-[#111111] text-white',
       };
 
   const pillClassByTone = (tone: RecentQueueItem['statusTone']): string => {
@@ -1276,24 +1410,23 @@ export function DashboardOverviewTab({
 
   return (
     <div data-testid="dashboard-overview-tab" className="space-y-5">
-      {/* ROW 1 — Welcome Control Center Luxury Banner */}
+      {/* ROW 1 — Modern Retail Ops Control Center Banner */}
       <section
         data-testid="dashboard-welcome-banner"
-        className="relative overflow-hidden rounded-2xl border border-[#B08A4A]/35 bg-gradient-to-r from-[#19120D] via-[#241A13] to-[#1D1510] px-6 py-5 text-[#FBF7EF] shadow-[0_10px_30px_rgba(22,16,12,0.22)]"
+        className="relative overflow-hidden rounded-xl border border-white/10 bg-[#111214] px-6 py-5 text-white shadow-sm"
       >
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -right-20 -top-20 h-56 w-56 rounded-full bg-[#EBCF8F]/12 blur-3xl"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-24 left-1/3 h-48 w-64 rounded-full bg-[#B08A4A]/10 blur-3xl"
-        />
+          className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl"
+        >
+          <div className="pointer-events-none absolute right-0 top-0 h-48 w-48 rounded-full bg-white/[0.04] blur-3xl" />
+          <div className="pointer-events-none absolute bottom-0 left-1/3 h-36 w-64 rounded-full bg-white/[0.03] blur-3xl" />
+        </div>
 
         <div className="relative flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/35 bg-[#2B1F17] px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#EBCF8F]">
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-white">
                 <span className="relative flex h-2 w-2 items-center justify-center">
                   {bffOnline ? (
                     <span
@@ -1307,29 +1440,27 @@ export function DashboardOverviewTab({
                     }`}
                   />
                 </span>
-                LIVE CONTROL CENTER
+                BÀN TRỰC HÔM NAY
               </span>
-              <span className="font-mono text-[11px] text-[#DECBB1]/85">
+              <span className="whitespace-nowrap font-mono text-[11px] tabular-nums text-zinc-400">
                 Cập nhật lúc {lastUpdatedLabel}
               </span>
               {loading && !hasLoadedOnceRef.current ? (
-                <span className="font-mono text-[10px] text-[#EBCF8F]/75">
+                <span className="font-mono text-[10px] text-zinc-300">
                   · Đang đồng bộ dữ liệu...
                 </span>
               ) : null}
             </div>
 
-            <h2 className="font-editorial text-2xl font-medium leading-snug tracking-wide text-[#FBF7EF] sm:text-[28px]">
-              Xin chào Quản trị viên, chúc bạn một ngày điều hành Atelier hiệu
-              quả!
+            <h2 className="text-xl font-semibold leading-snug tracking-tight text-white sm:text-2xl">
+              Bàn Trực Ca Ngày — Việc cần xử lý &amp; dòng tiền thực hôm nay
             </h2>
 
-            <p className="text-xs text-[#DFCDAE]/80">
-              Phiên nội bộ <span className="font-mono text-[#EBCF8F]">{userEmail}</span>{' '}
-              · <AnimatedTelemetryNumber value={metrics.totalOrders} format="integer" /> đơn hàng ·{' '}
-              <AnimatedTelemetryNumber value={metrics.totalSkuRows} format="integer" /> SKU kho ·{' '}
-              <AnimatedTelemetryNumber value={metrics.servicesReady} format="integer" />/
-              {metrics.servicesTotal} dịch vụ trực tuyến
+            <p className="text-xs tabular-nums text-zinc-400">
+              Phiên trực <span className="font-mono text-white">{userEmail}</span>{' '}
+              · <AnimatedTelemetryNumber value={metrics.pendingOrdersCount} format="integer" /> đơn chờ xử lý ·{' '}
+              <AnimatedTelemetryNumber value={metrics.openRmaCount} format="integer" /> phiếu đổi trả ·{' '}
+              <AnimatedTelemetryNumber value={metrics.outOfStockCount + metrics.lowStockCount} format="integer" /> SKU sắp cạn
             </p>
           </div>
 
@@ -1337,7 +1468,7 @@ export function DashboardOverviewTab({
             <button
               type="button"
               onClick={() => onNavigateTab(primaryCtaTarget)}
-              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#C8A15E] to-[#EBCF8F] px-4 py-2.5 text-xs font-semibold text-[#17100B] shadow-sm transition-all hover:brightness-105"
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-white px-4 py-2.5 text-xs font-semibold text-[#111111] shadow-xs transition-colors hover:bg-zinc-200"
             >
               <span>{primaryCtaLabel}</span>
             </button>
@@ -1345,12 +1476,257 @@ export function DashboardOverviewTab({
             <button
               type="button"
               onClick={onOpenCopilot}
-              className="inline-flex items-center gap-2 rounded-xl border border-[#EBCF8F]/40 bg-[#2A1E16]/90 px-4 py-2.5 text-xs font-medium text-[#F4E3C1] transition-colors hover:border-[#EBCF8F] hover:bg-[#36261B]"
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-medium text-white transition-colors hover:border-white/40 hover:bg-white/10"
             >
-              <SparklesIcon size={15} className="text-[#EBCF8F]" />
-              <span>Thẩm định AI &amp; Copilot</span>
+              <SparklesIcon size={15} className="text-zinc-200" />
+              <span>Trợ lý Ca Trực AI</span>
             </button>
           </div>
+        </div>
+
+        {/* 6 Shift Action Quick-Jump Cards */}
+        <div
+          data-testid="dashboard-shift-actions-strip"
+          className="relative mt-4 grid grid-cols-1 gap-2.5 border-t border-white/10 pt-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6"
+        >
+          {(
+            [
+              {
+                id: 'shift-pack-ship',
+                label: 'Đơn chờ soạn & đóng gói',
+                count: metrics.pendingOrdersCount,
+                urgent: metrics.pendingOrdersCount > 0,
+                tab: 'orders' as AdminTabKey,
+                onJump: () => {
+                  dispatchAdminNavigate({ tab: 'orders', subTab: 'ORDERS' });
+                  onNavigateTab('orders');
+                },
+              },
+              {
+                id: 'shift-late-refund',
+                label: 'Chuyển khoản trễ cần hoàn',
+                count: metrics.latePaymentOrders,
+                urgent: metrics.latePaymentOrders > 0,
+                tab: 'orders' as AdminTabKey,
+                onJump: () => {
+                  dispatchAdminNavigate({
+                    tab: 'orders',
+                    subTab: 'ORDERS',
+                    searchQuery: 'LATE_PAYMENT',
+                  });
+                  onNavigateTab('orders');
+                },
+              },
+              {
+                id: 'shift-pending-rma',
+                label: 'Đổi trả & Bảo hành chờ duyệt',
+                count: metrics.openRmaCount,
+                urgent: metrics.openRmaCount > 0,
+                tab: 'orders' as AdminTabKey,
+                onJump: () => {
+                  dispatchAdminNavigate({
+                    tab: 'orders',
+                    subTab: 'RMA',
+                    focusRma: true,
+                  });
+                  onNavigateTab('orders');
+                },
+              },
+              {
+                id: 'shift-pending-cskh',
+                label: 'Khách chờ CSKH hỗ trợ',
+                count: pendingCskhCount,
+                urgent: pendingCskhCount > 0,
+                tab: 'chatbot-sessions' as AdminTabKey,
+                onJump: () => onNavigateTab('chatbot-sessions'),
+              },
+              {
+                id: 'shift-low-stock',
+                label: 'SKU hết / tồn thấp',
+                count: metrics.outOfStockCount + metrics.lowStockCount,
+                urgent: metrics.outOfStockCount > 0,
+                tab: 'inventory' as AdminTabKey,
+                onJump: () => {
+                  dispatchAdminNavigate({
+                    tab: 'inventory',
+                    stockFilter: 'LOW_OUT',
+                  });
+                  onNavigateTab('inventory');
+                },
+              },
+              {
+                id: 'shift-open-po',
+                label: 'Đơn nhập PO chờ GRN',
+                count: metrics.openPos,
+                urgent: metrics.openPos > 0,
+                tab: 'procurement' as AdminTabKey,
+                onJump: () => onNavigateTab('procurement'),
+              },
+            ] as const
+          ).map((act) => {
+            const permitted = canAccessAdminTab(roles, act.tab);
+            return (
+              <button
+                key={act.id}
+                type="button"
+                data-testid={act.id}
+                disabled={!permitted}
+                onClick={() => permitted && act.onJump()}
+                className="flex items-center justify-between gap-2 rounded-xl border border-white/12 bg-white/[0.04] px-3.5 py-2.5 text-left text-xs transition-colors hover:border-white/30 hover:bg-white/[0.08] disabled:cursor-default disabled:opacity-55"
+              >
+                <span className="truncate text-zinc-200" title={act.label}>
+                  {act.label}
+                </span>
+                <span
+                  className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
+                    act.urgent
+                      ? 'bg-amber-400 text-[#111111]'
+                      : 'bg-white/12 text-zinc-200'
+                  }`}
+                >
+                  {act.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* ROW 1B — 1-Click Real-Data Financial Pulse Strip (Doanh Thu · Nhập Kho · Thu Chi) */}
+      <section
+        data-testid="dashboard-financial-pulse-strip"
+        aria-label="Mạch tài chính thực tế trong tháng"
+        className="grid grid-cols-1 gap-3.5 md:grid-cols-3"
+      >
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3.5 ${ui.card}`}
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--adm-text-muted)]">
+              <AdminNavIcon tab="analytics-bi" size={14} className="shrink-0" />
+              <span className="truncate">
+                Doanh thu hàng thuần tháng này ({financialPulse.monthLabel})
+              </span>
+            </div>
+            <p className="adm-tabular mt-1 font-mono text-xl font-bold tabular-nums">
+              {formatVnd(financialPulse.monthNetRevenueVnd)}
+            </p>
+            <p className={`mt-0.5 truncate text-[11px] ${ui.muted}`}>
+              {financialPulse.monthValidOrders} đơn hợp lệ đã ghi nhận
+            </p>
+          </div>
+          {canAccessAdminTab(roles, 'analytics-bi') ? (
+            <button
+              type="button"
+              data-testid="pulse-jump-analytics-bi"
+              onClick={() => onNavigateTab('analytics-bi')}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--adm-text)] transition-colors hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
+            >
+              <span>Xem biểu đồ</span>
+              <ChevronRightIcon size={13} />
+            </button>
+          ) : null}
+        </div>
+
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3.5 ${ui.card}`}
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--adm-text-muted)]">
+              <AdminNavIcon
+                tab="inbound-analytics"
+                size={14}
+                className="shrink-0"
+              />
+              <span className="truncate">
+                Giá trị đã nhập kho tháng này ({financialPulse.monthLabel})
+              </span>
+            </div>
+            {canReadInboundPulse ? (
+              <>
+                <p className="adm-tabular mt-1 font-mono text-xl font-bold tabular-nums">
+                  {formatVnd(financialPulse.monthInboundCompletedVnd)}
+                </p>
+                <p className={`mt-0.5 truncate text-[11px] ${ui.muted}`}>
+                  Vốn tồn kho hiện hữu:{' '}
+                  <span className="font-mono font-medium tabular-nums">
+                    {formatVnd(financialPulse.inventoryValuationVnd)}
+                  </span>
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="mt-1 text-sm font-semibold text-[var(--adm-text-muted)]">
+                  Đã ẩn theo phân quyền
+                </p>
+                <p className={`mt-0.5 truncate text-[11px] ${ui.muted}`}>
+                  Chỉ tài khoản kho và quản trị xem giá nhập
+                </p>
+              </>
+            )}
+          </div>
+          {canAccessAdminTab(roles, 'inbound-analytics') ? (
+            <button
+              type="button"
+              data-testid="pulse-jump-inbound-analytics"
+              onClick={() => onNavigateTab('inbound-analytics')}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--adm-text)] transition-colors hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
+            >
+              <span>Vốn nhập kho</span>
+              <ChevronRightIcon size={13} />
+            </button>
+          ) : null}
+        </div>
+
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3.5 ${ui.card}`}
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--adm-text-muted)]">
+              <AdminNavIcon
+                tab="cashflow-ledger"
+                size={14}
+                className="shrink-0"
+              />
+              <span className="truncate">
+                Dòng tiền thực thu − chi ({financialPulse.monthLabel})
+              </span>
+            </div>
+            <p
+              className={`adm-tabular mt-1 font-mono text-xl font-bold tabular-nums ${
+                financialPulse.monthNetCashflowVnd >= 0
+                  ? darkMode
+                    ? 'text-emerald-300'
+                    : 'text-emerald-700'
+                  : darkMode
+                    ? 'text-rose-300'
+                    : 'text-rose-700'
+              }`}
+            >
+              {formatVnd(financialPulse.monthNetCashflowVnd)}
+            </p>
+            <p className={`mt-0.5 truncate text-[11px] ${ui.muted}`}>
+              Thu:{' '}
+              <span className="font-mono tabular-nums">
+                {formatVnd(financialPulse.monthCashInVnd)}
+              </span>{' '}
+              · Chi:{' '}
+              <span className="font-mono tabular-nums">
+                {formatVnd(financialPulse.monthCashOutVnd)}
+              </span>
+            </p>
+          </div>
+          {canReadCashflowPulse ? (
+            <button
+              type="button"
+              data-testid="pulse-jump-cashflow-ledger"
+              onClick={() => onNavigateTab('cashflow-ledger')}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--adm-text)] transition-colors hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
+            >
+              <span>Mở sổ quỹ</span>
+              <ChevronRightIcon size={13} />
+            </button>
+          ) : null}
         </div>
       </section>
 
@@ -1417,8 +1793,8 @@ export function DashboardOverviewTab({
           testId="kpi-ai-tryon"
           cardIndex={1}
           isDark={darkMode}
-          title="Phòng Thử Đồ AI"
-          icon={<AdminNavIcon tab="tryon-hub" size={14} />}
+          title="Chuyển đổi Thử Đồ & Mua sắm"
+          icon={<AdminNavIcon tab="payments" size={14} />}
           value={metrics.tryOnSessions}
           valueFormat="integer"
           unitLabel="lượt"
@@ -1438,19 +1814,19 @@ export function DashboardOverviewTab({
           }}
           footerLeft={
             <>
-              Cache <AnimatedTelemetryNumber value={metrics.cacheHitPct} format="percent" /> ·{' '}
-              <AnimatedTelemetryNumber value={metrics.addToCartAfterTryOn} /> thêm giỏ
+              <AnimatedTelemetryNumber value={metrics.addToCartAfterTryOn} /> thêm giỏ ·{' '}
+              <AnimatedTelemetryNumber value={metrics.openRmaCount} /> đổi trả mở
             </>
           }
           footerRight={
             <span
               className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${ui.pillGold}`}
             >
-              AI VTON &amp; RAG
+              Báo cáo P&amp;L
             </span>
           }
           onClick={() =>
-            canAccessAdminTab(roles, 'tryon-hub') && onNavigateTab('tryon-hub')
+            canAccessAdminTab(roles, 'reports') && onNavigateTab('reports')
           }
         />
 
@@ -1504,7 +1880,7 @@ export function DashboardOverviewTab({
           isDark={darkMode}
           title="Thu mua B2B & IAM"
           icon={<AdminNavIcon tab="procurement" size={14} />}
-          value={metrics.totalPos + metrics.totalUsers}
+          value={metrics.openPos}
           valueFormat="integer"
           subtitle={
             <span className={`font-mono text-[11px] ${ui.goldText}`}>
@@ -1554,16 +1930,16 @@ export function DashboardOverviewTab({
       </section>
 
       {/* ROW 3 — Asymmetric 2-Column Command Grid (Live Combo Growth Chart + Recent Orders & RMA Queue) */}
-      <section className="grid grid-cols-1 gap-5 xl:grid-cols-[1.62fr_1fr]">
+      <section className="grid min-w-0 grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.62fr)_minmax(0,1fr)]">
         {/* Left: Live Combo Growth Chart */}
         <div
           data-testid="dashboard-timeframe-tabs"
-          className={`rounded-2xl border p-5 ${ui.card}`}
+          className={`min-w-0 overflow-hidden rounded-xl border p-5 ${ui.card}`}
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h3
-                className={`font-editorial text-xl font-semibold tracking-wide ${ui.heading}`}
+                className={`text-lg font-semibold tracking-tight ${ui.heading}`}
               >
                 Biểu đồ Tăng trưởng Đơn hàng &amp; Lượt Thử Đồ AI
               </h3>
@@ -1575,7 +1951,7 @@ export function DashboardOverviewTab({
 
             <div className="flex flex-wrap items-center gap-3 text-[11px]">
               <span className={`inline-flex items-center gap-1.5 ${ui.body}`}>
-                <span className="h-2.5 w-2.5 rounded-sm bg-gradient-to-b from-[#EBCF8F] to-[#B08A4A]" />
+                <span className="h-2.5 w-2.5 rounded-sm bg-[var(--adm-text)]" />
                 Số đơn hàng (Cột)
               </span>
               <span className={`inline-flex items-center gap-1.5 ${ui.body}`}>
@@ -1631,7 +2007,7 @@ export function DashboardOverviewTab({
 
         {/* Right: Recent Orders & RMA Quick Action Queue */}
         <div
-          className={`flex flex-col justify-between rounded-2xl border p-5 ${ui.card}`}
+          className={`flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border p-5 ${ui.card}`}
         >
           <div>
             <div className="flex items-start justify-between gap-2">
@@ -1742,7 +2118,7 @@ export function DashboardOverviewTab({
                                 item.rmaCode!,
                               )
                             }
-                            className="inline-flex items-center gap-1.5 rounded-md bg-[#1C1410] px-2.5 py-0.5 text-[10px] font-semibold text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--adm-text)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--adm-surface)] transition-opacity hover:opacity-90 disabled:opacity-50"
                           >
                             <span className="relative flex h-1.5 w-1.5 items-center justify-center">
                               <span
@@ -1771,7 +2147,23 @@ export function DashboardOverviewTab({
                           <button
                             type="button"
                             aria-label={`Mở chi tiết ${item.code}`}
-                            onClick={() => onNavigateTab('orders')}
+                            onClick={() => {
+                              dispatchAdminNavigate({
+                                tab: 'orders',
+                                subTab: item.kind === 'RMA' ? 'RMA' : 'ORDERS',
+                                ...(item.kind === 'RMA'
+                                  ? {
+                                      rmaCode: item.code,
+                                      searchQuery: item.code,
+                                      focusRma: true,
+                                    }
+                                  : {
+                                      orderCode: item.code,
+                                      searchQuery: item.code,
+                                    }),
+                              });
+                              onNavigateTab('orders');
+                            }}
                             className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${ui.tabIdle}`}
                           >
                             <ChevronRightIcon size={13} />
@@ -1801,9 +2193,9 @@ export function DashboardOverviewTab({
       </section>
 
       {/* ROW 4 — Bottom 2-Column Analytical Grid (Live Orbital Category Donut + Live ECG Health Stack) */}
-      <section className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+      <section className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Bottom Left: Live Orbital Category Donut Chart */}
-        <div className={`rounded-2xl border p-5 ${ui.card}`}>
+        <div className={`min-w-0 overflow-hidden rounded-xl border p-5 ${ui.card}`}>
           <div className="flex items-start justify-between gap-2">
             <div>
               <h3
@@ -1839,9 +2231,9 @@ export function DashboardOverviewTab({
           />
         </div>
 
-        {/* Bottom Right: Order Status Structure & System Microservices Health */}
+        {/* Bottom Right: Order Status Structure & Shift Cashflow Summary */}
         <div
-          className={`flex flex-col justify-between rounded-2xl border p-5 ${ui.card}`}
+          className={`flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border p-5 ${ui.card}`}
         >
           <div>
             <div className="flex items-start justify-between gap-2">
@@ -1849,16 +2241,15 @@ export function DashboardOverviewTab({
                 <h3
                   className={`font-editorial text-xl font-semibold tracking-wide ${ui.heading}`}
                 >
-                  Cơ cấu Trạng thái Đơn &amp; Sức khỏe Hệ thống
+                  Tiến độ Ca Trực &amp; Dòng Tiền Thực
                 </h3>
                 <p className={`mt-0.5 text-xs ${ui.muted}`}>
-                  Phân bổ tỷ lệ xử lý đơn hàng toàn hệ thống &amp; độ sẵn sàng
-                  cụm dịch vụ
+                  Tỷ lệ hoàn tất đơn hàng, cảnh báo hoàn tiền trễ &amp; doanh thu thuần thực thu
                 </p>
               </div>
               <span
                 className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${ui.iconBox}`}
-                title="Live Telemetry Heartbeat ECG"
+                title="Nhịp vận hành ca trực"
               >
                 <LiveEcgIcon
                   size={20}
@@ -1899,7 +2290,7 @@ export function DashboardOverviewTab({
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className={`rounded-xl border p-4 ${ui.subCard}`}>
               <p className={`text-[11px] font-medium ${ui.muted}`}>
-                Tỷ lệ hoàn tất SLA
+                Tỷ lệ hoàn tất SLA ca trực
               </p>
               <div className="mt-1.5 flex items-baseline justify-between gap-2">
                 <p
@@ -1925,51 +2316,39 @@ export function DashboardOverviewTab({
 
             <div
               onClick={() =>
-                canAccessAdminTab(roles, 'ops') && onNavigateTab('ops')
+                canAccessAdminTab(roles, 'payments') && onNavigateTab('payments')
               }
               className={`rounded-xl border p-4 transition-colors ${ui.subCard} ${
-                canAccessAdminTab(roles, 'ops')
-                  ? 'cursor-pointer hover:border-[#B08A4A]/55'
+                canAccessAdminTab(roles, 'payments')
+                  ? 'cursor-pointer hover:border-[var(--adm-border-strong)]'
                   : ''
               }`}
             >
               <p className={`text-[11px] font-medium ${ui.muted}`}>
-                Sức khỏe Microservices &amp; DLQ
+                Doanh thu thuần &amp; Đối soát
               </p>
               <div className="mt-1.5 flex items-baseline justify-between gap-2">
                 <p
                   className={`font-mono text-2xl font-bold tabular-nums ${ui.heading}`}
                 >
-                  <AnimatedTelemetryNumber value={metrics.servicesReady} />/
-                  {metrics.servicesTotal}
-                  <span className={`ml-1 text-xs font-medium ${ui.muted}`}>
-                    UP
-                  </span>
+                  <AnimatedTelemetryNumber
+                    value={metrics.netRevenueVnd}
+                    format="compactVnd"
+                  />
                 </p>
                 <span
                   className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                    dlqCount === 0 ? ui.pillEmerald : ui.pillRose
+                    metrics.openPos === 0 ? ui.pillEmerald : ui.pillAmber
                   }`}
                 >
-                  <AnimatedTelemetryNumber value={dlqCount} /> DLQ
+                  <AnimatedTelemetryNumber value={metrics.openPos} /> PO mở
                 </span>
               </div>
               <p className={`mt-1.5 truncate font-mono text-[11px] ${ui.muted}`}>
-                Ollama {metrics.ollamaModel} ·{' '}
-                {bffOnline ? 'BFF :4000 Live' : 'Chế độ cục bộ'}
+                GMV: {formatVnd(metrics.totalRevenueVnd)}
               </p>
             </div>
           </div>
-
-          {/* Live Microservices Pulse Beacon Strip */}
-          {clusterServiceNodes.length > 0 ? (
-            <div className="mt-3">
-              <LiveServiceClusterStrip
-                services={clusterServiceNodes}
-                isDark={darkMode}
-              />
-            </div>
-          ) : null}
         </div>
       </section>
     </div>

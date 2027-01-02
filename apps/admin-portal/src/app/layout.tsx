@@ -1,42 +1,36 @@
-import type { Metadata } from 'next';
-import {
-  Be_Vietnam_Pro,
-  Cormorant_Garamond,
-  Dancing_Script,
-} from 'next/font/google';
+import type { Metadata, Viewport } from 'next';
 import type { ReactNode } from 'react';
 import { LiveMotionProvider } from '@atelier/motion-kit';
+import { AdminPwaRegister } from '@/components/pwa/AdminPwaRegister';
+import '@atelier/ui-tokens/fonts.css';
 import './globals.css';
 
-const cormorant = Cormorant_Garamond({
-  subsets: ['latin', 'vietnamese'],
-  weight: ['300', '400', '500', '600', '700'],
-  style: ['normal', 'italic'],
-  variable: '--font-cormorant',
-  display: 'swap',
-  fallback: ['Georgia', 'Times New Roman', 'serif'],
-});
-
-const beVietnamPro = Be_Vietnam_Pro({
-  subsets: ['latin', 'vietnamese'],
-  weight: ['300', '400', '500', '600', '700'],
-  variable: '--font-be-vietnam-pro',
-  display: 'swap',
-  fallback: ['system-ui', '-apple-system', 'sans-serif'],
-});
-
-const dancingScript = Dancing_Script({
-  subsets: ['latin', 'vietnamese'],
-  weight: ['400', '500', '600', '700'],
-  variable: '--font-dancing-script',
-  display: 'swap',
-  fallback: ['cursive', 'serif'],
-});
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  themeColor: '#FFFFFF',
+};
 
 export const metadata: Metadata = {
-  title: 'Sổ Cái Điều Hành · TryVibe Admin Portal',
+  title: 'TryVibe Fashion Store · Quản trị Hệ thống',
   description:
-    'Cổng quản trị nội bộ tách biệt vật lý (ADMIN_PORTAL :3001) với bảo vệ RBAC, xác thực 2FA TOTP và Trợ lý MCP Copilot Human-in-the-Loop.',
+    'Cổng quản trị nội bộ TryVibe Fashion Store với phân quyền chặt chẽ, xác thực 2FA TOTP và Trợ lý TryVibe Fashion Store AI.',
+  applicationName: 'TryVibe Fashion Store Ops',
+  appleWebApp: {
+    capable: true,
+    title: 'TryVibe Fashion Store',
+    statusBarStyle: 'black-translucent',
+  },
+  icons: {
+    icon: [
+      { url: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+    ],
+    apple: [
+      { url: '/icons/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
+    ],
+  },
 };
 
 interface RootLayoutProps {
@@ -45,11 +39,9 @@ interface RootLayoutProps {
 
 export default function RootLayout({ children }: RootLayoutProps) {
   return (
-    <html
-      lang="vi"
-      className={`${cormorant.variable} ${beVietnamPro.variable} ${dancingScript.variable}`}
-    >
-      <body className="min-h-screen bg-[#FBF7EF] text-[#2B2019]">
+    <html lang="vi">
+      <body className="min-h-dvh bg-[var(--adm-canvas)] text-[var(--adm-text)] antialiased">
+        <AdminPwaRegister />
         <LiveMotionProvider>{children}</LiveMotionProvider>
       </body>
     </html>

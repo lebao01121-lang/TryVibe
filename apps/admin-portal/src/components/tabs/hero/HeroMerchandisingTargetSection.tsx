@@ -9,6 +9,7 @@ import {
   type MarketingCampaignDto,
   type ProductLineMerchandisingReadinessDto,
 } from '@atelier/contracts';
+import { normalizeAdminMediaUrl } from '@/lib/api-client';
 import { usePagination } from '@/hooks/usePagination';
 import { PaginationBar } from '@/components/PaginationBar';
 import {
@@ -67,14 +68,13 @@ const COPYRIGHT_BADGE_TONE_CLS: Readonly<
 > = {
   emerald:
     'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  gold: 'border-[#B08A4A]/50 bg-[#B08A4A]/15 text-[#8A672C] dark:text-[#EBCF8F]',
+  gold: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
   amber:
     'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300',
   rose: 'border-rose-500/55 bg-rose-500/15 text-rose-700 dark:text-rose-300',
 };
 
 export function HeroMerchandisingTargetSection({
-  darkMode,
   targetScope,
   onChangeScope,
   brands,
@@ -182,18 +182,12 @@ export function HeroMerchandisingTargetSection({
     onChangeFeaturedLineItems(next);
   };
 
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#1F1610] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/30 bg-[#FBF7EF]/90 text-[#1C1410]';
-  const innerCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#16100C] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-white text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
+  const cardCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const innerCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
 
   const copyrightMeta = readiness
     ? COPYRIGHT_STATUS_META[readiness.copyrightStatus] ??
@@ -234,12 +228,8 @@ export function HeroMerchandisingTargetSection({
               onClick={() => onChangeScope(opt.value)}
               className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-all ${
                 active
-                  ? darkMode
-                    ? 'border-[#EBCF8F] bg-[#EBCF8F] text-[#1C1410] shadow-xs'
-                    : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F] shadow-xs'
-                  : darkMode
-                    ? 'border-[#B08A4A]/30 bg-[#16100C] text-[#DFD2C2] hover:border-[#B08A4A]'
-                    : 'border-[#B08A4A]/30 bg-white text-[#5C4B41] hover:border-[#B08A4A]'
+                  ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)] shadow-xs'
+                  : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] hover:border-[var(--adm-text)]'
               }`}
             >
               <span className="truncate">{opt.labelVi}</span>
@@ -247,10 +237,8 @@ export function HeroMerchandisingTargetSection({
                 <span
                   className={`shrink-0 rounded-full px-2 py-0.5 text-[9.5px] font-semibold ${
                     active
-                      ? darkMode
-                        ? 'bg-[#1C1410]/15 text-[#1C1410]'
-                        : 'bg-[#EBCF8F]/20 text-[#EBCF8F]'
-                      : 'bg-[#B08A4A]/15 text-[#8A672C] dark:text-[#EBCF8F]'
+                      ? 'bg-[var(--adm-surface)]/20 text-[var(--adm-surface)]'
+                      : 'bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]'
                   }`}
                 >
                   {opt.badgeVi}
@@ -306,7 +294,7 @@ export function HeroMerchandisingTargetSection({
                       ? `Tạo nhanh dòng sản phẩm mới cho ${selectedBrand.name}`
                       : 'Chọn Thương hiệu trước để tạo nhanh dòng sản phẩm'
                   }
-                  className={`whitespace-nowrap rounded-full border border-[#B08A4A]/55 px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors hover:bg-[#B08A4A]/15 disabled:cursor-not-allowed disabled:opacity-45 ${goldTextCls}`}
+                  className={`whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors hover:bg-[var(--adm-surface-subtle)] disabled:cursor-not-allowed disabled:opacity-45 ${goldTextCls}`}
                 >
                   + Tạo nhanh Dòng sản phẩm
                 </button>
@@ -347,7 +335,7 @@ export function HeroMerchandisingTargetSection({
                   <span className="animate-pulse font-mono">LOADING</span>
                 </div>
               ) : readinessError ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8B2E2E] dark:text-rose-300">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#C81E1E] dark:text-rose-300">
                   <span>{readinessError}</span>
                   <button
                     type="button"
@@ -360,16 +348,19 @@ export function HeroMerchandisingTargetSection({
               ) : readiness ? (
                 <>
                   {/* Brand + Line Identity & KPI Strip */}
-                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#B08A4A]/15 pb-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--adm-border)] pb-2.5">
                     <div className="flex min-w-0 items-center gap-2.5">
                       {readiness.brand.logoUrl ? (
                         <img
-                          src={readiness.brand.logoUrl}
+                          src={
+                            normalizeAdminMediaUrl(readiness.brand.logoUrl) ||
+                            readiness.brand.logoUrl
+                          }
                           alt={readiness.brand.name}
-                          className="h-9 w-9 shrink-0 rounded-xl border border-[#B08A4A]/35 object-cover"
+                          className="h-9 w-9 shrink-0 rounded-xl border border-[var(--adm-border-strong)] object-cover"
                         />
                       ) : (
-                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#B08A4A]/40 bg-[#1C1410] font-editorial text-sm font-semibold text-[#EBCF8F]">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--adm-text)] bg-[var(--adm-text)] font-editorial text-sm font-semibold text-[var(--adm-surface)]">
                           {readiness.brand.name.slice(0, 2).toUpperCase()}
                         </span>
                       )}
@@ -405,7 +396,7 @@ export function HeroMerchandisingTargetSection({
 
                   {/* 4 Live Readiness Counters */}
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    <div className={`rounded-xl border border-[#B08A4A]/20 px-2.5 py-2 ${cardCls}`}>
+                    <div className={`rounded-xl border border-[var(--adm-border)] px-2.5 py-2 ${cardCls}`}>
                       <p className={`text-[10px] ${mutedCls}`}>Đang mở bán</p>
                       <p className="mt-0.5 whitespace-nowrap font-mono text-sm font-bold tabular-nums">
                         {readiness.publishedCount} mẫu
@@ -415,7 +406,7 @@ export function HeroMerchandisingTargetSection({
                       className={`rounded-xl border px-2.5 py-2 ${
                         readiness.inStockCount === 0
                           ? 'border-amber-500/50 bg-amber-500/12 text-amber-800 dark:text-amber-300'
-                          : `border-[#B08A4A]/20 ${cardCls}`
+                          : `border-[var(--adm-border)] ${cardCls}`
                       }`}
                     >
                       <p className="text-[10px] opacity-80">Còn hàng sẵn kho</p>
@@ -423,13 +414,13 @@ export function HeroMerchandisingTargetSection({
                         {readiness.inStockCount} mẫu
                       </p>
                     </div>
-                    <div className={`rounded-xl border border-[#B08A4A]/20 px-2.5 py-2 ${cardCls}`}>
+                    <div className={`rounded-xl border border-[var(--adm-border)] px-2.5 py-2 ${cardCls}`}>
                       <p className={`text-[10px] ${mutedCls}`}>Hỗ trợ Thử đồ AI</p>
                       <p className="mt-0.5 whitespace-nowrap font-mono text-sm font-bold tabular-nums">
                         {readiness.tryonEnabledCount} mẫu
                       </p>
                     </div>
-                    <div className={`rounded-xl border border-[#B08A4A]/20 px-2.5 py-2 ${cardCls}`}>
+                    <div className={`rounded-xl border border-[var(--adm-border)] px-2.5 py-2 ${cardCls}`}>
                       <p className={`text-[10px] ${mutedCls}`}>Bản quyền</p>
                       <p className="mt-0.5 truncate text-[11px] font-semibold">
                         {copyrightMeta?.shortLabelVi ?? 'Hợp lệ'}
@@ -448,17 +439,20 @@ export function HeroMerchandisingTargetSection({
                           <div
                             key={item.productId}
                             title={`${item.name} — ${formatVndCompact(item.salePriceVnd ?? item.minPriceVnd)} (${item.inStock ? 'Còn hàng' : 'Chờ hàng'})`}
-                            className={`overflow-hidden rounded-xl border border-[#B08A4A]/25 ${cardCls}`}
+                            className={`overflow-hidden rounded-xl border border-[var(--adm-border)] ${cardCls}`}
                           >
-                            <div className="relative aspect-[3/4] w-full bg-[#16100C]/10">
+                            <div className="relative aspect-[3/4] w-full bg-[#111214]/10">
                               {item.primaryImageUrl ? (
                                 <img
-                                  src={item.primaryImageUrl}
+                                  src={
+                                    normalizeAdminMediaUrl(item.primaryImageUrl) ||
+                                    item.primaryImageUrl
+                                  }
                                   alt={item.name}
                                   className="h-full w-full object-cover"
                                 />
                               ) : (
-                                <div className="flex h-full w-full items-center justify-center text-[9px] text-[#7A6A5B]">
+                                <div className="flex h-full w-full items-center justify-center text-[9px] text-[var(--adm-text-muted)]">
                                   Chưa ảnh
                                 </div>
                               )}
@@ -468,7 +462,7 @@ export function HeroMerchandisingTargetSection({
                                 }`}
                               />
                               {item.isTryonEnabled ? (
-                                <span className="absolute bottom-1 left-1 rounded bg-[#1C1410]/85 px-1 py-0.2 font-mono text-[8px] font-bold text-[#EBCF8F]">
+                                <span className="absolute bottom-1 left-1 rounded bg-[#111214]/85 px-1 py-0.2 font-mono text-[8px] font-bold text-[#F4F4F5]">
                                   AI
                                 </span>
                               ) : null}
@@ -486,7 +480,7 @@ export function HeroMerchandisingTargetSection({
                       </div>
                     </div>
                   ) : (
-                    <p className={`rounded-xl border border-dashed border-[#B08A4A]/35 px-3 py-2 text-[11px] ${mutedCls}`}>
+                    <p className={`rounded-xl border border-dashed border-[var(--adm-border-strong)] px-3 py-2 text-[11px] ${mutedCls}`}>
                       Dòng sản phẩm này chưa có mẫu SPU nào được gán. Bạn có thể gán sản phẩm trong tab Danh mục sản phẩm → Thương hiệu &amp; Dòng sản phẩm.
                     </p>
                   )}
@@ -548,7 +542,7 @@ export function HeroMerchandisingTargetSection({
                 data-testid="hero-toggle-filmstrip"
                 checked={enableHeroFilmstrip}
                 onChange={(e) => onChangeEnableHeroFilmstrip(e.target.checked)}
-                className="h-4 w-4 shrink-0 accent-[#B08A4A]"
+                className="h-4 w-4 shrink-0 accent-[var(--adm-text)]"
               />
             </label>
 
@@ -563,7 +557,7 @@ export function HeroMerchandisingTargetSection({
                 data-testid="hero-toggle-tryon-line-cta"
                 checked={enableTryonLineCta}
                 onChange={(e) => onChangeEnableTryonLineCta(e.target.checked)}
-                className="h-4 w-4 shrink-0 accent-[#B08A4A]"
+                className="h-4 w-4 shrink-0 accent-[var(--adm-text)]"
               />
             </label>
           </div>
@@ -589,7 +583,7 @@ export function HeroMerchandisingTargetSection({
               </button>
 
               {pinSectionOpen ? (
-                <div className="mt-3 space-y-3 border-t border-[#B08A4A]/15 pt-3">
+                <div className="mt-3 space-y-3 border-t border-[var(--adm-border)] pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className={`text-[11px] ${mutedCls}`}>
                       Khuyên chọn 2–6 mẫu tiêu biểu xuất hiện trong video để làm nổi bật theo từng mốc giây.
@@ -618,8 +612,8 @@ export function HeroMerchandisingTargetSection({
                       Không tìm thấy mẫu phù hợp từ khóa.
                     </p>
                   ) : (
-                    <div className="overflow-hidden rounded-xl border border-[#B08A4A]/20">
-                      <div className="divide-y divide-[#B08A4A]/15">
+                    <div className="overflow-hidden rounded-xl border border-[var(--adm-border)]">
+                      <div className="divide-y divide-[var(--adm-border)]">
                         {pinProductsPag.paginatedItems.map((prod) => {
                           const pinned = featuredByProductId.get(prod.productId);
                           const cueErr =
@@ -634,12 +628,15 @@ export function HeroMerchandisingTargetSection({
                                     handleTogglePinProduct(prod.productId)
                                   }
                                   aria-label={`Ghim mẫu ${prod.name}`}
-                                  className="h-4 w-4 shrink-0 accent-[#B08A4A]"
+                                  className="h-4 w-4 shrink-0 accent-[var(--adm-text)]"
                                 />
-                                <div className="h-10 w-8 shrink-0 overflow-hidden rounded-md border border-[#B08A4A]/30 bg-[#16100C]/10">
+                                <div className="h-10 w-8 shrink-0 overflow-hidden rounded-md border border-white/15 bg-[#111214]/10">
                                   {prod.primaryImageUrl ? (
                                     <img
-                                      src={prod.primaryImageUrl}
+                                      src={
+                                        normalizeAdminMediaUrl(prod.primaryImageUrl) ||
+                                        prod.primaryImageUrl
+                                      }
                                       alt={prod.name}
                                       className="h-full w-full object-cover"
                                     />
@@ -811,7 +808,7 @@ export function HeroMerchandisingTargetSection({
 
       {/* SCOPE 4: CUSTOM URL */}
       {targetScope === HeroTargetScope.CUSTOM_URL ? (
-        <p className={`rounded-xl border border-dashed border-[#B08A4A]/35 px-3 py-2 text-[11px] ${mutedCls}`}>
+        <p className={`rounded-xl border border-dashed border-[var(--adm-border-strong)] px-3 py-2 text-[11px] ${mutedCls}`}>
           Chế độ Đường dẫn tùy chỉnh: Ô &ldquo;Đường dẫn nút bấm chính&rdquo; bên dưới đã được mở khóa để bạn nhập trực tiếp mọi đường dẫn nội bộ hoặc trang đích riêng.
         </p>
       ) : null}

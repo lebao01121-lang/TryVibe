@@ -17,6 +17,7 @@ export interface TwoFactorGateProps {
   mfaRequired: boolean;
   mfaVerified: boolean;
   onMfaSuccess: (payload: LoginResponse) => void;
+  onSignOut?: () => void;
   children: ReactNode;
 }
 
@@ -26,6 +27,7 @@ export function TwoFactorGate({
   mfaRequired,
   mfaVerified,
   onMfaSuccess,
+  onSignOut,
   children,
 }: TwoFactorGateProps) {
   const [method, setMethod] = useState<TwoFactorMethod>(
@@ -52,10 +54,12 @@ export function TwoFactorGate({
     if (res.ok && res.data) {
       setTotpSetup(res.data);
       setInfoMessage(
-        'Quét mã QR bằng Google Authenticator / Authy rồi nhập mã 6 chữ số.',
+        'Quét mã QR bên dưới bằng ứng dụng Google Authenticator hoặc Authy trên điện thoại, sau đó nhập mã 6 chữ số để hoàn tất.',
       );
     } else {
-      setErrorMessage(res.error?.message || 'Không thể khởi tạo TOTP.');
+      setErrorMessage(
+        res.error?.message || 'Không thể khởi tạo mã QR ứng dụng xác thực.',
+      );
     }
     setLoading(false);
   };
@@ -73,10 +77,12 @@ export function TwoFactorGate({
     );
     if (res.ok) {
       setInfoMessage(
-        `Đã gửi mã OTP 6 chữ số tới ${email}. Kiểm tra hộp thư Gmail (nếu đã cấu hình SMTP_USER/SMTP_PASS) hoặc Mailpit cục bộ (http://localhost:8025).`,
+        `Đã gửi mã OTP 6 chữ số tới hộp thư ${email}. Vui lòng kiểm tra email và nhập mã xác thực bên dưới.`,
       );
     } else {
-      setErrorMessage(res.error?.message || 'Gửi Email OTP thất bại.');
+      setErrorMessage(
+        res.error?.message || 'Chưa thể gửi mã OTP qua Email. Vui lòng thử lại.',
+      );
     }
     setLoading(false);
   };
@@ -85,7 +91,7 @@ export function TwoFactorGate({
     event.preventDefault();
     const cleaned = code.trim();
     if (!cleaned || cleaned.length < 6) {
-      setErrorMessage('Vui lòng nhập mã xác thực 6 chữ số (hoặc mã khôi phục).');
+      setErrorMessage('Vui lòng nhập mã xác thực 6 chữ số (hoặc mã dự phòng).');
       return;
     }
 
@@ -113,115 +119,135 @@ export function TwoFactorGate({
   };
 
   return (
-    <section className="mx-auto my-8 max-w-2xl rounded-3xl border border-[#B08A4A]/40 bg-[#FBF7EF] p-8 shadow-sm">
+    <section
+      data-testid="two-factor-gate-card"
+      className="mx-auto my-8 max-w-2xl rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-8 text-[var(--adm-text)] shadow-sm"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="ledger-eyebrow text-[#8A672C]">
-          TwoFactorGate · Bắt buộc 2FA (MFA_REQUIRED)
+        <span className="ledger-eyebrow text-[var(--adm-text-muted)]">
+          Bảo mật tài khoản quản trị · Xác thực 2 lớp bắt buộc
         </span>
         <span
-          title={roles
-            .map((r) => `${getRoleDescriptionVi(r)} (${r})`)
-            .join(' · ')}
-          className="rounded-full bg-[#1C1410] px-3 py-1 text-[11px] font-medium text-[#EBCF8F]"
+          title={roles.map((r) => getRoleDescriptionVi(r)).join(' · ')}
+          className="rounded-lg bg-[#111214] px-3 py-1 text-[11px] font-medium text-white"
         >
           {roles.map(formatRoleLabelVi).join(', ')}
         </span>
       </div>
 
-      <h2 className="font-editorial mt-3 text-4xl font-light text-[#1C1410]">
-        Xác thực 2 lớp trước khi mở Sổ cái điều hành
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[var(--adm-text)] sm:text-3xl">
+        Xác thực bảo mật 2 lớp trước khi vào Bàn làm việc Quản trị
       </h2>
-      <p className="mt-2 text-xs leading-relaxed text-[#7A6A5B]">
-        Tài khoản <strong>{email}</strong> yêu cầu nâng cấp phiên JWT lên{' '}
-        <code>mfaVerified: true</code> qua Email OTP (Gmail SMTP / Mailpit cục bộ{' '}
-        <code>http://localhost:8025</code>) hoặc TOTP QR Authenticator.
+      <p className="mt-2 text-xs leading-relaxed text-[var(--adm-text-muted)]">
+        Tài khoản <strong className="text-[var(--adm-text)]">{email}</strong>{' '}
+        đang giữ vai trò đặc quyền (
+        <strong className="text-[var(--adm-text)]">
+          {roles.map(formatRoleLabelVi).join(', ')}
+        </strong>
+        ). Vui lòng xác thực mã OTP 6 chữ số qua Email hoặc Ứng dụng xác thực
+        trên điện thoại để mở khóa không gian điều hành.
       </p>
 
       {/* Method Switcher */}
-      <div className="mt-5 grid grid-cols-2 gap-3">
+      <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
         <button
           type="button"
+          data-testid="mfa-method-email-otp"
           onClick={() => {
             setMethod(TwoFactorMethod.EMAIL_OTP);
             setErrorMessage(null);
           }}
-          className={`rounded-2xl border p-3.5 text-left text-xs ${
+          className={`rounded-xl border p-3.5 text-left text-xs transition-colors ${
             method === TwoFactorMethod.EMAIL_OTP
-              ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-              : 'border-[#B08A4A]/35 bg-white text-[#2B2019]'
+              ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+              : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)] hover:border-[var(--adm-text)]'
           }`}
         >
-          <p className="font-semibold uppercase tracking-[0.14em]">
-            Email OTP (SMTP / Mailpit)
-          </p>
+          <p className="font-semibold">Mã OTP 6 số qua Email</p>
           <p className="mt-0.5 text-[11px] opacity-80">
-            Gmail SMTP thật hoặc Mailpit :8025 cục bộ
+            Nhận mã xác thực một lần gửi về hộp thư đã đăng ký
           </p>
         </button>
 
         <button
           type="button"
+          data-testid="mfa-method-totp"
           onClick={() => {
             setMethod(TwoFactorMethod.TOTP);
             setErrorMessage(null);
           }}
-          className={`rounded-2xl border p-3.5 text-left text-xs ${
+          className={`rounded-xl border p-3.5 text-left text-xs transition-colors ${
             method === TwoFactorMethod.TOTP
-              ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-              : 'border-[#B08A4A]/35 bg-white text-[#2B2019]'
+              ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+              : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)] hover:border-[var(--adm-text)]'
           }`}
         >
-          <p className="font-semibold uppercase tracking-[0.14em]">
-            TOTP Authenticator (QR)
-          </p>
+          <p className="font-semibold">Ứng dụng xác thực (Mã QR)</p>
           <p className="mt-0.5 text-[11px] opacity-80">
-            RFC 6238 HMAC-SHA1 · 30s
+            Dùng mã 6 chữ số tự đổi mỗi 30 giây trên điện thoại
           </p>
         </button>
       </div>
 
-      <div className="mt-5 flex flex-wrap gap-3">
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         {method === TwoFactorMethod.EMAIL_OTP ? (
           <button
             type="button"
+            data-testid="mfa-send-email-otp-btn"
             disabled={loading}
             onClick={handleSendEmailOtp}
-            className="rounded-full border border-[#8A672C] bg-[#F4EBDA] px-5 py-2 text-xs font-medium uppercase tracking-[0.16em] text-[#1C1410]"
+            className="rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-4 py-2 text-xs font-semibold text-[var(--adm-text)] transition-colors hover:border-[var(--adm-text)]"
           >
-            {loading ? 'Đang gửi...' : 'Gửi mã Email OTP'}
+            {loading ? 'Đang gửi mã...' : 'Gửi mã OTP qua Email'}
           </button>
         ) : (
           <button
             type="button"
+            data-testid="mfa-setup-totp-btn"
             disabled={loading}
             onClick={handleSetupTotp}
-            className="rounded-full border border-[#8A672C] bg-[#F4EBDA] px-5 py-2 text-xs font-medium uppercase tracking-[0.16em] text-[#1C1410]"
+            className="rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-4 py-2 text-xs font-semibold text-[var(--adm-text)] transition-colors hover:border-[var(--adm-text)]"
           >
-            {loading ? 'Đang khởi tạo...' : 'Khởi tạo QR TOTP mới'}
+            {loading ? 'Đang khởi tạo...' : 'Thiết lập mã QR ứng dụng mới'}
           </button>
         )}
+
+        {onSignOut ? (
+          <button
+            type="button"
+            data-testid="mfa-signout-btn"
+            disabled={loading}
+            onClick={onSignOut}
+            className="rounded-xl border border-[var(--adm-border)] px-3.5 py-2 text-xs font-medium text-[var(--adm-text-muted)] transition-colors hover:border-[var(--adm-text)] hover:text-[var(--adm-text)] disabled:opacity-50"
+          >
+            Đăng xuất / Đổi tài khoản khác
+          </button>
+        ) : null}
       </div>
 
       {totpSetup && method === TwoFactorMethod.TOTP ? (
-        <div className="mt-5 grid gap-4 rounded-2xl border border-[#B08A4A]/30 bg-white p-4 sm:grid-cols-[160px_1fr]">
+        <div className="mt-5 grid gap-4 rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-4 sm:grid-cols-[160px_1fr]">
           <img
             src={totpSetup.qrSvgDataUrl}
-            alt="Mã QR TOTP Authenticator"
-            className="h-40 w-40 rounded-xl border border-[#B08A4A]/25 bg-white p-2"
+            alt="Mã QR ứng dụng xác thực"
+            className="h-40 w-40 rounded-xl border border-[var(--adm-border)] bg-white p-2"
           />
           <div className="space-y-2 text-xs">
-            <p className="font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
-              Secret Base32
+            <p className="font-semibold text-[var(--adm-text-muted)]">
+              Khóa thiết lập thủ công
             </p>
-            <p className="break-all rounded-lg bg-[#F4EBDA] px-2.5 py-1.5 font-mono text-[11px]">
+            <p className="break-all rounded-lg border border-[var(--adm-border)] bg-[var(--adm-surface)] px-2.5 py-1.5 font-mono text-[11px]">
               {totpSetup.secret}
             </p>
-            <p className="font-semibold uppercase tracking-[0.14em] text-[#8A672C]">
-              Mã khôi phục ({totpSetup.recoveryCodes.length})
+            <p className="font-semibold text-[var(--adm-text-muted)]">
+              Mã dự phòng khẩn cấp ({totpSetup.recoveryCodes.length} mã)
             </p>
             <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
               {totpSetup.recoveryCodes.slice(0, 4).map((rc) => (
-                <span key={rc} className="rounded bg-[#FBF7EF] px-2 py-0.5 border border-[#B08A4A]/25">
+                <span
+                  key={rc}
+                  className="rounded border border-[var(--adm-border)] bg-[var(--adm-surface)] px-2 py-0.5"
+                >
                   {rc}
                 </span>
               ))}
@@ -231,38 +257,47 @@ export function TwoFactorGate({
       ) : null}
 
       {infoMessage ? (
-        <p className="mt-4 rounded-xl border border-[#B08A4A]/35 bg-[#F4EBDA] px-4 py-2.5 text-xs text-[#1C1410]">
+        <p className="mt-4 rounded-xl border border-[#15803D]/30 bg-emerald-50 px-4 py-2.5 text-xs text-[#15803D] dark:bg-emerald-950/40 dark:text-emerald-300">
           {infoMessage}
         </p>
       ) : null}
 
       {errorMessage ? (
-        <p className="mt-4 rounded-xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-4 py-2.5 text-xs text-[#8B2E2E]">
+        <p
+          role="alert"
+          className="mt-4 rounded-xl border border-[#C81E1E]/35 bg-red-50 px-4 py-2.5 text-xs text-[#C81E1E] dark:bg-red-950/40 dark:text-red-300"
+        >
           {errorMessage}
         </p>
       ) : null}
 
       <form onSubmit={handleVerifySubmit} className="mt-5 space-y-4">
         <label className="block text-xs">
-          <span className="font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-            Nhập mã xác thực 6 chữ số ({method})
+          <span className="font-medium text-[var(--adm-text-muted)]">
+            {method === TwoFactorMethod.EMAIL_OTP
+              ? 'Nhập mã OTP 6 chữ số nhận qua Email'
+              : 'Nhập mã 6 chữ số từ Ứng dụng xác thực'}
           </span>
           <input
             type="text"
             inputMode="numeric"
+            data-testid="mfa-otp-code-input"
             value={code}
             onChange={(e) => setCode(e.target.value.slice(0, 16))}
             placeholder="000000"
-            className="mt-1.5 w-full rounded-2xl border border-[#B08A4A]/40 bg-white px-4 py-3 font-mono text-lg tracking-[0.35em] text-[#1C1410] outline-none focus:border-[#8A672C]"
+            className="mt-1.5 w-full rounded-xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-4 py-3 font-mono text-lg tracking-[0.35em] text-[var(--adm-text)] outline-none focus:border-[var(--adm-text)]"
           />
         </label>
 
         <button
           type="submit"
+          data-testid="mfa-verify-submit-btn"
           disabled={loading}
-          className="w-full rounded-full bg-[#1C1410] py-3 text-xs font-medium uppercase tracking-[0.2em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+          className="w-full rounded-xl border border-[var(--adm-text)] bg-[var(--adm-text)] py-3 text-xs font-semibold text-[var(--adm-surface)] transition-opacity hover:opacity-90 disabled:opacity-50"
         >
-          {loading ? 'Đang xác minh...' : 'Xác nhận 2FA & Mở khóa Sổ cái'}
+          {loading
+            ? 'Đang xác minh mã OTP...'
+            : 'Xác nhận bảo mật 2 lớp & Mở bàn làm việc'}
         </button>
       </form>
     </section>

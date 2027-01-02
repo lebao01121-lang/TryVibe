@@ -125,7 +125,7 @@ flowchart LR
 ### 6.2. Chặng P1 — Customer Support Chatbot & Khép Kín Tính Năng Cốt Lõi (`verify-p1-integration.json`: `5/5 PASS`)
 - **Customer Support Chatbot đầu-cuối (`StorefrontChatDrawer` → `POST /bff/v1/storefront/chat` → `mcp-copilot :4010`)**: hỗ trợ cả khách vãng lai lẫn `CUSTOMER`, 4 Customer Read-Only MCP Tools nối dữ liệu live, trích dẫn RAG, `0` rò rỉ trường nhạy cảm, chặn 100% adversarial injection & chặn cứng cô lập Admin (`CUSTOMER=403`, `GUEST=401`).
 - **Review Sentiment NLP & AI Harness**: hợp nhất `notify-review` qua `analyzeVietnameseSentimentWithOllama()` (`CircuitBreaker` + `maskPii` + Layer 8 Telemetry) và hiển thị trực quan trên PDP/Admin (`averageSentimentScore=0.9`, `6/6` đánh giá chấm điểm).
-- **Server 2-Step AI Try-On song song 3D AR**: tích hợp đầy đủ upload-url, sessions, Socket.io progress, `CACHE_HIT` (`39.6ms`, `quotaDeducted=0`) và đếm ngược xóa cứng 15 phút trên Storefront.
+- **Server 2-Step AI Try-On song song 3D AR**: tích hợp đầy đủ upload, sessions, Socket.io progress, `CACHE_HIT` (`39.6ms`, `quotaDeducted=0`) và đếm ngược xóa cứng 15 phút trên Storefront.
 - **Luồng Khách hàng & Telemetry bền vững**: Quên/Đặt lại/Đổi mật khẩu qua Mailpit OTP, upload ảnh RMA/Pack qua `media-pipeline`, danh mục hành chính VN chuẩn, voucher động từ `/promotions`, tự hủy đơn hoàn tồn, cùng lưu bền vững `ai_telemetry_events` & phản hồi 👍/👎 `ai_copilot_feedback` vào `rag_vector_db`.
 
 ### 6.3. Chặng P2 — Admin Backoffice 17 Tab & Tích Hợp Đối Tác Thật (`P2.1: 4/4 PASS` · `P2.2: 6/6 PASS`)

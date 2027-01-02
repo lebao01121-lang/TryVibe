@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
   BuyerVatType,
   EInvoiceKind,
@@ -17,6 +17,11 @@ import {
 } from '@atelier/contracts';
 import { adminFetch, extractList } from '@/lib/api-client';
 import { usePagination } from '@/hooks/usePagination';
+import {
+  AdminModalShell,
+  getAdminModalTokens,
+  type AdminModalTokens,
+} from '../../AdminModalShell';
 import { PaginationBar } from '../../PaginationBar';
 import {
   EINVOICE_KIND_META,
@@ -28,21 +33,272 @@ import {
   type FinanceNotifyPayload,
 } from './einvoice-utils';
 
-function getModalTokens(darkMode: boolean) {
+interface BuyerVatDraft {
+  buyerType: BuyerVatType;
+  taxCode: string;
+  companyName: string;
+  fullName: string;
+  taxAddress: string;
+  invoiceEmail: string;
+}
+
+const EMPTY_BUYER_VAT_DRAFT: BuyerVatDraft = {
+  buyerType: BuyerVatType.CORPORATE,
+  taxCode: '',
+  companyName: '',
+  fullName: '',
+  taxAddress: '',
+  invoiceEmail: '',
+};
+
+function buyerVatDraftFromInvoice(invoice?: EInvoiceDTO | null): BuyerVatDraft {
+  if (!invoice) return EMPTY_BUYER_VAT_DRAFT;
   return {
-    cardCls: darkMode
-      ? 'border-[#B08A4A]/35 bg-[#1A130E] text-[#FBF7EF]'
-      : 'border-[#B08A4A]/35 bg-[#FFFDF9] text-[#1C1410]',
-    subCardCls: darkMode
-      ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-      : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]',
-    mutedCls: darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]',
-    secondaryCls: darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]',
-    goldTextCls: darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]',
-    inputCls: darkMode
-      ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-      : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]',
+    buyerType: invoice.buyerType ?? BuyerVatType.PERSONAL,
+    taxCode: invoice.buyerTaxCode ?? '',
+    companyName: invoice.buyerCompanyName ?? '',
+    fullName: invoice.buyerFullName ?? '',
+    taxAddress: invoice.buyerAddress ?? '',
+    invoiceEmail: invoice.buyerEmail ?? '',
   };
+}
+
+function buyerVatDraftFromBuyerInfo(info?: BuyerVatInfo | null): BuyerVatDraft {
+  if (!info) return EMPTY_BUYER_VAT_DRAFT;
+  return {
+    buyerType:
+      info.buyerType ??
+      (info.taxCode || info.companyName
+        ? BuyerVatType.CORPORATE
+        : BuyerVatType.PERSONAL),
+    taxCode: info.taxCode ?? '',
+    companyName: info.companyName ?? '',
+    fullName: info.fullName ?? '',
+    taxAddress: info.taxAddress ?? '',
+    invoiceEmail: info.invoiceEmail ?? '',
+  };
+}
+
+function validateBuyerMst(taxCode: string, buyerType: BuyerVatType) {
+  const trimmed = taxCode.trim();
+  if (!trimmed) {
+    return buyerType === BuyerVatType.CORPORATE
+      ? {
+          valid: false,
+          normalized: '',
+          error: 'Doanh nghiệp bắt buộc nhập Mã số thuế Việt Nam.',
+        }
+      : { valid: true, normalized: '' };
+  }
+  return validateVietnamTaxCode(trimmed);
+}
+
+function toBuyerVatInfo(
+  draft: BuyerVatDraft,
+  normalizedTaxCode: string,
+): BuyerVatInfo {
+  return {
+    buyerType: draft.buyerType,
+    taxCode: normalizedTaxCode || null,
+    companyName: draft.companyName.trim() || null,
+    fullName: draft.fullName.trim() || null,
+    taxAddress: draft.taxAddress.trim() || null,
+    invoiceEmail: draft.invoiceEmail.trim() || null,
+  };
+}
+
+function ModalField({
+  label,
+  goldTextCls,
+  span2 = false,
+  children,
+}: {
+  label: ReactNode;
+  goldTextCls: string;
+  span2?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <label className={`block${span2 ? ' sm:col-span-2' : ''}`}>
+      <span className={`text-[10px] uppercase tracking-[0.14em] ${goldTextCls}`}>
+        {label}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+function ValidationHint({
+  valid,
+  okText,
+  errText,
+  darkMode,
+}: {
+  valid: boolean;
+  okText: string;
+  errText?: string;
+  darkMode: boolean;
+}) {
+  return (
+    <p
+      className={`mt-1 font-mono text-[10px] ${
+        valid
+          ? darkMode
+            ? 'text-emerald-300'
+            : 'text-[#15803D]'
+          : 'text-[#C81E1E] dark:text-rose-300'
+      }`}
+    >
+      {valid ? okText : errText}
+    </p>
+  );
+}
+
+function BuyerVatFormFields({
+  draft,
+  onChange,
+  mstCheck,
+  darkMode,
+  tokens: t,
+  variant,
+  vatRateField,
+}: {
+  draft: BuyerVatDraft;
+  onChange: (patch: Partial<BuyerVatDraft>) => void;
+  mstCheck: { valid: boolean; normalized: string; error?: string };
+  darkMode: boolean;
+  tokens: AdminModalTokens;
+  variant: 'issue' | 'replace';
+  vatRateField?: ReactNode;
+}) {
+  const isCorp = draft.buyerType === BuyerVatType.CORPORATE;
+  const isIssue = variant === 'issue';
+  const emailField = (
+    <ModalField
+      label={isIssue ? 'Email nhận HĐĐT (PDF & XML)' : 'Email nhận hóa đơn mới'}
+      goldTextCls={t.goldTextCls}
+    >
+      <input
+        type="email"
+        value={draft.invoiceEmail}
+        onChange={(e) => onChange({ invoiceEmail: e.target.value })}
+        placeholder={isIssue ? 'ketoan@doanhnghiep.vn' : undefined}
+        className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+      />
+    </ModalField>
+  );
+
+  return (
+    <>
+      <div className="sm:col-span-2">
+        {isIssue ? (
+          <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
+            Đối tượng người mua (NMua)
+          </span>
+        ) : null}
+        <div className={isIssue ? 'mt-1.5 flex gap-2' : 'flex gap-2'}>
+          {(
+            [
+              [
+                BuyerVatType.CORPORATE,
+                isIssue ? 'Doanh nghiệp / Tổ chức' : 'Doanh nghiệp',
+              ],
+              [BuyerVatType.PERSONAL, 'Cá nhân'],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => onChange({ buyerType: val })}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${
+                draft.buyerType === val
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <ModalField
+        label={
+          isIssue
+            ? `Mã số thuế người mua ${isCorp ? '*' : '(tùy chọn)'}`
+            : `MST mới ${isCorp ? '*' : ''}`
+        }
+        goldTextCls={t.goldTextCls}
+      >
+        <input
+          type="text"
+          required={isCorp}
+          value={draft.taxCode}
+          onChange={(e) => onChange({ taxCode: e.target.value })}
+          placeholder={isIssue ? '0109998888 hoặc 0109998888-001' : undefined}
+          className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+        />
+        {draft.taxCode.trim() ? (
+          <ValidationHint
+            valid={mstCheck.valid}
+            okText={`✓ MST hợp lệ (${mstCheck.normalized})`}
+            errText={mstCheck.error}
+            darkMode={darkMode}
+          />
+        ) : null}
+      </ModalField>
+
+      {isIssue ? emailField : vatRateField}
+
+      <ModalField
+        label={
+          isIssue
+            ? `Tên công ty / đơn vị ${isCorp ? '*' : '(tùy chọn)'}`
+            : 'Tên công ty / đơn vị mới'
+        }
+        goldTextCls={t.goldTextCls}
+        span2
+      >
+        <input
+          type="text"
+          required={isCorp}
+          value={draft.companyName}
+          onChange={(e) => onChange({ companyName: e.target.value })}
+          placeholder={isIssue ? 'CÔNG TY TNHH ...' : undefined}
+          className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+        />
+      </ModalField>
+
+      <ModalField
+        label={isIssue ? 'Họ tên người mua hàng' : 'Họ tên người mua'}
+        goldTextCls={t.goldTextCls}
+      >
+        <input
+          type="text"
+          value={draft.fullName}
+          onChange={(e) => onChange({ fullName: e.target.value })}
+          placeholder={isIssue ? 'Nguyễn Minh Anh' : undefined}
+          className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+        />
+      </ModalField>
+
+      {isIssue ? null : emailField}
+
+      <ModalField
+        label="Địa chỉ xuất hóa đơn"
+        goldTextCls={t.goldTextCls}
+        span2={!isIssue}
+      >
+        <input
+          type="text"
+          value={draft.taxAddress}
+          onChange={(e) => onChange({ taxAddress: e.target.value })}
+          placeholder={isIssue ? 'Số nhà, đường, quận/huyện, tỉnh/TP' : undefined}
+          className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+        />
+      </ModalField>
+    </>
+  );
 }
 
 // ============================================================================
@@ -71,7 +327,7 @@ export function CreateEInvoiceSeriesModal({
   );
   const [defaultVatRatePct, setDefaultVatRatePct] = useState(8);
   const [sellerLegalName, setSellerLegalName] = useState(
-    'CÔNG TY TNHH TRYVIBE FASHION ATELIER',
+    'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
   );
   const [sellerTaxCode, setSellerTaxCode] = useState('0109998888');
   const [sellerAddress, setSellerAddress] = useState(
@@ -91,18 +347,13 @@ export function CreateEInvoiceSeriesModal({
     () => validateVietnamTaxCode(sellerTaxCode),
     [sellerTaxCode],
   );
-
-  if (!open) return null;
-
-  const t = getModalTokens(darkMode);
+  const t = getAdminModalTokens(darkMode);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
     if (!symbolValid) {
-      setError(
-        'Ký hiệu hóa đơn phải đúng chuẩn TT 78 (ví dụ: 1C26TTR, 1K26TTR).',
-      );
+      setError('Ký hiệu hóa đơn phải đúng chuẩn TT 78 (ví dụ: 1C26TTR, 1K26TTR).');
       return;
     }
     if (!mstCheck.valid) {
@@ -148,256 +399,170 @@ export function CreateEInvoiceSeriesModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Tạo dải ký hiệu Hóa đơn Điện tử mới"
-      data-testid="modal-create-einvoice-series"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
+    <AdminModalShell
+      open={open}
+      darkMode={darkMode}
+      ariaLabel="Tạo dải ký hiệu Hóa đơn Điện tử mới"
+      testId="modal-create-einvoice-series"
+      eyebrow="Circular 78/2021/TT-BTC · Dải ký hiệu & Cổng HĐĐT"
+      title="Tạo dải ký hiệu Hóa đơn Điện tử mới"
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      submitLabel="Tạo dải ký hiệu"
+      submittingLabel="Đang khởi tạo..."
+      submitting={submitting}
+      submitDisabled={!symbolValid || !mstCheck.valid}
+      submitTestId="series-submit-btn"
     >
-      <form
-        onSubmit={handleSubmit}
-        className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${t.cardCls}`}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className={`ledger-eyebrow ${t.goldTextCls}`}>
-              Circular 78/2021/TT-BTC · Dải ký hiệu &amp; Cổng HĐĐT
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Tạo dải ký hiệu Hóa đơn Điện tử mới
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
+      <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
+        <ModalField label="Ký hiệu mẫu số (KHMSHDon) *" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            required
+            value={formCode}
+            onChange={(e) => setFormCode(e.target.value)}
+            placeholder="1"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+
+        <ModalField label="Ký hiệu HĐĐT (KHHDon) *" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            required
+            data-testid="series-symbol-input"
+            value={symbol}
+            onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+            placeholder="1C26TTR"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono uppercase outline-none ${t.inputCls}`}
+          />
+          {symbol.trim() ? (
+            <ValidationHint
+              valid={symbolValid}
+              okText="✓ Ký hiệu hợp chuẩn TT 78"
+              errText="✕ Ví dụ hợp lệ: 1C26TTR, 1K26TTR"
+              darkMode={darkMode}
+            />
+          ) : null}
+        </ModalField>
+
+        <ModalField label="Nhà cung cấp dịch vụ HĐĐT *" goldTextCls={t.goldTextCls}>
+          <select
+            value={provider}
+            onChange={(e) => setProvider(e.target.value as EInvoiceProvider)}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${t.inputCls}`}
           >
-            Đóng
-          </button>
-        </div>
+            {Object.values(EInvoiceProvider).map((p) => (
+              <option key={p} value={p}>
+                {EINVOICE_PROVIDER_LABEL[p]}
+              </option>
+            ))}
+          </select>
+        </ModalField>
 
-        <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Ký hiệu mẫu số (KHMSHDon) *
-            </span>
-            <input
-              type="text"
-              required
-              value={formCode}
-              onChange={(e) => setFormCode(e.target.value)}
-              placeholder="1"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Ký hiệu HĐĐT (KHHDon) *
-            </span>
-            <input
-              type="text"
-              required
-              data-testid="series-symbol-input"
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              placeholder="1C26TTR"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono uppercase outline-none ${t.inputCls}`}
-            />
-            {symbol.trim() ? (
-              <p
-                className={`mt-1 font-mono text-[10px] ${
-                  symbolValid
-                    ? darkMode
-                      ? 'text-emerald-300'
-                      : 'text-[#1E4B32]'
-                    : 'text-[#8B2E2E] dark:text-rose-300'
-                }`}
-              >
-                {symbolValid
-                  ? '✓ Ký hiệu hợp chuẩn TT 78'
-                  : '✕ Ví dụ hợp lệ: 1C26TTR, 1K26TTR'}
-              </p>
-            ) : null}
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Nhà cung cấp dịch vụ HĐĐT *
-            </span>
-            <select
-              value={provider}
-              onChange={(e) => setProvider(e.target.value as EInvoiceProvider)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${t.inputCls}`}
-            >
-              {Object.values(EInvoiceProvider).map((p) => (
-                <option key={p} value={p}>
-                  {EINVOICE_PROVIDER_LABEL[p]}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Thuế suất GTGT mặc định (%) *
-            </span>
-            <div className="mt-1 flex items-center gap-2">
-              <input
-                type="number"
-                min={0}
-                max={20}
-                step={1}
-                required
-                value={defaultVatRatePct}
-                onChange={(e) => setDefaultVatRatePct(Number(e.target.value))}
-                className={`w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-              />
-              {[0, 8, 10].map((rate) => (
-                <button
-                  key={rate}
-                  type="button"
-                  onClick={() => setDefaultVatRatePct(rate)}
-                  className={`rounded-lg border px-2.5 py-2 font-mono text-[10.5px] ${
-                    defaultVatRatePct === rate
-                      ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                      : 'border-[#B08A4A]/35'
-                  }`}
-                >
-                  {rate}%
-                </button>
-              ))}
-            </div>
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Tên pháp nhân người bán (NBan) *
-            </span>
-            <input
-              type="text"
-              required
-              value={sellerLegalName}
-              onChange={(e) => setSellerLegalName(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Mã số thuế người bán (MST) *
-            </span>
-            <input
-              type="text"
-              required
-              value={sellerTaxCode}
-              onChange={(e) => setSellerTaxCode(e.target.value)}
-              placeholder="0109998888"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-            {sellerTaxCode.trim() ? (
-              <p
-                className={`mt-1 font-mono text-[10px] ${
-                  mstCheck.valid
-                    ? darkMode
-                      ? 'text-emerald-300'
-                      : 'text-[#1E4B32]'
-                    : 'text-[#8B2E2E] dark:text-rose-300'
-                }`}
-              >
-                {mstCheck.valid
-                  ? `✓ MST hợp lệ (${mstCheck.normalized})`
-                  : mstCheck.error}
-              </p>
-            ) : null}
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Số bắt đầu (currentSeq)
-            </span>
+        <ModalField label="Thuế suất GTGT mặc định (%) *" goldTextCls={t.goldTextCls}>
+          <div className="mt-1 flex items-center gap-2">
             <input
               type="number"
               min={0}
-              max={99999998}
-              value={startSeq}
-              onChange={(e) => setStartSeq(Number(e.target.value))}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Địa chỉ đăng ký kinh doanh *
-            </span>
-            <input
-              type="text"
+              max={20}
+              step={1}
               required
-              value={sellerAddress}
-              onChange={(e) => setSellerAddress(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+              value={defaultVatRatePct}
+              onChange={(e) => setDefaultVatRatePct(Number(e.target.value))}
+              className={`w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
             />
-          </label>
+            {[0, 8, 10].map((rate) => (
+              <button
+                key={rate}
+                type="button"
+                onClick={() => setDefaultVatRatePct(rate)}
+                className={`rounded-lg border px-2.5 py-2 font-mono text-[10.5px] ${
+                  defaultVatRatePct === rate
+                    ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border-[var(--adm-border-strong)]'
+                }`}
+              >
+                {rate}%
+              </button>
+            ))}
+          </div>
+        </ModalField>
 
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Số tờ khai ĐK CQT (01/ĐKTĐ-HĐĐT)
-            </span>
-            <input
-              type="text"
-              value={taxAuthorityRegNo}
-              onChange={(e) => setTaxAuthorityRegNo(e.target.value)}
-              placeholder="VD: 01DKTD-2026-0001"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+        <ModalField label="Tên pháp nhân người bán (NBan) *" goldTextCls={t.goldTextCls} span2>
+          <input
+            type="text"
+            required
+            value={sellerLegalName}
+            onChange={(e) => setSellerLegalName(e.target.value)}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+
+        <ModalField label="Mã số thuế người bán (MST) *" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            required
+            value={sellerTaxCode}
+            onChange={(e) => setSellerTaxCode(e.target.value)}
+            placeholder="0109998888"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+          {sellerTaxCode.trim() ? (
+            <ValidationHint
+              valid={mstCheck.valid}
+              okText={`✓ MST hợp lệ (${mstCheck.normalized})`}
+              errText={mstCheck.error}
+              darkMode={darkMode}
             />
-          </label>
+          ) : null}
+        </ModalField>
 
-          <label className="flex items-center gap-2.5 self-end rounded-xl border border-[#B08A4A]/25 px-3 py-2.5">
-            <input
-              type="checkbox"
-              checked={isActive}
-              onChange={(e) => setIsActive(e.target.checked)}
-              className="h-4 w-4 accent-[#B08A4A]"
-            />
-            <span className={t.secondaryCls}>
-              Kích hoạt làm dải ký hiệu phát hành mặc định
-            </span>
-          </label>
-        </div>
+        <ModalField label="Số bắt đầu (currentSeq)" goldTextCls={t.goldTextCls}>
+          <input
+            type="number"
+            min={0}
+            max={99999998}
+            value={startSeq}
+            onChange={(e) => setStartSeq(Number(e.target.value))}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-        {error ? (
-          <p
-            role="alert"
-            className="mt-4 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E] dark:bg-rose-950/45 dark:text-rose-200"
-          >
-            {error}
-          </p>
-        ) : null}
+        <ModalField label="Địa chỉ đăng ký kinh doanh *" goldTextCls={t.goldTextCls} span2>
+          <input
+            type="text"
+            required
+            value={sellerAddress}
+            onChange={(e) => setSellerAddress(e.target.value)}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-        <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-          >
-            Hủy
-          </button>
-          <button
-            type="submit"
-            disabled={submitting || !symbolValid || !mstCheck.valid}
-            data-testid="series-submit-btn"
-            className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-45 ${
-              darkMode
-                ? 'bg-[#EBCF8F] text-[#1C1410]'
-                : 'bg-[#1C1410] text-[#EBCF8F]'
-            }`}
-          >
-            {submitting ? 'Đang khởi tạo...' : 'Tạo dải ký hiệu'}
-          </button>
-        </div>
-      </form>
-    </div>
+        <ModalField label="Số tờ khai ĐK CQT (01/ĐKTĐ-HĐĐT)" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            value={taxAuthorityRegNo}
+            onChange={(e) => setTaxAuthorityRegNo(e.target.value)}
+            placeholder="VD: 01DKTD-2026-0001"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+
+        <label className="flex items-center gap-2.5 self-end rounded-xl border border-[var(--adm-border)] px-3 py-2.5">
+          <input
+            type="checkbox"
+            checked={isActive}
+            onChange={(e) => setIsActive(e.target.checked)}
+            className="h-4 w-4 accent-[var(--adm-text)]"
+          />
+          <span className={t.secondaryCls}>
+            Kích hoạt làm dải ký hiệu phát hành mặc định
+          </span>
+        </label>
+      </div>
+    </AdminModalShell>
   );
 }
 
@@ -408,6 +573,8 @@ export function CreateEInvoiceSeriesModal({
 export interface IssueEInvoiceModalProps {
   mode: 'BY_ID' | 'BY_ORDER';
   invoice?: EInvoiceDTO | null;
+  initialOrderCode?: string;
+  initialBuyerVatInfo?: BuyerVatInfo | null;
   open: boolean;
   seriesList: readonly EInvoiceSeriesDTO[];
   darkMode?: boolean;
@@ -419,6 +586,8 @@ export interface IssueEInvoiceModalProps {
 export function IssueEInvoiceModal({
   mode,
   invoice,
+  initialOrderCode,
+  initialBuyerVatInfo,
   open,
   seriesList,
   darkMode = false,
@@ -436,14 +605,7 @@ export function IssueEInvoiceModal({
   const [vatRatePct, setVatRatePct] = useState<number>(
     activeSeries?.defaultVatRatePct ?? 8,
   );
-  const [buyerType, setBuyerType] = useState<BuyerVatType>(
-    BuyerVatType.CORPORATE,
-  );
-  const [taxCode, setTaxCode] = useState('');
-  const [companyName, setCompanyName] = useState('');
-  const [fullName, setFullName] = useState('');
-  const [taxAddress, setTaxAddress] = useState('');
-  const [invoiceEmail, setInvoiceEmail] = useState('');
+  const [buyer, setBuyer] = useState<BuyerVatDraft>(EMPTY_BUYER_VAT_DRAFT);
   const [sendEmailImmediately, setSendEmailImmediately] = useState(true);
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -456,43 +618,22 @@ export function IssueEInvoiceModal({
       setOrderCode(invoice.orderCode);
       setSeriesId(invoice.seriesId || activeSeries?.id || '');
       setVatRatePct(invoice.vatRatePct ?? activeSeries?.defaultVatRatePct ?? 8);
-      setBuyerType(invoice.buyerType ?? BuyerVatType.PERSONAL);
-      setTaxCode(invoice.buyerTaxCode ?? '');
-      setCompanyName(invoice.buyerCompanyName ?? '');
-      setFullName(invoice.buyerFullName ?? '');
-      setTaxAddress(invoice.buyerAddress ?? '');
-      setInvoiceEmail(invoice.buyerEmail ?? '');
+      setBuyer(buyerVatDraftFromInvoice(invoice));
     } else {
-      setOrderCode('');
+      setOrderCode(initialOrderCode ?? '');
       setSeriesId(activeSeries?.id ?? '');
       setVatRatePct(activeSeries?.defaultVatRatePct ?? 8);
-      setBuyerType(BuyerVatType.CORPORATE);
-      setTaxCode('');
-      setCompanyName('');
-      setFullName('');
-      setTaxAddress('');
-      setInvoiceEmail('');
+      setBuyer(buyerVatDraftFromBuyerInfo(initialBuyerVatInfo));
     }
     setSendEmailImmediately(true);
     setNote('');
-  }, [open, mode, invoice, activeSeries]);
+  }, [open, mode, invoice, initialOrderCode, initialBuyerVatInfo, activeSeries]);
 
-  const mstCheck = useMemo(() => {
-    const trimmed = taxCode.trim();
-    if (!trimmed) {
-      return buyerType === BuyerVatType.CORPORATE
-        ? {
-            valid: false,
-            normalized: '',
-            error: 'Doanh nghiệp bắt buộc nhập Mã số thuế Việt Nam.',
-          }
-        : { valid: true, normalized: '' };
-    }
-    return validateVietnamTaxCode(trimmed);
-  }, [taxCode, buyerType]);
-
-  if (!open) return null;
-  const t = getModalTokens(darkMode);
+  const mstCheck = useMemo(
+    () => validateBuyerMst(buyer.taxCode, buyer.buyerType),
+    [buyer.taxCode, buyer.buyerType],
+  );
+  const t = getAdminModalTokens(darkMode);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -505,43 +646,28 @@ export function IssueEInvoiceModal({
       setError(mstCheck.error || 'Mã số thuế không hợp lệ.');
       return;
     }
-    if (buyerType === BuyerVatType.CORPORATE && companyName.trim().length < 2) {
+    if (
+      buyer.buyerType === BuyerVatType.CORPORATE &&
+      buyer.companyName.trim().length < 2
+    ) {
       setError('Doanh nghiệp bắt buộc nhập tên công ty trên hóa đơn VAT.');
       return;
     }
 
-    const buyerVatInfo: BuyerVatInfo = {
-      buyerType,
-      taxCode: mstCheck.normalized || null,
-      companyName: companyName.trim() || null,
-      fullName: fullName.trim() || null,
-      taxAddress: taxAddress.trim() || null,
-      invoiceEmail: invoiceEmail.trim() || null,
-    };
-
+    const buyerVatInfo = toBuyerVatInfo(buyer, mstCheck.normalized);
     setSubmitting(true);
     const endpoint =
       mode === 'BY_ID' && invoice
         ? `/api/v1/admin/einvoices/${encodeURIComponent(invoice.id)}/issue`
         : '/api/v1/admin/einvoices/issue-for-order';
-
-    const payload =
-      mode === 'BY_ID'
-        ? {
-            ...(seriesId ? { seriesId } : {}),
-            vatRatePct: Number(vatRatePct),
-            buyerVatInfo,
-            sendEmailImmediately,
-            ...(note.trim() ? { note: note.trim() } : {}),
-          }
-        : {
-            orderCode: orderCode.trim(),
-            ...(seriesId ? { seriesId } : {}),
-            vatRatePct: Number(vatRatePct),
-            buyerVatInfo,
-            sendEmailImmediately,
-            ...(note.trim() ? { note: note.trim() } : {}),
-          };
+    const payload = {
+      ...(mode === 'BY_ORDER' ? { orderCode: orderCode.trim() } : {}),
+      ...(seriesId ? { seriesId } : {}),
+      vatRatePct: Number(vatRatePct),
+      buyerVatInfo,
+      sendEmailImmediately,
+      ...(note.trim() ? { note: note.trim() } : {}),
+    };
 
     const res = await adminFetch<EInvoiceDTO>(endpoint, {
       method: 'POST',
@@ -569,260 +695,103 @@ export function IssueEInvoiceModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Phát hành Hóa đơn Điện tử GTGT"
-      data-testid="modal-issue-einvoice"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
+    <AdminModalShell
+      open={open}
+      darkMode={darkMode}
+      ariaLabel="Phát hành Hóa đơn Điện tử GTGT"
+      testId="modal-issue-einvoice"
+      eyebrow="Issue E-Invoice · Cấp số liên tục & Ký số TT 78"
+      title={
+        mode === 'BY_ID' && invoice
+          ? `Phát hành HĐĐT cho đơn ${invoice.orderCode}`
+          : 'Phát hành Hóa đơn Điện tử theo mã đơn'
+      }
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      submitLabel="Phát hành & Ký số"
+      submittingLabel="Đang ký CQT & phát hành..."
+      submitting={submitting}
+      submitDisabled={!mstCheck.valid}
+      submitTestId="issue-einvoice-submit-btn"
     >
-      <form
-        onSubmit={handleSubmit}
-        className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${t.cardCls}`}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className={`ledger-eyebrow ${t.goldTextCls}`}>
-              Issue E-Invoice · Cấp số liên tục &amp; Ký số TT 78
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              {mode === 'BY_ID' && invoice
-                ? `Phát hành HĐĐT cho đơn ${invoice.orderCode}`
-                : 'Phát hành Hóa đơn Điện tử theo mã đơn'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-          >
-            Đóng
-          </button>
-        </div>
-
-        <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
-          {mode === 'BY_ORDER' ? (
-            <label className="block sm:col-span-2">
-              <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-                Mã đơn hàng (orderCode) *
-              </span>
-              <input
-                type="text"
-                required
-                data-testid="issue-order-code-input"
-                value={orderCode}
-                onChange={(e) => setOrderCode(e.target.value)}
-                placeholder="VD: TX-20260501-0001"
-                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-              />
-            </label>
-          ) : null}
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Dải ký hiệu phát hành
-            </span>
-            <select
-              value={seriesId}
-              onChange={(e) => {
-                setSeriesId(e.target.value);
-                const found = seriesList.find((s) => s.id === e.target.value);
-                if (found) setVatRatePct(found.defaultVatRatePct);
-              }}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${t.inputCls}`}
-            >
-              {seriesList.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.symbol} (Số kế: {String(s.currentSeq + 1).padStart(8, '0')} · VAT{' '}
-                  {s.defaultVatRatePct}%{s.isActive ? ' · Active' : ''})
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Thuế suất VAT (%)
-            </span>
+      <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
+        {mode === 'BY_ORDER' ? (
+          <ModalField label="Mã đơn hàng (orderCode) *" goldTextCls={t.goldTextCls} span2>
             <input
-              type="number"
-              min={0}
-              max={20}
-              value={vatRatePct}
-              onChange={(e) => setVatRatePct(Number(e.target.value))}
+              type="text"
+              required
+              data-testid="issue-order-code-input"
+              value={orderCode}
+              onChange={(e) => setOrderCode(e.target.value)}
+              placeholder="VD: TX-20260501-0001"
               className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
             />
-          </label>
-
-          <div className="sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Đối tượng người mua (NMua)
-            </span>
-            <div className="mt-1.5 flex gap-2">
-              {(
-                [
-                  [BuyerVatType.CORPORATE, 'Doanh nghiệp / Tổ chức'],
-                  [BuyerVatType.PERSONAL, 'Cá nhân'],
-                ] as const
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => setBuyerType(val)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${
-                    buyerType === val
-                      ? darkMode
-                        ? 'bg-[#EBCF8F] text-[#1C1410]'
-                        : 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'border border-[#B08A4A]/35'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Mã số thuế người mua {buyerType === BuyerVatType.CORPORATE ? '*' : '(tùy chọn)'}
-            </span>
-            <input
-              type="text"
-              required={buyerType === BuyerVatType.CORPORATE}
-              value={taxCode}
-              onChange={(e) => setTaxCode(e.target.value)}
-              placeholder="0109998888 hoặc 0109998888-001"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-            {taxCode.trim() ? (
-              <p
-                className={`mt-1 font-mono text-[10px] ${
-                  mstCheck.valid
-                    ? darkMode
-                      ? 'text-emerald-300'
-                      : 'text-[#1E4B32]'
-                    : 'text-[#8B2E2E] dark:text-rose-300'
-                }`}
-              >
-                {mstCheck.valid
-                  ? `✓ MST hợp lệ (${mstCheck.normalized})`
-                  : mstCheck.error}
-              </p>
-            ) : null}
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Email nhận HĐĐT (PDF &amp; XML)
-            </span>
-            <input
-              type="email"
-              value={invoiceEmail}
-              onChange={(e) => setInvoiceEmail(e.target.value)}
-              placeholder="ketoan@doanhnghiep.vn"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Tên công ty / đơn vị {buyerType === BuyerVatType.CORPORATE ? '*' : '(tùy chọn)'}
-            </span>
-            <input
-              type="text"
-              required={buyerType === BuyerVatType.CORPORATE}
-              value={companyName}
-              onChange={(e) => setCompanyName(e.target.value)}
-              placeholder="CÔNG TY TNHH ..."
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Họ tên người mua hàng
-            </span>
-            <input
-              type="text"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              placeholder="Nguyễn Minh Anh"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Địa chỉ xuất hóa đơn
-            </span>
-            <input
-              type="text"
-              value={taxAddress}
-              onChange={(e) => setTaxAddress(e.target.value)}
-              placeholder="Số nhà, đường, quận/huyện, tỉnh/TP"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Ghi chú phát hành (lưu audit)
-            </span>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Phát hành theo yêu cầu khách hàng..."
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="flex items-center gap-2 sm:col-span-2">
-            <input
-              type="checkbox"
-              checked={sendEmailImmediately}
-              onChange={(e) => setSendEmailImmediately(e.target.checked)}
-              className="h-4 w-4 accent-[#B08A4A]"
-            />
-            <span className={t.secondaryCls}>
-              Tự động gửi email kèm PDF &amp; XML tới khách hàng ngay sau khi CQT cấp mã
-            </span>
-          </label>
-        </div>
-
-        {error ? (
-          <p
-            role="alert"
-            className="mt-4 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E] dark:bg-rose-950/45 dark:text-rose-200"
-          >
-            {error}
-          </p>
+          </ModalField>
         ) : null}
 
-        <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
+        <ModalField label="Dải ký hiệu phát hành" goldTextCls={t.goldTextCls}>
+          <select
+            value={seriesId}
+            onChange={(e) => {
+              setSeriesId(e.target.value);
+              const found = seriesList.find((s) => s.id === e.target.value);
+              if (found) setVatRatePct(found.defaultVatRatePct);
+            }}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${t.inputCls}`}
           >
-            Hủy
-          </button>
-          <button
-            type="submit"
-            disabled={submitting || !mstCheck.valid}
-            data-testid="issue-einvoice-submit-btn"
-            className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-45 ${
-              darkMode
-                ? 'bg-[#EBCF8F] text-[#1C1410]'
-                : 'bg-[#1C1410] text-[#EBCF8F]'
-            }`}
-          >
-            {submitting ? 'Đang ký CQT & phát hành...' : 'Phát hành & Ký số'}
-          </button>
-        </div>
-      </form>
-    </div>
+            {seriesList.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.symbol} (Số kế: {String(s.currentSeq + 1).padStart(8, '0')} · VAT{' '}
+                {s.defaultVatRatePct}%{s.isActive ? ' · Active' : ''})
+              </option>
+            ))}
+          </select>
+        </ModalField>
+
+        <ModalField label="Thuế suất VAT (%)" goldTextCls={t.goldTextCls}>
+          <input
+            type="number"
+            min={0}
+            max={20}
+            value={vatRatePct}
+            onChange={(e) => setVatRatePct(Number(e.target.value))}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+
+        <BuyerVatFormFields
+          draft={buyer}
+          onChange={(patch) => setBuyer((prev) => ({ ...prev, ...patch }))}
+          mstCheck={mstCheck}
+          darkMode={darkMode}
+          tokens={t}
+          variant="issue"
+        />
+
+        <ModalField label="Ghi chú phát hành (lưu audit)" goldTextCls={t.goldTextCls} span2>
+          <input
+            type="text"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="Phát hành theo yêu cầu khách hàng..."
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+
+        <label className="flex items-center gap-2 sm:col-span-2">
+          <input
+            type="checkbox"
+            checked={sendEmailImmediately}
+            onChange={(e) => setSendEmailImmediately(e.target.checked)}
+            className="h-4 w-4 accent-[var(--adm-text)]"
+          />
+          <span className={t.secondaryCls}>
+            Tự động gửi email kèm PDF &amp; XML tới khách hàng ngay sau khi CQT cấp mã
+          </span>
+        </label>
+      </div>
+    </AdminModalShell>
   );
 }
 
@@ -845,9 +814,7 @@ export function AdjustEInvoiceModal({
   onDone,
   onNotify,
 }: AdjustEInvoiceModalProps) {
-  const [direction, setDirection] = useState<'DECREASE' | 'INCREASE'>(
-    'DECREASE',
-  );
+  const [direction, setDirection] = useState<'DECREASE' | 'INCREASE'>('DECREASE');
   const [adjustmentAmountVnd, setAdjustmentAmountVnd] = useState('');
   const [reason, setReason] = useState('');
   const [rmaId, setRmaId] = useState('');
@@ -868,9 +835,10 @@ export function AdjustEInvoiceModal({
   }, [invoice]);
 
   if (!invoice) return null;
-  const t = getModalTokens(darkMode);
+  const t = getAdminModalTokens(darkMode);
   const parsedAmount = Math.round(Number(adjustmentAmountVnd) || 0);
   const signedPreview = direction === 'DECREASE' ? -parsedAmount : parsedAmount;
+  const displayNo = formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -910,8 +878,8 @@ export function AdjustEInvoiceModal({
         kind: 'success',
         title: 'PHÁT HÀNH HĐĐT ĐIỀU CHỈNH',
         message: created?.invoiceNumber
-          ? `Đã lập HĐ điều chỉnh ${direction === 'DECREASE' ? 'giảm' : 'tăng'} ${formatInvoiceDisplayNo(created.symbol, created.invoiceNumber)} tham chiếu ${formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}.`
-          : `Đã lập hóa đơn điều chỉnh cho ${formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}.`,
+          ? `Đã lập HĐ điều chỉnh ${direction === 'DECREASE' ? 'giảm' : 'tăng'} ${formatInvoiceDisplayNo(created.symbol, created.invoiceNumber)} tham chiếu ${displayNo}.`
+          : `Đã lập hóa đơn điều chỉnh cho ${displayNo}.`,
       });
       await onDone();
       onClose();
@@ -924,168 +892,114 @@ export function AdjustEInvoiceModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Lập Hóa đơn Điện tử Điều chỉnh tăng/giảm"
-      data-testid="modal-adjust-einvoice"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
+    <AdminModalShell
+      open
+      darkMode={darkMode}
+      maxWidthClassName="max-w-lg"
+      ariaLabel="Lập Hóa đơn Điện tử Điều chỉnh tăng/giảm"
+      testId="modal-adjust-einvoice"
+      eyebrow="NĐ 123 · Điều chỉnh Hóa đơn Điện tử (<TTHDLQuan> TCHDon=2)"
+      title={`Điều chỉnh ${displayNo}`}
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      submitLabel="Lập HĐ Điều chỉnh"
+      submittingLabel="Đang phát hành HĐ điều chỉnh..."
+      submitting={submitting}
+      submitTestId="adjust-einvoice-submit-btn"
     >
-      <form
-        onSubmit={handleSubmit}
-        className={`w-full max-w-lg rounded-3xl border p-6 shadow-2xl ${t.cardCls}`}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className={`ledger-eyebrow ${t.goldTextCls}`}>
-              NĐ 123 · Điều chỉnh Hóa đơn Điện tử (&lt;TTHDLQuan&gt; TCHDon=2)
+      <div className={`mt-4 rounded-2xl border p-3.5 text-xs ${t.subCardCls}`}>
+        <p className="font-mono text-[11px]">
+          HĐ gốc: <strong>{displayNo}</strong> · Đơn <strong>{invoice.orderCode}</strong>
+        </p>
+        <p className={`mt-0.5 font-mono text-[11px] ${t.mutedCls}`}>
+          Tổng thanh toán gốc: {FORMAT_VND(invoice.grandTotalVnd)} (VAT {invoice.vatRatePct}%)
+        </p>
+      </div>
+
+      <div className="mt-4 space-y-3.5 text-xs">
+        <div>
+          <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
+            Loại điều chỉnh *
+          </span>
+          <div className="mt-1.5 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="adjust-dir-decrease"
+              onClick={() => setDirection('DECREASE')}
+              className={`rounded-xl border px-3 py-2 text-xs font-medium ${
+                direction === 'DECREASE'
+                  ? 'border-[#C81E1E] bg-[#C81E1E] text-white'
+                  : 'border-[var(--adm-border-strong)]'
+              }`}
+            >
+              Điều chỉnh GIẢM (Âm tiền / RMA)
+            </button>
+            <button
+              type="button"
+              data-testid="adjust-dir-increase"
+              onClick={() => setDirection('INCREASE')}
+              className={`rounded-xl border px-3 py-2 text-xs font-medium ${
+                direction === 'INCREASE'
+                  ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                  : 'border-[var(--adm-border-strong)]'
+              }`}
+            >
+              Điều chỉnh TĂNG (Bổ sung)
+            </button>
+          </div>
+        </div>
+
+        <ModalField label="Giá trị điều chỉnh gồm VAT (VND) *" goldTextCls={t.goldTextCls}>
+          <input
+            type="number"
+            min={1}
+            required
+            data-testid="adjust-amount-input"
+            value={adjustmentAmountVnd}
+            onChange={(e) => setAdjustmentAmountVnd(e.target.value)}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-sm outline-none ${t.inputCls}`}
+          />
+          {parsedAmount > 0 ? (
+            <p className={`mt-1 text-[11px] italic ${t.mutedCls}`}>
+              Bằng chữ: {numberToVietnameseDongWords(signedPreview)}
             </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Điều chỉnh {formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-          >
-            Đóng
-          </button>
-        </div>
+          ) : null}
+        </ModalField>
 
-        <div className={`mt-4 rounded-2xl border p-3.5 text-xs ${t.subCardCls}`}>
-          <p className="font-mono text-[11px]">
-            HĐ gốc: <strong>{formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}</strong> · Đơn{' '}
-            <strong>{invoice.orderCode}</strong>
-          </p>
-          <p className={`mt-0.5 font-mono text-[11px] ${t.mutedCls}`}>
-            Tổng thanh toán gốc: {FORMAT_VND(invoice.grandTotalVnd)} (VAT {invoice.vatRatePct}%)
-          </p>
-        </div>
+        <ModalField label="Lý do điều chỉnh (Bắt buộc) *" goldTextCls={t.goldTextCls}>
+          <textarea
+            rows={3}
+            required
+            minLength={3}
+            data-testid="adjust-reason-input"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="VD: Điều chỉnh giảm giá trị hàng trả lại theo biên bản RMA..."
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-        <div className="mt-4 space-y-3.5 text-xs">
-          <div>
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Loại điều chỉnh *
-            </span>
-            <div className="mt-1.5 grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                data-testid="adjust-dir-decrease"
-                onClick={() => setDirection('DECREASE')}
-                className={`rounded-xl border px-3 py-2 text-xs font-medium ${
-                  direction === 'DECREASE'
-                    ? 'border-[#8B2E2E] bg-[#8B2E2E] text-white'
-                    : 'border-[#B08A4A]/35'
-                }`}
-              >
-                Điều chỉnh GIẢM (Âm tiền / RMA)
-              </button>
-              <button
-                type="button"
-                data-testid="adjust-dir-increase"
-                onClick={() => setDirection('INCREASE')}
-                className={`rounded-xl border px-3 py-2 text-xs font-medium ${
-                  direction === 'INCREASE'
-                    ? 'border-[#1E4066] bg-[#1E4066] text-white'
-                    : 'border-[#B08A4A]/35'
-                }`}
-              >
-                Điều chỉnh TĂNG (Bổ sung)
-              </button>
-            </div>
-          </div>
+        <ModalField label="Mã RMA liên kết (tùy chọn)" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            value={rmaId}
+            onChange={(e) => setRmaId(e.target.value)}
+            placeholder="UUID phiếu RMA (nếu điều chỉnh theo RMA)"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Giá trị điều chỉnh gồm VAT (VND) *
-            </span>
-            <input
-              type="number"
-              min={1}
-              required
-              data-testid="adjust-amount-input"
-              value={adjustmentAmountVnd}
-              onChange={(e) => setAdjustmentAmountVnd(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-sm outline-none ${t.inputCls}`}
-            />
-            {parsedAmount > 0 ? (
-              <p className={`mt-1 text-[11px] italic ${t.mutedCls}`}>
-                Bằng chữ: {numberToVietnameseDongWords(signedPreview)}
-              </p>
-            ) : null}
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Lý do điều chỉnh (Bắt buộc) *
-            </span>
-            <textarea
-              rows={3}
-              required
-              minLength={3}
-              data-testid="adjust-reason-input"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="VD: Điều chỉnh giảm giá trị hàng trả lại theo biên bản RMA..."
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Mã RMA liên kết (tùy chọn)
-            </span>
-            <input
-              type="text"
-              value={rmaId}
-              onChange={(e) => setRmaId(e.target.value)}
-              placeholder="UUID phiếu RMA (nếu điều chỉnh theo RMA)"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Ghi chú kiểm toán bổ sung
-            </span>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-        </div>
-
-        {error ? (
-          <p
-            role="alert"
-            className="mt-4 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E] dark:bg-rose-950/45 dark:text-rose-200"
-          >
-            {error}
-          </p>
-        ) : null}
-
-        <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-          >
-            Hủy
-          </button>
-          <button
-            type="submit"
-            disabled={submitting}
-            data-testid="adjust-einvoice-submit-btn"
-            className="rounded-full bg-[#1C1410] px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] text-[#EBCF8F] disabled:opacity-45 dark:bg-[#EBCF8F] dark:text-[#1C1410]"
-          >
-            {submitting ? 'Đang phát hành HĐ điều chỉnh...' : 'Lập HĐ Điều chỉnh'}
-          </button>
-        </div>
-      </form>
-    </div>
+        <ModalField label="Ghi chú kiểm toán bổ sung" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
+      </div>
+    </AdminModalShell>
   );
 }
 
@@ -1109,14 +1023,7 @@ export function ReplaceEInvoiceModal({
   onNotify,
 }: ReplaceEInvoiceModalProps) {
   const [reason, setReason] = useState('');
-  const [buyerType, setBuyerType] = useState<BuyerVatType>(
-    BuyerVatType.CORPORATE,
-  );
-  const [taxCode, setTaxCode] = useState('');
-  const [companyName, setCompanyName] = useState('');
-  const [fullName, setFullName] = useState('');
-  const [taxAddress, setTaxAddress] = useState('');
-  const [invoiceEmail, setInvoiceEmail] = useState('');
+  const [buyer, setBuyer] = useState<BuyerVatDraft>(EMPTY_BUYER_VAT_DRAFT);
   const [vatRatePct, setVatRatePct] = useState(8);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1124,32 +1031,19 @@ export function ReplaceEInvoiceModal({
   useEffect(() => {
     if (!invoice) return;
     setReason('');
-    setBuyerType(invoice.buyerType ?? BuyerVatType.PERSONAL);
-    setTaxCode(invoice.buyerTaxCode ?? '');
-    setCompanyName(invoice.buyerCompanyName ?? '');
-    setFullName(invoice.buyerFullName ?? '');
-    setTaxAddress(invoice.buyerAddress ?? '');
-    setInvoiceEmail(invoice.buyerEmail ?? '');
+    setBuyer(buyerVatDraftFromInvoice(invoice));
     setVatRatePct(invoice.vatRatePct ?? 8);
     setError(null);
   }, [invoice]);
 
-  const mstCheck = useMemo(() => {
-    const trimmed = taxCode.trim();
-    if (!trimmed) {
-      return buyerType === BuyerVatType.CORPORATE
-        ? {
-            valid: false,
-            normalized: '',
-            error: 'Doanh nghiệp bắt buộc nhập Mã số thuế Việt Nam.',
-          }
-        : { valid: true, normalized: '' };
-    }
-    return validateVietnamTaxCode(trimmed);
-  }, [taxCode, buyerType]);
+  const mstCheck = useMemo(
+    () => validateBuyerMst(buyer.taxCode, buyer.buyerType),
+    [buyer.taxCode, buyer.buyerType],
+  );
 
   if (!invoice) return null;
-  const t = getModalTokens(darkMode);
+  const t = getAdminModalTokens(darkMode);
+  const displayNo = formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -1171,14 +1065,7 @@ export function ReplaceEInvoiceModal({
         body: JSON.stringify({
           reason: reason.trim(),
           vatRatePct: Number(vatRatePct),
-          buyerVatInfo: {
-            buyerType,
-            taxCode: mstCheck.normalized || null,
-            companyName: companyName.trim() || null,
-            fullName: fullName.trim() || null,
-            taxAddress: taxAddress.trim() || null,
-            invoiceEmail: invoiceEmail.trim() || null,
-          },
+          buyerVatInfo: toBuyerVatInfo(buyer, mstCheck.normalized),
         }),
       },
     );
@@ -1190,8 +1077,8 @@ export function ReplaceEInvoiceModal({
         kind: 'success',
         title: 'LẬP HÓA ĐƠN THAY THẾ',
         message: created?.invoiceNumber
-          ? `Đã lập HĐ thay thế ${formatInvoiceDisplayNo(created.symbol, created.invoiceNumber)} thay thế cho ${formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}.`
-          : `Đã lập hóa đơn thay thế cho ${formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}.`,
+          ? `Đã lập HĐ thay thế ${formatInvoiceDisplayNo(created.symbol, created.invoiceNumber)} thay thế cho ${displayNo}.`
+          : `Đã lập hóa đơn thay thế cho ${displayNo}.`,
       });
       await onDone();
       onClose();
@@ -1204,196 +1091,58 @@ export function ReplaceEInvoiceModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Lập Hóa đơn Điện tử Thay thế"
-      data-testid="modal-replace-einvoice"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
+    <AdminModalShell
+      open
+      darkMode={darkMode}
+      ariaLabel="Lập Hóa đơn Điện tử Thay thế"
+      testId="modal-replace-einvoice"
+      eyebrow="NĐ 123 · Hóa đơn Thay thế (<TTHDLQuan> TCHDon=1)"
+      title={`Thay thế ${displayNo}`}
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      submitLabel="Xác nhận Thay thế"
+      submittingLabel="Đang phát hành HĐ thay thế..."
+      submitting={submitting}
+      submitDisabled={!mstCheck.valid}
+      submitTestId="replace-einvoice-submit-btn"
     >
-      <form
-        onSubmit={handleSubmit}
-        className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${t.cardCls}`}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className={`ledger-eyebrow ${t.goldTextCls}`}>
-              NĐ 123 · Hóa đơn Thay thế (&lt;TTHDLQuan&gt; TCHDon=1)
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Thay thế {formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-          >
-            Đóng
-          </button>
-        </div>
+      <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
+        <ModalField label="Lý do lập hóa đơn thay thế *" goldTextCls={t.goldTextCls} span2>
+          <textarea
+            rows={2}
+            required
+            minLength={3}
+            data-testid="replace-reason-input"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="VD: Sai thông tin mã số thuế hoặc tên đơn vị người mua trên hóa đơn gốc..."
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-        <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Lý do lập hóa đơn thay thế *
-            </span>
-            <textarea
-              rows={2}
-              required
-              minLength={3}
-              data-testid="replace-reason-input"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="VD: Sai thông tin mã số thuế hoặc tên đơn vị người mua trên hóa đơn gốc..."
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <div className="sm:col-span-2 flex gap-2">
-            {(
-              [
-                [BuyerVatType.CORPORATE, 'Doanh nghiệp'],
-                [BuyerVatType.PERSONAL, 'Cá nhân'],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setBuyerType(val)}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${
-                  buyerType === val
-                    ? darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
-                    : 'border border-[#B08A4A]/35'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              MST mới {buyerType === BuyerVatType.CORPORATE ? '*' : ''}
-            </span>
-            <input
-              type="text"
-              required={buyerType === BuyerVatType.CORPORATE}
-              value={taxCode}
-              onChange={(e) => setTaxCode(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-            {taxCode.trim() ? (
-              <p
-                className={`mt-1 font-mono text-[10px] ${
-                  mstCheck.valid
-                    ? darkMode
-                      ? 'text-emerald-300'
-                      : 'text-[#1E4B32]'
-                    : 'text-[#8B2E2E] dark:text-rose-300'
-                }`}
-              >
-                {mstCheck.valid
-                  ? `✓ MST hợp lệ (${mstCheck.normalized})`
-                  : mstCheck.error}
-              </p>
-            ) : null}
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Thuế suất VAT (%)
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={20}
-              value={vatRatePct}
-              onChange={(e) => setVatRatePct(Number(e.target.value))}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Tên công ty / đơn vị mới
-            </span>
-            <input
-              type="text"
-              required={buyerType === BuyerVatType.CORPORATE}
-              value={companyName}
-              onChange={(e) => setCompanyName(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Họ tên người mua
-            </span>
-            <input
-              type="text"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Email nhận hóa đơn mới
-            </span>
-            <input
-              type="email"
-              value={invoiceEmail}
-              onChange={(e) => setInvoiceEmail(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="block sm:col-span-2">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Địa chỉ xuất hóa đơn
-            </span>
-            <input
-              type="text"
-              value={taxAddress}
-              onChange={(e) => setTaxAddress(e.target.value)}
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-        </div>
-
-        {error ? (
-          <p
-            role="alert"
-            className="mt-4 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E] dark:bg-rose-950/45 dark:text-rose-200"
-          >
-            {error}
-          </p>
-        ) : null}
-
-        <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-          >
-            Hủy
-          </button>
-          <button
-            type="submit"
-            disabled={submitting || !mstCheck.valid}
-            data-testid="replace-einvoice-submit-btn"
-            className="rounded-full bg-[#1C1410] px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] text-[#EBCF8F] disabled:opacity-45 dark:bg-[#EBCF8F] dark:text-[#1C1410]"
-          >
-            {submitting ? 'Đang phát hành HĐ thay thế...' : 'Xác nhận Thay thế'}
-          </button>
-        </div>
-      </form>
-    </div>
+        <BuyerVatFormFields
+          draft={buyer}
+          onChange={(patch) => setBuyer((prev) => ({ ...prev, ...patch }))}
+          mstCheck={mstCheck}
+          darkMode={darkMode}
+          tokens={t}
+          variant="replace"
+          vatRateField={
+            <ModalField label="Thuế suất VAT (%)" goldTextCls={t.goldTextCls}>
+              <input
+                type="number"
+                min={0}
+                max={20}
+                value={vatRatePct}
+                onChange={(e) => setVatRatePct(Number(e.target.value))}
+                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+              />
+            </ModalField>
+          }
+        />
+      </div>
+    </AdminModalShell>
   );
 }
 
@@ -1433,7 +1182,8 @@ export function CancelEInvoiceModal({
   }, [invoice]);
 
   if (!invoice) return null;
-  const t = getModalTokens(darkMode);
+  const t = getAdminModalTokens(darkMode);
+  const displayNo = formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -1460,7 +1210,7 @@ export function CancelEInvoiceModal({
       onNotify({
         kind: 'info',
         title: 'HỦY HĐĐT MẪU 04/SS-HĐĐT',
-        message: `Đã hủy hóa đơn ${formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)} và ghi nhận thông báo Mẫu 04/SS-HĐĐT bất biến.`,
+        message: `Đã hủy hóa đơn ${displayNo} và ghi nhận thông báo Mẫu 04/SS-HĐĐT bất biến.`,
       });
       await onDone();
       onClose();
@@ -1473,114 +1223,71 @@ export function CancelEInvoiceModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Hủy Hóa đơn Điện tử theo Mẫu 04/SS-HĐĐT"
-      data-testid="modal-cancel-einvoice"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/70 p-4 backdrop-blur-xs"
+    <AdminModalShell
+      open
+      darkMode={darkMode}
+      maxWidthClassName="max-w-lg"
+      panelClassName="border-[#C81E1E]/35"
+      ariaLabel="Hủy Hóa đơn Điện tử theo Mẫu 04/SS-HĐĐT"
+      testId="modal-cancel-einvoice"
+      eyebrow="Mẫu 04/SS-HĐĐT · Thông báo Hóa đơn Điện tử có sai sót"
+      eyebrowClassName="text-[#C81E1E] dark:text-rose-300"
+      title={`Hủy ${displayNo}`}
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      cancelLabel="Đóng"
+      submitLabel="Xác nhận Hủy 04/SS-HĐĐT"
+      submittingLabel="Đang lập 04/SS-HĐĐT..."
+      submitting={submitting}
+      submitTestId="cancel-einvoice-submit-btn"
+      submitClassName="bg-[#C81E1E] text-white"
     >
-      <form
-        onSubmit={handleSubmit}
-        className={`w-full max-w-lg rounded-3xl border border-[#8B2E2E]/45 p-6 shadow-2xl ${t.cardCls}`}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-          <div>
-            <p className="ledger-eyebrow text-[#8B2E2E] dark:text-rose-300">
-              Mẫu 04/SS-HĐĐT · Thông báo Hóa đơn Điện tử có sai sót
-            </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              Hủy {formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-          >
-            Đóng
-          </button>
-        </div>
+      <div className="mt-4 rounded-2xl border border-[#C81E1E]/35 bg-[#FEF2F2] p-3.5 text-xs text-[#C81E1E] dark:bg-rose-950/40 dark:text-rose-200">
+        Theo Điều 19 NĐ 123/2020/NĐ-CP, bản ghi hóa đơn gốc{' '}
+        <strong>không bao giờ bị xóa vật lý</strong>. Hệ thống chỉ chuyển trạng
+        thái sang <code>CANCELLED</code>, lưu mã thông báo Mẫu{' '}
+        <code>04/SS-HĐĐT</code> và ghi nhận nhật ký bất biến.
+      </div>
 
-        <div className="mt-4 rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] p-3.5 text-xs text-[#8B2E2E] dark:bg-rose-950/40 dark:text-rose-200">
-          Theo Điều 19 NĐ 123/2020/NĐ-CP, bản ghi hóa đơn gốc{' '}
-          <strong>không bao giờ bị xóa vật lý</strong>. Hệ thống chỉ chuyển trạng
-          thái sang <code>CANCELLED</code>, lưu mã thông báo Mẫu{' '}
-          <code>04/SS-HĐĐT</code> và ghi nhận nhật ký bất biến.
-        </div>
+      <div className="mt-4 space-y-3.5 text-xs">
+        <ModalField label="Mã tham chiếu Mẫu 04/SS-HĐĐT" goldTextCls={t.goldTextCls}>
+          <input
+            type="text"
+            data-testid="cancel-form04ss-input"
+            value={form04ssRef}
+            onChange={(e) => setForm04ssRef(e.target.value)}
+            placeholder="04SS-20260501-0001"
+            className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-        <div className="mt-4 space-y-3.5 text-xs">
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Mã tham chiếu Mẫu 04/SS-HĐĐT
-            </span>
-            <input
-              type="text"
-              data-testid="cancel-form04ss-input"
-              value={form04ssRef}
-              onChange={(e) => setForm04ssRef(e.target.value)}
-              placeholder="04SS-20260501-0001"
-              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${t.inputCls}`}
-            />
-          </label>
+        <ModalField label="Lý do hủy hóa đơn (Bắt buộc) *" goldTextCls={t.goldTextCls}>
+          <textarea
+            rows={3}
+            required
+            minLength={3}
+            data-testid="cancel-reason-input"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="VD: Phát hiện sai sót trước khi gửi người mua, lập thông báo hủy Mẫu 04/SS-HĐĐT gửi CQT..."
+            className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
+          />
+        </ModalField>
 
-          <label className="block">
-            <span className={`text-[10px] uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-              Lý do hủy hóa đơn (Bắt buộc) *
-            </span>
-            <textarea
-              rows={3}
-              required
-              minLength={3}
-              data-testid="cancel-reason-input"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="VD: Phát hiện sai sót trước khi gửi người mua, lập thông báo hủy Mẫu 04/SS-HĐĐT gửi CQT..."
-              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${t.inputCls}`}
-            />
-          </label>
-
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={notifyTaxAuthority}
-              onChange={(e) => setNotifyTaxAuthority(e.target.checked)}
-              className="h-4 w-4 accent-[#8B2E2E]"
-            />
-            <span className={t.secondaryCls}>
-              Gửi thông báo sai sót Mẫu 04/SS-HĐĐT tới Cơ quan Thuế
-            </span>
-          </label>
-        </div>
-
-        {error ? (
-          <p
-            role="alert"
-            className="mt-4 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E] dark:bg-rose-950/45 dark:text-rose-200"
-          >
-            {error}
-          </p>
-        ) : null}
-
-        <div className="mt-5 flex justify-end gap-2 border-t border-[#B08A4A]/20 pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-          >
-            Đóng
-          </button>
-          <button
-            type="submit"
-            disabled={submitting}
-            data-testid="cancel-einvoice-submit-btn"
-            className="rounded-full bg-[#8B2E2E] px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] text-white disabled:opacity-45"
-          >
-            {submitting ? 'Đang lập 04/SS-HĐĐT...' : 'Xác nhận Hủy 04/SS-HĐĐT'}
-          </button>
-        </div>
-      </form>
-    </div>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={notifyTaxAuthority}
+            onChange={(e) => setNotifyTaxAuthority(e.target.checked)}
+            className="h-4 w-4 accent-[#C81E1E]"
+          />
+          <span className={t.secondaryCls}>
+            Gửi thông báo sai sót Mẫu 04/SS-HĐĐT tới Cơ quan Thuế
+          </span>
+        </label>
+      </div>
+    </AdminModalShell>
   );
 }
 
@@ -1649,7 +1356,7 @@ export function EInvoiceAuditDrawer({
   });
 
   if (!invoice) return null;
-  const t = getModalTokens(darkMode);
+  const t = getAdminModalTokens(darkMode);
   const statusMeta = EINVOICE_STATUS_META[invoice.status];
   const kindMeta = EINVOICE_KIND_META[invoice.invoiceKind];
 
@@ -1665,174 +1372,155 @@ export function EInvoiceAuditDrawer({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Nhật ký kiểm toán HĐĐT và dấu vân tay SHA-256 XML"
-      data-testid="einvoice-audit-drawer"
-      className="fixed inset-0 z-50 flex justify-end bg-[#0D0805]/65 backdrop-blur-xs"
+    <AdminModalShell
+      open
+      layout="drawer"
+      darkMode={darkMode}
+      maxWidthClassName="max-w-xl"
+      ariaLabel="Nhật ký kiểm toán HĐĐT và dấu vân tay SHA-256 XML"
+      testId="einvoice-audit-drawer"
+      eyebrow=""
+      title={formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}
+      headerExtra={
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span
+            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+              darkMode ? statusMeta.darkCls : statusMeta.lightCls
+            }`}
+          >
+            {statusMeta.label}
+          </span>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+              darkMode ? kindMeta.darkCls : kindMeta.lightCls
+            }`}
+          >
+            {kindMeta.label}
+          </span>
+          <span className={`font-mono text-[10.5px] ${t.mutedCls}`}>
+            Đơn: {invoice.orderCode}
+          </span>
+        </div>
+      }
+      onClose={onClose}
     >
-      <div
-        className={`adm-drawer-enter flex h-full w-full max-w-xl flex-col border-l shadow-2xl ${t.cardCls}`}
-      >
-        {/* Drawer Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/25 px-6 py-5">
-          <div>
-            <p className={`ledger-eyebrow ${t.goldTextCls}`}>
-              Immutable Tax Ledger · einvoice_audit_logs &amp; xml_sha256
+      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
+        <div className={`rounded-2xl border p-4 ${t.subCardCls}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${t.goldTextCls}`}>
+              Toàn vẹn mật mã XML TT 78 (xml_sha256)
             </p>
-            <h3 className="font-editorial mt-0.5 text-2xl">
-              {formatInvoiceDisplayNo(invoice.symbol, invoice.invoiceNumber)}
-            </h3>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span
-                className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
-                  darkMode ? statusMeta.darkCls : statusMeta.lightCls
-                }`}
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void onDownloadPdf(invoice)}
+                className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 font-mono text-[10px] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
               >
-                {statusMeta.label}
-              </span>
-              <span
-                className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
-                  darkMode ? kindMeta.darkCls : kindMeta.lightCls
-                }`}
+                ↓ PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => void onDownloadXml(invoice)}
+                className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 font-mono text-[10px] hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
               >
-                {kindMeta.label}
-              </span>
-              <span className={`font-mono text-[10.5px] ${t.mutedCls}`}>
-                Đơn: {invoice.orderCode}
-              </span>
+                ↓ XML
+              </button>
+              {invoice.xmlSha256 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCopySha()}
+                  className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px]"
+                >
+                  {copiedHash ? 'Đã chép SHA-256' : 'Sao chép SHA-256'}
+                </button>
+              ) : null}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
+
+          <code
+            data-testid="einvoice-audit-xml-sha256"
+            className="mt-2 block break-all rounded-lg border border-[var(--adm-border-strong)] bg-[#111214] px-3 py-2 font-mono text-[10.5px] text-zinc-100"
           >
-            Đóng
-          </button>
+            {invoice.xmlSha256 || 'Chưa có dấu vân tay SHA-256 (HĐ chưa ký XML)'}
+          </code>
+
+          <dl className="mt-3 grid gap-2 font-mono text-[10.5px] sm:grid-cols-2">
+            <div>
+              <dt className={t.mutedCls}>Mã CQT (MCCQT)</dt>
+              <dd className="break-all font-semibold">{invoice.cqtCode || '—'}</dd>
+            </div>
+            <div>
+              <dt className={t.mutedCls}>Mã tra cứu</dt>
+              <dd className="font-semibold">{invoice.lookupCode || '—'}</dd>
+            </div>
+            <div>
+              <dt className={t.mutedCls}>Cổng HĐĐT</dt>
+              <dd>{EINVOICE_PROVIDER_LABEL[invoice.provider] || invoice.provider}</dd>
+            </div>
+            <div>
+              <dt className={t.mutedCls}>Tổng thanh toán</dt>
+              <dd className="font-semibold">{FORMAT_VND(invoice.grandTotalVnd)}</dd>
+            </div>
+            {invoice.parentInvoiceNumber ? (
+              <div className="sm:col-span-2">
+                <dt className={t.mutedCls}>Tham chiếu HĐ gốc (&lt;TTHDLQuan&gt;)</dt>
+                <dd className="font-semibold">
+                  {formatInvoiceDisplayNo(
+                    invoice.parentSymbol || invoice.symbol,
+                    invoice.parentInvoiceNumber,
+                  )}
+                  {invoice.parentIssuedAt
+                    ? ` · Lập ngày ${formatDateTimeVi(invoice.parentIssuedAt)}`
+                    : ''}
+                </dd>
+              </div>
+            ) : null}
+            {invoice.form04ssRef ? (
+              <div className="sm:col-span-2 text-[#C81E1E] dark:text-rose-300">
+                <dt>Thông báo sai sót Mẫu 04/SS-HĐĐT</dt>
+                <dd className="font-semibold">{invoice.form04ssRef}</dd>
+              </div>
+            ) : null}
+            {invoice.adjustmentReason ? (
+              <div className="sm:col-span-2">
+                <dt className={t.mutedCls}>Lý do điều chỉnh / hủy</dt>
+                <dd className="font-sans">{invoice.adjustmentReason}</dd>
+              </div>
+            ) : null}
+          </dl>
         </div>
 
-        {/* Drawer Body */}
-        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
-          {/* Cryptographic Integrity & Document Keys */}
-          <div className={`rounded-2xl border p-4 ${t.subCardCls}`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${t.goldTextCls}`}>
-                Toàn vẹn mật mã XML TT 78 (xml_sha256)
-              </p>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void onDownloadPdf(invoice)}
-                  className="rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 font-mono text-[10px] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
-                >
-                  ↓ PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void onDownloadXml(invoice)}
-                  className="rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 font-mono text-[10px] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
-                >
-                  ↓ XML
-                </button>
-                {invoice.xmlSha256 ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySha()}
-                    className="rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[10px]"
-                  >
-                    {copiedHash ? 'Đã chép SHA-256' : 'Sao chép SHA-256'}
-                  </button>
-                ) : null}
-              </div>
-            </div>
+        <div>
+          <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${t.goldTextCls}`}>
+            Dòng thời gian Kiểm toán Bất biến ({logs.length} sự kiện)
+          </p>
 
-            <code
-              data-testid="einvoice-audit-xml-sha256"
-              className="mt-2 block break-all rounded-xl border border-[#B08A4A]/25 bg-[#140E0A] px-3 py-2 font-mono text-[10.5px] text-[#EBCF8F]"
-            >
-              {invoice.xmlSha256 || 'Chưa có dấu vân tay SHA-256 (HĐ chưa ký XML)'}
-            </code>
-
-            <dl className="mt-3 grid gap-2 font-mono text-[10.5px] sm:grid-cols-2">
-              <div>
-                <dt className={t.mutedCls}>Mã CQT (MCCQT)</dt>
-                <dd className="break-all font-semibold">{invoice.cqtCode || '—'}</dd>
-              </div>
-              <div>
-                <dt className={t.mutedCls}>Mã tra cứu</dt>
-                <dd className="font-semibold">{invoice.lookupCode || '—'}</dd>
-              </div>
-              <div>
-                <dt className={t.mutedCls}>Cổng HĐĐT</dt>
-                <dd>{EINVOICE_PROVIDER_LABEL[invoice.provider] || invoice.provider}</dd>
-              </div>
-              <div>
-                <dt className={t.mutedCls}>Tổng thanh toán</dt>
-                <dd className="font-semibold">{FORMAT_VND(invoice.grandTotalVnd)}</dd>
-              </div>
-              {invoice.parentInvoiceNumber ? (
-                <div className="sm:col-span-2">
-                  <dt className={t.mutedCls}>Tham chiếu HĐ gốc (&lt;TTHDLQuan&gt;)</dt>
-                  <dd className="font-semibold">
-                    {formatInvoiceDisplayNo(
-                      invoice.parentSymbol || invoice.symbol,
-                      invoice.parentInvoiceNumber,
-                    )}
-                    {invoice.parentIssuedAt
-                      ? ` · Lập ngày ${formatDateTimeVi(invoice.parentIssuedAt)}`
-                      : ''}
-                  </dd>
-                </div>
-              ) : null}
-              {invoice.form04ssRef ? (
-                <div className="sm:col-span-2 text-[#8B2E2E] dark:text-rose-300">
-                  <dt>Thông báo sai sót Mẫu 04/SS-HĐĐT</dt>
-                  <dd className="font-semibold">{invoice.form04ssRef}</dd>
-                </div>
-              ) : null}
-              {invoice.adjustmentReason ? (
-                <div className="sm:col-span-2">
-                  <dt className={t.mutedCls}>Lý do điều chỉnh / hủy</dt>
-                  <dd className="font-sans">{invoice.adjustmentReason}</dd>
-                </div>
-              ) : null}
-            </dl>
-          </div>
-
-          {/* Immutable Timeline */}
-          <div>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${t.goldTextCls}`}>
-              Dòng thời gian Kiểm toán Bất biến ({logs.length} sự kiện)
+          {error ? (
+            <p className="mt-3 rounded-xl border border-[#C81E1E]/35 bg-[#FEF2F2] p-3 text-[#C81E1E] dark:bg-rose-950/40 dark:text-rose-200">
+              {error}
             </p>
-
-            {error ? (
-              <p className="mt-3 rounded-xl border border-[#8B2E2E]/40 bg-[#FFF5F4] p-3 text-[#8B2E2E] dark:bg-rose-950/40 dark:text-rose-200">
-                {error}
-              </p>
-            ) : loading ? (
-              <p className={`mt-4 text-center ${t.mutedCls}`}>
-                Đang tải nhật ký einvoice_audit_logs...
-              </p>
-            ) : logs.length === 0 ? (
-              <p className={`mt-4 rounded-2xl border p-5 text-center ${t.subCardCls} ${t.mutedCls}`}>
-                Chưa có bản ghi nhật ký kiểm toán cho hóa đơn này.
-              </p>
-            ) : (
-              <>
-                <ol className="mt-3 space-y-3 border-l-2 border-[#B08A4A]/35 pl-4">
-                  {logsPag.paginatedItems.map((entry) => (
+          ) : loading ? (
+            <p className={`mt-4 text-center ${t.mutedCls}`}>
+              Đang tải nhật ký einvoice_audit_logs...
+            </p>
+          ) : logs.length === 0 ? (
+            <p className={`mt-4 rounded-2xl border p-5 text-center ${t.subCardCls} ${t.mutedCls}`}>
+              Chưa có bản ghi nhật ký kiểm toán cho hóa đơn này.
+            </p>
+          ) : (
+            <>
+              <ol className="mt-3 space-y-3 border-l-2 border-[var(--adm-border-strong)] pl-4">
+                {logsPag.paginatedItems.map((entry) => (
                   <li
                     key={entry.id}
                     className={`relative rounded-2xl border p-3.5 ${t.subCardCls}`}
                   >
                     <span
                       aria-hidden="true"
-                      className="absolute -left-[23px] top-4 h-2.5 w-2.5 rounded-full border-2 border-[#B08A4A] bg-[#FBF7EF] dark:bg-[#1A130E]"
+                      className="absolute -left-[23px] top-4 h-2.5 w-2.5 rounded-full border-2 border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] "
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#EBCF8F]">
+                      <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--adm-surface)]">
                         {entry.action}
                       </span>
                       <span className={`font-mono text-[10px] ${t.mutedCls}`}>
@@ -1869,24 +1557,23 @@ export function EInvoiceAuditDrawer({
                       </p>
                     ) : null}
                   </li>
-                  ))}
-                </ol>
-                <PaginationBar
-                  compact
-                  page={logsPag.page}
-                  pageSize={logsPag.pageSize}
-                  totalItems={logsPag.totalItems}
-                  onPageChange={logsPag.setPage}
-                  onPageSizeChange={logsPag.setPageSize}
-                  pageSizeOptions={logsPag.pageSizeOptions}
-                  itemLabel="sự kiện kiểm toán"
-                  className="mt-3 rounded-2xl"
-                />
-              </>
-            )}
-          </div>
+                ))}
+              </ol>
+              <PaginationBar
+                compact
+                page={logsPag.page}
+                pageSize={logsPag.pageSize}
+                totalItems={logsPag.totalItems}
+                onPageChange={logsPag.setPage}
+                onPageSizeChange={logsPag.setPageSize}
+                pageSizeOptions={logsPag.pageSizeOptions}
+                itemLabel="sự kiện kiểm toán"
+                className="mt-3 rounded-2xl"
+              />
+            </>
+          )}
         </div>
       </div>
-    </div>
+    </AdminModalShell>
   );
 }

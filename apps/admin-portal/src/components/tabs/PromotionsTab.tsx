@@ -6,9 +6,12 @@ import {
   Permission,
   PromotionStackingGroup,
   Role,
+  VoucherOfferKind,
+  YAME_LOYALTY_TIERS,
+  YAME_MIN_ONLINE_ORDER_VND,
   canApprovePromotionHitl,
   formatRoleLabelVi,
-  hasAnyPermission,
+  normalizeLoyaltyTier as normalizeContractLoyaltyTier,
   type KolAffiliateDto,
   type MarginGuardResult,
   type ProductSpuDto,
@@ -22,10 +25,19 @@ import {
 import {
   adminFetch,
   downloadUtf8BomCsv,
+  extractList,
   getAdminSession,
+  hasAnyAdminPermission,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import {
+  formatDateTimeVi as formatDateTimeViBase,
+  formatVnd as FORMAT_VND,
+  toIsoOrNull,
+  toLocalDtInput as toLocalDateTimeInput,
+} from '@/lib/admin-format';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '@/components/AdminModalShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 
@@ -140,6 +152,7 @@ interface PromoFormState {
   minLoyaltyTier: '' | LoyaltyTier;
   autoApply: boolean;
   isPrivate: boolean;
+  notifyEmailAfterSave: boolean;
   budgetCapVnd: string;
   minMarginGuardPct: string;
   campaignId: string;
@@ -160,47 +173,8 @@ interface PromoFormState {
   comboDiscountVnd: string;
 }
 
-const FORMAT_VND = (amount: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}₫`;
-
-function toLocalDateTimeInput(iso: string | null | undefined): string {
-  if (!iso) return '';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-}
-
-function toIsoOrNull(localDt: string): string | null {
-  const trimmed = localDt.trim();
-  if (!trimmed) return null;
-  const parsed = new Date(trimmed);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
-}
-
-function formatDateTimeVi(iso: string | null | undefined): string {
-  if (!iso) return 'Không giới hạn';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16);
-  return new Intl.DateTimeFormat('vi-VN', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(dt);
-}
-
-function extractList<T>(data: unknown, keys: string[]): T[] {
-  if (Array.isArray(data)) return data as T[];
-  if (data && typeof data === 'object') {
-    const rec = data as Record<string, unknown>;
-    for (const k of keys) {
-      if (Array.isArray(rec[k])) return rec[k] as T[];
-    }
-  }
-  return [];
-}
+const formatDateTimeVi = (iso: string | null | undefined): string =>
+  formatDateTimeViBase(iso, { emptyFallback: 'Không giới hạn' });
 
 function toStringArray(raw: unknown): string[] {
   if (Array.isArray(raw)) {
@@ -220,16 +194,8 @@ function normalizeStackingGroup(raw: unknown, rawType: string): PromotionStackin
 }
 
 function normalizeLoyaltyTier(raw: unknown): LoyaltyTier | null {
-  const upper = String(raw ?? '').toUpperCase();
-  if (
-    upper === LoyaltyTier.BRONZE ||
-    upper === LoyaltyTier.SILVER ||
-    upper === LoyaltyTier.GOLD ||
-    upper === LoyaltyTier.DIAMOND
-  ) {
-    return upper;
-  }
-  return null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return normalizeContractLoyaltyTier(raw);
 }
 
 function normalizeRuleJsonb(raw: unknown): PromotionRuleJsonb | null {
@@ -403,25 +369,85 @@ const PROMO_TYPE_LABEL: Record<string, string> = {
   FIXED_AMOUNT: 'Số tiền cố định (₫)',
   FREESHIP: 'Miễn phí vận chuyển',
   CLEARANCE_ODD_SIZE: 'Xả kho lẻ size (AI)',
-  OUTFIT_COMBO: 'Combo Mix & Match',
-  FLASH_SALE: 'Flash Sale',
+  OUTFIT_COMBO: 'Combo phối đồ',
+  FLASH_SALE: 'Khuyến mãi giờ vàng',
 };
 
 const PROMO_STATUS_LABEL: Record<string, string> = {
-  PENDING_HITL_APPROVAL: 'PENDING_HITL_APPROVAL · Chờ duyệt HITL',
-  NHAP_AI: 'NHAP_AI · Chờ duyệt HITL',
-  ACTIVE: 'Đang hoạt động',
+  PENDING_HITL_APPROVAL: 'Chờ quản trị duyệt',
+  NHAP_AI: 'Nháp AI đề xuất',
+  ACTIVE: 'Đang chạy',
   INACTIVE: 'Tạm ngưng',
   PAUSED: 'Tạm dừng',
-  EXPIRED: 'Hết hạn',
+  EXPIRED: 'Đã kết thúc',
   ARCHIVED: 'Đã lưu trữ',
 };
 
 const STACKING_GROUP_LABEL: Record<PromotionStackingGroup, string> = {
-  [PromotionStackingGroup.PRODUCT]: 'PRODUCT (Ghép Freeship)',
-  [PromotionStackingGroup.SHIPPING]: 'SHIPPING (Freeship)',
-  [PromotionStackingGroup.EXCLUSIVE]: 'EXCLUSIVE (Độc quyền)',
+  [PromotionStackingGroup.PRODUCT]: 'Mã sản phẩm (ghép được miễn phí giao hàng)',
+  [PromotionStackingGroup.SHIPPING]: 'Mã vận chuyển (miễn phí giao hàng)',
+  [PromotionStackingGroup.EXCLUSIVE]: 'Mã độc quyền (không ghép mã khác)',
 };
+
+const POOL_OFFER_KIND_LABEL: Record<string, string> = {
+  PUBLIC: 'Công khai',
+  BIRTHDAY: 'Ví sinh nhật',
+  CASHBACK: 'Ví hoàn tiền',
+  CAMPAIGN: 'Ví chiến dịch',
+};
+
+const POOL_STATUS_LABEL: Record<string, string> = {
+  AVAILABLE: 'Chưa dùng',
+  ACTIVE: 'Đang chạy',
+  REDEEMED: 'Đã sử dụng',
+  USED: 'Đã sử dụng',
+  EXPIRED: 'Đã kết thúc',
+  REVOKED: 'Đã thu hồi',
+};
+
+const LOYALTY_TIER_LABEL_VI: Record<LoyaltyTier, string> = {
+  SLEEPING: 'Tạm nghỉ',
+  MEMBER: 'Thành viên',
+  SILVER: 'VIP Bạc',
+  GOLD: 'VIP Vàng',
+  PLATINUM: 'VIP Bạch Kim',
+  DIAMOND: 'VIP Kim Cương',
+};
+
+function formatPromoTargetLoyaltyVi(tier: LoyaltyTier | '' | null): string {
+  if (!tier) return 'Tất cả khách hàng đăng ký nhận tin';
+  return `Thành viên từ hạng ${LOYALTY_TIER_LABEL_VI[tier] ?? tier} trở lên`;
+}
+
+function extractSavedPromoId(raw: unknown, fallbackId: string | null): string {
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.id === 'string' && rec.id.trim()) return rec.id.trim();
+    const inner =
+      rec.data && typeof rec.data === 'object'
+        ? (rec.data as Record<string, unknown>)
+        : null;
+    if (typeof inner?.id === 'string' && inner.id.trim()) {
+      return inner.id.trim();
+    }
+  }
+  return fallbackId?.trim() || '';
+}
+
+function parsePromoEmailBroadcastResult(raw: unknown): {
+  totalTargeted: number;
+  sentCount: number;
+} {
+  const top = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  const rec =
+    top?.data && typeof top.data === 'object'
+      ? (top.data as Record<string, unknown>)
+      : top;
+  return {
+    totalTargeted: Math.max(0, Math.round(Number(rec?.totalTargeted ?? 0) || 0)),
+    sentCount: Math.max(0, Math.round(Number(rec?.sentCount ?? 0) || 0)),
+  };
+}
 
 const EMPTY_FORM: PromoFormState = {
   id: null,
@@ -429,10 +455,10 @@ const EMPTY_FORM: PromoFormState = {
   name: '',
   description: '',
   discountType: 'PERCENTAGE',
-  discountValue: '15',
-  maxDiscountVnd: '300000',
-  minOrderVnd: '1000000',
-  usageLimit: '100',
+  discountValue: '20',
+  maxDiscountVnd: '200000',
+  minOrderVnd: String(YAME_MIN_ONLINE_ORDER_VND),
+  usageLimit: '200',
   perUserLimit: '1',
   startsAt: '',
   endsAt: '',
@@ -445,6 +471,7 @@ const EMPTY_FORM: PromoFormState = {
   minLoyaltyTier: '',
   autoApply: false,
   isPrivate: false,
+  notifyEmailAfterSave: false,
   budgetCapVnd: '',
   minMarginGuardPct: '15',
   campaignId: '',
@@ -457,7 +484,7 @@ const EMPTY_FORM: PromoFormState = {
   bxgyTargetScope: 'ALL',
   enableSpendTiers: false,
   spendTiers: [
-    { minSubtotalVnd: '2000000', discountVnd: '200000', discountPct: '', maxDiscountVnd: '' },
+    { minSubtotalVnd: '297000', discountVnd: '30000', discountPct: '', maxDiscountVnd: '' },
   ],
   enableDynamicCombo: false,
   comboMinDistinctItems: '2',
@@ -486,7 +513,7 @@ export function PromotionsTab({
   const canManagePromos = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasAnyPermission(roles, [
+      hasAnyAdminPermission(roles, [
         Permission.MARKETING_CAMPAIGN_MANAGE,
         Permission.CATALOG_PRODUCT_WRITE,
       ]),
@@ -495,7 +522,7 @@ export function PromotionsTab({
   const canApproveDrafts = useMemo(
     () =>
       roles.includes(Role.SUPER_ADMIN) ||
-      hasAnyPermission(roles, [
+      hasAnyAdminPermission(roles, [
         Permission.MARKETING_CAMPAIGN_MANAGE,
         Permission.CATALOG_AI_APPROVE,
         Permission.CATALOG_PRODUCT_WRITE,
@@ -516,6 +543,13 @@ export function PromotionsTab({
 
   const [promotions, setPromotions] = useState<AdminPromotionItem[]>([]);
   const [products, setProducts] = useState<ProductSpuDto[]>([]);
+  const [skuDirectory, setSkuDirectory] = useState<
+    Array<{ skuCode: string; productName: string; colorName?: string; sizeCode?: string }>
+  >([]);
+  const [categoriesList, setCategoriesList] = useState<
+    Array<{ slug: string; name: string }>
+  >([]);
+  const [skuQuickSearch, setSkuQuickSearch] = useState('');
   const [campaigns, setCampaigns] = useState<CampaignOption[]>([]);
   const [affiliates, setAffiliates] = useState<KolAffiliateDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -541,7 +575,14 @@ export function PromotionsTab({
   const [form, setForm] = useState<PromoFormState>(EMPTY_FORM);
   const [spuSearch, setSpuSearch] = useState('');
 
-  // Single-Use Voucher Pool Modal
+  // Promotion Email Broadcast Confirmation Modal
+  const [promoEmailTarget, setPromoEmailTarget] = useState<AdminPromotionItem | null>(null);
+  const [promoEmailPreviewCount, setPromoEmailPreviewCount] = useState<number | null>(null);
+  const [promoEmailPreviewLoading, setPromoEmailPreviewLoading] = useState(false);
+  const [promoEmailSending, setPromoEmailSending] = useState(false);
+  const [promoEmailError, setPromoEmailError] = useState<string | null>(null);
+
+  // Single-Use Voucher Pool & Offer Wallet Modal
   const [poolPromo, setPoolPromo] = useState<AdminPromotionItem | null>(null);
   const [poolCodes, setPoolCodes] = useState<VoucherCodePoolDto[]>([]);
   const [poolLoading, setPoolLoading] = useState(false);
@@ -550,16 +591,102 @@ export function PromotionsTab({
   const [poolPrefix, setPoolPrefix] = useState('');
   const [poolLength, setPoolLength] = useState('10');
   const [poolExpiresAt, setPoolExpiresAt] = useState('');
+  const [poolOfferKind, setPoolOfferKind] = useState<VoucherOfferKind>(
+    VoucherOfferKind.PUBLIC,
+  );
+  const [poolAssignedUserId, setPoolAssignedUserId] = useState('');
+  const [poolCustomerSearch, setPoolCustomerSearch] = useState('');
+  const [poolCustomerOptions, setPoolCustomerOptions] = useState<
+    Array<{ id: string; label: string }>
+  >([]);
+
+  useEffect(() => {
+    if (!poolPromo) return;
+    let cancelled = false;
+    const q = poolCustomerSearch.trim();
+    const timer = window.setTimeout(() => {
+      const qs = q ? `?q=${encodeURIComponent(q)}&limit=30` : '?limit=30';
+      void adminFetch<unknown>(`/api/v1/admin/customers${qs}`).then((res) => {
+        if (cancelled || !res.ok || !res.data) return;
+        const rows = extractList<Record<string, unknown>>(res.data, [
+          'items',
+          'customers',
+          'users',
+          'list',
+        ]);
+        setPoolCustomerOptions(
+          rows
+            .map((r) => {
+              const id = String(r.id ?? r.userId ?? '').trim();
+              const name = String(r.fullName ?? r.name ?? '').trim();
+              const email = String(r.email ?? '').trim();
+              const phone = String(r.phone ?? '').trim();
+              if (!id) return null;
+              return {
+                id,
+                label: [name || 'Khách hàng', email, phone]
+                  .filter(Boolean)
+                  .join(' · '),
+              };
+            })
+            .filter((x): x is { id: string; label: string } => Boolean(x)),
+        );
+      });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [poolPromo, poolCustomerSearch]);
 
   const loadPromotions = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
-    const [promoRes, prodRes, campRes, affRes] = await Promise.all([
-      adminFetch<unknown>('/api/v1/admin/promotions?limit=200'),
-      adminFetch<unknown>('/api/v1/admin/products?limit=100'),
-      adminFetch<unknown>('/api/v1/admin/campaigns?limit=100'),
-      adminFetch<unknown>('/api/v1/admin/affiliates?limit=200'),
-    ]);
+    const [promoRes, prodRes, campRes, affRes, skuDirRes, catRes] =
+      await Promise.all([
+        adminFetch<unknown>('/api/v1/admin/promotions?limit=200'),
+        adminFetch<unknown>('/api/v1/admin/products?limit=200&pageSize=200'),
+        adminFetch<unknown>('/api/v1/admin/campaigns?limit=100'),
+        adminFetch<unknown>('/api/v1/admin/affiliates?limit=200'),
+        adminFetch<unknown>('/api/v1/admin/catalog/sku-directory'),
+        adminFetch<unknown>('/api/v1/admin/categories'),
+      ]);
+
+    if (skuDirRes.ok && skuDirRes.data) {
+      const rawSkus = extractList<Record<string, unknown>>(skuDirRes.data, [
+        'items',
+        'skus',
+        'directory',
+        'list',
+      ]);
+      setSkuDirectory(
+        rawSkus
+          .map((s) => ({
+            skuCode: String(s.skuCode ?? '').trim(),
+            productName: String(s.productName ?? '').trim(),
+            colorName:
+              typeof s.colorName === 'string' ? s.colorName : undefined,
+            sizeCode: typeof s.sizeCode === 'string' ? s.sizeCode : undefined,
+          }))
+          .filter((s) => s.skuCode.length > 0),
+      );
+    }
+
+    if (catRes.ok && catRes.data) {
+      const rawCats = extractList<Record<string, unknown>>(catRes.data, [
+        'items',
+        'categories',
+        'list',
+      ]);
+      setCategoriesList(
+        rawCats
+          .map((c) => ({
+            slug: String(c.slug ?? '').trim(),
+            name: String(c.name ?? c.slug ?? '').trim(),
+          }))
+          .filter((c) => c.slug.length > 0),
+      );
+    }
 
     if (promoRes.ok) {
       const rawItems = extractList<Record<string, unknown>>(promoRes.data, [
@@ -571,7 +698,7 @@ export function PromotionsTab({
     } else {
       setErrorMsg(
         promoRes.error?.message ||
-          'Chưa thể tải danh sách khuyến mãi & voucher từ BFF.',
+          'Chưa thể tải danh sách khuyến mãi và mã ưu đãi.',
       );
     }
 
@@ -665,9 +792,13 @@ export function PromotionsTab({
 
   const aiDraftsPag = usePagination(aiDrafts, {
     defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [aiDrafts.length],
   });
   const pendingHitlPag = usePagination(pendingHitlPromos, {
     defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [pendingHitlPromos.length],
   });
   const promosPag = usePagination(filteredPromotions, {
     defaultPageSize: 15,
@@ -681,6 +812,63 @@ export function PromotionsTab({
     defaultPageSize: 10,
     resetDeps: [poolPromo?.id],
   });
+
+  const poolCustomerLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of poolCustomerOptions) {
+      map.set(c.id, c.label);
+    }
+    return map;
+  }, [poolCustomerOptions]);
+
+  const formatVoucherPoolUsageRefVi = useCallback(
+    (pc: VoucherCodePoolDto): string => {
+      const rawRecord = pc as unknown as Record<string, unknown>;
+      const explicitOrderCode =
+        typeof rawRecord.redeemedOrderCode === 'string' &&
+        rawRecord.redeemedOrderCode.trim()
+          ? rawRecord.redeemedOrderCode.trim()
+          : typeof rawRecord.orderCode === 'string' &&
+              rawRecord.orderCode.trim()
+            ? rawRecord.orderCode.trim()
+            : '';
+      if (explicitOrderCode) {
+        return `Đơn ${explicitOrderCode}`;
+      }
+      if (pc.redeemedOrderId) {
+        const trimmedOrder = pc.redeemedOrderId.trim();
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(trimmedOrder);
+        return isUuid
+          ? `Đơn #${trimmedOrder.slice(0, 8).toUpperCase()}`
+          : `Đơn ${trimmedOrder}`;
+      }
+      const explicitCustomerName =
+        typeof rawRecord.assignedCustomerName === 'string' &&
+        rawRecord.assignedCustomerName.trim()
+          ? rawRecord.assignedCustomerName.trim()
+          : typeof rawRecord.customerName === 'string' &&
+              rawRecord.customerName.trim()
+            ? rawRecord.customerName.trim()
+            : '';
+      if (explicitCustomerName) {
+        return `Khách: ${explicitCustomerName}`;
+      }
+      if (pc.assignedUserId) {
+        const trimmedUser = pc.assignedUserId.trim();
+        const matchedCustomer = poolCustomerLabelById.get(trimmedUser);
+        if (matchedCustomer) {
+          const shortCustomer = matchedCustomer.split(' · ')[0] || matchedCustomer;
+          return `Khách: ${shortCustomer}`;
+        }
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(trimmedUser);
+        return isUuid
+          ? `Khách #${trimmedUser.slice(0, 8).toUpperCase()}`
+          : `Khách: ${trimmedUser}`;
+      }
+      return 'Chưa sử dụng';
+    },
+    [poolCustomerLabelById],
+  );
 
   const openCreateModal = () => {
     setForm(EMPTY_FORM);
@@ -727,6 +915,7 @@ export function PromotionsTab({
       minLoyaltyTier: item.minLoyaltyTier ?? '',
       autoApply: item.autoApply,
       isPrivate: item.isPrivate,
+      notifyEmailAfterSave: false,
       budgetCapVnd: item.budgetCapVnd ? String(item.budgetCapVnd) : '',
       minMarginGuardPct:
         item.minMarginGuardPct !== null ? String(item.minMarginGuardPct) : '',
@@ -946,35 +1135,73 @@ export function PromotionsTab({
       body: JSON.stringify(payload),
     });
 
-    setSaving(false);
     if (res.ok) {
       const savedData = res.data;
+      const savedId = extractSavedPromoId(savedData, form.id);
       const savedStatus = String(savedData?.status ?? form.status).toUpperCase();
       const mg =
         savedData?.marginGuard && typeof savedData.marginGuard === 'object'
           ? (savedData.marginGuard as MarginGuardResult)
           : null;
-      setModalOpen(false);
-      if (savedStatus === 'PENDING_HITL_APPROVAL' || mg?.code === 'MARGIN_GUARD_HITL_REQUIRED') {
-        notify({
-          kind: 'info',
-          title: 'CHẠM CHỐT CHẶN BIÊN LÃI · PENDING_HITL_APPROVAL',
-          message:
-            mg?.message ||
-            `Mã ${code} đã được chuyển sang trạng thái PENDING_HITL_APPROVAL. Yêu cầu SUPER_ADMIN + 2FA phê duyệt HITL trước khi kích hoạt.`,
-        });
+      const shouldNotifyEmail =
+        form.notifyEmailAfterSave &&
+        !form.isPrivate &&
+        savedStatus === 'ACTIVE' &&
+        mg?.code !== 'MARGIN_GUARD_HITL_REQUIRED' &&
+        Boolean(savedId);
+
+      if (shouldNotifyEmail) {
+        const mailRes = await adminFetch<Record<string, unknown>>(
+          `/bff/v1/admin/promotions/${encodeURIComponent(savedId)}/notify-email`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ bypassQuietHours: true }),
+            timeoutMs: 90_000,
+          },
+        );
+        setSaving(false);
+        setModalOpen(false);
+        if (mailRes.ok) {
+          const stats = parsePromoEmailBroadcastResult(mailRes.data);
+          notify({
+            kind: 'success',
+            title: 'ĐÃ LƯU & GỬI EMAIL KHUYẾN MÃI',
+            message: `Đã lưu mã ${code} và gửi email thông báo tới ${stats.sentCount} khách hàng.`,
+          });
+        } else {
+          notify({
+            kind: 'error',
+            title: 'ĐÃ LƯU NHƯNG CHƯA GỬI ĐƯỢC EMAIL',
+            message:
+              mailRes.error?.message ||
+              `Chương trình ${code} đã lưu nhưng chưa thể gửi email thông báo lúc này.`,
+          });
+        }
       } else {
-        notify({
-          kind: 'success',
-          title: isEdit ? 'CẬP NHẬT KHUYẾN MÃI' : 'TẠO VOUCHER MỚI',
-          message: isEdit
-            ? `Đã cập nhật chiến dịch ${code} (nhóm ${form.stackingGroup}) và đồng bộ Storefront.`
-            : `Đã tạo mã ưu đãi ${code} (${form.status} · ${form.stackingGroup}) thành công.`,
-        });
+        setSaving(false);
+        setModalOpen(false);
+        if (savedStatus === 'PENDING_HITL_APPROVAL' || mg?.code === 'MARGIN_GUARD_HITL_REQUIRED') {
+          notify({
+            kind: 'info',
+            title: 'CHỜ QUẢN TRỊ PHÊ DUYỆT BIÊN LỢI NHUẬN',
+            message:
+              mg?.message ||
+              `Mã ${code} chạm ngưỡng biên lợi nhuận tối thiểu và đang chờ ${formatRoleLabelVi(Role.SUPER_ADMIN)} phê duyệt trước khi kích hoạt.`,
+          });
+        } else {
+          notify({
+            kind: 'success',
+            title: isEdit ? 'ĐÃ CẬP NHẬT KHUYẾN MÃI' : 'ĐÃ TẠO MÃ ƯU ĐÃI MỚI',
+            message: isEdit
+              ? `Đã cập nhật chương trình ${code} và đồng bộ lên trang bán hàng.`
+              : `Đã tạo mã ưu đãi ${code} thành công.`,
+          });
+        }
       }
       await loadPromotions();
       onRefreshOverview?.();
     } else {
+      setSaving(false);
       const errCode = String(res.error?.code ?? '').toUpperCase();
       const errMsg = res.error?.message ?? '';
       if (
@@ -984,7 +1211,7 @@ export function PromotionsTab({
       ) {
         setMarginGuardWarning(
           errMsg ||
-            'MARGIN_GUARD_HITL_REQUIRED: Mức chiết khấu chạm chốt chặn bảo vệ biên lợi nhuận. Vui lòng điều chỉnh hoặc trình SUPER_ADMIN + 2FA phê duyệt HITL.',
+            `Mức chiết khấu chạm chốt chặn bảo vệ biên lợi nhuận. Vui lòng điều chỉnh mức giảm hoặc trình ${formatRoleLabelVi(Role.SUPER_ADMIN)} phê duyệt.`,
         );
       } else {
         setFormError(
@@ -1001,8 +1228,8 @@ export function PromotionsTab({
     if (!canExecuteHitlApprove) {
       notify({
         kind: 'error',
-        title: 'YÊU CẦU SUPER_ADMIN + 2FA',
-        message: `Chỉ ${formatRoleLabelVi(Role.SUPER_ADMIN)} đã xác thực 2FA mới được phê duyệt HITL biên lãi thấp.`,
+        title: 'YÊU CẦU QUYỀN PHÊ DUYỆT CAO NHẤT',
+        message: `Chỉ ${formatRoleLabelVi(Role.SUPER_ADMIN)} đã xác thực 2 bước mới được phê duyệt mã ưu đãi biên lãi thấp.`,
       });
       return;
     }
@@ -1012,7 +1239,7 @@ export function PromotionsTab({
       {
         method: 'POST',
         body: JSON.stringify({
-          note: `Phê duyệt HITL Margin Guard cho mã ${item.code}`,
+          note: `Phê duyệt vượt ngưỡng biên lợi nhuận cho mã ${item.code}`,
         }),
       },
     );
@@ -1020,18 +1247,18 @@ export function PromotionsTab({
     if (res.ok) {
       notify({
         kind: 'success',
-        title: 'ĐÃ PHÊ DUYỆT HITL (SUPER_ADMIN + 2FA)',
-        message: `Đã phê duyệt HITL và kích hoạt mã ${item.code} (ghi audit_logs PROMOTION_HITL_APPROVED & xóa cache Storefront).`,
+        title: 'ĐÃ PHÊ DUYỆT & KÍCH HOẠT MÃ ƯU ĐÃI',
+        message: `Đã phê duyệt và kích hoạt mã ${item.code} trên trang bán hàng.`,
       });
       await loadPromotions();
       onRefreshOverview?.();
     } else {
       notify({
         kind: 'error',
-        title: 'PHÊ DUYỆT HITL THẤT BẠI',
+        title: 'PHÊ DUYỆT THẤT BẠI',
         message:
           res.error?.message ||
-          `Không thể phê duyệt HITL cho mã ${item.code} (kiểm tra quyền SUPER_ADMIN + 2FA).`,
+          `Không thể phê duyệt mã ${item.code} (vui lòng kiểm tra xác thực 2 bước).`,
       });
     }
   };
@@ -1051,8 +1278,8 @@ export function PromotionsTab({
     if (res.ok) {
       notify({
         kind: 'success',
-        title: 'HITL PHÊ DUYỆT CHIẾN DỊCH AI',
-        message: `Đã kích hoạt chiến dịch ${item.code} (NHAP_AI → ACTIVE) và xóa cache Redis Storefront.`,
+        title: 'ĐÃ PHÊ DUYỆT CHIẾN DỊCH AI',
+        message: `Đã kích hoạt chiến dịch ${item.code} (Nháp AI đề xuất → Đang chạy) và đồng bộ ngay ngoài cửa hàng.`,
       });
       await loadPromotions();
       onRefreshOverview?.();
@@ -1062,7 +1289,7 @@ export function PromotionsTab({
         String(res.error?.message ?? '').toUpperCase().includes('MARGIN_GUARD_BLOCKED');
       notify({
         kind: 'error',
-        title: isMarginBlocked ? 'MARGIN_GUARD_BLOCKED' : 'PHÊ DUYỆT THẤT BẠI',
+        title: isMarginBlocked ? 'CHẠM NGƯỠNG BIÊN LỢI NHUẬN' : 'PHÊ DUYỆT THẤT BẠI',
         message:
           res.error?.message ||
           `Không thể phê duyệt chiến dịch ${item.code}.`,
@@ -1086,8 +1313,8 @@ export function PromotionsTab({
     if (res.ok) {
       notify({
         kind: 'info',
-        title: 'TRẠNG THÁI VOUCHER',
-        message: `Đã chuyển ${item.code} sang trạng thái ${nextStatus}.`,
+        title: 'TRẠNG THÁI MÃ KHUYẾN MÃI',
+        message: `Đã chuyển ${item.code} sang trạng thái ${PROMO_STATUS_LABEL[nextStatus] ?? nextStatus}.`,
       });
       await loadPromotions();
       onRefreshOverview?.();
@@ -1129,6 +1356,71 @@ export function PromotionsTab({
     }
   };
 
+  const openPromoEmailModal = async (item: AdminPromotionItem) => {
+    if (!canManagePromos || item.isPrivate || item.status !== 'ACTIVE') return;
+    setPromoEmailTarget(item);
+    setPromoEmailPreviewCount(null);
+    setPromoEmailError(null);
+    setPromoEmailPreviewLoading(true);
+    const res = await adminFetch<Record<string, unknown>>(
+      `/bff/v1/admin/promotions/${encodeURIComponent(item.id)}/notify-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          bypassQuietHours: true,
+          dryRunCountOnly: true,
+        }),
+        timeoutMs: 15_000,
+      },
+    );
+    setPromoEmailPreviewLoading(false);
+    if (res.ok) {
+      const stats = parsePromoEmailBroadcastResult(res.data);
+      setPromoEmailPreviewCount(stats.totalTargeted);
+    } else {
+      setPromoEmailError(
+        res.error?.message ||
+          'Chưa thể kiểm tra số lượng khách hàng đủ điều kiện nhận email.',
+      );
+    }
+  };
+
+  const handleConfirmSendPromoEmail = async (
+    event: FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    if (!canManagePromos || !promoEmailTarget) return;
+    setPromoEmailSending(true);
+    setPromoEmailError(null);
+    const res = await adminFetch<Record<string, unknown>>(
+      `/bff/v1/admin/promotions/${encodeURIComponent(promoEmailTarget.id)}/notify-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          bypassQuietHours: true,
+          dryRunCountOnly: false,
+        }),
+        timeoutMs: 90_000,
+      },
+    );
+    setPromoEmailSending(false);
+    if (res.ok) {
+      const stats = parsePromoEmailBroadcastResult(res.data);
+      const sentCode = promoEmailTarget.code;
+      setPromoEmailTarget(null);
+      notify({
+        kind: 'success',
+        title: 'ĐÃ GỬI EMAIL KHUYẾN MÃI',
+        message: `Đã gửi email thông báo mã ưu đãi ${sentCode} tới ${stats.sentCount} khách hàng.`,
+      });
+    } else {
+      setPromoEmailError(
+        res.error?.message ||
+          'Không thể gửi email thông báo chương trình khuyến mãi.',
+      );
+    }
+  };
+
   // --- Single-Use Voucher Pool Handlers ---
   const loadPoolCodes = useCallback(async (promotionId: string) => {
     setPoolLoading(true);
@@ -1148,6 +1440,8 @@ export function PromotionsTab({
     setPoolPrefix(item.code.slice(0, 8).toUpperCase());
     setPoolCount('25');
     setPoolLength('10');
+    setPoolOfferKind(VoucherOfferKind.PUBLIC);
+    setPoolAssignedUserId('');
     setPoolExpiresAt(toLocalDateTimeInput(item.endsAt));
     void loadPoolCodes(item.id);
   };
@@ -1166,6 +1460,8 @@ export function PromotionsTab({
           count,
           prefix: poolPrefix.trim().toUpperCase() || undefined,
           length,
+          offerKind: poolOfferKind,
+          assignedUserId: poolAssignedUserId.trim() || undefined,
           expiresAt: toIsoOrNull(poolExpiresAt),
         }),
       },
@@ -1174,8 +1470,8 @@ export function PromotionsTab({
     if (res.ok) {
       notify({
         kind: 'success',
-        title: 'SINH KHO MÃ ĐƠN (SINGLE-USE POOL)',
-        message: `Đã sinh thêm ${count} mã dùng 1 lần cho chiến dịch ${poolPromo.code}.`,
+        title: 'ĐÃ PHÁT HÀNH KHO MÃ ĐƠN',
+        message: `Đã phát hành thêm ${count} mã dùng 1 lần cho chiến dịch ${poolPromo.code}.`,
       });
       await loadPoolCodes(poolPromo.id);
     } else {
@@ -1209,78 +1505,62 @@ export function PromotionsTab({
   };
 
   // Theme tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-[#FBF7EF] text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
-  const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+  const cardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls = 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+  const rowHoverCls = 'hover:bg-[var(--adm-surface-subtle)]';
 
   const getStatusBadgeCls = (status: string): string => {
-    if (status === 'PENDING_HITL_APPROVAL') {
-      return darkMode
-        ? 'border-amber-400/70 bg-amber-950/70 text-amber-200'
-        : 'border-amber-600 bg-amber-50 text-amber-800';
-    }
-    if (status === 'NHAP_AI') {
-      return darkMode
-        ? 'border-[#EBCF8F]/60 bg-[#3B2A14] text-[#EBCF8F]'
-        : 'border-[#B08A4A] bg-[#FEF4E1] text-[#7A5216]';
+    if (status === 'PENDING_HITL_APPROVAL' || status === 'NHAP_AI') {
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300';
     }
     if (status === 'ACTIVE') {
-      return darkMode
-        ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-        : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]';
+      return 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
     }
     if (status === 'PAUSED' || status === 'INACTIVE') {
-      return darkMode
-        ? 'border-amber-500/40 bg-amber-950/50 text-amber-300'
-        : 'border-[#D9822B]/40 bg-[#FFF6E5] text-[#9A5B13]';
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300';
     }
-    return darkMode
-      ? 'border-[#7A6A5B]/40 bg-[#261E19] text-[#B4A391]'
-      : 'border-[#7A6A5B]/35 bg-[#F4EBDA]/65 text-[#5C4B41]';
+    if (status === 'EXPIRED') {
+      return 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300';
+    }
+    return 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
   };
 
   return (
-    <div data-testid="promotions-tab" className="space-y-6">
-      {/* Header & KPI Strip */}
-      <section className={`rounded-3xl border p-6 ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Voucher Rule Builder v2 · Margin Guard · HITL AI Clearance Governance
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl font-normal tracking-tight">
-              Quản trị Khuyến mãi, Voucher v2 &amp; Duyệt Chiến dịch AI
+    <div data-testid="promotions-tab" className="space-y-4">
+      {/* Compact ~56px 1-Line Header + Inline KPIs */}
+      <section className={`rounded-2xl border px-4 py-3 ${cardCls}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <h2 className="text-lg font-semibold tracking-tight">
+              Mã khuyến mãi, Voucher &amp; Duyệt đề xuất AI
             </h2>
-            <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Bộ quy tắc ưu đãi đa tầng (BXGY, mốc chi tiêu, combo động, ghép tối đa 1 PRODUCT + 1
-              SHIPPING), bảo vệ biên lợi nhuận Layer-5 (<code>min_margin_guard_pct</code>), sinh kho
-              mã dùng 1 lần &amp; phê duyệt <code>NHAP_AI</code> HITL.
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium tabular-nums ${subCardCls}`}>
+                Tổng mã: <strong><AnimatedTelemetryNumber value={kpis.total} /></strong>
+              </span>
+              <span className="whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+                Đang chạy: <strong><AnimatedTelemetryNumber value={kpis.active} /></strong>
+              </span>
+              <span className="whitespace-nowrap rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 font-medium text-amber-800 tabular-nums dark:text-amber-300">
+                Nháp AI đề xuất: <strong><AnimatedTelemetryNumber value={kpis.drafts} /></strong>
+              </span>
+              <span className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium tabular-nums ${subCardCls}`}>
+                Lượt đã dùng: <strong><AnimatedTelemetryNumber value={kpis.totalUsed} /></strong>
+              </span>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => void loadPromotions()}
               disabled={loading}
-              className={`rounded-full border px-4 py-2 text-xs transition-colors disabled:opacity-50 ${
-                darkMode
-                  ? 'border-[#B08A4A]/45 text-[#EBCF8F] hover:bg-[#2A1E17]'
-                  : 'border-[#B08A4A]/45 text-[#8A672C] hover:bg-[#FBF7EF]'
-              }`}
+              className="rounded-lg border border-[var(--adm-border-strong)] px-3 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--adm-surface-subtle)] disabled:opacity-50"
             >
               {loading ? 'Đang tải...' : 'Làm mới'}
             </button>
@@ -1289,13 +1569,9 @@ export function PromotionsTab({
                 type="button"
                 data-testid="promo-create-open-btn"
                 onClick={openCreateModal}
-                className={`rounded-full px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] transition-opacity hover:opacity-90 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                className="rounded-lg bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] transition-opacity hover:opacity-90"
               >
-                + Tạo Voucher v2
+                + Tạo mã khuyến mãi mới
               </button>
             ) : null}
           </div>
@@ -1304,145 +1580,71 @@ export function PromotionsTab({
         {errorMsg ? (
           <div
             role="alert"
-            className={`mt-4 rounded-2xl border px-4 py-3 text-xs ${
-              darkMode
-                ? 'border-rose-500/45 bg-rose-950/40 text-rose-200'
-                : 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]'
-            }`}
+            className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/15 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
             {errorMsg}
           </div>
         ) : null}
-
-        <div className="mt-5 grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Tổng chiến dịch &amp; mã
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-3xl font-semibold">
-              <AnimatedTelemetryNumber value={kpis.total} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Sổ cái payment-promo (:4007)
-            </p>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Đang kích hoạt (ACTIVE)
-            </p>
-            <p
-              className={`adm-tabular mt-1.5 font-mono text-3xl font-semibold ${
-                darkMode ? 'text-emerald-300' : 'text-[#1E4B32]'
-              }`}
-            >
-              <AnimatedTelemetryNumber value={kpis.active} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Khả dụng ngay trên Storefront
-            </p>
-          </div>
-
-          <div
-            className={`telemetry-spotlight-card rounded-2xl border p-4 ${
-              kpis.drafts > 0
-                ? darkMode
-                  ? 'border-[#EBCF8F]/60 bg-[#2E2012] text-[#FBF7EF]'
-                  : 'border-[#B08A4A] bg-[#FEF6E4] text-[#1C1410]'
-                : subCardCls
-            }`}
-          >
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${goldTextCls}`}>
-              Nháp AI chờ phê duyệt (NHAP_AI)
-            </p>
-            <p className={`adm-tabular mt-1.5 font-mono text-3xl font-semibold ${goldTextCls}`}>
-              <AnimatedTelemetryNumber value={kpis.drafts} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Khóa HITL — chưa hiển thị công khai
-            </p>
-          </div>
-
-          <div className={`telemetry-spotlight-card rounded-2xl border p-4 ${subCardCls}`}>
-            <p className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${mutedCls}`}>
-              Tổng lượt áp dụng
-            </p>
-            <p className="adm-tabular mt-1.5 font-mono text-3xl font-semibold">
-              <AnimatedTelemetryNumber value={kpis.totalUsed} />
-            </p>
-            <p className={`mt-1 text-[11px] ${secondaryCls}`}>
-              Lượt khóa &amp; thanh toán thành công
-            </p>
-          </div>
-        </div>
       </section>
 
-      {/* Highlighted HITL Margin Guard Queue (PENDING_HITL_APPROVAL — SUPER_ADMIN + 2FA) */}
+      {/* Highlighted Margin Guard Queue */}
       {pendingHitlPromos.length > 0 ? (
         <section
           data-testid="promo-pending-hitl-banner"
-          className={`rounded-3xl border-2 p-6 ${
-            darkMode
-              ? 'border-amber-400/60 bg-amber-950/35 text-[#FBF7EF]'
-              : 'border-amber-500/70 bg-amber-50/90 text-[#1C1410]'
-          }`}
+          className="rounded-2xl border border-amber-500/45 bg-amber-500/15 p-4 text-[var(--adm-text)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-amber-600 dark:text-amber-300">
-                HITL Margin Guard · Bảo vệ Biên lợi nhuận Layer-5 (0 lộ WAC / COGS)
+              <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                Cảnh báo bảo vệ biên lợi nhuận
               </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                {pendingHitlPromos.length} mã khuyến mãi <code>PENDING_HITL_APPROVAL</code> chờ duyệt
+              <h3 className="mt-0.5 text-base font-semibold">
+                {pendingHitlPromos.length} mã khuyến mãi chạm ngưỡng lợi nhuận đang chờ quản trị duyệt
               </h3>
             </div>
-            <span className="rounded-full border border-amber-500/60 bg-[#1C1410] px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-amber-300">
-              🔒 SUPER_ADMIN + 2FA ONLY
+            <span className="rounded-full border border-amber-500/50 bg-[var(--adm-surface)] px-3 py-1 text-[10.5px] font-semibold text-amber-800 dark:text-amber-300">
+              🔒 Yêu cầu {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA
             </span>
           </div>
 
-          <div className="mt-4 grid gap-3 lg:grid-cols-2">
+          <div className="mt-3 grid gap-3 lg:grid-cols-2">
             {pendingHitlPag.paginatedItems.map((promo) => (
               <article
                 key={promo.id}
                 data-testid={`promo-hitl-card-${promo.code}`}
-                className={`flex flex-col justify-between gap-3 rounded-2xl border p-4 ${
-                  darkMode
-                    ? 'border-amber-500/35 bg-[#16100C]'
-                    : 'border-amber-500/40 bg-white'
-                }`}
+                className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-500/35 bg-[var(--adm-surface)] p-4"
               >
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="rounded-lg bg-[#1C1410] px-2.5 py-1 font-mono text-xs font-bold text-[#EBCF8F]">
+                      <span className="rounded-lg bg-[var(--adm-text)] px-2.5 py-1 font-mono text-xs font-bold text-[var(--adm-surface)]">
                         {promo.code}
                       </span>
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getStatusBadgeCls(promo.status)}`}
+                        className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${getStatusBadgeCls(promo.status)}`}
                       >
-                        PENDING_HITL_APPROVAL
+                        Chờ quản trị duyệt
                       </span>
                     </div>
                     <span className="font-mono text-[10.5px] font-semibold">
                       {formatDiscountSummary(promo)}
                     </span>
                   </div>
-                  <h4 className="font-editorial mt-2 text-xl">{promo.name}</h4>
-                  <p className="mt-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <h4 className="mt-2 text-sm font-semibold">{promo.name}</h4>
+                  <p className="mt-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                     {promo.marginGuard?.message ||
-                      'Khuyến mãi chạm chốt chặn biên lợi nhuận tối thiểu — cần SUPER_ADMIN xác thực 2FA để phê duyệt HITL (giá vốn WAC/COGS được bảo vệ tuyệt đối Layer-5).'}
+                      'Khuyến mãi chạm ngưỡng biên lợi nhuận tối thiểu — cần Quản trị cao nhất xác thực 2 bước để phê duyệt kích hoạt.'}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/20 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--adm-border)] pt-3">
                   {!canExecuteHitlApprove ? (
-                    <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                    <span className="text-[11px] text-amber-800 dark:text-amber-300">
                       🔒 Yêu cầu {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA để duyệt
                     </span>
                   ) : (
-                    <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-300">
-                      ✓ Đủ điều kiện SUPER_ADMIN + 2FA
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      ✓ Đủ điều kiện phê duyệt
                     </span>
                   )}
                   <button
@@ -1451,21 +1653,21 @@ export function PromotionsTab({
                     disabled={!canExecuteHitlApprove || approvingHitlId === promo.id}
                     title={
                       canExecuteHitlApprove
-                        ? 'Phê duyệt HITL Margin Guard và kích hoạt khuyến mãi'
-                        : 'Chỉ SUPER_ADMIN đã xác thực 2FA mới được phê duyệt HITL'
+                        ? 'Phê duyệt vượt ngưỡng biên lợi nhuận và kích hoạt khuyến mãi'
+                        : 'Chỉ Quản trị cao nhất đã xác thực 2FA mới được phê duyệt'
                     }
                     onClick={() => void handleApproveHitlMarginGuard(promo)}
-                    className="rounded-full bg-[#1E4B32] px-4 py-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-[#FBF7EF] disabled:cursor-not-allowed disabled:opacity-45"
+                    className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {approvingHitlId === promo.id
-                      ? 'Đang duyệt HITL...'
-                      : '✓ Duyệt HITL (SUPER_ADMIN + 2FA)'}
+                      ? 'Đang duyệt...'
+                      : '✓ Duyệt kích hoạt (2FA)'}
                   </button>
                 </div>
               </article>
             ))}
           </div>
-          <div className="mt-4 overflow-hidden rounded-2xl border border-amber-500/30">
+          <div className="mt-3 overflow-hidden rounded-2xl border border-amber-500/30">
             <PaginationBar
               page={pendingHitlPag.page}
               pageSize={pendingHitlPag.pageSize}
@@ -1473,66 +1675,58 @@ export function PromotionsTab({
               onPageChange={pendingHitlPag.setPage}
               onPageSizeChange={pendingHitlPag.setPageSize}
               pageSizeOptions={pendingHitlPag.pageSizeOptions}
-              itemLabel="mã chờ duyệt HITL"
+              itemLabel="mã chờ duyệt"
               compact
             />
           </div>
         </section>
       ) : null}
 
-      {/* Highlighted HITL AI Draft Approval Queue (Preserved 100%) */}
+      {/* Highlighted AI Draft Approval Queue */}
       {aiDrafts.length > 0 ? (
         <section
           data-testid="promo-ai-drafts-banner"
-          className={`rounded-3xl border-2 p-6 ${
-            darkMode
-              ? 'border-[#EBCF8F]/55 bg-[#231910] text-[#FBF7EF]'
-              : 'border-[#B08A4A]/70 bg-[#FDF5E4] text-[#1C1410]'
-          }`}
+          className="rounded-2xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] p-4 text-[var(--adm-text)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Human-in-the-Loop · Chiến dịch Xả kho Lẻ size từ AI Copilot
+              <p className={`text-[11px] font-semibold ${goldTextCls}`}>
+                Chiến dịch xả kho lẻ size từ Trợ lý AI
               </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                {aiDrafts.length} bản nháp <code>NHAP_AI</code> đang chờ phê duyệt kích hoạt
+              <h3 className="mt-0.5 text-base font-semibold">
+                {aiDrafts.length} bản nháp AI đề xuất đang chờ phê duyệt kích hoạt
               </h3>
             </div>
-            <span className="rounded-full border border-[#B08A4A]/50 bg-[#1C1410] px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#EBCF8F]">
-              STRICT NHAP_AI LOCK
+            <span className="rounded-full border border-[var(--adm-text)] bg-[var(--adm-text)] px-3 py-1 text-[10.5px] font-semibold text-[var(--adm-surface)]">
+              Chờ phê duyệt thủ công
             </span>
           </div>
 
-          <div className="mt-4 grid gap-3 lg:grid-cols-2">
+          <div className="mt-3 grid gap-3 lg:grid-cols-2">
             {aiDraftsPag.paginatedItems.map((draft) => (
               <article
                 key={draft.id}
                 data-testid={`promo-ai-draft-card-${draft.code}`}
-                className={`flex flex-col justify-between gap-3 rounded-2xl border p-4 ${
-                  darkMode
-                    ? 'border-[#B08A4A]/35 bg-[#16100C]'
-                    : 'border-[#B08A4A]/40 bg-white'
-                }`}
+                className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] p-4"
               >
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="rounded-lg bg-[#1C1410] px-2.5 py-1 font-mono text-xs font-bold tracking-wider text-[#EBCF8F]">
+                      <span className="rounded-lg bg-[var(--adm-text)] px-2.5 py-1 font-mono text-xs font-bold tracking-wider text-[var(--adm-surface)]">
                         {draft.code}
                       </span>
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getStatusBadgeCls(draft.status)}`}
+                        className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${getStatusBadgeCls(draft.status)}`}
                       >
-                        {draft.status}
+                        {PROMO_STATUS_LABEL[draft.status] ?? draft.status}
                       </span>
                     </div>
-                    <span className={`font-mono text-[10px] ${goldTextCls}`}>
+                    <span className={`text-[11px] font-medium ${goldTextCls}`}>
                       {PROMO_TYPE_LABEL[draft.type] ?? draft.type}
                     </span>
                   </div>
 
-                  <h4 className="font-editorial mt-2 text-xl font-medium">
+                  <h4 className="mt-2 text-sm font-semibold">
                     {draft.name}
                   </h4>
                   {draft.description ? (
@@ -1542,7 +1736,7 @@ export function PromotionsTab({
                   ) : null}
 
                   <div className={`mt-2.5 flex flex-wrap gap-2 font-mono text-[11px] ${mutedCls}`}>
-                    <span className="rounded-md bg-[#B08A4A]/15 px-2 py-0.5 text-[#8A672C] dark:text-[#EBCF8F]">
+                    <span className="rounded-md bg-[var(--adm-surface-subtle)] px-2 py-0.5 text-[var(--adm-text)]">
                       {formatDiscountSummary(draft)}
                     </span>
                     <span>Đơn tối thiểu: {FORMAT_VND(draft.minOrderVnd)}</span>
@@ -1554,11 +1748,7 @@ export function PromotionsTab({
                       {draft.applicableSkus.map((sku) => (
                         <span
                           key={sku}
-                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] ${
-                            darkMode
-                              ? 'border-[#B08A4A]/30 bg-[#231912] text-[#EBCF8F]'
-                              : 'border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41]'
-                          }`}
+                          className="rounded-md border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--adm-text-muted)]"
                         >
                           {sku}
                         </span>
@@ -1567,18 +1757,14 @@ export function PromotionsTab({
                   ) : null}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#B08A4A]/20 pt-3">
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--adm-border)] pt-3">
                   {canApproveDrafts ? (
                     <>
                       {canManagePromos ? (
                         <button
                           type="button"
                           onClick={() => openEditModal(draft)}
-                          className={`rounded-full border px-3.5 py-1.5 text-[11px] ${
-                            darkMode
-                              ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:bg-[#2A1E17]'
-                              : 'border-[#B08A4A]/45 text-[#5C4B41] hover:bg-[#FBF7EF]'
-                          }`}
+                          className="rounded-lg border border-[var(--adm-border-strong)] px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--adm-surface-subtle)]"
                         >
                           Điều chỉnh thông số
                         </button>
@@ -1588,15 +1774,15 @@ export function PromotionsTab({
                         data-testid={`promo-approve-draft-${draft.id}`}
                         disabled={approvingId === draft.id}
                         onClick={() => void handleApproveDraft(draft)}
-                        className="rounded-full bg-[#1E4B32] px-4 py-1.5 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#FBF7EF] shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
+                        className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
                       >
                         {approvingId === draft.id
                           ? 'Đang phê duyệt...'
-                          : '✓ Phê duyệt & Kích hoạt (HITL)'}
+                          : '✓ Phê duyệt & Kích hoạt'}
                       </button>
                     </>
                   ) : (
-                    <span className={`font-mono text-[10px] ${mutedCls}`}>
+                    <span className={`text-[11px] ${mutedCls}`}>
                       Cần quyền quản trị khuyến mãi để phê duyệt
                     </span>
                   )}
@@ -1604,7 +1790,7 @@ export function PromotionsTab({
               </article>
             ))}
           </div>
-          <div className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/25">
+          <div className="mt-3 overflow-hidden rounded-2xl border border-[var(--adm-border)]">
             <PaginationBar
               page={aiDraftsPag.page}
               pageSize={aiDraftsPag.pageSize}
@@ -1620,19 +1806,19 @@ export function PromotionsTab({
       ) : null}
 
       {/* Filter Bar + Promotions Ledger Table */}
-      <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+      <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-4 py-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
                 ['ALL', `Tất cả (${promotions.length})`],
-                ['PENDING_HITL_APPROVAL', `HITL Chờ duyệt (${pendingHitlPromos.length})`],
-                ['NHAP_AI', `NHAP_AI (${aiDrafts.length})`],
+                ['PENDING_HITL_APPROVAL', `Chờ quản trị duyệt (${pendingHitlPromos.length})`],
+                ['NHAP_AI', `Nháp AI đề xuất (${aiDrafts.length})`],
                 ['ACTIVE', 'Đang chạy'],
                 ['PAUSED', 'Tạm dừng'],
                 ['INACTIVE', 'Tạm ngưng'],
-                ['EXPIRED', 'Hết hạn'],
-                ['ARCHIVED', 'Lưu trữ'],
+                ['EXPIRED', 'Đã kết thúc'],
+                ['ARCHIVED', 'Đã lưu trữ'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -1641,12 +1827,8 @@ export function PromotionsTab({
                 onClick={() => setStatusFilter(key)}
                 className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                   statusFilter === key
-                    ? darkMode
-                      ? 'bg-[#EBCF8F] text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
-                    : darkMode
-                      ? 'border border-[#B08A4A]/30 bg-[#231912] text-[#DFD2C2] hover:border-[#EBCF8F]'
-                      : 'border border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41] hover:border-[#1C1410]'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)] hover:border-[var(--adm-text)]'
                 }`}
               >
                 {label}
@@ -1659,15 +1841,15 @@ export function PromotionsTab({
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value)}
               aria-label="Lọc theo loại khuyến mãi"
-              className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+              className={`rounded-lg border px-3 py-1.5 text-xs outline-none ${inputCls}`}
             >
               <option value="ALL">Mọi loại ưu đãi</option>
               <option value="PERCENTAGE">Phần trăm (%)</option>
               <option value="FIXED_AMOUNT">Số tiền cố định (₫)</option>
               <option value="FREESHIP">Miễn phí vận chuyển</option>
               <option value="CLEARANCE_ODD_SIZE">Xả kho lẻ size (AI)</option>
-              <option value="OUTFIT_COMBO">Combo Mix &amp; Match</option>
-              <option value="FLASH_SALE">Flash Sale</option>
+              <option value="OUTFIT_COMBO">Combo phối đồ</option>
+              <option value="FLASH_SALE">Khuyến mãi giờ vàng</option>
             </select>
 
             <input
@@ -1675,14 +1857,14 @@ export function PromotionsTab({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Tìm mã voucher, tên, SKU..."
-              className={`w-56 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+              className={`w-56 rounded-lg border px-3 py-1.5 text-xs outline-none ${inputCls}`}
             />
           </div>
         </div>
 
         {loading ? (
           <div className={`p-8 text-center text-xs ${mutedCls}`}>
-            Đang tải sổ cái khuyến mãi &amp; voucher từ payment-promo (:4007)...
+            Đang tải danh sách mã khuyến mãi &amp; voucher...
           </div>
         ) : filteredPromotions.length === 0 ? (
           <div className={`p-10 text-center text-xs ${mutedCls}`}>
@@ -1694,15 +1876,15 @@ export function PromotionsTab({
             <table className="w-full text-left text-xs">
               <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                 <tr>
-                  <th className="px-5 py-3">Mã &amp; Quy tắc v2</th>
-                  <th className="whitespace-nowrap px-4 py-3">Loại &amp; Mức giảm</th>
-                  <th className="whitespace-nowrap px-4 py-3">Ngân sách &amp; Lượt dùng</th>
-                  <th className="whitespace-nowrap px-4 py-3">Hiệu lực</th>
-                  <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
-                  <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
+                  <th className="px-4 py-3">Mã &amp; Quy tắc áp dụng</th>
+                  <th className="whitespace-nowrap px-3 py-3">Loại &amp; Mức giảm</th>
+                  <th className="whitespace-nowrap px-3 py-3">Ngân sách &amp; Lượt dùng</th>
+                  <th className="whitespace-nowrap px-3 py-3">Hiệu lực</th>
+                  <th className="whitespace-nowrap px-3 py-3">Trạng thái</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Thao tác</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {promosPag.paginatedItems.map((item) => {
                   const isAiDraft = item.status === 'NHAP_AI';
                   const usagePct =
@@ -1719,28 +1901,30 @@ export function PromotionsTab({
                       key={item.id}
                       className={`transition-colors ${
                         isAiDraft
-                          ? darkMode
-                            ? 'bg-[#2C2012]/70 hover:bg-[#342615]'
-                            : 'bg-[#FEF8EC] hover:bg-[#FDF1D6]'
+                          ? 'bg-[var(--adm-surface-subtle)] hover:bg-[var(--adm-border)]/45'
                           : rowHoverCls
                       }`}
                     >
-                      <td className="px-5 py-3.5 align-top">
+                      <td className="px-4 py-3 align-top">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="whitespace-nowrap rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[11px] font-bold tracking-wider text-[#EBCF8F]">
+                          <span className="whitespace-nowrap rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[11px] font-bold tracking-wider text-[var(--adm-surface)]">
                             {item.code}
                           </span>
-                          <span className="whitespace-nowrap rounded-full border border-[#B08A4A]/40 px-2 py-0.5 font-mono text-[9.5px]">
-                            {item.stackingGroup}
+                          <span className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 text-[10px]">
+                            {item.stackingGroup === PromotionStackingGroup.SHIPPING
+                              ? 'Mã vận chuyển'
+                              : item.stackingGroup === PromotionStackingGroup.EXCLUSIVE
+                                ? 'Độc quyền'
+                                : 'Mã sản phẩm'}
                           </span>
                           {item.autoApply ? (
-                            <span className="whitespace-nowrap rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-500">
-                              AUTO
+                            <span className="whitespace-nowrap rounded-full border border-emerald-500/40 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              Tự động áp dụng
                             </span>
                           ) : null}
                           {item.createdByActorType === 'AI_COPILOT' || isAiDraft ? (
-                            <span className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 bg-[#B08A4A]/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#8A672C] dark:text-[#EBCF8F]">
-                              AI COPILOT
+                            <span className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--adm-text)]">
+                              Trợ lý AI
                             </span>
                           ) : null}
                         </div>
@@ -1755,25 +1939,25 @@ export function PromotionsTab({
                             {item.description}
                           </p>
                         ) : null}
-                        <div className="mt-1.5 flex flex-wrap gap-1 font-mono text-[9.5px]">
+                        <div className="mt-1.5 flex flex-wrap gap-1 text-[10px]">
                           {item.firstOrderOnly ? (
-                            <span className="whitespace-nowrap rounded bg-[#B08A4A]/15 px-1.5 py-0.5 text-[#8A672C] dark:text-[#EBCF8F]">
+                            <span className="whitespace-nowrap rounded bg-[var(--adm-surface-subtle)] px-1.5 py-0.5 text-[var(--adm-text)]">
                               Đơn đầu tiên
                             </span>
                           ) : null}
                           {item.minLoyaltyTier ? (
-                            <span className="whitespace-nowrap rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-600 dark:text-sky-300">
-                              ≥ {item.minLoyaltyTier}
+                            <span className="whitespace-nowrap rounded bg-blue-500/15 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
+                              Hạng ≥ {LOYALTY_TIER_LABEL_VI[item.minLoyaltyTier] ?? item.minLoyaltyTier}
                             </span>
                           ) : null}
                           {item.minMarginGuardPct !== null ? (
-                            <span className="whitespace-nowrap rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
-                              Margin Guard ≥ {item.minMarginGuardPct}%
+                            <span className="whitespace-nowrap rounded bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+                              Biên LN ≥ {item.minMarginGuardPct}%
                             </span>
                           ) : null}
                           {item.campaignId ? (
                             <span
-                              className="max-w-[160px] truncate rounded bg-[#B08A4A]/20 px-1.5 py-0.5 text-[#8A672C] dark:text-[#EBCF8F]"
+                              className="max-w-[160px] truncate rounded bg-[var(--adm-surface-subtle)] px-1.5 py-0.5 text-[var(--adm-text)]"
                               title={campaignNameById.get(item.campaignId) || item.campaignId}
                             >
                               Chiến dịch: {campaignNameById.get(item.campaignId) || item.campaignId.slice(0, 8)}
@@ -1781,34 +1965,34 @@ export function PromotionsTab({
                           ) : null}
                           {item.affiliateCode || item.linkedAffiliateId ? (
                             <span className="whitespace-nowrap rounded bg-purple-500/15 px-1.5 py-0.5 text-purple-700 dark:text-purple-300">
-                              KOL: {item.affiliateCode || affiliateById.get(item.linkedAffiliateId ?? '')?.code || 'Linked'}
+                              KOL: {item.affiliateCode || affiliateById.get(item.linkedAffiliateId ?? '')?.code || 'Đã gắn'}
                             </span>
                           ) : null}
                           {item.ruleJsonb?.bxgy ? (
-                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-                              BXGY {item.ruleJsonb.bxgy.buyQty}+{item.ruleJsonb.bxgy.getQty}
+                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-300">
+                              Mua {item.ruleJsonb.bxgy.buyQty} tặng {item.ruleJsonb.bxgy.getQty}
                             </span>
                           ) : null}
                           {item.ruleJsonb?.spendTiers?.length ? (
-                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-300">
                               {item.ruleJsonb.spendTiers.length} bậc chi tiêu
                             </span>
                           ) : null}
                           {item.ruleJsonb?.dynamicCombo ? (
-                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-                              Dynamic Combo
+                            <span className="whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-300">
+                              Combo phối đồ
                             </span>
                           ) : null}
                         </div>
                         {item.applicableSkus.length > 0 || item.applicableSpuIds.length > 0 ? (
                           <p className={`mt-1 whitespace-nowrap font-mono text-[10px] tabular-nums ${goldTextCls}`}>
-                            Phạm vi: {item.applicableSkus.length} SKU · {item.applicableSpuIds.length} SPU
+                            Phạm vi: {item.applicableSkus.length} SKU · {item.applicableSpuIds.length} mẫu
                           </p>
                         ) : null}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top tabular-nums">
-                        <span className={`block font-mono text-[10px] uppercase ${mutedCls}`}>
+                      <td className="whitespace-nowrap px-3 py-3 align-top tabular-nums">
+                        <span className={`block text-[10.5px] ${mutedCls}`}>
                           {PROMO_TYPE_LABEL[item.type] ?? item.type}
                         </span>
                         <p className="adm-tabular mt-0.5 font-semibold">
@@ -1819,7 +2003,7 @@ export function PromotionsTab({
                         </p>
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top tabular-nums">
+                      <td className="whitespace-nowrap px-3 py-3 align-top tabular-nums">
                         <div className="flex items-center gap-2 font-mono text-[10.5px]">
                           <span className="adm-tabular shrink-0">
                             Lượt: {item.usedCount} / {item.usageLimit ?? '∞'}
@@ -1855,28 +2039,28 @@ export function PromotionsTab({
                             />
                           </div>
                         ) : (
-                          <p className={`mt-1 font-mono text-[10px] ${mutedCls}`}>
+                          <p className={`mt-1 text-[10.5px] ${mutedCls}`}>
                             Trần quỹ: Không giới hạn
                           </p>
                         )}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top font-mono text-[10.5px] tabular-nums">
+                      <td className="whitespace-nowrap px-3 py-3 align-top font-mono text-[10.5px] tabular-nums">
                         <p className={secondaryCls}>Từ: {formatDateTimeVi(item.startsAt)}</p>
                         <p className={`mt-0.5 ${mutedCls}`}>
                           Đến: {formatDateTimeVi(item.endsAt)}
                         </p>
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3.5 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
                         <span
-                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getStatusBadgeCls(item.status)}`}
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${getStatusBadgeCls(item.status)}`}
                         >
                           {PROMO_STATUS_LABEL[item.status] ?? item.status}
                         </span>
                       </td>
 
-                      <td className="whitespace-nowrap px-5 py-3.5 text-right align-top">
+                      <td className="whitespace-nowrap px-4 py-3 text-right align-top">
                         {canManagePromos ? (
                           <div className="flex shrink-0 items-center justify-end gap-1.5">
                             {item.status === 'PENDING_HITL_APPROVAL' ? (
@@ -1886,39 +2070,46 @@ export function PromotionsTab({
                                 disabled={!canExecuteHitlApprove || approvingHitlId === item.id}
                                 title={
                                   canExecuteHitlApprove
-                                    ? 'Duyệt HITL Margin Guard (SUPER_ADMIN + 2FA)'
-                                    : 'Chỉ SUPER_ADMIN + 2FA được phê duyệt HITL'
+                                    ? 'Duyệt kích hoạt vượt ngưỡng lợi nhuận'
+                                    : 'Chỉ Quản trị cao nhất + 2FA mới được duyệt'
                                 }
                                 onClick={() => void handleApproveHitlMarginGuard(item)}
-                                className="whitespace-nowrap rounded-full bg-amber-600 px-3 py-1 text-[10.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                                className="whitespace-nowrap rounded-lg bg-amber-600 px-2.5 py-1 text-[10.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                               >
                                 {approvingHitlId === item.id
                                   ? 'Đang duyệt...'
-                                  : 'Duyệt HITL (2FA)'}
+                                  : 'Duyệt (2FA)'}
                               </button>
                             ) : isAiDraft ? (
                               <button
                                 type="button"
                                 disabled={approvingId === item.id}
                                 onClick={() => void handleApproveDraft(item)}
-                                className="whitespace-nowrap rounded-full bg-[#1E4B32] px-3 py-1 text-[10.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                                className="whitespace-nowrap rounded-lg bg-emerald-700 px-2.5 py-1 text-[10.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                               >
                                 {approvingId === item.id
                                   ? 'Đang duyệt...'
-                                  : 'Phê duyệt (HITL)'}
+                                  : 'Phê duyệt'}
                               </button>
                             ) : item.status !== 'ARCHIVED' ? (
                               <button
                                 type="button"
                                 disabled={togglingId === item.id}
                                 onClick={() => void handleToggleActive(item)}
-                                className={`whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] transition-colors disabled:opacity-50 ${
-                                  darkMode
-                                    ? 'border-[#B08A4A]/40 text-[#EBCF8F] hover:bg-[#2A1E17]'
-                                    : 'border-[#B08A4A]/45 text-[#5C4B41] hover:bg-[#F4EBDA]'
-                                }`}
+                                className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] transition-colors hover:bg-[var(--adm-surface-subtle)] disabled:opacity-50"
                               >
                                 {item.status === 'ACTIVE' ? 'Tạm dừng' : 'Kích hoạt'}
+                              </button>
+                            ) : null}
+
+                            {item.status === 'ACTIVE' && !item.isPrivate ? (
+                              <button
+                                type="button"
+                                data-testid={`promo-notify-email-btn-${item.id}`}
+                                onClick={() => void openPromoEmailModal(item)}
+                                className="whitespace-nowrap rounded-lg border border-blue-500/40 bg-blue-500/12 px-2.5 py-1 text-[10.5px] font-semibold text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+                              >
+                                Gửi Email
                               </button>
                             ) : null}
 
@@ -1926,7 +2117,7 @@ export function PromotionsTab({
                               type="button"
                               data-testid={`promo-pool-btn-${item.id}`}
                               onClick={() => openPoolModal(item)}
-                              className="whitespace-nowrap rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[10.5px] text-[#8A672C] hover:bg-[#B08A4A]/15 dark:text-[#EBCF8F]"
+                              className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]"
                             >
                               Kho mã đơn
                             </button>
@@ -1934,11 +2125,7 @@ export function PromotionsTab({
                             <button
                               type="button"
                               onClick={() => openEditModal(item)}
-                              className={`whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] ${
-                                darkMode
-                                  ? 'border-[#B08A4A]/35 text-[#DFD2C2] hover:border-[#EBCF8F]'
-                                  : 'border-[#B08A4A]/35 text-[#1C1410] hover:border-[#1C1410]'
-                              }`}
+                              className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] text-[var(--adm-text)] hover:border-[var(--adm-text)]"
                             >
                               Sửa
                             </button>
@@ -1950,14 +2137,14 @@ export function PromotionsTab({
                                     type="button"
                                     disabled={archivingId === item.id}
                                     onClick={() => void handleArchivePromotion(item)}
-                                    className="whitespace-nowrap rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10px] font-semibold text-white"
+                                    className="whitespace-nowrap rounded-lg bg-rose-700 px-2.5 py-1 text-[10px] font-semibold text-white"
                                   >
                                     {archivingId === item.id ? '...' : 'Xác nhận'}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setConfirmArchiveId(null)}
-                                    className="whitespace-nowrap rounded-full border border-[#B08A4A]/35 px-2 py-1 text-[10px]"
+                                    className="whitespace-nowrap rounded-lg border border-[var(--adm-border-strong)] px-2 py-1 text-[10px]"
                                   >
                                     Hủy
                                   </button>
@@ -1966,7 +2153,7 @@ export function PromotionsTab({
                                 <button
                                   type="button"
                                   onClick={() => setConfirmArchiveId(item.id)}
-                                  className="whitespace-nowrap rounded-full border border-[#8B2E2E]/45 px-3 py-1 text-[10.5px] text-[#8B2E2E] hover:bg-[#8B2E2E]/10 dark:text-rose-300"
+                                  className="whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1 text-[10.5px] text-rose-700 dark:text-rose-300"
                                 >
                                   Lưu trữ
                                 </button>
@@ -1974,7 +2161,7 @@ export function PromotionsTab({
                             ) : null}
                           </div>
                         ) : (
-                          <span className={`font-mono text-[10px] ${mutedCls}`}>Chỉ đọc</span>
+                          <span className={`text-[10.5px] ${mutedCls}`}>Chỉ đọc</span>
                         )}
                       </td>
                     </tr>
@@ -1997,61 +2184,120 @@ export function PromotionsTab({
         )}
       </section>
 
-      {/* Create / Edit Promotion v2 Rule Builder Modal */}
-      {modalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={form.id ? 'Chỉnh sửa mã khuyến mãi' : 'Tạo mã khuyến mãi mới'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSavePromotion}
-            className={`max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
+      {/* Create / Edit Promotion Rule Builder Slide-Over Drawer */}
+      <AdminModalShell
+        open={modalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel={form.id ? 'Chỉnh sửa mã khuyến mãi' : 'Tạo mã khuyến mãi mới'}
+        maxWidthClassName="max-w-3xl"
+        eyebrow=""
+        title={
+          form.id
+            ? `Chỉnh sửa mã khuyến mãi: ${form.code}`
+            : 'Thiết lập mã ưu đãi & quy tắc khuyến mãi'
+        }
+        error={formError}
+        onClose={() => setModalOpen(false)}
+        onSubmit={handleSavePromotion}
+        submitLabel={form.id ? 'Lưu thay đổi' : 'Tạo khuyến mãi'}
+        submittingLabel="Đang lưu..."
+        submitting={saving}
+        submitTestId="promo-save-submit-btn"
+      >
+        {marginGuardWarning ? (
+          <div
+            role="alert"
+            data-testid="promo-margin-guard-alert"
+            className="mb-4 rounded-2xl border border-amber-500/60 bg-amber-500/15 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
           >
-            <div className="flex items-start justify-between gap-4 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  {form.id ? 'Voucher Rule Builder v2 · Chỉnh sửa' : 'Voucher Rule Builder v2 · Khởi tạo'}
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {form.id ? `Chỉnh sửa ${form.code}` : 'Thiết lập Mã ưu đãi & Quy tắc Nâng cao'}
-                </h3>
+            <p className="text-[11px] font-bold">
+              ⚠ Cảnh báo bảo vệ biên lợi nhuận
+            </p>
+            <p className="mt-1 leading-relaxed">{marginGuardWarning}</p>
+          </div>
+        ) : null}
+
+            <div className={`rounded-2xl border p-3 text-xs ${subCardCls}`}>
+              <p className={`text-[11px] font-semibold ${secondaryCls}`}>
+                Mẫu quy tắc giá &amp; khuyến mãi nhanh (Đơn tối thiểu từ 50.000₫)
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {[
+                  {
+                    label: 'Mới Mở Bán -20%',
+                    patch: {
+                      code: 'YMLAUNCH20',
+                      name: 'Mới Mở Bán 7 Ngày (-20%)',
+                      discountType: 'PERCENTAGE' as const,
+                      discountValue: '20',
+                      minOrderVnd: '50000',
+                      stackingGroup: PromotionStackingGroup.PRODUCT,
+                    },
+                  },
+                  {
+                    label: 'Flash Sale -25%',
+                    patch: {
+                      code: 'YMFLASH25',
+                      name: 'Flash Sale Khung Giờ Vàng (-25%)',
+                      discountType: 'FLASH_SALE' as const,
+                      discountValue: '25',
+                      minOrderVnd: '50000',
+                      stackingGroup: PromotionStackingGroup.EXCLUSIVE,
+                    },
+                  },
+                  {
+                    label: 'Outlet -30%..-63%',
+                    patch: {
+                      code: 'YMOUTLET40',
+                      name: 'Outlet Xả Kho Cuối Mùa (-40%)',
+                      discountType: 'CLEARANCE_ODD_SIZE' as const,
+                      discountValue: '40',
+                      minOrderVnd: '50000',
+                      stackingGroup: PromotionStackingGroup.EXCLUSIVE,
+                    },
+                  },
+                  {
+                    label: 'Combo 3/5 Boxer & Vớ',
+                    patch: {
+                      code: 'YMCOMBO15',
+                      name: 'Ưu Đãi Combo 3/5 Đồ Nam (-15%)',
+                      discountType: 'OUTFIT_COMBO' as const,
+                      discountValue: '15',
+                      minOrderVnd: '50000',
+                      enableDynamicCombo: true,
+                      comboMinDistinctItems: '3',
+                    },
+                  },
+                  {
+                    label: 'Freeship 100% ≥ 50.000₫',
+                    patch: {
+                      code: 'YMFREESHIP50K',
+                      name: 'Miễn Phí Ship Toàn Quốc Đơn Từ 50.000₫',
+                      discountType: 'FREESHIP' as const,
+                      discountValue: '100',
+                      maxDiscountVnd: '50000',
+                      minOrderVnd: '50000',
+                      stackingGroup: PromotionStackingGroup.SHIPPING,
+                      autoApply: true,
+                    },
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, ...preset.patch }))}
+                    className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px] font-medium hover:border-[var(--adm-text)]"
+                  >
+                    + {preset.label}
+                  </button>
+                ))}
               </div>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
             </div>
-
-            {marginGuardWarning ? (
-              <div
-                role="alert"
-                data-testid="promo-margin-guard-alert"
-                className="mt-4 rounded-2xl border-2 border-amber-500/60 bg-amber-500/15 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
-              >
-                <p className="font-mono text-[11px] font-bold uppercase tracking-wider">
-                  ⚠ MARGIN_GUARD_BLOCKED · Cảnh báo Bảo vệ Biên lợi nhuận
-                </p>
-                <p className="mt-1 leading-relaxed">{marginGuardWarning}</p>
-              </div>
-            ) : null}
-
-            {formError ? (
-              <div
-                role="alert"
-                className="mt-4 rounded-2xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-4 py-2.5 text-xs text-[#8B2E2E]"
-              >
-                {formError}
-              </div>
-            ) : null}
 
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
               <label className="text-xs">
-                <span className={secondaryCls}>Mã Voucher (code) *</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mã khuyến mãi *</span>
                 <input
                   type="text"
                   required
@@ -2059,55 +2305,60 @@ export function PromotionsTab({
                   onChange={(e) =>
                     setForm({ ...form, code: e.target.value.toUpperCase() })
                   }
-                  placeholder="VD: ATELIER20"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase outline-none ${inputCls}`}
+                  placeholder="VD: YMLAUNCH20"
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs uppercase outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Trạng thái khởi tạo</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Trạng thái khởi tạo</span>
                 <select
                   value={form.status}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as PromoFormState['status'];
                     setForm({
                       ...form,
-                      status: e.target.value as PromoFormState['status'],
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                      status: nextStatus,
+                      notifyEmailAfterSave:
+                        nextStatus === 'ACTIVE' && !form.isPrivate
+                          ? form.notifyEmailAfterSave
+                          : false,
+                    });
+                  }}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
-                  <option value="ACTIVE">ACTIVE (Kích hoạt ngay)</option>
-                  <option value="INACTIVE">INACTIVE (Chưa kích hoạt)</option>
-                  <option value="PAUSED">PAUSED (Tạm dừng)</option>
-                  <option value="NHAP_AI">NHAP_AI (Bản nháp chờ duyệt HITL)</option>
+                  <option value="ACTIVE">Đang chạy (kích hoạt ngay)</option>
+                  <option value="INACTIVE">Tạm ngưng (chưa kích hoạt)</option>
+                  <option value="PAUSED">Tạm dừng</option>
+                  <option value="NHAP_AI">Nháp AI đề xuất (chờ phê duyệt)</option>
                 </select>
               </label>
 
               <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Tên chiến dịch *</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tên chương trình ưu đãi *</span>
                 <input
                   type="text"
                   required
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="VD: Ưu đãi Bộ sưu tập Lụa Thu Đông 2026"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  placeholder="VD: Ưu đãi Mở Bán Áo Thun & Quần Jeans Nam 2026"
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>Mô tả hiển thị / Ghi chú nội bộ</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mô tả hiển thị / Ghi chú nội bộ</span>
                 <textarea
                   rows={2}
                   value={form.description}
                   onChange={(e) => setForm({ ...form, description: e.target.value })}
                   placeholder="Điều kiện áp dụng hoặc lý do chiến dịch..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Loại ưu đãi *</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Loại ưu đãi *</span>
                 <select
                   value={form.discountType}
                   onChange={(e) => {
@@ -2121,20 +2372,20 @@ export function PromotionsTab({
                           : form.stackingGroup,
                     });
                   }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
-                  <option value="PERCENTAGE">PERCENTAGE · Giảm theo phần trăm (%)</option>
-                  <option value="FIXED_AMOUNT">FIXED_AMOUNT · Giảm tiền cố định (₫)</option>
-                  <option value="FREESHIP">FREESHIP · Miễn phí vận chuyển</option>
-                  <option value="CLEARANCE_ODD_SIZE">CLEARANCE_ODD_SIZE · Xả kho lẻ size (%)</option>
-                  <option value="OUTFIT_COMBO">OUTFIT_COMBO · Combo Mix &amp; Match (%)</option>
-                  <option value="FLASH_SALE">FLASH_SALE · Flash Sale</option>
+                  <option value="PERCENTAGE">Giảm theo phần trăm (%)</option>
+                  <option value="FIXED_AMOUNT">Giảm tiền cố định (₫)</option>
+                  <option value="FREESHIP">Miễn phí vận chuyển</option>
+                  <option value="CLEARANCE_ODD_SIZE">Xả kho lẻ size (%)</option>
+                  <option value="OUTFIT_COMBO">Combo phối đồ (%)</option>
+                  <option value="FLASH_SALE">Khuyến mãi giờ vàng</option>
                 </select>
               </label>
 
               {form.discountType !== 'FREESHIP' ? (
                 <label className="text-xs">
-                  <span className={secondaryCls}>
+                  <span className={`mb-1 block font-semibold ${secondaryCls}`}>
                     {form.discountType === 'FIXED_AMOUNT'
                       ? 'Số tiền giảm (VND) *'
                       : 'Mức giảm (%) *'}
@@ -2146,7 +2397,7 @@ export function PromotionsTab({
                     max={form.discountType === 'FIXED_AMOUNT' ? undefined : 100}
                     value={form.discountValue}
                     onChange={(e) => setForm({ ...form, discountValue: e.target.value })}
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                    className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                   />
                 </label>
               ) : (
@@ -2155,25 +2406,25 @@ export function PromotionsTab({
                 </div>
               )}
 
-              {/* Stage 8: Campaign & KOL Affiliate Binding */}
+              {/* Campaign & KOL Affiliate Binding */}
               <label className="text-xs">
-                <span className={secondaryCls}>Chiến dịch Master gắn kết (campaignId)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Chiến dịch gắn kết</span>
                 <select
                   value={form.campaignId}
                   onChange={(e) => setForm({ ...form, campaignId: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
                   <option value="">— Không gắn chiến dịch —</option>
                   {campaigns.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} ({c.status})
+                      {c.name}
                     </option>
                   ))}
                 </select>
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Gắn Đối tác KOL (linkedAffiliateId / Voucher KOL)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Gắn đối tác KOL</span>
                 <select
                   value={form.linkedAffiliateId}
                   onChange={(e) => {
@@ -2184,7 +2435,7 @@ export function PromotionsTab({
                       affiliateCode: aff?.code ?? '',
                     });
                   }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
                   <option value="">— Không gắn KOL —</option>
                   {affiliates.map((a) => (
@@ -2197,7 +2448,7 @@ export function PromotionsTab({
 
               {/* Stacking Group & Loyalty Eligibility */}
               <label className="text-xs">
-                <span className={secondaryCls}>Nhóm ghép tầng (stackingGroup)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Nhóm ghép mã</span>
                 <select
                   value={form.stackingGroup}
                   onChange={(e) =>
@@ -2206,7 +2457,7 @@ export function PromotionsTab({
                       stackingGroup: e.target.value as PromotionStackingGroup,
                     })
                   }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
                   {Object.values(PromotionStackingGroup).map((sg) => (
                     <option key={sg} value={sg}>
@@ -2217,7 +2468,7 @@ export function PromotionsTab({
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Hạng VIP tối thiểu (minLoyaltyTier)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Hạng thành viên tối thiểu</span>
                 <select
                   value={form.minLoyaltyTier}
                   onChange={(e) =>
@@ -2226,13 +2477,14 @@ export function PromotionsTab({
                       minLoyaltyTier: e.target.value as '' | LoyaltyTier,
                     })
                   }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
                 >
                   <option value="">Tất cả khách hàng</option>
-                  <option value={LoyaltyTier.BRONZE}>BRONZE trở lên</option>
-                  <option value={LoyaltyTier.SILVER}>SILVER trở lên</option>
-                  <option value={LoyaltyTier.GOLD}>GOLD trở lên</option>
-                  <option value={LoyaltyTier.DIAMOND}>DIAMOND (VIP cao nhất)</option>
+                  {YAME_LOYALTY_TIERS.map((tier) => (
+                    <option key={tier} value={tier}>
+                      Hạng {LOYALTY_TIER_LABEL_VI[tier] ?? tier} trở lên
+                    </option>
+                  ))}
                 </select>
               </label>
 
@@ -2242,69 +2494,127 @@ export function PromotionsTab({
                     type="checkbox"
                     checked={form.firstOrderOnly}
                     onChange={(e) => setForm({ ...form, firstOrderOnly: e.target.checked })}
-                    className="accent-[#B08A4A]"
+                    className="accent-[var(--adm-text)]"
                   />
-                  <span>Chỉ đơn đầu tiên (firstOrderOnly)</span>
+                  <span>Chỉ áp dụng cho đơn đầu tiên</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
                     checked={form.autoApply}
                     onChange={(e) => setForm({ ...form, autoApply: e.target.checked })}
-                    className="accent-[#B08A4A]"
+                    className="accent-[var(--adm-text)]"
                   />
-                  <span>Tự động áp dụng (autoApply)</span>
+                  <span>Tự động áp dụng tại giỏ hàng</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
                     checked={form.isPrivate}
-                    onChange={(e) => setForm({ ...form, isPrivate: e.target.checked })}
-                    className="accent-[#B08A4A]"
+                    onChange={(e) => {
+                      const nextPrivate = e.target.checked;
+                      setForm({
+                        ...form,
+                        isPrivate: nextPrivate,
+                        notifyEmailAfterSave: nextPrivate
+                          ? false
+                          : form.notifyEmailAfterSave,
+                      });
+                    }}
+                    className="accent-[var(--adm-text)]"
                   />
-                  <span>Mã riêng tư (isPrivate)</span>
+                  <span>Mã riêng tư (ẩn khỏi danh sách công khai)</span>
+                </label>
+              </div>
+
+              <div
+                data-testid="promo-notify-email-box"
+                className={`rounded-2xl border p-3.5 text-xs sm:col-span-2 ${
+                  !form.isPrivate &&
+                  form.status === 'ACTIVE' &&
+                  form.notifyEmailAfterSave
+                    ? 'border-emerald-500/45 bg-emerald-500/10'
+                    : subCardCls
+                }`}
+              >
+                <label
+                  className={`flex items-start gap-2.5 ${
+                    !form.isPrivate && form.status === 'ACTIVE'
+                      ? 'cursor-pointer'
+                      : 'cursor-not-allowed opacity-85'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="promo-notify-email-checkbox"
+                    checked={
+                      !form.isPrivate &&
+                      form.status === 'ACTIVE' &&
+                      form.notifyEmailAfterSave
+                    }
+                    disabled={form.isPrivate || form.status !== 'ACTIVE'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        notifyEmailAfterSave: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 accent-[var(--adm-text)] disabled:opacity-50"
+                  />
+                  <div className="space-y-1">
+                    <span className="block font-semibold text-[var(--adm-text)]">
+                      Gửi email thông báo chương trình khuyến mãi &amp; mã ưu đãi tới khách hàng sau khi lưu
+                    </span>
+                    <span className={`block text-[11px] leading-relaxed ${mutedCls}`}>
+                      {form.isPrivate
+                        ? 'Đã vô hiệu hóa tự động: Mã ưu đãi riêng tư chỉ cấp cho từng khách hàng cụ thể nên không gửi phát sóng email hàng loạt.'
+                        : form.status !== 'ACTIVE'
+                          ? 'Đã vô hiệu hóa tự động: Chỉ có thể gửi email thông báo hàng loạt khi chương trình đang ở trạng thái Đang chạy.'
+                          : `Mặc định tắt để tránh gửi nhầm. Khi tích chọn, hệ thống sẽ gửi email mã ưu đãi tới nhóm đối tượng: ${formatPromoTargetLoyaltyVi(form.minLoyaltyTier)}.`}
+                    </span>
+                  </div>
                 </label>
               </div>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Giảm tối đa (maxDiscountVnd)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Mức giảm tối đa (VND)</span>
                 <input
                   type="number"
                   min={0}
                   value={form.maxDiscountVnd}
                   onChange={(e) => setForm({ ...form, maxDiscountVnd: e.target.value })}
                   placeholder="VD: 300000"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Đơn hàng tối thiểu (minOrderVnd)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Giá trị đơn hàng tối thiểu (VND)</span>
                 <input
                   type="number"
                   min={0}
                   value={form.minOrderVnd}
                   onChange={(e) => setForm({ ...form, minOrderVnd: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
-              {/* Budget Cap & Layer-5 Safe Margin Guard */}
+              {/* Budget Cap & Margin Guard */}
               <label className="text-xs">
-                <span className={secondaryCls}>Trần ngân sách trợ giá (budgetCapVnd)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Trần ngân sách trợ giá (VND)</span>
                 <input
                   type="number"
                   min={0}
                   value={form.budgetCapVnd}
                   onChange={(e) => setForm({ ...form, budgetCapVnd: e.target.value })}
-                  placeholder="VD: 20000000 (trống = không trần)"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  placeholder="VD: 50000000 (bỏ trống = không giới hạn)"
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>
-                  Ngưỡng bảo vệ biên lợi nhuận % (minMarginGuardPct)
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>
+                  Ngưỡng bảo vệ biên lợi nhuận (%)
                 </span>
                 <input
                   type="number"
@@ -2313,96 +2623,96 @@ export function PromotionsTab({
                   step="0.5"
                   value={form.minMarginGuardPct}
                   onChange={(e) => setForm({ ...form, minMarginGuardPct: e.target.value })}
-                  placeholder="VD: 15 (tự chặn MARGIN_GUARD_BLOCKED)"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  placeholder="VD: 15 (%)"
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Tổng lượt dùng (usageLimit)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Tổng lượt sử dụng tối đa</span>
                 <input
                   type="number"
                   min={1}
                   value={form.usageLimit}
                   onChange={(e) => setForm({ ...form, usageLimit: e.target.value })}
                   placeholder="Để trống = không giới hạn"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Lượt tối đa / Khách hàng</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Lượt tối đa / mỗi khách hàng</span>
                 <input
                   type="number"
                   min={1}
                   value={form.perUserLimit}
                   onChange={(e) => setForm({ ...form, perUserLimit: e.target.value })}
                   placeholder="VD: 1"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Bắt đầu hiệu lực (startsAt)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Thời gian bắt đầu hiệu lực</span>
                 <input
                   type="datetime-local"
                   value={form.startsAt}
                   onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="text-xs">
-                <span className={secondaryCls}>Kết thúc hiệu lực (endsAt)</span>
+                <span className={`mb-1 block font-semibold ${secondaryCls}`}>Thời gian kết thúc hiệu lực</span>
                 <input
                   type="datetime-local"
                   value={form.endsAt}
                   onChange={(e) => setForm({ ...form, endsAt: e.target.value })}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
               </label>
 
-              {/* Structured Rule Builder v2 (ruleJsonb) */}
+              {/* Structured Rule Builder */}
               <div className={`space-y-3 rounded-2xl border p-4 sm:col-span-2 ${subCardCls}`}>
-                <p className={`text-xs font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
-                  Bộ Quy tắc Nâng cao (Rule Builder v2 · rule_jsonb)
+                <p className={`text-xs font-semibold ${goldTextCls}`}>
+                  Bộ quy tắc ưu đãi nâng cao
                 </p>
 
                 {/* 1. BXGY */}
-                <div className="rounded-xl border border-[#B08A4A]/25 p-3">
+                <div className="rounded-xl border border-[var(--adm-border)] p-3">
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
                     <input
                       type="checkbox"
                       checked={form.enableBxgy}
                       onChange={(e) => setForm({ ...form, enableBxgy: e.target.checked })}
-                      className="accent-[#B08A4A]"
+                      className="accent-[var(--adm-text)]"
                     />
-                    <span>Quy tắc Mua X Tặng Y (BXGY)</span>
+                    <span>Quy tắc Mua X Tặng Y</span>
                   </label>
                   {form.enableBxgy ? (
                     <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Mua SL (buyQty)</span>
+                        <span className={`mb-1 block font-medium ${mutedCls}`}>Số lượng mua</span>
                         <input
                           type="number"
                           min={1}
                           value={form.bxgyBuyQty}
                           onChange={(e) => setForm({ ...form, bxgyBuyQty: e.target.value })}
-                          className={`mt-1 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                          className={`w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
                         />
                       </label>
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Tặng SL (getQty)</span>
+                        <span className={`mb-1 block font-medium ${mutedCls}`}>Số lượng tặng</span>
                         <input
                           type="number"
                           min={1}
                           value={form.bxgyGetQty}
                           onChange={(e) => setForm({ ...form, bxgyGetQty: e.target.value })}
-                          className={`mt-1 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                          className={`w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
                         />
                       </label>
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Giảm món tặng (%)</span>
+                        <span className={`mb-1 block font-medium ${mutedCls}`}>Giảm món tặng (%)</span>
                         <input
                           type="number"
                           min={1}
@@ -2411,11 +2721,11 @@ export function PromotionsTab({
                           onChange={(e) =>
                             setForm({ ...form, bxgyGetDiscountPct: e.target.value })
                           }
-                          className={`mt-1 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
+                          className={`w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
                         />
                       </label>
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Phạm vi</span>
+                        <span className={`mb-1 block font-medium ${mutedCls}`}>Phạm vi áp dụng</span>
                         <select
                           value={form.bxgyTargetScope}
                           onChange={(e) =>
@@ -2425,10 +2735,10 @@ export function PromotionsTab({
                                 .value as PromoFormState['bxgyTargetScope'],
                             })
                           }
-                          className={`mt-1 w-full rounded-lg border px-2 py-1 text-xs ${inputCls}`}
+                          className={`w-full rounded-lg border px-2 py-1 text-xs ${inputCls}`}
                         >
                           <option value="ALL">Toàn bộ giỏ hàng</option>
-                          <option value="SAME_PRODUCT">Cùng sản phẩm SPU</option>
+                          <option value="SAME_PRODUCT">Cùng mẫu sản phẩm</option>
                           <option value="CATEGORY">Theo danh mục</option>
                           <option value="SKU_LIST">Theo danh sách SKU</option>
                         </select>
@@ -2438,7 +2748,7 @@ export function PromotionsTab({
                 </div>
 
                 {/* 2. Spend Tiers */}
-                <div className="rounded-xl border border-[#B08A4A]/25 p-3">
+                <div className="rounded-xl border border-[var(--adm-border)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
                       <input
@@ -2447,9 +2757,9 @@ export function PromotionsTab({
                         onChange={(e) =>
                           setForm({ ...form, enableSpendTiers: e.target.checked })
                         }
-                        className="accent-[#B08A4A]"
+                        className="accent-[var(--adm-text)]"
                       />
-                      <span>Mốc Chi tiêu Bậc thang (Spend Tiers)</span>
+                      <span>Mốc chi tiêu bậc thang</span>
                     </label>
                     {form.enableSpendTiers ? (
                       <button
@@ -2468,7 +2778,7 @@ export function PromotionsTab({
                             ],
                           }))
                         }
-                        className="rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[10.5px]"
+                        className="rounded-lg border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10.5px]"
                       >
                         + Thêm bậc
                       </button>
@@ -2541,7 +2851,7 @@ export function PromotionsTab({
                                 spendTiers: prev.spendTiers.filter((_, i) => i !== idx),
                               }))
                             }
-                            className="rounded-full border border-[#8B2E2E]/40 px-2.5 py-1 text-[10px] text-[#8B2E2E] dark:text-rose-300"
+                            className="rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1 text-[10px] text-rose-700 dark:text-rose-300"
                           >
                             Xóa
                           </button>
@@ -2552,7 +2862,7 @@ export function PromotionsTab({
                 </div>
 
                 {/* 3. Dynamic Combo */}
-                <div className="rounded-xl border border-[#B08A4A]/25 p-3">
+                <div className="rounded-xl border border-[var(--adm-border)] p-3">
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
                     <input
                       type="checkbox"
@@ -2560,14 +2870,14 @@ export function PromotionsTab({
                       onChange={(e) =>
                         setForm({ ...form, enableDynamicCombo: e.target.checked })
                       }
-                      className="accent-[#B08A4A]"
+                      className="accent-[var(--adm-text)]"
                     />
-                    <span>Combo Động (Dynamic Combo theo số món / nhóm phối đồ)</span>
+                    <span>Ưu đãi theo số món hoặc nhóm phối đồ trong giỏ</span>
                   </label>
                   {form.enableDynamicCombo ? (
                     <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Tối thiểu SP khác nhau</span>
+                        <span className={mutedCls}>Tối thiểu mẫu khác nhau</span>
                         <input
                           type="number"
                           min={2}
@@ -2579,7 +2889,7 @@ export function PromotionsTab({
                         />
                       </label>
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Tối thiểu Slot phối</span>
+                        <span className={mutedCls}>Tối thiểu vị trí phối</span>
                         <input
                           type="number"
                           min={2}
@@ -2591,7 +2901,7 @@ export function PromotionsTab({
                         />
                       </label>
                       <label className="text-[11px]">
-                        <span className={mutedCls}>Giảm Combo (%)</span>
+                        <span className={mutedCls}>Giảm combo (%)</span>
                         <input
                           type="number"
                           min={0}
@@ -2620,45 +2930,127 @@ export function PromotionsTab({
                 </div>
               </div>
 
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>
-                  Slug Danh mục áp dụng (phân tách dấu phẩy — bỏ trống = mọi danh mục)
-                </span>
+              <div className="space-y-1.5 text-xs sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className={secondaryCls}>
+                    Danh mục áp dụng (bỏ trống = mọi danh mục)
+                  </span>
+                  {categoriesList.length > 0 ? (
+                    <select
+                      aria-label="Chọn nhanh Danh mục áp dụng"
+                      value=""
+                      onChange={(e) => {
+                        const slug = e.target.value;
+                        if (!slug) return;
+                        const cur = form.targetCategorySlugsText
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        if (!cur.includes(slug)) {
+                          setForm({
+                            ...form,
+                            targetCategorySlugsText: [...cur, slug].join(', '),
+                          });
+                        }
+                      }}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] outline-none ${inputCls}`}
+                    >
+                      <option value="">+ Chọn nhanh Danh mục...</option>
+                      {categoriesList.map((c) => (
+                        <option key={c.slug} value={c.slug}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
                 <input
                   type="text"
                   value={form.targetCategorySlugsText}
                   onChange={(e) =>
                     setForm({ ...form, targetCategorySlugsText: e.target.value })
                   }
-                  placeholder="ao-so-mi, dam-lua, blazer"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  placeholder="ao-thun, ao-so-mi, quan-jeans, giay-dep, nuoc-hoa-edp"
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
-              </label>
+              </div>
 
-              <label className="text-xs sm:col-span-2">
-                <span className={secondaryCls}>
-                  Mã SKU áp dụng (ngăn cách bằng dấu phẩy — bỏ trống để áp dụng toàn bộ)
-                </span>
+              <div className="space-y-1.5 text-xs sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className={secondaryCls}>
+                    Mã SKU áp dụng (bỏ trống = toàn bộ SKU)
+                  </span>
+                  {skuDirectory.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="search"
+                        value={skuQuickSearch}
+                        onChange={(e) => setSkuQuickSearch(e.target.value)}
+                        placeholder="Lọc mã/tên SKU..."
+                        className={`w-36 rounded-lg border px-2.5 py-1 text-[11px] outline-none ${inputCls}`}
+                      />
+                      <select
+                        aria-label="Chọn nhanh SKU áp dụng"
+                        value=""
+                        onChange={(e) => {
+                          const code = e.target.value;
+                          if (!code) return;
+                          const cur = form.applicableSkusText
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          if (!cur.includes(code)) {
+                            setForm({
+                              ...form,
+                              applicableSkusText: [...cur, code].join(', '),
+                            });
+                          }
+                        }}
+                        className={`max-w-[260px] rounded-lg border px-2.5 py-1 text-[11px] outline-none ${inputCls}`}
+                      >
+                        <option value="">+ Chọn nhanh SKU...</option>
+                        {skuDirectory
+                          .filter((s) => {
+                            const q = skuQuickSearch.trim().toLowerCase();
+                            return (
+                              !q ||
+                              s.skuCode.toLowerCase().includes(q) ||
+                              s.productName.toLowerCase().includes(q)
+                            );
+                          })
+                          .slice(0, 80)
+                          .map((s) => (
+                            <option key={s.skuCode} value={s.skuCode}>
+                              {s.skuCode} · {s.productName}
+                              {s.colorName || s.sizeCode
+                                ? ` (${[s.colorName, s.sizeCode].filter(Boolean).join('/')})`
+                                : ''}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  ) : null}
+                </div>
                 <input
                   type="text"
                   value={form.applicableSkusText}
                   onChange={(e) => setForm({ ...form, applicableSkusText: e.target.value })}
-                  placeholder="VD: TX-BLZ-KEM-XS, TX-BLZ-KEM-XL"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                  placeholder="VD: YM-TEE-77-DEN-M, YM-JEAN-31"
+                  className={`w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
                 />
-              </label>
+              </div>
 
-              {/* Multi-SPU Picker */}
+              {/* Multi-Product Picker */}
               <div className="sm:col-span-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className={`text-xs ${secondaryCls}`}>
-                    Phạm vi SPU áp dụng ({form.applicableSpuIds.length} đã chọn)
+                    Phạm vi sản phẩm áp dụng ({form.applicableSpuIds.length} đã chọn)
                   </span>
                   <input
                     type="search"
                     value={spuSearch}
                     onChange={(e) => setSpuSearch(e.target.value)}
-                    placeholder="Lọc sản phẩm SPU..."
+                    placeholder="Lọc sản phẩm..."
                     className={`w-48 rounded-full border px-3 py-1 text-[11px] outline-none ${inputCls}`}
                   />
                 </div>
@@ -2671,17 +3063,15 @@ export function PromotionsTab({
                           key={prod.id}
                           className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] transition-colors ${
                             checked
-                              ? darkMode
-                                ? 'border-[#EBCF8F]/60 bg-[#2D2116] text-[#EBCF8F]'
-                                : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                              : 'border-transparent hover:border-[#B08A4A]/35'
+                              ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                              : 'border-transparent hover:border-[var(--adm-border-strong)]'
                           }`}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() => handleToggleSpu(prod.id)}
-                            className="accent-[#B08A4A]"
+                            className="accent-[var(--adm-text)]"
                           />
                           <span className="truncate" title={prod.name}>{prod.name}</span>
                         </label>
@@ -2689,7 +3079,7 @@ export function PromotionsTab({
                     })}
                     {filteredSpus.length === 0 ? (
                       <p className={`col-span-2 py-2 text-center text-[11px] ${mutedCls}`}>
-                        Không tìm thấy sản phẩm SPU phù hợp.
+                        Không tìm thấy sản phẩm phù hợp.
                       </p>
                     ) : null}
                   </div>
@@ -2700,191 +3090,271 @@ export function PromotionsTab({
                     onPageChange={spuPickerPag.setPage}
                     onPageSizeChange={spuPickerPag.setPageSize}
                     pageSizeOptions={spuPickerPag.pageSizeOptions}
-                    itemLabel="sản phẩm SPU"
+                    itemLabel="sản phẩm"
                     compact
                   />
                 </div>
               </div>
             </div>
+      </AdminModalShell>
 
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
+      {/* Single-Use Voucher Pool Generator & UTF-8 BOM CSV Export Slide-Over Drawer */}
+      <AdminModalShell
+        open={Boolean(poolPromo)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Kho mã Voucher dùng một lần"
+        testId="promo-pool-modal"
+        maxWidthClassName="max-w-3xl"
+        eyebrow=""
+        title={`Kho mã dùng một lần: ${poolPromo?.code ?? ''} (${poolCodes.length} mã)`}
+        headerActions={
+          <button
+            type="button"
+            disabled={poolCodes.length === 0}
+            onClick={handleExportPoolCsv}
+            className="rounded-lg border border-[var(--adm-border-strong)] px-3 py-1.5 text-xs font-medium disabled:opacity-40"
+          >
+            Xuất tệp CSV
+          </button>
+        }
+        onClose={() => setPoolPromo(null)}
+      >
+        {canManagePromos ? (
+          <form
+            onSubmit={handleGeneratePoolCodes}
+            className={`grid gap-3 rounded-2xl border p-4 sm:grid-cols-3 ${subCardCls}`}
+          >
+            <label className="text-xs">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>Loại phiếu ví ưu đãi</span>
+              <select
+                aria-label="Loại phiếu Ví ưu đãi"
+                value={poolOfferKind}
+                onChange={(e) =>
+                  setPoolOfferKind(e.target.value as VoucherOfferKind)
+                }
+                className={`w-full rounded-xl border px-3 py-1.5 text-xs ${inputCls}`}
               >
-                Hủy
-              </button>
+                <option value={VoucherOfferKind.PUBLIC}>Mã công khai</option>
+                <option value={VoucherOfferKind.BIRTHDAY}>Ví ưu đãi sinh nhật</option>
+                <option value={VoucherOfferKind.CASHBACK}>Ví ưu đãi hoàn tiền</option>
+                <option value={VoucherOfferKind.CAMPAIGN}>Ví ưu đãi chiến dịch</option>
+              </select>
+            </label>
+            <div className="space-y-1 text-xs">
+              <span className={`block font-semibold ${mutedCls}`}>Gán khách hàng (tùy chọn)</span>
+              <input
+                type="search"
+                data-testid="pool-customer-search-input"
+                value={poolCustomerSearch}
+                onChange={(e) => setPoolCustomerSearch(e.target.value)}
+                placeholder="Tìm tên, email hoặc SĐT khách..."
+                className={`w-full rounded-xl border px-3 py-1.5 text-xs ${inputCls}`}
+              />
+              <select
+                aria-label="Chọn khách hàng Ví ưu đãi"
+                data-testid="pool-assigned-customer-select"
+                value={poolAssignedUserId}
+                onChange={(e) => setPoolAssignedUserId(e.target.value)}
+                className={`w-full rounded-xl border px-3 py-1.5 text-xs ${inputCls}`}
+              >
+                <option value="">— Kho chung (Tất cả khách) —</option>
+                {poolCustomerOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="text-xs">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>Số lượng mã (1–10.000)</span>
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                required
+                value={poolCount}
+                onChange={(e) => setPoolCount(e.target.value)}
+                className={`w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+            <label className="text-xs">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>Ký tự mở đầu mã</span>
+              <input
+                type="text"
+                maxLength={24}
+                value={poolPrefix}
+                onChange={(e) => setPoolPrefix(e.target.value.toUpperCase())}
+                placeholder="YMVIP"
+                className={`w-full rounded-xl border px-3 py-1.5 font-mono text-xs uppercase ${inputCls}`}
+              />
+            </label>
+            <label className="text-xs">
+              <span className={`mb-1 block font-semibold ${mutedCls}`}>Độ dài mã (6–32)</span>
+              <input
+                type="number"
+                min={6}
+                max={32}
+                value={poolLength}
+                onChange={(e) => setPoolLength(e.target.value)}
+                className={`w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
+              />
+            </label>
+            <div className="flex items-end">
               <button
                 type="submit"
-                disabled={saving}
-                data-testid="promo-save-submit-btn"
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                disabled={poolGenerating}
+                className="w-full rounded-lg bg-[var(--adm-text)] py-2 text-xs font-semibold text-[var(--adm-surface)] disabled:opacity-50"
               >
-                {saving
-                  ? 'Đang lưu...'
-                  : form.id
-                    ? 'Lưu thay đổi'
-                    : 'Tạo khuyến mãi'}
+                {poolGenerating ? 'Đang phát hành...' : '+ Phát hành ví ưu đãi / mã đơn'}
               </button>
             </div>
           </form>
-        </div>
-      ) : null}
+        ) : null}
 
-      {/* Single-Use Voucher Pool Generator & UTF-8 BOM CSV Export Modal */}
-      {poolPromo ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Kho mã Voucher dùng một lần"
-          data-testid="promo-pool-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <div
-            className={`max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-4 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  Single-Use Voucher Pool · POST /api/v1/admin/promotions/:id/generate-codes
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Kho Mã Đơn: {poolPromo.code} ({poolCodes.length} mã)
-                </h3>
+        <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--adm-border)]">
+          {poolLoading ? (
+            <p className={`p-6 text-center text-xs ${mutedCls}`}>
+              Đang tải danh sách mã trong kho...
+            </p>
+          ) : poolCodes.length === 0 ? (
+            <p className={`p-6 text-center text-xs ${mutedCls}`}>
+              Chưa có mã dùng 1 lần nào được phát hành cho chương trình này.
+            </p>
+          ) : (
+            <>
+              <div className="overflow-x-auto w-full">
+                <table className="w-full text-left text-xs">
+                  <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
+                    <tr>
+                      <th className="whitespace-nowrap px-4 py-2.5">Mã Voucher Đơn</th>
+                      <th className="whitespace-nowrap px-4 py-2.5">Loại Ví</th>
+                      <th className="whitespace-nowrap px-4 py-2.5">Trạng thái</th>
+                      <th className="whitespace-nowrap px-4 py-2.5">Đơn hàng / Khách đã dùng</th>
+                      <th className="whitespace-nowrap px-4 py-2.5">Ngày tạo</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--adm-border)]">
+                    {poolCodesPag.paginatedItems.map((pc) => {
+                      const usageLabel = formatVoucherPoolUsageRefVi(pc);
+                      return (
+                        <tr key={pc.id}>
+                          <td className="whitespace-nowrap px-4 py-2 font-mono font-bold tabular-nums">{pc.code}</td>
+                          <td className="whitespace-nowrap px-4 py-2 text-[11px]">
+                            {POOL_OFFER_KIND_LABEL[pc.offerKind ?? 'PUBLIC'] ?? pc.offerKind ?? 'Công khai'}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2 text-[11px]">
+                            {POOL_STATUS_LABEL[pc.status] ?? pc.status}
+                          </td>
+                          <td
+                            title={usageLabel}
+                            className={`max-w-[210px] truncate whitespace-nowrap px-4 py-2 text-[11px] tabular-nums ${
+                              pc.redeemedOrderId || pc.assignedUserId
+                                ? 'font-medium text-[var(--adm-text)]'
+                                : mutedCls
+                            }`}
+                          >
+                            {usageLabel}
+                          </td>
+                          <td className={`whitespace-nowrap px-4 py-2 font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
+                            {formatDateTimeVi(pc.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={poolCodes.length === 0}
-                  onClick={handleExportPoolCsv}
-                  className="rounded-full border border-[#B08A4A]/50 px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
-                >
-                  Xuất CSV (UTF-8 BOM)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPoolPromo(null)}
-                  className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-                >
-                  Đóng
-                </button>
+              <PaginationBar
+                page={poolCodesPag.page}
+                pageSize={poolCodesPag.pageSize}
+                totalItems={poolCodesPag.totalItems}
+                onPageChange={poolCodesPag.setPage}
+                onPageSizeChange={poolCodesPag.setPageSize}
+                pageSizeOptions={poolCodesPag.pageSizeOptions}
+                itemLabel="mã voucher đơn"
+                loading={poolLoading}
+                compact
+              />
+            </>
+          )}
+        </div>
+      </AdminModalShell>
+
+      {/* Confirm Promotion Email Broadcast Modal */}
+      <AdminModalShell
+        open={Boolean(promoEmailTarget)}
+        darkMode={darkMode}
+        layout="modal"
+        testId="promo-notify-email-modal"
+        ariaLabel="Xác nhận gửi email chương trình khuyến mãi"
+        maxWidthClassName="max-w-lg"
+        eyebrow=""
+        title="Xác nhận gửi Email chương trình khuyến mãi"
+        error={promoEmailError}
+        onClose={() => {
+          if (!promoEmailSending) setPromoEmailTarget(null);
+        }}
+        onSubmit={handleConfirmSendPromoEmail}
+        cancelLabel="Đóng"
+        submitLabel="Xác nhận gửi Email ngay"
+        submittingLabel="Đang gửi Email..."
+        submitting={promoEmailSending}
+        submitDisabled={
+          promoEmailPreviewLoading ||
+          Boolean(promoEmailError) ||
+          promoEmailPreviewCount === 0
+        }
+        submitTestId="confirm-send-promo-email-btn"
+      >
+        {promoEmailTarget ? (
+          <div className="mt-4 space-y-3 text-xs">
+            <div className={`space-y-2 rounded-2xl border p-3.5 ${subCardCls}`}>
+              <div className="flex items-start justify-between gap-2">
+                <span className={mutedCls}>Mã ưu đãi</span>
+                <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-xs font-bold tracking-wider text-[var(--adm-surface)]">
+                  {promoEmailTarget.code}
+                </span>
+              </div>
+              <div className="flex items-start justify-between gap-2">
+                <span className={mutedCls}>Chương trình</span>
+                <span className="text-right font-semibold text-[var(--adm-text)]">
+                  {promoEmailTarget.name}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className={mutedCls}>Mức giảm &amp; Điều kiện</span>
+                <span className="font-mono font-semibold tabular-nums text-[var(--adm-text)]">
+                  {formatDiscountSummary(promoEmailTarget)} · Đơn từ{' '}
+                  {FORMAT_VND(promoEmailTarget.minOrderVnd)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className={mutedCls}>Hạng thành viên áp dụng</span>
+                <span className="font-medium text-[var(--adm-text)]">
+                  {formatPromoTargetLoyaltyVi(promoEmailTarget.minLoyaltyTier)}
+                </span>
               </div>
             </div>
 
-            {canManagePromos ? (
-              <form
-                onSubmit={handleGeneratePoolCodes}
-                className={`mt-4 grid gap-3 rounded-2xl border p-4 sm:grid-cols-4 ${subCardCls}`}
-              >
-                <label className="text-xs">
-                  <span className={mutedCls}>Số lượng mã (1–10.000)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    required
-                    value={poolCount}
-                    onChange={(e) => setPoolCount(e.target.value)}
-                    className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                  />
-                </label>
-                <label className="text-xs">
-                  <span className={mutedCls}>Tiền tố (Prefix)</span>
-                  <input
-                    type="text"
-                    maxLength={24}
-                    value={poolPrefix}
-                    onChange={(e) => setPoolPrefix(e.target.value.toUpperCase())}
-                    placeholder="TVVIP"
-                    className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs uppercase ${inputCls}`}
-                  />
-                </label>
-                <label className="text-xs">
-                  <span className={mutedCls}>Độ dài (6–32)</span>
-                  <input
-                    type="number"
-                    min={6}
-                    max={32}
-                    value={poolLength}
-                    onChange={(e) => setPoolLength(e.target.value)}
-                    className={`mt-1 w-full rounded-xl border px-3 py-1.5 font-mono text-xs ${inputCls}`}
-                  />
-                </label>
-                <div className="flex items-end">
-                  <button
-                    type="submit"
-                    disabled={poolGenerating}
-                    className={`w-full rounded-full py-2 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                      darkMode
-                        ? 'bg-[#EBCF8F] text-[#1C1410]'
-                        : 'bg-[#1C1410] text-[#EBCF8F]'
-                    }`}
-                  >
-                    {poolGenerating ? 'Đang sinh...' : '+ Sinh mã đơn'}
-                  </button>
-                </div>
-              </form>
-            ) : null}
-
-            <div className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
-              {poolLoading ? (
-                <p className={`p-6 text-center text-xs ${mutedCls}`}>
-                  Đang tải danh sách mã trong kho...
-                </p>
-              ) : poolCodes.length === 0 ? (
-                <p className={`p-6 text-center text-xs ${mutedCls}`}>
-                  Chưa có mã dùng 1 lần nào được sinh cho chiến dịch này.
-                </p>
-              ) : (
-                <>
-                  <div className="overflow-x-auto w-full">
-                    <table className="w-full text-left text-xs">
-                      <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
-                        <tr>
-                          <th className="whitespace-nowrap px-4 py-2.5">Mã Voucher Đơn</th>
-                          <th className="whitespace-nowrap px-4 py-2.5">Trạng thái</th>
-                          <th className="whitespace-nowrap px-4 py-2.5">Đơn sử dụng</th>
-                          <th className="whitespace-nowrap px-4 py-2.5">Ngày tạo</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#B08A4A]/15">
-                        {poolCodesPag.paginatedItems.map((pc) => (
-                          <tr key={pc.id}>
-                            <td className="whitespace-nowrap px-4 py-2 font-mono font-bold tabular-nums">{pc.code}</td>
-                            <td className="whitespace-nowrap px-4 py-2 font-mono text-[10.5px]">{pc.status}</td>
-                            <td className={`whitespace-nowrap px-4 py-2 font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
-                              {pc.redeemedOrderId || '—'}
-                            </td>
-                            <td className={`whitespace-nowrap px-4 py-2 font-mono text-[10.5px] tabular-nums ${mutedCls}`}>
-                              {formatDateTimeVi(pc.createdAt)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <PaginationBar
-                    page={poolCodesPag.page}
-                    pageSize={poolCodesPag.pageSize}
-                    totalItems={poolCodesPag.totalItems}
-                    onPageChange={poolCodesPag.setPage}
-                    onPageSizeChange={poolCodesPag.setPageSize}
-                    pageSizeOptions={poolCodesPag.pageSizeOptions}
-                    itemLabel="mã voucher đơn"
-                    loading={poolLoading}
-                    compact
-                  />
-                </>
-              )}
+            <div
+              data-testid="promo-email-recipient-preview"
+              className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-3.5"
+            >
+              <p className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                {promoEmailPreviewLoading
+                  ? 'Đang kiểm tra số lượng khách hàng đủ điều kiện nhận tin...'
+                  : `Dự kiến gửi tới ${promoEmailPreviewCount ?? 0} khách hàng đăng ký nhận tin`}
+              </p>
+              <p className={`mt-1 text-[11px] leading-relaxed ${mutedCls}`}>
+                Thư thông báo ưu đãi được gửi từ{' '}
+                <strong>TryVibe Fashion Store</strong> tới khách hàng đang hoạt
+                động thỏa mãn hạng thành viên và có bật nhận email khuyến mãi.
+              </p>
             </div>
           </div>
-        </div>
-      ) : null}
+        ) : null}
+      </AdminModalShell>
     </div>
   );
 }

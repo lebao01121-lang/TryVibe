@@ -1,43 +1,108 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
-  FitFeedback,
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+} from 'react';
+import {
+  ExchangePolicy,
   FitType,
+  GARMENT_MODEL_3D_MAX_SIZE_BYTES,
   Gender,
+  MediaAssetType,
+  OutfitSlot,
   Permission,
   ProductStatus,
   Role,
   SizeCode,
+  StockStatusSummary,
   StretchLevel,
-  SubmissionStatus,
   TryOnGarmentCategory,
+  WarrantyPolicy,
+  YAME_CANONICAL_FIT_CODES,
+  YAME_FIT_LABELS_VI,
   canReadCostPrice,
   formatRoleLabelVi,
   getRoleDescriptionVi,
-  hasPermission,
+  normalizeYaMeFitType,
+  resolveYaMeItemPolicy,
+  sortByNaturalSizeOrder,
   type BrandDto,
   type BrandProductLineDto,
   type CategoryDto,
-  type ProductFitStatsDto,
-  type ProductSpuDto,
+  type MediaAssetDto,
+  type SizeMeasurementRow,
   type SkuDto,
-  type SupplierProductSubmissionDto,
-  type VerifiedReviewDto,
 } from '@atelier/contracts';
 import {
   AnimatedTelemetryNumber,
   LiveStackedHealthBar,
 } from '@atelier/motion-kit';
+import { canAccessAdminTab } from '@/lib/admin-navigation';
 import {
   adminFetch,
+  buildStorefrontLiveUrl,
+  extractList,
   getAdminSession,
+  hasAdminPermission,
+  normalizeAdminMediaUrl,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { formatVnd as FORMAT_VND } from '@/lib/admin-format';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '../AdminModalShell';
 import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
 import { BrandProductLineManagerPanel } from './catalog/BrandProductLineManagerPanel';
+import {
+  CatalogProductEditAndVariantDrawers,
+  isPerfumeCategorySlug,
+  type ProductEditFormState,
+  type SizeChartSummaryOption,
+  type VariantCreateFormState,
+} from './catalog/CatalogProductEditAndVariantDrawers';
+import { ChannelListingsModalPanel } from './catalog/ChannelListingsModalPanel';
+import {
+  buildOrderedCategoryHierarchy,
+  formatStylingMetaErrorVi,
+  getGenderAffinityBadgeVi,
+  getOutfitSlotBadgeVi,
+  getProductMissingStylingReasonsVi,
+  isProductMissingStylingOrFabric,
+  sortDesignLinesCanonically,
+  suggestProductStylingMeta,
+  type AdminCategoryWithCount,
+  type CatalogProductWithStylingMeta,
+} from './catalog/catalog-styling-meta-utils';
+import { GlbMiniOrbitPreview } from './catalog/GlbMiniOrbitPreview';
+import {
+  ModelStylingFabricSection,
+  type StylingDrawerState,
+  type StylingMetaDraftState,
+} from './catalog/ModelStylingFabricSection';
+import {
+  ProductSizeMeasurementsSection,
+  parseSizeChartOptionRows,
+  serializeSizeMeasurementsOverridePayload,
+} from './catalog/ProductSizeMeasurementsSection';
+import {
+  ProductExpandedSkuMatrixTable,
+  SpuPrimaryMediaFields,
+  SpuYaMePolicyFields,
+} from './catalog/ProductSkuMatrixAndReviewsPanels';
+import { CategorySizeChartTab } from './CategorySizeChartTab';
+
+export type CatalogWorkspaceSubTab =
+  | 'PRODUCTS'
+  | 'BRAND_LINES'
+  | 'CHANNEL_LISTINGS'
+  | 'CATEGORIES';
+
+export type CatalogFocusedPage = 'PRODUCTS' | 'TAXONOMY' | 'CHANNEL_LISTINGS';
 
 export interface CatalogMatrixNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -50,75 +115,10 @@ export interface CatalogMatrixTabProps {
   session?: AdminStoredSession | null;
   mfaVerified?: boolean;
   darkMode?: boolean;
+  initialSubTab?: CatalogWorkspaceSubTab;
+  focusedPage?: CatalogFocusedPage;
   onNotify?: (payload: CatalogMatrixNotifyPayload) => void;
   onRefreshOverview?: () => void;
-}
-
-type SentimentLabel = 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE';
-type ReviewSentimentFilter = 'ALL' | SentimentLabel | 'FIT_ISSUE';
-
-interface AdminProductReviewItem extends VerifiedReviewDto {
-  sentimentLabel?: SentimentLabel;
-  diemCamXucNlp?: number | null;
-  fitFeedbackLabelVi?: string;
-}
-
-interface ProductSentimentSummary {
-  positivePct: number;
-  neutralPct: number;
-  negativePct: number;
-  positiveCount?: number;
-  neutralCount?: number;
-  negativeCount?: number;
-  averageSentimentScore: number;
-  totalScored: number;
-}
-
-interface ProductReviewsPayload {
-  productId: string;
-  fitStats: ProductFitStatsDto | null;
-  sentimentSummary?: ProductSentimentSummary;
-  reviews: AdminProductReviewItem[];
-  total: number;
-}
-
-interface ProductReviewsCacheEntry {
-  loading: boolean;
-  error: string | null;
-  data: ProductReviewsPayload | null;
-}
-
-interface ProductEditFormState {
-  id: string;
-  name: string;
-  subtitle: string;
-  categorySlug: string;
-  brandId: string;
-  productLineId: string;
-  description: string;
-  fabricComposition: string;
-  fabricWeight: string;
-  fitType: FitType;
-  stretchLevel: StretchLevel;
-  gender: Gender;
-  isTryonEnabled: boolean;
-  tryonGarmentCategory: TryOnGarmentCategory;
-  fitCalibrationNote: string;
-  status: ProductStatus;
-}
-
-interface VariantCreateFormState {
-  productId: string;
-  productName: string;
-  colorName: string;
-  colorHex: string;
-  sizeCode: SizeCode;
-  skuCode: string;
-  priceVnd: string;
-  costPriceVnd: string;
-  barcode: string;
-  weightGrams: string;
-  isActive: boolean;
 }
 
 interface PaginationState {
@@ -128,153 +128,149 @@ interface PaginationState {
   totalPages: number;
 }
 
-const FORMAT_VND = (v: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(Math.round(v))}₫`;
-
-const SIZE_OPTIONS: readonly SizeCode[] = [
-  SizeCode.XS,
+const QUICK_CREATE_SIZE_CHOICES: readonly SizeCode[] = [
   SizeCode.S,
   SizeCode.M,
   SizeCode.L,
   SizeCode.XL,
   SizeCode.XXL,
+  SizeCode.W28,
+  SizeCode.W29,
+  SizeCode.W30,
+  SizeCode.W31,
+  SizeCode.W32,
+  SizeCode.W34,
+  SizeCode.W36,
+  SizeCode.EU39,
+  SizeCode.EU40,
+  SizeCode.EU41,
+  SizeCode.EU42,
+  SizeCode.EU43,
+  SizeCode.EU44,
   SizeCode.FREESIZE,
 ];
 
-const SENTIMENT_BADGE_META: Record<
-  SentimentLabel,
-  { labelVi: string; badgeCls: string; dotCls: string }
-> = {
-  POSITIVE: {
-    labelVi: 'Tích cực',
-    badgeCls: 'border-emerald-300 bg-emerald-50 text-emerald-800',
-    dotCls: 'bg-emerald-600',
-  },
-  NEUTRAL: {
-    labelVi: 'Trung lập',
-    badgeCls: 'border-amber-300 bg-amber-50 text-amber-900',
-    dotCls: 'bg-amber-500',
-  },
-  NEGATIVE: {
-    labelVi: 'Tiêu cực',
-    badgeCls: 'border-rose-300 bg-rose-50 text-rose-800',
-    dotCls: 'bg-rose-600',
-  },
-};
-
-function resolveReviewSentiment(review: AdminProductReviewItem): {
-  score: number;
-  label: SentimentLabel;
-} {
-  const rawScore = review.sentimentScore ?? review.diemCamXucNlp;
-  const score =
-    typeof rawScore === 'number' && Number.isFinite(rawScore)
-      ? Math.round(Math.min(1, Math.max(-1, rawScore)) * 100) / 100
-      : 0;
-
-  if (
-    review.sentimentLabel === 'POSITIVE' ||
-    review.sentimentLabel === 'NEUTRAL' ||
-    review.sentimentLabel === 'NEGATIVE'
-  ) {
-    return { score, label: review.sentimentLabel };
-  }
-
-  if (score >= 0.2) return { score, label: 'POSITIVE' };
-  if (score <= -0.2) return { score, label: 'NEGATIVE' };
-  return { score, label: 'NEUTRAL' };
+function cleanDisplayColorName(raw: string | null | undefined): string {
+  return (raw ?? '').replace(/\s+YaMe$/i, '').trim() || 'Mặc định';
 }
 
-function resolveSentimentSummary(
-  payload: ProductReviewsPayload,
-): ProductSentimentSummary {
-  if (payload.sentimentSummary) {
-    return payload.sentimentSummary;
-  }
+function summarizeSizeRange(sizeCodes: readonly string[]): string {
+  const unique = sortByNaturalSizeOrder(
+    Array.from(new Set(sizeCodes.map((s) => s.trim()).filter(Boolean))),
+    (code) => code,
+  );
+  if (unique.length === 0) return 'Chưa gắn cỡ';
+  if (unique.length === 1) return unique[0]!;
+  return `${unique[0]}–${unique[unique.length - 1]}`;
+}
 
-  const list = payload.reviews ?? [];
-  const totalScored = list.length;
-  if (totalScored === 0) {
-    return {
-      positivePct: 0,
-      neutralPct: 0,
-      negativePct: 0,
-      positiveCount: 0,
-      neutralCount: 0,
-      negativeCount: 0,
-      averageSentimentScore: 0,
-      totalScored: 0,
-    };
-  }
-
-  let positiveCount = 0;
-  let neutralCount = 0;
-  let negativeCount = 0;
-  let scoreSum = 0;
-
-  for (const r of list) {
-    const { score, label } = resolveReviewSentiment(r);
-    scoreSum += score;
-    if (label === 'POSITIVE') positiveCount += 1;
-    else if (label === 'NEGATIVE') negativeCount += 1;
-    else neutralCount += 1;
-  }
-
-  const positivePct = Math.round((positiveCount / totalScored) * 100);
-  const negativePct = Math.round((negativeCount / totalScored) * 100);
-  const neutralPct = Math.max(0, 100 - positivePct - negativePct);
-
+function computeYaMeMsrpPricing(rawVnd: number) {
+  const base =
+    Number.isFinite(rawVnd) && rawVnd > 0 ? Math.round(rawVnd) : 197_000;
+  const msrp7k = Math.max(17_000, Math.floor(base / 10_000) * 10_000 + 7_000);
   return {
-    positivePct,
-    neutralPct,
-    negativePct,
-    positiveCount,
-    neutralCount,
-    negativeCount,
-    averageSentimentScore: Math.round((scoreSum / totalScored) * 1000) / 1000,
-    totalScored,
+    is7kEnding: base % 10_000 === 7_000,
+    msrp7k,
+    baseline5Pct: Math.round((msrp7k * 0.95) / 1000) * 1000,
+    launch20Pct: Math.round((msrp7k * 0.8) / 1000) * 1000,
   };
 }
 
-function formatFitFeedbackBadge(review: AdminProductReviewItem): {
-  label: string;
-  cls: string;
-} {
-  if (review.fitFeedback === FitFeedback.RUNS_SMALL) {
-    return {
-      label: review.fitFeedbackLabelVi || 'Hơi chật',
-      cls: 'border-rose-200 bg-rose-50 text-rose-800',
-    };
-  }
-  if (review.fitFeedback === FitFeedback.RUNS_LARGE) {
-    return {
-      label: review.fitFeedbackLabelVi || 'Hơi rộng',
-      cls: 'border-amber-200 bg-amber-50 text-amber-900',
-    };
-  }
-  return {
-    label: review.fitFeedbackLabelVi || 'Chuẩn size',
-    cls: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-  };
+interface SpuGlbModelUploadCardProps {
+  testIdPrefix: 'create-spu' | 'edit-spu';
+  model3dUrl: string | null;
+  uploading: boolean;
+  disabled: boolean;
+  className?: string;
+  subCardCls: string;
+  goldTextCls: string;
+  onUploadFile: (file: File) => void;
+  onClear: () => void;
 }
 
-function formatReviewDate(iso: string | undefined): string {
-  if (!iso) return '—';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 10);
-  }
+function SpuGlbModelUploadCard({
+  testIdPrefix,
+  model3dUrl,
+  uploading,
+  disabled,
+  className = '',
+  subCardCls,
+  goldTextCls,
+  onUploadFile,
+  onClear,
+}: SpuGlbModelUploadCardProps) {
+  return (
+    <div
+      data-testid={`${testIdPrefix}-glb-section`}
+      className={`space-y-3 rounded-2xl border p-3.5 text-xs ${subCardCls} ${className}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span
+            className={`font-mono text-[10px] font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}
+          >
+            ✦ Mô Hình 3D Trang Phục (.glb ≤ 15MB · Gương 3D 60 FPS)
+          </span>
+          <span
+            data-testid={`${testIdPrefix}-glb-status-pill`}
+            title={model3dUrl ?? undefined}
+            className={`max-w-[260px] truncate rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+              model3dUrl
+                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
+            }`}
+          >
+            {model3dUrl ?? 'Chưa gắn tệp .glb (dùng lưới 3D tự động)'}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="cursor-pointer rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px] font-medium hover:opacity-85">
+            {uploading
+              ? 'Đang tải .glb...'
+              : model3dUrl
+                ? 'Đổi tệp .glb'
+                : 'Tải lên .glb (≤ 15MB)'}
+            <input
+              type="file"
+              data-testid={`${testIdPrefix}-glb-file-input`}
+              accept=".glb,model/gltf-binary"
+              disabled={disabled}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) onUploadFile(f);
+              }}
+              className="hidden"
+            />
+          </label>
+          {model3dUrl ? (
+            <button
+              type="button"
+              data-testid={`${testIdPrefix}-glb-clear-btn`}
+              onClick={onClear}
+              className="rounded-full border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-700 dark:text-rose-300"
+            >
+              Gỡ .glb
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {model3dUrl ? (
+        <div className="max-w-xs">
+          <GlbMiniOrbitPreview url={model3dUrl} />
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function CatalogMatrixTab({
   roles: rolesProp,
   session: sessionProp,
+  mfaVerified,
   darkMode = false,
+  initialSubTab,
+  focusedPage,
   onNotify,
   onRefreshOverview,
 }: CatalogMatrixTabProps) {
@@ -284,7 +280,14 @@ export function CatalogMatrixTab({
     [rolesProp, effectiveSession],
   );
   const showCostPrice = canReadCostPrice(roles);
-  const canWriteCatalog = hasPermission(roles, Permission.CATALOG_PRODUCT_WRITE);
+  const canWriteCatalog = hasAdminPermission(
+    roles,
+    Permission.CATALOG_PRODUCT_WRITE,
+  );
+  const canSeeCategoriesSubTab = useMemo(
+    () => canAccessAdminTab(roles, 'categories'),
+    [roles],
+  );
 
   const notify = useCallback(
     (payload: CatalogMatrixNotifyPayload) => {
@@ -294,95 +297,240 @@ export function CatalogMatrixTab({
     [onNotify],
   );
 
-  const [catalogSubTab, setCatalogSubTab] = useState<'PRODUCTS' | 'BRAND_LINES'>(
-    'PRODUCTS',
+  const [catalogSubTab, setCatalogSubTab] = useState<CatalogWorkspaceSubTab>(
+    initialSubTab === 'CATEGORIES' && !canSeeCategoriesSubTab
+      ? 'PRODUCTS'
+      : (initialSubTab ?? 'PRODUCTS'),
   );
+  const [taxonomySection, setTaxonomySection] = useState<
+    'CATEGORIES' | 'BRANDS' | 'DESIGN_LINES' | 'SIZE_CHARTS'
+  >(
+    initialSubTab === 'BRAND_LINES' || !canSeeCategoriesSubTab
+      ? 'BRANDS'
+      : 'CATEGORIES',
+  );
+  const [taxonomyBrandFilterId, setTaxonomyBrandFilterId] = useState<
+    string | undefined
+  >(undefined);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setCatalogSubTab(
+        initialSubTab === 'CATEGORIES' && !canSeeCategoriesSubTab
+          ? 'PRODUCTS'
+          : initialSubTab,
+      );
+      if (initialSubTab === 'BRAND_LINES') {
+        setTaxonomySection('BRANDS');
+      } else if (initialSubTab === 'CATEGORIES') {
+        setTaxonomySection(canSeeCategoriesSubTab ? 'CATEGORIES' : 'BRANDS');
+      }
+    }
+  }, [initialSubTab, canSeeCategoriesSubTab]);
+
+  const effectiveTaxonomySection:
+    | 'CATEGORIES'
+    | 'BRANDS'
+    | 'DESIGN_LINES'
+    | 'SIZE_CHARTS' = useMemo(() => {
+    if (
+      !canSeeCategoriesSubTab &&
+      (taxonomySection === 'CATEGORIES' || taxonomySection === 'SIZE_CHARTS')
+    ) {
+      return 'BRANDS';
+    }
+    return taxonomySection;
+  }, [canSeeCategoriesSubTab, taxonomySection]);
+
+  const activeViewMode: CatalogWorkspaceSubTab = useMemo(() => {
+    if (focusedPage === 'PRODUCTS') return 'PRODUCTS';
+    if (focusedPage === 'CHANNEL_LISTINGS') return 'CHANNEL_LISTINGS';
+    if (focusedPage === 'TAXONOMY') {
+      return effectiveTaxonomySection === 'BRANDS' ||
+        effectiveTaxonomySection === 'DESIGN_LINES'
+        ? 'BRAND_LINES'
+        : 'CATEGORIES';
+    }
+    return catalogSubTab;
+  }, [focusedPage, effectiveTaxonomySection, catalogSubTab]);
+
   const [brands, setBrands] = useState<BrandDto[]>([]);
   const [productLines, setProductLines] = useState<BrandProductLineDto[]>([]);
   const [brandsLinesLoading, setBrandsLinesLoading] = useState(false);
 
-  const [products, setProducts] = useState<ProductSpuDto[]>([]);
+  const [products, setProducts] = useState<CatalogProductWithStylingMeta[]>([]);
   const [pagination, setPagination] = useState<PaginationState>({
     page: 1,
-    limit: 12,
+    limit: 20,
     total: 0,
     totalPages: 1,
   });
-  const [categories, setCategories] = useState<CategoryDto[]>([]);
-  const [submissions, setSubmissions] = useState<SupplierProductSubmissionDto[]>(
-    [],
-  );
+  const [categories, setCategories] = useState<AdminCategoryWithCount[]>([]);
+  const [sizeCharts, setSizeCharts] = useState<SizeChartSummaryOption[]>([]);
 
   // Search & Pagination filters
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [productLineFilter, setProductLineFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | ProductStatus>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | ProductStatus>(
+    'ALL',
+  );
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [missingStylingOnly, setMissingStylingOnly] = useState(false);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(12);
+  const [pageSize, setPageSize] = useState(20);
 
-  const submissionsPag = usePagination(submissions, {
-    defaultPageSize: 10,
+  const missingFilteredProducts = useMemo(
+    () =>
+      missingStylingOnly
+        ? products.filter((p) => isProductMissingStylingOrFabric(p))
+        : products,
+    [missingStylingOnly, products],
+  );
+
+  const missingProductsPag = usePagination(missingFilteredProducts, {
+    defaultPageSize: 20,
     pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [
+      missingStylingOnly,
+      searchQuery,
+      categoryFilter,
+      productLineFilter,
+      statusFilter,
+      includeArchived,
+    ],
   });
 
-  const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
-  const [reviewsOpenProductId, setReviewsOpenProductId] = useState<string | null>(
+  const displayedProducts = missingStylingOnly
+    ? missingProductsPag.paginatedItems
+    : products;
+
+  const [expandedProductId, setExpandedProductId] = useState<string | null>(
     null,
   );
-  const [reviewsByProduct, setReviewsByProduct] = useState<
-    Record<string, ProductReviewsCacheEntry>
-  >({});
-  const [reviewFilterByProduct, setReviewFilterByProduct] = useState<
-    Record<string, ReviewSentimentFilter>
-  >({});
-  const [reviewPage, setReviewPage] = useState(1);
-  const [reviewPageSize, setReviewPageSize] = useState(5);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Create Product quick form
+  // Create Product Slide-Over Drawer state
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [creatingProduct, setCreatingProduct] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newCategorySlug, setNewCategorySlug] = useState('ao-blazer');
+  const [newSubtitle, setNewSubtitle] = useState('');
+  const [newDescription, setNewDescription] = useState(
+    'Thiết kế thời trang nam TryVibe chuẩn phom hiện đại, thoáng khí và giữ phom bền bỉ.',
+  );
+  const [newCategorySlug, setNewCategorySlug] = useState('ao-thun-co-tron');
   const [newProductLineId, setNewProductLineId] = useState('');
-  const [newFabric, setNewFabric] = useState('100% Lụa Tơ Tằm 19 momme');
-  const [newPrice, setNewPrice] = useState('2450000');
-  const [newCostPrice, setNewCostPrice] = useState('1150000');
+  const [newSizeChartId, setNewSizeChartId] = useState('');
+  const [newBasePrice, setNewBasePrice] = useState('197000');
+  const [newSalePrice, setNewSalePrice] = useState('187000');
+  const [newCostPrice, setNewCostPrice] = useState('85000');
+  const [newShelfStatus, setNewShelfStatus] = useState<ProductStatus>(
+    ProductStatus.PUBLISHED,
+  );
+  const [newColorName, setNewColorName] = useState('Đen Tuyền');
+  const [newColorHex, setNewColorHex] = useState('#111111');
+  const [newSelectedSizes, setNewSelectedSizes] = useState<SizeCode[]>([
+    SizeCode.S,
+    SizeCode.M,
+    SizeCode.L,
+    SizeCode.XL,
+  ]);
+  const [newLookbookMainUrl, setNewLookbookMainUrl] = useState('');
+  const [newRackFrontUrl, setNewRackFrontUrl] = useState('');
+  const [newRackBackUrl, setNewRackBackUrl] = useState('');
+  const [newTryonFlatAssetUrl, setNewTryonFlatAssetUrl] = useState('');
+  const [newFabric, setNewFabric] = useState('100% Cotton Compact 2C 240gsm');
+  const [newFabricWeight, setNewFabricWeight] = useState('240gsm');
+  const [newStretchLevel, setNewStretchLevel] = useState<StretchLevel>(
+    StretchLevel.LIGHT,
+  );
+  const [newFitType, setNewFitType] = useState<FitType>(FitType.F3_REGULAR);
+  const [newPackQty, setNewPackQty] = useState('1');
+  const [newVolumeMl, setNewVolumeMl] = useState('');
+  const [newWarrantyDays, setNewWarrantyDays] = useState('365');
+  const [newWarrantyPolicy, setNewWarrantyPolicy] = useState<WarrantyPolicy>(
+    WarrantyPolicy.WARRANTY_365D,
+  );
+  const [newExchangePolicy, setNewExchangePolicy] = useState<ExchangePolicy>(
+    ExchangePolicy.EXCHANGE_14D_FULL,
+  );
+  const [newSizeMeasurementsOverride, setNewSizeMeasurementsOverride] =
+    useState<SizeMeasurementRow[] | null>(null);
+  const [newModel3dUrl, setNewModel3dUrl] = useState<string | null>(null);
+  const [uploadingGlbTarget, setUploadingGlbTarget] = useState<
+    'create' | 'edit' | null
+  >(null);
+
+  // Create Product — Model Styling & Fabric Macro state
+  const [newStylingDraft, setNewStylingDraft] = useState<StylingMetaDraftState>(
+    () => {
+      const initial = suggestProductStylingMeta({
+        categorySlug: 'ao-thun',
+        productName: '',
+      });
+      return {
+        outfitSlot: initial.outfitSlot,
+        genderAffinity: initial.genderAffinity,
+        fabricCloseupUrl: null,
+        fabricCompositionVi: '',
+        accessoryCutoutUrl: null,
+        physicalWidthCm: initial.suggestedPhysicalWidthCm
+          ? String(initial.suggestedPhysicalWidthCm)
+          : '',
+        isTryonEnabled: false,
+      };
+    },
+  );
+  const [newSlotOverridden, setNewSlotOverridden] = useState(false);
+  const [newGenderOverridden, setNewGenderOverridden] = useState(false);
+  const [newWidthOverridden, setNewWidthOverridden] = useState(false);
+  const [newStylingError, setNewStylingError] = useState<string | null>(null);
+
+  // Quick Drawer for Model Styling & Fabric Macro on existing product
+  const [stylingDrawer, setStylingDrawer] =
+    useState<StylingDrawerState | null>(null);
+  const [stylingDrawerError, setStylingDrawerError] = useState<string | null>(
+    null,
+  );
+  const [savingStylingDrawer, setSavingStylingDrawer] = useState(false);
 
   // SKU price edit draft map
   const [skuPriceDrafts, setSkuPriceDrafts] = useState<
     Record<string, { salePriceVnd: string; costPriceVnd: string }>
   >({});
 
-  // Full SPU Edit Modal
+  // Full Product Edit Drawer
   const [editingProduct, setEditingProduct] =
     useState<ProductEditFormState | null>(null);
   const [savingProductEdit, setSavingProductEdit] = useState(false);
 
-  // Create Variant / SKU Modal
+  // Add Color / Size Variant Drawer
   const [variantForm, setVariantForm] = useState<VariantCreateFormState | null>(
     null,
   );
   const [savingVariant, setSavingVariant] = useState(false);
 
-  // Archive Confirmation
+  // Archive & Publish Confirmation
   const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [publishingId, setPublishingId] = useState<string | null>(null);
 
-  // Real Admin Review Comments per B2B Partner Submission (ZERO hardcoded comment!)
-  const [submissionComments, setSubmissionComments] = useState<
-    Record<string, string>
-  >({});
-  const [reviewingSubmissionId, setReviewingSubmissionId] = useState<
-    string | null
-  >(null);
+  const orderedProductLines = useMemo(
+    () => sortDesignLinesCanonically(productLines),
+    [productLines],
+  );
+
+  const categoryHierarchy = useMemo(
+    () => buildOrderedCategoryHierarchy(categories),
+    [categories],
+  );
 
   const productLineById = useMemo(() => {
     const map = new Map<string, BrandProductLineDto>();
-    for (const line of productLines) map.set(line.id, line);
+    for (const line of orderedProductLines) map.set(line.id, line);
     return map;
-  }, [productLines]);
+  }, [orderedProductLines]);
 
   const loadBrandsAndLines = useCallback(async () => {
     setBrandsLinesLoading(true);
@@ -418,12 +566,71 @@ export function CatalogMatrixTab({
     setBrandsLinesLoading(false);
   }, []);
 
+  const newCategoryMeta = useMemo(
+    () => categories.find((c) => c.slug === newCategorySlug) ?? null,
+    [categories, newCategorySlug],
+  );
+
+  const newStylingSuggestion = useMemo(
+    () =>
+      suggestProductStylingMeta({
+        categoryId: newCategoryMeta?.id,
+        categorySlug: newCategorySlug,
+        categoryName: newCategoryMeta?.name,
+        productName: newName,
+      }),
+    [newCategoryMeta, newCategorySlug, newName],
+  );
+
+  useEffect(() => {
+    if (!isPerfumeCategorySlug(newCategorySlug) && newVolumeMl !== '') {
+      setNewVolumeMl('');
+    }
+  }, [newCategorySlug, newVolumeMl]);
+
+  useEffect(() => {
+    setNewStylingDraft((prev) => {
+      const nextSlot = newSlotOverridden
+        ? prev.outfitSlot
+        : newStylingSuggestion.outfitSlot;
+      const nextGender = newGenderOverridden
+        ? prev.genderAffinity
+        : newStylingSuggestion.genderAffinity;
+      const nextWidth =
+        nextSlot === OutfitSlot.ACCESSORY &&
+        !newWidthOverridden &&
+        newStylingSuggestion.suggestedPhysicalWidthCm
+          ? String(newStylingSuggestion.suggestedPhysicalWidthCm)
+          : prev.physicalWidthCm;
+      if (
+        prev.outfitSlot === nextSlot &&
+        prev.genderAffinity === nextGender &&
+        prev.physicalWidthCm === nextWidth
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        outfitSlot: nextSlot,
+        genderAffinity: nextGender,
+        physicalWidthCm: nextWidth,
+      };
+    });
+  }, [
+    newStylingSuggestion,
+    newSlotOverridden,
+    newGenderOverridden,
+    newWidthOverridden,
+  ]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     const params = new URLSearchParams();
-    params.set('page', String(page));
-    params.set('limit', String(pageSize));
-    params.set('pageSize', String(pageSize));
+    const effectivePage = missingStylingOnly ? 1 : page;
+    const effectiveLimit = missingStylingOnly ? 100 : pageSize;
+    params.set('page', String(effectivePage));
+    params.set('limit', String(effectiveLimit));
+    params.set('pageSize', String(effectiveLimit));
     if (searchQuery.trim()) params.set('q', searchQuery.trim());
     if (categoryFilter !== 'ALL') params.set('categorySlug', categoryFilter);
     if (productLineFilter !== 'ALL') {
@@ -434,11 +641,11 @@ export function CatalogMatrixTab({
       params.set('includeArchived', 'true');
     }
 
-    const [prodRes, catRes, subRes] = await Promise.all([
+    const [prodRes, catRes, chartsRes] = await Promise.all([
       adminFetch<
-        | ProductSpuDto[]
+        | CatalogProductWithStylingMeta[]
         | {
-            items?: ProductSpuDto[];
+            items?: CatalogProductWithStylingMeta[];
             total?: number;
             page?: number;
             pageSize?: number;
@@ -448,16 +655,52 @@ export function CatalogMatrixTab({
       adminFetch<CategoryDto[] | { items: CategoryDto[] }>(
         '/api/v1/admin/categories',
       ),
-      adminFetch<
-        SupplierProductSubmissionDto[] | { items: SupplierProductSubmissionDto[] }
-      >('/api/v1/admin/submissions'),
+      adminFetch<unknown>('/api/v1/admin/size-charts'),
     ]);
+
+    if (chartsRes.ok && chartsRes.data) {
+      const parsedCharts = extractList<Record<string, unknown>>(
+        chartsRes.data,
+        ['items', 'sizeCharts', 'charts', 'list'],
+      )
+        .map((c) => ({
+          id: typeof c.id === 'string' ? c.id : '',
+          code: typeof c.code === 'string' ? c.code : null,
+          name:
+            typeof c.name === 'string'
+              ? c.name
+              : typeof c.title === 'string'
+                ? c.title
+                : '',
+          categoryId: typeof c.categoryId === 'string' ? c.categoryId : null,
+          categorySlug:
+            typeof c.categorySlug === 'string' ? c.categorySlug : null,
+          garmentCategory:
+            typeof c.garmentCategory === 'string'
+              ? c.garmentCategory
+              : typeof c.garmentType === 'string'
+                ? c.garmentType
+                : null,
+          rows: parseSizeChartOptionRows(c),
+        }))
+        .filter((c) => c.id && c.name);
+      setSizeCharts(parsedCharts);
+    }
 
     if (prodRes.ok && prodRes.data) {
       const dataObj = prodRes.data;
       const list = Array.isArray(dataObj) ? dataObj : (dataObj.items ?? []);
 
-      if (Array.isArray(dataObj)) {
+      if (missingStylingOnly) {
+        setProducts(list);
+        const total = list.length;
+        setPagination({
+          page: 1,
+          limit: effectiveLimit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        });
+      } else if (Array.isArray(dataObj)) {
         const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
         const safePage = Math.min(page, totalPages);
         const start = (safePage - 1) * pageSize;
@@ -501,17 +744,12 @@ export function CatalogMatrixTab({
       const list = Array.isArray(catRes.data)
         ? catRes.data
         : (catRes.data.items ?? []);
-      setCategories(list);
-      if (list[0] && !list.some((c) => c.slug === newCategorySlug)) {
-        setNewCategorySlug(list[0].slug);
+      setCategories(list as AdminCategoryWithCount[]);
+      if (list.length > 0 && !list.some((c) => c.slug === newCategorySlug)) {
+        const preferredLeaf =
+          list.find((c) => Boolean(c.parentId || c.parentSlug)) ?? list[0]!;
+        setNewCategorySlug(preferredLeaf.slug);
       }
-    }
-
-    if (subRes.ok && subRes.data) {
-      const list = Array.isArray(subRes.data)
-        ? subRes.data
-        : (subRes.data.items ?? []);
-      setSubmissions(list);
     }
     setLoading(false);
   }, [
@@ -522,6 +760,7 @@ export function CatalogMatrixTab({
     productLineFilter,
     statusFilter,
     includeArchived,
+    missingStylingOnly,
     newCategorySlug,
   ]);
 
@@ -533,120 +772,506 @@ export function CatalogMatrixTab({
     void loadBrandsAndLines();
   }, [loadBrandsAndLines]);
 
-  const loadProductReviews = useCallback(async (productId: string) => {
-    setReviewsByProduct((prev) => ({
-      ...prev,
-      [productId]: {
-        loading: true,
-        error: null,
-        data: prev[productId]?.data ?? null,
-      },
-    }));
+  useEffect(() => {
+    const inferred = resolveYaMeItemPolicy(`${newCategorySlug} ${newName}`, 5);
+    setNewWarrantyPolicy(inferred.warrantyPolicy);
+    setNewWarrantyDays(String(inferred.warrantyDays));
+    setNewExchangePolicy(inferred.exchangePolicy);
+  }, [newCategorySlug, newName]);
 
-    let res = await adminFetch<ProductReviewsPayload>(
-      `/api/v1/admin/products/${encodeURIComponent(productId)}/reviews`,
+  const toggleCreateSize = (sz: SizeCode) => {
+    setNewSelectedSizes((prev) =>
+      sortByNaturalSizeOrder(
+        prev.includes(sz)
+          ? prev.length > 1
+            ? prev.filter((item) => item !== sz)
+            : prev
+          : [...prev, sz],
+        (code) => code,
+      ),
     );
-
-    if (!res.ok && res.status === 404) {
-      res = await adminFetch<ProductReviewsPayload>(
-        `/bff/v1/storefront/reviews/products/${encodeURIComponent(productId)}`,
-      );
-    }
-
-    if (res.ok && res.data) {
-      setReviewsByProduct((prev) => ({
-        ...prev,
-        [productId]: {
-          loading: false,
-          error: null,
-          data: {
-            productId: res.data!.productId ?? productId,
-            fitStats: res.data!.fitStats ?? null,
-            sentimentSummary: res.data!.sentimentSummary,
-            reviews: Array.isArray(res.data!.reviews) ? res.data!.reviews : [],
-            total:
-              typeof res.data!.total === 'number'
-                ? res.data!.total
-                : Array.isArray(res.data!.reviews)
-                  ? res.data!.reviews.length
-                  : 0,
-          },
-        },
-      }));
-    } else {
-      setReviewsByProduct((prev) => ({
-        ...prev,
-        [productId]: {
-          loading: false,
-          error:
-            res.error?.message ||
-            'Chưa thể tải đánh giá & phân tích cảm xúc NLP của sản phẩm này.',
-          data: prev[productId]?.data ?? null,
-        },
-      }));
-    }
-  }, []);
-
-  const handleToggleProductReviews = (productId: string) => {
-    if (reviewsOpenProductId === productId) {
-      setReviewsOpenProductId(null);
-      return;
-    }
-    setReviewsOpenProductId(productId);
-    setReviewPage(1);
-    if (!reviewsByProduct[productId]?.data && !reviewsByProduct[productId]?.loading) {
-      void loadProductReviews(productId);
-    }
   };
 
   const handleCreateProduct = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!canWriteCatalog) return;
+    if (!canWriteCatalog || creatingProduct) return;
     setFeedback(null);
+    setNewStylingError(null);
 
     const selectedNewLine = newProductLineId
-      ? productLineById.get(newProductLineId) ?? null
+      ? (productLineById.get(newProductLineId) ?? null)
       : null;
+
+    const isTier3Cutout =
+      newStylingDraft.outfitSlot === OutfitSlot.ACCESSORY ||
+      newStylingDraft.outfitSlot === OutfitSlot.FOOTWEAR;
+    const rawPhysicalWidth = newStylingDraft.physicalWidthCm.trim();
+    const parsedPhysicalWidth =
+      rawPhysicalWidth && Number(rawPhysicalWidth) > 0
+        ? Number(rawPhysicalWidth)
+        : null;
+    const parsedPackQty = Math.round(Number(newPackQty));
+    const parsedVolumeMl =
+      newVolumeMl.trim() && Number(newVolumeMl) > 0
+        ? Math.round(Number(newVolumeMl))
+        : null;
+    const parsedWarrantyDays =
+      newWarrantyDays.trim() !== '' && Number.isFinite(Number(newWarrantyDays))
+        ? Math.max(0, Math.min(3650, Math.round(Number(newWarrantyDays))))
+        : newWarrantyPolicy === WarrantyPolicy.WARRANTY_365D
+          ? 365
+          : 0;
+
+    const baseNum = Math.max(0, Math.round(Number(newBasePrice) || 197_000));
+    const saleNum = Math.max(0, Math.round(Number(newSalePrice) || baseNum));
+    const costNum =
+      showCostPrice && newCostPrice.trim()
+        ? Math.max(0, Math.round(Number(newCostPrice)))
+        : undefined;
+    const sizesToCreate = sortByNaturalSizeOrder(
+      newSelectedSizes.length > 0
+        ? newSelectedSizes
+        : [SizeCode.S, SizeCode.M, SizeCode.L],
+      (code) => code,
+    );
+    const hasFlatTryon = Boolean(newTryonFlatAssetUrl.trim());
+    const effectiveTryonEnabled = Boolean(
+      newStylingDraft.isTryonEnabled && hasFlatTryon,
+    );
 
     const payload: Record<string, unknown> = {
       name: newName.trim(),
+      subtitle: newSubtitle.trim() || null,
+      description:
+        newDescription.trim() ||
+        'Thiết kế thời trang nam TryVibe chuẩn phom hiện đại.',
       categorySlug: newCategorySlug,
+      gender: Gender.MEN,
+      fitType: newFitType,
+      stretchLevel: newStretchLevel,
       fabricComposition: newFabric.trim(),
-      basePriceVnd: Number(newPrice),
-      salePriceVnd: Number(newPrice),
-      isTryonEnabled: true,
+      fabricWeight: newFabricWeight.trim() || '240gsm',
+      basePriceVnd: baseNum,
+      salePriceVnd: saleNum,
+      packQty:
+        Number.isFinite(parsedPackQty) && parsedPackQty >= 1
+          ? Math.min(24, parsedPackQty)
+          : 1,
+      volumeMl:
+        parsedVolumeMl !== null && Number.isFinite(parsedVolumeMl)
+          ? Math.min(5000, parsedVolumeMl)
+          : null,
+      warrantyPolicy: newWarrantyPolicy,
+      warrantyDays: parsedWarrantyDays,
+      exchangePolicy: newExchangePolicy,
+      sizeMeasurementsOverride: serializeSizeMeasurementsOverridePayload(
+        newSizeMeasurementsOverride,
+      ),
+      isTryonEnabled: effectiveTryonEnabled,
+      model3dUrl: newModel3dUrl,
+      outfitSlot: newStylingDraft.outfitSlot,
+      genderAffinity: newStylingDraft.genderAffinity,
+      fabricCloseupUrl: newStylingDraft.fabricCloseupUrl,
+      fabricCompositionVi:
+        newStylingDraft.fabricCompositionVi.trim() || newFabric.trim(),
+      accessoryCutoutUrl: isTier3Cutout
+        ? newStylingDraft.accessoryCutoutUrl
+        : null,
+      physicalWidthCm:
+        parsedPhysicalWidth !== null &&
+        Number.isFinite(parsedPhysicalWidth) &&
+        parsedPhysicalWidth <= 500
+          ? parsedPhysicalWidth
+          : null,
+      lookbookMainUrl: newLookbookMainUrl.trim() || null,
+      rackFrontUrl: newRackFrontUrl.trim() || null,
+      rackBackUrl: newRackBackUrl.trim() || null,
+      tryonFlatAssetUrl: newTryonFlatAssetUrl.trim() || null,
+      variants: [
+        {
+          colorName: newColorName.trim() || 'Đen Tuyền',
+          colorHex: newColorHex.trim() || '#111111',
+          lookbookMainUrl: newLookbookMainUrl.trim() || null,
+          rackFrontUrl: newRackFrontUrl.trim() || null,
+          rackBackUrl: newRackBackUrl.trim() || null,
+          tryonFlatPreviewUrl: newTryonFlatAssetUrl.trim() || null,
+          skus: sizesToCreate.map((sz) => ({
+            sizeCode: sz,
+            basePriceVnd: baseNum,
+            salePriceVnd: saleNum,
+            ...(costNum !== undefined ? { costPriceVnd: costNum } : {}),
+          })),
+        },
+      ],
     };
+
     if (selectedNewLine) {
       payload.productLineId = selectedNewLine.id;
       payload.brandId = selectedNewLine.brandId;
     }
-    if (showCostPrice && newCostPrice.trim()) {
-      payload.costPriceVnd = Number(newCostPrice);
+    if (newSizeChartId) {
+      payload.sizeChartId = newSizeChartId;
+    }
+    if (costNum !== undefined) {
+      payload.costPriceVnd = costNum;
     }
 
-    const res = await adminFetch<ProductSpuDto>('/api/v1/admin/products', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    setCreatingProduct(true);
+    const res = await adminFetch<CatalogProductWithStylingMeta>(
+      '/api/v1/admin/products',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
 
     if (res.ok) {
+      const createdId = res.data?.id;
+      let stylingSyncError: string | null = null;
+      let publishedOk = false;
+
+      if (createdId) {
+        const metaRes = await adminFetch<unknown>(
+          `/api/v1/admin/model-styling/products/${encodeURIComponent(createdId)}/styling-meta`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              outfitSlot: newStylingDraft.outfitSlot,
+              genderAffinity: newStylingDraft.genderAffinity,
+              isTryonEnabled: effectiveTryonEnabled,
+              fabricCloseupUrl: newStylingDraft.fabricCloseupUrl,
+              fabricCompositionVi:
+                newStylingDraft.fabricCompositionVi.trim() || newFabric.trim(),
+              accessoryCutoutUrl: isTier3Cutout
+                ? newStylingDraft.accessoryCutoutUrl
+                : null,
+              physicalWidthCm:
+                isTier3Cutout &&
+                parsedPhysicalWidth !== null &&
+                Number.isFinite(parsedPhysicalWidth) &&
+                parsedPhysicalWidth <= 200
+                  ? parsedPhysicalWidth
+                  : null,
+            }),
+          },
+        );
+        if (!metaRes.ok) {
+          stylingSyncError = formatStylingMetaErrorVi(
+            metaRes.status,
+            metaRes.error,
+          );
+        }
+
+        if (newShelfStatus === ProductStatus.PUBLISHED) {
+          const pubRes = await adminFetch<unknown>(
+            `/api/v1/admin/products/${encodeURIComponent(createdId)}/publish`,
+            { method: 'POST', body: JSON.stringify({}) },
+          );
+          publishedOk = pubRes.ok;
+        }
+      }
+      setCreatingProduct(false);
+
       setNewName('');
-      const msg = 'Đã tạo SPU sản phẩm mới và xóa cache Storefront.';
-      setFeedback(msg);
-      notify({ kind: 'success', title: 'TẠO SPU MỚI', message: msg });
+      setNewSubtitle('');
+      setNewLookbookMainUrl('');
+      setNewRackFrontUrl('');
+      setNewRackBackUrl('');
+      setNewTryonFlatAssetUrl('');
+      setNewModel3dUrl(null);
+      setNewSizeMeasurementsOverride(null);
+      setNewSlotOverridden(false);
+      setNewGenderOverridden(false);
+      setNewWidthOverridden(false);
+      setNewStylingDraft((prev) => ({
+        ...prev,
+        isTryonEnabled: false,
+        fabricCloseupUrl: null,
+        fabricCompositionVi: '',
+        accessoryCutoutUrl: null,
+        physicalWidthCm: '',
+      }));
+      setCreateDrawerOpen(false);
+
+      if (stylingSyncError) {
+        setNewStylingError(stylingSyncError);
+        const msg = `Đã tạo sản phẩm mới nhưng cấu hình phối đồ cần kiểm tra lại: ${stylingSyncError}`;
+        setFeedback(msg);
+        notify({
+          kind: 'error',
+          title: 'CẢNH BÁO CẤU HÌNH PHỐI ĐỒ',
+          message: msg,
+        });
+      } else {
+        const msg =
+          newShelfStatus === ProductStatus.PUBLISHED && publishedOk
+            ? 'Đã thêm & mở bán sản phẩm mới trên trang bán hàng · Đồng bộ tức thời (< 1s).'
+            : 'Đã lưu sản phẩm mới ở trạng thái Bản nháp ẩn — bấm Xuất bản để đưa lên kệ bán hàng.';
+        setFeedback(msg);
+        notify({
+          kind: 'success',
+          title:
+            newShelfStatus === ProductStatus.PUBLISHED && publishedOk
+              ? 'ĐÃ MỞ BÁN SẢN PHẨM'
+              : 'ĐÃ LƯU BẢN NHÁP SẢN PHẨM',
+          message: msg,
+        });
+      }
       await loadAll();
       onRefreshOverview?.();
     } else {
-      const msg = res.error?.message || 'Tạo sản phẩm thất bại.';
+      setCreatingProduct(false);
+      const msg = formatStylingMetaErrorVi(res.status, res.error);
+      setNewStylingError(msg);
       setFeedback(msg);
-      notify({ kind: 'error', title: 'LỖI TẠO SPU', message: msg });
+      notify({ kind: 'error', title: 'KHÔNG THỂ TẠO SẢN PHẨM', message: msg });
     }
   };
 
-  const openEditProductModal = (product: ProductSpuDto) => {
+  const openStylingMetaDrawer = (product: CatalogProductWithStylingMeta) => {
+    const suggestion = suggestProductStylingMeta({
+      categoryId: product.categoryId,
+      categorySlug: product.categorySlug,
+      categoryName: product.categoryName,
+      productName: product.name,
+      existingGender: product.gender,
+    });
+    const resolvedSlot = product.outfitSlot ?? suggestion.outfitSlot;
+    const resolvedGender = product.genderAffinity ?? suggestion.genderAffinity;
+    const resolvedWidth =
+      typeof product.physicalWidthCm === 'number' &&
+      Number.isFinite(product.physicalWidthCm) &&
+      product.physicalWidthCm > 0
+        ? String(product.physicalWidthCm)
+        : resolvedSlot === OutfitSlot.ACCESSORY &&
+            suggestion.suggestedPhysicalWidthCm
+          ? String(suggestion.suggestedPhysicalWidthCm)
+          : '';
+
+    setStylingDrawerError(null);
+    setStylingDrawer({
+      productId: product.id,
+      productName: product.name,
+      categorySlug: product.categorySlug,
+      categoryName: product.categoryName,
+      gender: product.gender === Gender.UNISEX ? Gender.UNISEX : Gender.MEN,
+      outfitSlot: resolvedSlot,
+      genderAffinity: resolvedGender,
+      fabricCloseupUrl: product.fabricCloseupUrl ?? null,
+      fabricCompositionVi:
+        product.fabricCompositionVi ?? product.fabricComposition ?? '',
+      accessoryCutoutUrl: product.accessoryCutoutUrl ?? null,
+      physicalWidthCm: resolvedWidth,
+      isTryonEnabled: Boolean(product.isTryonEnabled),
+    });
+  };
+
+  const handleSaveStylingDrawer = async (
+    event: FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    if (!stylingDrawer || !canWriteCatalog) return;
+    setStylingDrawerError(null);
+
+    const isAccessory =
+      stylingDrawer.outfitSlot === OutfitSlot.ACCESSORY ||
+      stylingDrawer.outfitSlot === OutfitSlot.FOOTWEAR;
+    const rawWidth = stylingDrawer.physicalWidthCm.trim();
+    const parsedWidth = rawWidth ? Number(rawWidth) : null;
+    if (
+      isAccessory &&
+      parsedWidth !== null &&
+      (!Number.isFinite(parsedWidth) || parsedWidth <= 0 || parsedWidth > 200)
+    ) {
+      setStylingDrawerError(
+        'Chiều rộng thực tế (cm) của phụ kiện phải lớn hơn 0 và không vượt quá 200 cm.',
+      );
+      return;
+    }
+
+    setSavingStylingDrawer(true);
+    const res = await adminFetch<unknown>(
+      `/api/v1/admin/model-styling/products/${encodeURIComponent(stylingDrawer.productId)}/styling-meta`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          outfitSlot: stylingDrawer.outfitSlot,
+          genderAffinity: stylingDrawer.genderAffinity,
+          isTryonEnabled: stylingDrawer.isTryonEnabled,
+          fabricCloseupUrl: stylingDrawer.fabricCloseupUrl,
+          fabricCompositionVi: stylingDrawer.fabricCompositionVi.trim() || null,
+          accessoryCutoutUrl: isAccessory
+            ? stylingDrawer.accessoryCutoutUrl
+            : null,
+          physicalWidthCm: isAccessory ? parsedWidth : null,
+        }),
+      },
+    );
+    setSavingStylingDrawer(false);
+
+    if (res.ok) {
+      const msg = `Đã lưu cấu hình Phối đồ & Soi vải cho "${stylingDrawer.productName}" · Đồng bộ tức thời (< 1s) sang trang bán hàng.`;
+      setStylingDrawer(null);
+      setFeedback(msg);
+      notify({
+        kind: 'success',
+        title: 'ĐÃ ĐỒNG BỘ PHỐI ĐỒ',
+        message: msg,
+      });
+      await loadAll();
+      onRefreshOverview?.();
+    } else {
+      const errMsg = formatStylingMetaErrorVi(res.status, res.error);
+      setStylingDrawerError(errMsg);
+      notify({
+        kind: 'error',
+        title: 'CẬP NHẬT PHỐI ĐỒ THẤT BẠI',
+        message: errMsg,
+      });
+    }
+  };
+
+  const handleUploadGlbModel = useCallback(
+    async (file: File, target: 'create' | 'edit') => {
+      if (!canWriteCatalog) return;
+      const lower = file.name.toLowerCase();
+      if (!lower.endsWith('.glb') && file.type !== 'model/gltf-binary') {
+        notify({
+          kind: 'error',
+          title: 'ĐỊNH DẠNG 3D KHÔNG HỢP LỆ',
+          message: 'Chỉ hỗ trợ tệp mô hình 3D nhị phân glTF 2.0 (.glb).',
+        });
+        return;
+      }
+      if (file.size > GARMENT_MODEL_3D_MAX_SIZE_BYTES) {
+        notify({
+          kind: 'error',
+          title: 'TỆP .GLB QUÁ 15 MB',
+          message: `Dung lượng mô hình 3D (${(file.size / (1024 * 1024)).toFixed(2)} MB) vượt quá giới hạn 15 MB.`,
+        });
+        return;
+      }
+      setUploadingGlbTarget(target);
+      try {
+        const formData = new FormData();
+        formData.append('file', file, file.name);
+        formData.append('assetType', MediaAssetType.GARMENT_MODEL_3D_GLB);
+        formData.append('fileName', file.name);
+        formData.append('mimeType', 'model/gltf-binary');
+        const res = await adminFetch<
+          MediaAssetDto & { url?: string; originalUrl?: string }
+        >('/api/v1/admin/media/upload', {
+          method: 'POST',
+          body: formData,
+          timeoutMs: 60_000,
+        });
+        const m3dVariant =
+          res.data?.variants?.model3d ?? res.data?.variants?.preview_url;
+        const resolvedUrl =
+          res.data?.publicUrl ||
+          res.data?.originalUrl ||
+          res.data?.url ||
+          (typeof m3dVariant === 'string'
+            ? m3dVariant
+            : m3dVariant && typeof m3dVariant === 'object' && 'url' in m3dVariant
+              ? m3dVariant.url
+              : null);
+        if (res.ok && resolvedUrl) {
+          if (target === 'create') {
+            setNewModel3dUrl(resolvedUrl);
+          } else {
+            setEditingProduct((prev) =>
+              prev ? { ...prev, model3dUrl: resolvedUrl } : prev,
+            );
+          }
+          notify({
+            kind: 'success',
+            title: 'TẢI MÔ HÌNH 3D .GLB THÀNH CÔNG',
+            message: `Đã kiểm định & lưu mô hình 3D (${file.name}) vào kho lưu trữ cho Gương 3D 60 FPS.`,
+          });
+        } else {
+          notify({
+            kind: 'error',
+            title: 'LỖI TẢI MÔ HÌNH 3D .GLB',
+            message:
+              res.error?.message ||
+              'Tệp .glb không vượt qua kiểm định định dạng glTF 2.0 nhị phân.',
+          });
+        }
+      } catch (err) {
+        notify({
+          kind: 'error',
+          title: 'LỖI TẢI MÔ HÌNH 3D .GLB',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Lỗi kết nối hệ thống tải tệp 3D.',
+        });
+      } finally {
+        setUploadingGlbTarget(null);
+      }
+    },
+    [canWriteCatalog, notify],
+  );
+
+  const openEditProductModal = (product: CatalogProductWithStylingMeta) => {
     const matchedLine = product.productLineId
-      ? productLineById.get(product.productLineId) ?? null
+      ? (productLineById.get(product.productLineId) ?? null)
       : null;
+    const defaultPolicy = resolveYaMeItemPolicy(
+      `${product.categorySlug} ${product.name}`,
+      5,
+    );
+    const rawProd = product as unknown as Record<string, unknown>;
+    const firstVar = (product.variants?.[0] ?? null) as unknown as Record<
+      string,
+      unknown
+    > | null;
+    const allSkus = (product.variants ?? []).flatMap((v) => v.skus ?? []);
+    const baseMsrp = allSkus.reduce(
+      (m, s) => Math.max(m, s.basePriceVnd ?? 0),
+      product.minPriceVnd ?? 197_000,
+    );
+    const firstCost = allSkus.find(
+      (s) => typeof s.costPriceVnd === 'number' && s.costPriceVnd > 0,
+    )?.costPriceVnd;
+    const normalizedFit = normalizeYaMeFitType(
+      product.fitType ?? FitType.F3_REGULAR,
+    );
+    const resolvedSizeChartId =
+      typeof rawProd.sizeChartId === 'string' ? rawProd.sizeChartId : '';
+    const resolvedWarrantyPolicy =
+      product.warrantyPolicy ?? defaultPolicy.warrantyPolicy;
+    const resolvedWarrantyDays =
+      typeof product.warrantyDays === 'number' &&
+      Number.isFinite(product.warrantyDays)
+        ? String(product.warrantyDays)
+        : resolvedWarrantyPolicy === WarrantyPolicy.WARRANTY_365D
+          ? '365'
+          : '0';
+    const existingOverrideRows =
+      Array.isArray(product.sizeMeasurementsOverride) &&
+      product.sizeMeasurementsOverride.length > 0
+        ? sortByNaturalSizeOrder(
+            product.sizeMeasurementsOverride,
+            (r) => r.sizeCode,
+          )
+        : product.sizeChart?.isProductOverride &&
+            Array.isArray(product.sizeChart.rows) &&
+            product.sizeChart.rows.length > 0
+          ? sortByNaturalSizeOrder(product.sizeChart.rows, (r) => r.sizeCode)
+          : null;
+    const activeSizeCodes = sortByNaturalSizeOrder(
+      Array.from(
+        new Set(
+          allSkus
+            .map((sku) => String(sku.sizeCode ?? '').trim())
+            .filter(Boolean),
+        ),
+      ),
+      (code) => code,
+    );
+
     setEditingProduct({
       id: product.id,
       name: product.name,
@@ -654,17 +1279,67 @@ export function CatalogMatrixTab({
       categorySlug: product.categorySlug,
       brandId: product.brandId ?? matchedLine?.brandId ?? '',
       productLineId: product.productLineId ?? '',
+      sizeChartId: resolvedSizeChartId,
+      basePriceVnd: String(baseMsrp || 197_000),
+      salePriceVnd: String(product.minPriceVnd || baseMsrp || 187_000),
+      costPriceVnd: typeof firstCost === 'number' ? String(firstCost) : '',
+      lookbookMainUrl:
+        (typeof rawProd.lookbookMainUrl === 'string' &&
+          rawProd.lookbookMainUrl) ||
+        (typeof firstVar?.lookbookMainUrl === 'string' &&
+          firstVar.lookbookMainUrl) ||
+        (typeof rawProd.thumbnailUrl === 'string' ? rawProd.thumbnailUrl : ''),
+      rackFrontUrl:
+        (typeof rawProd.rackFrontUrl === 'string' && rawProd.rackFrontUrl) ||
+        (typeof firstVar?.rackFrontUrl === 'string'
+          ? firstVar.rackFrontUrl
+          : ''),
+      rackBackUrl:
+        (typeof rawProd.rackBackUrl === 'string' && rawProd.rackBackUrl) ||
+        (typeof firstVar?.rackBackUrl === 'string'
+          ? firstVar.rackBackUrl
+          : ''),
+      tryonFlatAssetUrl:
+        (typeof rawProd.tryonFlatAssetUrl === 'string' &&
+          rawProd.tryonFlatAssetUrl) ||
+        (typeof firstVar?.tryonFlatPreviewUrl === 'string'
+          ? firstVar.tryonFlatPreviewUrl
+          : ''),
       description: product.description ?? '',
       fabricComposition: product.fabricComposition ?? '',
-      fabricWeight: String(product.fabricWeight ?? ''),
-      fitType: product.fitType ?? FitType.REGULAR,
-      stretchLevel: product.stretchLevel ?? StretchLevel.NONE,
-      gender: product.gender ?? Gender.WOMEN,
+      fabricWeight: String(product.fabricWeight ?? '240gsm'),
+      fitCode: product.fitCode ?? null,
+      fitType: normalizedFit,
+      stretchLevel: product.stretchLevel ?? StretchLevel.LIGHT,
+      gender: product.gender === Gender.UNISEX ? Gender.UNISEX : Gender.MEN,
+      packQty: product.packQty ? String(product.packQty) : '1',
+      volumeMl:
+        typeof product.volumeMl === 'number' && product.volumeMl > 0
+          ? String(product.volumeMl)
+          : '',
+      physicalWidthCm:
+        typeof product.physicalWidthCm === 'number' &&
+        Number.isFinite(product.physicalWidthCm) &&
+        product.physicalWidthCm > 0
+          ? String(product.physicalWidthCm)
+          : '',
+      warrantyDays: resolvedWarrantyDays,
+      warrantyPolicy: resolvedWarrantyPolicy,
+      exchangePolicy: product.exchangePolicy ?? defaultPolicy.exchangePolicy,
       isTryonEnabled: Boolean(product.isTryonEnabled),
       tryonGarmentCategory:
         product.tryonGarmentCategory ?? TryOnGarmentCategory.UPPER,
+      model3dUrl: product.model3dUrl ?? null,
       fitCalibrationNote: product.fitCalibrationNote ?? '',
       status: product.status ?? ProductStatus.PUBLISHED,
+      activeSizeCodes,
+      initialSizeChartId: resolvedSizeChartId,
+      initialFitType: normalizedFit,
+      initialCategorySlug: product.categorySlug,
+      productSizeChartRows: Array.isArray(product.sizeChart?.rows)
+        ? sortByNaturalSizeOrder(product.sizeChart.rows, (r) => r.sizeCode)
+        : [],
+      sizeMeasurementsOverride: existingOverrideRows,
     });
   };
 
@@ -673,67 +1348,138 @@ export function CatalogMatrixTab({
     if (!editingProduct || !canWriteCatalog) return;
 
     const matchedLine = editingProduct.productLineId
-      ? productLineById.get(editingProduct.productLineId) ?? null
+      ? (productLineById.get(editingProduct.productLineId) ?? null)
       : null;
+    const parsedBase = Number(editingProduct.basePriceVnd);
+    const parsedSale = Number(editingProduct.salePriceVnd);
+    const parsedPackQty = Math.round(Number(editingProduct.packQty));
+    const parsedVolumeMl =
+      editingProduct.volumeMl.trim() && Number(editingProduct.volumeMl) > 0
+        ? Math.round(Number(editingProduct.volumeMl))
+        : null;
+    const parsedPhysicalWidth =
+      editingProduct.physicalWidthCm.trim() &&
+      Number(editingProduct.physicalWidthCm) > 0
+        ? Number(editingProduct.physicalWidthCm)
+        : null;
+    const parsedWarrantyDays =
+      editingProduct.warrantyDays.trim() !== '' &&
+      Number.isFinite(Number(editingProduct.warrantyDays))
+        ? Math.max(
+            0,
+            Math.min(3650, Math.round(Number(editingProduct.warrantyDays))),
+          )
+        : editingProduct.warrantyPolicy === WarrantyPolicy.WARRANTY_365D
+          ? 365
+          : 0;
+
+    const patchBody: Record<string, unknown> = {
+      name: editingProduct.name.trim(),
+      subtitle: editingProduct.subtitle.trim() || null,
+      categorySlug: editingProduct.categorySlug,
+      brandId: editingProduct.brandId || matchedLine?.brandId || null,
+      productLineId: editingProduct.productLineId || null,
+      sizeChartId: editingProduct.sizeChartId || null,
+      lookbookMainUrl: editingProduct.lookbookMainUrl.trim() || null,
+      rackFrontUrl: editingProduct.rackFrontUrl.trim() || null,
+      rackBackUrl: editingProduct.rackBackUrl.trim() || null,
+      tryonFlatAssetUrl: editingProduct.tryonFlatAssetUrl.trim() || null,
+      description: editingProduct.description.trim(),
+      fabricComposition: editingProduct.fabricComposition.trim(),
+      fabricWeight: editingProduct.fabricWeight.trim() || '240gsm',
+      fitType: editingProduct.fitType,
+      stretchLevel: editingProduct.stretchLevel,
+      gender: editingProduct.gender,
+      packQty:
+        Number.isFinite(parsedPackQty) && parsedPackQty >= 1
+          ? Math.min(24, parsedPackQty)
+          : 1,
+      volumeMl:
+        parsedVolumeMl !== null && Number.isFinite(parsedVolumeMl)
+          ? Math.min(5000, parsedVolumeMl)
+          : null,
+      physicalWidthCm:
+        parsedPhysicalWidth !== null &&
+        Number.isFinite(parsedPhysicalWidth) &&
+        parsedPhysicalWidth <= 500
+          ? parsedPhysicalWidth
+          : null,
+      warrantyPolicy: editingProduct.warrantyPolicy,
+      warrantyDays: parsedWarrantyDays,
+      exchangePolicy: editingProduct.exchangePolicy,
+      sizeMeasurementsOverride: serializeSizeMeasurementsOverridePayload(
+        editingProduct.sizeMeasurementsOverride,
+      ),
+      isTryonEnabled: editingProduct.isTryonEnabled,
+      tryonGarmentCategory: editingProduct.tryonGarmentCategory,
+      model3dUrl: editingProduct.model3dUrl?.trim() || null,
+      fitCalibrationNote: editingProduct.fitCalibrationNote.trim() || null,
+      status: editingProduct.status,
+    };
+
+    if (Number.isFinite(parsedBase) && parsedBase >= 0) {
+      patchBody.basePriceVnd = Math.round(parsedBase);
+    }
+    if (Number.isFinite(parsedSale) && parsedSale >= 0) {
+      patchBody.salePriceVnd = Math.round(parsedSale);
+    }
+    if (showCostPrice && editingProduct.costPriceVnd.trim()) {
+      const parsedCost = Number(editingProduct.costPriceVnd);
+      if (Number.isFinite(parsedCost) && parsedCost >= 0) {
+        patchBody.costPriceVnd = Math.round(parsedCost);
+      }
+    }
 
     setSavingProductEdit(true);
-    const res = await adminFetch<ProductSpuDto>(
+    const res = await adminFetch<CatalogProductWithStylingMeta>(
       `/api/v1/admin/products/${encodeURIComponent(editingProduct.id)}`,
       {
         method: 'PATCH',
-        body: JSON.stringify({
-          name: editingProduct.name.trim(),
-          subtitle: editingProduct.subtitle.trim() || null,
-          categorySlug: editingProduct.categorySlug,
-          brandId: editingProduct.brandId || matchedLine?.brandId || null,
-          productLineId: editingProduct.productLineId || null,
-          description: editingProduct.description.trim(),
-          fabricComposition: editingProduct.fabricComposition.trim(),
-          fabricWeight: editingProduct.fabricWeight.trim() || '190gsm',
-          fitType: editingProduct.fitType,
-          stretchLevel: editingProduct.stretchLevel,
-          gender: editingProduct.gender,
-          isTryonEnabled: editingProduct.isTryonEnabled,
-          tryonGarmentCategory: editingProduct.tryonGarmentCategory,
-          fitCalibrationNote: editingProduct.fitCalibrationNote.trim() || null,
-          status: editingProduct.status,
-        }),
+        body: JSON.stringify(patchBody),
       },
     );
     setSavingProductEdit(false);
 
     if (res.ok) {
-      const msg = `Đã cập nhật SPU "${editingProduct.name}" và làm mới cache Storefront.`;
+      const msg = `Đã cập nhật sản phẩm "${editingProduct.name}" · Đồng bộ tức thời (< 1s) lên kệ bán hàng.`;
       setEditingProduct(null);
       setFeedback(msg);
-      notify({ kind: 'success', title: 'CẬP NHẬT SPU', message: msg });
+      notify({
+        kind: 'success',
+        title: 'ĐÃ CẬP NHẬT SẢN PHẨM',
+        message: msg,
+      });
       await loadAll();
       onRefreshOverview?.();
     } else {
       notify({
         kind: 'error',
-        title: 'CẬP NHẬT SPU THẤT BẠI',
-        message: res.error?.message || 'Không thể cập nhật thông tin SPU.',
+        title: 'CẬP NHẬT SẢN PHẨM THẤT BẠI',
+        message: res.error?.message || 'Không thể cập nhật thông tin sản phẩm.',
       });
     }
   };
 
-  const openAddVariantModal = (product: ProductSpuDto) => {
+  const openAddVariantModal = (product: CatalogProductWithStylingMeta) => {
     const slugPrefix = product.slug
       .replace(/[^a-z0-9]/gi, '')
       .toUpperCase()
       .slice(0, 6);
+    const firstVar = product.variants?.[0];
     setVariantForm({
       productId: product.id,
       productName: product.name,
-      colorName: 'Kem Ngà',
-      colorHex: '#F4EBDA',
+      colorName: 'Trắng Kem',
+      colorHex: '#F4F4F5',
       sizeCode: SizeCode.M,
-      skuCode: `TX-${slugPrefix}-KEM-M`,
-      priceVnd: String(product.minPriceVnd || 2250000),
+      skuCode: `TV-${slugPrefix}-KEM-M`,
+      priceVnd: String(product.minPriceVnd || 197_000),
       costPriceVnd: '',
       barcode: '',
       weightGrams: '350',
+      lookbookMainUrl: firstVar?.lookbookMainUrl ?? '',
+      rackFrontUrl: firstVar?.rackFrontUrl ?? '',
+      rackBackUrl: firstVar?.rackBackUrl ?? '',
       isActive: true,
     });
   };
@@ -749,12 +1495,18 @@ export function CatalogMatrixTab({
       size: variantForm.sizeCode,
       sizeCode: variantForm.sizeCode,
       colorName: variantForm.colorName.trim(),
-      colorHex: variantForm.colorHex.trim() || '#1C1410',
+      colorHex: variantForm.colorHex.trim() || '#111111',
       priceVnd: priceNum,
       basePriceVnd: priceNum,
       salePriceVnd: priceNum,
       barcode: variantForm.barcode.trim() || null,
-      weightGrams: Math.max(0, Math.round(Number(variantForm.weightGrams || 350))),
+      weightGrams: Math.max(
+        0,
+        Math.round(Number(variantForm.weightGrams || 350)),
+      ),
+      lookbookMainUrl: variantForm.lookbookMainUrl.trim() || null,
+      rackFrontUrl: variantForm.rackFrontUrl.trim() || null,
+      rackBackUrl: variantForm.rackBackUrl.trim() || null,
       isActive: variantForm.isActive,
       isReturnable: true,
     };
@@ -777,23 +1529,68 @@ export function CatalogMatrixTab({
     setSavingVariant(false);
 
     if (res.ok) {
-      const msg = `Đã thêm Variant / SKU ${String(payload.skuCode)} vào ${variantForm.productName}.`;
+      const msg = `Đã thêm màu "${variantForm.colorName}" (cỡ ${variantForm.sizeCode} · ${String(payload.skuCode)}) vào "${variantForm.productName}".`;
       setExpandedProductId(variantForm.productId);
       setVariantForm(null);
       setFeedback(msg);
-      notify({ kind: 'success', title: 'THÊM VARIANT / SKU', message: msg });
+      notify({
+        kind: 'success',
+        title: 'ĐÃ THÊM MÀU & KÍCH CỠ MỚI',
+        message: msg,
+      });
       await loadAll();
       onRefreshOverview?.();
     } else {
       notify({
         kind: 'error',
-        title: 'THÊM VARIANT THẤT BẠI',
-        message: res.error?.message || 'Không thể thêm biến thể / SKU mới.',
+        title: 'THÊM MÀU / SIZE THẤT BẠI',
+        message: res.error?.message || 'Không thể thêm biến thể màu/cỡ mới.',
       });
     }
   };
 
-  const handleArchiveProduct = async (product: ProductSpuDto) => {
+  const handlePublishProduct = async (
+    product: CatalogProductWithStylingMeta,
+  ) => {
+    if (!canWriteCatalog) return;
+    setPublishingId(product.id);
+    let res = await adminFetch<unknown>(
+      `/api/v1/admin/products/${encodeURIComponent(product.id)}/publish`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    if (!res.ok && (res.status === 404 || res.status === 405)) {
+      res = await adminFetch<unknown>(
+        `/api/v1/admin/products/${encodeURIComponent(product.id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status: ProductStatus.PUBLISHED }),
+        },
+      );
+    }
+    setPublishingId(null);
+
+    if (res.ok) {
+      const msg = `Đã mở bán sản phẩm "${product.name}" · Đồng bộ tức thời (< 1s) lên kệ bán hàng.`;
+      setFeedback(msg);
+      notify({
+        kind: 'success',
+        title: 'ĐÃ MỞ BÁN SẢN PHẨM',
+        message: msg,
+      });
+      await loadAll();
+      onRefreshOverview?.();
+    } else {
+      notify({
+        kind: 'error',
+        title: 'XUẤT BẢN THẤT BẠI',
+        message: res.error?.message || 'Không thể xuất bản sản phẩm lên kệ.',
+      });
+    }
+  };
+
+  const handleArchiveProduct = async (
+    product: CatalogProductWithStylingMeta,
+  ) => {
     if (!canWriteCatalog) return;
     setArchivingId(product.id);
     const res = await adminFetch<unknown>(
@@ -804,9 +1601,9 @@ export function CatalogMatrixTab({
     setConfirmArchiveId(null);
 
     if (res.ok) {
-      const msg = `Đã lưu trữ SPU "${product.name}" (ARCHIVED) và cập nhật Storefront.`;
+      const msg = `Đã chuyển sản phẩm "${product.name}" vào kho lưu trữ và gỡ khỏi kệ bán hàng.`;
       setFeedback(msg);
-      notify({ kind: 'success', title: 'LƯU TRỮ SPU', message: msg });
+      notify({ kind: 'success', title: 'ĐÃ LƯU TRỮ SẢN PHẨM', message: msg });
       await loadAll();
       onRefreshOverview?.();
     } else {
@@ -840,9 +1637,13 @@ export function CatalogMatrixTab({
     );
 
     if (res.ok) {
-      const msg = `Đã cập nhật SKU ${sku.skuCode} (${FORMAT_VND(salePriceVnd)}) · Đã ghi audit_logs và xóa cache Redis Storefront.`;
+      const msg = `Đã cập nhật giá SKU ${sku.skuCode} (${FORMAT_VND(salePriceVnd)}) · Đồng bộ tức thời (< 1s) lên kệ bán hàng.`;
       setFeedback(msg);
-      notify({ kind: 'success', title: 'CẬP NHẬT SKU', message: msg });
+      notify({
+        kind: 'success',
+        title: 'ĐÃ CẬP NHẬT GIÁ SKU',
+        message: msg,
+      });
       await loadAll();
     } else {
       const msg = res.error?.message || 'Cập nhật SKU thất bại.';
@@ -851,152 +1652,209 @@ export function CatalogMatrixTab({
     }
   };
 
-  const handleReviewSubmission = async (
-    id: string,
-    decision: 'APPROVED' | 'REJECTED',
-  ) => {
-    if (!canWriteCatalog) return;
-    const note = (submissionComments[id] ?? '').trim();
-    if (!note) {
-      const msg =
-        decision === 'REJECTED'
-          ? 'Vui lòng nhập nhận xét lý do từ chối gửi cho Đối tác B2B trước khi xác nhận.'
-          : 'Vui lòng nhập nhận xét kiểm duyệt mẫu gửi cho Đối tác B2B trước khi phê duyệt.';
-      setFeedback(msg);
-      notify({ kind: 'error', title: 'THIẾU GHI CHÚ DUYỆT MẪU', message: msg });
-      return;
-    }
-
-    setReviewingSubmissionId(id);
-    setFeedback(null);
-    const res = await adminFetch<SupplierProductSubmissionDto>(
-      `/api/v1/admin/submissions/${encodeURIComponent(id)}/review`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          decision,
-          reviewComment: note,
-          reviewNote: note,
-        }),
-      },
-    );
-    setReviewingSubmissionId(null);
-
-    if (res.ok) {
-      const msg = `Đã cập nhật trạng thái đề xuất mẫu đối tác → ${decision} (Nhận xét: "${note}").`;
-      setFeedback(msg);
-      notify({ kind: 'success', title: 'DUYỆT MẪU B2B', message: msg });
-      setSubmissionComments((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-      await loadAll();
-      onRefreshOverview?.();
-    } else {
-      const msg = res.error?.message || 'Không thể duyệt đề xuất mẫu.';
-      setFeedback(msg);
-      notify({ kind: 'error', title: 'LỖI DUYỆT MẪU', message: msg });
-    }
-  };
-
   // Theme tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-white text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[#8A672C]';
+  const cardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls =
+    'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls =
+    'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+
+  const costVisibilityBadge = (
+    <span
+      title={
+        showCostPrice
+          ? `${getRoleDescriptionVi(Role.SUPER_ADMIN)} / ${getRoleDescriptionVi(Role.WAREHOUSE_MANAGER)}`
+          : `${getRoleDescriptionVi(Role.CATALOG_AI_OPERATOR)} / ${getRoleDescriptionVi(Role.ORDER_STAFF)}`
+      }
+      className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+        showCostPrice
+          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+          : 'bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+      }`}
+    >
+      {showCostPrice
+        ? `Hiển thị giá vốn (${formatRoleLabelVi(Role.SUPER_ADMIN)} / ${formatRoleLabelVi(Role.WAREHOUSE_MANAGER)})`
+        : `Ẩn giá vốn (${formatRoleLabelVi(Role.CATALOG_AI_OPERATOR)} / ${formatRoleLabelVi(Role.ORDER_STAFF)})`}
+    </span>
+  );
 
   return (
-    <div data-testid="catalog-matrix-tab" className="space-y-6">
-      {/* Sub-tab Switcher: Products Matrix vs Brands & Product Lines */}
-      <div
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3.5 ${cardCls}`}
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="catalog-subtab-products"
-            onClick={() => setCatalogSubTab('PRODUCTS')}
-            className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
-              catalogSubTab === 'PRODUCTS'
-                ? darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-                : darkMode
-                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-            }`}
-          >
-            1. Danh mục Sản phẩm SPU / SKU ({pagination.total})
-          </button>
-          <button
-            type="button"
-            data-testid="catalog-subtab-brand-lines"
-            onClick={() => setCatalogSubTab('BRAND_LINES')}
-            className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
-              catalogSubTab === 'BRAND_LINES'
-                ? darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-                : darkMode
-                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-            }`}
-          >
-            2. Thương hiệu &amp; Dòng sản phẩm ({brands.length} TH ·{' '}
-            {productLines.length} dòng)
-          </button>
-        </div>
-
-        <span
-          title={
-            showCostPrice
-              ? `${getRoleDescriptionVi(Role.SUPER_ADMIN)} / ${getRoleDescriptionVi(Role.WAREHOUSE_MANAGER)}`
-              : `${getRoleDescriptionVi(Role.CATALOG_AI_OPERATOR)} / ${getRoleDescriptionVi(Role.ORDER_STAFF)}`
-          }
-          className={`rounded-full px-3 py-1 text-[11px] font-medium ${
-            showCostPrice
-              ? 'bg-[#2E6B47]/15 text-[#2E6B47] dark:text-emerald-300'
-              : 'bg-[#8A672C]/15 text-[#8A672C] dark:text-[#EBCF8F]'
-          }`}
+    <div data-testid="catalog-matrix-tab" className="space-y-4">
+      {/* Legacy 4-pill switcher ONLY when focusedPage is not passed */}
+      {!focusedPage ? (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3 ${cardCls}`}
         >
-          {showCostPrice
-            ? `Hiển thị giá vốn (${formatRoleLabelVi(Role.SUPER_ADMIN)} / ${formatRoleLabelVi(Role.WAREHOUSE_MANAGER)})`
-            : `Ẩn giá vốn (${formatRoleLabelVi(Role.CATALOG_AI_OPERATOR)} / ${formatRoleLabelVi(Role.ORDER_STAFF)})`}
-        </span>
-      </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="catalog-subtab-products"
+              onClick={() => setCatalogSubTab('PRODUCTS')}
+              className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+                catalogSubTab === 'PRODUCTS'
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+              }`}
+            >
+              1. Danh sách Sản phẩm &amp; Giá bán ({pagination.total})
+            </button>
+            <button
+              type="button"
+              data-testid="catalog-subtab-brand-lines"
+              onClick={() => setCatalogSubTab('BRAND_LINES')}
+              className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+                catalogSubTab === 'BRAND_LINES'
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+              }`}
+            >
+              2. Thương hiệu &amp; Dòng thiết kế ({brands.length} ·{' '}
+              {productLines.length})
+            </button>
+            <button
+              type="button"
+              data-testid="catalog-subtab-channel-listings"
+              onClick={() => setCatalogSubTab('CHANNEL_LISTINGS')}
+              className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+                catalogSubTab === 'CHANNEL_LISTINGS'
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+              }`}
+            >
+              3. Liên kết Đa kênh &amp; Shortlink
+            </button>
+            {canSeeCategoriesSubTab ? (
+              <button
+                type="button"
+                data-testid="catalog-subtab-categories-size-charts"
+                onClick={() => setCatalogSubTab('CATEGORIES')}
+                className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+                  catalogSubTab === 'CATEGORIES'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                4. Cây Danh mục &amp; Bảng Size ({categories.length})
+              </button>
+            ) : null}
+          </div>
+          {costVisibilityBadge}
+        </div>
+      ) : null}
+
+      {/* Focused Page 5.2: TAXONOMY (Flat 4-Pill Bar — Strictly 1 Table On Screen) */}
+      {focusedPage === 'TAXONOMY' ? (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3 ${cardCls}`}
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-lg font-semibold tracking-tight">
+              Danh mục, Thương hiệu &amp; Bảng Size
+            </h2>
+            <div
+              role="tablist"
+              aria-label="Phân loại danh mục sản phẩm"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {canSeeCategoriesSubTab ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveTaxonomySection === 'CATEGORIES'}
+                  data-testid="catalog-subtab-categories-size-charts"
+                  onClick={() => setTaxonomySection('CATEGORIES')}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                    effectiveTaxonomySection === 'CATEGORIES'
+                      ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                      : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                  }`}
+                >
+                  1. Cây danh mục sản phẩm ({categories.length})
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTaxonomySection === 'BRANDS'}
+                data-testid="catalog-subtab-brand-lines"
+                onClick={() => setTaxonomySection('BRANDS')}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  effectiveTaxonomySection === 'BRANDS'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                2. Thương hiệu ({brands.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTaxonomySection === 'DESIGN_LINES'}
+                data-testid="catalog-subtab-design-lines"
+                onClick={() => setTaxonomySection('DESIGN_LINES')}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  effectiveTaxonomySection === 'DESIGN_LINES'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                3. Dòng thiết kế ({productLines.length})
+              </button>
+              {canSeeCategoriesSubTab ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveTaxonomySection === 'SIZE_CHARTS'}
+                  data-testid="catalog-subtab-size-charts"
+                  onClick={() => setTaxonomySection('SIZE_CHARTS')}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                    effectiveTaxonomySection === 'SIZE_CHARTS'
+                      ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                      : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                  }`}
+                >
+                  4. Bảng thông số Size ({sizeCharts.length})
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {feedback ? (
         <div
           role="status"
-          className={`rounded-2xl border px-5 py-3 text-xs ${
-            darkMode
-              ? 'border-[#EBCF8F]/40 bg-[#2A1F14] text-[#FBF7EF]'
-              : 'border-[#B08A4A]/40 bg-[#F4EBDA] text-[#1C1410]'
-          }`}
+          className="rounded-2xl border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-5 py-3 text-xs text-[var(--adm-text)]"
         >
           {feedback}
         </div>
       ) : null}
 
-      {catalogSubTab === 'BRAND_LINES' ? (
+      {activeViewMode === 'BRAND_LINES' ? (
         <BrandProductLineManagerPanel
           brands={brands}
           productLines={productLines}
           loading={brandsLinesLoading}
           canWrite={canWriteCatalog}
           darkMode={darkMode}
+          fixedSection={
+            focusedPage === 'TAXONOMY'
+              ? effectiveTaxonomySection === 'DESIGN_LINES'
+                ? 'DESIGN_LINES'
+                : 'BRANDS'
+              : undefined
+          }
+          initialBrandFilterId={taxonomyBrandFilterId}
+          onSwitchToDesignLinesForBrand={(brandId) => {
+            setTaxonomyBrandFilterId(brandId);
+            setTaxonomySection('DESIGN_LINES');
+          }}
           onReload={async () => {
             await Promise.all([loadBrandsAndLines(), loadAll()]);
             onRefreshOverview?.();
@@ -1005,144 +1863,114 @@ export function CatalogMatrixTab({
         />
       ) : null}
 
-      {catalogSubTab === 'PRODUCTS' ? (
-        <>
-
-      {/* Create New Product Form */}
-      {canWriteCatalog ? (
-        <form
-          onSubmit={handleCreateProduct}
-          className={`rounded-3xl border p-6 ${cardCls}`}
-        >
-          <p className={`ledger-eyebrow ${goldTextCls}`}>
-            Tạo nhanh SPU sản phẩm mới
-          </p>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <input
-              type="text"
-              required
-              placeholder="Tên sản phẩm (vd: Áo Lụa Cổ Đổ)"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              className={`rounded-xl border px-3 py-2 text-xs outline-none lg:col-span-2 ${inputCls}`}
-            />
-            <select
-              value={newCategorySlug}
-              onChange={(e) => setNewCategorySlug(e.target.value)}
-              className={`rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-            >
-              {categories.length > 0 ? (
-                categories.map((cat) => (
-                  <option key={cat.slug} value={cat.slug}>
-                    {cat.name}
-                  </option>
-                ))
-              ) : (
-                <option value={newCategorySlug}>{newCategorySlug}</option>
-              )}
-            </select>
-            <input
-              type="number"
-              required
-              placeholder="Giá bán (VND)"
-              value={newPrice}
-              onChange={(e) => setNewPrice(e.target.value)}
-              className={`rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-            />
-            {showCostPrice ? (
-              <input
-                type="number"
-                placeholder="Giá vốn costPriceVnd"
-                value={newCostPrice}
-                onChange={(e) => setNewCostPrice(e.target.value)}
-                className={`rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
-              />
-            ) : null}
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-3">
-            <select
-              value={newProductLineId}
-              onChange={(e) => setNewProductLineId(e.target.value)}
-              aria-label="Chọn Dòng sản phẩm khi tạo SPU"
-              className={`rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-            >
-              <option value="">-- Gắn Dòng sản phẩm (tùy chọn) --</option>
-              {productLines.map((line) => (
-                <option key={line.id} value={line.id}>
-                  {line.brandName ? `${line.brandName} · ` : ''}
-                  {line.nameVi}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              required
-              value={newFabric}
-              onChange={(e) => setNewFabric(e.target.value)}
-              placeholder="Thành phần chất liệu vải"
-              className={`min-w-[220px] flex-1 rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-            />
-            <button
-              type="submit"
-              className={`rounded-full px-5 py-2 text-xs uppercase tracking-[0.16em] ${
-                darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410] font-semibold'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-              }`}
-            >
-              Tạo SPU
-            </button>
-          </div>
-        </form>
+      {activeViewMode === 'CHANNEL_LISTINGS' ? (
+        <div data-testid="catalog-subtab-channel-listings">
+          <ChannelListingsModalPanel
+            products={products}
+            canWrite={canWriteCatalog}
+            darkMode={darkMode}
+            onNotify={notify}
+          />
+        </div>
       ) : null}
 
-      {/* SPU -> Variant -> SKU Matrix Table */}
-      <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
-          <div>
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Catalog SPU / Variant / SKU Matrix
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl">
-              Danh mục sản phẩm (
-              <AnimatedTelemetryNumber value={pagination.total} /> SPU)
-            </h2>
-            <div className="mt-2 max-w-md">
-              <LiveStackedHealthBar
-                isDark={darkMode}
-                heightClass="h-2"
-                segments={[
-                  {
-                    id: 'published',
-                    label: 'Đang mở bán',
-                    value: products.filter(
-                      (p) => p.status === ProductStatus.PUBLISHED,
-                    ).length,
-                    tone: 'emerald',
-                  },
-                  {
-                    id: 'draft',
-                    label: 'Bản nháp',
-                    value: products.filter(
-                      (p) => p.status === ProductStatus.DRAFT,
-                    ).length,
-                    tone: 'amber',
-                  },
-                  {
-                    id: 'archived',
-                    label: 'Lưu trữ',
-                    value: products.filter(
-                      (p) => p.status === ProductStatus.ARCHIVED,
-                    ).length,
-                    tone: 'slate',
-                  },
-                ]}
-              />
+      {activeViewMode === 'CATEGORIES' && canSeeCategoriesSubTab ? (
+        <CategorySizeChartTab
+          roles={roles}
+          session={effectiveSession}
+          mfaVerified={mfaVerified}
+          darkMode={darkMode}
+          embeddedInTaxonomy={focusedPage === 'TAXONOMY'}
+          fixedView={
+            focusedPage === 'TAXONOMY'
+              ? effectiveTaxonomySection === 'SIZE_CHARTS'
+                ? 'SIZE_CHARTS'
+                : 'CATEGORIES'
+              : undefined
+          }
+          onNotify={notify}
+          onRefreshOverview={() => {
+            void loadAll();
+            onRefreshOverview?.();
+          }}
+        />
+      ) : null}
+
+      {/* ===================================================================== */}
+      {/* FOCUSED PAGE 5.1: PRODUCTS SHOWCASE TABLE                             */}
+      {/* ===================================================================== */}
+      {activeViewMode === 'PRODUCTS' ? (
+        <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+          {/* Compact ~56px 1-line Header + Top-Right Primary CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-5 py-3.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-lg font-semibold tracking-tight">
+                Danh sách Sản phẩm &amp; Giá bán — Kệ trưng bày cửa hàng
+              </h2>
+              <span className="rounded-full border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
+                <AnimatedTelemetryNumber value={pagination.total} /> sản phẩm
+              </span>
+              {focusedPage === 'PRODUCTS' ? costVisibilityBadge : null}
+              <div className="hidden w-40 xl:block">
+                <LiveStackedHealthBar
+                  isDark={darkMode}
+                  heightClass="h-1.5"
+                  segments={[
+                    {
+                      id: 'published',
+                      label: 'Đang mở bán',
+                      value: products.filter(
+                        (p) => p.status === ProductStatus.PUBLISHED,
+                      ).length,
+                      tone: 'emerald',
+                    },
+                    {
+                      id: 'draft',
+                      label: 'Bản nháp ẩn',
+                      value: products.filter(
+                        (p) => p.status === ProductStatus.DRAFT,
+                      ).length,
+                      tone: 'amber',
+                    },
+                    {
+                      id: 'archived',
+                      label: 'Đã lưu trữ',
+                      value: products.filter(
+                        (p) => p.status === ProductStatus.ARCHIVED,
+                      ).length,
+                      tone: 'slate',
+                    },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs font-medium hover:bg-[var(--adm-surface-subtle)]"
+              >
+                Làm mới
+              </button>
+              {canWriteCatalog ? (
+                <button
+                  type="button"
+                  data-testid="catalog-open-create-drawer-btn"
+                  onClick={() => {
+                    setNewStylingError(null);
+                    setCreateDrawerOpen(true);
+                  }}
+                  className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-4 py-2 text-xs font-semibold text-[var(--adm-surface)] shadow-xs transition-opacity hover:opacity-90"
+                >
+                  + Thêm sản phẩm mới
+                </button>
+              ) : null}
             </div>
           </div>
 
-          {/* Search, Category, Status Filters */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Search, Category, Design Line & Status Filter Bar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--adm-border)] px-5 py-3">
             <input
               type="search"
               data-testid="catalog-search-input"
@@ -1151,8 +1979,8 @@ export function CatalogMatrixTab({
                 setSearchQuery(e.target.value);
                 setPage(1);
               }}
-              placeholder="Tìm tên SPU, slug, chất liệu..."
-              className={`w-56 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+              placeholder="Tìm tên sản phẩm, đường dẫn, chất liệu..."
+              className={`min-w-[210px] flex-1 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
             />
             <select
               value={categoryFilter}
@@ -1161,12 +1989,15 @@ export function CatalogMatrixTab({
                 setPage(1);
               }}
               aria-label="Lọc theo danh mục"
-              className={`rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+              className={`max-w-[230px] rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
             >
-              <option value="ALL">Mọi danh mục</option>
-              {categories.map((cat) => (
-                <option key={cat.id} value={cat.slug}>
-                  {cat.name}
+              <option value="ALL">
+                Mọi danh mục ({categoryHierarchy.rootCount} nhóm ·{' '}
+                {categoryHierarchy.childCount} nhánh)
+              </option>
+              {categoryHierarchy.rows.map((row) => (
+                <option key={row.category.id} value={row.category.slug}>
+                  {row.selectLabel}
                 </option>
               ))}
             </select>
@@ -1176,13 +2007,18 @@ export function CatalogMatrixTab({
                 setProductLineFilter(e.target.value);
                 setPage(1);
               }}
-              aria-label="Lọc theo Dòng sản phẩm"
-              className={`max-w-[210px] rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+              aria-label="Lọc theo Dòng thiết kế"
+              className={`max-w-[220px] rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
             >
-              <option value="ALL">Mọi dòng sản phẩm</option>
-              {productLines.map((line) => (
+              <option value="ALL">
+                Mọi dòng thiết kế ({orderedProductLines.length})
+              </option>
+              {orderedProductLines.map((line) => (
                 <option key={line.id} value={line.id}>
                   {line.nameVi}
+                  {typeof line.publishedProductCount === 'number'
+                    ? ` (${line.publishedProductCount})`
+                    : ''}
                 </option>
               ))}
             </select>
@@ -1192,15 +2028,17 @@ export function CatalogMatrixTab({
                 setStatusFilter(e.target.value as 'ALL' | ProductStatus);
                 setPage(1);
               }}
-              aria-label="Lọc trạng thái SPU"
+              aria-label="Lọc trạng thái kệ hàng"
               className={`rounded-full border px-3 py-1.5 text-xs outline-none ${inputCls}`}
             >
-              <option value="ALL">Mọi trạng thái</option>
-              <option value={ProductStatus.PUBLISHED}>PUBLISHED</option>
-              <option value={ProductStatus.DRAFT}>DRAFT</option>
-              <option value={ProductStatus.ARCHIVED}>ARCHIVED</option>
+              <option value="ALL">Mọi trạng thái kệ</option>
+              <option value={ProductStatus.PUBLISHED}>Đang mở bán</option>
+              <option value={ProductStatus.DRAFT}>Bản nháp ẩn</option>
+              <option value={ProductStatus.ARCHIVED}>Đã lưu trữ</option>
             </select>
-            <label className={`flex cursor-pointer items-center gap-1.5 text-[11px] ${secondaryCls}`}>
+            <label
+              className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-[11px] ${secondaryCls}`}
+            >
               <input
                 type="checkbox"
                 checked={includeArchived}
@@ -1208,1269 +2046,1350 @@ export function CatalogMatrixTab({
                   setIncludeArchived(e.target.checked);
                   setPage(1);
                 }}
-                className="accent-[#B08A4A]"
+                className="accent-[var(--adm-text)]"
               />
               <span>Hiện lưu trữ</span>
             </label>
             <button
               type="button"
-              onClick={() => void loadAll()}
-              className="rounded-full border border-[#B08A4A]/45 px-4 py-1.5 text-xs"
+              data-testid="catalog-filter-missing-styling"
+              aria-pressed={missingStylingOnly}
+              onClick={() => {
+                setMissingStylingOnly((prev) => !prev);
+                setPage(1);
+              }}
+              className={`whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+                missingStylingOnly
+                  ? 'border-amber-600 bg-amber-600 text-white'
+                  : 'border-[var(--adm-border-strong)] text-[var(--adm-text)] hover:border-[var(--adm-text)]'
+              }`}
             >
-              Làm mới
+              ◎ Thiếu ảnh Soi vải / Phối đồ
+              {missingStylingOnly ? ` (${missingFilteredProducts.length})` : ''}
             </button>
           </div>
-        </div>
 
-        {loading ? (
-          <p className={`p-6 text-xs ${mutedCls}`}>
-            Đang tải danh mục SPU/SKU...
-          </p>
-        ) : products.length === 0 ? (
-          <p className={`p-8 text-center text-xs ${mutedCls}`}>
-            Không tìm thấy sản phẩm SPU nào khớp điều kiện tìm kiếm.
-          </p>
-        ) : (
-          <div className="divide-y divide-[#B08A4A]/15">
-            {products.map((product) => {
-              const expanded = expandedProductId === product.id;
-              const variantsList = Array.isArray(product.variants)
-                ? product.variants
-                : [];
-              const allSkus = variantsList.flatMap((v) =>
-                (Array.isArray(v.skus) ? v.skus : []).map((s) => ({
-                  ...s,
-                  colorName: v.colorName,
-                })),
-              );
-              const isArchived = product.status === ProductStatus.ARCHIVED;
+          {/* Visual Product Table (100% flush inside 1440x900) */}
+          {loading ? (
+            <p className={`p-8 text-center text-xs ${mutedCls}`}>
+              Đang tải danh sách sản phẩm trưng bày...
+            </p>
+          ) : displayedProducts.length === 0 ? (
+            <p className={`p-8 text-center text-xs ${mutedCls}`}>
+              {missingStylingOnly
+                ? 'Tất cả sản phẩm hiện có đều đã đủ ảnh Soi vải & cấu hình phối đồ người mẫu.'
+                : 'Không tìm thấy sản phẩm nào khớp điều kiện lọc.'}
+            </p>
+          ) : (
+            <div className="overflow-x-auto w-full">
+              <table className="w-full text-left text-xs">
+                <thead
+                  className={`text-[10px] uppercase tracking-[0.12em] ${tableHeadCls}`}
+                >
+                  <tr>
+                    <th className="whitespace-nowrap px-4 py-2.5">
+                      Sản phẩm &amp; Ảnh trưng bày
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-2.5">
+                      Danh mục &amp; Phom dáng
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-2.5">
+                      Giá bán niêm yết
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-2.5">
+                      Màu sắc · Dải cỡ · Tồn
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-2.5">
+                      Trạng thái kệ
+                    </th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">
+                      Thao tác
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--adm-border)]">
+                  {displayedProducts.map((product) => {
+                    const expanded = expandedProductId === product.id;
+                    const variantsList = Array.isArray(product.variants)
+                      ? product.variants
+                      : [];
+                    const firstVariant = variantsList[0];
+                    const rawProd = product as unknown as Record<
+                      string,
+                      unknown
+                    >;
+                    const rawThumb =
+                      firstVariant?.lookbookMainUrl ||
+                      firstVariant?.rackFrontUrl ||
+                      (typeof rawProd.lookbookMainUrl === 'string'
+                        ? rawProd.lookbookMainUrl
+                        : '') ||
+                      product.ogImageUrl ||
+                      '';
+                    const thumbUrl = rawThumb.trim()
+                      ? normalizeAdminMediaUrl(rawThumb.trim()) ||
+                        rawThumb.trim()
+                      : '';
+                    const hasHoverBack = Boolean(
+                      firstVariant?.rackBackUrl?.trim(),
+                    );
+                    const allSkus = variantsList.flatMap((v) =>
+                      (Array.isArray(v.skus) ? v.skus : []).map((s) => ({
+                        ...s,
+                        colorName: cleanDisplayColorName(v.colorName),
+                        variantId: v.id,
+                      })),
+                    );
+                    const salePrice = product.minPriceVnd ?? 0;
+                    const baseMsrp = allSkus.reduce(
+                      (m, s) => Math.max(m, s.basePriceVnd ?? 0),
+                      salePrice,
+                    );
+                    const sizeRangeLabel = summarizeSizeRange(
+                      allSkus.map((s) => String(s.sizeCode ?? '')),
+                    );
+                    const inStockSkuCount = allSkus.filter(
+                      (s) => s.inStock,
+                    ).length;
+                    const stockSummary =
+                      product.stockStatusSummary ??
+                      (inStockSkuCount === 0
+                        ? StockStatusSummary.OUT_OF_STOCK
+                        : inStockSkuCount <= 2
+                          ? StockStatusSummary.LOW_STOCK
+                          : StockStatusSummary.IN_STOCK);
 
-              return (
-                <div key={product.id} className="p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <strong className="font-editorial text-2xl">
-                          {product.name}
-                        </strong>
-                        <span className="rounded-full bg-[#F4EBDA] px-2.5 py-0.5 font-mono text-[10px] text-[#8A672C]">
-                          {product.categorySlug}
-                        </span>
-                        {(() => {
-                          const matchedLine = product.productLineId
-                            ? productLineById.get(product.productLineId)
-                            : null;
-                          const lineLabel =
-                            product.productLineName || matchedLine?.nameVi;
-                          const brandLabel =
-                            product.brandName || matchedLine?.brandName;
-                          if (!lineLabel) return null;
-                          return (
-                            <span
-                              title={`Thương hiệu: ${brandLabel ?? 'TryVibe Atelier'} · Dòng SP: ${lineLabel}`}
-                              className={`max-w-[240px] truncate rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[10px] font-medium ${goldTextCls}`}
-                            >
-                              {brandLabel ? `${brandLabel} · ` : ''}
-                              {lineLabel}
-                            </span>
-                          );
-                        })()}
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
-                            isArchived
-                              ? 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]'
-                              : product.status === ProductStatus.DRAFT
-                                ? 'border-amber-400/45 bg-amber-50 text-amber-800'
-                                : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
-                          }`}
-                        >
-                          {product.status}
-                        </span>
-                        {product.isTryonEnabled ? (
-                          <span className="rounded-full bg-[#1C1410] px-2.5 py-0.5 text-[10px] text-[#EBCF8F]">
-                            Try-On Ready
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className={`mt-0.5 text-xs ${mutedCls}`}>
-                        {product.fabricComposition} · Từ{' '}
-                        <strong>{FORMAT_VND(product.minPriceVnd ?? 0)}</strong> ·{' '}
-                        {variantsList.length} màu · {allSkus.length} SKUs
-                      </p>
-                    </div>
+                    const isArchived =
+                      product.status === ProductStatus.ARCHIVED;
+                    const slotBadge = getOutfitSlotBadgeVi(product.outfitSlot);
+                    const genderBadge = getGenderAffinityBadgeVi(
+                      product.genderAffinity,
+                    );
+                    const hasFabricCloseup = Boolean(
+                      product.fabricCloseupUrl?.trim(),
+                    );
+                    const missingReasons =
+                      getProductMissingStylingReasonsVi(product);
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {canWriteCatalog ? (
-                        <>
-                          <button
-                            type="button"
-                            data-testid={`catalog-edit-spu-${product.id}`}
-                            onClick={() => openEditProductModal(product)}
-                            className="rounded-full border border-[#B08A4A]/45 px-3.5 py-1.5 text-xs"
-                          >
-                            Sửa SPU
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`catalog-add-variant-${product.id}`}
-                            onClick={() => openAddVariantModal(product)}
-                            className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${
-                              darkMode
-                                ? 'bg-[#EBCF8F] text-[#1C1410]'
-                                : 'bg-[#1C1410] text-[#EBCF8F]'
-                            }`}
-                          >
-                            + Thêm Variant / SKU
-                          </button>
-                          {!isArchived ? (
-                            confirmArchiveId === product.id ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={archivingId === product.id}
-                                  onClick={() =>
-                                    void handleArchiveProduct(product)
-                                  }
-                                  className="rounded-full bg-[#8B2E2E] px-3 py-1.5 text-[11px] font-semibold text-white"
+                    const catRow = product.categorySlug
+                      ? categoryHierarchy.bySlug.get(product.categorySlug)
+                      : undefined;
+                    const catDisplay = catRow?.parentName
+                      ? `${catRow.parentName} → ${product.categoryName || catRow.category.name}`
+                      : product.categoryName ||
+                        catRow?.category.name ||
+                        product.categorySlug;
+
+                    const matchedLine = product.productLineId
+                      ? productLineById.get(product.productLineId)
+                      : null;
+                    const lineLabel =
+                      product.productLineName || matchedLine?.nameVi || null;
+                    const fitCode = normalizeYaMeFitType(
+                      product.fitType ?? FitType.F3_REGULAR,
+                    );
+                    const fitLabelVi = YAME_FIT_LABELS_VI[fitCode] ?? fitCode;
+                    const colorSummary = variantsList
+                      .map((v) => cleanDisplayColorName(v.colorName))
+                      .join(', ');
+
+                    return (
+                      <Fragment key={product.id}>
+                        <tr className="align-top hover:bg-[var(--adm-surface-subtle)]">
+                          {/* Col 1: Real DB Photo Thumbnail + Name + Readiness Pills */}
+                          <td className="px-4 py-3">
+                            <div className="flex items-start gap-3">
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt={product.name}
+                                  className="h-[58px] w-[44px] shrink-0 rounded-lg border border-[var(--adm-border)] object-cover"
+                                />
+                              ) : (
+                                <span className="flex h-[58px] w-[44px] shrink-0 items-center justify-center rounded-lg border border-dashed border-[var(--adm-border-strong)] px-1 text-center text-[9px] leading-tight text-[var(--adm-text-muted)]">
+                                  Chưa tải ảnh
+                                </span>
+                              )}
+
+                              <div className="min-w-0">
+                                <p
+                                  title={product.name}
+                                  className="max-w-[230px] truncate font-semibold text-[var(--adm-text)]"
                                 >
-                                  {archivingId === product.id
-                                    ? '...'
-                                    : 'Xác nhận Lưu trữ'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmArchiveId(null)}
-                                  className="rounded-full border border-[#B08A4A]/40 px-2.5 py-1.5 text-[11px]"
-                                >
-                                  Hủy
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                data-testid={`catalog-archive-spu-${product.id}`}
-                                onClick={() => setConfirmArchiveId(product.id)}
-                                className="rounded-full border border-[#8B2E2E]/45 px-3 py-1.5 text-xs text-[#8B2E2E] dark:text-rose-300"
-                              >
-                                Lưu trữ SPU
-                              </button>
-                            )
-                          ) : null}
-                        </>
-                      ) : null}
-
-                      <button
-                        type="button"
-                        data-testid={`product-reviews-toggle-${product.id}`}
-                        onClick={() => handleToggleProductReviews(product.id)}
-                        className={`rounded-full border px-3.5 py-1.5 text-xs transition-colors ${
-                          reviewsOpenProductId === product.id
-                            ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                            : 'border-[#B08A4A]/45 text-[#8A672C] dark:text-[#EBCF8F]'
-                        }`}
-                      >
-                        {reviewsOpenProductId === product.id
-                          ? 'Ẩn Đánh giá NLP'
-                          : 'Đánh giá NLP'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedProductId(expanded ? null : product.id)
-                        }
-                        className="rounded-full border border-[#B08A4A]/45 px-3.5 py-1.5 text-xs"
-                      >
-                        {expanded ? 'Thu gọn SKU' : 'Mở bảng SKU'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Inline Expandable Product Reviews & Sentiment NLP Panel */}
-                  {reviewsOpenProductId === product.id
-                    ? (() => {
-                        const entry = reviewsByProduct[product.id];
-                        const payload = entry?.data ?? null;
-                        const summary = payload
-                          ? resolveSentimentSummary(payload)
-                          : null;
-                        const fitStats = payload?.fitStats ?? null;
-                        const activeFilter =
-                          reviewFilterByProduct[product.id] ?? 'ALL';
-                        const allReviews = payload?.reviews ?? [];
-                        const filteredReviews = allReviews.filter((rev) => {
-                          if (activeFilter === 'ALL') return true;
-                          if (activeFilter === 'FIT_ISSUE') {
-                            return (
-                              rev.fitFeedback === FitFeedback.RUNS_SMALL ||
-                              rev.fitFeedback === FitFeedback.RUNS_LARGE
-                            );
-                          }
-                          return (
-                            resolveReviewSentiment(rev).label === activeFilter
-                          );
-                        });
-                        const hasFitWarning =
-                          Boolean(fitStats) &&
-                          ((fitStats?.runsSmallPct ?? 0) >= 50 ||
-                            (fitStats?.runsLargePct ?? 0) >= 50);
-
-                        return (
-                          <div
-                            data-testid="catalog-product-reviews-panel"
-                            className={`mt-4 rounded-2xl border p-4 text-xs ${subCardCls}`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/20 pb-3">
-                              <div>
-                                <p className={`font-mono text-[10px] uppercase tracking-[0.14em] ${goldTextCls}`}>
-                                  Phân tích Cảm xúc Đánh giá NLP · @atelier/ai-harness
+                                  {product.name}
                                 </p>
-                                <h3 className="font-editorial mt-0.5 text-xl">
-                                  Phản hồi chất liệu &amp; phom dáng — {product.name}
-                                </h3>
-                              </div>
-                              <button
-                                type="button"
-                                disabled={entry?.loading}
-                                onClick={() => void loadProductReviews(product.id)}
-                                className="rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[11px] disabled:opacity-50"
-                              >
-                                {entry?.loading
-                                  ? 'Đang tải...'
-                                  : 'Làm mới đánh giá'}
-                              </button>
-                            </div>
+                                <p
+                                  title={
+                                    product.fabricCompositionVi ||
+                                    product.fabricComposition
+                                  }
+                                  className={`mt-0.5 max-w-[230px] truncate text-[11px] ${mutedCls}`}
+                                >
+                                  {product.fabricCompositionVi ||
+                                    product.fabricComposition}
+                                </p>
 
-                            {entry?.loading && !payload ? (
-                              <p className={`py-5 text-center ${mutedCls}`}>
-                                Đang tải đánh giá đã xác thực &amp; điểm cảm xúc NLP...
-                              </p>
-                            ) : entry?.error ? (
-                              <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-rose-800">
-                                {entry.error}
-                              </p>
-                            ) : payload && summary ? (
-                              <div className="mt-3 space-y-3.5">
-                                <div className={`rounded-2xl border p-3.5 ${cardCls}`}>
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span
-                                        data-testid="sentiment-summary-positive"
-                                        className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800"
-                                      >
-                                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" />
-                                        POSITIVE: {summary.positivePct}%
-                                      </span>
-                                      <span
-                                        data-testid="sentiment-summary-neutral"
-                                        className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-amber-900"
-                                      >
-                                        <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                        NEUTRAL: {summary.neutralPct}%
-                                      </span>
-                                      <span
-                                        data-testid="sentiment-summary-negative"
-                                        className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-800"
-                                      >
-                                        <span className="h-1.5 w-1.5 rounded-full bg-rose-600" />
-                                        NEGATIVE: {summary.negativePct}%
-                                      </span>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                                      <span className="rounded-full bg-[#F4EBDA] px-2.5 py-0.5 font-semibold text-[#1C1410]">
-                                        NLP TB:{' '}
-                                        {summary.averageSentimentScore >= 0 ? '+' : ''}
-                                        {summary.averageSentimentScore.toFixed(2)}
-                                      </span>
-                                      <span>{summary.totalScored} đánh giá</span>
-                                    </div>
-                                  </div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                  {thumbUrl ? (
+                                    <span
+                                      className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${
+                                        hasHoverBack
+                                          ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                          : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
+                                      }`}
+                                    >
+                                      {hasHoverBack
+                                        ? '✓ Ảnh mẫu + Hover'
+                                        : '✓ Ảnh mẫu'}
+                                    </span>
+                                  ) : null}
 
-                                  {fitStats && fitStats.totalReviews > 0 ? (
-                                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/15 pt-2 text-[11px]">
-                                      <span>
-                                        ★ <strong>{fitStats.averageRating.toFixed(1)}/5</strong> · Hơi chật{' '}
-                                        <strong className="text-rose-700">
-                                          {fitStats.runsSmallPct}%
-                                        </strong>{' '}
-                                        · Chuẩn size{' '}
-                                        <strong className="text-emerald-700">
-                                          {fitStats.trueToSizePct}%
-                                        </strong>{' '}
-                                        · Hơi rộng{' '}
-                                        <strong className="text-amber-700">
-                                          {fitStats.runsLargePct}%
-                                        </strong>
-                                      </span>
-                                      {hasFitWarning ? (
-                                        <span className="rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-rose-800">
-                                          CẢNH BÁO LỆCH PHOM / SIZE
-                                        </span>
-                                      ) : null}
-                                    </div>
+                                  <button
+                                    type="button"
+                                    data-testid={`product-fabric-status-${product.id}`}
+                                    onClick={() =>
+                                      openStylingMetaDrawer(product)
+                                    }
+                                    title={
+                                      hasFabricCloseup
+                                        ? 'Đã có ảnh Soi vải cận cảnh — bấm để xem hoặc đổi ảnh'
+                                        : 'Chưa có ảnh Soi vải cận cảnh — bấm để tải ảnh lên'
+                                    }
+                                    className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[9.5px] font-medium transition-opacity hover:opacity-85 ${
+                                      hasFabricCloseup
+                                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                        : 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    {hasFabricCloseup
+                                      ? '◎ Soi vải'
+                                      : '◎ Chưa Soi vải'}
+                                  </button>
+
+                                  <span
+                                    data-testid={`product-slot-badge-${product.id}`}
+                                    className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${slotBadge.toneCls}`}
+                                  >
+                                    {slotBadge.labelVi}
+                                  </span>
+                                  <span
+                                    data-testid={`product-gender-badge-${product.id}`}
+                                    className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${genderBadge.toneCls}`}
+                                  >
+                                    {genderBadge.labelVi}
+                                  </span>
+                                  {product.isTryonEnabled ? (
+                                    <span className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--adm-surface)]">
+                                      Thử đồ AI
+                                    </span>
+                                  ) : null}
+                                  {product.model3dUrl ? (
+                                    <span
+                                      title={product.model3dUrl}
+                                      className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-2 py-0.5 font-mono text-[9.5px] font-semibold"
+                                    >
+                                      3D
+                                    </span>
                                   ) : null}
                                 </div>
-
-                                <div className="flex flex-wrap gap-1.5">
-                                  {(
-                                    [
-                                      ['ALL', `Tất cả (${allReviews.length})`],
-                                      ['NEGATIVE', 'Tiêu cực'],
-                                      ['NEUTRAL', 'Trung lập'],
-                                      ['POSITIVE', 'Tích cực'],
-                                      ['FIT_ISSUE', 'Lệch phom (Chật / Rộng)'],
-                                    ] as const
-                                  ).map(([key, label]) => (
-                                    <button
-                                      key={key}
-                                      type="button"
-                                      onClick={() => {
-                                        setReviewFilterByProduct((prev) => ({
-                                          ...prev,
-                                          [product.id]: key,
-                                        }));
-                                        setReviewPage(1);
-                                      }}
-                                      className={`rounded-full px-3 py-1 text-[11px] ${
-                                        activeFilter === key
-                                          ? 'bg-[#1C1410] text-[#EBCF8F]'
-                                          : 'border border-[#B08A4A]/35'
-                                      }`}
-                                    >
-                                      {label}
-                                    </button>
-                                  ))}
-                                </div>
-
-                                {filteredReviews.length === 0 ? (
-                                  <p className={`rounded-xl border px-4 py-5 text-center ${cardCls} ${mutedCls}`}>
-                                    Không có đánh giá nào khớp bộ lọc.
-                                  </p>
-                                ) : (
-                                  <>
-                                    <div className="space-y-2.5">
-                                      {(() => {
-                                        const totalReviewPages = Math.max(
-                                          1,
-                                          Math.ceil(
-                                            filteredReviews.length /
-                                              reviewPageSize,
-                                          ),
-                                        );
-                                        const safeReviewPage = Math.min(
-                                          reviewPage,
-                                          totalReviewPages,
-                                        );
-                                        const start =
-                                          (safeReviewPage - 1) * reviewPageSize;
-                                        return filteredReviews
-                                          .slice(start, start + reviewPageSize)
-                                          .map((review) => {
-                                            const sentiment =
-                                              resolveReviewSentiment(review);
-                                            const badgeMeta =
-                                              SENTIMENT_BADGE_META[
-                                                sentiment.label
-                                              ];
-                                            const fitBadge =
-                                              formatFitFeedbackBadge(review);
-                                            return (
-                                              <article
-                                                key={review.id}
-                                                data-testid="admin-review-sentiment-card"
-                                                className={`rounded-xl border p-3.5 ${cardCls}`}
-                                              >
-                                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                                  <div className="flex flex-wrap items-center gap-1.5">
-                                                    <strong>
-                                                      {review.reviewerName}
-                                                    </strong>
-                                                    <span
-                                                      className={`font-mono text-[11px] ${goldTextCls}`}
-                                                    >
-                                                      ★ {review.rating}/5
-                                                    </span>
-                                                    <span className="rounded-full bg-[#F4EBDA] px-2 py-0.5 font-mono text-[10px] text-[#5C4B41]">
-                                                      Size {review.sizePurchased}
-                                                    </span>
-                                                    <span
-                                                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${fitBadge.cls}`}
-                                                    >
-                                                      {fitBadge.label}
-                                                    </span>
-                                                  </div>
-                                                  <div className="flex items-center gap-1.5">
-                                                    <span
-                                                      data-testid="review-sentiment-badge"
-                                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${badgeMeta.badgeCls}`}
-                                                    >
-                                                      <span
-                                                        className={`h-1.5 w-1.5 rounded-full ${badgeMeta.dotCls}`}
-                                                      />
-                                                      {sentiment.label} ·{' '}
-                                                      {badgeMeta.labelVi} (
-                                                      {sentiment.score >= 0
-                                                        ? '+'
-                                                        : ''}
-                                                      {sentiment.score.toFixed(
-                                                        2,
-                                                      )}
-                                                      )
-                                                    </span>
-                                                    <span
-                                                      className={`font-mono text-[10px] ${mutedCls}`}
-                                                    >
-                                                      {formatReviewDate(
-                                                        review.createdAt,
-                                                      )}
-                                                    </span>
-                                                  </div>
-                                                </div>
-                                                <p
-                                                  className={`mt-2 leading-relaxed ${secondaryCls}`}
-                                                >
-                                                  {review.comment}
-                                                </p>
-                                              </article>
-                                            );
-                                          });
-                                      })()}
-                                    </div>
-                                    <PaginationBar
-                                      compact
-                                      page={reviewPage}
-                                      pageSize={reviewPageSize}
-                                      totalItems={filteredReviews.length}
-                                      onPageChange={setReviewPage}
-                                      onPageSizeChange={(sz) => {
-                                        setReviewPageSize(sz);
-                                        setReviewPage(1);
-                                      }}
-                                      pageSizeOptions={[5, 10, 20]}
-                                      itemLabel="đánh giá"
-                                      className="rounded-xl"
-                                    />
-                                  </>
-                                )}
                               </div>
-                            ) : null}
-                          </div>
-                        );
-                      })()
-                    : null}
+                            </div>
+                          </td>
 
-                  {/* Expanded SKU Matrix */}
-                  {expanded ? (
-                    <div className="mt-4 w-full overflow-x-auto rounded-2xl border border-[#B08A4A]/20">
-                      <table className="w-full text-left text-xs">
-                        <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
-                          <tr>
-                            <th className="whitespace-nowrap px-4 py-2.5">Mã SKU</th>
-                            <th className="whitespace-nowrap px-4 py-2.5">Màu / Size</th>
-                            <th className="whitespace-nowrap px-4 py-2.5">Giá bán (VND)</th>
-                            {showCostPrice ? (
-                              <th className="whitespace-nowrap px-4 py-2.5">
-                                Giá vốn (costPriceVnd)
-                              </th>
+                          {/* Col 2: :3000 Menu Category, Design Line & Vietnamese Fit */}
+                          <td className="px-3 py-3">
+                            <p
+                              title={catDisplay}
+                              className="max-w-[180px] truncate font-medium"
+                            >
+                              {catDisplay}
+                            </p>
+                            {lineLabel ? (
+                              <p
+                                title={lineLabel}
+                                className={`mt-0.5 max-w-[180px] truncate text-[11px] ${goldTextCls}`}
+                              >
+                                {lineLabel}
+                              </p>
                             ) : null}
-                            <th className="whitespace-nowrap px-4 py-2.5">Tồn</th>
-                            {canWriteCatalog ? (
-                              <th className="whitespace-nowrap px-4 py-2.5 text-right">Lưu</th>
+                            <span
+                              title={fitLabelVi}
+                              className={`mt-1 inline-block max-w-[180px] truncate rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 text-[10px] ${mutedCls}`}
+                            >
+                              {fitLabelVi}
+                            </span>
+                          </td>
+
+                          {/* Col 3: :3000 Sale Price & Crossed-Out Base MSRP */}
+                          <td className="whitespace-nowrap px-3 py-3 font-mono tabular-nums">
+                            <p className="text-xs font-semibold text-[var(--adm-text)]">
+                              {FORMAT_VND(salePrice)}
+                            </p>
+                            {baseMsrp > salePrice ? (
+                              <p
+                                className={`mt-0.5 text-[10.5px] line-through ${mutedCls}`}
+                              >
+                                {FORMAT_VND(baseMsrp)}
+                              </p>
                             ) : null}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#B08A4A]/15 font-mono">
-                          {allSkus.map((sku) => {
-                            const draft = skuPriceDrafts[sku.id];
-                            const safeCostStr =
-                              typeof sku.costPriceVnd === 'number'
-                                ? String(sku.costPriceVnd)
-                                : '';
-                            return (
-                              <tr key={sku.id}>
-                                <td className="whitespace-nowrap px-4 py-2.5 font-semibold tabular-nums">
-                                  {sku.skuCode}
-                                </td>
-                                <td className="whitespace-nowrap px-4 py-2.5 font-sans">
-                                  {sku.colorName} ·{' '}
-                                  <strong>{sku.sizeCode}</strong>
-                                </td>
-                                <td className="whitespace-nowrap px-4 py-2.5 tabular-nums">
-                                  {canWriteCatalog ? (
-                                    <input
-                                      type="number"
-                                      value={
-                                        draft?.salePriceVnd ??
-                                        String(sku.salePriceVnd ?? 0)
-                                      }
-                                      onChange={(e) =>
-                                        setSkuPriceDrafts((prev) => ({
-                                          ...prev,
-                                          [sku.id]: {
-                                            salePriceVnd: e.target.value,
-                                            costPriceVnd:
-                                              prev[sku.id]?.costPriceVnd ??
-                                              safeCostStr,
-                                          },
-                                        }))
-                                      }
-                                      className={`w-32 rounded-lg border px-2.5 py-1 text-xs outline-none ${inputCls}`}
-                                    />
-                                  ) : (
-                                    FORMAT_VND(sku.salePriceVnd ?? 0)
+                          </td>
+
+                          {/* Col 4: Real Color Swatches, Size Range & :3000 Stock Status */}
+                          <td className="px-3 py-3">
+                            <div className="flex items-center gap-1.5">
+                              <div className="flex shrink-0 items-center -space-x-1">
+                                {variantsList.slice(0, 4).map((v) => (
+                                  <span
+                                    key={v.id}
+                                    title={cleanDisplayColorName(v.colorName)}
+                                    style={{
+                                      backgroundColor:
+                                        v.colorHex || '#111111',
+                                    }}
+                                    className="inline-block h-3.5 w-3.5 rounded-full border border-white shadow-2xs dark:border-zinc-800"
+                                  />
+                                ))}
+                              </div>
+                              <span
+                                title={colorSummary}
+                                className="max-w-[140px] truncate text-[11px] font-medium"
+                              >
+                                {colorSummary || 'Chưa gắn màu'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 whitespace-nowrap tabular-nums">
+                              <span
+                                className={`font-mono text-[10.5px] ${mutedCls}`}
+                              >
+                                {sizeRangeLabel} · {allSkus.length} SKU
+                              </span>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[9.5px] font-semibold ${
+                                  stockSummary === StockStatusSummary.IN_STOCK
+                                    ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                    : stockSummary ===
+                                        StockStatusSummary.LOW_STOCK
+                                      ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                      : 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {stockSummary === StockStatusSummary.IN_STOCK
+                                  ? 'Còn hàng'
+                                  : stockSummary ===
+                                      StockStatusSummary.LOW_STOCK
+                                    ? 'Sắp hết'
+                                    : 'Tạm hết'}
+                              </span>
+                            </div>
+                          </td>
+
+                          {/* Col 5: Vietnamese Shelf Status */}
+                          <td className="whitespace-nowrap px-3 py-3 tabular-nums">
+                            <span
+                              className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
+                                isArchived
+                                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : product.status === ProductStatus.DRAFT
+                                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                    : 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {isArchived
+                                ? '● Lưu trữ'
+                                : product.status === ProductStatus.DRAFT
+                                  ? '● Bản nháp ẩn'
+                                  : '● Đang mở bán'}
+                            </span>
+                          </td>
+
+                          {/* Col 6: Flush Action Buttons */}
+                          <td className="whitespace-nowrap px-4 py-3 text-right">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {product.status === ProductStatus.PUBLISHED &&
+                              product.slug ? (
+                                <a
+                                  href={buildStorefrontLiveUrl(
+                                    `/san-pham/${encodeURIComponent(product.slug)}`,
                                   )}
-                                </td>
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  data-testid="admin-view-on-storefront-link"
+                                  title={`Mở /san-pham/${product.slug} trực tiếp trên trang bán hàng`}
+                                  className="whitespace-nowrap rounded-full border border-emerald-500/45 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-opacity hover:opacity-85 dark:text-emerald-300"
+                                >
+                                  Xem trên trang bán hàng ↗
+                                </a>
+                              ) : null}
 
-                                {/* STRICT RBAC: Column completely absent when !canReadCostPrice(roles) */}
-                                {showCostPrice ? (
-                                  <td className="px-4 py-2.5">
-                                    {canWriteCatalog ? (
-                                      <input
-                                        type="number"
-                                        value={
-                                          draft?.costPriceVnd ?? safeCostStr
-                                        }
-                                        placeholder="—"
-                                        onChange={(e) =>
-                                          setSkuPriceDrafts((prev) => ({
-                                            ...prev,
-                                            [sku.id]: {
-                                              salePriceVnd:
-                                                prev[sku.id]?.salePriceVnd ??
-                                                String(sku.salePriceVnd ?? 0),
-                                              costPriceVnd: e.target.value,
-                                            },
-                                          }))
-                                        }
-                                        className={`w-32 rounded-lg border px-2.5 py-1 text-xs outline-none ${inputCls}`}
-                                      />
-                                    ) : typeof sku.costPriceVnd === 'number' ? (
-                                      FORMAT_VND(sku.costPriceVnd)
-                                    ) : (
-                                      '—'
-                                    )}
-                                  </td>
-                                ) : null}
+                              {canWriteCatalog &&
+                              product.status === ProductStatus.DRAFT ? (
+                                <button
+                                  type="button"
+                                  data-testid={`catalog-publish-spu-${product.id}`}
+                                  disabled={publishingId === product.id}
+                                  onClick={() =>
+                                    void handlePublishProduct(product)
+                                  }
+                                  className="whitespace-nowrap rounded-full bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                >
+                                  {publishingId === product.id
+                                    ? 'Đang mở...'
+                                    : 'Xuất bản'}
+                                </button>
+                              ) : null}
 
-                                <td className="px-4 py-2.5 font-sans">
-                                  {sku.inStock ? 'Còn hàng' : 'Hết'}
-                                </td>
-                                {canWriteCatalog ? (
-                                  <td className="px-4 py-2.5 text-right font-sans">
+                              {canWriteCatalog ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-testid={`catalog-edit-spu-${product.id}`}
+                                    onClick={() =>
+                                      openEditProductModal(product)
+                                    }
+                                    className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--adm-surface-subtle)]"
+                                  >
+                                    Sửa
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`catalog-add-variant-${product.id}`}
+                                    onClick={() =>
+                                      openAddVariantModal(product)
+                                    }
+                                    className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--adm-surface)]"
+                                  >
+                                    + Màu/Size
+                                  </button>
+                                </>
+                              ) : null}
+
+                              <button
+                                type="button"
+                                data-testid={`catalog-styling-meta-btn-${product.id}`}
+                                onClick={() => openStylingMetaDrawer(product)}
+                                className={`whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  missingReasons.length > 0
+                                    ? 'border-amber-500/55 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                    : 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                Phối đồ &amp; Soi vải
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedProductId(
+                                    expanded ? null : product.id,
+                                  )
+                                }
+                                className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[11px] hover:bg-[var(--adm-surface-subtle)]"
+                              >
+                                {expanded ? 'Đóng SKU' : 'Mở SKU'}
+                              </button>
+
+                              {canWriteCatalog && !isArchived ? (
+                                confirmArchiveId === product.id ? (
+                                  <span className="inline-flex items-center gap-1">
                                     <button
                                       type="button"
-                                      onClick={() => void handleUpdateSku(sku)}
-                                      className={`rounded-full px-3 py-1 text-[10px] uppercase tracking-[0.14em] ${
-                                        darkMode
-                                          ? 'bg-[#EBCF8F] text-[#1C1410] font-semibold'
-                                          : 'bg-[#1C1410] text-[#EBCF8F]'
-                                      }`}
+                                      disabled={archivingId === product.id}
+                                      onClick={() =>
+                                        void handleArchiveProduct(product)
+                                      }
+                                      className="rounded-full bg-rose-700 px-2.5 py-1 text-[10.5px] font-semibold text-white"
                                     >
-                                      Lưu
+                                      {archivingId === product.id
+                                        ? '...'
+                                        : 'Xác nhận'}
                                     </button>
-                                  </td>
-                                ) : null}
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmArchiveId(null)}
+                                      className="rounded-full border border-[var(--adm-border-strong)] px-2 py-1 text-[10.5px]"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    data-testid={`catalog-archive-spu-${product.id}`}
+                                    onClick={() =>
+                                      setConfirmArchiveId(product.id)
+                                    }
+                                    className="whitespace-nowrap rounded-full border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-700 dark:text-rose-300"
+                                  >
+                                    Lưu trữ
+                                  </button>
+                                )
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+
+                        {expanded ? (
+                          <tr>
+                            <td
+                              colSpan={6}
+                              className="bg-[var(--adm-surface-subtle)] px-5 pb-4 pt-1"
+                            >
+                              <ProductExpandedSkuMatrixTable
+                                productId={product.id}
+                                allSkus={allSkus}
+                                skuPriceDrafts={skuPriceDrafts}
+                                setSkuPriceDrafts={setSkuPriceDrafts}
+                                showCostPrice={showCostPrice}
+                                canWriteCatalog={canWriteCatalog}
+                                tableHeadCls={tableHeadCls}
+                                inputCls={inputCls}
+                                onUpdateSku={handleUpdateSku}
+                              />
+                            </td>
+                          </tr>
+                        ) : null}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Pagination Controls */}
+          {missingStylingOnly ? (
+            <PaginationBar
+              page={missingProductsPag.page}
+              pageSize={missingProductsPag.pageSize}
+              totalItems={missingProductsPag.totalItems}
+              onPageChange={missingProductsPag.setPage}
+              onPageSizeChange={missingProductsPag.setPageSize}
+              pageSizeOptions={missingProductsPag.pageSizeOptions}
+              loading={loading}
+              itemLabel="sản phẩm thiếu cấu hình"
+            />
+          ) : (
+            <PaginationBar
+              page={pagination.page}
+              pageSize={pageSize}
+              totalItems={pagination.total}
+              onPageChange={(nextPage) => setPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setPage(1);
+              }}
+              pageSizeOptions={[10, 20, 50, 100]}
+              loading={loading}
+              itemLabel="sản phẩm"
+            />
+          )}
+        </section>
+      ) : null}
+
+      {/* ===================================================================== */}
+      {/* DRAWER 1: CREATE PRODUCT                                              */}
+      {/* ===================================================================== */}
+      <AdminModalShell
+        open={createDrawerOpen && canWriteCatalog}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Thêm sản phẩm mới"
+        testId="catalog-create-product-drawer"
+        maxWidthClassName="max-w-3xl"
+        eyebrow=""
+        title="Thêm sản phẩm mới"
+        headerExtra={
+          <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
+            Đầy đủ ảnh mẫu mặc, ảnh mặt trước, ảnh mặt sau khi rê chuột, màu
+            sắc, dải kích cỡ và giá bán thực tế trên trang bán hàng.
+          </p>
+        }
+        onClose={() => setCreateDrawerOpen(false)}
+        onSubmit={handleCreateProduct}
+        cancelLabel="Hủy bỏ"
+        submitLabel={
+          newShelfStatus === ProductStatus.PUBLISHED
+            ? 'Lưu & Mở bán ngay'
+            : 'Lưu bản nháp'
+        }
+        submittingLabel="Đang lưu sản phẩm..."
+        submitting={creatingProduct}
+        submitTestId="catalog-create-product-submit-btn"
+      >
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
+          {/* 1) Core Product Info */}
+          <div className="grid gap-3.5 sm:grid-cols-2">
+            <label className="block sm:col-span-2">
+              <span className={`font-medium ${secondaryCls}`}>
+                Tên sản phẩm hiển thị *
+              </span>
+              <input
+                type="text"
+                required
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="VD: Áo Thun Cổ Tròn Nam Cotton Compact 240gsm"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label className="block sm:col-span-2">
+              <span className={`font-medium ${secondaryCls}`}>
+                Điểm nhấn ngắn dưới tên sản phẩm
+              </span>
+              <input
+                type="text"
+                value={newSubtitle}
+                onChange={(e) => setNewSubtitle(e.target.value)}
+                placeholder="VD: Thoáng mát cả ngày · Bo cổ chống bai dão · Giữ phom sau 50 lần giặt"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Danh mục sản phẩm *
+              </span>
+              <select
+                value={newCategorySlug}
+                onChange={(e) => {
+                  const nextSlug = e.target.value;
+                  setNewCategorySlug(nextSlug);
+                  if (!isPerfumeCategorySlug(nextSlug)) {
+                    setNewVolumeMl('');
+                  }
+                }}
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              >
+                {categoryHierarchy.rows.length > 0 ? (
+                  categoryHierarchy.rows.map((row) => (
+                    <option key={row.category.slug} value={row.category.slug}>
+                      {row.selectLabel}
+                    </option>
+                  ))
+                ) : (
+                  <option value={newCategorySlug}>{newCategorySlug}</option>
+                )}
+              </select>
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Thương hiệu &amp; Dòng thiết kế
+              </span>
+              <select
+                value={newProductLineId}
+                onChange={(e) => setNewProductLineId(e.target.value)}
+                aria-label="Chọn Dòng thiết kế"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              >
+                <option value="">-- Mặc định thương hiệu TryVibe --</option>
+                {orderedProductLines.map((line) => (
+                  <option key={line.id} value={line.id}>
+                    {line.nameVi} (/{line.slug})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block sm:col-span-2">
+              <span className={`font-medium ${secondaryCls}`}>
+                Mô tả chi tiết thiết kế &amp; công năng
+              </span>
+              <textarea
+                rows={2}
+                value={newDescription}
+                onChange={(e) => setNewDescription(e.target.value)}
+                placeholder="Mô tả chi tiết phom dáng, cảm giác mặc, hoàn cảnh sử dụng và hướng dẫn bảo quản..."
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+          </div>
+
+          {/* 2) :3000 Pricing */}
+          {(() => {
+            const msrpInfo = computeYaMeMsrpPricing(Number(newBasePrice));
+            return (
+              <div className={`space-y-3 rounded-2xl border p-3.5 ${subCardCls}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    Giá niêm yết &amp; Giá bán thực tế
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 font-semibold ${
+                        msrpInfo.is7kEnding
+                          ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {msrpInfo.is7kEnding
+                        ? '✓ Chuẩn giá đuôi ...7.000₫'
+                        : `Gợi ý đuôi ...7.000₫: ${FORMAT_VND(msrpInfo.msrp7k)}`}
+                    </span>
+                    {!msrpInfo.is7kEnding ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewBasePrice(String(msrpInfo.msrp7k));
+                          setNewSalePrice(String(msrpInfo.baseline5Pct));
+                        }}
+                        className="rounded-full border border-[var(--adm-text)] px-2.5 py-0.5 font-semibold hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
+                      >
+                        Áp {FORMAT_VND(msrpInfo.msrp7k)}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div
+                  className={`grid gap-3 ${
+                    showCostPrice ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                  }`}
+                >
+                  <label className="block">
+                    <span className={`font-medium ${secondaryCls}`}>
+                      Giá niêm yết gốc (VND) *
+                    </span>
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      value={newBasePrice}
+                      onChange={(e) => setNewBasePrice(e.target.value)}
+                      className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono tabular-nums outline-none ${inputCls}`}
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className={`font-medium ${secondaryCls}`}>
+                      Giá bán thực tế (VND) *
+                    </span>
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      value={newSalePrice}
+                      onChange={(e) => setNewSalePrice(e.target.value)}
+                      className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono tabular-nums outline-none ${inputCls}`}
+                    />
+                  </label>
+
+                  {showCostPrice ? (
+                    <label className="block">
+                      <span className={`font-medium ${secondaryCls}`}>
+                        Giá vốn nhập dự kiến (VND)
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={newCostPrice}
+                        onChange={(e) => setNewCostPrice(e.target.value)}
+                        className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono tabular-nums outline-none ${inputCls}`}
+                      />
+                    </label>
                   ) : null}
                 </div>
-              );
-            })}
-          </div>
-        )}
 
-        {/* Pagination Controls */}
-        <PaginationBar
-          page={pagination.page}
-          pageSize={pageSize}
-          totalItems={pagination.total}
-          onPageChange={(nextPage) => setPage(nextPage)}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
-            setPage(1);
-          }}
-          pageSizeOptions={[10, 12, 20, 50, 100]}
-          loading={loading}
-          itemLabel="SPU"
-        />
-      </section>
-
-      {/* Supplier Product Submissions Review Queue (Real Admin Review Comment Input!) */}
-      <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-        <div className="border-b border-[#B08A4A]/20 px-6 py-4">
-          <p className={`ledger-eyebrow ${goldTextCls}`}>
-            Duyệt mẫu Đối tác Nhà cung cấp (Supplier Submissions)
-          </p>
-          <h2 className="font-editorial mt-1 text-3xl">
-            Hàng đợi duyệt mẫu mới ({submissions.length})
-          </h2>
-        </div>
-
-        <div className="divide-y divide-[#B08A4A]/15">
-          {submissionsPag.paginatedItems.map((sub) => {
-            const isPending = sub.status === SubmissionStatus.PENDING_REVIEW;
-            const currentComment = submissionComments[sub.id] ?? '';
-            return (
-              <div
-                key={sub.id}
-                className="flex flex-col gap-3 px-6 py-4 text-xs lg:flex-row lg:items-start lg:justify-between"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="font-editorial text-2xl">
-                      {sub.proposedName}
-                    </strong>
-                    <span className="rounded-full bg-[#F4EBDA] px-2.5 py-0.5 font-mono text-[10px] text-[#8A672C]">
-                      {sub.status}
-                    </span>
-                  </div>
-                  <p className={`mt-1 ${mutedCls}`}>
-                    Supplier: <code>{sub.supplierId}</code> · Danh mục:{' '}
-                    <code>{sub.proposedCategorySlug}</code> · Chất liệu:{' '}
-                    {sub.fabricComposition}
-                  </p>
-                  <p className={`mt-0.5 font-mono text-[11px] ${secondaryCls}`}>
-                    Giá lẻ đề xuất: {FORMAT_VND(sub.suggestedRetailVnd ?? 0)}
-                    {showCostPrice && typeof sub.wholesaleCostVnd === 'number'
-                      ? ` · Giá sỉ: ${FORMAT_VND(sub.wholesaleCostVnd)}`
-                      : ''}
-                  </p>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className={mutedCls}>Áp nhanh ưu đãi mở bán:</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewSalePrice(String(msrpInfo.baseline5Pct))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 font-mono text-[10.5px]"
+                  >
+                    Giá thường -5% ({FORMAT_VND(msrpInfo.baseline5Pct)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewSalePrice(String(msrpInfo.launch20Pct))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 font-mono text-[10.5px]"
+                  >
+                    Ra mắt 7 ngày -20% ({FORMAT_VND(msrpInfo.launch20Pct)})
+                  </button>
                 </div>
-
-                {isPending ? (
-                  canWriteCatalog ? (
-                    <div className="w-full space-y-2 lg:w-[400px]">
-                      <textarea
-                        rows={2}
-                        data-testid={`submission-review-comment-${sub.id}`}
-                        value={currentComment}
-                        onChange={(e) =>
-                          setSubmissionComments((prev) => ({
-                            ...prev,
-                            [sub.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="Nhập nhận xét kiểm duyệt thực tế gửi Đối tác B2B (chất liệu, rập size, yêu cầu ảnh 3:4)..."
-                        className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
-                      />
-                      <div className="flex flex-wrap items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          data-testid={`submission-approve-${sub.id}`}
-                          disabled={reviewingSubmissionId === sub.id}
-                          onClick={() =>
-                            void handleReviewSubmission(sub.id, 'APPROVED')
-                          }
-                          className={`rounded-full px-4 py-1.5 text-[11px] uppercase tracking-[0.14em] disabled:opacity-45 ${
-                            darkMode
-                              ? 'bg-[#EBCF8F] text-[#1C1410] font-semibold'
-                              : 'bg-[#1C1410] text-[#EBCF8F]'
-                          }`}
-                        >
-                          Phê duyệt
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`submission-reject-${sub.id}`}
-                          disabled={reviewingSubmissionId === sub.id}
-                          onClick={() =>
-                            void handleReviewSubmission(sub.id, 'REJECTED')
-                          }
-                          className="rounded-full border border-[#8B2E2E]/60 px-4 py-1.5 text-[11px] uppercase tracking-[0.14em] text-[#8B2E2E] disabled:opacity-45 dark:text-rose-300"
-                        >
-                          Từ chối
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <span className="rounded-full border border-[#B08A4A]/35 px-3 py-1 font-mono text-[10px]">
-                      Chỉ đọc · Cần quyền catalog.product.write
-                    </span>
-                  )
-                ) : (
-                  <div className={`max-w-sm text-right ${mutedCls}`}>
-                    <p className="font-medium">Nhận xét gửi Đối tác:</p>
-                    <p className="mt-0.5 italic">
-                      {sub.reviewComment || 'Đã xử lý'}
-                    </p>
-                  </div>
-                )}
               </div>
             );
-          })}
+          })()}
 
-          {submissions.length === 0 ? (
-            <p className={`p-6 text-center text-xs ${mutedCls}`}>
-              Chưa có đề xuất mẫu từ đối tác nhà cung cấp.
+          {/* 3) 4 Real DB Photo Slots for :3000 Card, Hover Flip & AI Try-On */}
+          <div className="space-y-1.5">
+            <p className="font-semibold">
+              Bộ ảnh trưng bày sản phẩm &amp; Phòng thử đồ AI
             </p>
-          ) : null}
-        </div>
-        <PaginationBar
-          compact
-          page={submissionsPag.page}
-          pageSize={submissionsPag.pageSize}
-          totalItems={submissionsPag.totalItems}
-          onPageChange={submissionsPag.setPage}
-          onPageSizeChange={submissionsPag.setPageSize}
-          pageSizeOptions={submissionsPag.pageSizeOptions}
-          itemLabel="mẫu duyệt"
-        />
-      </section>
-        </>
-      ) : null}
-
-      {/* Full SPU Edit Modal */}
-      {editingProduct ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Chỉnh sửa SPU sản phẩm"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveProductEdit}
-            className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  PATCH /api/v1/admin/products/:id
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Chỉnh sửa SPU: {editingProduct.name}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingProduct(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-4 grid gap-4 text-xs sm:grid-cols-2">
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>Tên sản phẩm (SPU) *</span>
-                <input
-                  type="text"
-                  required
-                  value={editingProduct.name}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      name: e.target.value,
-                    })
+            <SpuPrimaryMediaFields
+              idPrefix="create-spu"
+              lookbookMainUrl={newLookbookMainUrl}
+              rackFrontUrl={newRackFrontUrl}
+              rackBackUrl={newRackBackUrl}
+              tryonFlatAssetUrl={newTryonFlatAssetUrl}
+              inputCls={inputCls}
+              subCardCls={subCardCls}
+              secondaryCls={secondaryCls}
+              canWrite={canWriteCatalog}
+              onNotify={notify}
+              onChange={(patch) => {
+                if (patch.lookbookMainUrl !== undefined) {
+                  setNewLookbookMainUrl(patch.lookbookMainUrl);
+                }
+                if (patch.rackFrontUrl !== undefined) {
+                  setNewRackFrontUrl(patch.rackFrontUrl);
+                }
+                if (patch.rackBackUrl !== undefined) {
+                  setNewRackBackUrl(patch.rackBackUrl);
+                }
+                if (patch.tryonFlatAssetUrl !== undefined) {
+                  setNewTryonFlatAssetUrl(patch.tryonFlatAssetUrl);
+                  if (patch.tryonFlatAssetUrl.trim()) {
+                    setNewStylingDraft((prev) => ({
+                      ...prev,
+                      isTryonEnabled: true,
+                    }));
                   }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
+                }
+              }}
+            />
+          </div>
 
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>Phụ đề editorial (subtitle)</span>
-                <input
-                  type="text"
-                  value={editingProduct.subtitle}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      subtitle: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Danh mục</span>
-                <select
-                  value={editingProduct.categorySlug}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      categorySlug: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  {categories.map((cat) => (
-                    <option key={cat.slug} value={cat.slug}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Trạng thái hiển thị</span>
-                <select
-                  value={editingProduct.status}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      status: e.target.value as ProductStatus,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={ProductStatus.PUBLISHED}>PUBLISHED</option>
-                  <option value={ProductStatus.DRAFT}>DRAFT</option>
-                  <option value={ProductStatus.ARCHIVED}>ARCHIVED</option>
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Thương hiệu (brandId)</span>
-                <select
-                  value={editingProduct.brandId}
-                  onChange={(e) => {
-                    const nextBrandId = e.target.value;
-                    const currentLine = editingProduct.productLineId
-                      ? productLineById.get(editingProduct.productLineId)
-                      : null;
-                    const keepLine =
-                      currentLine &&
-                      (!nextBrandId || currentLine.brandId === nextBrandId);
-                    setEditingProduct({
-                      ...editingProduct,
-                      brandId: nextBrandId,
-                      productLineId: keepLine
-                        ? editingProduct.productLineId
-                        : '',
-                    });
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value="">-- Theo mặc định / chưa gắn --</option>
-                  {brands.map((brand) => (
-                    <option key={brand.id} value={brand.id}>
-                      {brand.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>
-                  Dòng sản phẩm (productLineId)
-                </span>
-                <select
-                  data-testid="catalog-edit-spu-product-line-select"
-                  value={editingProduct.productLineId}
-                  onChange={(e) => {
-                    const nextLineId = e.target.value;
-                    const matched = nextLineId
-                      ? productLineById.get(nextLineId)
-                      : null;
-                    setEditingProduct({
-                      ...editingProduct,
-                      productLineId: nextLineId,
-                      brandId: matched?.brandId ?? editingProduct.brandId,
-                    });
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value="">-- Chưa gắn Dòng sản phẩm --</option>
-                  {productLines
-                    .filter(
-                      (line) =>
-                        !editingProduct.brandId ||
-                        line.brandId === editingProduct.brandId,
-                    )
-                    .map((line) => (
-                      <option key={line.id} value={line.id}>
-                        {line.nameVi} ({line.code})
-                      </option>
-                    ))}
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Thành phần chất liệu vải</span>
-                <input
-                  type="text"
-                  value={editingProduct.fabricComposition}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      fabricComposition: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Định lượng vải (fabricWeight)</span>
-                <input
-                  type="text"
-                  value={editingProduct.fabricWeight}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      fabricWeight: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Phom dáng (fitType)</span>
-                <select
-                  value={editingProduct.fitType}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      fitType: e.target.value as FitType,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={FitType.SLIM}>SLIM</option>
-                  <option value={FitType.REGULAR}>REGULAR</option>
-                  <option value={FitType.RELAXED}>RELAXED</option>
-                  <option value={FitType.OVERSIZE}>OVERSIZE</option>
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Độ co giãn (stretchLevel)</span>
-                <select
-                  value={editingProduct.stretchLevel}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      stretchLevel: e.target.value as StretchLevel,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={StretchLevel.NONE}>NONE</option>
-                  <option value={StretchLevel.LIGHT}>LIGHT</option>
-                  <option value={StretchLevel.HIGH}>HIGH</option>
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Giới tính</span>
-                <select
-                  value={editingProduct.gender}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      gender: e.target.value as Gender,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={Gender.WOMEN}>WOMEN</option>
-                  <option value={Gender.MEN}>MEN</option>
-                  <option value={Gender.UNISEX}>UNISEX</option>
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Vùng thử đồ AI Try-On</span>
-                <select
-                  value={editingProduct.tryonGarmentCategory}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      tryonGarmentCategory: e.target
-                        .value as TryOnGarmentCategory,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={TryOnGarmentCategory.UPPER}>UPPER</option>
-                  <option value={TryOnGarmentCategory.LOWER}>LOWER</option>
-                  <option value={TryOnGarmentCategory.OVERALL}>OVERALL</option>
-                  <option value={TryOnGarmentCategory.NONE}>NONE</option>
-                </select>
-              </label>
-
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>Mô tả chi tiết sản phẩm</span>
-                <textarea
-                  rows={3}
-                  value={editingProduct.description}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      description: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>
-                  Ghi chú hiệu chỉnh size (fitCalibrationNote)
+          {/* 4) Initial Color Swatch, Quick Size Ladder & :3000 Shelf Status */}
+          <div className={`space-y-3 rounded-2xl border p-3.5 ${subCardCls}`}>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>
+                  Tên màu sắc khởi tạo *
                 </span>
                 <input
                   type="text"
-                  value={editingProduct.fitCalibrationNote}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      fitCalibrationNote: e.target.value,
-                    })
-                  }
+                  required
+                  value={newColorName}
+                  onChange={(e) => setNewColorName(e.target.value)}
+                  placeholder="VD: Đen Tuyền"
                   className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
                 />
               </label>
 
-              <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={editingProduct.isTryonEnabled}
-                  onChange={(e) =>
-                    setEditingProduct({
-                      ...editingProduct,
-                      isTryonEnabled: e.target.checked,
-                    })
-                  }
-                  className="accent-[#B08A4A]"
-                />
-                <span>Bật Phòng thử đồ ảo AI (isTryonEnabled)</span>
-              </label>
-            </div>
-
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setEditingProduct(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={savingProductEdit}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {savingProductEdit ? 'Đang lưu...' : 'Lưu cập nhật SPU'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {/* Add Variant / SKU Modal */}
-      {variantForm ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Thêm Variant và SKU mới"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveNewVariant}
-            className={`w-full max-w-lg rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  POST /api/v1/admin/products/:id/variants
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  Thêm Variant / SKU — {variantForm.productName}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setVariantForm(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
-
-            <div className="mt-4 grid gap-3.5 text-xs sm:grid-cols-2">
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>Mã SKU *</span>
-                <input
-                  type="text"
-                  required
-                  value={variantForm.skuCode}
-                  onChange={(e) =>
-                    setVariantForm({
-                      ...variantForm,
-                      skuCode: e.target.value.toUpperCase(),
-                    })
-                  }
-                  placeholder="TX-BLZ-KEM-XL"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Tên màu sắc *</span>
-                <input
-                  type="text"
-                  required
-                  value={variantForm.colorName}
-                  onChange={(e) =>
-                    setVariantForm({
-                      ...variantForm,
-                      colorName: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Mã màu Hex</span>
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>
+                  Mã chấm màu hiển thị
+                </span>
                 <div className="mt-1 flex items-center gap-2">
                   <input
                     type="color"
+                    aria-label="Chọn bảng màu"
                     value={
-                      /^#[0-9a-fA-F]{6}$/.test(variantForm.colorHex)
-                        ? variantForm.colorHex
-                        : '#1C1410'
+                      /^#[0-9a-fA-F]{6}$/.test(newColorHex)
+                        ? newColorHex
+                        : '#111111'
                     }
-                    onChange={(e) =>
-                      setVariantForm({
-                        ...variantForm,
-                        colorHex: e.target.value,
-                      })
-                    }
-                    className="h-9 w-10 rounded-lg border border-[#B08A4A]/40"
+                    onChange={(e) => setNewColorHex(e.target.value)}
+                    className="h-9 w-10 shrink-0 rounded-lg border border-[var(--adm-border-strong)]"
                   />
                   <input
                     type="text"
-                    value={variantForm.colorHex}
-                    onChange={(e) =>
-                      setVariantForm({
-                        ...variantForm,
-                        colorHex: e.target.value,
-                      })
-                    }
-                    className={`min-w-0 flex-1 rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+                    value={newColorHex}
+                    onChange={(e) => setNewColorHex(e.target.value)}
+                    className={`min-w-0 flex-1 rounded-xl border px-2.5 py-2 font-mono outline-none ${inputCls}`}
                   />
                 </div>
               </label>
 
-              <label>
-                <span className={secondaryCls}>Cỡ Size *</span>
+              <label className="block">
+                <span className={`font-medium ${secondaryCls}`}>
+                  Trạng thái mở bán *
+                </span>
                 <select
-                  value={variantForm.sizeCode}
+                  value={newShelfStatus}
                   onChange={(e) =>
-                    setVariantForm({
-                      ...variantForm,
-                      sizeCode: e.target.value as SizeCode,
-                    })
+                    setNewShelfStatus(e.target.value as ProductStatus)
                   }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-medium outline-none ${inputCls}`}
                 >
-                  {SIZE_OPTIONS.map((sz) => (
-                    <option key={sz} value={sz}>
-                      {sz}
-                    </option>
-                  ))}
+                  <option value={ProductStatus.PUBLISHED}>
+                    Mở bán ngay trên cửa hàng
+                  </option>
+                  <option value={ProductStatus.DRAFT}>
+                    Lưu bản nháp ẩn
+                  </option>
                 </select>
               </label>
+            </div>
 
-              <label>
-                <span className={secondaryCls}>Giá bán (VND) *</span>
-                <input
-                  type="number"
-                  required
-                  min={0}
-                  value={variantForm.priceVnd}
-                  onChange={(e) =>
-                    setVariantForm({
-                      ...variantForm,
-                      priceVnd: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
-
-              {showCostPrice ? (
-                <label>
-                  <span className={secondaryCls}>Giá vốn (costPriceVnd)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    value={variantForm.costPriceVnd}
-                    onChange={(e) =>
-                      setVariantForm({
-                        ...variantForm,
-                        costPriceVnd: e.target.value,
-                      })
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className={`font-medium ${secondaryCls}`}>
+                  Chọn nhanh dải kích cỡ mở bán ({newSelectedSizes.length} cỡ) *
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewSelectedSizes([
+                        SizeCode.S,
+                        SizeCode.M,
+                        SizeCode.L,
+                        SizeCode.XL,
+                        SizeCode.XXL,
+                      ])
                     }
-                    placeholder="Tùy chọn"
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-              ) : null}
-
-              <label>
-                <span className={secondaryCls}>Trọng lượng (gram)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={variantForm.weightGrams}
-                  onChange={(e) =>
-                    setVariantForm({
-                      ...variantForm,
-                      weightGrams: e.target.value,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label>
-                <span className={secondaryCls}>Mã vạch (barcode)</span>
-                <input
-                  type="text"
-                  value={variantForm.barcode}
-                  onChange={(e) =>
-                    setVariantForm({ ...variantForm, barcode: e.target.value })
-                  }
-                  placeholder="Tùy chọn"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px]"
+                  >
+                    Áo S–XXL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewSelectedSizes([
+                        SizeCode.W29,
+                        SizeCode.W30,
+                        SizeCode.W31,
+                        SizeCode.W32,
+                        SizeCode.W34,
+                      ])
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px]"
+                  >
+                    Quần 29–34
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewSelectedSizes([
+                        SizeCode.EU39,
+                        SizeCode.EU40,
+                        SizeCode.EU41,
+                        SizeCode.EU42,
+                        SizeCode.EU43,
+                      ])
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px]"
+                  >
+                    Giày 39–43
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewSelectedSizes([SizeCode.FREESIZE])}
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px]"
+                  >
+                    Freesize
+                  </button>
+                </div>
+              </div>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {QUICK_CREATE_SIZE_CHOICES.map((sz) => {
+                  const active = newSelectedSizes.includes(sz);
+                  return (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => toggleCreateSize(sz)}
+                      className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                        active
+                          ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                          : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text-muted)]'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+          </div>
 
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setVariantForm(null)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
+          {/* 5) Fabric, GSM Weight, Stretch, Fit System & Size Chart */}
+          <div className="grid gap-3.5 sm:grid-cols-2">
+            <label className="block sm:col-span-2">
+              <span className={`font-medium ${secondaryCls}`}>
+                Thành phần chất liệu vải *
+              </span>
+              <input
+                type="text"
+                required
+                value={newFabric}
+                onChange={(e) => setNewFabric(e.target.value)}
+                placeholder="VD: 100% Cotton Compact 2C 240gsm"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Định lượng vải (vd: 240gsm)
+              </span>
+              <input
+                type="text"
+                value={newFabricWeight}
+                onChange={(e) => setNewFabricWeight(e.target.value)}
+                placeholder="240gsm"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Độ co giãn vải
+              </span>
+              <select
+                value={newStretchLevel}
+                onChange={(e) =>
+                  setNewStretchLevel(e.target.value as StretchLevel)
+                }
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
               >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={savingVariant}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+                <option value={StretchLevel.NONE}>Không co giãn</option>
+                <option value={StretchLevel.LIGHT}>Co giãn nhẹ</option>
+                <option value={StretchLevel.HIGH}>Co giãn cao</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Hệ phom dáng (F1–F5)
+              </span>
+              <select
+                value={newFitType}
+                onChange={(e) => setNewFitType(e.target.value as FitType)}
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
               >
-                {savingVariant ? 'Đang tạo...' : 'Thêm Variant / SKU'}
-              </button>
+                {YAME_CANONICAL_FIT_CODES.map((code) => (
+                  <option key={code} value={code}>
+                    {YAME_FIT_LABELS_VI[code]}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>
+                Bảng thông số kích cỡ
+              </span>
+              <select
+                value={newSizeChartId}
+                onChange={(e) => setNewSizeChartId(e.target.value)}
+                aria-label="Chọn Bảng thông số Size"
+                data-testid="create-spu-size-chart-select"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              >
+                <option value="">-- Tự khớp theo danh mục --</option>
+                {sizeCharts.map((chart) => (
+                  <option key={chart.id} value={chart.id}>
+                    {chart.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {isPerfumeCategorySlug(newCategorySlug) ? (
+              <label className="block sm:col-span-2">
+                <span className={`font-medium ${secondaryCls}`}>
+                  Dung tích chai nước hoa (ml)
+                </span>
+                <select
+                  value={newVolumeMl}
+                  onChange={(e) => setNewVolumeMl(e.target.value)}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+                >
+                  <option value="">— Chọn dung tích —</option>
+                  <option value="8">8 ml (Chai bỏ túi)</option>
+                  <option value="50">50 ml (Chai tiêu chuẩn)</option>
+                </select>
+              </label>
+            ) : null}
+          </div>
+
+          {/* 5B) Collapsible Per-Size Measurements Table (Collapsed by default on Quick Create) */}
+          <ProductSizeMeasurementsSection
+            defaultOpen={false}
+            canWrite={canWriteCatalog}
+            overrideRows={newSizeMeasurementsOverride}
+            onChangeOverride={setNewSizeMeasurementsOverride}
+            selectedSizeChartId={newSizeChartId}
+            sizeCharts={sizeCharts}
+            fitType={newFitType}
+            categorySlug={newCategorySlug}
+            categoryId={newCategoryMeta?.id}
+            categoryName={newCategoryMeta?.name}
+            productName={newName}
+            activeSizeCodes={newSelectedSizes}
+            volumeMl={newVolumeMl.trim() ? Number(newVolumeMl) : null}
+            physicalWidthCm={
+              newStylingDraft.physicalWidthCm.trim()
+                ? Number(newStylingDraft.physicalWidthCm)
+                : null
+            }
+            inputCls={inputCls}
+            subCardCls={subCardCls}
+            mutedCls={mutedCls}
+          />
+
+          {/* 6A) Collapsible Packaging, Physical Specs, Warranty & Exchange Policy Accordion */}
+          <details className={`rounded-2xl border p-3.5 ${subCardCls}`}>
+            <summary className="cursor-pointer font-semibold select-none">
+              Quy cách đóng gói, Kích thước vật lý, Bảo hành &amp; Đổi cỡ 14
+              ngày
+            </summary>
+            <div
+              data-testid="yame-mens-spu-config-bar"
+              className="mt-3 grid gap-3 sm:grid-cols-2"
+            >
+              <SpuYaMePolicyFields
+                fitType={newFitType}
+                packQty={newPackQty}
+                volumeMl={newVolumeMl}
+                physicalWidthCm={newStylingDraft.physicalWidthCm}
+                warrantyDays={newWarrantyDays}
+                warrantyPolicy={newWarrantyPolicy}
+                exchangePolicy={newExchangePolicy}
+                hideFitSelect
+                showVolumeMl
+                compact
+                inputCls={inputCls}
+                secondaryCls={secondaryCls}
+                onChange={(patch) => {
+                  if (patch.fitType !== undefined) setNewFitType(patch.fitType);
+                  if (patch.packQty !== undefined) setNewPackQty(patch.packQty);
+                  if (patch.volumeMl !== undefined)
+                    setNewVolumeMl(patch.volumeMl);
+                  if (patch.physicalWidthCm !== undefined) {
+                    setNewWidthOverridden(true);
+                    setNewStylingDraft((prev) => ({
+                      ...prev,
+                      physicalWidthCm: patch.physicalWidthCm ?? '',
+                    }));
+                  }
+                  if (patch.warrantyDays !== undefined)
+                    setNewWarrantyDays(patch.warrantyDays);
+                  if (patch.warrantyPolicy !== undefined)
+                    setNewWarrantyPolicy(patch.warrantyPolicy);
+                  if (patch.exchangePolicy !== undefined)
+                    setNewExchangePolicy(patch.exchangePolicy);
+                }}
+              />
             </div>
-          </form>
+          </details>
+
+          {/* 6B) Collapsible AI Model Styling, Fabric Loupe & 3D .glb Accordion */}
+          <details className={`rounded-2xl border p-3.5 ${subCardCls}`}>
+            <summary className="cursor-pointer font-semibold select-none">
+              Phối đồ người mẫu AI, Soi thớ vải &amp; Mô hình 3D (.glb)
+            </summary>
+            <div className="mt-3 space-y-3">
+              <ModelStylingFabricSection
+                idPrefix="create-spu"
+                draft={newStylingDraft}
+                onChange={(patch, manualField) => {
+                  if (manualField === 'outfitSlot') setNewSlotOverridden(true);
+                  if (manualField === 'genderAffinity')
+                    setNewGenderOverridden(true);
+                  if (manualField === 'physicalWidthCm')
+                    setNewWidthOverridden(true);
+                  setNewStylingDraft((prev) => ({ ...prev, ...patch }));
+                }}
+                suggestedMeta={newStylingSuggestion}
+                isSlotOverridden={newSlotOverridden}
+                isGenderOverridden={newGenderOverridden}
+                onResetAutoSuggestion={() => {
+                  setNewSlotOverridden(false);
+                  setNewGenderOverridden(false);
+                  setNewWidthOverridden(false);
+                  setNewStylingDraft((prev) => ({
+                    ...prev,
+                    outfitSlot: newStylingSuggestion.outfitSlot,
+                    genderAffinity: newStylingSuggestion.genderAffinity,
+                    physicalWidthCm:
+                      newStylingSuggestion.suggestedPhysicalWidthCm
+                        ? String(newStylingSuggestion.suggestedPhysicalWidthCm)
+                        : prev.physicalWidthCm,
+                  }));
+                }}
+                errorMessage={newStylingError}
+                onErrorMessage={setNewStylingError}
+                canWrite={canWriteCatalog}
+                darkMode={darkMode}
+                inputCls={inputCls}
+                subCardCls={subCardCls}
+                mutedCls={mutedCls}
+                secondaryCls={secondaryCls}
+                goldTextCls={goldTextCls}
+                onNotify={notify}
+              />
+
+              <SpuGlbModelUploadCard
+                testIdPrefix="create-spu"
+                model3dUrl={newModel3dUrl}
+                uploading={uploadingGlbTarget === 'create'}
+                disabled={Boolean(uploadingGlbTarget)}
+                subCardCls={subCardCls}
+                goldTextCls={goldTextCls}
+                onUploadFile={(f) => void handleUploadGlbModel(f, 'create')}
+                onClear={() => setNewModel3dUrl(null)}
+              />
+            </div>
+          </details>
         </div>
-      ) : null}
+      </AdminModalShell>
+
+      {/* ===================================================================== */}
+      {/* DRAWER 2: QUICK MODEL STYLING & FABRIC LOUPE                          */}
+      {/* ===================================================================== */}
+      <AdminModalShell
+        open={Boolean(stylingDrawer)}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Cấu hình Phối đồ Người mẫu và Soi vải"
+        testId="catalog-styling-meta-drawer"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        title={
+          stylingDrawer ? (
+            <span title={stylingDrawer.productName} className="block truncate">
+              Phối đồ &amp; Soi vải — {stylingDrawer.productName}
+            </span>
+          ) : (
+            ''
+          )
+        }
+        headerExtra={
+          stylingDrawer ? (
+            <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
+              Danh mục: {stylingDrawer.categoryName} (/{stylingDrawer.categorySlug})
+            </p>
+          ) : null
+        }
+        onClose={() => setStylingDrawer(null)}
+        onSubmit={handleSaveStylingDrawer}
+        cancelLabel="Hủy bỏ"
+        submitLabel={canWriteCatalog ? 'Lưu Phối đồ & Soi vải' : undefined}
+        submittingLabel="Đang lưu cấu hình..."
+        submitting={savingStylingDrawer}
+        submitTestId="catalog-styling-meta-save-btn"
+      >
+        {stylingDrawer ? (
+          <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+            {(() => {
+              const drawerSuggestion = suggestProductStylingMeta({
+                categorySlug: stylingDrawer.categorySlug,
+                categoryName: stylingDrawer.categoryName,
+                productName: stylingDrawer.productName,
+                existingGender: stylingDrawer.gender,
+              });
+              return (
+                <ModelStylingFabricSection
+                  idPrefix="drawer-spu"
+                  draft={stylingDrawer}
+                  onChange={(patch) =>
+                    setStylingDrawer((prev) =>
+                      prev ? { ...prev, ...patch } : prev,
+                    )
+                  }
+                  suggestedMeta={drawerSuggestion}
+                  isSlotOverridden={
+                    stylingDrawer.outfitSlot !== drawerSuggestion.outfitSlot
+                  }
+                  isGenderOverridden={
+                    stylingDrawer.genderAffinity !==
+                    drawerSuggestion.genderAffinity
+                  }
+                  onResetAutoSuggestion={() =>
+                    setStylingDrawer((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            outfitSlot: drawerSuggestion.outfitSlot,
+                            genderAffinity: drawerSuggestion.genderAffinity,
+                            physicalWidthCm:
+                              drawerSuggestion.suggestedPhysicalWidthCm
+                                ? String(
+                                    drawerSuggestion.suggestedPhysicalWidthCm,
+                                  )
+                                : prev.physicalWidthCm,
+                          }
+                        : prev,
+                    )
+                  }
+                  errorMessage={stylingDrawerError}
+                  onErrorMessage={setStylingDrawerError}
+                  canWrite={canWriteCatalog}
+                  darkMode={darkMode}
+                  inputCls={inputCls}
+                  subCardCls={subCardCls}
+                  mutedCls={mutedCls}
+                  secondaryCls={secondaryCls}
+                  goldTextCls={goldTextCls}
+                  onNotify={notify}
+                />
+              );
+            })()}
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                disabled={!canWriteCatalog}
+                checked={stylingDrawer.isTryonEnabled}
+                onChange={(e) =>
+                  setStylingDrawer((prev) =>
+                    prev
+                      ? { ...prev, isTryonEnabled: e.target.checked }
+                      : prev,
+                  )
+                }
+                className="accent-[var(--adm-text)]"
+              />
+              <span>
+                Cho phép phối đồ trên Người mẫu &amp; Phòng thử đồ ảo AI
+              </span>
+            </label>
+          </div>
+        ) : null}
+      </AdminModalShell>
+
+      {/* ===================================================================== */}
+      {/* DRAWERS 3 & 4: EDIT PRODUCT & ADD COLOR/SIZE VARIANT (:3000 SYNC)     */}
+      {/* ===================================================================== */}
+      <CatalogProductEditAndVariantDrawers
+        darkMode={darkMode}
+        canWriteCatalog={canWriteCatalog}
+        showCostPrice={showCostPrice}
+        editingProduct={editingProduct}
+        setEditingProduct={setEditingProduct}
+        savingProductEdit={savingProductEdit}
+        onSaveProductEdit={handleSaveProductEdit}
+        variantForm={variantForm}
+        setVariantForm={setVariantForm}
+        savingVariant={savingVariant}
+        onSaveNewVariant={handleSaveNewVariant}
+        categoryRows={categoryHierarchy.rows}
+        brands={brands}
+        productLines={productLines}
+        productLineById={productLineById}
+        sizeCharts={sizeCharts}
+        inputCls={inputCls}
+        subCardCls={subCardCls}
+        secondaryCls={secondaryCls}
+        mutedCls={mutedCls}
+        onNotify={notify}
+        editGlbSlot={
+          editingProduct ? (
+            <SpuGlbModelUploadCard
+              testIdPrefix="edit-spu"
+              model3dUrl={editingProduct.model3dUrl}
+              uploading={uploadingGlbTarget === 'edit'}
+              disabled={Boolean(uploadingGlbTarget)}
+              className="sm:col-span-2"
+              subCardCls={subCardCls}
+              goldTextCls={goldTextCls}
+              onUploadFile={(f) => void handleUploadGlbModel(f, 'edit')}
+              onClear={() =>
+                setEditingProduct({ ...editingProduct, model3dUrl: null })
+              }
+            />
+          ) : null
+        }
+      />
     </div>
   );
 }

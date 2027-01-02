@@ -1213,12 +1213,12 @@ flowchart LR
         P1["Pha 1 · Short DB TX\nSELECT ... FOR UPDATE SKIP LOCKED\nBatch 25 · Cấp Lease 30s"]
         P2["Pha 2 · Out-of-TX I/O\nPublish RabbitMQ atelier.events\nmessageId + traceparent"]
         P3_OK["Pha 3a · Thành công\npublished = TRUE · published_at = NOW()"]
-        P3_RETRY["Pha 3b · Lỗi tạm thời\nExponential Backoff 2s → 10s → 30s"]
-        P3_DLQ["Pha 3c · Quá 5 lần thử\nĐẩy *.dlq · dead_lettered_at = NOW()"]
+        P3_RETRY["Pha 3b · Lỗi tạm thời\n2s → 10s → 30s → 1 phút, rồi 5 phút/lần"]
+        P3_DLQ["Pha 3c · Quá 288 lần thử (~1 ngày)\nĐẩy *.dlq · dead_lettered_at = NOW()"]
         P1 --> P2
         P2 -->|"OK"| P3_OK
-        P2 -->|"Thử lại (1–4)"| P3_RETRY
-        P2 -->|"Đạt 5 lần thử"| P3_DLQ
+        P2 -->|"Thử lại (1–287)"| P3_RETRY
+        P2 -->|"Đạt 288 lần thử"| P3_DLQ
     end
 
     subgraph CONSUMER["Dịch vụ Đích (consumeEventIdempotently)"]
@@ -1234,10 +1234,10 @@ flowchart LR
     P2 -->|"AMQP Topic"| CLAIM
 ```
 
-**Thông số vận hành mặc định của `OutboxRelayRunner` (đã kiểm chứng qua 7 kịch bản trong `packages/db-client/src/outbox.spec.ts`):**
+**Thông số vận hành mặc định của `OutboxRelayRunner` (đã kiểm chứng qua 9 kịch bản trong `packages/db-client/src/outbox.spec.ts`):**
 - `pollIntervalMs`: `1000ms` · `batchSize`: `25` dòng/lượt · `leaseDurationMs`: `30_000ms` (giải phóng khóa giao dịch SQL trước khi thực hiện I/O mạng AMQP — loại bỏ hoàn toàn deadlock trên cả `pg.Pool` lẫn mutex PGlite).
-- `backoffScheduleMs` (`DEFAULT_OUTBOX_BACKOFF_MS`): `[2_000, 10_000, 30_000]` (**`2s → 10s → 30s`**).
-- `maxRetries` (`DEFAULT_OUTBOX_MAX_RETRIES`): **`5`** lần; khi chạm ngưỡng tự định tuyến tới đúng 4 hàng đợi chết (DLQ) hiển thị trên `AiOpsHealthTab`:
+- `backoffScheduleMs` (`DEFAULT_OUTBOX_BACKOFF_MS`): `[2_000, 10_000, 30_000, 60_000, 300_000]` (**`2s → 10s → 30s → 1 phút`**, sau đó **5 phút** một lần). Dòng nào tới hạn trước được gửi trước, nên tin lỗi lâu không chặn tin mới.
+- `maxRetries` (`DEFAULT_OUTBOX_MAX_RETRIES`): **`288`** lần (khoảng một ngày, để dịch vụ nhận khởi động lại vẫn không mất tin hoàn tiền); khi chạm ngưỡng tự định tuyến tới đúng 4 hàng đợi chết (DLQ) hiển thị trên `AiOpsHealthTab`:
   - `payment.*` → `payment.webhook.dlq`
   - `notify.*`, `notification.*`, `receipt.*`, `einvoice.*`, `review.*` → `notify.zns.dlq`
   - `tryon.*` → `tryon.jobs.dlq`

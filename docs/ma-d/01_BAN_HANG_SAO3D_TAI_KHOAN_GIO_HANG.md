@@ -8,7 +8,7 @@
 | **Phụ trách chính** | **TV2 — Lê Bảo** (`2380600137`) |
 | **Phối hợp thực hiện** | **TV1 — Quan Ngọc Như** (`2380601592`) & **TV3 — Huỳnh Anh Tuấn** (`2380602439`) |
 | **Khung thời gian Mã D** | **N11 – N16** *(6 ngày làm việc; kế thừa trực tiếp Mốc M2 ngày 10 đã chốt 100% Mã A–C)* |
-| **Ngân sách phân bổ Mã D** | **11,20 triệu đồng** *(theo [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc); Phí Cloud AI API = **`0,00 triệu đồng`**)* |
+| **Ngân sách phân bổ Mã D** | **11,20 triệu đồng** *(theo [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc); Phí Cloud AI API = **`0,00 triệu đồng`**)* |
 | **Kiến trúc thực thi** | **2 Cổng tách biệt v9.0** (`Storefront :3000`, `Admin Portal :3001`) → Zero-Trust BFF (`:4000`, 0 kết nối DB) → **8 NestJS Microservices** (`:4001..:4008`) |
 | **Phạm vi Đợt D1** | **3 dịch vụ lõi** (`auth-customer :4001`, `catalog-lookbook :4002`, `media-pipeline :4003` — **91 tệp** khôi phục sạch, giữ nguyên 3 `schema.sql` Mã C) + Sào đồ 3D (`rack-3d`) |
 
@@ -29,7 +29,7 @@
 
 ### 1.1. Đối chiếu Mô tả Mã D (BT04 / WBS) với Kiến trúc 2 Cổng + BFF + 8 Microservices
 
-Theo hồ sơ quản lý chi phí [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc) và cây phân rã công việc [WBS_nhóm_3.csv](../BT/BT_Buoi1/WBS_nhóm_3.csv) (nhánh `1.3 Phát triển và tích hợp`), **Mã D** (`N11–N16`, ngân sách **`11,20 triệu đồng`**, chủ trì **TV2 Lê Bảo**, phối hợp **TV1 Quan Ngọc Như** & **TV3 Huỳnh Anh Tuấn**) hiện thực hóa toàn bộ tầng nghiệp vụ website bán hàng dựa trên 3 trụ cột thiết kế đã nghiệm thu 100% tại [Mã C](../ma-c/README.md):
+Theo hồ sơ quản lý chi phí [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc) và cây phân rã công việc [WBS_nhóm_3.csv](../BT_Trên_Lớp/BaiTap2/WBS_nhóm_3.csv) (nhánh `1.3 Phát triển và tích hợp`), **Mã D** (`N11–N16`, ngân sách **`11,20 triệu đồng`**, chủ trì **TV2 Lê Bảo**, phối hợp **TV1 Quan Ngọc Như** & **TV3 Huỳnh Anh Tuấn**) hiện thực hóa toàn bộ tầng nghiệp vụ website bán hàng dựa trên 3 trụ cột thiết kế đã nghiệm thu 100% tại [Mã C](../ma-c/README.md):
 
 - **2 Cổng Giao diện tách biệt vật lý v9.0 (Zero Direct DB):**
   - **Storefront (`:3000`, `@atelier/storefront`):** 22 tuyến khách hàng theo ngôn ngữ Quiet Luxury ([01_UI_UX_DESIGN_SYSTEM_QUIET_LUXURY.md](../ma-c/01_UI_UX_DESIGN_SYSTEM_QUIET_LUXURY.md)) gồm Sào đồ 3D, Bộ sưu tập, PDP, Thương hiệu, Tạp chí Lookbook, Tài khoản/Loyalty, Giỏ hàng, Phối đồ 7 lớp, Thanh toán và Phòng Thử đồ AI 15 phút. Cách ly tuyệt đối `0` trường giá vốn `costPriceVnd` và `0` tuyến quản trị.
@@ -288,4 +288,4 @@ node scripts/check-git-safety.mjs
 
 ---
 
-*Tài liệu được đối chiếu trực tiếp với mã nguồn thực tế nhánh `Le_Bao` (`apps/storefront/src/features/rack-3d/*`, `apps/storefront/src/app/*`, `apps/admin-portal/src/components/tabs/*`, `services/auth-customer/src/*`, `services/catalog-lookbook/src/*`, `services/media-pipeline/src/*`), hồ sơ nghiệm thu [Mã A–C](../ma-c/README.md) và [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc).*
+*Tài liệu được đối chiếu trực tiếp với mã nguồn thực tế nhánh `Le_Bao` (`apps/storefront/src/features/rack-3d/*`, `apps/storefront/src/app/*`, `apps/admin-portal/src/components/tabs/*`, `services/auth-customer/src/*`, `services/catalog-lookbook/src/*`, `services/media-pipeline/src/*`), hồ sơ nghiệm thu [Mã A–C](../ma-c/README.md) và [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc).*

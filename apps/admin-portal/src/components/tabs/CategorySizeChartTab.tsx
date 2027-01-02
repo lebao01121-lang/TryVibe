@@ -2,11 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  COMBO_PACK_LADDER,
+  DUAL_SANDAL_SIZE_LADDER,
+  EU_SHOE_SIZE_LADDER,
   Gender,
+  MENS_ALPHA_SIZE_LADDER,
+  MENS_WAIST_SIZE_LADDER,
+  PERFUME_VOLUME_LADDER,
   Permission,
   Role,
   SizeCode,
-  hasPermission,
   type CategoryDto,
   type SizeChartDto,
 } from '@atelier/contracts';
@@ -16,12 +21,20 @@ import {
 } from '@atelier/motion-kit';
 import {
   adminFetch,
+  extractList,
   getAdminSession,
+  hasAdminPermission,
   type AdminStoredSession,
 } from '@/lib/api-client';
+import { slugifyVi } from '@/lib/admin-format';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '../AdminModalShell';
 import { PaginationBar } from '../PaginationBar';
 import { emitPortalToast } from '../PortalToastBanner';
+import {
+  buildOrderedCategoryHierarchy,
+  type AdminCategoryWithCount,
+} from './catalog/catalog-styling-meta-utils';
 
 export interface CategorySizeChartNotifyPayload {
   kind: 'success' | 'error' | 'info';
@@ -34,6 +47,8 @@ export interface CategorySizeChartTabProps {
   session?: AdminStoredSession | null;
   mfaVerified?: boolean;
   darkMode?: boolean;
+  embeddedInTaxonomy?: boolean;
+  fixedView?: ManagerSubTab;
   onNotify?: (payload: CategorySizeChartNotifyPayload) => void;
   onRefreshOverview?: () => void;
 }
@@ -55,6 +70,7 @@ interface SizeChartRowDraft {
   hipMaxCm: string;
   shoulderCm: string;
   lengthCm: string;
+  footLengthCm?: string;
 }
 
 interface NormalizedSizeChart {
@@ -91,58 +107,43 @@ interface SizeChartFormState {
   rows: SizeChartRowDraft[];
 }
 
-const SIZE_CODE_OPTIONS: readonly SizeCode[] = [
-  SizeCode.XS,
-  SizeCode.S,
-  SizeCode.M,
-  SizeCode.L,
-  SizeCode.XL,
-  SizeCode.XXL,
-  SizeCode.FREESIZE,
-];
+const SIZE_CODE_OPTIONS: readonly SizeCode[] = Array.from(
+  new Set<SizeCode>([
+    ...MENS_ALPHA_SIZE_LADDER,
+    ...MENS_WAIST_SIZE_LADDER,
+    ...EU_SHOE_SIZE_LADDER,
+    ...DUAL_SANDAL_SIZE_LADDER,
+    ...PERFUME_VOLUME_LADDER,
+    ...COMBO_PACK_LADDER,
+    SizeCode.FREESIZE,
+  ]),
+);
 
 const STRETCH_META: Record<
   StretchOption,
-  { label: string; badgeCls: string }
+  { label: string; shortLabel: string; badgeCls: string }
 > = {
   NONE: {
-    label: 'NONE · Không co giãn (Lụa / Linen / Tweed)',
+    label: 'Không co giãn (Oxford / Denim nguyên bản / Khaki)',
+    shortLabel: 'Không co giãn',
     badgeCls: 'border-stone-400/40 bg-stone-500/10 text-stone-700 dark:text-stone-300',
   },
   LOW: {
-    label: 'LOW · Co giãn nhẹ (2–5%)',
+    label: 'Co giãn nhẹ (2–5%)',
+    shortLabel: 'Co giãn nhẹ',
     badgeCls: 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300',
   },
   MEDIUM: {
-    label: 'MEDIUM · Co giãn vừa (Cotton pha)',
+    label: 'Co giãn vừa (Cotton pha)',
+    shortLabel: 'Co giãn vừa',
     badgeCls: 'border-sky-500/40 bg-sky-500/15 text-sky-800 dark:text-sky-300',
   },
   HIGH: {
-    label: 'HIGH · Co giãn cao (Dệt kim / Thun)',
+    label: 'Co giãn cao (Dệt kim / Thun)',
+    shortLabel: 'Co giãn cao',
     badgeCls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300',
   },
 };
-
-function slugifyVi(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/gi, 'd')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-function extractList<T>(data: unknown, keys: string[]): T[] {
-  if (Array.isArray(data)) return data as T[];
-  if (data && typeof data === 'object') {
-    const rec = data as Record<string, unknown>;
-    for (const k of keys) {
-      if (Array.isArray(rec[k])) return rec[k] as T[];
-    }
-  }
-  return [];
-}
 
 function normalizeStretchLevel(raw: unknown): StretchOption {
   const s = String(raw ?? 'NONE').toUpperCase();
@@ -167,50 +168,117 @@ function createDefaultSizeRows(): SizeChartRowDraft[] {
   return [
     {
       sizeCode: SizeCode.S,
-      heightMinCm: '152',
-      heightMaxCm: '160',
-      weightMinKg: '44',
-      weightMaxKg: '50',
-      chestMinCm: '80',
-      chestMaxCm: '84',
-      waistMinCm: '62',
-      waistMaxCm: '66',
-      hipMinCm: '86',
-      hipMaxCm: '90',
-      shoulderCm: '36',
-      lengthCm: '62',
+      heightMinCm: '162',
+      heightMaxCm: '169',
+      weightMinKg: '53',
+      weightMaxKg: '61',
+      chestMinCm: '88',
+      chestMaxCm: '93',
+      waistMinCm: '72',
+      waistMaxCm: '77',
+      hipMinCm: '89',
+      hipMaxCm: '94',
+      shoulderCm: '43',
+      lengthCm: '67',
+      footLengthCm: '',
     },
     {
       sizeCode: SizeCode.M,
-      heightMinCm: '158',
-      heightMaxCm: '166',
-      weightMinKg: '50',
-      weightMaxKg: '56',
-      chestMinCm: '84',
-      chestMaxCm: '88',
-      waistMinCm: '66',
-      waistMaxCm: '70',
-      hipMinCm: '90',
-      hipMaxCm: '94',
-      shoulderCm: '37.5',
-      lengthCm: '64',
+      heightMinCm: '168',
+      heightMaxCm: '175',
+      weightMinKg: '61',
+      weightMaxKg: '69',
+      chestMinCm: '93',
+      chestMaxCm: '98',
+      waistMinCm: '77',
+      waistMaxCm: '82',
+      hipMinCm: '94',
+      hipMaxCm: '99',
+      shoulderCm: '44.5',
+      lengthCm: '69',
+      footLengthCm: '',
     },
     {
       sizeCode: SizeCode.L,
-      heightMinCm: '164',
-      heightMaxCm: '172',
-      weightMinKg: '56',
-      weightMaxKg: '64',
-      chestMinCm: '88',
-      chestMaxCm: '93',
-      waistMinCm: '70',
-      waistMaxCm: '76',
-      hipMinCm: '94',
-      hipMaxCm: '99',
-      shoulderCm: '39',
-      lengthCm: '66',
+      heightMinCm: '173',
+      heightMaxCm: '180',
+      weightMinKg: '69',
+      weightMaxKg: '78',
+      chestMinCm: '98',
+      chestMaxCm: '104',
+      waistMinCm: '82',
+      waistMaxCm: '88',
+      hipMinCm: '99',
+      hipMaxCm: '105',
+      shoulderCm: '46',
+      lengthCm: '71',
+      footLengthCm: '',
+    },
+    {
+      sizeCode: SizeCode.XL,
+      heightMinCm: '177',
+      heightMaxCm: '186',
+      weightMinKg: '78',
+      weightMaxKg: '88',
+      chestMinCm: '104',
+      chestMaxCm: '110',
+      waistMinCm: '88',
+      waistMaxCm: '95',
+      hipMinCm: '105',
+      hipMaxCm: '111',
+      shoulderCm: '47.5',
+      lengthCm: '73',
+      footLengthCm: '',
     },
   ];
+}
+
+function createMensWaistTemplateRows(): SizeChartRowDraft[] {
+  return (['29', '30', '31', '32', '34', '36'] as const).map((code, i) => ({
+    sizeCode: code as SizeCode,
+    heightMinCm: String(164 + i * 2),
+    heightMaxCm: String(174 + i * 2),
+    weightMinKg: String(56 + i * 5),
+    weightMaxKg: String(63 + i * 5),
+    chestMinCm: '',
+    chestMaxCm: '',
+    waistMinCm: String(74 + i * 3),
+    waistMaxCm: String(77 + i * 3),
+    hipMinCm: String(92 + i * 3),
+    hipMaxCm: String(96 + i * 3),
+    shoulderCm: '',
+    lengthCm: String(98 + i),
+    footLengthCm: '',
+  }));
+}
+
+function createMensShoeTemplateRows(): SizeChartRowDraft[] {
+  return (
+    [
+      ['39', '24.5'],
+      ['40', '25.2'],
+      ['41', '25.8'],
+      ['42', '26.5'],
+      ['43', '27.2'],
+      ['44', '27.8'],
+      ['45', '28.5'],
+    ] as const
+  ).map(([code, footCm]) => ({
+    sizeCode: code as SizeCode,
+    heightMinCm: '162',
+    heightMaxCm: '188',
+    weightMinKg: '52',
+    weightMaxKg: '95',
+    chestMinCm: '',
+    chestMaxCm: '',
+    waistMinCm: '',
+    waistMaxCm: '',
+    hipMinCm: '',
+    hipMaxCm: '',
+    shoulderCm: '',
+    lengthCm: footCm,
+    footLengthCm: footCm,
+  }));
 }
 
 function normalizeSizeChart(raw: Record<string, unknown>): NormalizedSizeChart {
@@ -240,6 +308,7 @@ function normalizeSizeChart(raw: Record<string, unknown>): NormalizedSizeChart {
             hipMaxCm: numToStr(r.hipMaxCm ?? r.hipMax ?? hip),
             shoulderCm: numToStr(r.shoulderCm),
             lengthCm: numToStr(r.lengthCm),
+            footLengthCm: numToStr(r.footLengthCm),
           };
         })
       : raw.sizeCode
@@ -260,17 +329,14 @@ function normalizeSizeChart(raw: Record<string, unknown>): NormalizedSizeChart {
               hipMaxCm: numToStr(raw.hipMax ?? raw.hipMaxCm),
               shoulderCm: numToStr(raw.shoulderCm),
               lengthCm: numToStr(raw.lengthCm),
+              footLengthCm: numToStr(raw.footLengthCm),
             },
           ]
         : [];
 
-  const rawGender = String(raw.gender ?? 'WOMEN').toUpperCase();
+  const rawGender = String(raw.gender ?? 'MEN').toUpperCase();
   const gender: Gender =
-    rawGender === 'MEN'
-      ? Gender.MEN
-      : rawGender === 'UNISEX'
-        ? Gender.UNISEX
-        : Gender.WOMEN;
+    rawGender === 'UNISEX' ? Gender.UNISEX : Gender.MEN;
 
   return {
     id: String(raw.id ?? ''),
@@ -302,9 +368,9 @@ const EMPTY_SIZE_CHART_FORM: SizeChartFormState = {
   code: '',
   name: '',
   categoryId: '',
-  garmentCategory: 'ao-blazer',
-  gender: Gender.WOMEN,
-  stretchLevel: 'NONE',
+  garmentCategory: 'ao-thun',
+  gender: Gender.MEN,
+  stretchLevel: 'MEDIUM',
   fitNote: '',
   rows: createDefaultSizeRows(),
 };
@@ -313,6 +379,8 @@ export function CategorySizeChartTab({
   roles: rolesProp,
   session: sessionProp,
   darkMode = false,
+  embeddedInTaxonomy = false,
+  fixedView,
   onNotify,
   onRefreshOverview,
 }: CategorySizeChartTabProps) {
@@ -323,7 +391,7 @@ export function CategorySizeChartTab({
   );
   const canWrite =
     roles.includes(Role.SUPER_ADMIN) ||
-    hasPermission(roles, Permission.CATALOG_PRODUCT_WRITE);
+    hasAdminPermission(roles, Permission.CATALOG_PRODUCT_WRITE);
 
   const notify = useCallback(
     (payload: CategorySizeChartNotifyPayload) => {
@@ -333,13 +401,18 @@ export function CategorySizeChartTab({
     [onNotify],
   );
 
-  const [subTab, setSubTab] = useState<ManagerSubTab>('CATEGORIES');
+  const [internalSubTab, setSubTab] = useState<ManagerSubTab>(
+    fixedView ?? 'CATEGORIES',
+  );
+  const subTab: ManagerSubTab = fixedView ?? internalSubTab;
 
   // Data
-  const [categories, setCategories] = useState<CategoryDto[]>([]);
+  const [categories, setCategories] = useState<AdminCategoryWithCount[]>([]);
   const [sizeCharts, setSizeCharts] = useState<NormalizedSizeChart[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [parentFilterSlug, setParentFilterSlug] = useState<string>('ALL');
+  const [categorySearch, setCategorySearch] = useState<string>('');
 
   // Category Modal
   const [catModalOpen, setCatModalOpen] = useState(false);
@@ -369,7 +442,7 @@ export function CategorySizeChartTab({
     ]);
 
     if (catRes.ok) {
-      const list = extractList<CategoryDto>(catRes.data, [
+      const list = extractList<AdminCategoryWithCount>(catRes.data, [
         'items',
         'categories',
         'list',
@@ -402,54 +475,38 @@ export function CategorySizeChartTab({
     void loadAll();
   }, [loadAll]);
 
-  const categoryById = useMemo(() => {
-    const map = new Map<string, CategoryDto>();
-    categories.forEach((c) => map.set(c.id, c));
-    return map;
-  }, [categories]);
+  const categoryHierarchy = useMemo(
+    () => buildOrderedCategoryHierarchy(categories),
+    [categories],
+  );
 
-  // Hierarchical tree ordering (roots -> children)
-  const categoryTreeRows = useMemo(() => {
-    const roots = categories.filter(
-      (c) => !c.parentId || !categoryById.has(c.parentId),
-    );
-    const childrenByParent = new Map<string, CategoryDto[]>();
-    for (const c of categories) {
-      if (c.parentId && categoryById.has(c.parentId)) {
-        const list = childrenByParent.get(c.parentId) ?? [];
-        list.push(c);
-        childrenByParent.set(c.parentId, list);
+  const filteredCategoryRows = useMemo(() => {
+    const q = categorySearch.trim().toLowerCase();
+    return categoryHierarchy.rows.filter((row) => {
+      if (parentFilterSlug !== 'ALL') {
+        const matchesParentBranch =
+          row.category.slug === parentFilterSlug ||
+          row.parentSlug === parentFilterSlug;
+        if (!matchesParentBranch) return false;
       }
-    }
-
-    const ordered: Array<{ category: CategoryDto; depth: number }> = [];
-    const visited = new Set<string>();
-    const visit = (node: CategoryDto, depth: number) => {
-      if (visited.has(node.id)) return;
-      visited.add(node.id);
-      ordered.push({ category: node, depth });
-      const kids = childrenByParent.get(node.id) ?? [];
-      kids.sort((a, b) => a.sortOrder - b.sortOrder);
-      for (const kid of kids) {
-        visit(kid, depth + 1);
+      if (q) {
+        const hay =
+          `${row.category.name} ${row.category.slug} ${row.parentSlug ?? ''} ${row.parentName ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-    };
-    roots.sort((a, b) => a.sortOrder - b.sortOrder);
-    for (const r of roots) visit(r, 0);
-    for (const c of categories) {
-      if (!visited.has(c.id)) ordered.push({ category: c, depth: 0 });
-    }
-    return ordered;
-  }, [categories, categoryById]);
+      return true;
+    });
+  }, [categoryHierarchy.rows, parentFilterSlug, categorySearch]);
 
-  const categoriesPag = usePagination(categoryTreeRows, {
-    defaultPageSize: 15,
-    pageSizeOptions: [10, 15, 20, 50],
-    resetDeps: [subTab],
+  const categoriesPag = usePagination(filteredCategoryRows, {
+    defaultPageSize: 20,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [subTab, parentFilterSlug, categorySearch],
   });
 
   const sizeChartsPag = usePagination(sizeCharts, {
     defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
     resetDeps: [subTab],
   });
 
@@ -661,6 +718,7 @@ export function CategorySizeChartTab({
         hipCm: avg(hipMinCm, hipMaxCm),
         shoulderCm: strToOptNum(r.shoulderCm),
         lengthCm: strToOptNum(r.lengthCm),
+        footLengthCm: strToOptNum(r.footLengthCm ?? ''),
       };
     });
 
@@ -754,182 +812,194 @@ export function CategorySizeChartTab({
   };
 
   // Theme tokens
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const secondaryCls = darkMode ? 'text-[#DFD2C2]' : 'text-[#5C4B41]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF] placeholder:text-[#8E7D6B] focus:border-[#EBCF8F]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#7A6A5B] focus:border-[#1C1410]';
-  const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
-  const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+  const cardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls = 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const secondaryCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls = 'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls = 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+  const rowHoverCls = 'hover:bg-[var(--adm-surface-subtle)]';
 
   return (
-    <div data-testid="category-size-chart-tab" className="space-y-6">
-      {/* Header & Sub-Tab Switcher */}
-      <section className={`rounded-3xl border p-6 ${cardCls}`}>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className={`ledger-eyebrow ${goldTextCls}`}>
-              Taxonomy &amp; Pattern Sizing Engine · AI Size Advisor Source of Truth
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl font-normal tracking-tight">
-              Cây Danh mục Sản phẩm &amp; Bảng Thông số Rập / Size
-            </h2>
-            <p className={`mt-1 text-xs leading-relaxed ${mutedCls}`}>
-              Quản trị cấu trúc danh mục phân cấp và thông số vòng ngực, eo, mông,
-              vai, chiều cao, cân nặng cùng mức độ co giãn vải (
-              <code>NONE | LOW | MEDIUM | HIGH</code>) phục vụ thuật toán tư vấn
-              size.
-            </p>
+    <div data-testid="category-size-chart-tab" className="space-y-4">
+      {/* Compact Header & Sub-Tab Switcher (hidden when parent locks fixedView) */}
+      {!fixedView ? (
+        <section className={`rounded-2xl border px-5 py-3.5 ${cardCls}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {!embeddedInTaxonomy ? (
+                <h2 className="mr-2 text-base font-semibold tracking-tight">
+                  Cây Danh mục &amp; Bảng Thông số Size
+                </h2>
+              ) : null}
+              <button
+                type="button"
+                data-testid="cat-size-subtab-categories"
+                onClick={() => setSubTab('CATEGORIES')}
+                className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                  subTab === 'CATEGORIES'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                Cây Danh mục Sản phẩm (
+                <AnimatedTelemetryNumber value={categories.length} />)
+              </button>
+              <button
+                type="button"
+                data-testid="cat-size-subtab-sizecharts"
+                onClick={() => setSubTab('SIZE_CHARTS')}
+                className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                  subTab === 'SIZE_CHARTS'
+                    ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                    : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
+                }`}
+              >
+                Bảng Thông số Kích cỡ (
+                <AnimatedTelemetryNumber value={sizeCharts.length} />)
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <div className="hidden w-52 sm:block">
+                <LiveStreamProgressBar
+                  percent={
+                    categories.length > 0
+                      ? Math.round(
+                          (categories.filter((c) => c.isActive).length /
+                            categories.length) *
+                            100,
+                        )
+                      : 0
+                  }
+                  tone="gold"
+                  height="xs"
+                  isDark={darkMode}
+                  label={`Đang hiển thị ${categories.filter((c) => c.isActive).length}/${categories.length} danh mục`}
+                  rightText={`${
+                    categories.length > 0
+                      ? Math.round(
+                          (categories.filter((c) => c.isActive).length /
+                            categories.length) *
+                            100,
+                        )
+                      : 0
+                  }%`}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                disabled={loading}
+                className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs disabled:opacity-50"
+              >
+                {loading ? 'Đang tải...' : 'Làm mới'}
+              </button>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadAll()}
-            disabled={loading}
-            className="rounded-full border border-[#B08A4A]/45 px-4 py-2 text-xs disabled:opacity-50"
-          >
-            {loading ? 'Đang tải...' : 'Làm mới'}
-          </button>
+          {errorMsg ? (
+            <div
+              role="alert"
+              className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/12 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+            >
+              {errorMsg}
+            </div>
+          ) : null}
+        </section>
+      ) : errorMsg ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/35 bg-rose-500/12 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+        >
+          {errorMsg}
         </div>
-
-        <div className="mt-5 flex flex-wrap gap-2">
-          <button
-            type="button"
-            data-testid="cat-size-subtab-categories"
-            onClick={() => setSubTab('CATEGORIES')}
-            className={`rounded-full px-4 py-2 text-xs font-medium transition-colors ${
-              subTab === 'CATEGORIES'
-                ? darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-                : darkMode
-                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-            }`}
-          >
-            1. Cây Danh mục · Categories (
-            <AnimatedTelemetryNumber value={categories.length} />)
-          </button>
-          <button
-            type="button"
-            data-testid="cat-size-subtab-sizecharts"
-            onClick={() => setSubTab('SIZE_CHARTS')}
-            className={`rounded-full px-4 py-2 text-xs font-medium transition-colors ${
-              subTab === 'SIZE_CHARTS'
-                ? darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-                : darkMode
-                  ? 'border border-[#B08A4A]/35 bg-[#231912] text-[#DFD2C2]'
-                  : 'border border-[#B08A4A]/35 bg-[#FBF7EF] text-[#5C4B41]'
-            }`}
-          >
-            2. Bảng Thông số Rập &amp; Size · Size Charts (
-            <AnimatedTelemetryNumber value={sizeCharts.length} />)
-          </button>
-        </div>
-
-        <div className="mt-4">
-          <LiveStreamProgressBar
-            percent={
-              categories.length > 0
-                ? Math.round(
-                    (categories.filter((c) => c.isActive).length /
-                      categories.length) *
-                      100,
-                  )
-                : 0
-            }
-            tone="gold"
-            height="xs"
-            isDark={darkMode}
-            label={`Tỷ lệ danh mục kích hoạt (${categories.filter((c) => c.isActive).length}/${categories.length}) · ${sizeCharts.length} bảng rập chuẩn hóa`}
-            rightText={`${
-              categories.length > 0
-                ? Math.round(
-                    (categories.filter((c) => c.isActive).length /
-                      categories.length) *
-                      100,
-                  )
-                : 0
-            }%`}
-          />
-        </div>
-
-        {errorMsg ? (
-          <div
-            role="alert"
-            className="mt-4 rounded-2xl border border-[#8B2E2E]/40 bg-[#FFF5F4] px-4 py-3 text-xs text-[#8B2E2E]"
-          >
-            {errorMsg}
-          </div>
-        ) : null}
-      </section>
+      ) : null}
 
       {/* SECTION A: Categories Tree CRUD */}
       {subTab === 'CATEGORIES' ? (
-        <section className={`overflow-hidden rounded-3xl border ${cardCls}`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 px-6 py-4">
+        <section className={`overflow-hidden rounded-2xl border ${cardCls}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-5 py-3.5">
             <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Hierarchical Categories · /api/v1/admin/categories
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                Cây Danh mục ({categories.length})
+              <h3 className="text-base font-semibold">
+                Cây Danh mục Sản phẩm ({categoryHierarchy.rootCount} nhóm cha ·{' '}
+                {categoryHierarchy.childCount} nhánh con ·{' '}
+                {categoryHierarchy.totalProductCount} sản phẩm)
               </h3>
             </div>
-            {canWrite ? (
-              <button
-                type="button"
-                data-testid="category-create-btn"
-                onClick={openCreateCategory}
-                className={`rounded-full px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Lọc theo danh mục cha"
+                value={parentFilterSlug}
+                onChange={(e) => setParentFilterSlug(e.target.value)}
+                className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
               >
-                + Thêm Danh mục
-              </button>
-            ) : null}
+                <option value="ALL">
+                  Tất cả nhóm cha ({categoryHierarchy.rootCount})
+                </option>
+                {categoryHierarchy.roots.map((r) => (
+                  <option key={r.category.id} value={r.category.slug}>
+                    {r.category.name} (/{r.category.slug}) · {r.productCount} SP
+                  </option>
+                ))}
+              </select>
+              <input
+                type="search"
+                value={categorySearch}
+                onChange={(e) => setCategorySearch(e.target.value)}
+                placeholder="Tìm tên danh mục, đường dẫn..."
+                className={`w-56 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+              />
+              {fixedView ? (
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  disabled={loading}
+                  className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs disabled:opacity-50"
+                >
+                  {loading ? 'Đang tải...' : 'Làm mới'}
+                </button>
+              ) : null}
+              {canWrite ? (
+                <button
+                  type="button"
+                  data-testid="category-create-btn"
+                  onClick={openCreateCategory}
+                  className="rounded-full bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)]"
+                >
+                  + Thêm danh mục
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {loading ? (
             <p className={`p-8 text-center text-xs ${mutedCls}`}>
               Đang tải cây danh mục...
             </p>
-          ) : categoryTreeRows.length === 0 ? (
+          ) : filteredCategoryRows.length === 0 ? (
             <p className={`p-8 text-center text-xs ${mutedCls}`}>
-              Chưa có danh mục nào trong cơ sở dữ liệu.
+              Không tìm thấy danh mục nào khớp điều kiện lọc.
             </p>
           ) : (
             <>
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto w-full">
               <table className="w-full text-left text-xs">
                 <thead className={`text-[10px] uppercase tracking-[0.14em] ${tableHeadCls}`}>
                   <tr>
                     <th className="whitespace-nowrap px-5 py-3">Tên Danh mục (Phân cấp)</th>
-                    <th className="whitespace-nowrap px-4 py-3">Slug</th>
+                    <th className="whitespace-nowrap px-4 py-3">Đường dẫn trang bán</th>
                     <th className="whitespace-nowrap px-4 py-3">Danh mục cha</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-center">Số sản phẩm</th>
                     <th className="whitespace-nowrap px-4 py-3 text-center">Thứ tự</th>
                     <th className="whitespace-nowrap px-4 py-3">Trạng thái</th>
                     <th className="whitespace-nowrap px-5 py-3 text-right">Thao tác</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#B08A4A]/15">
-                  {categoriesPag.paginatedItems.map(({ category, depth }) => {
-                    const parent = category.parentId
-                      ? categoryById.get(category.parentId)
-                      : null;
+                <tbody className="divide-y divide-[var(--adm-border)]">
+                  {categoriesPag.paginatedItems.map((row) => {
+                    const { category, depth, parentName, parentSlug, productCount, childCount } = row;
                     return (
                       <tr key={category.id} className={rowHoverCls}>
                         <td className="px-5 py-3.5">
@@ -942,43 +1012,68 @@ export function CategorySizeChartTab({
                                 ↳
                               </span>
                             ) : null}
-                            <div>
-                              <p className="font-medium">{category.name}</p>
+                            <div className="min-w-0">
+                              <p
+                                className="max-w-[260px] truncate font-medium"
+                                title={category.name}
+                              >
+                                {category.name}
+                                {depth === 0 && childCount > 0 ? (
+                                  <span className={`ml-1.5 font-mono text-[10px] ${mutedCls}`}>
+                                    ({childCount} con)
+                                  </span>
+                                ) : null}
+                              </p>
                               {category.description ? (
-                                <p className={`mt-0.5 text-[11px] ${mutedCls}`}>
+                                <p
+                                  className={`mt-0.5 max-w-[280px] truncate text-[11px] ${mutedCls}`}
+                                  title={category.description}
+                                >
                                   {category.description}
                                 </p>
                               ) : null}
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3.5 font-mono text-[11px]">
+                        <td className="whitespace-nowrap px-4 py-3.5 font-mono text-[11px]">
                           /{category.slug}
                         </td>
-                        <td className={`px-4 py-3.5 text-[11px] ${secondaryCls}`}>
-                          {parent ? parent.name : 'Danh mục gốc'}
+                        <td className={`whitespace-nowrap px-4 py-3.5 text-[11px] ${secondaryCls}`}>
+                          {parentSlug ? (
+                            <span title={`${parentName ?? ''} (/${parentSlug})`}>
+                              {parentName ? `${parentName} ` : ''}
+                              <code className="font-mono text-[10.5px]">
+                                (/{parentSlug})
+                              </code>
+                            </span>
+                          ) : (
+                            <span className="rounded-full border border-[var(--adm-border-strong)] px-2 py-0.5 font-mono text-[10px]">
+                              Danh mục cha (Gốc)
+                            </span>
+                          )}
                         </td>
-                        <td className="adm-tabular px-4 py-3.5 text-center font-mono">
+                        <td className="whitespace-nowrap px-4 py-3.5 text-center font-mono tabular-nums">
+                          <span className="inline-flex rounded-full bg-[var(--adm-surface-subtle)] px-2.5 py-0.5 text-[10.5px] font-semibold">
+                            {productCount} sản phẩm
+                          </span>
+                        </td>
+                        <td className="adm-tabular whitespace-nowrap px-4 py-3.5 text-center font-mono">
                           {category.sortOrder}
                         </td>
-                        <td className="px-4 py-3.5">
+                        <td className="px-4 py-3.5 whitespace-nowrap">
                           <button
                             type="button"
                             disabled={!canWrite}
                             onClick={() =>
                               void handleToggleCategoryActive(category)
                             }
-                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold transition-opacity disabled:opacity-60 ${
+                            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition-opacity disabled:opacity-60 ${
                               category.isActive
-                                ? darkMode
-                                  ? 'border-emerald-500/45 bg-emerald-950/55 text-emerald-300'
-                                  : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
-                                : darkMode
-                                  ? 'border-[#7A6A5B]/45 bg-[#261E19] text-[#B4A391]'
-                                  : 'border-[#7A6A5B]/35 bg-[#F4EBDA] text-[#5C4B41]'
+                                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
                             }`}
                           >
-                            {category.isActive ? 'ACTIVE' : 'INACTIVE'}
+                            {category.isActive ? '● Đang hiển thị' : '● Đang ẩn'}
                           </button>
                         </td>
                         <td className="px-5 py-3.5 text-right">
@@ -987,7 +1082,7 @@ export function CategorySizeChartTab({
                               <button
                                 type="button"
                                 onClick={() => openEditCategory(category)}
-                                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-[11px]"
+                                className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px]"
                               >
                                 Sửa
                               </button>
@@ -998,14 +1093,14 @@ export function CategorySizeChartTab({
                                     onClick={() =>
                                       void handleDeleteCategory(category)
                                     }
-                                    className="rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10.5px] font-semibold text-white"
+                                    className="rounded-full bg-[#C81E1E] px-2.5 py-1 text-[10.5px] font-semibold text-white"
                                   >
                                     Xác nhận
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setConfirmDeleteCatId(null)}
-                                    className="rounded-full border border-[#B08A4A]/40 px-2 py-1 text-[10.5px]"
+                                    className="rounded-full border border-[var(--adm-border-strong)] px-2 py-1 text-[10.5px]"
                                   >
                                     Hủy
                                   </button>
@@ -1016,7 +1111,7 @@ export function CategorySizeChartTab({
                                   onClick={() =>
                                     setConfirmDeleteCatId(category.id)
                                   }
-                                  className="rounded-full border border-[#8B2E2E]/45 px-3 py-1 text-[11px] text-[#8B2E2E] dark:text-rose-300"
+                                  className="rounded-full border border-[#C81E1E]/35 px-3 py-1 text-[11px] text-[#C81E1E] dark:text-rose-300"
                                 >
                                   Xóa
                                 </button>
@@ -1050,30 +1145,35 @@ export function CategorySizeChartTab({
 
       {/* SECTION B: Size Charts CRUD */}
       {subTab === 'SIZE_CHARTS' ? (
-        <section className={`rounded-3xl border p-6 ${cardCls}`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
+        <section className={`rounded-2xl border p-5 ${cardCls}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] pb-3.5">
             <div>
-              <p className={`ledger-eyebrow ${goldTextCls}`}>
-                Pattern Measurements &amp; Stretch Matrix · /api/v1/admin/size-charts
-              </p>
-              <h3 className="font-editorial mt-0.5 text-2xl">
-                Bảng Thông số Rập &amp; Size ({sizeCharts.length})
+              <h3 className="text-base font-semibold">
+                Bảng Thông số Kích cỡ &amp; Tư vấn Size ({sizeCharts.length})
               </h3>
             </div>
-            {canWrite ? (
-              <button
-                type="button"
-                data-testid="sizechart-create-btn"
-                onClick={openCreateChart}
-                className={`rounded-full px-5 py-2 text-xs font-medium uppercase tracking-[0.14em] ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                + Tạo Bảng Size mới
-              </button>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              {fixedView ? (
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  disabled={loading}
+                  className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1.5 text-xs disabled:opacity-50"
+                >
+                  {loading ? 'Đang tải...' : 'Làm mới'}
+                </button>
+              ) : null}
+              {canWrite ? (
+                <button
+                  type="button"
+                  data-testid="sizechart-create-btn"
+                  onClick={openCreateChart}
+                  className="rounded-full bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)]"
+                >
+                  + Thêm bảng size
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {loading ? (
@@ -1094,22 +1194,22 @@ export function CategorySizeChartTab({
                     key={chart.id}
                     className={`overflow-hidden rounded-2xl border ${subCardCls}`}
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#B08A4A]/20 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--adm-border)] p-4">
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
-                          <h4 className="font-editorial text-2xl">
+                          <h4 className="text-base font-semibold">
                             {chart.name}
                           </h4>
-                          <span className="rounded-full bg-[#1C1410] px-2.5 py-0.5 font-mono text-[10px] text-[#EBCF8F]">
+                          <span className="rounded-full bg-[var(--adm-text)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--adm-surface)]">
                             {chart.code || chart.garmentCategory}
                           </span>
-                          <span className="rounded-full border border-[#B08A4A]/35 px-2.5 py-0.5 font-mono text-[10px]">
-                            {chart.gender}
+                          <span className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-0.5 text-[10px] font-medium">
+                            {chart.gender === Gender.UNISEX ? 'Phi giới tính' : 'Nam'}
                           </span>
                           <span
-                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${stretchMeta.badgeCls}`}
+                            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${stretchMeta.badgeCls}`}
                           >
-                            Co giãn: {chart.stretchLevel}
+                            {stretchMeta.shortLabel}
                           </span>
                         </div>
                         {chart.fitNote ? (
@@ -1124,7 +1224,7 @@ export function CategorySizeChartTab({
                           <button
                             type="button"
                             onClick={() => openEditChart(chart)}
-                            className="rounded-full border border-[#B08A4A]/45 px-3.5 py-1 text-[11px]"
+                            className="rounded-full border border-[var(--adm-border-strong)] px-3.5 py-1 text-[11px]"
                           >
                             Sửa thông số
                           </button>
@@ -1135,14 +1235,14 @@ export function CategorySizeChartTab({
                                 onClick={() =>
                                   void handleDeleteSizeChart(chart)
                                 }
-                                className="rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10.5px] font-semibold text-white"
+                                className="rounded-full bg-[#C81E1E] px-2.5 py-1 text-[10.5px] font-semibold text-white"
                               >
                                 Xác nhận
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteChartId(null)}
-                                className="rounded-full border border-[#B08A4A]/40 px-2 py-1 text-[10.5px]"
+                                className="rounded-full border border-[var(--adm-border-strong)] px-2 py-1 text-[10.5px]"
                               >
                                 Hủy
                               </button>
@@ -1151,7 +1251,7 @@ export function CategorySizeChartTab({
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteChartId(chart.id)}
-                              className="rounded-full border border-[#8B2E2E]/45 px-3 py-1 text-[11px] text-[#8B2E2E] dark:text-rose-300"
+                              className="rounded-full border border-[#C81E1E]/35 px-3 py-1 text-[11px] text-[#C81E1E] dark:text-rose-300"
                             >
                               Xóa
                             </button>
@@ -1160,7 +1260,7 @@ export function CategorySizeChartTab({
                       ) : null}
                     </div>
 
-                    <div className="overflow-x-auto">
+                    <div className="overflow-x-auto w-full">
                       <table className="w-full text-left font-mono text-[11px]">
                         <thead className={`text-[10px] uppercase tracking-[0.12em] ${tableHeadCls}`}>
                           <tr>
@@ -1174,7 +1274,7 @@ export function CategorySizeChartTab({
                             <th className="px-3 py-2">Dài (cm)</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#B08A4A]/15">
+                        <tbody className="divide-y divide-[var(--adm-border)]">
                           {chart.rows.map((r, rIdx) => (
                             <tr key={`${chart.id}-${r.sizeCode}-${rIdx}`}>
                               <td className="px-4 py-2 font-bold">
@@ -1231,337 +1331,336 @@ export function CategorySizeChartTab({
         </section>
       ) : null}
 
-      {/* Category Create / Edit Modal */}
-      {catModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Chỉnh sửa Danh mục"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveCategory}
-            className={`w-full max-w-lg rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  Category Hierarchy CRUD
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {catForm.id ? `Sửa Danh mục: ${catForm.name}` : 'Thêm Danh mục mới'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setCatModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
-              >
-                Đóng
-              </button>
-            </div>
+      {/* Category Create / Edit Slide-Over Drawer */}
+      <AdminModalShell
+        open={catModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Chỉnh sửa Danh mục"
+        maxWidthClassName="max-w-lg"
+        eyebrow=""
+        title={
+          catForm.id ? `Sửa danh mục: ${catForm.name}` : 'Thêm danh mục sản phẩm mới'
+        }
+        onClose={() => setCatModalOpen(false)}
+        onSubmit={handleSaveCategory}
+        cancelLabel="Hủy bỏ"
+        submitLabel="Lưu danh mục"
+        submittingLabel="Đang lưu..."
+        submitting={catSaving}
+      >
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
+          <label className="block">
+            <span className={`font-medium ${secondaryCls}`}>Tên danh mục hiển thị trên cửa hàng *</span>
+            <input
+              type="text"
+              required
+              value={catForm.name}
+              onChange={(e) => {
+                const nextName = e.target.value;
+                setCatForm((prev) => ({
+                  ...prev,
+                  name: nextName,
+                  slug: prev.id ? prev.slug : slugifyVi(nextName),
+                }));
+              }}
+              placeholder="VD: Áo Khoác Bomber Nam"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+            />
+          </label>
 
-            <div className="mt-4 space-y-3.5 text-xs">
-              <label className="block">
-                <span className={secondaryCls}>Tên danh mục *</span>
-                <input
-                  type="text"
-                  required
-                  value={catForm.name}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    setCatForm((prev) => ({
-                      ...prev,
-                      name: nextName,
-                      slug: prev.id ? prev.slug : slugifyVi(nextName),
-                    }));
-                  }}
-                  placeholder="VD: Áo Khoác Dạ Tweed"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
+          <label className="block">
+            <span className={`font-medium ${secondaryCls}`}>Đường dẫn trang bộ sưu tập *</span>
+            <input
+              type="text"
+              required
+              value={catForm.slug}
+              onChange={(e) =>
+                setCatForm({ ...catForm, slug: e.target.value })
+              }
+              placeholder="ao-khoac-bomber-nam"
+              className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+            />
+          </label>
 
-              <label className="block">
-                <span className={secondaryCls}>Slug URL *</span>
-                <input
-                  type="text"
-                  required
-                  value={catForm.slug}
-                  onChange={(e) =>
-                    setCatForm({ ...catForm, slug: e.target.value })
-                  }
-                  placeholder="ao-khoac-da-tweed"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
+          <label className="block">
+            <span className={`font-medium ${secondaryCls}`}>Thuộc nhóm danh mục cha</span>
+            <select
+              value={catForm.parentId}
+              onChange={(e) =>
+                setCatForm({ ...catForm, parentId: e.target.value })
+              }
+              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+            >
+              <option value="">— Nhóm danh mục cha cấp 1 —</option>
+              {categoryHierarchy.roots
+                .filter((r) => r.category.id !== catForm.id)
+                .map((r) => (
+                  <option key={r.category.id} value={r.category.id}>
+                    {r.category.name} (/{r.category.slug}) · {r.productCount} SP
+                  </option>
+                ))}
+            </select>
+          </label>
 
-              <label className="block">
-                <span className={secondaryCls}>Danh mục cha (parentId)</span>
-                <select
-                  value={catForm.parentId}
-                  onChange={(e) =>
-                    setCatForm({ ...catForm, parentId: e.target.value })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value="">— Danh mục gốc (Root) —</option>
-                  {categories
-                    .filter((c) => c.id !== catForm.id)
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} (/{c.slug})
-                      </option>
-                    ))}
-                </select>
-              </label>
+          <label className="block">
+            <span className={`font-medium ${secondaryCls}`}>Mô tả ngắn danh mục</span>
+            <textarea
+              rows={3}
+              value={catForm.description}
+              onChange={(e) =>
+                setCatForm({ ...catForm, description: e.target.value })
+              }
+              placeholder="Mô tả phong cách và nhóm sản phẩm thuộc danh mục này..."
+              className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+            />
+          </label>
 
-              <label className="block">
-                <span className={secondaryCls}>Mô tả danh mục</span>
-                <textarea
-                  rows={2}
-                  value={catForm.description}
-                  onChange={(e) =>
-                    setCatForm({ ...catForm, description: e.target.value })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className={`font-medium ${secondaryCls}`}>Thứ tự sắp xếp trên Menu</span>
+              <input
+                type="number"
+                value={catForm.sortOrder}
+                onChange={(e) =>
+                  setCatForm({ ...catForm, sortOrder: e.target.value })
+                }
+                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+              />
+            </label>
 
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block">
-                  <span className={secondaryCls}>Thứ tự (sortOrder)</span>
-                  <input
-                    type="number"
-                    value={catForm.sortOrder}
-                    onChange={(e) =>
-                      setCatForm({ ...catForm, sortOrder: e.target.value })
-                    }
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                  />
-                </label>
-
-                <label className="flex cursor-pointer items-end gap-2 pb-2">
-                  <input
-                    type="checkbox"
-                    checked={catForm.isActive}
-                    onChange={(e) =>
-                      setCatForm({ ...catForm, isActive: e.target.checked })
-                    }
-                    className="accent-[#B08A4A]"
-                  />
-                  <span>Đang hoạt động (Active)</span>
-                </label>
-              </div>
-            </div>
-
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setCatModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={catSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {catSaving ? 'Đang lưu...' : 'Lưu Danh mục'}
-              </button>
-            </div>
-          </form>
+            <label className="flex cursor-pointer items-end gap-2 pb-2">
+              <input
+                type="checkbox"
+                checked={catForm.isActive}
+                onChange={(e) =>
+                  setCatForm({ ...catForm, isActive: e.target.checked })
+                }
+                className="accent-[var(--adm-text)]"
+              />
+              <span>Hiển thị trên thanh danh mục cửa hàng</span>
+            </label>
+          </div>
         </div>
-      ) : null}
+      </AdminModalShell>
 
-      {/* Size Chart Create / Edit Modal */}
-      {chartModalOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Chỉnh sửa Bảng Thông số Size"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0805]/65 p-4 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleSaveSizeChart}
-            className={`max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${cardCls}`}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-              <div>
-                <p className={`ledger-eyebrow ${goldTextCls}`}>
-                  Size Chart &amp; Pattern Measurements CRUD
-                </p>
-                <h3 className="font-editorial mt-0.5 text-2xl">
-                  {chartForm.id
-                    ? `Sửa Bảng Size: ${chartForm.name}`
-                    : 'Khởi tạo Bảng Thông số Rập & Size mới'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setChartModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-3 py-1 text-xs"
+      {/* Size Chart Create / Edit Slide-Over Drawer */}
+      <AdminModalShell
+        open={chartModalOpen}
+        darkMode={darkMode}
+        layout="drawer"
+        ariaLabel="Chỉnh sửa Bảng Thông số Size"
+        maxWidthClassName="max-w-4xl"
+        eyebrow=""
+        title={
+          chartForm.id
+            ? `Sửa bảng size: ${chartForm.name}`
+            : 'Thêm bảng thông số kích cỡ mới'
+        }
+        onClose={() => setChartModalOpen(false)}
+        onSubmit={handleSaveSizeChart}
+        cancelLabel="Hủy bỏ"
+        submitLabel="Lưu bảng thông số size"
+        submittingLabel="Đang lưu..."
+        submitting={chartSaving}
+      >
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <label className="sm:col-span-2">
+              <span className={`font-medium ${secondaryCls}`}>Tên bảng thông số kích cỡ *</span>
+              <input
+                type="text"
+                required
+                value={chartForm.name}
+                onChange={(e) =>
+                  setChartForm({ ...chartForm, name: e.target.value })
+                }
+                placeholder="VD: Bảng Size Áo Thun & Polo Nam F1–F5"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label>
+              <span className={`font-medium ${secondaryCls}`}>Mã bảng size</span>
+              <input
+                type="text"
+                value={chartForm.code}
+                onChange={(e) =>
+                  setChartForm({
+                    ...chartForm,
+                    code: e.target.value.toUpperCase(),
+                  })
+                }
+                placeholder="VD: SC-TEE-MEN"
+                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
+              />
+            </label>
+
+            <label>
+              <span className={`font-medium ${secondaryCls}`}>Danh mục áp dụng</span>
+              <select
+                value={chartForm.categoryId}
+                onChange={(e) => {
+                  const cid = e.target.value;
+                  const found = categories.find((c) => c.id === cid);
+                  setChartForm({
+                    ...chartForm,
+                    categoryId: cid,
+                    garmentCategory: found?.slug ?? chartForm.garmentCategory,
+                  });
+                }}
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
               >
-                Đóng
-              </button>
-            </div>
+                <option value="">— Chọn danh mục —</option>
+                {categoryHierarchy.rows.map((r) => (
+                  <option key={r.category.id} value={r.category.id}>
+                    {r.selectLabel}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-            <div className="mt-4 grid gap-4 sm:grid-cols-3 text-xs">
-              <label className="sm:col-span-2">
-                <span className={secondaryCls}>Tên Bảng Size *</span>
-                <input
-                  type="text"
-                  required
-                  value={chartForm.name}
-                  onChange={(e) =>
-                    setChartForm({ ...chartForm, name: e.target.value })
-                  }
-                  placeholder="VD: Rập Blazer Nữ Dáng Suông Atelier"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
+            <label>
+              <span className={`font-medium ${secondaryCls}`}>Giới tính áp dụng</span>
+              <select
+                value={chartForm.gender}
+                onChange={(e) =>
+                  setChartForm({
+                    ...chartForm,
+                    gender: e.target.value as Gender,
+                  })
+                }
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              >
+                <option value={Gender.MEN}>Nam</option>
+                <option value={Gender.UNISEX}>Phi giới tính (Unisex)</option>
+              </select>
+            </label>
 
-              <label>
-                <span className={secondaryCls}>Mã quy chuẩn (code)</span>
-                <input
-                  type="text"
-                  value={chartForm.code}
-                  onChange={(e) =>
-                    setChartForm({
-                      ...chartForm,
-                      code: e.target.value.toUpperCase(),
-                    })
-                  }
-                  placeholder="VD: SC-BLAZER-W"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono outline-none ${inputCls}`}
-                />
-              </label>
+            <label>
+              <span className={`font-medium ${secondaryCls}`}>
+                Độ co giãn vải *
+              </span>
+              <select
+                value={chartForm.stretchLevel}
+                onChange={(e) =>
+                  setChartForm({
+                    ...chartForm,
+                    stretchLevel: e.target.value as StretchOption,
+                  })
+                }
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              >
+                {(
+                  ['NONE', 'LOW', 'MEDIUM', 'HIGH'] as const
+                ).map((st) => (
+                  <option key={st} value={st}>
+                    {STRETCH_META[st].label}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-              <label>
-                <span className={secondaryCls}>Danh mục áp dụng</span>
-                <select
-                  value={chartForm.categoryId}
-                  onChange={(e) => {
-                    const cid = e.target.value;
-                    const found = categories.find((c) => c.id === cid);
-                    setChartForm({
-                      ...chartForm,
-                      categoryId: cid,
-                      garmentCategory: found?.slug ?? chartForm.garmentCategory,
-                    });
-                  }}
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value="">— Chọn danh mục —</option>
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.slug})
-                    </option>
-                  ))}
-                </select>
-              </label>
+            <label className="sm:col-span-3">
+              <span className={`font-medium ${secondaryCls}`}>Ghi chú phom dáng &amp; tư vấn chọn cỡ</span>
+              <input
+                type="text"
+                value={chartForm.fitNote}
+                onChange={(e) =>
+                  setChartForm({ ...chartForm, fitNote: e.target.value })
+                }
+                placeholder="VD: Phom ôm vai nhẹ, khách vai rộng nên chọn nhích 1 size..."
+                className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
+              />
+            </label>
+          </div>
 
-              <label>
-                <span className={secondaryCls}>Giới tính (gender)</span>
-                <select
-                  value={chartForm.gender}
-                  onChange={(e) =>
-                    setChartForm({
-                      ...chartForm,
-                      gender: e.target.value as Gender,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  <option value={Gender.WOMEN}>WOMEN (Nữ)</option>
-                  <option value={Gender.MEN}>MEN (Nam)</option>
-                  <option value={Gender.UNISEX}>UNISEX</option>
-                </select>
-              </label>
-
-              <label>
-                <span className={secondaryCls}>
-                  Độ co giãn vải (stretchLevel) *
-                </span>
-                <select
-                  value={chartForm.stretchLevel}
-                  onChange={(e) =>
-                    setChartForm({
-                      ...chartForm,
-                      stretchLevel: e.target.value as StretchOption,
-                    })
-                  }
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                >
-                  {(
-                    ['NONE', 'LOW', 'MEDIUM', 'HIGH'] as const
-                  ).map((st) => (
-                    <option key={st} value={st}>
-                      {STRETCH_META[st].label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="sm:col-span-3">
-                <span className={secondaryCls}>Ghi chú phom dáng &amp; tư vấn size</span>
-                <input
-                  type="text"
-                  value={chartForm.fitNote}
-                  onChange={(e) =>
-                    setChartForm({ ...chartForm, fitNote: e.target.value })
-                  }
-                  placeholder="VD: Phom ôm vai nhẹ, khách vai rộng nên chọn nhích 1 size..."
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 outline-none ${inputCls}`}
-                />
-              </label>
-            </div>
-
-            {/* Measurement Matrix Rows */}
-            <div className="mt-5">
-              <div className="flex items-center justify-between gap-2">
-                <p className={`text-xs font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
+          {/* Measurement Matrix Rows */}
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className={`text-xs font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
                   Ma trận Thông số theo Cỡ Size ({chartForm.rows.length} dòng)
                 </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setChartForm((prev) => ({
-                      ...prev,
-                      rows: [
-                        ...prev.rows,
-                        {
-                          sizeCode:
-                            SIZE_CODE_OPTIONS[
-                              prev.rows.length % SIZE_CODE_OPTIONS.length
-                            ] ?? SizeCode.XL,
-                          heightMinCm: '165',
-                          heightMaxCm: '175',
-                          weightMinKg: '60',
-                          weightMaxKg: '70',
-                          chestMinCm: '90',
-                          chestMaxCm: '96',
-                          waistMinCm: '74',
-                          waistMaxCm: '80',
-                          hipMinCm: '96',
-                          hipMaxCm: '102',
-                          shoulderCm: '40',
-                          lengthCm: '68',
-                        },
-                      ],
-                    }))
-                  }
-                  className="rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[11px]"
-                >
-                  + Thêm dòng Size
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChartForm((prev) => ({
+                        ...prev,
+                        name: prev.name || 'Bảng Size Áo Nam S–XXL (F1–F5)',
+                        code: prev.code || 'SC-MEN-TOPS',
+                        rows: createDefaultSizeRows(),
+                      }))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
+                  >
+                    Mẫu Áo Nam S–XXL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChartForm((prev) => ({
+                        ...prev,
+                        name: prev.name || 'Bảng Size Quần Jeans & Quần Tây Nam (29–36)',
+                        code: prev.code || 'SC-MEN-WAIST',
+                        rows: createMensWaistTemplateRows(),
+                      }))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
+                  >
+                    Mẫu Quần 29–36
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChartForm((prev) => ({
+                        ...prev,
+                        name: prev.name || 'Bảng Size Giày & Dép Nam (EU 39–45)',
+                        code: prev.code || 'SC-MEN-SHOES',
+                        rows: createMensShoeTemplateRows(),
+                      }))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px]"
+                  >
+                    Mẫu Giày 39–45
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChartForm((prev) => ({
+                        ...prev,
+                        rows: [
+                          ...prev.rows,
+                          {
+                            sizeCode:
+                              SIZE_CODE_OPTIONS[
+                                prev.rows.length % SIZE_CODE_OPTIONS.length
+                              ] ?? SizeCode.XL,
+                            heightMinCm: '170',
+                            heightMaxCm: '180',
+                            weightMinKg: '65',
+                            weightMaxKg: '75',
+                            chestMinCm: '96',
+                            chestMaxCm: '102',
+                            waistMinCm: '80',
+                            waistMaxCm: '86',
+                            hipMinCm: '98',
+                            hipMaxCm: '104',
+                            shoulderCm: '45',
+                            lengthCm: '70',
+                            footLengthCm: '',
+                          },
+                        ],
+                      }))
+                    }
+                    className="rounded-full border border-[var(--adm-border-strong)] px-3 py-1 text-[11px]"
+                  >
+                    + Thêm dòng Size
+                  </button>
+                </div>
               </div>
 
-              <div className="mt-2.5 overflow-x-auto rounded-2xl border border-[#B08A4A]/25">
+              <div className="mt-2.5 overflow-x-auto w-full rounded-2xl border border-[var(--adm-border)]">
                 <table className="w-full text-left font-mono text-[11px]">
                   <thead className={`text-[10px] uppercase ${tableHeadCls}`}>
                     <tr>
@@ -1569,14 +1668,15 @@ export function CategorySizeChartTab({
                       <th className="px-2 py-2">Cao (Min–Max cm)</th>
                       <th className="px-2 py-2">Nặng (Min–Max kg)</th>
                       <th className="px-2 py-2">Ngực (Min–Max)</th>
-                      <th className="px-2 py-2">Eo (Min–Max)</th>
+                      <th className="px-2 py-2">Eo/Lưng (Min–Max)</th>
                       <th className="px-2 py-2">Mông (Min–Max)</th>
                       <th className="px-2 py-2">Vai</th>
                       <th className="px-2 py-2">Dài</th>
+                      <th className="px-2 py-2">Dài chân (cm)</th>
                       <th className="px-2 py-2" />
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#B08A4A]/15">
+                  <tbody className="divide-y divide-[var(--adm-border)]">
                     {chartForm.rows.map((row, idx) => (
                       <tr key={`row-edit-${idx}`}>
                         <td className="px-2 py-2">
@@ -1748,7 +1848,21 @@ export function CategorySizeChartTab({
                             onChange={(e) =>
                               updateChartRow(idx, { lengthCm: e.target.value })
                             }
-                            placeholder="64"
+                            placeholder="69"
+                            className={`w-14 rounded-lg border px-1.5 py-1 ${inputCls}`}
+                          />
+                        </td>
+                        <td className="px-1.5 py-2">
+                          <input
+                            type="number"
+                            step="0.1"
+                            value={row.footLengthCm ?? ''}
+                            onChange={(e) =>
+                              updateChartRow(idx, {
+                                footLengthCm: e.target.value,
+                              })
+                            }
+                            placeholder="26.0"
                             className={`w-14 rounded-lg border px-1.5 py-1 ${inputCls}`}
                           />
                         </td>
@@ -1762,7 +1876,7 @@ export function CategorySizeChartTab({
                                   rows: prev.rows.filter((_, i) => i !== idx),
                                 }))
                               }
-                              className="text-[10px] text-[#8B2E2E] hover:underline dark:text-rose-300"
+                              className="text-[10px] text-[#C81E1E] hover:underline dark:text-rose-300"
                             >
                               Xóa
                             </button>
@@ -1774,30 +1888,8 @@ export function CategorySizeChartTab({
                 </table>
               </div>
             </div>
-
-            <div className="mt-6 flex justify-end gap-2.5 border-t border-[#B08A4A]/20 pt-4">
-              <button
-                type="button"
-                onClick={() => setChartModalOpen(false)}
-                className="rounded-full border border-[#B08A4A]/40 px-4 py-2 text-xs"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={chartSaving}
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {chartSaving ? 'Đang lưu...' : 'Lưu Bảng Thông số Size'}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+          </div>
+        </AdminModalShell>
     </div>
   );
 }

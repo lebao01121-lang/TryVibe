@@ -1,74 +1,89 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.atelier-admin-dark, .atelier-admin-dark *));
 @source "../../../../packages/motion-kit/src";
 @import "@atelier/ui-tokens/tokens.css";
 @import "@atelier/ui-tokens/theme.css";
 @import "@atelier/ui-tokens/live-telemetry-motion.css";
 
 :root {
-  --adm-cocoa: var(--cocoa, #1C1410);
-  --adm-ivory: var(--ivory, #FBF7EF);
-  --adm-cream: var(--cream, #F4EBDA);
-  --adm-gold: var(--gold, #B08A4A);
-  --adm-gold-hi: var(--gold-hi, #EBCF8F);
-  --adm-gold-deep: var(--gold-deep, #8A672C);
-  --adm-ink: var(--ink, #2B2019);
-  --adm-muted: var(--muted, #7A6A5B);
+  --adm-cocoa: var(--cocoa, #111111);
+  --adm-ivory: var(--ivory, #FFFFFF);
+  --adm-cream: var(--cream, #F6F6F5);
+  --adm-gold: var(--gold, #111111);
+  --adm-gold-hi: var(--gold-hi, #3F3F46);
+  --adm-gold-deep: var(--gold-deep, #18181B);
+  --adm-ink: var(--ink, #111111);
+  --adm-muted: var(--muted, #666660);
 
-  /* Enterprise Command Shell Semantic Tokens (Default: Kem Atelier Light) */
-  --adm-sidebar-bg: #16100C;
-  --adm-sidebar-border: rgba(176, 138, 74, 0.2);
-  --adm-canvas: #F7F1E6;
-  --adm-surface: #FFFDF9;
-  --adm-surface-subtle: #FBF7EF;
-  --adm-topbar-bg: rgba(255, 253, 249, 0.92);
-  --adm-border: rgba(176, 138, 74, 0.24);
-  --adm-border-strong: rgba(176, 138, 74, 0.45);
-  --adm-text: #1C1410;
-  --adm-text-muted: #7A6A5B;
+  /* Modern Retail Ops Workspace Semantic Tokens (Default: Crisp Light) */
+  --adm-sidebar-bg: #111214;
+  --adm-sidebar-border: rgba(255, 255, 255, 0.10);
+  --adm-canvas: #F6F6F7;
+  --adm-surface: #FFFFFF;
+  --adm-surface-subtle: #F6F6F5;
+  --adm-topbar-bg: rgba(255, 255, 255, 0.95);
+  --adm-border: #E5E5E3;
+  --adm-border-strong: #D4D4D0;
+  --adm-text: #111111;
+  --adm-text-muted: #666660;
 }
 
 .atelier-admin-dark {
-  --adm-canvas: #110C09;
-  --adm-surface: #1A130E;
-  --adm-surface-subtle: #231912;
-  --adm-topbar-bg: rgba(22, 16, 12, 0.92);
-  --adm-border: rgba(235, 207, 143, 0.16);
-  --adm-border-strong: rgba(235, 207, 143, 0.34);
-  --adm-text: #FBF7EF;
-  --adm-text-muted: #C2B3A3;
+  --adm-canvas: #0F1012;
+  --adm-surface: #17181C;
+  --adm-surface-subtle: #202227;
+  --adm-topbar-bg: rgba(15, 16, 18, 0.94);
+  --adm-border: rgba(255, 255, 255, 0.10);
+  --adm-border-strong: rgba(255, 255, 255, 0.20);
+  --adm-text: #F4F4F5;
+  --adm-text-muted: #A1A1AA;
 }
 
+html,
 body {
   background-color: var(--adm-canvas);
-  color: var(--adm-ink);
-  font-family: var(--sans, var(--font-be-vietnam-pro), system-ui, sans-serif);
-  -webkit-font-smoothing: antialiased;
+  color: var(--adm-text);
   overflow-x: hidden;
 }
 
+body {
+  font-family: var(--sans, var(--font-be-vietnam-pro), system-ui, sans-serif);
+  -webkit-font-smoothing: antialiased;
+}
+
+html[data-admin-shell-locked="true"],
+html[data-admin-shell-locked="true"] body {
+  position: relative;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden !important;
+  overflow: clip !important;
+  overscroll-behavior: none !important;
+}
+
 .font-editorial {
-  font-family: var(--serif, var(--font-cormorant), Georgia, "Times New Roman", serif);
+  font-family: var(--sans, var(--font-be-vietnam-pro), system-ui, sans-serif);
 }
 
 .font-script {
-  font-family: var(--script, var(--font-dancing-script), cursive, serif);
+  font-family: var(--sans, var(--font-be-vietnam-pro), system-ui, sans-serif);
 }
 
 .ledger-eyebrow {
   font-size: 0.6875rem;
-  letter-spacing: 0.24em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .adm-tabular {
   font-variant-numeric: tabular-nums;
 }
 
-/* Sleek Custom Scrollbars for Espresso Sidebar & Slide-Over Drawer */
+/* Sleek Custom Scrollbars for Retail Sidebar & Slide-Over Drawer */
 .adm-sidebar-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(176, 138, 74, 0.32) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 
 .adm-sidebar-scroll::-webkit-scrollbar {
@@ -80,12 +95,12 @@ body {
 }
 
 .adm-sidebar-scroll::-webkit-scrollbar-thumb {
-  background-color: rgba(176, 138, 74, 0.28);
+  background-color: rgba(255, 255, 255, 0.20);
   border-radius: 9999px;
 }
 
 .adm-sidebar-scroll::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(235, 207, 143, 0.45);
+  background-color: rgba(255, 255, 255, 0.36);
 }
 
 /* Smooth Slide-Over Entrance for Floating MCP Copilot Drawer */
@@ -132,20 +147,26 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
   z-index: 85;
 }
 
-/* Sleek Atelier Gold Scrollbars inside Modals & Drawers (replaces thick white OS scrollbar) */
+/* Sleek Neutral Scrollbars inside Main Scroll Canvas, Modals & Drawers */
+.adm-main-scroll,
 .adm-modal-scroll,
 [role="dialog"][aria-modal="true"] .overflow-y-auto,
 [role="dialog"][aria-modal="true"].overflow-y-auto {
   scrollbar-width: thin;
-  scrollbar-color: rgba(176, 138, 74, 0.42) transparent;
+  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
   overscroll-behavior: contain;
 }
 
+.adm-main-scroll::-webkit-scrollbar,
 .adm-modal-scroll::-webkit-scrollbar,
 [role="dialog"][aria-modal="true"] .overflow-y-auto::-webkit-scrollbar,
 [role="dialog"][aria-modal="true"].overflow-y-auto::-webkit-scrollbar {
   width: 6px;
   height: 6px;
+}
+
+.adm-main-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .adm-modal-scroll::-webkit-scrollbar-track,
@@ -155,26 +176,27 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
   margin: 10px 0;
 }
 
+.adm-main-scroll::-webkit-scrollbar-thumb,
 .adm-modal-scroll::-webkit-scrollbar-thumb,
 [role="dialog"][aria-modal="true"] .overflow-y-auto::-webkit-scrollbar-thumb,
 [role="dialog"][aria-modal="true"].overflow-y-auto::-webkit-scrollbar-thumb {
-  background-color: rgba(176, 138, 74, 0.38);
+  background-color: rgba(113, 113, 122, 0.35);
   border-radius: 9999px;
 }
 
+.adm-main-scroll::-webkit-scrollbar-thumb:hover,
 .adm-modal-scroll::-webkit-scrollbar-thumb:hover,
 [role="dialog"][aria-modal="true"] .overflow-y-auto::-webkit-scrollbar-thumb:hover,
 [role="dialog"][aria-modal="true"].overflow-y-auto::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(235, 207, 143, 0.62);
+  background-color: rgba(113, 113, 122, 0.58);
 }
 
 /* ============================================================================
- * Quiet Luxury Admin Copilot Messenger Drawer Scrollbar & 60fps Motion
- * (Synchronized 1:1 with Storefront Stylist Chat Window)
+ * Modern Retail Ops Admin Copilot Messenger Drawer Scrollbar & 60fps Motion
  * ============================================================================ */
 .adm-chat-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(176, 138, 74, 0.38) transparent;
+  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
 }
 
 .adm-chat-scroll::-webkit-scrollbar {
@@ -187,12 +209,12 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
 }
 
 .adm-chat-scroll::-webkit-scrollbar-thumb {
-  background: rgba(176, 138, 74, 0.32);
+  background: rgba(113, 113, 122, 0.35);
   border-radius: 9999px;
 }
 
 .adm-chat-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(138, 103, 44, 0.56);
+  background: rgba(113, 113, 122, 0.58);
 }
 
 @keyframes admChatBackdropIn {
@@ -250,7 +272,7 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
   }
 }
 
-@keyframes admChatChampagneSheen {
+@keyframes admChatNeutralSheen {
   0% {
     background-position: 200% 0;
   }
@@ -284,13 +306,13 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
 .adm-chat-shimmer {
   background: linear-gradient(
     90deg,
-    rgba(244, 235, 218, 0.72) 20%,
-    rgba(255, 252, 244, 0.98) 50%,
-    rgba(235, 207, 143, 0.34) 65%,
-    rgba(244, 235, 218, 0.72) 85%
+    rgba(228, 228, 231, 0.72) 20%,
+    rgba(244, 244, 245, 0.98) 50%,
+    rgba(212, 212, 216, 0.45) 65%,
+    rgba(228, 228, 231, 0.72) 85%
   );
   background-size: 220% 100%;
-  animation: admChatChampagneSheen 1.85s ease-in-out infinite;
+  animation: admChatNeutralSheen 1.85s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -299,9 +321,94 @@ main [role="dialog"][aria-modal="true"][data-modal-layer="nested"] {
   .adm-chat-msg-in,
   .adm-chat-typing-dot,
   .adm-chat-panel-reveal,
-  .adm-chat-shimmer {
+  .adm-chat-shimmer,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
     animation: none !important;
     transition: none !important;
     transform: none !important;
   }
+
+  [class*="backdrop-blur"] {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  [data-testid="admin-topbar"] {
+    background-color: #FFFFFF !important;
+  }
+
+  .atelier-admin-dark [data-testid="admin-topbar"] {
+    background-color: #0F1012 !important;
+  }
+}
+
+/* ============================================================================
+ * Low-End Device & Constrained Network Fast Path (60fps GPU-Safe Overrides)
+ * Disables GPU-heavy backdrop-filter blurs, decorative blur halos, and infinite
+ * pulse/beacon/shimmer animations cleanly while preserving workspace contrast.
+ * ============================================================================ */
+html[data-perf-tier='LOW'] [class*="backdrop-blur"],
+html[data-network-save='true'] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-perf-tier='LOW'] [data-testid="admin-topbar"],
+html[data-network-save='true'] [data-testid="admin-topbar"] {
+  background-color: #FFFFFF !important;
+}
+
+html[data-perf-tier='LOW'] .atelier-admin-dark [data-testid="admin-topbar"],
+html[data-network-save='true'] .atelier-admin-dark [data-testid="admin-topbar"] {
+  background-color: #0F1012 !important;
+}
+
+html[data-perf-tier='LOW'] .blur-3xl,
+html[data-perf-tier='LOW'] .blur-2xl,
+html[data-perf-tier='LOW'] .blur-xl {
+  filter: none !important;
+  opacity: 0.2 !important;
+}
+
+html[data-perf-tier='LOW'] .animate-pulse,
+html[data-perf-tier='LOW'] .animate-ping,
+html[data-perf-tier='LOW'] .animate-bounce,
+html[data-perf-tier='LOW'] .adm-chat-shimmer,
+html[data-perf-tier='LOW'] .adm-chat-typing-dot,
+html[data-perf-tier='LOW'] .adm-drawer-enter,
+html[data-perf-tier='LOW'] .adm-chat-backdrop-in,
+html[data-perf-tier='LOW'] .adm-chat-drawer-in,
+html[data-perf-tier='LOW'] .adm-chat-msg-in,
+html[data-perf-tier='LOW'] .adm-chat-panel-reveal,
+html[data-perf-tier='LOW'] .telemetry-anim,
+html[data-perf-tier='LOW'] .telemetry-anim::before,
+html[data-perf-tier='LOW'] .telemetry-anim::after,
+html[data-perf-tier='LOW'] .telemetry-beacon-ring,
+html[data-perf-tier='LOW'] .telemetry-beacon-ring-delay,
+html[data-perf-tier='LOW'] .telemetry-comet,
+html[data-perf-tier='LOW'] .telemetry-comet-fast,
+html[data-perf-tier='LOW'] .telemetry-sheen,
+html[data-perf-tier='LOW'] .telemetry-bar-wave,
+html[data-perf-tier='LOW'] .telemetry-radar,
+html[data-perf-tier='LOW'] .telemetry-orbital,
+html[data-perf-tier='LOW'] .telemetry-orbital-fast,
+html[data-perf-tier='LOW'] .telemetry-breathing,
+html[data-perf-tier='LOW'] .telemetry-ecg-path,
+html[data-perf-tier='LOW'] .telemetry-top-scanline::after,
+html[data-perf-tier='LOW'] .telemetry-spark-bar,
+html[data-perf-tier='LOW'] .telemetry-copilot-halo-ring,
+html[data-perf-tier='LOW'] .telemetry-tab-enter,
+html[data-perf-tier='LOW'] .telemetry-row-stagger {
+  animation: none !important;
+  animation-play-state: paused !important;
+  will-change: auto !important;
+}
+
+html[data-perf-tier='LOW'] .telemetry-beacon-ring,
+html[data-perf-tier='LOW'] .telemetry-beacon-ring-delay,
+html[data-perf-tier='LOW'] .telemetry-radar,
+html[data-perf-tier='LOW'] .telemetry-sheen {
+  display: none !important;
 }

@@ -233,19 +233,19 @@ export function BiInventoryAgingHeatmapPanel({
 
   // Theme tokens
   const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
+    ? 'border-white/10 bg-[#17181C] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
   const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
+    ? 'border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+    const mutedCls = darkMode ? 'text-[#A1A1AA]' : 'text-[var(--adm-text-muted)]';
+  const goldTextCls = darkMode ? 'text-[#F4F4F5]' : 'text-[var(--adm-text-muted)]';
   const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
-  const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+    ? 'border-b border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+  const rowHoverCls = darkMode ? 'hover:bg-[#272930]' : 'hover:bg-[var(--adm-surface-subtle)]';
   const paginationCls = darkMode
-    ? '!border-[#B08A4A]/25 !bg-[#231912] [&_p]:!text-[#B4A391] [&_p_span]:!text-[#FBF7EF]'
+    ? '!border-[var(--adm-border)] !bg-[#202227] [&_p]:!text-[#A1A1AA] [&_p_span]:!text-[#F4F4F5]'
     : '';
 
   const getHeatmapCellClasses = (
@@ -257,8 +257,8 @@ export function BiInventoryAgingHeatmapPanel({
     const intensity = skuCount / maxCellSkuCount;
     const selectedRing = isSelected
       ? darkMode
-        ? 'ring-2 ring-[#EBCF8F] ring-offset-1 ring-offset-[#1A130E]'
-        : 'ring-2 ring-[#1C1410] ring-offset-1 ring-offset-[#FFFDF9]'
+        ? 'ring-2 ring-[var(--adm-text)] ring-offset-1 ring-offset-[#17181C]'
+        : 'ring-2 ring-[var(--adm-text)] ring-offset-1 ring-offset-white'
       : '';
 
     const isDeadStockZone =
@@ -273,8 +273,8 @@ export function BiInventoryAgingHeatmapPanel({
     if (skuCount === 0) {
       return `${selectedRing} ${
         darkMode
-          ? 'border-[#B08A4A]/15 bg-[#16100C]/65 text-[#7A6A5B]'
-          : 'border-[#B08A4A]/15 bg-[#FBF7EF]/60 text-[#9B8C7D]'
+          ? 'border-white/10 bg-black/65 text-[var(--adm-text-muted)]'
+          : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[#A1A1AA]'
       }`;
     }
 
@@ -285,8 +285,8 @@ export function BiInventoryAgingHeatmapPanel({
             ? 'border-rose-400/60 bg-rose-950/75 text-rose-100'
             : 'border-rose-500/40 bg-rose-950/45 text-rose-200'
           : intensity > 0.5
-            ? 'border-[#8B2E2E]/60 bg-[#FDE8E8] text-[#7A1E1E]'
-            : 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]'
+ ? 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]'
+ : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]'
       }`;
     }
 
@@ -297,8 +297,8 @@ export function BiInventoryAgingHeatmapPanel({
             ? 'border-emerald-400/60 bg-emerald-950/70 text-emerald-100'
             : 'border-emerald-500/40 bg-emerald-950/45 text-emerald-200'
           : intensity > 0.5
-            ? 'border-[#2E6B47]/55 bg-[#DDF5E7] text-[#144329]'
-            : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
+ ? 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]'
+ : 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]'
       }`;
     }
 
@@ -309,14 +309,14 @@ export function BiInventoryAgingHeatmapPanel({
       return `${selectedRing} ${
         darkMode
           ? 'border-amber-400/50 bg-amber-950/55 text-amber-100'
-          : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#8A4F0F]'
+          : 'border-[#B45309]/35 bg-[#B45309]/10 text-[#B45309]'
       }`;
     }
 
     return `${selectedRing} ${
       darkMode
-        ? 'border-[#EBCF8F]/40 bg-[#2C2017] text-[#FBF7EF]'
-        : 'border-[#B08A4A]/40 bg-[#F4EBDA] text-[#1C1410]'
+        ? 'border-white/20 bg-[#202227] text-[#F4F4F5]'
+        : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]'
     }`;
   };
 
@@ -354,10 +354,10 @@ export function BiInventoryAgingHeatmapPanel({
                   summary.belowRopCount > 0
                     ? darkMode
                       ? 'border-amber-400/45 bg-amber-950/55 text-amber-300'
-                      : 'border-[#D9822B]/45 bg-[#FFF6E5] text-[#9A5B13]'
+                    : 'border-[#B45309]/35 bg-[#B45309]/10 text-[#B45309]'
                     : darkMode
                       ? 'border-emerald-400/40 bg-emerald-950/50 text-emerald-300'
-                      : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
+                      : 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]'
                 }`}
               >
                 {summary.belowRopCount} SKU dưới ROP
@@ -367,10 +367,10 @@ export function BiInventoryAgingHeatmapPanel({
                   summary.deadStockCandidateCount > 0
                     ? darkMode
                       ? 'border-rose-400/45 bg-rose-950/55 text-rose-300'
-                      : 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]'
+                    : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]'
                     : darkMode
                       ? 'border-emerald-400/40 bg-emerald-950/50 text-emerald-300'
-                      : 'border-[#2E6B47]/35 bg-[#EBF9F1] text-[#1E4B32]'
+                      : 'border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D]'
                 }`}
               >
                 {summary.deadStockCandidateCount} SKU tồn lâu cần xả
@@ -386,7 +386,7 @@ export function BiInventoryAgingHeatmapPanel({
           className={`mt-4 rounded-2xl border px-4 py-3 text-xs ${
             darkMode
               ? 'border-rose-500/45 bg-rose-950/40 text-rose-200'
-              : 'border-[#8B2E2E]/35 bg-[#FFF5F4] text-[#8B2E2E]'
+              : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]'
           }`}
         >
           {errorMessage}
@@ -450,7 +450,7 @@ export function BiInventoryAgingHeatmapPanel({
               (agingTotals?.days61To90 ?? 0) + (agingTotals?.days90Plus ?? 0) > 0
                 ? darkMode
                   ? 'text-rose-300'
-                  : 'text-[#8B2E2E]'
+                : 'text-[#C81E1E]'
                 : ''
             }`}
           >
@@ -487,7 +487,7 @@ export function BiInventoryAgingHeatmapPanel({
             <>
               <p
                 className={`adm-tabular mt-1 font-mono text-xl font-bold ${
-                  darkMode ? 'text-emerald-300' : 'text-[#1E4B32]'
+                darkMode ? 'text-emerald-300' : 'text-[#15803D]'
                 }`}
               >
                 {typeof summary?.gmroi === 'number'
@@ -510,7 +510,7 @@ export function BiInventoryAgingHeatmapPanel({
               (summary?.belowRopCount ?? 0) > 0
                 ? darkMode
                   ? 'text-amber-300'
-                  : 'text-[#9A5B13]'
+                : 'text-[#B45309]'
                 : ''
             }`}
           >
@@ -544,8 +544,8 @@ export function BiInventoryAgingHeatmapPanel({
               onClick={() => setSelectedCell(null)}
               className={`rounded-full border px-3 py-1 text-[11px] font-semibold ${
                 darkMode
-                  ? 'border-[#EBCF8F]/50 bg-[#1A130E] text-[#EBCF8F]'
-                  : 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
+                  ? 'border-white/20 bg-[#17181C] text-[#F4F4F5]'
+                  : 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
               }`}
             >
               Đang lọc ô ({selectedCell.strBand} × {selectedCell.agingColumn}) · Bỏ chọn ×
@@ -567,14 +567,14 @@ export function BiInventoryAgingHeatmapPanel({
                     col.riskTone === 'critical'
                       ? darkMode
                         ? 'border-rose-500/35 bg-rose-950/35 text-rose-300'
-                        : 'border-[#8B2E2E]/30 bg-[#FFF5F4] text-[#8B2E2E]'
+                      : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E]'
                       : col.riskTone === 'warn'
                         ? darkMode
                           ? 'border-amber-500/35 bg-amber-950/35 text-amber-300'
-                          : 'border-[#D9822B]/30 bg-[#FFF6E5] text-[#9A5B13]'
+                        : 'border-[#B45309]/35 bg-[#B45309]/10 text-[#B45309]'
                         : darkMode
-                          ? 'border-[#B08A4A]/25 bg-[#1A130E] text-[#EBCF8F]'
-                          : 'border-[#B08A4A]/25 bg-white text-[#1C1410]'
+                          ? 'border-white/10 bg-[#17181C] text-[#F4F4F5]'
+                          : 'border-[var(--adm-border)] bg-white text-[var(--adm-text)]'
                   }`}
                 >
                   {col.labelVi}
@@ -592,8 +592,8 @@ export function BiInventoryAgingHeatmapPanel({
                   <div
                     className={`flex flex-col justify-center rounded-xl border px-3 py-2.5 ${
                       darkMode
-                        ? 'border-[#B08A4A]/20 bg-[#1A130E]'
-                        : 'border-[#B08A4A]/20 bg-white'
+                        ? 'border-white/10 bg-[#17181C]'
+                        : 'border-[var(--adm-border)] bg-white'
                     }`}
                   >
                     <p className="font-mono text-xs font-bold">{row.labelVi}</p>
@@ -695,11 +695,11 @@ export function BiInventoryAgingHeatmapPanel({
                 className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition-colors ${
                   quickFilter === qKey
                     ? darkMode
-                      ? 'bg-[#EBCF8F] font-semibold text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
+                      ? 'bg-white font-semibold text-[#111111]'
+                      : 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                     : darkMode
-                      ? 'border border-[#B08A4A]/30 bg-[#231912] text-[#DFD2C2]'
-                      : 'border border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41]'
+                      ? 'border border-white/10 bg-[#202227] text-[#A1A1AA]'
+                      : 'border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
                 }`}
               >
                 {qLabel}
@@ -719,14 +719,14 @@ export function BiInventoryAgingHeatmapPanel({
               placeholder="Tìm mã SKU, sản phẩm, kho..."
               className={`w-full rounded-full border py-1.5 pr-3 pl-8 text-xs outline-none ${
                 darkMode
-                  ? 'border-[#B08A4A]/35 bg-[#16100C] text-[#FBF7EF] placeholder:text-[#7A6A5B]'
-                  : 'border-[#B08A4A]/35 bg-white text-[#1C1410] placeholder:text-[#8E7E6F]'
+                  ? 'border-white/20 bg-[#17181C] text-[#F4F4F5] placeholder:text-zinc-500'
+                  : 'border-[var(--adm-border-strong)] bg-white text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)]/70'
               }`}
             />
           </div>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+        <div className="overflow-hidden rounded-2xl border border-[var(--adm-border)]">
           <div className="w-full overflow-x-auto">
             <table className="w-full min-w-[880px] text-left text-xs">
               <thead
@@ -743,7 +743,7 @@ export function BiInventoryAgingHeatmapPanel({
                   <th className="px-4 py-3 text-right">Hành động AI (1 chạm)</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15">
+              <tbody className="divide-y divide-[var(--adm-border)]">
                 {loading && !healthData ? (
                   <tr>
                     <td colSpan={6} className={`px-4 py-8 text-center ${mutedCls}`}>
@@ -810,8 +810,8 @@ export function BiInventoryAgingHeatmapPanel({
                             <div
                               className={`mt-2 rounded-xl border p-2.5 font-mono text-[10px] ${
                                 darkMode
-                                  ? 'border-[#B08A4A]/25 bg-[#16100C] text-[#DFD2C2]'
-                                  : 'border-[#B08A4A]/25 bg-[#FBF7EF] text-[#4A3B31]'
+                                  ? 'border-white/10 bg-[#17181C] text-[#A1A1AA]'
+                                  : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]'
                               }`}
                             >
                               <p>
@@ -846,7 +846,7 @@ export function BiInventoryAgingHeatmapPanel({
                               isBelowRop
                                 ? darkMode
                                   ? 'text-amber-300'
-                                  : 'text-[#9A5B13]'
+                                : 'text-[#B45309]'
                                 : ''
                             }`}
                           >
@@ -890,7 +890,7 @@ export function BiInventoryAgingHeatmapPanel({
                         </td>
 
                         <td className="whitespace-nowrap px-3 py-3 tabular-nums">
-                          <div className="flex h-2 w-36 overflow-hidden rounded-full bg-[#B08A4A]/15">
+                          <div className="flex h-2 w-36 overflow-hidden rounded-full bg-[var(--adm-surface-subtle)]">
                             <div
                               style={{
                                 width: `${(item.agingQty.days0To30 / totalAgingQty) * 100}%`,
@@ -902,7 +902,7 @@ export function BiInventoryAgingHeatmapPanel({
                               style={{
                                 width: `${(item.agingQty.days31To60 / totalAgingQty) * 100}%`,
                               }}
-                              className="bg-[#B08A4A]"
+                              className="bg-[var(--adm-text)]"
                               title={`31–60d: ${item.agingQty.days31To60} sp`}
                             />
                             <div
@@ -959,7 +959,7 @@ export function BiInventoryAgingHeatmapPanel({
                                 item.capitalPriority
                                   ? darkMode
                                     ? 'text-emerald-300'
-                                    : 'text-[#1E4B32]'
+                                  : 'text-[#15803D]'
                                   : ''
                               }`}
                             >
@@ -987,8 +987,8 @@ export function BiInventoryAgingHeatmapPanel({
                                 onClick={() => handleTriggerNhapAiV2(item)}
                                 className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[10.5px] font-semibold transition-opacity hover:opacity-90 ${
                                   darkMode
-                                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                                    : 'bg-[#1C1410] text-[#EBCF8F]'
+                                    ? 'bg-white text-[#111111]'
+                                    : 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                                 }`}
                               >
                                 <SparklesIcon size={12} />
@@ -1004,7 +1004,7 @@ export function BiInventoryAgingHeatmapPanel({
                                 className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-[10.5px] font-semibold transition-colors ${
                                   darkMode
                                     ? 'border-rose-400/50 bg-rose-950/55 text-rose-200 hover:bg-rose-900/60'
-                                    : 'border-[#8B2E2E]/45 bg-[#FFF5F4] text-[#8B2E2E] hover:bg-[#FDE8E8]'
+                                    : 'border-[#C81E1E]/35 bg-[#C81E1E]/10 text-[#C81E1E] hover:bg-[#C81E1E]/10'
                                 }`}
                               >
                                 <BotIcon size={12} />
@@ -1040,7 +1040,7 @@ export function BiInventoryAgingHeatmapPanel({
 
         {effectiveCostRedacted ? (
           <p className={`mt-2.5 flex items-center gap-1.5 font-mono text-[10.5px] ${mutedCls}`}>
-            <ShieldLockIcon size={13} className="text-[#B08A4A]" />
+            <ShieldLockIcon size={13} className="text-[var(--adm-text-muted)]" />
             Layer 5 RBAC đang ẩn các cột giá vốn WAC, giá trị tồn kho (VND) và GMROI số — hiển thị xếp hạng định tính <code>gmroiBand</code> và chỉ số đơn vị an toàn.
           </p>
         ) : null}

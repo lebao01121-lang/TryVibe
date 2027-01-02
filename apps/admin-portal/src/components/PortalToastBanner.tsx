@@ -10,12 +10,14 @@ export interface PortalToastItem {
 }
 
 const TOAST_EVENT_NAME = 'atelier:admin-portal-toast';
+let toastSeq = 0;
 
 export function emitPortalToast(input: Omit<PortalToastItem, 'id'>): void {
   if (typeof window === 'undefined') return;
+  toastSeq += 1;
   const item: PortalToastItem = {
     ...input,
-    id: `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: `toast-${Date.now()}-${toastSeq}`,
   };
   window.dispatchEvent(new CustomEvent<PortalToastItem>(TOAST_EVENT_NAME, { detail: item }));
 }
@@ -56,16 +58,16 @@ export function PortalToastBanner() {
       {items.map((item) => {
         const toneClass =
           item.kind === 'success'
-            ? 'border-[#2E6B47]/50 bg-[#F2FBF6] text-[#1E4B32]'
+            ? 'border-[#15803D]/35 bg-emerald-50 text-[#15803D]'
             : item.kind === 'error'
-              ? 'border-[#8B2E2E]/50 bg-[#FFF5F4] text-[#8B2E2E]'
-              : 'border-[#B08A4A]/50 bg-[#1C1410] text-[#EBCF8F]';
+              ? 'border-[#C81E1E]/35 bg-red-50 text-[#C81E1E]'
+              : 'border-white/15 bg-[#111214] text-white';
 
         return (
           <div
             key={item.id}
             role="status"
-            className={`pointer-events-auto flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs shadow-lg ${toneClass}`}
+            className={`pointer-events-auto flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs shadow-lg ${toneClass}`}
           >
             <div>
               {item.title ? (

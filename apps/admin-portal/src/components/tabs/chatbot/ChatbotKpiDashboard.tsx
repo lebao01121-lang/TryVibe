@@ -3,6 +3,7 @@
 import { useMemo } from 'react';
 import {
   ChatChannel,
+  type ChatAgentRosterSummaryDto,
   type ChatbotAnalyticsSummaryDto,
 } from '@atelier/contracts';
 import {
@@ -21,6 +22,7 @@ import {
 
 export interface ChatbotKpiDashboardProps {
   analytics: ChatbotAnalyticsSummaryDto | null;
+  roster?: ChatAgentRosterSummaryDto | null;
   loading: boolean;
   darkMode: boolean;
   permissions: ChatbotPermissions;
@@ -28,10 +30,16 @@ export interface ChatbotKpiDashboardProps {
   onPeriodDaysChange: (days: number) => void;
   onJumpToSession: (sessionId: string, messageId?: string | null) => void;
   onQuickFilterRagMiss: () => void;
+  onQuickFilterWaitingEvidence?: () => void;
+  onQuickFilterAutoResolved?: () => void;
+  onQuickFilterSlaBreached?: () => void;
+  onQuickFilterSlaWarning?: () => void;
+  onToggleTeamWorkloadPanel?: () => void;
 }
 
 export function ChatbotKpiDashboard({
   analytics,
+  roster = null,
   loading,
   darkMode,
   permissions,
@@ -39,14 +47,19 @@ export function ChatbotKpiDashboard({
   onPeriodDaysChange,
   onJumpToSession,
   onQuickFilterRagMiss,
+  onQuickFilterWaitingEvidence,
+  onQuickFilterAutoResolved,
+  onQuickFilterSlaBreached,
+  onQuickFilterSlaWarning,
+  onToggleTeamWorkloadPanel,
 }: ChatbotKpiDashboardProps) {
   const surfaceCard = darkMode
-    ? 'border-[#B08A4A]/22 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
+    ? 'border-white/10 bg-[#17181C] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
   const subtleBox = darkMode
-    ? 'border-[#B08A4A]/18 bg-[#231912] text-[#EBD9B4]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#5C4B41]';
-  const mutedText = darkMode ? 'text-[#C2B3A3]' : 'text-[#7A6A5B]';
+    ? 'border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+    const mutedText = darkMode ? 'text-[#A1A1AA]' : 'text-[var(--adm-text-muted)]';
 
   const visibleChannels = (analytics?.byChannel ?? []).filter((item) =>
     permissions.allowedChannels.includes(item.channel),
@@ -68,11 +81,20 @@ export function ChatbotKpiDashboard({
     value: ch.sessions,
     color:
       ch.channel === ChatChannel.STOREFRONT
-        ? '#B08A4A'
+        ? '#111111'
         : ch.channel === ChatChannel.ADMIN_MCP
-          ? '#2E6B47'
-          : '#5E6AD2',
+ ? '#15803D'
+ : '#5E6AD2',
   }));
+
+  const teamActiveWip =
+    roster?.totalActiveWip ?? analytics?.totalAgentWipActive ?? 0;
+  const teamWipCap =
+    roster?.totalWipCapacity ?? analytics?.totalAgentWipCapacity ?? 0;
+  const teamOnlineAgents =
+    roster?.totalOnlineAgents ?? analytics?.totalOnlineAgents ?? 0;
+  const slaWarningCount = analytics?.slaWarningSessions ?? 0;
+  const autoClosedInactiveCount = analytics?.autoClosedInactiveSessions ?? 0;
 
   return (
     <section
@@ -83,12 +105,12 @@ export function ChatbotKpiDashboard({
       {/* Header + Period Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="ledger-eyebrow text-[#B08A4A]">
-            KPI CHUYỂN ĐỔI &amp; TRI THỨC RAG · {periodDays} NGÀY GẦN NHẤT
+          <p className="ledger-eyebrow text-[var(--adm-text-muted)]">
+            CHỈ SỐ HIỆU SUẤT &amp; ĐỘ PHỦ QUY CHẾ AI · {periodDays} NGÀY GẦN NHẤT
           </p>
           <p className={`mt-0.5 text-xs ${mutedText}`}>
             Đo lường tỷ lệ AI tự giải quyết, bàn giao nhân viên, chuyển đổi đơn
-            hàng, CSAT &amp; độ trễ thực tế
+            hàng, mức độ hài lòng &amp; tốc độ phản hồi thực tế
           </p>
         </div>
 
@@ -100,10 +122,10 @@ export function ChatbotKpiDashboard({
               onClick={() => onPeriodDaysChange(days)}
               className={`rounded-full border px-3 py-1 font-mono text-[11px] font-medium transition-colors ${
                 periodDays === days
-                  ? 'border-[#B08A4A] bg-[#1C1410] text-[#EBCF8F]'
+                  ? 'border-[var(--adm-text)] bg-[var(--adm-text)] text-[var(--adm-surface)]'
                   : darkMode
-                    ? 'border-[#B08A4A]/28 bg-[#231912] text-[#EBD9B4] hover:border-[#EBCF8F]/60'
-                    : 'border-[#B08A4A]/30 bg-white text-[#5C4B41] hover:border-[#8A672C]'
+                    ? 'border-white/10 bg-[#202227] text-[#F4F4F5] hover:border-white/20'
+                    : 'border-[var(--adm-border)] bg-white text-[var(--adm-text-muted)] hover:border-[var(--adm-border-strong)]'
               }`}
             >
               {days} ngày
@@ -117,7 +139,7 @@ export function ChatbotKpiDashboard({
         <LiveKpiSparkCard
           cardIndex={0}
           isDark={darkMode}
-          title="Tỷ lệ AI tự xử lý (Deflection)"
+          title="Tỷ lệ AI tự xử lý"
           value={analytics?.deflectionRatePct ?? 0}
           valueFormat="percent"
           variant="radialGauge"
@@ -133,7 +155,7 @@ export function ChatbotKpiDashboard({
         <LiveKpiSparkCard
           cardIndex={1}
           isDark={darkMode}
-          title="Tỷ lệ Bàn giao (Escalation)"
+          title="Tỷ lệ chuyển nhân viên"
           value={analytics?.escalationRatePct ?? 0}
           valueFormat="percent"
           variant="sparkBars"
@@ -152,7 +174,7 @@ export function ChatbotKpiDashboard({
         <LiveKpiSparkCard
           cardIndex={2}
           isDark={darkMode}
-          title="Chuyển đổi Chat → Đơn (CVR)"
+          title="Chuyển đổi Chat → Đơn"
           value={analytics?.chatToOrderCvrPct ?? 0}
           valueFormat="percent"
           variant="laserCurve"
@@ -171,7 +193,7 @@ export function ChatbotKpiDashboard({
         <LiveKpiSparkCard
           cardIndex={3}
           isDark={darkMode}
-          title="Hài lòng CSAT (👍 / 👎)"
+          title="Mức độ hài lòng (👍 / 👎)"
           value={analytics?.csatScorePct ?? 0}
           valueFormat="percent"
           variant="dualStreamBars"
@@ -202,9 +224,9 @@ export function ChatbotKpiDashboard({
         <LiveKpiSparkCard
           cardIndex={4}
           isDark={darkMode}
-          title="Độ trễ P50 / P95 & RAG Hit"
+          title="Tốc độ phản hồi & Khớp quy chế"
           value={analytics?.p50LatencyMs ?? 0}
-          unitLabel="ms P50"
+          unitLabel="ms trung vị"
           variant="sparkBars"
           sparkBars={{
             values: [
@@ -214,9 +236,193 @@ export function ChatbotKpiDashboard({
             ],
             tone: 'gold',
           }}
-          footerLeft={`P95: ${analytics?.p95LatencyMs ?? 0}ms`}
-          footerRight={`RAG Hit ${Math.round(analytics?.ragHitRatePct ?? 0)}%`}
+          footerLeft={`95% dưới: ${analytics?.p95LatencyMs ?? 0}ms`}
+          footerRight={`Khớp quy chế ${Math.round(analytics?.ragHitRatePct ?? 0)}%`}
         />
+      </div>
+
+      {/* SafeCSKH v2 + P2.7 Funnel & Ops Telemetry Strip */}
+      <div
+        data-testid="chatbot-funnel-counters"
+        className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"
+      >
+        <button
+          type="button"
+          data-testid="kpi-funnel-waiting-evidence"
+          onClick={() => onQuickFilterWaitingEvidence?.()}
+          className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-3 text-left shadow-sm transition-colors ${
+            darkMode
+              ? 'border-amber-400/35 bg-amber-950/30 text-[#F4F4F5] hover:border-amber-400/70'
+              : 'border-amber-500/35 bg-amber-50/75 text-[var(--adm-text)] hover:border-amber-600/60'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-amber-600 dark:text-amber-300">
+              Chờ ảnh · Nhánh B
+            </p>
+            <p
+              className={`mt-0.5 truncate text-[11px] ${mutedText}`}
+              title="Phiên đang yêu cầu khách bổ sung ảnh biên lai / hàng lỗi rõ nét"
+            >
+              AI yêu cầu ảnh minh chứng rõ nét
+            </p>
+          </div>
+          <span className="adm-tabular shrink-0 whitespace-nowrap rounded-xl border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-mono text-base font-bold tabular-nums text-amber-700 dark:text-amber-200">
+            {(analytics?.waitingEvidenceSessions ?? 0).toLocaleString('vi-VN')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="kpi-funnel-auto-resolved"
+          onClick={() => onQuickFilterAutoResolved?.()}
+          className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-3 text-left shadow-sm transition-colors ${
+            darkMode
+              ? 'border-teal-400/35 bg-teal-950/30 text-[#F4F4F5] hover:border-teal-400/70'
+              : 'border-teal-600/30 bg-teal-50/70 text-[var(--adm-text)] hover:border-teal-600/60'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-teal-700 dark:text-teal-300">
+              AI tự xử lý · Nhánh A
+            </p>
+            <p
+              className={`mt-0.5 truncate text-[11px] ${mutedText}`}
+              title={
+                autoClosedInactiveCount > 0
+                  ? `Bao gồm ${autoClosedInactiveCount} phiên tự đóng gọn do hết hạn chờ`
+                  : 'Phiên khách xác nhận đã giải quyết gọn không làm ngập hàng đợi nhân viên'
+              }
+            >
+              {autoClosedInactiveCount > 0
+                ? `Gồm ${autoClosedInactiveCount} tự đóng hết hạn`
+                : 'Khách chốt gọn — giảm tải hàng đợi'}
+            </p>
+          </div>
+          <span className="adm-tabular shrink-0 whitespace-nowrap rounded-xl border border-teal-500/40 bg-teal-500/15 px-2.5 py-1 font-mono text-base font-bold tabular-nums text-teal-700 dark:text-teal-200">
+            {(analytics?.autoResolvedSessions ?? 0).toLocaleString('vi-VN')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="kpi-funnel-sla-warning"
+          onClick={() => onQuickFilterSlaWarning?.()}
+          className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-3 text-left shadow-sm transition-colors ${
+            slaWarningCount > 0
+              ? darkMode
+                ? 'border-amber-400/65 bg-amber-950/45 text-[#F4F4F5] hover:border-amber-300'
+                : 'border-amber-500/60 bg-amber-50/90 text-[var(--adm-text)] hover:border-amber-600'
+              : surfaceCard
+          }`}
+        >
+          <div className="min-w-0">
+            <p
+              className={`font-mono text-[10px] font-semibold uppercase tracking-[0.12em] ${
+                slaWarningCount > 0
+                  ? 'text-amber-600 dark:text-amber-300'
+                  : 'text-emerald-600 dark:text-emerald-300'
+              }`}
+            >
+              Sắp quá hạn SLA
+            </p>
+            <p
+              className={`mt-0.5 truncate text-[11px] ${mutedText}`}
+              title="Phiên sắp chạm ngưỡng phản hồi SLA (< 2 phút) cần tiếp nhận gấp"
+            >
+              {slaWarningCount > 0
+                ? 'Cảnh báo trước 2p — ưu tiên tiếp nhận'
+                : 'Không có phiên sắp chạm hạn 2p'}
+            </p>
+          </div>
+          <span
+            className={`adm-tabular shrink-0 whitespace-nowrap rounded-xl border px-2.5 py-1 font-mono text-base font-bold tabular-nums ${
+              slaWarningCount > 0
+                ? 'animate-pulse border-amber-500/70 bg-amber-500 text-[var(--adm-text)]'
+                : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+            }`}
+          >
+            {slaWarningCount.toLocaleString('vi-VN')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="kpi-funnel-sla-breached"
+          onClick={() => onQuickFilterSlaBreached?.()}
+          className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-3 text-left shadow-sm transition-colors ${
+            (analytics?.slaBreachedSessions ?? 0) > 0
+              ? darkMode
+                ? 'border-rose-400/55 bg-rose-950/45 text-[#F4F4F5] hover:border-rose-400'
+                : 'border-rose-500/50 bg-rose-50/90 text-[var(--adm-text)] hover:border-rose-600'
+              : surfaceCard
+          }`}
+        >
+          <div className="min-w-0">
+            <p
+              className={`font-mono text-[10px] font-semibold uppercase tracking-[0.12em] ${
+                (analytics?.slaBreachedSessions ?? 0) > 0
+                  ? 'text-rose-600 dark:text-rose-300'
+                  : 'text-emerald-600 dark:text-emerald-300'
+              }`}
+            >
+              Quá hạn SLA
+            </p>
+            <p
+              className={`mt-0.5 truncate text-[11px] ${mutedText}`}
+              title="Số phiên vượt thời hạn cam kết phản hồi SLA cần ưu tiên xử lý ngay"
+            >
+              {(analytics?.slaBreachedSessions ?? 0) > 0
+                ? 'Ưu tiên xử lý ngay theo Priority FIFO'
+                : 'Toàn bộ hàng đợi đang trong hạn SLA'}
+            </p>
+          </div>
+          <span
+            className={`adm-tabular shrink-0 whitespace-nowrap rounded-xl border px-2.5 py-1 font-mono text-base font-bold tabular-nums ${
+              (analytics?.slaBreachedSessions ?? 0) > 0
+                ? 'border-rose-500/60 bg-rose-600 text-white'
+                : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+            }`}
+          >
+            {(analytics?.slaBreachedSessions ?? 0).toLocaleString('vi-VN')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="kpi-funnel-team-wip"
+          onClick={() => onToggleTeamWorkloadPanel?.()}
+          className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-3 text-left shadow-sm transition-colors ${
+            teamWipCap > 0 && teamActiveWip >= teamWipCap
+              ? darkMode
+                ? 'border-rose-400/55 bg-rose-950/40 text-[#F4F4F5] hover:border-rose-400'
+                : 'border-rose-500/45 bg-rose-50/80 text-[var(--adm-text)] hover:border-rose-600'
+              : darkMode
+                ? 'border-white/20 bg-[#202227] text-[#F4F4F5] hover:border-white/20'
+                : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)] hover:border-[var(--adm-border-strong)]'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--adm-text-muted)]">
+              Tải đội ngũ (WIP)
+            </p>
+            <p
+              className={`mt-0.5 truncate text-[11px] tabular-nums ${mutedText}`}
+              title={`Đang có ${teamOnlineAgents} chuyên viên trực tuyến · tổng tải ${teamActiveWip}/${teamWipCap} slot`}
+            >
+              {teamOnlineAgents} chuyên viên trực tuyến
+            </p>
+          </div>
+          <span
+            className={`adm-tabular shrink-0 whitespace-nowrap rounded-xl border px-2.5 py-1 font-mono text-base font-bold tabular-nums ${
+              teamWipCap > 0 && teamActiveWip >= teamWipCap
+                ? 'border-rose-500/60 bg-rose-600 text-white'
+                : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)] dark:text-[#F4F4F5]'
+            }`}
+          >
+            {teamActiveWip}/{teamWipCap}
+          </span>
+        </button>
       </div>
 
       {/* Bottom Row: Channel Distribution + Top RAG Miss Queries */}
@@ -225,7 +431,7 @@ export function ChatbotKpiDashboard({
         <div className={`rounded-2xl border p-4 shadow-sm ${surfaceCard}`}>
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-[#B08A4A]">
+              <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
                 Phân bổ theo Kênh &amp; An toàn
               </h3>
               <p className={`mt-0.5 text-[11px] ${mutedText}`}>
@@ -241,7 +447,7 @@ export function ChatbotKpiDashboard({
                   : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-600'
               }`}
             >
-              Chặn Injection: {analytics?.securityBlockedCount ?? 0}
+              Chốt chặn bảo mật: {analytics?.securityBlockedCount ?? 0}
             </span>
           </div>
 
@@ -266,14 +472,14 @@ export function ChatbotKpiDashboard({
             )}
           </div>
 
-          {/* RAG Hit vs Miss Bar */}
+          {/* Độ phủ quy chế tư vấn */}
           <div className="mt-4 space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
               <span className={mutedText}>
-                Độ phủ Tri thức RAG (HIT: {analytics?.ragHitCount ?? 0} · MISS:{' '}
+                Độ phủ quy chế tư vấn (Khớp quy chế: {analytics?.ragHitCount ?? 0} · Chưa có:{' '}
                 {analytics?.ragMissCount ?? 0})
               </span>
-              <span className="font-mono font-semibold text-[#B08A4A]">
+              <span className="font-mono font-semibold text-[var(--adm-text-muted)]">
                 <AnimatedTelemetryNumber
                   value={analytics?.ragHitRatePct ?? 0}
                   format="percent"
@@ -293,24 +499,23 @@ export function ChatbotKpiDashboard({
         <div className={`rounded-2xl border p-4 shadow-sm ${surfaceCard}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-[#B08A4A]">
-                Top Câu hỏi Thiếu Tri thức RAG (NO_GROUNDED_EVIDENCE)
+              <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
+                Câu hỏi Chưa có trong Quy chế Tư vấn
               </h3>
               <p className={`mt-0.5 text-[11px] ${mutedText}`}>
-                Chọn nhanh câu hỏi chưa tìm thấy dẫn chứng để kiểm định QA &amp;
-                đẩy 1 chạm vào Kho Tri thức RAG
+                Chọn nhanh câu hỏi chưa có quy chế mẫu để bổ sung 1 chạm vào Câu hỏi thường gặp
               </p>
             </div>
             <button
               type="button"
               onClick={onQuickFilterRagMiss}
-              className="rounded-full border border-[#B08A4A]/45 bg-[#B08A4A]/15 px-3 py-1 text-[11px] font-medium text-[#B08A4A] transition-colors hover:bg-[#B08A4A] hover:text-[#16100C]"
+              className="rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] px-3 py-1 text-[11px] font-medium text-[var(--adm-text-muted)] transition-colors hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
             >
-              Lọc toàn bộ RAG MISS
+              Lọc câu chưa khớp quy chế
             </button>
           </div>
 
-          <div className="mt-3 overflow-hidden rounded-xl border border-[#B08A4A]/15">
+          <div className="mt-3 overflow-hidden rounded-xl border border-[var(--adm-border)]">
             {ragMissQueries.length > 0 ? (
               <>
                 <div className="overflow-x-auto w-full">
@@ -319,8 +524,8 @@ export function ChatbotKpiDashboard({
                       <tr
                         className={`border-b text-[10px] uppercase tracking-[0.12em] ${
                           darkMode
-                            ? 'border-[#B08A4A]/20 text-[#C2B3A3]'
-                            : 'border-[#B08A4A]/20 text-[#7A6A5B]'
+                            ? 'border-[var(--adm-border)] text-[#A1A1AA]'
+                            : 'border-[var(--adm-border)] text-[var(--adm-text-muted)]'
                         }`}
                       >
                         <th className="px-3 py-2 font-medium">Câu hỏi khách hàng</th>
@@ -329,21 +534,21 @@ export function ChatbotKpiDashboard({
                         <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Hành động</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#B08A4A]/12">
+                    <tbody className="divide-y divide-[var(--adm-border)]">
                       {ragMissPag.paginatedItems.map((row, idx) => (
                         <tr
                           key={`${row.query}-${idx}`}
                           className={
                             darkMode
-                              ? 'hover:bg-[#231912]/70'
-                              : 'hover:bg-[#FBF7EF]'
+                              ? 'hover:bg-[#272930]'
+                              : 'hover:bg-[var(--adm-surface-subtle)]'
                           }
                         >
                           <td className="max-w-[280px] px-3 py-2">
                             <p className="truncate font-medium" title={row.query}>{row.query}</p>
                             {row.promotedRagDocId ? (
                               <span className="mt-0.5 inline-block whitespace-nowrap rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[9.5px] text-emerald-600">
-                                ✓ Đã bổ sung RAG ({row.promotedRagDocId.slice(0, 10)})
+                                ✓ Đã bổ sung quy chế ({row.promotedRagDocId.slice(0, 10)})
                               </span>
                             ) : null}
                           </td>
@@ -363,7 +568,7 @@ export function ChatbotKpiDashboard({
                                     row.sampleMessageId,
                                   )
                                 }
-                                className="shrink-0 whitespace-nowrap rounded-full border border-[#B08A4A]/45 px-2.5 py-1 text-[10.5px] font-medium text-[#B08A4A] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+                                className="shrink-0 whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--adm-text-muted)] transition-colors hover:bg-[var(--adm-text)] hover:text-[var(--adm-surface)]"
                               >
                                 Mở phiên →
                               </button>
@@ -392,8 +597,7 @@ export function ChatbotKpiDashboard({
               <div
                 className={`rounded-xl border px-3 py-5 text-center text-xs ${subtleBox}`}
               >
-                Tuyệt vời! Chưa ghi nhận câu hỏi nào bị thiếu tri thức RAG (
-                <code>NO_GROUNDED_EVIDENCE</code>) trong {periodDays} ngày qua.
+                Tuyệt vời! Chưa ghi nhận câu hỏi nào thiếu quy chế tư vấn trong {periodDays} ngày qua.
               </div>
             )}
           </div>

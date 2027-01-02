@@ -1,24 +1,56 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
+  ChatMessageVisibility,
+  ChatModelRoutingTier,
+  ChatRagStatus,
+  ChatSenderType,
+  ConversationalIntentCategory,
   LoyaltyTier,
   Permission,
   Role,
   UserStatus,
   type UserSummaryDto,
 } from '@atelier/contracts';
+import { normalizeChatMessage as normalizeChatMessageFromUtils } from '../components/tabs/chatbot/chatbot-utils';
+import { sanitizeSafeImageUrls } from '../components/tabs/CrmModerationTab';
+import { normalizeChatMessage as normalizeChatMessageFromApi } from './admin-chatbot-api';
+import {
+  asFiniteNumber,
+  asNullableStr,
+  asRecord,
+  asStr,
+  asStringArray,
+  formatDateTimeVi,
+  formatVnd,
+  hasControlChars,
+  slugifyVi,
+  toIsoOrNull,
+  toLocalDtInput,
+} from './admin-format';
 import {
   adminFetch,
   adminFetchBlob,
   adminFetchText,
   clearAdminSession,
+  consumeAdminSessionRevokedNoticeVi,
+  escapeCsvCell,
   getAdminSession,
+  hasAdminSessionHint,
   isJwtExpiringSoon,
+  isSafeExternalHttpUrl,
   setAdminSession,
   subscribeAdminSession,
   type AdminSessionChangeReason,
   type AdminStoredSession,
 } from './api-client';
+import {
+  getDefaultAdminTab,
+  resolveAdminWorkspaceRoleTransition,
+} from './admin-navigation';
 
 function buildUnsignedTestJwt(expOffsetSeconds: number): string {
   const header = Buffer.from(
@@ -517,5 +549,388 @@ describe('admin-portal api-client Bearer auth & silent refresh hardening', () =>
     const blobRes = await adminFetchBlob('/api/v1/admin/orders/ORD-1/invoice.pdf');
     assert.equal(blobRes.ok, true);
     assert.equal(blobRes.data?.size, 3);
+  });
+
+  it('keeps accessToken and csrfToken strictly in RAM, never persists tokens to sessionStorage, and purges legacy keys', () => {
+    const token = buildUnsignedTestJwt(600);
+    const csrf = 'csrf-secret-ram-only';
+    setAdminSession(makeSession({ accessToken: token, csrfToken: csrf }));
+
+    assert.equal(getAdminSession()?.accessToken, token);
+    assert.equal(hasAdminSessionHint(), true);
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i)!;
+      const v = storage.getItem(k) ?? '';
+      assert.equal(v.includes(token), false, 'accessToken must never be stored in sessionStorage');
+      assert.equal(v.includes(csrf), false, 'csrfToken must never be stored in sessionStorage');
+      assert.equal(v.includes('admin@tryvibe.vn'), false, 'user PII must not be stored in sessionStorage');
+    }
+
+    // Pre-existing legacy entry with a valid JWT must be purged and never hydrated into memory
+    clearAdminSession('logout');
+    assert.equal(hasAdminSessionHint(), false);
+    storage.setItem(
+      'atelier_admin_session_v1',
+      JSON.stringify(makeSession({ accessToken: token, csrfToken: csrf })),
+    );
+    assert.equal(getAdminSession(), null);
+    assert.equal(storage.getItem('atelier_admin_session_v1'), null);
+  });
+
+  it('neutralizes CSV formula injection (DDE) across all admin exporters while preserving finite numbers', () => {
+    const formulaPayloads = [
+      "-2+3+cmd|' /C calc'!A0",
+      '-HYPERLINK("https://evil.example","Click")',
+      ' =1+1',
+      '\t=1+1',
+      '\r+SUM(A1:A2)',
+      '=CMD|\' /C calc\'!A0',
+      '@SUM(1+1)*cmd|\' /C calc\'!A0',
+      '+2+3+cmd|\' /C calc\'!A0',
+    ];
+    for (const payload of formulaPayloads) {
+      const escaped = escapeCsvCell(payload);
+      const unwrapped =
+        escaped.startsWith('"') && escaped.endsWith('"')
+          ? escaped.slice(1, -1).replace(/""/g, '"')
+          : escaped;
+      assert.equal(
+        unwrapped.startsWith("'"),
+        true,
+        `Expected CSV formula payload ${JSON.stringify(payload)} to be prefixed with "'" (got ${escaped})`,
+      );
+    }
+
+    assert.equal(escapeCsvCell(-150000), '-150000');
+    assert.equal(escapeCsvCell(0), '0');
+    assert.equal(escapeCsvCell(42.5), '42.5');
+    assert.equal(escapeCsvCell(Number.NaN), '');
+    assert.equal(escapeCsvCell(null), '');
+    assert.equal(escapeCsvCell('Áo Blazer, "Linen"'), '"Áo Blazer, ""Linen"""');
+
+    const libDir = dirname(fileURLToPath(import.meta.url));
+    const reportsSrc = readFileSync(
+      resolve(libDir, '../components/tabs/ReportsReconciliationTab.tsx'),
+      'utf8',
+    );
+    const copilotSrc = readFileSync(
+      resolve(libDir, '../components/copilot/copilot-ui-helpers.ts'),
+      'utf8',
+    );
+    assert.doesNotMatch(reportsSrc, /function\s+(?:escapeCsvCell|downloadUtf8BomCsv)\s*\(/);
+    assert.doesNotMatch(copilotSrc, /function\s+escapeCsvCell\s*\(/);
+  });
+
+  it('blocks protocol-relative //, /\\, control-char, and script URLs in URL guards & enforces baseline document CSP', () => {
+    const unsafeUrls = [
+      '//evil.com/x.png',
+      '/\\evil.com/x.png',
+      '/%5Cevil.com/x.png',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'https://ok.example/path\r\nSet-Cookie: a=1',
+      '\thttps://ok.example/a',
+      '   ',
+    ];
+    for (const bad of unsafeUrls) {
+      assert.equal(isSafeExternalHttpUrl(bad), false, `Expected reject: ${JSON.stringify(bad)}`);
+    }
+    assert.equal(isSafeExternalHttpUrl('https://tiktok.com/@tryvibe/video/1'), true);
+    assert.equal(isSafeExternalHttpUrl('http://127.0.0.1:3000/storage/unc.png'), true);
+    assert.equal(isSafeExternalHttpUrl('/storage/reviews/img-1.webp'), true);
+
+    assert.deepEqual(
+      sanitizeSafeImageUrls([
+        'https://cdn.tryvibe.vn/a.jpg',
+        '/storage/reviews/b.jpg',
+        '//evil.com/c.jpg',
+        '/\\evil.com/d.jpg',
+        'javascript:alert(1)',
+      ]),
+      ['https://cdn.tryvibe.vn/a.jpg', '/storage/reviews/b.jpg'],
+    );
+
+    const libDir = dirname(fileURLToPath(import.meta.url));
+    const nextConfigSrc = readFileSync(resolve(libDir, '../../next.config.ts'), 'utf8');
+    assert.ok(
+      nextConfigSrc.includes("object-src 'none'; base-uri 'self'; frame-ancestors 'none'"),
+      'Admin next.config.ts must include baseline non-breaking CSP on /(.*)',
+    );
+    assert.ok(nextConfigSrc.includes("default-src 'none'; sandbox"));
+
+    const affiliateSrc = readFileSync(
+      resolve(libDir, '../components/tabs/AffiliateReferralTab.tsx'),
+      'utf8',
+    );
+    const editorialSrc = readFileSync(
+      resolve(libDir, '../components/tabs/editorial/EditorialArticlesAndSocialPanels.tsx'),
+      'utf8',
+    );
+    assert.ok(affiliateSrc.includes('isSafeExternalHttpUrl(row.contentDeliverableUrl)'));
+    assert.ok(affiliateSrc.includes('isSafeExternalHttpUrl(st.paymentAdviceUrl)'));
+    assert.equal(editorialSrc.includes('SocialPostKitStationPanel'), false);
+  });
+
+  it('centralizes admin-format helpers and unifies normalizeChatMessage across chatbot-utils & admin-chatbot-api', () => {
+    assert.equal(formatVnd(1250000), '1.250.000₫');
+    assert.equal(formatVnd(-50000), '-50.000₫');
+    assert.equal(formatVnd(null), '—');
+    assert.equal(formatDateTimeVi(null), '—');
+    assert.equal(formatDateTimeVi(null, { emptyFallback: 'Không giới hạn' }), 'Không giới hạn');
+    assert.equal(formatDateTimeVi('not-a-date', { variant: 'dateOnly' }), 'not-a-date');
+    assert.equal(slugifyVi('Áo Khoác Nam Đen — Bộ Sưu Tập 2026!'), 'ao-khoac-nam-den-bo-suu-tap-2026');
+    assert.equal(toIsoOrNull('  '), null);
+    assert.ok(toIsoOrNull('2026-05-01T10:30:00Z')?.startsWith('2026-05-01T10:30:00'));
+    assert.equal(toLocalDtInput('invalid'), '');
+    assert.match(toLocalDtInput('2026-05-01T10:30:00Z'), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    assert.deepEqual(asRecord({ a: 1 }), { a: 1 });
+    assert.equal(asRecord([1]), null);
+    assert.equal(asStr(42), '42');
+    assert.equal(asNullableStr('  ok  '), 'ok');
+    assert.equal(asNullableStr('   '), null);
+    assert.equal(asFiniteNumber(' 12.5 '), 12.5);
+    assert.equal(asFiniteNumber(true), null);
+    assert.deepEqual(asStringArray([' a ', '', 123, 'b']), ['a', 'b']);
+    assert.equal(hasControlChars('ok\n'), true);
+    assert.equal(hasControlChars('ok'), false);
+
+    assert.equal(normalizeChatMessageFromUtils, normalizeChatMessageFromApi);
+    const unified = normalizeChatMessageFromApi({
+      id: 'msg-unified-1',
+      session_id: 'sess-1',
+      seq_no: 7,
+      sender_type: ChatSenderType.AI_ASSISTANT,
+      content_redacted: 'Đơn #ORD-1 đủ điều kiện đổi size',
+      rag_status: ChatRagStatus.HIT,
+      routing_tier: ChatModelRoutingTier.TIER_2_REASONING,
+      complexity_reasons: ['RAG_POLICY_SYNTHESIS'],
+      conversational_intent: ConversationalIntentCategory.ORDER_OR_RMA_SUPPORT,
+      visibility: ChatMessageVisibility.INTERNAL_WHISPER,
+      whisper_metadata_jsonb: {
+        internal_analysis_vi: 'Còn trong hạn 7 ngày.',
+        suggested_customer_reply_vi: 'Chào anh/chị, shop hỗ trợ đổi size ạ.',
+      },
+      attachments: [
+        { id: 'att-1', session_id: 'sess-1', mime_type: 'image/png', byte_size: 1024 },
+      ],
+      created_at: '2026-05-01T10:00:00Z',
+    });
+    assert.ok(unified);
+    assert.equal(unified.visibility, ChatMessageVisibility.INTERNAL_WHISPER);
+    assert.equal(unified.whisperMetadata?.internalAnalysisVi, 'Còn trong hạn 7 ngày.');
+    assert.equal(unified.routingTier, ChatModelRoutingTier.TIER_2_REASONING);
+    assert.equal(unified.attachments?.length, 1);
+  });
+
+  it('silently refreshes once and retries on 403 PERMISSION_REVOKED, ignores ordinary 403 FORBIDDEN, and enforces 2FA step-up on 403 MFA_REQUIRED', async () => {
+    const oldToken = buildUnsignedTestJwt(600);
+    const upgradedToken = buildUnsignedTestJwt(900);
+    setAdminSession(
+      makeSession({
+        accessToken: oldToken,
+        mfaRequired: false,
+        mfaVerified: false,
+        user: makeUser({
+          roles: [Role.ORDER_STAFF],
+          permissionVersion: 1,
+          mfaEnabled: false,
+          mfaVerified: false,
+        }),
+      }),
+    );
+
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      calls.push({ url, auth: headers.get('Authorization') });
+
+      if (url.endsWith('/api/v1/admin/catalog/products') && calls.length === 1) {
+        return jsonResponse(
+          {
+            success: false,
+            error: {
+              code: 'PERMISSION_REVOKED',
+              message: 'Phiên phân quyền đã thay đổi.',
+            },
+          },
+          403,
+        );
+      }
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        return jsonResponse({
+          success: true,
+          data: {
+            accessToken: upgradedToken,
+            csrfToken: 'csrf-upgraded-2',
+            mfaRequired: false,
+            user: makeUser({
+              roles: [Role.CATALOG_AI_OPERATOR],
+              permissionVersion: 2,
+              mfaEnabled: false,
+              mfaVerified: false,
+            }),
+          },
+        });
+      }
+      if (url.endsWith('/api/v1/admin/catalog/products')) {
+        return jsonResponse({ success: true, data: { items: ['spu-1'] } });
+      }
+      if (url.endsWith('/api/v1/admin/agency-settings')) {
+        return jsonResponse(
+          {
+            success: false,
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Không đủ quyền truy cập.',
+            },
+          },
+          403,
+        );
+      }
+      if (url.endsWith('/api/v1/admin/procurement/purchase-orders')) {
+        return jsonResponse(
+          {
+            success: false,
+            error: {
+              code: 'MFA_REQUIRED',
+              message: 'Yêu cầu xác thực 2 lớp.',
+            },
+          },
+          403,
+        );
+      }
+      return jsonResponse({ success: true, data: {} });
+    };
+
+    const recovered = await adminFetch<{ items: string[] }>(
+      '/api/v1/admin/catalog/products',
+    );
+    assert.equal(recovered.ok, true);
+    assert.deepEqual(recovered.data?.items, ['spu-1']);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0]?.auth, `Bearer ${oldToken}`);
+    assert.equal(calls[2]?.auth, `Bearer ${upgradedToken}`);
+    assert.deepEqual(getAdminSession()?.user.roles, [Role.CATALOG_AI_OPERATOR]);
+
+    // Ordinary 403 FORBIDDEN must NOT call /api/v1/auth/refresh
+    const countBeforeForbidden = calls.length;
+    const forbiddenRes = await adminFetch('/api/v1/admin/agency-settings');
+    assert.equal(forbiddenRes.ok, false);
+    assert.equal(forbiddenRes.status, 403);
+    assert.equal(calls.length, countBeforeForbidden + 1);
+
+    // 403 MFA_REQUIRED flips session.mfaRequired = true so TwoFactorGate mounts immediately
+    assert.equal(getAdminSession()?.mfaRequired, false);
+    const mfaRes = await adminFetch('/api/v1/admin/procurement/purchase-orders');
+    assert.equal(mfaRes.status, 403);
+    assert.equal(getAdminSession()?.mfaRequired, true);
+  });
+
+  it('revokes Admin session with Vietnamese notice when demoted to CUSTOMER on 403 PERMISSION_REVOKED, redirects disallowed tab on staff demotion, hides Role.SUPPLIER assignment in IamAuditTab, and triggers OTP 2FA gate on elevation to WAREHOUSE_MANAGER / SUPER_ADMIN', async () => {
+    setAdminSession(
+      makeSession({
+        accessToken: buildUnsignedTestJwt(600),
+        mfaRequired: false,
+        mfaVerified: false,
+        user: makeUser({
+          roles: [Role.ORDER_STAFF],
+          mfaVerified: false,
+        }),
+      }),
+    );
+
+    globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        return jsonResponse({
+          success: true,
+          data: {
+            accessToken: buildUnsignedTestJwt(900),
+            csrfToken: 'csrf-cust',
+            mfaRequired: false,
+            user: makeUser({
+              roles: [Role.CUSTOMER],
+              mfaVerified: false,
+            }),
+          },
+        });
+      }
+      return jsonResponse(
+        {
+          success: false,
+          error: { code: 'PERMISSION_REVOKED', message: 'Revoked' },
+        },
+        403,
+      );
+    };
+
+    const res = await adminFetch('/api/v1/admin/orders');
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 401);
+    assert.equal(getAdminSession(), null);
+    const notice = consumeAdminSessionRevokedNoticeVi();
+    assert.ok(notice?.includes('Khách hàng'));
+
+    // Staff demotion SUPER_ADMIN -> ORDER_STAFF while on 'agency-settings' redirects safely to getDefaultAdminTab
+    const demotedStaff = resolveAdminWorkspaceRoleTransition({
+      previousRoles: [Role.SUPER_ADMIN],
+      nextRoles: [Role.ORDER_STAFF],
+      currentTab: 'agency-settings',
+      mfaRequired: false,
+      mfaVerified: false,
+    });
+    assert.equal(demotedStaff.hasAdminPortalAccess, true);
+    assert.equal(demotedStaff.rolesChanged, true);
+    assert.equal(demotedStaff.tabRedirected, true);
+    assert.equal(demotedStaff.nextTab, getDefaultAdminTab([Role.ORDER_STAFF]));
+    assert.equal(demotedStaff.mustCompleteMfa, false);
+
+    // Elevation ORDER_STAFF (mfaVerified=false) -> WAREHOUSE_MANAGER / SUPER_ADMIN immediately requires OTP 2FA
+    const elevatedToWarehouse = resolveAdminWorkspaceRoleTransition({
+      previousRoles: [Role.ORDER_STAFF],
+      nextRoles: [Role.WAREHOUSE_MANAGER],
+      currentTab: 'dashboard',
+      mfaRequired: false,
+      mfaVerified: false,
+    });
+    assert.equal(elevatedToWarehouse.mustCompleteMfa, true);
+
+    const elevatedToSuperAdmin = resolveAdminWorkspaceRoleTransition({
+      previousRoles: [Role.ORDER_STAFF],
+      nextRoles: [Role.SUPER_ADMIN],
+      currentTab: 'orders',
+      mfaRequired: true,
+      mfaVerified: false,
+    });
+    assert.equal(elevatedToSuperAdmin.mustCompleteMfa, true);
+
+    // Demotion to CUSTOMER revokes portal access
+    const demotedToCustomer = resolveAdminWorkspaceRoleTransition({
+      previousRoles: [Role.ORDER_STAFF],
+      nextRoles: [Role.CUSTOMER],
+      currentTab: 'orders',
+    });
+    assert.equal(demotedToCustomer.hasAdminPortalAccess, false);
+
+    // IamAuditTab & TwoFactorGate static source contracts
+    const libDir = dirname(fileURLToPath(import.meta.url));
+    const iamSrc = readFileSync(
+      resolve(libDir, '../components/tabs/IamAuditTab.tsx'),
+      'utf8',
+    );
+    assert.ok(iamSrc.includes('ASSIGNABLE_ROLES'));
+    assert.equal(iamSrc.includes('ALL_ROLES'), false);
+    assert.ok(iamSrc.includes('Đối tác Cung ứng (Ngừng dùng — bấm để gỡ)'));
+
+    const twoFactorSrc = readFileSync(
+      resolve(libDir, '../components/TwoFactorGate.tsx'),
+      'utf8',
+    );
+    assert.equal(twoFactorSrc.includes('TwoFactorGate · Bắt buộc 2FA (MFA_REQUIRED)'), false);
+    assert.ok(twoFactorSrc.includes('/api/v1/auth/2fa/email-otp/send'));
+    assert.ok(twoFactorSrc.includes('/api/v1/auth/2fa/email-otp/verify'));
+    assert.ok(twoFactorSrc.includes('/api/v1/auth/2fa/totp/verify'));
+    assert.ok(twoFactorSrc.includes('mfa-signout-btn'));
   });
 });

@@ -10,28 +10,49 @@ import {
   type FormEvent,
 } from 'react';
 import {
+  BRAND_IDENTITY,
   ChatFeedbackRating,
   ChatHitlStatus,
   ChatSenderType,
+  CopilotActionCardStatus,
   CopilotActionCardType,
   Permission,
   Role,
   canReadCostPrice,
   formatRoleLabelVi,
   getRoleDescriptionVi,
-  hasPermission,
   type ChatSessionDetailDto,
   type ChatSessionDto,
   type ChatToolTraceDto,
   type CopilotActionCard,
   type CopilotChatResponseDTO,
+  type ZaloDocumentFormat,
 } from '@atelier/contracts';
 import {
   adminFetch,
   adminFetchBlob,
   extractList,
+  hasAdminPermission,
   triggerBlobDownload,
 } from '@/lib/api-client';
+import { dispatchAdminNavigate } from '@/lib/admin-cross-tab-intent';
+import { formatDateTimeVi, formatVnd } from '@/lib/admin-format';
+import {
+  CheckDoubleIcon as IconCheckDouble,
+  ChevronDownIcon as IconChevronDown,
+  CloseIcon as IconClose,
+  HistoryIcon as IconHistory,
+  LockIcon as IconLock,
+  PlusIcon as IconPlus,
+  RefreshIcon as IconRefresh,
+  SendIcon as IconSend,
+  ShieldIcon as IconShield,
+  SparklesIcon as IconSparkle,
+  TerminalIcon as IconTerminal,
+  ThumbDownIcon as IconThumbDown,
+  ThumbUpIcon as IconThumbUp,
+  TrashIcon as IconTrash,
+} from './AdminIcons';
 import {
   COMPACT_PAGE_SIZE_OPTIONS,
   usePagination,
@@ -44,9 +65,31 @@ import {
   normalizeChatSession,
   normalizeSessionDetail,
 } from './tabs/chatbot/chatbot-utils';
+import {
+  buildPoZaloDownloadFilename,
+  buildPoZaloSheetUrl,
+  sanitizeZaloFilenameStem,
+} from './tabs/procurement/procurement-wave2-utils';
+import {
+  AdminHitlProposalCard,
+  type AdminHitlProposalDecisionPatch,
+} from './copilot/AdminHitlProposalCard';
+import { InlineCopilotChartCard } from './copilot/InlineCopilotChartCard';
+import {
+  coerceCopilotActionCard,
+  getOpeningCopilotPromptChips,
+  isAdminHitlProposalCard,
+  isAllowedLegacyCopilotApproveEndpoint,
+  mergeProposalRecordIntoRawCard,
+  normalizeCopilotChartPayload,
+  normalizeCopilotGroundingStatus,
+  normalizeCopilotSessionDetail,
+  type HydratedCopilotActionCard,
+} from './copilot/copilot-ui-helpers';
 
 export interface McpCopilotDrawerProps {
   activeRole: Role;
+  roles?: readonly Role[];
   twoFactorVerified: boolean;
   isOpen: boolean;
   onToggleOpen: () => void;
@@ -128,278 +171,10 @@ const COPILOT_DOWN_REASON_CHIPS = [
   'Khác',
 ] as const;
 
-const FORMAT_VND = (amount: number): string =>
-  `${new Intl.NumberFormat('vi-VN').format(amount)}₫`;
-
-// ============================================================================
-// Crisp 1.5px-stroke Quiet Luxury Hairline SVG Icons (1:1 Storefront Parity)
-// ============================================================================
-
-function IconSparkle({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3z" />
-      <path d="M19 3v3M20.5 4.5h-3" />
-    </svg>
-  );
-}
-
-function IconClose({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M18 6L6 18M6 6l12 12" />
-    </svg>
-  );
-}
-
-function IconChevronDown({
-  className = 'h-3.5 w-3.5',
-}: {
-  className?: string;
-}) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M6 9l6 6 6-6" />
-    </svg>
-  );
-}
-
-function IconTrash({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M3 6h18" />
-      <path d="M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2" />
-      <path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6" />
-      <path d="M10 11v6M14 11v6" />
-    </svg>
-  );
-}
-
-function IconThumbUp({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M7 10v11" />
-      <path d="M15 5.88L14 10h5.83a2 2 0 011.92 2.56l-2.33 8A2 2 0 0117.5 22H4a2 2 0 01-2-2v-8a2 2 0 012-2h2.76a2 2 0 001.79-1.11L12 2a3.13 3.13 0 013 3.88z" />
-    </svg>
-  );
-}
-
-function IconThumbDown({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M17 14V3" />
-      <path d="M9 18.12L10 14H4.17a2 2 0 01-1.92-2.56l2.33-8A2 2 0 016.5 2H20a2 2 0 012 2v8a2 2 0 01-2 2h-2.76a2 2 0 00-1.79 1.11L12 22a3.13 3.13 0 01-3-3.88z" />
-    </svg>
-  );
-}
-
-function IconRefresh({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M21 12a9 9 0 10-2.64 6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
-
-function IconSend({ className = 'h-4 w-4' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M22 2L11 13" />
-      <path d="M22 2l-7 20-4-9-9-4 20-7z" />
-    </svg>
-  );
-}
-
-function IconPlus({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M12 5v14M5 12h14" />
-    </svg>
-  );
-}
-
-function IconHistory({ className = 'h-3.5 w-3.5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8" />
-      <path d="M3 3v5h5" />
-      <path d="M12 7v5l3 2" />
-    </svg>
-  );
-}
-
-function IconCheckDouble({ className = 'h-3 w-3' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M18 6L7 17l-5-5" />
-      <path d="M22 10l-7.5 7.5L13 16" />
-    </svg>
-  );
-}
-
-function IconShield({ className = 'h-3 w-3' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />
-    </svg>
-  );
-}
-
-function IconLock({ className = 'h-3 w-3' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <rect x="5" y="11" width="14" height="10" rx="2" />
-      <path d="M8 11V7a4 4 0 018 0v4" />
-    </svg>
-  );
-}
-
-function IconTerminal({ className = 'h-3 w-3' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M4 17l6-6-6-6" />
-      <path d="M12 19h8" />
-    </svg>
-  );
-}
+const FORMAT_VND = (amount: number): string => formatVnd(amount);
 
 function formatMessageTime(iso?: string): string {
-  if (!iso) return '';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return '';
-  }
+  return formatDateTimeVi(iso, { variant: 'timeOnly', emptyFallback: '' });
 }
 
 function readStoredActiveSessionId(): string | null {
@@ -428,45 +203,24 @@ function writeStoredActiveSessionId(sessionId: string | null): void {
 function getPromptChipsForRole(
   role: Role,
 ): Array<{ label: string; prompt: string }> {
-  const chips: Array<{ label: string; prompt: string }> = [];
-
-  if (role === Role.SUPER_ADMIN || role === Role.WAREHOUSE_MANAGER) {
-    chips.push({
-      label: 'Tín hiệu Try-On & lập nháp PO sắp hết size',
-      prompt:
-        'Kiểm tra các sản phẩm đang được thử đồ AI nhiều trong tuần qua mà tồn kho thấp và lập nháp đơn nhập hàng',
-    });
+  const all = getOpeningCopilotPromptChips();
+  if (role === Role.SUPER_ADMIN) return all;
+  if (role === Role.WAREHOUSE_MANAGER) {
+    return all.filter(
+      (c) =>
+        c.prompt.includes('nhập bù') ||
+        c.prompt.includes('bán chạy') ||
+        c.prompt.includes('SLA'),
+    );
   }
-
-  if (role === Role.SUPER_ADMIN || role === Role.ORDER_STAFF) {
-    chips.push({
-      label: 'Phân tích hoàn trả RMA & độ vừa size',
-      prompt:
-        'Phân tích tỷ lệ hoàn trả RMA và phản hồi độ vừa kích cỡ trong 30 ngày qua trên toàn danh mục',
-    });
+  if (role === Role.CATALOG_AI_OPERATOR) {
+    return all.filter(
+      (c) =>
+        c.prompt.includes('doanh thu') ||
+        c.prompt.includes('bán chạy'),
+    );
   }
-
-  if (role === Role.SUPER_ADMIN || role === Role.CATALOG_AI_OPERATOR) {
-    chips.push({
-      label: 'Kiểm định ảnh áo phẳng 3:4 chuẩn Try-On',
-      prompt:
-        'Kiểm định ảnh áo phẳng tỷ lệ 3:4 chuẩn phòng thử đồ AI và tạo bản nháp xem trước',
-    });
-  }
-
-  chips.push({
-    label: 'Tính size chuẩn theo số đo (156cm / 46kg)',
-    prompt:
-      'Tính size chuẩn calculate_verified_size cho khách cao 156cm nặng 46kg theo bảng số đo hiện có',
-  });
-
-  chips.push({
-    label: 'Tra cứu chính sách đổi size & QC hoàn kho',
-    prompt:
-      'Tóm tắt chính sách đổi size 7–14 ngày và các tiêu chí kiểm định QC hoàn kho từ kho tri thức RAG',
-  });
-
-  return chips;
+  return all.filter((c) => c.prompt.includes('SLA') || c.prompt.includes('bán chạy'));
 }
 
 function resolveTurnTelemetry(resp: ExtendedCopilotResponse) {
@@ -509,74 +263,8 @@ function resolveTurnTelemetry(resp: ExtendedCopilotResponse) {
 function coerceActionCard(
   raw: Record<string, unknown>,
   fallbackIdx: number,
-): CopilotActionCard & {
-  rawStatus?: string;
-  hitlStatus?: string;
-  hitlAuditLogId?: string | null;
-} {
-  const typeRaw = String(
-    raw.type ?? CopilotActionCardType.SIZING_ADJUSTMENT_PROPOSAL,
-  ).toUpperCase();
-  const type = Object.values(CopilotActionCardType).includes(
-    typeRaw as CopilotActionCardType,
-  )
-    ? (typeRaw as CopilotActionCardType)
-    : CopilotActionCardType.SIZING_ADJUSTMENT_PROPOSAL;
-
-  const payload =
-    raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload)
-      ? (raw.payload as Record<string, unknown>)
-      : {};
-
-  return {
-    id:
-      typeof raw.id === 'string' && raw.id.trim().length > 0
-        ? raw.id
-        : `card-${fallbackIdx}`,
-    type,
-    title: typeof raw.title === 'string' ? raw.title : 'Thẻ hành động HITL',
-    summary: typeof raw.summary === 'string' ? raw.summary : '',
-    status: 'NHAP_AI',
-    requiresHumanApproval: true,
-    rawStatus: typeof raw.status === 'string' ? raw.status : 'NHAP_AI',
-    entityId:
-      typeof raw.entityId === 'string'
-        ? raw.entityId
-        : typeof raw.entity_id === 'string'
-          ? raw.entity_id
-          : null,
-    entityType:
-      typeof raw.entityType === 'string'
-        ? raw.entityType
-        : typeof raw.entity_type === 'string'
-          ? raw.entity_type
-          : null,
-    approveEndpoint:
-      typeof raw.approveEndpoint === 'string'
-        ? raw.approveEndpoint
-        : typeof raw.approve_endpoint === 'string'
-          ? raw.approve_endpoint
-          : null,
-    createdAt:
-      typeof raw.createdAt === 'string'
-        ? raw.createdAt
-        : typeof raw.created_at === 'string'
-          ? raw.created_at
-          : new Date().toISOString(),
-    payload,
-    hitlStatus:
-      typeof raw.hitlStatus === 'string'
-        ? raw.hitlStatus
-        : typeof raw.hitl_status === 'string'
-          ? raw.hitl_status
-          : undefined,
-    hitlAuditLogId:
-      typeof raw.hitlAuditLogId === 'string'
-        ? raw.hitlAuditLogId
-        : typeof raw.hitl_audit_log_id === 'string'
-          ? raw.hitl_audit_log_id
-          : null,
-  };
+): HydratedCopilotActionCard {
+  return coerceCopilotActionCard(raw, fallbackIdx);
 }
 
 function buildDoneLabelForCard(
@@ -590,7 +278,7 @@ function buildDoneLabelForCard(
   }
   switch (card.type) {
     case CopilotActionCardType.PO_DRAFT_CREATED:
-      return `Đã duyệt gửi Đối tác (CHO_NCC_XAC_NHAN)${auditSuffix}`;
+      return `Đã duyệt gửi Xưởng (PO_SENT)${auditSuffix}`;
     case CopilotActionCardType.GARMENT_IMAGE_PROCESSED:
       return `Đã xác nhận gắn ảnh thử đồ${auditSuffix}`;
     case CopilotActionCardType.CLEARANCE_CAMPAIGN_DRAFT: {
@@ -603,7 +291,7 @@ function buildDoneLabelForCard(
   }
 }
 
-function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
+export function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
   turns: ChatTurn[];
   cardStates: Record<string, CardUiState>;
   feedbacks: Record<string, TurnFeedbackState>;
@@ -649,6 +337,16 @@ function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
       const coercedCards = msg.actionCards.map((raw, idx) =>
         coerceActionCard(raw, idx),
       );
+      const normalizedChart = normalizeCopilotChartPayload(
+        msg.chartPayload ?? null,
+      );
+      if (
+        !msg.contentRedacted.trim() &&
+        !normalizedChart &&
+        coercedCards.length === 0
+      ) {
+        continue;
+      }
 
       for (const card of coercedCards) {
         const matchingTrace = msgTraces.find(
@@ -669,11 +367,23 @@ function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
         if (
           cardHitlUpper === ChatHitlStatus.APPROVED ||
           statusUpper === 'APPROVED' ||
+          statusUpper === 'APPROVED_EXECUTED' ||
           statusUpper === 'ACTIVE' ||
+          statusUpper === 'PO_SENT' ||
+          statusUpper === 'PO_SENT_ZALO' ||
+          statusUpper === 'PO_CONFIRMED' ||
           statusUpper === 'CHO_NCC_XAC_NHAN'
         ) {
           const auditId =
             card.hitlAuditLogId ?? matchingTrace?.hitlAuditLogId ?? null;
+          if (isAdminHitlProposalCard(card)) {
+            card.status = CopilotActionCardStatus.APPROVED_EXECUTED;
+            card.rawStatus = CopilotActionCardStatus.APPROVED_EXECUTED;
+            card.hitlAuditLogId = auditId;
+            if (matchingTrace?.hitlTargetRef && !card.entityId) {
+              card.entityId = matchingTrace.hitlTargetRef;
+            }
+          }
           cardStates[card.id] = {
             decision: 'APPROVED',
             auditLogId: auditId,
@@ -681,10 +391,16 @@ function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
           };
         } else if (
           cardHitlUpper === ChatHitlStatus.REJECTED ||
-          statusUpper === 'REJECTED'
+          statusUpper === 'REJECTED' ||
+          statusUpper === 'REJECTED_BY_ADMIN'
         ) {
           const auditId =
             card.hitlAuditLogId ?? matchingTrace?.hitlAuditLogId ?? null;
+          if (isAdminHitlProposalCard(card)) {
+            card.status = CopilotActionCardStatus.REJECTED_BY_ADMIN;
+            card.rawStatus = CopilotActionCardStatus.REJECTED_BY_ADMIN;
+            card.hitlAuditLogId = auditId;
+          }
           cardStates[card.id] = {
             decision: 'REJECTED',
             auditLogId: auditId,
@@ -714,6 +430,8 @@ function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
         guardrailBlocked: Boolean(msg.securityFlags?.blocked),
         guardrailReason: msg.securityFlags?.reason ?? null,
         createdAt: msg.createdAt,
+        chartPayload: normalizedChart,
+        ...(msg.groundingStatus ? { groundingStatus: msg.groundingStatus } : {}),
         safetyReport: msg.securityFlags
           ? {
               promptInjectionDetected: Boolean(
@@ -773,18 +491,74 @@ function hydrateSessionDetailToState(detail: ChatSessionDetailDto): {
   return { turns, cardStates, feedbacks };
 }
 
-function extractChatResponseFromSendPayload(
+function normalizeSendToolTraces(
+  rawList: unknown,
+): CopilotChatResponseDTO['toolTraces'] {
+  if (!Array.isArray(rawList)) return [];
+  const out: CopilotChatResponseDTO['toolTraces'] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const toolName =
+      typeof rec.toolName === 'string'
+        ? rec.toolName
+        : typeof rec.tool_name === 'string'
+          ? rec.tool_name
+          : '';
+    if (!toolName) continue;
+    const authorized =
+      typeof rec.authorized === 'boolean'
+        ? rec.authorized
+        : rec.status === 'SUCCESS';
+    const mode =
+      rec.mode === 'MUTATING_DRAFT' || rec.hitlRequired === true
+        ? 'MUTATING_DRAFT'
+        : 'READ_ONLY';
+    out.push({
+      toolName,
+      mode,
+      authorized,
+      tier: rec.tier === 1 || rec.tier === 2 || rec.tier === 3 ? rec.tier : 2,
+      cacheHit: Boolean(rec.cacheHit),
+      latencyMs:
+        typeof rec.latencyMs === 'number' && Number.isFinite(rec.latencyMs)
+          ? rec.latencyMs
+          : typeof rec.latency_ms === 'number' &&
+              Number.isFinite(rec.latency_ms)
+            ? rec.latency_ms
+            : 0,
+      executedAt:
+        typeof rec.executedAt === 'string'
+          ? rec.executedAt
+          : typeof rec.createdAt === 'string'
+            ? rec.createdAt
+            : new Date().toISOString(),
+    });
+  }
+  return out;
+}
+
+export function extractChatResponseFromSendPayload(
   raw: Record<string, unknown>,
   fallbackSessionId: string,
 ): {
   response: ExtendedCopilotResponse;
   messageId?: string;
   userMessageId?: string;
+  skippedLlm: boolean;
+  aiMuted: boolean;
+  hasRenderableContent: boolean;
 } {
   const nested =
-    raw.response && typeof raw.response === 'object'
-      ? (raw.response as Record<string, unknown>)
-      : raw;
+    raw.chatResponse && typeof raw.chatResponse === 'object'
+      ? (raw.chatResponse as Record<string, unknown>)
+      : raw.response && typeof raw.response === 'object'
+        ? (raw.response as Record<string, unknown>)
+        : raw;
+  const sessionObj =
+    raw.session && typeof raw.session === 'object'
+      ? (raw.session as Record<string, unknown>)
+      : null;
   const assistantMsg =
     raw.assistantMessage && typeof raw.assistantMessage === 'object'
       ? (raw.assistantMessage as Record<string, unknown>)
@@ -821,9 +595,11 @@ function extractChatResponseFromSendPayload(
     )
     .map((c, idx) => coerceActionCard(c, idx));
 
-  const rawTraces = Array.isArray(nested.toolTraces)
-    ? (nested.toolTraces as CopilotChatResponseDTO['toolTraces'])
-    : [];
+  const nestedTraces = normalizeSendToolTraces(nested.toolTraces);
+  const rawTraces =
+    nestedTraces.length > 0
+      ? nestedTraces
+      : normalizeSendToolTraces(raw.toolTraces);
 
   const rawCitations = Array.isArray(nested.citations)
     ? (nested.citations as CopilotChatResponseDTO['citations'])
@@ -831,9 +607,33 @@ function extractChatResponseFromSendPayload(
       ? (assistantMsg.ragCitations as CopilotChatResponseDTO['citations'])
       : [];
 
+  const chartPayload = normalizeCopilotChartPayload(
+    nested.chartPayload ??
+      nested.chart_payload ??
+      assistantMsg?.chartPayload ??
+      assistantMsg?.chart_payload ??
+      assistantMsg?.chart_payload_jsonb ??
+      raw.chartPayload,
+  );
+
+  const groundingStatus = normalizeCopilotGroundingStatus(
+    nested.groundingStatus ??
+      nested.grounding_status ??
+      assistantMsg?.groundingStatus ??
+      assistantMsg?.grounding_status ??
+      raw.groundingStatus,
+  );
+
+  const resolvedSessionId = String(
+    nested.sessionId ??
+      raw.sessionId ??
+      (typeof sessionObj?.id === 'string' ? sessionObj.id : '') ??
+      '',
+  ).trim();
+
   const response: ExtendedCopilotResponse = {
     ...(nested as unknown as ExtendedCopilotResponse),
-    sessionId: String(nested.sessionId ?? raw.sessionId ?? fallbackSessionId),
+    sessionId: resolvedSessionId || fallbackSessionId,
     messageId,
     traceId:
       typeof nested.traceId === 'string'
@@ -855,13 +655,32 @@ function extractChatResponseFromSendPayload(
     toolTraces: rawTraces,
     citations: rawCitations,
     actionCards,
+    chartPayload,
+    ...(groundingStatus ? { groundingStatus } : {}),
   };
 
-  return { response, messageId, userMessageId };
+  const skippedLlm = Boolean(raw.skippedLlm ?? nested.skippedLlm);
+  const aiMuted = Boolean(raw.aiMuted ?? nested.aiMuted);
+  const hasRenderableContent =
+    !skippedLlm &&
+    !aiMuted &&
+    (replyText.trim().length > 0 ||
+      Boolean(chartPayload) ||
+      actionCards.length > 0);
+
+  return {
+    response,
+    messageId,
+    userMessageId,
+    skippedLlm,
+    aiMuted,
+    hasRenderableContent,
+  };
 }
 
 export function McpCopilotDrawer({
-  activeRole,
+  activeRole: propActiveRole,
+  roles: propRoles,
   twoFactorVerified,
   isOpen,
   onToggleOpen,
@@ -870,6 +689,23 @@ export function McpCopilotDrawer({
   onPromotionApproved,
   onRefreshOverview,
 }: McpCopilotDrawerProps) {
+  const effectiveRoles = useMemo<readonly Role[]>(
+    () =>
+      propRoles && propRoles.length > 0
+        ? propRoles
+        : [propActiveRole ?? Role.CUSTOMER],
+    [propRoles, propActiveRole],
+  );
+  const activeRole: Role = useMemo(() => {
+    if (effectiveRoles.includes(Role.SUPER_ADMIN)) return Role.SUPER_ADMIN;
+    if (effectiveRoles.includes(Role.WAREHOUSE_MANAGER)) {
+      return Role.WAREHOUSE_MANAGER;
+    }
+    if (effectiveRoles.includes(Role.CATALOG_AI_OPERATOR)) {
+      return Role.CATALOG_AI_OPERATOR;
+    }
+    return effectiveRoles[0] ?? propActiveRole;
+  }, [effectiveRoles, propActiveRole]);
   const [inputMessage, setInputMessage] = useState('');
   const [sessions, setSessions] = useState<ChatSessionDto[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
@@ -894,7 +730,7 @@ export function McpCopilotDrawer({
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const lastConsumedPromptRef = useRef<string | null>(null);
   const hydratedOnceRef = useRef(false);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [cardStates, setCardStates] = useState<Record<string, CardUiState>>({});
@@ -915,22 +751,22 @@ export function McpCopilotDrawer({
     resetDeps: [sessionsPanelOpen],
   });
 
-  const canSeeCost = canReadCostPrice(activeRole);
+  const canSeeCost = canReadCostPrice(effectiveRoles);
   const canApprovePo =
     twoFactorVerified &&
-    hasPermission(activeRole, Permission.INVENTORY_PO_APPROVE);
+    hasAdminPermission(effectiveRoles, Permission.INVENTORY_PO_APPROVE);
   const canApproveMedia =
     twoFactorVerified &&
-    (hasPermission(activeRole, Permission.CATALOG_AI_APPROVE) ||
-      hasPermission(activeRole, Permission.CATALOG_MEDIA_PROCESS));
+    (hasAdminPermission(effectiveRoles, Permission.CATALOG_AI_APPROVE) ||
+      hasAdminPermission(effectiveRoles, Permission.CATALOG_MEDIA_PROCESS));
   const canApprovePromotion =
-    (activeRole === Role.SUPER_ADMIN ? twoFactorVerified : true) &&
-    (activeRole === Role.SUPER_ADMIN ||
-      hasPermission(activeRole, Permission.CATALOG_AI_APPROVE) ||
-      hasPermission(activeRole, Permission.CATALOG_PRODUCT_WRITE));
+    twoFactorVerified &&
+    (effectiveRoles.includes(Role.SUPER_ADMIN) ||
+      effectiveRoles.includes(Role.CATALOG_AI_OPERATOR) ||
+      hasAdminPermission(effectiveRoles, Permission.CATALOG_AI_APPROVE));
   const canProbeCluster =
-    (activeRole === Role.SUPER_ADMIN ||
-      activeRole === Role.WAREHOUSE_MANAGER) &&
+    (effectiveRoles.includes(Role.SUPER_ADMIN) ||
+      effectiveRoles.includes(Role.WAREHOUSE_MANAGER)) &&
     twoFactorVerified;
 
   const promptChips = useMemo(
@@ -958,10 +794,13 @@ export function McpCopilotDrawer({
     }
   }, [sessionsPanelOpen]);
 
-  // Smooth auto-scroll on new messages / typing indicator
+  // Smooth auto-scroll scoped strictly to Copilot drawer transcript container (never window)
   useEffect(() => {
     if (!isOpen) return;
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const el = messagesScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
   }, [isOpen, turns.length, sending]);
 
   // Focus composer when opening
@@ -973,7 +812,7 @@ export function McpCopilotDrawer({
     return () => window.clearTimeout(timer);
   }, [isOpen]);
 
-  // Load a specific server session and hydrate full transcript + HITL cardStates
+  // Load a specific server session and hydrate full transcript + BI charts + HITL cardStates
   const loadSessionById = useCallback(async (targetId: string) => {
     setSessionsLoading(true);
     const res = await adminFetch<unknown>(
@@ -981,7 +820,10 @@ export function McpCopilotDrawer({
     );
     setSessionsLoading(false);
     if (res.ok && res.data) {
-      const parsed = normalizeSessionDetail(res.data);
+      const parsed = normalizeCopilotSessionDetail(
+        res.data,
+        normalizeSessionDetail,
+      );
       if (parsed) {
         const hydrated = hydrateSessionDetailToState(parsed);
         setSessionId(parsed.session.id);
@@ -990,11 +832,123 @@ export function McpCopilotDrawer({
         setCardStates(hydrated.cardStates);
         setTurnFeedbacks(hydrated.feedbacks);
         setSessionsPanelOpen(false);
+
+        const hasHitlProposals = hydrated.turns.some((t) =>
+          t.response?.actionCards.some((c) => isAdminHitlProposalCard(c)),
+        );
+        if (hasHitlProposals) {
+          void adminFetch<unknown>(
+            `/api/v1/admin/ai-proposals?sessionId=${encodeURIComponent(parsed.session.id)}`,
+            { skipAuthRefresh: true },
+          ).then((propRes) => {
+            if (!propRes.ok || !propRes.data) return;
+            const list = extractList<Record<string, unknown>>(propRes.data, [
+              'proposals',
+              'items',
+              'data',
+            ]);
+            if (list.length === 0) return;
+            const byProposalId = new Map<string, Record<string, unknown>>();
+            for (const row of list) {
+              if (!row || typeof row !== 'object') continue;
+              const pid =
+                (typeof row.proposalId === 'string' && row.proposalId.trim()) ||
+                (typeof row.proposal_id === 'string' &&
+                  row.proposal_id.trim()) ||
+                (typeof row.id === 'string' && row.id.trim()) ||
+                '';
+              if (pid) {
+                byProposalId.set(pid, row);
+              }
+            }
+            if (byProposalId.size === 0) return;
+            setTurns((prevTurns) =>
+              prevTurns.map((turn) => {
+                if (!turn.response?.actionCards.length) return turn;
+                let changed = false;
+                const nextCards = turn.response.actionCards.map((card, cIdx) => {
+                  const pid =
+                    card.proposalId ||
+                    (typeof card.payload?.proposalId === 'string'
+                      ? card.payload.proposalId
+                      : '');
+                  if (!pid || !byProposalId.has(pid)) return card;
+                  changed = true;
+                  const mergedRaw = mergeProposalRecordIntoRawCard(
+                    card as unknown as Record<string, unknown>,
+                    byProposalId.get(pid)!,
+                  );
+                  return coerceActionCard(mergedRaw, cIdx);
+                });
+                if (!changed) return turn;
+                return {
+                  ...turn,
+                  response: {
+                    ...turn.response,
+                    actionCards: nextCards,
+                  },
+                };
+              }),
+            );
+          });
+        }
+
         return true;
       }
     }
     return false;
   }, []);
+
+  const handleHitlProposalDecisionCommitted = useCallback(
+    (turnId: string, patch: AdminHitlProposalDecisionPatch) => {
+      setTurns((prev) =>
+        prev.map((turn) => {
+          if (turn.id !== turnId || !turn.response) return turn;
+          const nextCards = turn.response.actionCards.map((c) => {
+            if (c.id !== patch.cardId && c.proposalId !== patch.proposalId) {
+              return c;
+            }
+            return {
+              ...c,
+              status: patch.status,
+              entityId: patch.executedEntityId ?? c.entityId,
+              entityType: patch.executedEntityType ?? c.entityType,
+              payload: {
+                ...c.payload,
+                status: patch.status,
+                ...(patch.executedEntityId
+                  ? { executedEntityId: patch.executedEntityId }
+                  : {}),
+                ...(patch.executedEntityCode
+                  ? { executedEntityCode: patch.executedEntityCode }
+                  : {}),
+                ...(patch.executedEntityType
+                  ? { executedEntityType: patch.executedEntityType }
+                  : {}),
+                ...(patch.poId ? { poId: patch.poId } : {}),
+                ...(patch.poNumber ? { poNumber: patch.poNumber } : {}),
+                ...(patch.auditLogId ? { auditLogId: patch.auditLogId } : {}),
+                ...(patch.rejectionReason
+                  ? { rejectionReason: patch.rejectionReason }
+                  : {}),
+                ...(patch.editedParams
+                  ? { editedParams: patch.editedParams }
+                  : {}),
+              },
+            };
+          });
+          return {
+            ...turn,
+            response: {
+              ...turn.response,
+              actionCards: nextCards,
+            },
+          };
+        }),
+      );
+    },
+    [],
+  );
 
   // Fetch server-persisted Admin Copilot session list
   const refreshSessions = useCallback(
@@ -1229,6 +1183,37 @@ export function McpCopilotDrawer({
         setSessionId(copilotResp.sessionId);
         writeStoredActiveSessionId(copilotResp.sessionId);
       }
+      if (!extracted.hasRenderableContent) {
+        setTurns((prev) => [
+          ...prev.map((t) =>
+            t.id === tempUserId && extracted.userMessageId
+              ? {
+                  ...t,
+                  id: extracted.userMessageId,
+                  messageId: extracted.userMessageId,
+                }
+              : t,
+          ),
+          {
+            id: `e-${Date.now()}`,
+            role: 'error',
+            errorCode:
+              extracted.skippedLlm || extracted.aiMuted
+                ? 'PHIÊN TẠM KHÓA PHẢN HỒI'
+                : 'PHẢN HỒI TRỐNG',
+            promptText: trimmed,
+            createdAt: new Date().toISOString(),
+            text:
+              extracted.skippedLlm || extracted.aiMuted
+                ? 'Phiên hội thoại này đang tạm dừng phản hồi tự động hoặc đã lưu trữ. Bấm "Thử lại" hoặc tạo "Phiên mới" ở góc trên để tiếp tục.'
+                : 'Trợ lý Điều hành chưa trả về nội dung cho yêu cầu này. Vui lòng bấm "Thử lại".',
+          },
+        ]);
+        void refreshSessions(false);
+        setSending(false);
+        return;
+      }
+
       const telem = resolveTurnTelemetry(copilotResp);
       setOllamaInfo((prev) => ({
         ...prev,
@@ -1377,14 +1362,17 @@ export function McpCopilotDrawer({
     setCardStates((prev) => ({ ...prev, [card.id]: { busy: true } }));
 
     const endpoint =
-      card.approveEndpoint && card.approveEndpoint.startsWith('/api/')
-        ? card.approveEndpoint
+      card.approveEndpoint &&
+      isAllowedLegacyCopilotApproveEndpoint(card.approveEndpoint, 'po')
+        ? card.approveEndpoint.trim()
         : `/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(poId)}/submit`;
 
+    const activeSessionId = turn.response?.sessionId ?? sessionId;
     const res = await adminFetch<Record<string, unknown>>(endpoint, {
       method: 'POST',
       body: JSON.stringify({
-        sessionId: turn.response?.sessionId ?? sessionId,
+        sessionId: activeSessionId,
+        session_id: activeSessionId,
         messageId: turn.messageId,
         traceId: turn.response?.traceId ?? turn.traceId,
         cardId: card.id,
@@ -1395,7 +1383,9 @@ export function McpCopilotDrawer({
       const auditLogId =
         typeof res.data?.auditLogId === 'string'
           ? res.data.auditLogId
-          : undefined;
+          : typeof res.data?.audit_log_id === 'string'
+            ? res.data.audit_log_id
+            : undefined;
       await persistHitlDecision({
         activeSessionId: turn.response?.sessionId ?? sessionId,
         messageId: turn.messageId,
@@ -1427,13 +1417,17 @@ export function McpCopilotDrawer({
   };
 
   const handleDownloadZaloPoSheet = async (
-    poId: string,
+    rawPoId: string,
     poNumber?: string | null,
+    format: ZaloDocumentFormat = 'pdf',
   ) => {
-    const cleanId = poId.trim();
+    const cleanId = rawPoId.trim();
     if (!cleanId) return;
     const res = await adminFetchBlob(
-      `/api/v1/admin/procurement/purchase-orders/${encodeURIComponent(cleanId)}/zalo-sheet`,
+      buildPoZaloSheetUrl(cleanId, format),
+      format === 'png'
+        ? { headers: { Accept: 'image/png, application/octet-stream, */*' } }
+        : {},
     );
     if (!res.ok || !res.data) {
       emitPortalToast({
@@ -1441,19 +1435,24 @@ export function McpCopilotDrawer({
         title: 'KHÔNG THỂ TẢI PHIẾU ZALO',
         message:
           res.error?.message ||
-          'Chưa thể xuất PDF Phiếu Đặt Hàng gửi Zalo xưởng.',
+          (format === 'png'
+            ? 'Chưa thể xuất Ảnh PNG Phiếu Đặt Hàng gửi Zalo xưởng.'
+            : 'Chưa thể xuất PDF Phiếu Đặt Hàng gửi Zalo xưởng.'),
       });
       return;
     }
-    const stem = (poNumber?.trim() || cleanId.slice(0, 8)).replace(
-      /[^A-Za-z0-9_-]/g,
-      '_',
+    const stem = sanitizeZaloFilenameStem(poNumber, cleanId);
+    triggerBlobDownload(
+      res.data,
+      buildPoZaloDownloadFilename(stem, format, 'copilot'),
     );
-    triggerBlobDownload(res.data, `${stem}-phieu-dat-hang-zalo.pdf`);
     emitPortalToast({
       kind: 'success',
       title: 'PHIẾU ĐẶT HÀNG ZALO',
-      message: `Đã tải PDF Phiếu Đặt Hàng (${stem}) — sẵn sàng gửi thẳng vào nhóm Zalo xưởng may!`,
+      message:
+        format === 'png'
+          ? `Đã tải Ảnh PNG Phiếu Đặt Hàng (${stem}) — sẵn sàng gửi thẳng vào nhóm Zalo xưởng may!`
+          : `Đã tải PDF Phiếu Đặt Hàng (${stem}) — sẵn sàng gửi thẳng vào nhóm Zalo xưởng may!`,
     });
   };
 
@@ -1466,8 +1465,9 @@ export function McpCopilotDrawer({
     setCardStates((prev) => ({ ...prev, [card.id]: { busy: true } }));
 
     const endpoint =
-      card.approveEndpoint && card.approveEndpoint.startsWith('/api/')
-        ? card.approveEndpoint
+      card.approveEndpoint &&
+      isAllowedLegacyCopilotApproveEndpoint(card.approveEndpoint, 'garment')
+        ? card.approveEndpoint.trim()
         : '/api/v1/admin/chatbot/hitl/garment-approve';
 
     const activeSid = turn.response?.sessionId ?? sessionId;
@@ -1557,14 +1557,17 @@ export function McpCopilotDrawer({
     setCardStates((prev) => ({ ...prev, [card.id]: { busy: true } }));
 
     const endpoint =
-      card.approveEndpoint && card.approveEndpoint.startsWith('/api/')
-        ? card.approveEndpoint
+      card.approveEndpoint &&
+      isAllowedLegacyCopilotApproveEndpoint(card.approveEndpoint, 'clearance')
+        ? card.approveEndpoint.trim()
         : `/api/v1/admin/promotions/${encodeURIComponent(promoId)}/approve-draft`;
 
+    const activeSessionId = turn.response?.sessionId ?? sessionId;
     const res = await adminFetch<Record<string, unknown>>(endpoint, {
       method: 'POST',
       body: JSON.stringify({
-        sessionId: turn.response?.sessionId ?? sessionId,
+        sessionId: activeSessionId,
+        session_id: activeSessionId,
         messageId: turn.messageId,
         traceId: turn.response?.traceId ?? turn.traceId,
         cardId: card.id,
@@ -1575,7 +1578,9 @@ export function McpCopilotDrawer({
       const auditLogId =
         typeof res.data?.auditLogId === 'string'
           ? res.data.auditLogId
-          : undefined;
+          : typeof res.data?.audit_log_id === 'string'
+            ? res.data.audit_log_id
+            : undefined;
       await persistHitlDecision({
         activeSessionId: turn.response?.sessionId ?? sessionId,
         messageId: turn.messageId,
@@ -1651,7 +1656,7 @@ export function McpCopilotDrawer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onToggleOpen]);
 
-  // Support 1-click handoff prompts from Admin tabs (e.g. AiTryOnAnalyticsTab)
+  // Support 1-click handoff prompts from Admin tabs (e.g. AnalyticsBiTab)
   useEffect(() => {
     const trimmed = initialPrompt?.trim();
     if (!trimmed) {
@@ -1678,29 +1683,29 @@ export function McpCopilotDrawer({
         aria-label="Mở Trợ lý Điều hành AI TryVibe"
         aria-expanded={false}
         onClick={onToggleOpen}
-        className="fixed right-5 bottom-5 z-40 inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-[#B08A4A]/65 bg-[#1C1410] px-4 py-3 text-xs font-medium tracking-[0.12em] text-[#FBF7EF] shadow-[0_18px_42px_-12px_rgba(28,20,16,0.55)] transition-all duration-300 hover:-translate-y-0.5 hover:border-[#EBCF8F] hover:shadow-[0_22px_50px_-12px_rgba(176,138,74,0.48)] active:scale-[0.98] sm:right-6 sm:bottom-6"
+        className="fixed right-5 bottom-5 z-40 inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-white/15 bg-[#111214] px-4 py-2.5 text-xs font-medium text-white shadow-xl transition-all duration-200 hover:-translate-y-0.5 hover:border-white/35 hover:bg-[#1E2025] active:scale-[0.98] sm:right-6 sm:bottom-6"
       >
         <span
           aria-hidden="true"
-          className="relative flex h-7 w-7 items-center justify-center rounded-full border border-[#EBCF8F]/60 bg-[#2B2019] text-[#EBCF8F]"
+          className="telemetry-copilot-halo-wrap relative flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-white/10 text-white"
         >
-          <span className="absolute inset-0 overflow-hidden rounded-full">
-            <span className="telemetry-anim telemetry-copilot-halo-ring" />
-            <span className="absolute inset-0.5 rounded-full bg-[#2B2019]" />
-          </span>
-          <IconSparkle className="relative h-3.5 w-3.5" />
           <span
-            className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[#1C1410] ${
+            aria-hidden="true"
+            className="telemetry-copilot-halo-ring telemetry-anim"
+          />
+          <IconSparkle className="relative z-10 h-3.5 w-3.5" />
+          <span
+            className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[#111214] ${
               ollamaInfo.reachable ? 'bg-emerald-400' : 'bg-amber-400'
             }`}
           />
         </span>
         <span className="flex flex-col items-start leading-tight">
-          <span className="text-[10px] tracking-[0.18em] uppercase text-[#EBCF8F]">
-            Copilot AI
+          <span className="text-[10px] tracking-[0.16em] uppercase text-zinc-400">
+            TryVibe AI
           </span>
-          <span className="text-[12px] font-medium tracking-normal text-[#FBF7EF]">
-            Trợ lý Điều hành
+          <span className="text-[12px] font-medium tracking-normal text-white">
+            {BRAND_IDENTITY.aiAssistantName}
           </span>
         </span>
       </button>
@@ -1709,32 +1714,32 @@ export function McpCopilotDrawer({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-50 flex items-end justify-end sm:p-5">
-      {/* Light Ambient Backdrop (click outside to dismiss, matching Storefront) */}
+      {/* Light Ambient Backdrop */}
       <div
         aria-hidden="true"
         onClick={onToggleOpen}
-        className="adm-chat-backdrop-in pointer-events-auto fixed inset-0 bg-[#140E0A]/22 backdrop-blur-[1.5px]"
+        className="adm-chat-backdrop-in pointer-events-auto fixed inset-0 bg-black/25 backdrop-blur-[1.5px]"
       />
 
-      {/* Floating Rounded Messenger Conversation Window (1:1 Storefront Quiet Luxury Parity) */}
+      {/* Floating Rounded Messenger Conversation Window */}
       <aside
         role="dialog"
         aria-modal="true"
-        aria-label="Trợ lý Điều hành AI TryVibe (MCP Copilot)"
+        aria-label={`${BRAND_IDENTITY.aiAssistantName} — Trợ lý Điều hành`}
         data-testid="mcp-copilot-drawer"
-        className="adm-chat-drawer-in pointer-events-auto relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F7F3EC] text-[#1F1713] shadow-[0_28px_80px_-14px_rgba(20,14,10,0.44),0_0_0_1px_rgba(198,164,99,0.28)] sm:h-[min(690px,calc(100dvh-40px))] sm:max-w-[428px] sm:rounded-[28px]"
+        className="adm-chat-drawer-in pointer-events-auto relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F6F6F7] text-[#111111] shadow-[0_28px_80px_-14px_rgba(0,0,0,0.34),0_0_0_1px_rgba(0,0,0,0.08)] sm:h-[min(690px,calc(100dvh-40px))] sm:max-w-[428px] sm:rounded-2xl"
       >
         {/* Compact Messenger Contact Header */}
-        <header className="flex shrink-0 items-center justify-between gap-2.5 bg-[#1C1410] px-4 py-3 text-[#FBF7EF]">
+        <header className="flex shrink-0 items-center justify-between gap-2.5 bg-[#111214] px-4 py-3 text-white">
           <div className="flex min-w-0 items-center gap-3">
             {/* Circular Copilot Avatar + Live Presence Dot */}
             <div className="relative shrink-0">
-              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#36271E] to-[#17100D] text-[#EBCF8F] ring-1 ring-[#EBCF8F]/55">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white ring-1 ring-white/20">
                 <IconSparkle className="h-4 w-4" />
               </div>
               <span
                 aria-hidden="true"
-                className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full ring-2 ring-[#1C1410] ${
+                className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full ring-2 ring-[#111214] ${
                   ollamaInfo.reachable ? 'bg-emerald-400' : 'bg-amber-400'
                 }`}
               />
@@ -1742,15 +1747,14 @@ export function McpCopilotDrawer({
 
             {/* Contact Title & Live Status */}
             <div className="min-w-0">
-              <h2 className="truncate text-[14.5px] font-semibold tracking-tight text-[#FBF7EF]">
-                TryVibe Copilot
+              <h2 className="truncate text-[14.5px] font-semibold tracking-tight text-white">
+                {BRAND_IDENTITY.aiAssistantName}
               </h2>
               <p
-                title={`${getRoleDescriptionVi(activeRole)} (${activeRole})`}
-                className="truncate text-[11px] text-[#EBD9B4]/80"
+                title={`${getRoleDescriptionVi(activeRole)} (${formatRoleLabelVi(activeRole)})`}
+                className="truncate text-[11px] text-zinc-400"
               >
-                {ollamaInfo.reachable ? 'Đang hoạt động' : 'Chờ Ollama'} ·{' '}
-                {ollamaInfo.activeMainModel} · {formatRoleLabelVi(activeRole)}
+                Đang hoạt động · Trợ lý Điều hành
               </p>
             </div>
           </div>
@@ -1766,8 +1770,8 @@ export function McpCopilotDrawer({
               onClick={() => setSessionsPanelOpen((prev) => !prev)}
               className={`relative inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
                 sessionsPanelOpen
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#2B2019] text-[#EBD9B4] hover:bg-[#3A2B21] hover:text-[#FBF7EF]'
+                  ? 'bg-white text-[#111111]'
+                  : 'bg-white/10 text-zinc-200 hover:bg-white/20 hover:text-white'
               }`}
             >
               <IconHistory className="h-3.5 w-3.5" />
@@ -1784,7 +1788,7 @@ export function McpCopilotDrawer({
               title="Phiên mới"
               disabled={creatingSession || sending}
               onClick={() => void handleCreateNewSession()}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[#2B2019] text-[#EBD9B4] transition-colors hover:bg-[#3A2B21] hover:text-[#FBF7EF] disabled:opacity-45"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/10 text-zinc-200 transition-colors hover:bg-white/20 hover:text-white disabled:opacity-45"
             >
               <IconPlus className="h-3.5 w-3.5" />
             </button>
@@ -1794,29 +1798,29 @@ export function McpCopilotDrawer({
               aria-label="Đóng cửa sổ Trợ lý Điều hành"
               title="Đóng"
               onClick={onToggleOpen}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[#2B2019] text-[#FBF7EF] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white hover:text-[#111111]"
             >
               <IconClose className="h-3.5 w-3.5" />
             </button>
           </div>
         </header>
 
-        {/* Collapsible Multi-Session Inbox Panel (1:1 Storefront Inbox Pattern) */}
+        {/* Collapsible Multi-Session Inbox Panel */}
         {sessionsPanelOpen ? (
           <section
             aria-label="Lịch sử phiên Trợ lý Điều hành"
             data-testid="copilot-sessions-panel"
-            className="adm-chat-panel-reveal shrink-0 border-b border-[#E5D8C3] bg-[#F3ECE0] px-3.5 py-3 shadow-inner"
+            className="adm-chat-panel-reveal shrink-0 border-b border-[#E5E5E3] bg-[#F6F6F5] px-3.5 py-3 shadow-inner"
           >
             <div className="mb-2 flex items-center justify-between gap-2">
-              <p className="text-[11px] font-semibold text-[#5C4B41]">
+              <p className="text-[11px] font-semibold text-[#666660]">
                 Phiên điều hành gần đây
               </p>
               <button
                 type="button"
                 disabled={creatingSession || sending}
                 onClick={() => void handleCreateNewSession()}
-                className="cursor-pointer rounded-full bg-[#1C1410] px-2.5 py-1 text-[10.5px] font-medium text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                className="cursor-pointer rounded-lg bg-[#111111] px-2.5 py-1 text-[10.5px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {creatingSession ? 'Đang tạo...' : '+ Phiên mới'}
               </button>
@@ -1824,29 +1828,29 @@ export function McpCopilotDrawer({
 
             {sessionsLoading && sessions.length === 0 ? (
               <div className="space-y-1.5 py-1">
-                <div className="adm-chat-shimmer h-10 rounded-2xl border border-[#E6DAC6]" />
-                <div className="adm-chat-shimmer h-10 rounded-2xl border border-[#E6DAC6]" />
+                <div className="adm-chat-shimmer h-10 rounded-xl border border-[#E5E5E3]" />
+                <div className="adm-chat-shimmer h-10 rounded-xl border border-[#E5E5E3]" />
               </div>
             ) : sessions.length === 0 ? (
-              <p className="rounded-2xl border border-dashed border-[#D8C5A3] bg-white/75 px-3 py-2.5 text-center text-[11px] text-[#7A6A5B]">
+              <p className="rounded-xl border border-dashed border-[#D4D4D0] bg-white px-3 py-2.5 text-center text-[11px] text-[#666660]">
                 Chưa có phiên điều hành nào được lưu.
               </p>
             ) : (
               <>
                 <ul className="adm-chat-scroll max-h-52 space-y-1.5 overflow-y-auto pr-1">
-                  {sessionsPagination.paginatedItems.map((item, idx) => {
+                  {sessionsPagination.paginatedItems.map((item, sIdx) => {
                     const isActive = item.id === sessionId;
                     const isConfirmingDelete =
                       confirmDeleteSessionId === item.id;
                     return (
                       <li
-                        key={item.id}
-                        style={{ '--row-idx': idx } as CSSProperties}
+                        key={`${item.id}-${sIdx}`}
+                        style={{ '--row-idx': sIdx } as CSSProperties}
                         // A stagger row that is paused stays at opacity 0, so drop the animation when motion is off.
-                        className={`telemetry-row-stagger motion-reduce:animate-none! in-data-[live-motion=paused]:animate-none! group flex items-center gap-2 rounded-2xl border px-3 py-2 transition-colors ${
+                        className={`telemetry-row-stagger motion-reduce:animate-none! in-data-[live-motion=paused]:animate-none! group flex items-center gap-2 rounded-xl border px-3 py-2 transition-colors ${
                           isActive
-                            ? 'border-[#1C1410]/80 bg-white shadow-2xs'
-                            : 'border-transparent bg-white/70 hover:border-[#D8C5A3] hover:bg-white'
+                            ? 'border-[#111111] bg-white shadow-2xs'
+                            : 'border-transparent bg-white/80 hover:border-[#D4D4D0] hover:bg-white'
                         }`}
                       >
                         <button
@@ -1855,13 +1859,13 @@ export function McpCopilotDrawer({
                           className="min-w-0 flex-1 cursor-pointer text-left"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <p className="truncate text-[12px] font-medium text-[#1C1410]">
+                            <p className="truncate text-[12px] font-medium text-[#111111]">
                               {item.title ||
                                 item.lastMessagePreview ||
                                 item.sessionCode ||
                                 'Phiên điều hành mới'}
                             </p>
-                            <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[#8E795B]">
+                            <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[#666660]">
                               {formatRelativeTimeVi(
                                 item.lastMessageAt ??
                                   item.updatedAt ??
@@ -1870,11 +1874,11 @@ export function McpCopilotDrawer({
                             </span>
                           </div>
                           <div className="mt-1 flex items-center gap-1.5">
-                            <span className="inline-flex items-center rounded-full border border-[#B08A4A]/40 bg-[#F4EBDA] px-1.5 py-0.5 text-[9px] font-medium text-[#8A672C]">
-                              MCP · HITL
+                            <span className="inline-flex items-center rounded-md border border-[#E5E5E3] bg-[#F6F6F5] px-1.5 py-0.5 text-[9px] font-medium text-[#666660]">
+                              Đề xuất quản trị
                             </span>
                             {isActive ? (
-                              <span className="text-[9.5px] font-medium text-[#2F5D46]">
+                              <span className="text-[9.5px] font-medium text-[#15803D]">
                                 Đang mở
                               </span>
                             ) : null}
@@ -1891,7 +1895,7 @@ export function McpCopilotDrawer({
                                 e.stopPropagation();
                                 void handleDeleteSessionById(item.id);
                               }}
-                              className="cursor-pointer rounded-full bg-[#8B2E2E] px-2.5 py-1 text-[10px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                              className="cursor-pointer rounded-lg bg-[#C81E1E] px-2.5 py-1 text-[10px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45"
                             >
                               {deletingSessionId === item.id ? '...' : 'Xóa'}
                             </button>
@@ -1902,7 +1906,7 @@ export function McpCopilotDrawer({
                                 e.stopPropagation();
                                 setConfirmDeleteSessionId(null);
                               }}
-                              className="cursor-pointer rounded-full border border-[#D8C5A3] bg-[#FBF7EF] px-2 py-1 text-[10px] font-medium text-[#5C4B41] hover:border-[#1C1410]"
+                              className="cursor-pointer rounded-lg border border-[#D4D4D0] bg-white px-2 py-1 text-[10px] font-medium text-[#666660] hover:border-[#111111] hover:text-[#111111]"
                             >
                               Hủy
                             </button>
@@ -1917,7 +1921,7 @@ export function McpCopilotDrawer({
                               e.stopPropagation();
                               setConfirmDeleteSessionId(item.id);
                             }}
-                            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E795B] transition-colors hover:bg-[#FFF5F4] hover:text-[#8B2E2E] disabled:opacity-40"
+                            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#666660] transition-colors hover:bg-red-50 hover:text-[#C81E1E] disabled:opacity-40"
                           >
                             <IconTrash className="h-3.5 w-3.5" />
                           </button>
@@ -1936,7 +1940,7 @@ export function McpCopilotDrawer({
                     onPageChange={sessionsPagination.setPage}
                     onPageSizeChange={sessionsPagination.setPageSize}
                     itemLabel="phiên"
-                    className="mt-2 pt-2 border-t border-[#E5D8C3]"
+                    className="mt-2 border-t border-[#E5E5E3] pt-2"
                   />
                 ) : null}
               </>
@@ -1945,35 +1949,35 @@ export function McpCopilotDrawer({
         ) : null}
 
         {/* Messenger Conversation Thread */}
-        <div className="adm-chat-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 pt-4 pb-3">
+        <div
+          ref={messagesScrollRef}
+          className="adm-chat-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-3.5 pt-4 pb-3"
+        >
           {/* Centered Contact Intro (Fresh Conversation State) */}
           {!hasUserMessages && !sessionsLoading ? (
             <div className="mb-4 flex flex-col items-center pt-1 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-[#35261D] to-[#17100D] text-[#EBCF8F] shadow-[0_8px_22px_-8px_rgba(28,20,16,0.55)] ring-2 ring-[#EBCF8F]/45">
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#111214] text-white shadow-sm ring-2 ring-black/10">
                 <IconSparkle className="h-5 w-5" />
               </div>
-              <p className="mt-2 text-[14px] font-semibold text-[#1C1410]">
-                TryVibe Admin Copilot
+              <p className="mt-2 text-[14px] font-semibold text-[#111111]">
+                {BRAND_IDENTITY.aiAssistantName}
               </p>
-              <p className="mt-0.5 text-[11.5px] text-[#7A6A5B]">
-                Phân tích tồn kho, đơn hàng, thử đồ AI &amp; phê duyệt HITL
+              <p className="mt-0.5 text-[11.5px] text-[#666660]">
+                Phân tích tồn kho, đơn hàng, doanh thu &amp; đề xuất phê duyệt quản trị
               </p>
 
               {/* Compact Role & Guardrail Context Pill */}
               <div className="mt-2.5">
                 <div
-                  title={`${getRoleDescriptionVi(activeRole)} (${activeRole}) — Khóa mọi lệnh ghi ở NHAP_AI`}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#DFCEB2] bg-white px-3 py-1 text-[11px] text-[#4E3E33] shadow-2xs"
+                  title={`${getRoleDescriptionVi(activeRole)} — Mọi đề xuất thay đổi dữ liệu đều qua bước duyệt quản trị`}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#E5E5E3] bg-white px-3 py-1 text-[11px] text-[#666660] shadow-2xs"
                 >
-                  <IconShield className="h-3 w-3 shrink-0 text-[#9B773A]" />
+                  <IconShield className="h-3 w-3 shrink-0 text-[#111111]" />
                   <span className="truncate">
-                    <strong className="font-semibold text-[#1C1410]">
+                    <strong className="font-semibold text-[#111111]">
                       {formatRoleLabelVi(activeRole)}
                     </strong>{' '}
-                    · Khóa ghi{' '}
-                    <span className="font-mono text-[10px] text-[#8A672C]">
-                      NHAP_AI
-                    </span>
+                    · Đề xuất qua bước duyệt quản trị
                   </span>
                 </div>
               </div>
@@ -1983,7 +1987,7 @@ export function McpCopilotDrawer({
           {/* Centered Date Divider Pill */}
           {!sessionsLoading ? (
             <div className="mb-3 flex justify-center">
-              <span className="rounded-full bg-[#ECE3D5]/80 px-2.5 py-0.5 text-[10px] font-medium text-[#7A6A5B]">
+              <span className="rounded-full bg-[#E5E5E3]/80 px-2.5 py-0.5 text-[10px] font-medium text-[#666660]">
                 Hôm nay
               </span>
             </div>
@@ -2006,18 +2010,23 @@ export function McpCopilotDrawer({
             <div className="adm-chat-msg-in mb-2.5 flex items-end gap-2">
               <div
                 aria-hidden="true"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#1C1410] text-[#EBCF8F] shadow-2xs"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#111214] text-white shadow-2xs"
               >
                 <IconSparkle className="h-3.5 w-3.5" />
               </div>
-              <div className="min-w-0 max-w-[82%] rounded-[20px] rounded-bl-[5px] bg-white px-3.5 py-2.5 text-[13px] leading-[1.55] text-[#1F1713] shadow-[0_1px_2px_rgba(28,20,16,0.06)] ring-1 ring-[#EAE0CF]/90">
+              <div className="min-w-0 max-w-[82%] rounded-[20px] rounded-bl-[5px] bg-white px-3.5 py-2.5 text-[13px] leading-[1.55] text-[#111111] shadow-2xs ring-1 ring-[#E5E5E3]">
                 <p>
-                  Xin chào! Tôi đã kết nối trực tiếp với hệ thống qua{' '}
-                  <strong className="font-semibold text-[#1C1410]">
-                    {ollamaInfo.activeMainModel}
+                  Xin chào! Tôi là{' '}
+                  <strong className="font-semibold text-[#111111]">
+                    {BRAND_IDENTITY.aiAssistantName}
+                  </strong>{' '}
+                  — trợ lý điều hành của{' '}
+                  <strong className="font-semibold text-[#111111]">
+                    {BRAND_IDENTITY.fullName}
                   </strong>
                   . Chọn nhanh một tác vụ bên dưới hoặc nhập yêu cầu để phân
-                  tích số liệu thật.
+                  tích tồn kho, đơn hàng, doanh thu và đề xuất nhập hàng từ số
+                  liệu thực tế.
                 </p>
               </div>
             </div>
@@ -2035,11 +2044,11 @@ export function McpCopilotDrawer({
                 const isLatestUser = turn.id === lastUserTurnId;
                 return (
                   <div
-                    key={turn.id}
+                    key={`${turn.id}-${idx}`}
                     className="adm-chat-msg-in flex flex-col items-end"
                   >
                     <div
-                      className={`max-w-[80%] bg-gradient-to-br from-[#2B1F19] to-[#16100D] px-3.5 py-2.5 text-[13.5px] leading-[1.5] text-[#FBF7EF] shadow-[0_2px_8px_-2px_rgba(28,20,16,0.28)] ${
+                      className={`max-w-[80%] bg-[#111214] px-3.5 py-2.5 text-[13.5px] leading-[1.5] text-white shadow-xs ${
                         isFirstInGroup && isLastInGroup
                           ? 'rounded-[20px] rounded-br-[5px]'
                           : isFirstInGroup
@@ -2052,12 +2061,12 @@ export function McpCopilotDrawer({
                       <p className="whitespace-pre-line">{turn.text}</p>
                     </div>
                     {isLastInGroup && turn.createdAt ? (
-                      <div className="mt-1 flex items-center gap-1 pr-1 text-[10px] text-[#8E795B]">
+                      <div className="mt-1 flex items-center gap-1 pr-1 text-[10px] text-[#666660]">
                         <span>{formatMessageTime(turn.createdAt)}</span>
                         {isLatestUser ? (
                           <>
                             <span>·</span>
-                            <IconCheckDouble className="h-3 w-3 text-[#9B773A]" />
+                            <IconCheckDouble className="h-3 w-3 text-[#111111]" />
                             <span>{sending ? 'Đang gửi' : 'Đã xem'}</span>
                           </>
                         ) : null}
@@ -2070,30 +2079,30 @@ export function McpCopilotDrawer({
               if (turn.role === 'error') {
                 return (
                   <div
-                    key={turn.id}
+                    key={`${turn.id}-${idx}`}
                     role="alert"
                     className="adm-chat-msg-in flex items-end gap-2"
                   >
                     <div
                       aria-hidden="true"
-                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#8B2E2E] text-white shadow-2xs"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#C81E1E] text-white shadow-2xs"
                     >
                       <IconSparkle className="h-3.5 w-3.5" />
                     </div>
-                    <div className="min-w-0 max-w-[84%] rounded-[20px] rounded-bl-[5px] bg-[#FFF5F4] px-3.5 py-2.5 text-[13px] leading-[1.5] text-[#8B2E2E] shadow-[0_1px_2px_rgba(28,20,16,0.06)] ring-1 ring-[#8B2E2E]/25">
+                    <div className="min-w-0 max-w-[84%] rounded-[20px] rounded-bl-[5px] bg-red-50 px-3.5 py-2.5 text-[13px] leading-[1.5] text-[#C81E1E] shadow-2xs ring-1 ring-[#C81E1E]/25">
                       {turn.errorCode ? (
-                        <p className="mb-1 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#8B2E2E]/80">
+                        <p className="mb-1 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#C81E1E]/80">
                           {turn.errorCode}
                         </p>
                       ) : null}
                       <p className="whitespace-pre-line">{turn.text}</p>
                       {turn.promptText ? (
-                        <div className="mt-2 border-t border-[#8B2E2E]/12 pt-1.5">
+                        <div className="mt-2 border-t border-[#C81E1E]/15 pt-1.5">
                           <button
                             type="button"
                             disabled={sending}
                             onClick={() => handleRetryFailedTurn(turn)}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#8B2E2E] px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#C81E1E] px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <IconRefresh className="h-3 w-3" />
                             <span>Thử lại</span>
@@ -2106,8 +2115,14 @@ export function McpCopilotDrawer({
               }
 
               const resp = turn.response;
+              if (
+                !turn.text.trim() &&
+                !resp?.chartPayload &&
+                (!resp || resp.actionCards.length === 0)
+              ) {
+                return null;
+              }
               const safety = resp?.safetyReport;
-              const telem = resp ? resolveTurnTelemetry(resp) : null;
               const hasUntrustedSandbox =
                 Boolean(safety?.promptInjectionDetected) ||
                 Boolean(
@@ -2124,7 +2139,7 @@ export function McpCopilotDrawer({
 
               return (
                 <div
-                  key={turn.id}
+                  key={`${turn.id}-${idx}`}
                   className="adm-chat-msg-in flex flex-col items-start"
                 >
                   {/* Avatar + Crisp White Assistant Bubble */}
@@ -2132,7 +2147,7 @@ export function McpCopilotDrawer({
                     {isLastInGroup ? (
                       <div
                         aria-hidden="true"
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#1C1410] text-[#EBCF8F] shadow-2xs"
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#111214] text-white shadow-2xs"
                       >
                         <IconSparkle className="h-3.5 w-3.5" />
                       </div>
@@ -2141,7 +2156,7 @@ export function McpCopilotDrawer({
                     )}
 
                     <div
-                      className={`min-w-0 max-w-[84%] bg-white px-3.5 py-2.5 text-[13.5px] leading-[1.52] text-[#1F1713] shadow-[0_1px_2px_rgba(28,20,16,0.06)] ring-1 ring-[#EAE0CF]/90 ${
+                      className={`min-w-0 max-w-[84%] bg-white px-3.5 py-2.5 text-[13.5px] leading-[1.52] text-[#111111] shadow-2xs ring-1 ring-[#E5E5E3] ${
                         isFirstInGroup && isLastInGroup
                           ? 'rounded-[20px] rounded-bl-[5px]'
                           : isFirstInGroup
@@ -2155,13 +2170,13 @@ export function McpCopilotDrawer({
                       {hasUntrustedSandbox ? (
                         <div
                           data-testid="copilot-untrusted-sandbox-badge"
-                          className="mb-2.5 rounded-xl border border-[#DFCEB2] bg-[#FDF6EC] px-2.5 py-2 text-[11px] text-[#7A5D30]"
+                          className="mb-2.5 rounded-xl border border-[#B45309]/30 bg-amber-50 px-2.5 py-2 text-[11px] text-[#B45309]"
                         >
-                          <p className="inline-flex items-center gap-1 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[#8A672C]">
+                          <p className="inline-flex items-center gap-1 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[#B45309]">
                             <IconShield className="h-3 w-3" />
                             <span>Bảo vệ dữ liệu · Sandbox</span>
                           </p>
-                          <p className="mt-0.5 leading-snug text-[#4E3E33]">
+                          <p className="mt-0.5 leading-snug text-[#111111]">
                             {safety?.promptInjectionDetected
                               ? 'Đã phát hiện & cô lập chỉ thị Prompt Injection — khóa toàn bộ công cụ ghi.'
                               : `Đã bọc an toàn ${safety?.untrustedNotesWrapped ?? 1} ghi chú khách hàng trong vùng cách ly.`}
@@ -2174,7 +2189,7 @@ export function McpCopilotDrawer({
 
                       {/* Compact Collapsible Disclosures: MCP Tool Traces & RAG Citations */}
                       {hasTraces || hasCitations ? (
-                        <div className="mt-2.5 space-y-1.5 border-t border-[#EFE7D8] pt-2">
+                        <div className="mt-2.5 space-y-1.5 border-t border-[#E5E5E3] pt-2">
                           <div className="flex flex-wrap items-center gap-3">
                             {hasTraces ? (
                               <button
@@ -2185,7 +2200,7 @@ export function McpCopilotDrawer({
                                     [turn.id]: !prev[turn.id],
                                   }))
                                 }
-                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#8A672C] hover:text-[#1C1410]"
+                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#666660] hover:text-[#111111]"
                               >
                                 <IconTerminal className="h-3 w-3" />
                                 <span>
@@ -2208,7 +2223,7 @@ export function McpCopilotDrawer({
                                     [turn.id]: !prev[turn.id],
                                   }))
                                 }
-                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#8A672C] hover:text-[#1C1410]"
+                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#666660] hover:text-[#111111]"
                               >
                                 <span>
                                   Nguồn tham khảo ({resp!.citations.length})
@@ -2227,12 +2242,12 @@ export function McpCopilotDrawer({
                               {resp!.toolTraces.map((trace, tIdx) => (
                                 <li
                                   key={`${trace.toolName}-${tIdx}`}
-                                  className="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-[#F9F5EE] px-2.5 py-1.5 font-mono text-[10px] text-[#2B2019]"
+                                  className="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-[#F6F6F5] px-2.5 py-1.5 font-mono text-[10px] text-[#111111]"
                                 >
-                                  <span className="font-medium text-[#1C1410]">
+                                  <span className="font-medium text-[#111111]">
                                     {trace.toolName}
                                   </span>
-                                  <span className="text-[#7A6A5B] tabular-nums">
+                                  <span className="text-[#666660] tabular-nums">
                                     {trace.authorized
                                       ? 'AUTH_OK'
                                       : '403_DENIED'}{' '}
@@ -2248,16 +2263,16 @@ export function McpCopilotDrawer({
                               {resp!.citations.map((cit, cIdx) => (
                                 <li
                                   key={`${cit.sourceId}-${cIdx}`}
-                                  className="rounded-xl bg-[#F9F5EE] px-2.5 py-1.5 text-[11px] text-[#2B2019]"
+                                  className="rounded-xl bg-[#F6F6F5] px-2.5 py-1.5 text-[11px] text-[#111111]"
                                 >
-                                  <p className="font-medium text-[#1C1410]">
+                                  <p className="font-medium text-[#111111]">
                                     {cit.title}{' '}
-                                    <span className="font-mono text-[9.5px] text-[#8E795B]">
+                                    <span className="font-mono text-[9.5px] text-[#666660]">
                                       ({cit.score.toFixed(2)})
                                     </span>
                                   </p>
                                   {cit.snippet ? (
-                                    <p className="mt-0.5 line-clamp-2 text-[10.5px] leading-snug text-[#5C4B41]">
+                                    <p className="mt-0.5 line-clamp-2 text-[10.5px] leading-snug text-[#666660]">
                                       {cit.snippet}
                                     </p>
                                   ) : null}
@@ -2270,10 +2285,49 @@ export function McpCopilotDrawer({
                     </div>
                   </div>
 
-                  {/* Interactive HITL Action Cards (Indented cleanly under bubble like Storefront cards) */}
+                  {/* Inline BI Chart Card (Rendered directly below assistant reply bubble) */}
+                  {resp?.chartPayload ? (
+                    <div className="mt-2 w-full pl-9">
+                      <InlineCopilotChartCard
+                        chart={resp.chartPayload}
+                        canSeeCost={canSeeCost}
+                      />
+                    </div>
+                  ) : null}
+
+                  {/* Interactive HITL Action Cards */}
                   {resp && resp.actionCards.length > 0 ? (
                     <div className="mt-2 w-full space-y-2 pl-9">
                       {resp.actionCards.map((card, cardIdx) => {
+                        if (isAdminHitlProposalCard(card)) {
+                          return (
+                            <AdminHitlProposalCard
+                              key={`${card.id}-${cardIdx}`}
+                              card={card}
+                              cardIndex={cardIdx}
+                              activeRole={activeRole}
+                              roles={effectiveRoles}
+                              twoFactorVerified={twoFactorVerified}
+                              canSeeCost={canSeeCost}
+                              onDecisionCommitted={(patch) =>
+                                handleHitlProposalDecisionCommitted(
+                                  turn.id,
+                                  patch,
+                                )
+                              }
+                              onDownloadZaloPoSheet={(poId, poNumber, fmt) =>
+                                void handleDownloadZaloPoSheet(
+                                  poId,
+                                  poNumber,
+                                  fmt,
+                                )
+                              }
+                              onPromotionApproved={onPromotionApproved}
+                              onRefreshOverview={onRefreshOverview}
+                            />
+                          );
+                        }
+
                         const cardState = cardStates[card.id];
                         const itemsList = Array.isArray(card.payload.items)
                           ? (card.payload.items as Array<
@@ -2287,20 +2341,20 @@ export function McpCopilotDrawer({
 
                         return (
                           <article
-                            key={card.id}
+                            key={`${card.id}-${cardIdx}`}
                             data-testid="copilot-action-card"
                             style={{ '--row-idx': cardIdx } as CSSProperties}
-                            className="rounded-[18px] border border-[#E5D8C3] bg-white p-3.5 text-xs text-[#2B2019] shadow-[0_4px_14px_-8px_rgba(28,20,16,0.18)]"
+                            className="rounded-2xl border border-[#E5E5E3] bg-white p-3.5 text-xs text-[#111111] shadow-2xs"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-1.5">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="rounded-full bg-[#1C1410] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#EBCF8F]">
+                                <span className="rounded-md bg-[#111214] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-white">
                                   {cardState?.decision ?? card.status}
                                 </span>
                                 {typeof card.payload.nguonTao === 'string' ||
                                 typeof card.payload.createdSource ===
                                   'string' ? (
-                                  <span className="rounded-full border border-[#DFCEB2] bg-[#FBF7EF] px-2 py-0.5 font-mono text-[9.5px] text-[#8A672C]">
+                                  <span className="rounded-md border border-[#E5E5E3] bg-[#F6F6F5] px-2 py-0.5 font-mono text-[9.5px] text-[#666660]">
                                     {String(
                                       card.payload.nguonTao ??
                                         card.payload.createdSource,
@@ -2308,15 +2362,15 @@ export function McpCopilotDrawer({
                                   </span>
                                 ) : null}
                               </div>
-                              <span className="font-mono text-[9.5px] text-[#8E795B]">
+                              <span className="font-mono text-[9.5px] text-[#666660]">
                                 {card.type}
                               </span>
                             </div>
 
-                            <h3 className="mt-2 text-[13.5px] font-semibold text-[#1C1410]">
+                            <h3 className="mt-2 text-[13.5px] font-semibold text-[#111111]">
                               {card.title}
                             </h3>
-                            <p className="mt-1 text-[11.5px] leading-relaxed text-[#5C4B41]">
+                            <p className="mt-1 text-[11.5px] leading-relaxed text-[#666660]">
                               {card.summary}
                             </p>
 
@@ -2325,17 +2379,21 @@ export function McpCopilotDrawer({
                             CopilotActionCardType.PO_DRAFT_CREATED ? (
                               <div className="mt-2.5 space-y-2">
                                 {itemsList.length > 0 ? (
-                                  <ul className="space-y-1 rounded-xl bg-[#F7F3EC] p-2.5 font-mono text-[11px] tabular-nums">
+                                  <ul className="space-y-1 rounded-xl bg-[#F6F6F5] p-2.5 font-mono text-[11px] tabular-nums">
                                     {itemsList.map((line, i) => {
                                       const unitCost =
-                                        typeof line.unitCostVnd === 'number'
-                                          ? line.unitCostVnd
-                                          : typeof line.cost_price === 'number'
-                                            ? line.cost_price
-                                            : null;
+                                        typeof line.appliedUnitCostVnd ===
+                                        'number'
+                                          ? line.appliedUnitCostVnd
+                                          : typeof line.unitCostVnd === 'number'
+                                            ? line.unitCostVnd
+                                            : typeof line.cost_price ===
+                                                'number'
+                                              ? line.cost_price
+                                              : null;
                                       return (
                                         <li
-                                          key={i}
+                                          key={`${String(line.skuCode ?? line.skuId ?? 'sku')}-${i}`}
                                           className="flex items-center justify-between gap-2"
                                         >
                                           <span className="truncate">
@@ -2347,11 +2405,12 @@ export function McpCopilotDrawer({
                                             ×{' '}
                                             {String(
                                               line.orderedQty ??
+                                                line.recommendedOrderQty ??
                                                 line.quantity ??
                                                 1,
                                             )}
                                           </span>
-                                          <span className="shrink-0 font-semibold text-[#8A672C]">
+                                          <span className="shrink-0 font-semibold text-[#111111]">
                                             {canSeeCost && unitCost != null
                                               ? `${FORMAT_VND(unitCost)}/sp`
                                               : '[RBAC]'}
@@ -2367,8 +2426,8 @@ export function McpCopilotDrawer({
                                     <p
                                       className={`rounded-xl border px-3 py-2 text-[11px] font-medium ${
                                         cardState.decision === 'REJECTED'
-                                          ? 'border-rose-500/35 bg-rose-50 text-rose-800'
-                                          : 'border-[#2E6B47]/35 bg-[#EDF6F1] text-[#2F5D46]'
+                                          ? 'border-[#C81E1E]/30 bg-red-50 text-[#C81E1E]'
+                                          : 'border-[#15803D]/30 bg-emerald-50 text-[#15803D]'
                                       }`}
                                     >
                                       {cardState.doneLabel}
@@ -2378,27 +2437,52 @@ export function McpCopilotDrawer({
                                       typeof card.payload.purchaseOrderId ===
                                         'string' ||
                                       typeof card.entityId === 'string') ? (
-                                      <button
-                                        type="button"
-                                        data-testid="copilot-download-zalo-po-btn"
-                                        onClick={() =>
-                                          void handleDownloadZaloPoSheet(
-                                            String(
-                                              card.payload.poId ??
-                                                card.payload.purchaseOrderId ??
-                                                card.entityId ??
-                                                '',
-                                            ),
-                                            typeof card.payload.poNumber ===
-                                              'string'
-                                              ? card.payload.poNumber
-                                              : null,
-                                          )
-                                        }
-                                        className="w-full cursor-pointer rounded-full border border-[#2F5D46]/40 bg-[#EDF6F1] px-3.5 py-2 text-[11px] font-semibold text-[#2F5D46] transition-colors hover:bg-[#DCF0E4]"
-                                      >
-                                        Tải PDF Phiếu Đặt Hàng gửi Zalo xưởng
-                                      </button>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          data-testid="copilot-download-zalo-po-btn"
+                                          onClick={() =>
+                                            void handleDownloadZaloPoSheet(
+                                              String(
+                                                card.payload.poId ??
+                                                  card.payload.purchaseOrderId ??
+                                                  card.entityId ??
+                                                  '',
+                                              ),
+                                              typeof card.payload.poNumber ===
+                                                'string'
+                                                ? card.payload.poNumber
+                                                : null,
+                                              'pdf',
+                                            )
+                                          }
+                                          className="min-w-[160px] flex-1 cursor-pointer rounded-xl border border-[#15803D]/35 bg-emerald-50 px-3 py-2 text-[11px] font-semibold text-[#15803D] transition-colors hover:bg-emerald-100"
+                                        >
+                                          Tải PDF Phiếu Đặt Hàng gửi Zalo xưởng
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid="copilot-download-zalo-po-png-btn"
+                                          onClick={() =>
+                                            void handleDownloadZaloPoSheet(
+                                              String(
+                                                card.payload.poId ??
+                                                  card.payload.purchaseOrderId ??
+                                                  card.entityId ??
+                                                  '',
+                                              ),
+                                              typeof card.payload.poNumber ===
+                                                'string'
+                                                ? card.payload.poNumber
+                                                : null,
+                                              'png',
+                                            )
+                                          }
+                                          className="min-w-[150px] flex-1 cursor-pointer rounded-xl border border-[#D4D4D0] bg-[#F6F6F5] px-3 py-2 text-[11px] font-semibold text-[#111111] transition-colors hover:border-[#111111]"
+                                        >
+                                          Tải Ảnh PNG gửi Zalo xưởng
+                                        </button>
+                                      </div>
                                     ) : null}
                                   </div>
                                 ) : (
@@ -2412,7 +2496,7 @@ export function McpCopilotDrawer({
                                       onClick={() =>
                                         void handleApprovePoCard(card, turn)
                                       }
-                                      className="flex-1 cursor-pointer rounded-full bg-[#1C1410] px-3.5 py-2 text-[11px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#2F221A] disabled:cursor-not-allowed disabled:opacity-40"
+                                      className="flex-1 cursor-pointer rounded-xl bg-[#111111] px-3.5 py-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
                                     >
                                       {cardState?.busy
                                         ? 'Đang duyệt...'
@@ -2426,7 +2510,7 @@ export function McpCopilotDrawer({
                                       onClick={() =>
                                         void handleRejectGenericCard(card, turn)
                                       }
-                                      className="cursor-pointer rounded-full border border-[#8B2E2E]/35 px-3 py-2 text-[11px] font-medium text-[#8B2E2E] transition-colors hover:bg-[#FFF5F4] disabled:opacity-40"
+                                      className="cursor-pointer rounded-xl border border-[#C81E1E]/35 px-3 py-2 text-[11px] font-medium text-[#C81E1E] transition-colors hover:bg-red-50 disabled:opacity-40"
                                     >
                                       Từ chối
                                     </button>
@@ -2434,7 +2518,7 @@ export function McpCopilotDrawer({
                                 )}
 
                                 {!canApprovePo ? (
-                                  <p className="text-[10px] text-[#8B2E2E]">
+                                  <p className="text-[10px] text-[#C81E1E]">
                                     {!twoFactorVerified
                                       ? 'Cần xác thực 2FA để duyệt đơn nhập hàng.'
                                       : `Vai trò ${formatRoleLabelVi(activeRole)} không có quyền duyệt đơn nhập hàng.`}
@@ -2448,13 +2532,13 @@ export function McpCopilotDrawer({
                             CopilotActionCardType.GARMENT_IMAGE_PROCESSED ? (
                               <div className="mt-2.5 space-y-2">
                                 <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
-                                  <span className="rounded-full bg-[#1C1410] px-2 py-0.5 text-[#EBCF8F]">
+                                  <span className="rounded-md bg-[#111214] px-2 py-0.5 text-white">
                                     attached:{' '}
                                     {cardState?.decision === 'APPROVED'
                                       ? 'true'
                                       : 'false'}
                                   </span>
-                                  <span className="rounded-full bg-[#F4EBDA] px-2 py-0.5 text-[#8A672C]">
+                                  <span className="rounded-md bg-[#F6F6F5] px-2 py-0.5 text-[#666660]">
                                     HITL: {cardState?.decision ?? 'PENDING'}
                                   </span>
                                 </div>
@@ -2463,7 +2547,7 @@ export function McpCopilotDrawer({
                                   <img
                                     src={previewUrl}
                                     alt="Garment draft preview"
-                                    className="max-h-36 w-full rounded-xl bg-[#F7F3EC] object-contain p-2"
+                                    className="max-h-36 w-full rounded-xl bg-[#F6F6F5] object-contain p-2"
                                   />
                                 ) : null}
 
@@ -2472,8 +2556,8 @@ export function McpCopilotDrawer({
                                     data-testid="copilot-garment-approved-badge"
                                     className={`rounded-xl border px-3 py-2 text-[11px] font-medium ${
                                       cardState.decision === 'REJECTED'
-                                        ? 'border-rose-500/35 bg-rose-50 text-rose-800'
-                                        : 'border-[#2E6B47]/35 bg-[#EDF6F1] text-[#2F5D46]'
+                                        ? 'border-[#C81E1E]/30 bg-red-50 text-[#C81E1E]'
+                                        : 'border-[#15803D]/30 bg-emerald-50 text-[#15803D]'
                                     }`}
                                   >
                                     {cardState.doneLabel}
@@ -2493,7 +2577,7 @@ export function McpCopilotDrawer({
                                           'APPROVED',
                                         )
                                       }
-                                      className="flex-1 cursor-pointer rounded-full bg-[#1C1410] px-3.5 py-2 text-[11px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#2F221A] disabled:opacity-40"
+                                      className="flex-1 cursor-pointer rounded-xl bg-[#111111] px-3.5 py-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-40"
                                     >
                                       {cardState?.busy
                                         ? 'Đang xác nhận...'
@@ -2511,7 +2595,7 @@ export function McpCopilotDrawer({
                                           'REJECTED',
                                         )
                                       }
-                                      className="cursor-pointer rounded-full border border-[#8B2E2E]/35 px-3 py-2 text-[11px] font-medium text-[#8B2E2E] transition-colors hover:bg-[#FFF5F4] disabled:opacity-40"
+                                      className="cursor-pointer rounded-xl border border-[#C81E1E]/35 px-3 py-2 text-[11px] font-medium text-[#C81E1E] transition-colors hover:bg-red-50 disabled:opacity-40"
                                     >
                                       Từ chối
                                     </button>
@@ -2524,13 +2608,13 @@ export function McpCopilotDrawer({
                             {card.type ===
                             CopilotActionCardType.CLEARANCE_CAMPAIGN_DRAFT ? (
                               <div className="mt-2.5 space-y-2">
-                                <div className="space-y-1 rounded-xl bg-[#F7F3EC] p-2.5 font-mono text-[11px] text-[#2B2019]">
+                                <div className="space-y-1 rounded-xl bg-[#F6F6F5] p-2.5 font-mono text-[11px] text-[#111111]">
                                   {typeof card.payload.code === 'string' ? (
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[#7A6A5B]">
+                                      <span className="text-[#666660]">
                                         Mã Voucher
                                       </span>
-                                      <strong className="rounded-full bg-[#1C1410] px-2 py-0.5 text-[#EBCF8F]">
+                                      <strong className="rounded-md bg-[#111214] px-2 py-0.5 text-white">
                                         {card.payload.code}
                                       </strong>
                                     </div>
@@ -2540,10 +2624,10 @@ export function McpCopilotDrawer({
                                   typeof card.payload.discountValue ===
                                     'number' ? (
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[#7A6A5B]">
+                                      <span className="text-[#666660]">
                                         Mức giảm xả kho
                                       </span>
-                                      <strong className="text-[#2F5D46]">
+                                      <strong className="text-[#15803D]">
                                         {String(
                                           card.payload.discountPercent ??
                                             card.payload.discountValue,
@@ -2554,7 +2638,7 @@ export function McpCopilotDrawer({
                                   ) : null}
                                   {Array.isArray(card.payload.targetSkuCodes) &&
                                   card.payload.targetSkuCodes.length > 0 ? (
-                                    <div className="pt-1 text-[10px] text-[#5C4B41]">
+                                    <div className="pt-1 text-[10px] text-[#666660]">
                                       SKU áp dụng:{' '}
                                       {(card.payload.targetSkuCodes as unknown[])
                                         .map(String)
@@ -2568,8 +2652,8 @@ export function McpCopilotDrawer({
                                     data-testid="copilot-clearance-approved-badge"
                                     className={`rounded-xl border px-3 py-2 text-[11px] font-medium ${
                                       cardState.decision === 'REJECTED'
-                                        ? 'border-rose-500/35 bg-rose-50 text-rose-800'
-                                        : 'border-[#2E6B47]/35 bg-[#EDF6F1] text-[#2F5D46]'
+                                        ? 'border-[#C81E1E]/30 bg-red-50 text-[#C81E1E]'
+                                        : 'border-[#15803D]/30 bg-emerald-50 text-[#15803D]'
                                     }`}
                                   >
                                     {cardState.doneLabel}
@@ -2588,7 +2672,7 @@ export function McpCopilotDrawer({
                                           turn,
                                         )
                                       }
-                                      className="flex-1 cursor-pointer rounded-full bg-[#1C1410] px-3.5 py-2 text-[11px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#2F221A] disabled:cursor-not-allowed disabled:opacity-40"
+                                      className="flex-1 cursor-pointer rounded-xl bg-[#111111] px-3.5 py-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
                                     >
                                       {cardState?.busy
                                         ? 'Đang phê duyệt...'
@@ -2602,7 +2686,7 @@ export function McpCopilotDrawer({
                                       onClick={() =>
                                         void handleRejectGenericCard(card, turn)
                                       }
-                                      className="cursor-pointer rounded-full border border-[#8B2E2E]/35 px-3 py-2 text-[11px] font-medium text-[#8B2E2E] transition-colors hover:bg-[#FFF5F4] disabled:opacity-40"
+                                      className="cursor-pointer rounded-xl border border-[#C81E1E]/35 px-3 py-2 text-[11px] font-medium text-[#C81E1E] transition-colors hover:bg-red-50 disabled:opacity-40"
                                     >
                                       Từ chối
                                     </button>
@@ -2610,7 +2694,7 @@ export function McpCopilotDrawer({
                                 )}
 
                                 {!canApprovePromotion ? (
-                                  <p className="text-[10px] text-[#8B2E2E]">
+                                  <p className="text-[10px] text-[#C81E1E]">
                                     {!twoFactorVerified
                                       ? 'Cần xác thực 2FA để phê duyệt chiến dịch khuyến mãi.'
                                       : `Vai trò ${formatRoleLabelVi(activeRole)} không có quyền phê duyệt chiến dịch khuyến mãi.`}
@@ -2622,14 +2706,29 @@ export function McpCopilotDrawer({
                             {/* SIZING_ADJUSTMENT_PROPOSAL */}
                             {card.type ===
                             CopilotActionCardType.SIZING_ADJUSTMENT_PROPOSAL ? (
-                              <div className="mt-2 rounded-xl bg-[#F7F3EC] p-2.5 text-[11px] text-[#5C4B41]">
-                                Đề xuất nháp nội bộ — nhân sự xem xét và áp dụng
-                                trong phân hệ chuyên môn.
+                              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F6F6F5] p-2.5 text-[11px] text-[#666660]">
+                                <span>
+                                  Đề xuất nháp hiệu chỉnh thông số size — xem xét
+                                  và cập nhật tại Bảng Size Chuẩn.
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="copilot-open-size-chart-btn"
+                                  onClick={() => {
+                                    dispatchAdminNavigate({
+                                      tab: 'categories',
+                                    });
+                                    onToggleOpen();
+                                  }}
+                                  className="shrink-0 cursor-pointer rounded-lg bg-[#111214] px-2.5 py-1 text-[10.5px] font-semibold whitespace-nowrap text-white hover:bg-zinc-800"
+                                >
+                                  Mở Bảng Size →
+                                </button>
                               </div>
                             ) : null}
 
                             {cardState?.error ? (
-                              <p className="mt-2 text-[11px] text-[#8B2E2E]">
+                              <p className="mt-2 text-[11px] text-[#C81E1E]">
                                 {cardState.error}
                               </p>
                             ) : null}
@@ -2639,24 +2738,17 @@ export function McpCopilotDrawer({
                     </div>
                   ) : null}
 
-                  {/* Timestamp + Subtle Inline Messenger CSAT Reactions + Compact Model Telemetry */}
+                  {/* Timestamp + Subtle Inline Messenger CSAT Reactions */}
                   <div className="mt-1 flex flex-wrap items-center gap-2 pl-9">
                     {turn.createdAt ? (
-                      <span className="text-[10px] text-[#8E795B] tabular-nums">
+                      <span className="text-[10px] text-[#666660] tabular-nums">
                         {formatMessageTime(turn.createdAt)}
                       </span>
                     ) : null}
 
-                    {telem ? (
-                      <span className="font-mono text-[9.5px] text-[#9A8568] tabular-nums">
-                        {telem.llmBackend === 'gemini'
-                          ? `Gemini · ${telem.modelUsed}`
-                          : telem.aiProvider === 'ollama'
-                            ? telem.modelUsed
-                            : 'RuleFallback'}
-                        {telem.tokensPerSec != null && telem.tokensPerSec > 0
-                          ? ` · ${telem.tokensPerSec.toFixed(1)} tok/s`
-                          : ''}
+                    {resp?.cacheHit ? (
+                      <span className="text-[9.5px] text-[#666660]">
+                        Phản hồi nhanh
                       </span>
                     ) : null}
 
@@ -2665,8 +2757,8 @@ export function McpCopilotDrawer({
                         data-testid="copilot-feedback-saved"
                         className={`text-[10px] font-medium ${
                           fb.rating === 'UP'
-                            ? 'text-[#2F5D46]'
-                            : 'text-[#B87424]'
+                            ? 'text-[#15803D]'
+                            : 'text-[#B45309]'
                         }`}
                       >
                         {fb.rating === 'UP'
@@ -2684,7 +2776,7 @@ export function McpCopilotDrawer({
                           title="Hữu ích"
                           disabled={fbBusy}
                           onClick={() => void handleSubmitFeedback(turn, 'UP')}
-                          className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[#9A8568] transition-colors hover:bg-[#EFE7D8] hover:text-[#1C1410] disabled:opacity-45"
+                          className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[#666660] transition-colors hover:bg-[#E5E5E3] hover:text-[#111111] disabled:opacity-45"
                         >
                           <IconThumbUp className="h-3 w-3" />
                         </button>
@@ -2710,8 +2802,8 @@ export function McpCopilotDrawer({
                           }
                           className={`inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full transition-colors disabled:opacity-45 ${
                             fb.status === 'selecting_reason'
-                              ? 'bg-[#FDF6EC] text-[#B87424]'
-                              : 'text-[#9A8568] hover:bg-[#EFE7D8] hover:text-[#1C1410]'
+                              ? 'bg-amber-50 text-[#B45309]'
+                              : 'text-[#666660] hover:bg-[#E5E5E3] hover:text-[#111111]'
                           }`}
                         >
                           <IconThumbDown className="h-3 w-3" />
@@ -2720,16 +2812,16 @@ export function McpCopilotDrawer({
                     )}
                   </div>
 
-                  {/* Collapsible Negative Feedback Reason Popover (Matching Storefront) */}
+                  {/* Collapsible Negative Feedback Reason Popover */}
                   {fb.status === 'selecting_reason' ? (
-                    <div className="adm-chat-panel-reveal mt-1.5 ml-9 max-w-[84%] space-y-2 rounded-2xl border border-[#E6DAC6] bg-white p-2.5 shadow-2xs">
-                      <p className="text-[10.5px] font-medium text-[#7A5D30]">
+                    <div className="adm-chat-panel-reveal mt-1.5 ml-9 max-w-[84%] space-y-2 rounded-2xl border border-[#E5E5E3] bg-white p-2.5 shadow-2xs">
+                      <p className="text-[10.5px] font-medium text-[#111111]">
                         Điểm nào chưa chính xác?
                       </p>
                       <div className="flex flex-wrap gap-1.5">
-                        {COPILOT_DOWN_REASON_CHIPS.map((chip) => (
+                        {COPILOT_DOWN_REASON_CHIPS.map((chip, chipIdx) => (
                           <button
-                            key={chip}
+                            key={`${chip}-${chipIdx}`}
                             type="button"
                             disabled={fbBusy}
                             onClick={() => {
@@ -2749,7 +2841,7 @@ export function McpCopilotDrawer({
                                 void handleSubmitFeedback(turn, 'DOWN', chip);
                               }
                             }}
-                            className="cursor-pointer rounded-full border border-[#DFCEB2] bg-[#FBF7EF] px-2.5 py-1 text-[10.5px] text-[#2B2019] transition-colors hover:border-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F] disabled:opacity-50"
+                            className="cursor-pointer rounded-full border border-[#D4D4D0] bg-[#F6F6F5] px-2.5 py-1 text-[10.5px] text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-50"
                           >
                             {chip}
                           </button>
@@ -2775,7 +2867,7 @@ export function McpCopilotDrawer({
                               }))
                             }
                             placeholder="Mô tả ngắn vấn đề..."
-                            className="min-w-0 flex-1 rounded-full border border-[#DFCEB2] bg-[#FBF7EF] px-3 py-1 text-[11px] text-[#1C1410] placeholder:text-[#8E795B] outline-none focus:border-[#B08A4A] focus:bg-white"
+                            className="min-w-0 flex-1 rounded-full border border-[#D4D4D0] bg-[#F6F6F5] px-3 py-1 text-[11px] text-[#111111] placeholder:text-[#666660] outline-none focus:border-[#111111] focus:bg-white"
                           />
                           <button
                             type="button"
@@ -2787,7 +2879,7 @@ export function McpCopilotDrawer({
                                 fb.customReason?.trim() || 'Khác',
                               )
                             }
-                            className="cursor-pointer rounded-full bg-[#1C1410] px-3 py-1 text-[10.5px] font-medium text-[#EBCF8F] disabled:opacity-45"
+                            className="cursor-pointer rounded-full bg-[#111111] px-3 py-1 text-[10.5px] font-medium text-white disabled:opacity-45"
                           >
                             Gửi
                           </button>
@@ -2797,7 +2889,7 @@ export function McpCopilotDrawer({
                   ) : null}
 
                   {fb.status === 'error' && fb.errorMessage ? (
-                    <p className="mt-1 pl-9 text-[10px] text-[#8B2E2E]">
+                    <p className="mt-1 pl-9 text-[10px] text-[#C81E1E]">
                       {fb.errorMessage}
                     </p>
                   ) : null}
@@ -2805,30 +2897,30 @@ export function McpCopilotDrawer({
               );
             })}
 
-            {/* Classic Messenger 3-Dot Typing Wave Bubble (MCP Tool / Local AI Responding) */}
+            {/* Classic Messenger 3-Dot Typing Wave Bubble */}
             {sending ? (
               <div
                 role="status"
                 aria-live="polite"
                 className="adm-chat-msg-in flex items-end gap-2"
               >
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#1C1410] text-[#EBCF8F]">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#111214] text-white">
                   <IconSparkle className="h-3.5 w-3.5" />
                 </div>
-                <div className="inline-flex items-center gap-2.5 rounded-[20px] rounded-bl-[5px] bg-white px-3.5 py-2.5 shadow-[0_1px_2px_rgba(28,20,16,0.06)] ring-1 ring-[#EAE0CF]">
+                <div className="inline-flex items-center gap-2.5 rounded-[20px] rounded-bl-[5px] bg-white px-3.5 py-2.5 shadow-2xs ring-1 ring-[#E5E5E3]">
                   <span className="flex items-center gap-1">
-                    <span className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#8A672C]" />
+                    <span className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#666660]" />
                     <span
-                      className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#8A672C]"
+                      className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#666660]"
                       style={{ animationDelay: '160ms' }}
                     />
                     <span
-                      className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#8A672C]"
+                      className="adm-chat-typing-dot h-1.5 w-1.5 rounded-full bg-[#666660]"
                       style={{ animationDelay: '320ms' }}
                     />
                   </span>
-                  <span className="text-[11px] text-[#8E795B]">
-                    Đang phân tích &amp; gọi công cụ MCP...
+                  <span className="text-[11px] text-[#666660]">
+                    Đang phân tích dữ liệu vận hành...
                   </span>
                 </div>
               </div>
@@ -2838,50 +2930,48 @@ export function McpCopilotDrawer({
           {/* Bottom-Anchored Messenger Icebreaker Replies (Fresh Welcome State) */}
           {!hasUserMessages && !sessionsLoading ? (
             <div className="adm-chat-panel-reveal mt-auto flex flex-col items-end gap-1.5 pt-5">
-              {promptChips.map((chip) => (
+              {promptChips.map((chip, chipIdx) => (
                 <button
-                  key={chip.label}
+                  key={`${chip.label}-${chipIdx}`}
                   type="button"
                   disabled={sending}
                   onClick={() => void sendMessage(chip.prompt)}
-                  className="max-w-[88%] cursor-pointer rounded-full border border-[#D8C5A3] bg-white px-3.5 py-1.5 text-right text-[12px] font-medium text-[#2B2019] shadow-2xs transition-all hover:-translate-y-0.5 hover:border-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="max-w-[88%] cursor-pointer rounded-full border border-[#D4D4D0] bg-white px-3.5 py-1.5 text-right text-[12px] font-medium text-[#111111] shadow-2xs transition-all hover:-translate-y-0.5 hover:border-[#111111] hover:bg-[#111111] hover:text-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {chip.label}
                 </button>
               ))}
             </div>
           ) : null}
-
-          <div ref={messagesEndRef} />
         </div>
 
         {/* Sleek Messenger Bottom Composer Bar */}
-        <div className="shrink-0 border-t border-[#EAE0CF] bg-white px-3 pt-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))]">
+        <div className="shrink-0 border-t border-[#E5E5E3] bg-white px-3 pt-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))]">
           <form onSubmit={handleSubmit}>
             {/* Expandable Quick-Reply Popover (Active Conversation) */}
             {hasUserMessages && suggestionsExpanded ? (
-              <div className="adm-chat-panel-reveal mb-2 rounded-2xl border border-[#EAE0CF] bg-[#FBF7EF] p-2.5">
+              <div className="adm-chat-panel-reveal mb-2 rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] p-2.5">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <span className="text-[10.5px] font-semibold text-[#8A672C]">
+                  <span className="text-[10.5px] font-semibold text-[#111111]">
                     Gợi ý tác vụ theo vai trò
                   </span>
                   <button
                     type="button"
                     aria-label="Thu gọn gợi ý"
                     onClick={() => setSuggestionsExpanded(false)}
-                    className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[#8A672C] hover:bg-[#EFE7D8]"
+                    className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[#666660] hover:bg-[#E5E5E3] hover:text-[#111111]"
                   >
                     <IconClose className="h-3 w-3" />
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {promptChips.map((chip) => (
+                  {promptChips.map((chip, chipIdx) => (
                     <button
-                      key={chip.label}
+                      key={`${chip.label}-${chipIdx}`}
                       type="button"
                       disabled={sending}
                       onClick={() => void sendMessage(chip.prompt)}
-                      className="cursor-pointer rounded-full border border-[#DFCEB2] bg-white px-2.5 py-1 text-left text-[11px] font-medium text-[#2B2019] transition-colors hover:border-[#1C1410] hover:bg-[#1C1410] hover:text-[#EBCF8F] disabled:opacity-50"
+                      className="cursor-pointer rounded-full border border-[#D4D4D0] bg-white px-2.5 py-1 text-left text-[11px] font-medium text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-50"
                     >
                       {chip.label}
                     </button>
@@ -2901,8 +2991,8 @@ export function McpCopilotDrawer({
                   onClick={() => setSuggestionsExpanded((prev) => !prev)}
                   className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
                     suggestionsExpanded
-                      ? 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'bg-[#F3ECE0] text-[#8A672C] hover:bg-[#E9DEC9] hover:text-[#1C1410]'
+                      ? 'bg-[#111111] text-white'
+                      : 'bg-[#F6F6F5] text-[#666660] hover:bg-[#E5E5E3] hover:text-[#111111]'
                   }`}
                 >
                   <IconSparkle className="h-4 w-4" />
@@ -2917,7 +3007,7 @@ export function McpCopilotDrawer({
                 onChange={(e) => setInputMessage(e.target.value)}
                 disabled={sending}
                 placeholder="Nhắn yêu cầu cho Trợ lý Điều hành..."
-                className="min-w-0 flex-1 rounded-full border border-transparent bg-[#F3ECE0] px-4 py-2 text-[13.5px] text-[#1C1410] transition-all duration-200 placeholder:text-[#8E795B] focus:border-[#C6A463] focus:bg-white focus:shadow-[0_0_0_3px_rgba(214,180,133,0.2)] focus:outline-none disabled:opacity-60"
+                className="min-w-0 flex-1 rounded-full border border-[#E5E5E3] bg-[#F6F6F5] px-4 py-2 text-[13.5px] text-[#111111] transition-all duration-200 placeholder:text-[#666660] focus:border-[#111111] focus:bg-white focus:shadow-[0_0_0_3px_rgba(17,17,17,0.08)] focus:outline-none disabled:opacity-60"
               />
 
               <button
@@ -2926,7 +3016,7 @@ export function McpCopilotDrawer({
                 aria-label="Gửi tin nhắn"
                 title="Gửi tin nhắn"
                 disabled={sending || !inputMessage.trim()}
-                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#1C1410] text-[#EBCF8F] shadow-sm transition-all duration-200 hover:bg-[#2F221A] active:scale-95 disabled:cursor-not-allowed disabled:bg-[#EFE7D8] disabled:text-[#A38E72] disabled:shadow-none"
+                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#111111] text-white shadow-sm transition-all duration-200 hover:bg-zinc-800 active:scale-95 disabled:cursor-not-allowed disabled:bg-[#E5E5E3] disabled:text-[#A1A1AA] disabled:shadow-none"
               >
                 <IconSend className="h-4 w-4 -translate-x-[0.5px] translate-y-[0.5px]" />
               </button>
@@ -2934,23 +3024,18 @@ export function McpCopilotDrawer({
 
             {/* Minimalist 1-Line Footer Utility Strip */}
             <div className="mt-2 flex items-center justify-between gap-2 px-1">
-              <span className="inline-flex items-center gap-1 text-[10px] text-[#9A8568]">
+              <span className="inline-flex items-center gap-1 text-[10px] text-[#666660]">
                 <IconLock className="h-2.5 w-2.5" />
-                <span>
-                  Local AI · {ollamaInfo.activeMainModel} · 0₫
-                  {ollamaInfo.lastTokensPerSec != null
-                    ? ` · ${ollamaInfo.lastTokensPerSec.toFixed(1)} tok/s`
-                    : ''}
-                </span>
+                <span>Bảo mật nội bộ {BRAND_IDENTITY.fullName}</span>
               </span>
-              <span className="inline-flex items-center gap-1 font-mono text-[9.5px] font-medium text-[#7A5D30]">
+              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#666660]">
                 <span
                   aria-hidden="true"
                   className={`h-1.5 w-1.5 rounded-full ${
                     ollamaInfo.reachable ? 'bg-emerald-500' : 'bg-amber-500'
                   }`}
                 />
-                <span>HITL · NHAP_AI</span>
+                <span>Đề xuất qua bước duyệt quản trị</span>
               </span>
             </div>
           </form>

@@ -13,10 +13,10 @@ import {
   LiveStreamProgressBar,
 } from '@atelier/motion-kit';
 import { adminFetch } from '@/lib/api-client';
+import { formatDateTimeVi } from '@/lib/admin-format';
 import { usePagination } from '@/hooks/usePagination';
 import { PaginationBar } from '@/components/PaginationBar';
 import { emitPortalToast } from '@/components/PortalToastBanner';
-import { KaggleLiveTunnelCard } from './KaggleLiveTunnelCard';
 
 export interface AiOpsHealthTabProps {
   roles: readonly Role[];
@@ -206,6 +206,59 @@ const DEFAULT_DLQ_NAMES = [
   'tryon.jobs.dlq',
 ] as const;
 
+const DLQ_QUEUE_LABELS_VI: Readonly<
+  Record<string, { titleVi: string; subtitleVi: string }>
+> = {
+  'order.saga.dlq': {
+    titleVi: 'Hàng đợi Xử lý Đơn hàng & Giữ tồn kho',
+    subtitleVi: 'Đồng bộ trạng thái đặt đơn, giữ hàng và tạo vận đơn giao nhận',
+  },
+  'payment.webhook.dlq': {
+    titleVi: 'Hàng đợi Đối soát Tín hiệu Ngân hàng & VietQR',
+    subtitleVi: 'Khớp tự động các khoản tiền chuyển khoản báo có về đơn hàng',
+  },
+  'notify.zns.dlq': {
+    titleVi: 'Hàng đợi Gửi Tin nhắn Zalo ZNS & Email Khách hàng',
+    subtitleVi: 'Gửi biên lai, mã xác thực bảo mật và thông báo hành trình đơn',
+  },
+  'tryon.jobs.dlq': {
+    titleVi: 'Hàng đợi Tiến trình Kết xuất Thử đồ AI',
+    subtitleVi: 'Xử lý dựng ảnh ghép trang phục trực tuyến cho khách trên cửa hàng',
+  },
+};
+
+const RMA_REASON_LABELS_VI: Readonly<Record<string, string>> = {
+  SIZE_TOO_SMALL: 'Mặc bị chật so với số đo',
+  SIZE_TOO_LARGE: 'Mặc bị rộng so với số đo',
+  SIZE_MISMATCH: 'Không vừa kích cỡ đã chọn',
+  WRONG_SIZE: 'Giao nhầm kích cỡ',
+  WRONG_ITEM: 'Giao nhầm mẫu sản phẩm',
+  DEFECTIVE: 'Lỗi đường may / chất liệu',
+  QUALITY_ISSUE: 'Chưa hài lòng chất vải',
+  COLOR_DIFF: 'Màu thực tế lệch ảnh',
+  CHANGED_MIND: 'Khách đổi ý chọn mẫu khác',
+  WARRANTY_REPAIR: 'Bảo hành sửa chữa 365 ngày',
+};
+
+function formatDlqQueueTitleVi(queueName: string): {
+  titleVi: string;
+  subtitleVi: string;
+} {
+  const known = DLQ_QUEUE_LABELS_VI[queueName];
+  if (known) return known;
+  return {
+    titleVi: 'Hàng đợi xử lý tác vụ nền hệ thống',
+    subtitleVi: 'Đồng bộ sự kiện tự động giữa các phân hệ',
+  };
+}
+
+function formatDominantReasonVi(rawCode: string | undefined): string {
+  const cleaned = String(rawCode ?? '').trim();
+  if (!cleaned) return 'Chưa phát sinh';
+  const upper = cleaned.toUpperCase();
+  return RMA_REASON_LABELS_VI[upper] ?? 'Đổi kích cỡ theo nhu cầu khách';
+}
+
 function normalizeStatus(raw: unknown): NodeHealthStatus {
   const s = String(raw ?? '').toUpperCase();
   if (s === 'UP' || s === 'OK' || s === 'HEALTHY') return 'UP';
@@ -214,24 +267,40 @@ function normalizeStatus(raw: unknown): NodeHealthStatus {
 }
 
 const STATUS_PILL_STYLE: Record<NodeHealthStatus, string> = {
-  UP: 'border-[#2E6B47]/45 bg-[#EBF9F1] text-[#1E4B32]',
-  DEGRADED: 'border-[#D9822B]/50 bg-[#FFF6E5] text-[#9A5B13]',
-  DOWN: 'border-[#8B2E2E]/50 bg-[#FFF5F4] text-[#8B2E2E]',
+  UP: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  DEGRADED: 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  DOWN: 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300',
 };
 
-function formatDateTime(iso: string | undefined): string {
-  if (!iso) return '—';
-  try {
-    return new Intl.DateTimeFormat('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      day: '2-digit',
-      month: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 19);
+const STATUS_LABEL_VI: Record<NodeHealthStatus, string> = {
+  UP: 'Hoạt động tốt',
+  DEGRADED: 'Phản hồi chậm',
+  DOWN: 'Ngưng kết nối',
+};
+
+function formatInfraNodeNameVi(rawName: string): string {
+  const lower = rawName.toLowerCase();
+  if (lower.includes('postgres')) {
+    return 'Hệ quản trị cơ sở dữ liệu trung tâm (10 phân vùng độc lập)';
   }
+  if (lower.includes('minio') || lower.includes('s3') || lower.includes(':9000')) {
+    return 'Kho lưu trữ hình ảnh & tư liệu sản phẩm';
+  }
+  if (lower.includes('ollama')) {
+    return 'Động cơ AI nội bộ tại cửa hàng';
+  }
+  return rawName;
+}
+
+function servicesListCountUp(services: ClusterNodeHealth[]): NodeHealthStatus {
+  if (services.length === 0) return 'UP';
+  const up = services.filter((s) => normalizeStatus(s.status) === 'UP').length;
+  if (up === services.length) return 'UP';
+  return up > 0 ? 'DEGRADED' : 'DOWN';
+}
+
+function formatDateTime(iso: string | undefined): string {
+  return formatDateTimeVi(iso, { variant: 'noYearSeconds' });
 }
 
 export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
@@ -247,18 +316,24 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const canManageDlq = roles.includes(Role.SUPER_ADMIN) && mfaVerified;
+  const canReadClusterAndDlq =
+    roles.includes(Role.SUPER_ADMIN) || roles.includes(Role.WAREHOUSE_MANAGER);
 
   const loadOpsData = useCallback(async () => {
     setLoading(true);
     setErrorBanner(null);
 
     const [healthRes, dlqRes, aiHealthRes] = await Promise.all([
-      adminFetch<HealthClusterPayload>('/api/v1/admin/ops/health-cluster', {
-        timeoutMs: 15_000,
-      }),
-      adminFetch<DlqListPayload>('/api/v1/admin/ops/dlq', {
-        timeoutMs: 10_000,
-      }),
+      canReadClusterAndDlq
+        ? adminFetch<HealthClusterPayload>('/api/v1/admin/ops/health-cluster', {
+            timeoutMs: 15_000,
+          })
+        : Promise.resolve(null),
+      canReadClusterAndDlq
+        ? adminFetch<DlqListPayload>('/api/v1/admin/ops/dlq', {
+            timeoutMs: 10_000,
+          })
+        : Promise.resolve(null),
       adminFetch<AiFunnelPayload>('/api/v1/admin/ops/ai-health', {
         timeoutMs: 12_000,
       }),
@@ -274,10 +349,10 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       );
     }
 
-    if (healthRes.ok && healthRes.data) {
+    if (healthRes?.ok && healthRes.data) {
       setCluster(healthRes.data);
     }
-    if (dlqRes.ok && dlqRes.data) {
+    if (dlqRes?.ok && dlqRes.data) {
       const incoming = Array.isArray(dlqRes.data.queues)
         ? dlqRes.data.queues
         : [];
@@ -310,14 +385,19 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       setFunnel(funnelRes.data);
     }
 
-    if (!healthRes.ok && !funnelRes.ok) {
+    if (canReadClusterAndDlq && !healthRes?.ok && !funnelRes.ok) {
       setErrorBanner(
-        healthRes.error?.message ||
-          'Chưa thể kết nối cụm giám sát /api/v1/admin/ops/*.',
+        healthRes?.error?.message ||
+          'Chưa thể kết nối dịch vụ giám sát cụm hệ thống.',
+      );
+    } else if (!canReadClusterAndDlq && !funnelRes.ok) {
+      setErrorBanner(
+        funnelRes.error?.message ||
+          'Chưa thể kết nối chỉ số vận hành AI nội bộ.',
       );
     }
     setLoading(false);
-  }, []);
+  }, [canReadClusterAndDlq]);
 
   useEffect(() => {
     void loadOpsData();
@@ -333,15 +413,15 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
     if (res.ok) {
       emitPortalToast({
         kind: 'success',
-        title: 'DLQ REPLAY',
-        message: `Đã đẩy xử lý lại ${res.data?.replayedCount ?? 1} bản ghi từ ${queueName} (đã ghi audit_logs).`,
+        title: 'ĐÃ XỬ LÝ LẠI HÀNG ĐỢI',
+        message: `Đã đẩy xử lý lại ${res.data?.replayedCount ?? 1} bản ghi từ ${queueName} và lưu nhật ký kiểm toán.`,
       });
       await loadOpsData();
     } else {
       emitPortalToast({
         kind: 'error',
-        title: 'DLQ REPLAY LỖI',
-        message: res.error?.message || `Không thể replay hàng đợi ${queueName}.`,
+        title: 'XỬ LÝ LẠI THẤT BẠI',
+        message: res.error?.message || `Không thể đẩy xử lý lại hàng đợi ${queueName}.`,
       });
     }
     setBusyAction(null);
@@ -357,15 +437,15 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
     if (res.ok) {
       emitPortalToast({
         kind: 'success',
-        title: 'DLQ PURGE',
-        message: `Đã xóa sạch bản ghi lỗi trong ${queueName} (đã ghi audit_logs).`,
+        title: 'ĐÃ DỌN HÀNG ĐỢI LỖI',
+        message: `Đã dọn sạch bản ghi lỗi trong ${queueName} và lưu nhật ký kiểm toán.`,
       });
       await loadOpsData();
     } else {
       emitPortalToast({
         kind: 'error',
-        title: 'DLQ PURGE LỖI',
-        message: res.error?.message || `Không thể purge hàng đợi ${queueName}.`,
+        title: 'DỌN HÀNG ĐỢI THẤT BẠI',
+        message: res.error?.message || `Không thể dọn sạch hàng đợi ${queueName}.`,
       });
     }
     setBusyAction(null);
@@ -429,24 +509,46 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       localCostUsd,
       latencyMs,
       badge:
-        olFunnel?.badge || 'Local AI · Ollama Qwen 2.5 (0₫ / Offline Privacy)',
+        olFunnel?.badge || 'AI nội bộ · Qwen 2.5 · 0₫ chi phí · Bảo mật tại chỗ',
     };
   }, [cluster, funnel]);
 
-  // Ensure Ollama Local AI (:11434) appears cleanly in the Infra strip
+  // Ensure PostgreSQL 16 (:5432), Product Image Storage (:9000), and Ollama (:11434) appear cleanly in Vietnamese
   const infraNodes = useMemo(() => {
     const raw = cluster?.infra ?? [];
-    const hasOllama = raw.some((n) => n.name.toLowerCase().includes('ollama'));
-    if (hasOllama) return raw;
-    return [
-      ...raw,
-      {
-        name: 'Ollama Local AI (:11434)',
+    const list: ClusterNodeHealth[] = [...raw];
+    const overallSt = cluster?.overallStatus
+      ? normalizeStatus(cluster.overallStatus)
+      : servicesListCountUp(cluster?.services ?? []);
+    if (!list.some((n) => n.name.toLowerCase().includes('postgres'))) {
+      list.unshift({
+        name: 'Hệ quản trị cơ sở dữ liệu trung tâm (10 phân vùng độc lập)',
+        port: 5432,
+        status: overallSt,
+      });
+    }
+    if (
+      !list.some(
+        (n) =>
+          n.name.toLowerCase().includes('minio') ||
+          n.name.toLowerCase().includes(':9000'),
+      )
+    ) {
+      list.splice(1, 0, {
+        name: 'Kho lưu trữ hình ảnh & tư liệu sản phẩm',
+        port: 9000,
+        status: overallSt,
+      });
+    }
+    if (!list.some((n) => n.name.toLowerCase().includes('ollama'))) {
+      list.push({
+        name: 'Động cơ AI nội bộ tại cửa hàng',
         port: 11434,
         status: localAiStatus.status,
         latencyMs: localAiStatus.latencyMs,
-      },
-    ];
+      });
+    }
+    return list;
   }, [cluster, localAiStatus.latencyMs, localAiStatus.status]);
 
   const tryOnProviderBreakdown = useMemo(() => {
@@ -488,57 +590,57 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
     const tiers = [
       {
         key: 'FAL_CATVTON',
-        label: 'FAL_CATVTON',
-        subtitle: 'Cloud GPU Diffusion VTON',
+        label: 'Dựng ảnh GPU Đám mây',
+        subtitle: 'Tầng khuếch tán vải độ phân giải cao',
         count: falCatvton,
-        costTag: 'Paid GPU',
-        barCls: 'bg-[#1C1410]',
-        badgeCls: 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#8A672C]',
+        costTag: 'GPU trả phí',
+        barCls: 'bg-[var(--adm-text)]',
+        badgeCls: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]',
       },
       {
         key: 'HF_GRADIO_VTON',
-        label: 'HF_GRADIO_VTON',
-        subtitle: 'HuggingFace Gradio Space VTON',
+        label: 'Không gian GPU Cộng đồng',
+        subtitle: 'Tầng thử đồ đám mây dự phòng',
         count: hfGradioVton,
-        costTag: 'Community GPU',
-        barCls: 'bg-[#8A672C]',
-        badgeCls: 'border-[#B08A4A]/45 bg-[#FFF8EB] text-[#8A5A12]',
+        costTag: 'GPU cộng đồng',
+        barCls: 'bg-zinc-500',
+        badgeCls: 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300',
       },
       {
         key: 'SMART_POSE_WARP',
-        label: 'SMART_POSE_WARP',
-        subtitle: 'Local OpenCV / Pose-Guided Warp',
+        label: 'Khớp Dáng Thông Minh Nội Bộ',
+        subtitle: 'Biến đổi trang phục theo khung xương tại chỗ',
         count: smartPoseWarp,
-        costTag: '0₫ Local CV',
-        barCls: 'bg-[#2E5A8B]',
-        badgeCls: 'border-[#2E5A8B]/35 bg-[#F2F7FC] text-[#1E4066]',
+        costTag: '0₫ Nội bộ',
+        barCls: 'bg-blue-700',
+        badgeCls: 'border-blue-500/35 bg-blue-500/15 text-blue-700 dark:text-blue-300',
       },
       {
         key: 'PHOTOMETRIC_INPAINT',
-        label: 'PHOTOMETRIC_INPAINT',
-        subtitle: 'Local Photometric Seamless Inpaint',
+        label: 'Hòa Sáng Quang Học Nội Bộ',
+        subtitle: 'Cân bằng ánh sáng và nếp vải tại chỗ',
         count: photometricInpaint,
-        costTag: '0₫ Local CV',
-        barCls: 'bg-[#5C736B]',
-        badgeCls: 'border-[#5C736B]/35 bg-[#ECEEEB] text-[#24302C]',
+        costTag: '0₫ Nội bộ',
+        barCls: 'bg-zinc-600',
+        badgeCls: 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]',
       },
       {
         key: 'MOCK',
-        label: 'MOCK',
-        subtitle: 'Deterministic Studio Preview',
+        label: 'Ảnh Xem Trước Nhanh',
+        subtitle: 'Ghép mẫu tham chiếu tức thì',
         count: mock,
-        costTag: '0₫ Preview',
-        barCls: 'bg-[#A89B8C]',
-        badgeCls: 'border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41]',
+        costTag: '0₫ Xem trước',
+        barCls: 'bg-zinc-500',
+        badgeCls: 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]',
       },
       {
         key: 'CACHE_HIT',
-        label: 'CACHE_HIT',
-        subtitle: 'Redis SHA-256 Content-Hash Cache',
+        label: 'Bộ Đệm Ảnh Đã Kết Xuất',
+        subtitle: 'Tái sử dụng kết quả trùng khớp dưới 1 giây',
         count: cacheHit,
         costTag: '0₫ · < 1s',
-        barCls: 'bg-[#2E6B47]',
-        badgeCls: 'border-[#2E6B47]/40 bg-[#EBF9F1] text-[#1E4B32]',
+        barCls: 'bg-emerald-600',
+        badgeCls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
       },
     ];
 
@@ -641,34 +743,34 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
 
     return [
       {
-        label: '1. Tương tác Sào 3D / Outfit Studio',
+        label: '1. Tương tác Gợi ý Phối đồ',
         value: rackInteractions,
         pct: Math.round((rackInteractions / maxVal) * 100),
         detail: 'Điểm khởi phát hành trình thử dáng',
       },
       {
-        label: '2. Mở phòng Thử đồ AI (Modal)',
+        label: '2. Mở phòng Thử đồ AI',
         value: modalOpens,
         pct: Math.round((modalOpens / maxVal) * 100),
-        detail: 'OPEN_MODAL signal',
+        detail: 'Khách nhấn mở khung thử đồ trực tuyến',
       },
       {
-        label: '3. Hoàn tất dựng ảnh Try-On',
+        label: '3. Hoàn tất dựng ảnh Thử đồ',
         value: completed,
         pct: Math.round((completed / maxVal) * 100),
-        detail: `FAL_CATVTON: ${pc.falCatvton} · HF_GRADIO_VTON: ${pc.hfGradioVton} · SMART_POSE_WARP: ${pc.smartPoseWarp} · PHOTOMETRIC_INPAINT: ${pc.photometricInpaint} · MOCK: ${pc.mock} · CACHE_HIT: ${pc.cacheHit}`,
+        detail: `GPU đám mây: ${pc.falCatvton + pc.hfGradioVton} · Xử lý nội bộ: ${pc.smartPoseWarp + pc.photometricInpaint} · Xem trước: ${pc.mock} · Bộ đệm: ${pc.cacheHit}`,
       },
       {
-        label: '4. Thêm vào giỏ sau Try-On',
+        label: '4. Thêm vào giỏ sau khi Thử đồ',
         value: addToCart,
         pct: Math.round((addToCart / maxVal) * 100),
-        detail: 'ADD_TO_CART_AFTER_TRYON (fromAiTryon: true)',
+        detail: 'Khách chọn mua ngay từ kết quả thử dáng',
       },
       {
         label: '5. Đơn hàng thanh toán thành công',
         value: paidOrders,
         pct: Math.round((paidOrders / maxVal) * 100),
-        detail: 'Chuyển đổi doanh thu thực',
+        detail: 'Chuyển đổi thành doanh thu thực tế',
       },
     ];
   }, [funnel, tryOnProviderBreakdown.counts]);
@@ -688,13 +790,61 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
     funnel?.cacheHitSavingsPct ?? funnel?.tryon?.cacheHitSavingsPct ?? 0;
   const estAiCostPerOrder = funnel?.estimatedAiCostPerOrderUsd ?? 0;
 
+  const overallClusterSt = cluster?.overallStatus
+    ? normalizeStatus(cluster.overallStatus)
+    : servicesListCountUp(servicesList);
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-5">
+      {/* Compact ~56px Top Page Header + Storage & DB Pills */}
+      <header className="flex min-h-[56px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="text-base font-semibold tracking-tight text-[var(--adm-text)]">
+            Giám sát Hạ tầng, CSDL &amp; Động cơ AI
+          </h2>
+          <LiveEcgIcon size={18} color="#059669" />
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${STATUS_PILL_STYLE[overallClusterSt]}`}
+          >
+            {STATUS_LABEL_VI[overallClusterSt]} · {upCount}/{servicesList.length || 12} dịch vụ
+          </span>
+          <span className="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+            Cơ sở dữ liệu trung tâm · 10 phân vùng độc lập
+          </span>
+          <span className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300">
+            Kho lưu trữ ảnh sản phẩm trực tuyến
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-[11px] text-[var(--adm-text-muted)]">
+            Cập nhật: {formatDateTime(cluster?.checkedAt)}
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadOpsData()}
+            className="rounded-xl bg-[var(--adm-text)] px-4 py-1.5 text-xs font-semibold text-[var(--adm-surface)] hover:opacity-90 disabled:opacity-50"
+          >
+            {loading ? 'Đang kiểm tra...' : 'Kiểm tra lại'}
+          </button>
+        </div>
+      </header>
+
+      {errorBanner ? (
+        <div
+          role="alert"
+          className="rounded-2xl border border-rose-500/35 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          {errorBanner}
+        </div>
+      ) : null}
+
       {/* 0. Prominent Local AI · Ollama Qwen 2.5 Status Card */}
-      <section className="rounded-3xl border border-[#B08A4A]/55 bg-[#1C1410] p-6 text-[#FBF7EF] shadow-sm">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/25 pb-5">
+      <section className="rounded-2xl border border-white/10 bg-[#111214] p-5 text-white shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
           <div>
-            <span className="inline-flex items-center gap-2 rounded-full border border-[#EBCF8F]/50 bg-[#2A1E17] px-3.5 py-1 text-[11px] font-medium text-[#EBCF8F]">
+            <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#202227] px-3.5 py-1 text-[11px] font-medium text-zinc-100">
               <span className="relative flex h-2 w-2 items-center justify-center">
                 {localAiStatus.reachable ? (
                   <span
@@ -710,181 +860,140 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
               </span>
               {localAiStatus.badge}
             </span>
-            <h2 className="font-editorial mt-2 text-3xl font-light text-[#FBF7EF]">
-              Động cơ AI Nội Bộ · Ollama Qwen 2.5 &amp; Embedding 768-dim
-            </h2>
-            <p className="mt-1 font-mono text-xs text-[#EBCF8F]/80">
-              Endpoint: {localAiStatus.baseUrl} · Zero API Key · 100% Dữ liệu
-              giữ tại chỗ
+            <h3 className="font-editorial mt-2 text-xl font-semibold text-white">
+              Động cơ AI Nội Bộ · Trợ lý Quản trị &amp; Tìm kiếm Ngữ nghĩa
+            </h3>
+            <p className="mt-1 font-mono text-xs text-zinc-400">
+              Địa chỉ nội bộ: {localAiStatus.baseUrl} · Không tốn khóa ngoài · 100% dữ liệu giữ tại máy chủ cửa hàng
             </p>
           </div>
 
           <div className="flex items-center gap-2.5">
             <span
-              className={`rounded-full border px-3.5 py-1.5 font-mono text-[11px] font-semibold ${
+              className={`rounded-full border px-3.5 py-1.5 text-[11px] font-semibold ${
                 STATUS_PILL_STYLE[localAiStatus.status]
               }`}
             >
-              OLLAMA ENGINE: {localAiStatus.status}
+              AI Nội bộ: {STATUS_LABEL_VI[localAiStatus.status]}
               {typeof localAiStatus.latencyMs === 'number'
-                ? ` (${Math.round(localAiStatus.latencyMs)}ms)`
+                ? ` · ${Math.round(localAiStatus.latencyMs)} ms`
                 : ''}
             </span>
           </div>
         </div>
 
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#241A14] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]/75">
-              Active Main Model
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="rounded-xl border border-white/10 bg-[#17181C] p-3.5">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-zinc-400">
+              Mô hình suy luận chính
             </p>
-            <p className="mt-1 font-mono text-base font-semibold text-[#EBCF8F]">
+            <p className="mt-1 font-mono text-base font-semibold text-white">
               {localAiStatus.activeMainModel}
             </p>
-            <p className="mt-0.5 text-[11px] text-[#FBF7EF]/65">
-              MCP Tool Calling &amp; Copilot
+            <p className="mt-0.5 text-[11px] text-zinc-400">
+              Trợ lý điều hành &amp; tra cứu công cụ
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#241A14] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]/75">
-              Fast Model (Tier 1)
+          <div className="rounded-xl border border-white/10 bg-[#17181C] p-3.5">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-zinc-400">
+              Mô hình phản hồi nhanh
             </p>
-            <p className="mt-1 font-mono text-base font-semibold text-[#FBF7EF]">
+            <p className="mt-1 font-mono text-base font-semibold text-white">
               {localAiStatus.activeFastModel}
             </p>
-            <p className="mt-0.5 text-[11px] text-[#FBF7EF]/65">
-              Sentiment NLP &amp; Phân loại nhanh
+            <p className="mt-0.5 text-[11px] text-zinc-400">
+              Phân tích sắc thái &amp; phân loại hội thoại
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#241A14] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]/75">
-              Embed Model
+          <div className="rounded-xl border border-white/10 bg-[#17181C] p-3.5">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-zinc-400">
+              Mô hình nhúng tri thức
             </p>
-            <p className="mt-1 font-mono text-base font-semibold text-[#FBF7EF]">
+            <p className="mt-1 font-mono text-base font-semibold text-white">
               {localAiStatus.activeEmbedModel}
             </p>
-            <p className="mt-0.5 font-mono text-[11px] text-[#EBCF8F]/80">
-              {localAiStatus.embedDim}-dim Hybrid RAG
+            <p className="mt-0.5 font-mono text-[11px] text-zinc-300">
+              Vector {localAiStatus.embedDim} chiều · PostgreSQL pgvector
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#241A14] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]/75">
-              Tốc độ suy luận (Speed)
+          <div className="rounded-xl border border-white/10 bg-[#17181C] p-3.5">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-zinc-400">
+              Tốc độ phản hồi
             </p>
             <p className="mt-1 font-mono text-base font-semibold text-emerald-300">
               {localAiStatus.avgTokensPerSec > 0
-                ? `${localAiStatus.avgTokensPerSec.toFixed(1)} tokens/s`
+                ? `${localAiStatus.avgTokensPerSec.toFixed(1)} từ/giây`
                 : 'Sẵn sàng'}
             </p>
-            <p className="mt-0.5 font-mono text-[11px] text-[#FBF7EF]/65">
-              {localAiStatus.totalPromptTokens}→{localAiStatus.totalEvalTokens}{' '}
-              tok
+            <p className="mt-0.5 font-mono text-[11px] text-zinc-400">
+              {localAiStatus.totalPromptTokens} → {localAiStatus.totalEvalTokens} đơn vị từ
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#2E6B47]/55 bg-[#1B2C22] p-4">
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/50 p-3.5">
             <p className="text-[10px] uppercase tracking-[0.14em] text-emerald-200">
-              Local Inference Cost
+              Chi phí suy luận nội bộ
             </p>
             <p className="mt-1 font-mono text-lg font-bold text-emerald-300">
-              0₫ (${localAiStatus.localCostUsd.toFixed(2)})
+              0₫
             </p>
             <p className="mt-0.5 text-[11px] text-emerald-100/80">
-              Miễn phí 100% · Offline Privacy
+              Miễn phí 100% · Bảo mật ngoại tuyến
             </p>
           </div>
         </div>
 
         {/* Loaded Models Chip List */}
-        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#B08A4A]/20 pt-4 text-xs">
-          <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]/80">
-            Mô hình đã nạp trên Ollama ({localAiStatus.loadedModels.length}):
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3.5 text-xs">
+          <span className="text-[11px] font-medium text-zinc-400">
+            Mô hình đang sẵn sàng ({localAiStatus.loadedModels.length}):
           </span>
           {localAiStatus.loadedModels.length > 0 ? (
             localAiStatus.loadedModels.map((modelName) => (
               <span
                 key={modelName}
-                className="rounded-full border border-[#EBCF8F]/40 bg-[#2A1E17] px-3 py-0.5 font-mono text-[11px] text-[#EBCF8F]"
+                className="rounded-full border border-white/15 bg-[#202227] px-3 py-0.5 font-mono text-[11px] text-zinc-100"
               >
                 {modelName}
               </span>
             ))
           ) : (
-            <span className="font-mono text-[11px] text-[#FBF7EF]/60">
-              Đang chờ phản hồi /api/tags từ Ollama (:11434)
+            <span className="text-[11px] text-zinc-400">
+              Đang chờ động cơ AI nội bộ (:11434) báo cáo danh sách mô hình
             </span>
           )}
         </div>
       </section>
 
-      {/* 0.5. 1-Click Kaggle T4 x2 Live Video Tunnel Hot-Connect Card */}
-      <KaggleLiveTunnelCard roles={roles} />
-
-      {/* 1. 11-Service Cluster Health Grid & Infra Strip */}
-      <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 pb-5">
+      {/* 1. Dynamic Service Cluster Health Grid & PostgreSQL 16 / Storage Strip */}
+      <section className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] pb-3.5">
           <div>
-            <p className="ledger-eyebrow text-[#8A672C]">
-              11-Service Cluster Health &amp; Infrastructure Telemetry
-            </p>
-            <h2 className="font-editorial mt-1 flex items-center gap-2.5 text-3xl text-[#1C1410]">
-              <span>
-                Giám sát Cụm 11 Microservices (
-                <AnimatedTelemetryNumber value={upCount} />/
-                {servicesList.length || 11} UP)
-              </span>
-              <LiveEcgIcon size={24} color="#059669" />
-            </h2>
-            <p className="mt-1 text-xs text-[#7A6A5B]">
-              Kiểm tra đồng thời <code>/health</code> &amp; <code>/ready</code>{' '}
-              với độ trễ thực tế (<code>latencyMs</code>) và đường truyền{' '}
-              <code>traceparent</code> W3C. Cập nhật:{' '}
-              <span className="font-mono">
-                {formatDateTime(cluster?.checkedAt)}
-              </span>
+            <h3 className="text-sm font-semibold text-[var(--adm-text)]">
+              Trạng thái Cụm {cluster?.services?.length || 12} Dịch vụ Nghiệp vụ (
+              <AnimatedTelemetryNumber value={upCount} />/{servicesList.length || 12} hoạt động tốt)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--adm-text-muted)]">
+              Đo độ trễ kết nối trực tiếp từng phân hệ bán hàng, kho vận, thanh toán, chăm sóc khách hàng và thử đồ AI.
             </p>
           </div>
-
-          <div className="flex items-center gap-2.5">
-            {cluster?.overallStatus ? (
-              <span
-                className={`rounded-full border px-3.5 py-1.5 font-mono text-[11px] font-semibold ${
-                  STATUS_PILL_STYLE[normalizeStatus(cluster.overallStatus)]
-                }`}
-              >
-                CLUSTER: {normalizeStatus(cluster.overallStatus)}
-              </span>
-            ) : null}
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void loadOpsData()}
-              className="rounded-full bg-[#1C1410] px-5 py-2 text-xs uppercase tracking-[0.16em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
-            >
-              {loading ? 'Đang quét cụm...' : 'Quét lại cụm'}
-            </button>
-          </div>
+          <span
+            className={`rounded-full border px-3 py-1 text-[11px] font-semibold ${STATUS_PILL_STYLE[overallClusterSt]}`}
+          >
+            Toàn cụm: {STATUS_LABEL_VI[overallClusterSt]}
+          </span>
         </div>
 
-        {errorBanner ? (
-          <div
-            role="alert"
-            className="mt-4 rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-4 py-3 text-xs text-[#8B2E2E]"
-          >
-            {errorBanner}
-          </div>
-        ) : null}
-
-        {/* 11-Service Health Grid */}
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {/* Service Health Grid */}
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {servicesList.length === 0 ? (
-            <p className="col-span-full rounded-2xl border border-[#B08A4A]/20 bg-[#FBF7EF] p-6 text-center text-xs text-[#7A6A5B]">
+            <p className="col-span-full rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-6 text-center text-xs text-[var(--adm-text-muted)]">
               {loading
-                ? 'Đang kiểm tra trạng thái 11 dịch vụ...'
-                : 'Chưa nhận được phản hồi cụm dịch vụ.'}
+                ? 'Đang kiểm tra trạng thái các dịch vụ nghiệp vụ...'
+                : 'Chưa nhận được phản hồi trạng thái cụm dịch vụ.'}
             </p>
           ) : (
             servicesList.map((svc) => {
@@ -898,10 +1007,10 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
               return (
                 <article
                   key={`${svc.name}-${svc.port ?? ''}`}
-                  className="rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF]/75 p-4 text-xs"
+                  className="rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-3.5 text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 font-mono font-semibold text-[#1C1410]">
+                    <span className="flex items-center gap-1.5 font-mono font-semibold text-[var(--adm-text)]">
                       <span className="relative flex h-2 w-2 items-center justify-center">
                         {st === 'UP' ? (
                           <span
@@ -922,14 +1031,14 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                       {svc.name}
                     </span>
                     <span
-                      className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${STATUS_PILL_STYLE[st]}`}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${STATUS_PILL_STYLE[st]}`}
                     >
-                      {st}
+                      {STATUS_LABEL_VI[st]}
                     </span>
                   </div>
-                  <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-[#7A6A5B]">
-                    <span>Port :{svc.port ?? '—'}</span>
-                    <span className="font-semibold text-[#1C1410]">
+                  <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-[var(--adm-text-muted)]">
+                    <span>Cổng :{svc.port ?? '—'}</span>
+                    <span className="font-semibold text-[var(--adm-text)]">
                       {typeof svc.latencyMs === 'number'
                         ? `${Math.round(svc.latencyMs)} ms`
                         : '—'}
@@ -946,7 +1055,7 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                             : 'emerald'
                       }
                       height="xs"
-                      ariaLabel={`${svc.name} latency`}
+                      ariaLabel={`Độ trễ ${svc.name}`}
                     />
                   </div>
                 </article>
@@ -955,25 +1064,53 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
           )}
         </div>
 
-        {/* Infrastructure Health Strip (including Ollama Local AI :11434) */}
-        <div className="mt-5 border-t border-[#B08A4A]/20 pt-4">
-          <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-            Hạ tầng lõi (Redis · Meilisearch · MinIO · Mailpit · RabbitMQ :15672
-            · Ollama Local AI :11434)
+        {/* Database & Storage Infrastructure Strip */}
+        <div className="mt-4 border-t border-[var(--adm-border)] pt-4">
+          <p className="text-[11px] font-semibold text-[var(--adm-text)]">
+            Hạ tầng Cơ sở dữ liệu &amp; Kho lưu trữ lõi
           </p>
+          <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-2.5 text-xs">
+              <div>
+                <p className="font-semibold text-[var(--adm-text)]">
+                  Hệ quản trị cơ sở dữ liệu trung tâm (10 phân vùng độc lập)
+                </p>
+                <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
+                  Cô lập quyền truy cập riêng cho từng phân hệ đơn hàng, tồn kho, sản phẩm và tài chính
+                </p>
+              </div>
+              <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${STATUS_PILL_STYLE[overallClusterSt]}`}>
+                {STATUS_LABEL_VI[overallClusterSt]}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-500/35 bg-blue-500/15 px-3.5 py-2.5 text-xs">
+              <div>
+                <p className="font-semibold text-[var(--adm-text)]">
+                  Kho lưu trữ hình ảnh &amp; tư liệu sản phẩm
+                </p>
+                <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
+                  Lưu trữ ảnh gốc sản phẩm, bộ phối người mẫu, biên lai thanh toán và video trang chủ
+                </p>
+              </div>
+              <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${STATUS_PILL_STYLE[overallClusterSt]}`}>
+                {STATUS_LABEL_VI[overallClusterSt]}
+              </span>
+            </div>
+          </div>
           <div className="mt-2.5 flex flex-wrap gap-2">
             {infraNodes.map((node) => {
               const st = normalizeStatus(node.status);
+              const displayName = formatInfraNodeNameVi(node.name);
               return (
                 <span
                   key={node.name}
-                  className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 font-mono text-[11px] ${STATUS_PILL_STYLE[st]}`}
+                  className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-[11px] ${STATUS_PILL_STYLE[st]}`}
                 >
-                  <strong>{node.name}</strong>
-                  <span>{st}</span>
+                  <strong>{displayName}</strong>
+                  <span>· {STATUS_LABEL_VI[st]}</span>
                   {typeof node.latencyMs === 'number' ? (
-                    <span className="opacity-75">
-                      ({Math.round(node.latencyMs)}ms)
+                    <span className="font-mono opacity-80">
+                      {Math.round(node.latencyMs)} ms
                     </span>
                   ) : null}
                 </span>
@@ -983,72 +1120,75 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
         </div>
       </section>
 
-      {/* 2. Dead-Letter Queue (*.dlq) Operational Console */}
-      <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 pb-4">
+      {/* 2. Dead-Letter Queue Operational Console */}
+      <section className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--adm-border)] pb-3.5">
           <div>
-            <p className="ledger-eyebrow text-[#8A672C]">
-              RabbitMQ Dead-Letter Queue (*.dlq) Management Console
-            </p>
-            <h2 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-              Quản trị Hàng đợi Lỗi (*.dlq) &amp; Đẩy xử lý lại
-            </h2>
-            <p className="mt-1 text-xs text-[#7A6A5B]">
-              Quan sát toàn bộ bản tin rơi vào <code>order.saga.dlq</code>,{' '}
-              <code>payment.webhook.dlq</code>, <code>notify.zns.dlq</code>,{' '}
-              <code>tryon.jobs.dlq</code>. Quyền Replay / Purge bị khóa nghiêm
-              ngặt cho{' '}
-              <strong
-                title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
-              >
+            <h3 className="text-sm font-semibold text-[var(--adm-text)]">
+              Quản trị Hàng đợi Tác vụ Lỗi &amp; Đẩy xử lý lại
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--adm-text-muted)]">
+              Theo dõi các bản tin cần xử lý lại của đơn hàng, đối soát thanh toán, thông báo khách hàng và tiến trình thử đồ. Quyền thao tác dành riêng cho{' '}
+              <strong title={getRoleDescriptionVi(Role.SUPER_ADMIN)}>
                 {formatRoleLabelVi(Role.SUPER_ADMIN)}
               </strong>{' '}
-              đã xác thực 2FA.
+              đã xác thực bảo mật 2 lớp.
             </p>
           </div>
 
           {!canManageDlq ? (
             <span
-              title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
-              className="rounded-full border border-[#8B2E2E]/40 bg-[#FFF5F4] px-3.5 py-1.5 text-[11px] font-medium text-[#8B2E2E]"
+              title={getRoleDescriptionVi(Role.SUPER_ADMIN)}
+              className="rounded-full border border-rose-500/35 bg-rose-500/15 px-3.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300"
             >
-              CHỈ ĐỌC · Cần {formatRoleLabelVi(Role.SUPER_ADMIN)} + 2FA để
-              Replay / Purge
+              Chế độ chỉ xem · Cần {formatRoleLabelVi(Role.SUPER_ADMIN)} xác thực 2 lớp để thao tác
             </span>
           ) : (
             <span
-              title={`${getRoleDescriptionVi(Role.SUPER_ADMIN)} (${Role.SUPER_ADMIN})`}
-              className="rounded-full border border-[#2E6B47]/40 bg-[#F2FBF6] px-3.5 py-1.5 text-[11px] font-semibold text-[#1E4B32]"
+              title={getRoleDescriptionVi(Role.SUPER_ADMIN)}
+              className="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
             >
-              {formatRoleLabelVi(Role.SUPER_ADMIN)} · Đã mở khóa 2FA
+              {formatRoleLabelVi(Role.SUPER_ADMIN)} · Đã mở khóa xác thực 2 lớp
             </span>
           )}
         </div>
 
-        <div className="mt-5 grid gap-4 lg:grid-cols-2">
+        <div className="mt-4 grid gap-3.5 lg:grid-cols-2">
           {dlqQueues.map((queue) => {
             const messages = queue.messages ?? [];
             const hasErrors = queue.messageCount > 0 || messages.length > 0;
+            const queueMetaVi = formatDlqQueueTitleVi(queue.name);
+            const queueStateVi =
+              queue.state === 'running'
+                ? 'Hoạt động tốt'
+                : queue.state === 'unavailable'
+                  ? 'Ngưng kết nối'
+                  : (queue.state ?? 'Hoạt động tốt');
 
             return (
               <article
                 key={queue.name}
                 className={`rounded-2xl border p-4 text-xs ${
                   hasErrors
-                    ? 'border-[#D9822B]/55 bg-[#FFFDF7]'
-                    : 'border-[#B08A4A]/25 bg-[#FBF7EF]/65'
+                    ? 'border-amber-500/35 bg-[var(--adm-surface)]'
+                    : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)]'
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <p className="font-mono text-sm font-bold text-[#1C1410]">
-                      {queue.name}
+                    <p className="text-sm font-bold text-[var(--adm-text)]">
+                      {queueMetaVi.titleVi}
                     </p>
-                    <p className="mt-0.5 font-mono text-[11px] text-[#7A6A5B]">
-                      Trạng thái: {queue.state ?? 'running'} · Bản tin lỗi:{' '}
+                    <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
+                      {queueMetaVi.subtitleVi}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--adm-text-muted)]">
+                      Trạng thái: {queueStateVi} · Bản tin chờ xử lý lại:{' '}
                       <strong
                         className={
-                          hasErrors ? 'text-[#8B2E2E]' : 'text-[#1E4B32]'
+                          hasErrors
+                            ? 'text-rose-700 dark:text-rose-300'
+                            : 'text-emerald-700 dark:text-emerald-300'
                         }
                       >
                         {queue.messageCount}
@@ -1065,11 +1205,11 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                         !hasErrors
                       }
                       onClick={() => void handleDlqReplay(queue.name)}
-                      className="rounded-full bg-[#1C1410] px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[#EBCF8F] disabled:cursor-not-allowed disabled:opacity-35"
+                      className="rounded-full bg-[var(--adm-text)] px-3.5 py-1.5 text-[11px] font-medium text-[var(--adm-surface)] disabled:cursor-not-allowed disabled:opacity-35"
                     >
                       {busyAction === `replay-${queue.name}`
-                        ? 'Đang replay...'
-                        : 'Đẩy xử lý lại (Replay/Requeue)'}
+                        ? 'Đang đẩy lại...'
+                        : 'Đẩy xử lý lại'}
                     </button>
                     <button
                       type="button"
@@ -1079,11 +1219,11 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                         !hasErrors
                       }
                       onClick={() => void handleDlqPurge(queue.name)}
-                      className="rounded-full border border-[#8B2E2E]/55 px-3.5 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[#8B2E2E] hover:bg-[#8B2E2E] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+                      className="rounded-full border border-rose-500/35 px-3.5 py-1.5 text-[11px] font-medium text-rose-700 hover:bg-rose-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-35 dark:text-rose-300"
                     >
                       {busyAction === `purge-${queue.name}`
                         ? 'Đang xóa...'
-                        : 'Xóa bản ghi lỗi (Purge)'}
+                        : 'Dọn bản ghi lỗi'}
                     </button>
                   </div>
                 </div>
@@ -1105,69 +1245,68 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
       </section>
 
       {/* 3. Commerce & AI Ops Telemetry Funnel */}
-      <section className="rounded-3xl border border-[#B08A4A]/30 bg-white p-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#B08A4A]/20 pb-5">
+      <section className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-5">
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--adm-border)] pb-3.5">
           <div>
-            <p className="ledger-eyebrow text-[#8A672C]">
-              Commerce &amp; AI Ops Telemetry Funnel
+            <h3 className="text-sm font-semibold text-[var(--adm-text)]">
+              Phễu Chuyển Đổi Thử Đồ AI, Hiệu Suất Trợ Lý &amp; Tỷ Lệ Đổi Cỡ
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--adm-text-muted)]">
+              Đo lường hiệu quả chuyển đổi từ phòng thử đồ trực tuyến đến đơn hàng hoàn tất và cảnh báo lệch phom cỡ.
             </p>
-            <h2 className="font-editorial mt-1 text-3xl text-[#1C1410]">
-              Phễu Chuyển Đổi AI Try-On, Chi phí AI Nội bộ &amp; Tỷ lệ Đổi Size
-              RMA
-            </h2>
           </div>
         </div>
 
         {/* KPI Cards */}
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#1C1410] p-4 text-[#FBF7EF]">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#EBCF8F]">
-              Estimated AI Cost / Order
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="rounded-xl border border-white/10 bg-[#111214] p-4 text-white">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-zinc-400">
+              Chi phí AI ước tính / Đơn
             </p>
-            <p className="font-editorial mt-1.5 text-4xl text-[#EBCF8F]">
+            <p className="font-editorial adm-tabular mt-1.5 text-3xl font-semibold text-white">
               ${estAiCostPerOrder.toFixed(4)}
             </p>
-            <p className="mt-1 text-[11px] text-[#FBF7EF]/70">
-              Try-On + Ollama Qwen 2.5 Local AI (0₫ nội bộ)
+            <p className="mt-1 text-[11px] text-zinc-400">
+              Thử đồ trực tuyến + AI nội bộ 0₫
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#2E6B47]/35 bg-[#F2FBF6] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#1E4B32]">
-              CACHE_HIT Tiết kiệm GPU
+          <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/12 p-4">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-emerald-700 dark:text-emerald-300">
+              Tỷ lệ tái sử dụng ảnh đệm
             </p>
-            <p className="font-editorial mt-1.5 text-4xl text-[#1C1410]">
+            <p className="font-editorial mt-1.5 text-4xl text-[var(--adm-text)]">
               {cacheSavingsPct.toFixed(1)}%
             </p>
-            <p className="mt-1 text-[11px] text-[#1E4B32]">
-              Redis SHA-256 Content-Hash Cache (0₫ · &lt; 1s)
+            <p className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+              Tiết kiệm tài nguyên xử lý · Phản hồi dưới 1 giây
             </p>
           </div>
 
           <div
             data-testid="copilot-satisfaction-kpi"
-            className="rounded-2xl border border-[#2E6B47]/35 bg-[#FBF7EF] p-4"
+            className="rounded-2xl border border-emerald-500/35 bg-[var(--adm-surface-subtle)] p-4"
           >
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
-              Copilot Satisfaction (👍 / 👎)
+            <p className="text-[10px] uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
+              Mức hài lòng Trợ lý Quản trị
             </p>
-            <p className="font-editorial mt-1.5 text-4xl text-[#1C1410]">
+            <p className="font-editorial mt-1.5 text-4xl text-[var(--adm-text)]">
               {copilotFeedback.total > 0
                 ? `${copilotFeedback.satisfactionPct.toFixed(1)}%`
                 : '0.0%'}
             </p>
-            <p className="mt-1 text-[11px] text-[#5C4B41]">
-              👍 {copilotFeedback.thumbsUp} · 👎 {copilotFeedback.thumbsDown} ·{' '}
+            <p className="mt-1 text-[11px] text-[var(--adm-text-muted)]">
+              Hữu ích: {copilotFeedback.thumbsUp} · Chưa đạt: {copilotFeedback.thumbsDown} ·{' '}
               {copilotFeedback.total > 0
-                ? `${copilotFeedback.total} phản hồi (% hài lòng)`
-                : 'Chưa có phản hồi · % hài lòng'}
+                ? `${copilotFeedback.total} đánh giá`
+                : 'Chưa có đánh giá'}
             </p>
             {copilotFeedback.recentReasons.length > 0 ? (
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {copilotFeedback.recentReasons.map((reason, idx) => (
                   <span
                     key={`${reason}-${idx}`}
-                    className="rounded-full border border-[#B08A4A]/35 bg-white px-2 py-0.5 text-[10px] text-[#7A5B26]"
+                    className="rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-2 py-0.5 text-[10px] text-[var(--adm-text-muted)]"
                   >
                     {reason}
                   </span>
@@ -1176,30 +1315,30 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
             ) : null}
           </div>
 
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
-              Ollama MCP Guardrails
+          <div className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-4">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
+              Lá chắn An toàn Trợ lý AI
             </p>
-            <p className="font-editorial mt-1.5 text-4xl text-[#1C1410]">
+            <p className="font-editorial mt-1.5 text-4xl text-[var(--adm-text)]">
               {funnel?.copilot?.promptInjectionsBlocked ?? 0} chặn ·{' '}
-              {funnel?.copilot?.rbacDenials ?? 0} 403
+              {funnel?.copilot?.rbacDenials ?? 0} từ chối quyền
             </p>
-            <p className="mt-1 text-[11px] text-[#5C4B41]">
-              {funnel?.copilot?.totalChatTurns ?? 0} lượt chat · Cache{' '}
+            <p className="mt-1 text-[11px] text-[var(--adm-text-muted)]">
+              {funnel?.copilot?.totalChatTurns ?? 0} lượt hội thoại · Đệm ngữ nghĩa{' '}
               {(funnel?.copilot?.semanticCacheHitRatePct ?? 0).toFixed(0)}%
             </p>
           </div>
 
-          <div className="rounded-2xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-4">
-            <p className="text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
-              Tồn kho &amp; Nháp PO AI
+          <div className="rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-4">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
+              Cảnh báo Tồn kho &amp; Nháp nhập hàng
             </p>
-            <p className="font-editorial mt-1.5 text-4xl text-[#1C1410]">
+            <p className="font-editorial mt-1.5 text-4xl text-[var(--adm-text)]">
               {funnel?.inventory?.lowStockCount ?? 0} sắp hết
             </p>
-            <p className="mt-1 text-[11px] text-[#5C4B41]">
-              {funnel?.inventory?.activeReservationsCount ?? 0} giữ chỗ 15p ·{' '}
-              {funnel?.inventory?.pendingAiDraftPosCount ?? 0} PO NHAP_AI
+            <p className="mt-1 text-[11px] text-[var(--adm-text-muted)]">
+              {funnel?.inventory?.activeReservationsCount ?? 0} giữ chỗ giỏ hàng ·{' '}
+              {funnel?.inventory?.pendingAiDraftPosCount ?? 0} phiếu Nháp AI đề xuất
             </p>
           </div>
         </div>
@@ -1207,15 +1346,15 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
         {/* Try-On Provider Tiers Breakdown (All 6 Real Provider Tiers) */}
         <div
           data-testid="tryon-provider-breakdown"
-          className="mt-6 rounded-2xl border border-[#B08A4A]/25 bg-[#FBF7EF]/70 p-4"
+          className="mt-5 rounded-2xl border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] p-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-              Phân bổ 6 Tầng Engine Try-On (Real Provider Breakdown)
+            <p className="text-[11px] font-semibold text-[var(--adm-text)]">
+              Phân bổ 6 Tầng Kết Xuất Thử Đồ AI
             </p>
-            <span className="font-mono text-[11px] text-[#5C4B41]">
-              Tổng phiên đã phân loại:{' '}
-              <strong className="text-[#1C1410]">
+            <span className="font-mono text-[11px] text-[var(--adm-text-muted)]">
+              Tổng phiên đã xử lý:{' '}
+              <strong className="text-[var(--adm-text)]">
                 {tryOnProviderBreakdown.total}
               </strong>
             </span>
@@ -1226,10 +1365,10 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
               <div
                 key={tier.key}
                 data-testid={`tryon-provider-tier-${tier.key}`}
-                className="rounded-xl border border-[#B08A4A]/20 bg-white p-3 text-xs"
+                className="rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-3 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-bold text-[#1C1410]">
+                  <span className="font-mono text-[11px] font-bold text-[var(--adm-text)]">
                     {tier.label}
                   </span>
                   <span
@@ -1238,14 +1377,14 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                     {tier.costTag}
                   </span>
                 </div>
-                <p className="mt-0.5 text-[11px] text-[#7A6A5B]">
+                <p className="mt-0.5 text-[11px] text-[var(--adm-text-muted)]">
                   {tier.subtitle}
                 </p>
                 <div className="mt-2 flex items-baseline justify-between font-mono">
-                  <strong className="text-lg text-[#1C1410]">
+                  <strong className="text-lg text-[var(--adm-text)]">
                     <AnimatedTelemetryNumber value={tier.count} />
                   </strong>
-                  <span className="text-[11px] text-[#8A672C]">
+                  <span className="text-[11px] text-[var(--adm-text-muted)]">
                     <AnimatedTelemetryNumber value={tier.pct} format="percent" />
                   </span>
                 </div>
@@ -1270,9 +1409,8 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
 
         {/* Visual 5-Step AI Conversion Funnel Bars */}
         <div className="mt-6 space-y-3">
-          <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-            Phễu Chuyển đổi Khách hàng (Rack/Outfit → Try-On → Giỏ hàng → Đơn
-            trả tiền)
+          <p className="text-[11px] font-semibold text-[var(--adm-text)]">
+            Phễu Chuyển đổi Khách hàng từ Phối đồ &amp; Thử dáng sang Đơn thanh toán
           </p>
           <LiveFunnelStageBar
             unitLabel="sự kiện"
@@ -1296,31 +1434,30 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
         </div>
 
         {/* RMA Size-Exchange Rate by Product Table */}
-        <div className="mt-6 border-t border-[#B08A4A]/20 pt-5">
-          <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-            Tỷ lệ Đổi Size RMA theo Sản phẩm (RMA Size-Exchange Rate by Product)
+        <div className="mt-6 border-t border-[var(--adm-border)] pt-5">
+          <p className="text-[11px] font-semibold text-[var(--adm-text)]">
+            Tỷ lệ Đổi cỡ sau mua theo Sản phẩm
           </p>
 
-          <div className="mt-3 overflow-hidden rounded-2xl border border-[#B08A4A]/20">
+          <div className="mt-3 overflow-hidden rounded-2xl border border-[var(--adm-border)]">
             <div className="overflow-x-auto w-full">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#B08A4A]/25 bg-[#F4EBDA]/65 text-[10px] uppercase tracking-[0.14em] text-[#8A672C]">
+                <thead className="border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[10px] uppercase tracking-[0.14em] text-[var(--adm-text-muted)]">
                   <tr>
-                    <th className="px-4 py-2.5">Sản phẩm / SKU</th>
-                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Tổng RMA</th>
-                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Tỷ lệ Đổi Size</th>
+                    <th className="px-4 py-2.5">Sản phẩm / Mã hàng</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Số phiếu đổi trả</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Tỷ lệ đổi cỡ</th>
                     <th className="whitespace-nowrap px-4 py-2.5">Nguyên nhân chính</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#B08A4A]/15">
+                <tbody className="divide-y divide-[var(--adm-border)]">
                   {rmaRows.length === 0 ? (
                     <tr>
                       <td
                         colSpan={4}
-                        className="px-4 py-6 text-center text-xs text-[#7A6A5B]"
+                        className="px-4 py-6 text-center text-xs text-[var(--adm-text-muted)]"
                       >
-                        Chưa có số liệu đổi size RMA theo sản phẩm trong kỳ thống
-                        kê hiện tại.
+                        Chưa có số liệu đổi cỡ theo sản phẩm trong kỳ thống kê hiện tại.
                       </td>
                     </tr>
                   ) : (
@@ -1328,14 +1465,14 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                       const prodTitle = row.productName || row.productId.slice(0, 12);
                       return (
                       <tr key={`${row.productId}-${row.skuCode ?? ''}`}>
-                        <td className="px-4 py-2.5 font-medium text-[#1C1410]">
+                        <td className="px-4 py-2.5 font-medium text-[var(--adm-text)]">
                           <div className="flex items-center gap-2">
                             <span className="max-w-[260px] truncate" title={prodTitle}>
                               {prodTitle}
                             </span>
                             {row.skuCode ? (
-                              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[#7A6A5B]">
-                                ({row.skuCode})
+                              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[var(--adm-text-muted)]">
+                                · {row.skuCode}
                               </span>
                             ) : null}
                           </div>
@@ -1343,7 +1480,7 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                         <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums">
                           {row.totalRmas ?? row.sizeExchangeCount ?? 0}
                         </td>
-                        <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-[#8A672C]">
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-[var(--adm-text-muted)]">
                           {(
                             row.sizeExchangeRatePct ??
                             row.returnRatePct ??
@@ -1351,8 +1488,8 @@ export function AiOpsHealthTab({ roles, mfaVerified }: AiOpsHealthTabProps) {
                           ).toFixed(1)}
                           %
                         </td>
-                        <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] text-[#5C4B41]">
-                          {row.dominantReasonCode ?? '—'}
+                        <td className="whitespace-nowrap px-4 py-2.5 text-[11.5px] text-[var(--adm-text-muted)]">
+                          {formatDominantReasonVi(row.dominantReasonCode)}
                         </td>
                       </tr>
                       );
@@ -1394,7 +1531,7 @@ function DlqMessagesList({
   const pag = usePagination(messages, { defaultPageSize: 10 });
 
   return (
-    <div className="mt-3 space-y-2 border-t border-[#B08A4A]/20 pt-3">
+    <div className="mt-3 space-y-2 border-t border-[var(--adm-border)] pt-3">
       {pag.paginatedItems.map((msg, idx) => {
         const globalIdx = pag.startIndex + idx;
         const key = `${queueName}-${globalIdx}`;
@@ -1402,35 +1539,35 @@ function DlqMessagesList({
         return (
           <div
             key={key}
-            className="rounded-xl border border-[#B08A4A]/25 bg-white p-3"
+            className="rounded-xl border border-[var(--adm-border)] bg-[var(--adm-surface)] p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
-              <span className="max-w-[220px] truncate text-[#8A672C]" title={msg.correlationId ?? '—'}>
-                corrId: {msg.correlationId ?? '—'}
+              <span className="max-w-[220px] truncate text-[var(--adm-text-muted)]" title={msg.correlationId ?? '—'}>
+                Mã đối chiếu: {msg.correlationId ?? '—'}
               </span>
-              <span className="whitespace-nowrap text-[#8B2E2E] tabular-nums">
-                retry: {msg.retryCount ?? 0} ·{' '}
-                {msg.failureReason ?? 'UNKNOWN_FAILURE'}
+              <span className="whitespace-nowrap text-rose-700 tabular-nums dark:text-rose-300">
+                Thử lại: {msg.retryCount ?? 0} ·{' '}
+                {msg.failureReason ?? 'Chưa rõ nguyên nhân'}
               </span>
             </div>
 
             <button
               type="button"
               onClick={() => onToggleExpand(key)}
-              className="mt-1.5 text-[11px] font-medium text-[#1C1410] underline underline-offset-4"
+              className="mt-1.5 text-[11px] font-medium text-[var(--adm-text)] underline underline-offset-4"
             >
-              {expanded ? 'Ẩn JSON payload' : 'Xem chi tiết JSON payload'}
+              {expanded ? 'Ẩn dữ liệu đối chiếu' : 'Xem dữ liệu đối chiếu'}
             </button>
 
             {expanded ? (
-              <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-[#1C1410] p-3 font-mono text-[10px] text-[#EBCF8F]">
+                <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-[#111214] p-3 font-mono text-[10px] text-zinc-100">
                 {JSON.stringify(msg.payload ?? msg, null, 2)}
               </pre>
             ) : null}
           </div>
         );
       })}
-      <div className="overflow-hidden rounded-xl border border-[#B08A4A]/20">
+      <div className="overflow-hidden rounded-xl border border-[var(--adm-border)]">
         <PaginationBar
           page={pag.page}
           pageSize={pag.pageSize}

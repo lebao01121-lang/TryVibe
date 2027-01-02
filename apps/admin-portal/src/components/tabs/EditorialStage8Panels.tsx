@@ -2,26 +2,23 @@
 
 import {
   useCallback,
-  useEffect,
   useMemo,
-  useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
-  type PointerEvent,
 } from 'react';
 import {
   LookbookCollectionType,
-  type LookbookHotspotDto,
   type ProductSpuDto,
 } from '@atelier/contracts';
 import {
   adminFetch,
   adminFetchText,
-  extractList,
+  buildStorefrontLiveUrl,
   getBffBaseUrl,
+  normalizeAdminMediaUrl,
 } from '@/lib/api-client';
 import { usePagination } from '@/hooks/usePagination';
+import { AdminModalShell } from '@/components/AdminModalShell';
 import { PaginationBar } from '@/components/PaginationBar';
 
 export interface EditorialPanelNotify {
@@ -39,520 +36,6 @@ export interface EditorialCollectionSummary {
   seoTitle?: string | null;
   seoDescription?: string | null;
   ogImageUrl?: string | null;
-}
-
-interface DraftHotspotPin {
-  localId: string;
-  productId: string;
-  skuId: string | null;
-  pinXPct: number;
-  pinYPct: number;
-  label: string;
-  slotLabel: string;
-}
-
-export interface LookbookHotspotEditorPanelProps {
-  collections: readonly EditorialCollectionSummary[];
-  products: readonly ProductSpuDto[];
-  canWrite: boolean;
-  darkMode: boolean;
-  onNotify: (payload: EditorialPanelNotify) => void;
-}
-
-function clampPct(val: number): number {
-  return Math.round(Math.min(100, Math.max(0, val)) * 10) / 10;
-}
-
-export function LookbookHotspotEditorPanel({
-  collections,
-  products,
-  canWrite,
-  darkMode,
-  onNotify,
-}: LookbookHotspotEditorPanelProps) {
-  const [selectedCollectionKey, setSelectedCollectionKey] = useState<string>('');
-  const [pins, setPins] = useState<DraftHotspotPin[]>([]);
-  const [selectedPinLocalId, setSelectedPinLocalId] = useState<string | null>(null);
-  const [loadingPins, setLoadingPins] = useState(false);
-  const [savingPins, setSavingPins] = useState(false);
-  const [draggingLocalId, setDraggingLocalId] = useState<string | null>(null);
-  const canvasRef = useRef<HTMLDivElement | null>(null);
-
-  const selectedCollection = useMemo(() => {
-    if (collections.length === 0) return null;
-    return (
-      collections.find((c) => `${c.collectionType}:${c.id}` === selectedCollectionKey) ??
-      collections[0] ??
-      null
-    );
-  }, [collections, selectedCollectionKey]);
-
-  useEffect(() => {
-    if (!selectedCollectionKey && collections.length > 0) {
-      setSelectedCollectionKey(`${collections[0]!.collectionType}:${collections[0]!.id}`);
-    }
-  }, [collections, selectedCollectionKey]);
-
-  const loadHotspots = useCallback(async (col: EditorialCollectionSummary | null) => {
-    if (!col) {
-      setPins([]);
-      return;
-    }
-    setLoadingPins(true);
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/lookbooks/${encodeURIComponent(col.id)}/hotspots?collectionType=${encodeURIComponent(col.collectionType)}`,
-    );
-    if (res.ok) {
-      const list = extractList<LookbookHotspotDto>(res.data, ['hotspots', 'items', 'list']);
-      const mapped = list.map((h, idx) => ({
-        localId: h.id || `pin-${idx}-${Date.now()}`,
-        productId: h.productId,
-        skuId: h.skuId ?? null,
-        pinXPct: clampPct(Number(h.pinXPct ?? 50)),
-        pinYPct: clampPct(Number(h.pinYPct ?? 50)),
-        label: h.labelVi ?? h.label ?? '',
-        slotLabel: h.slotLabel ?? '',
-      }));
-      setPins(mapped);
-      setSelectedPinLocalId(mapped[0]?.localId ?? null);
-    } else {
-      setPins([]);
-      setSelectedPinLocalId(null);
-    }
-    setLoadingPins(false);
-  }, []);
-
-  useEffect(() => {
-    void loadHotspots(selectedCollection);
-  }, [loadHotspots, selectedCollection]);
-
-  const productById = useMemo(() => {
-    const map = new Map<string, ProductSpuDto>();
-    products.forEach((p) => map.set(p.id, p));
-    return map;
-  }, [products]);
-
-  const indexedPins = useMemo(
-    () => pins.map((pin, idx) => ({ pin, idx })),
-    [pins],
-  );
-  const pinsPag = usePagination(indexedPins, {
-    defaultPageSize: 10,
-    resetDeps: [selectedCollectionKey],
-  });
-
-  const handleCanvasClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (!canWrite || draggingLocalId || !canvasRef.current) return;
-    // Ignore clicks directly on pin buttons
-    if ((event.target as HTMLElement).closest('[data-hotspot-pin="true"]')) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const xPct = clampPct(((event.clientX - rect.left) / rect.width) * 100);
-    const yPct = clampPct(((event.clientY - rect.top) / rect.height) * 100);
-    const defaultProd = products[0];
-    const newLocalId = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const nextPin: DraftHotspotPin = {
-      localId: newLocalId,
-      productId: defaultProd?.id ?? '',
-      skuId: null,
-      pinXPct: xPct,
-      pinYPct: yPct,
-      label: defaultProd?.name ?? 'Sản phẩm Lookbook',
-      slotLabel: `Điểm #${pins.length + 1}`,
-    };
-    setPins((prev) => [...prev, nextPin]);
-    setSelectedPinLocalId(newLocalId);
-    const nextPage = Math.floor(pins.length / pinsPag.pageSize) + 1;
-    pinsPag.setPage(nextPage);
-  };
-
-  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!draggingLocalId || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const xPct = clampPct(((event.clientX - rect.left) / rect.width) * 100);
-    const yPct = clampPct(((event.clientY - rect.top) / rect.height) * 100);
-    setPins((prev) =>
-      prev.map((p) =>
-        p.localId === draggingLocalId ? { ...p, pinXPct: xPct, pinYPct: yPct } : p,
-      ),
-    );
-  };
-
-  const handleSaveHotspots = async () => {
-    if (!selectedCollection || !canWrite) return;
-    const validPins = pins.filter((p) => p.productId.trim().length > 0);
-    if (validPins.length !== pins.length) {
-      onNotify({
-        kind: 'error',
-        title: 'THIẾU SẢN PHẨM GẮN KẾT',
-        message: 'Mỗi điểm ghim Hotspot cần được gán một sản phẩm SPU hợp lệ trước khi lưu.',
-      });
-      return;
-    }
-
-    setSavingPins(true);
-    const res = await adminFetch<unknown>(
-      `/api/v1/admin/lookbooks/${encodeURIComponent(selectedCollection.id)}/hotspots`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          collectionType: selectedCollection.collectionType,
-          hotspots: validPins.map((p, idx) => ({
-            productId: p.productId,
-            skuId: p.skuId,
-            pinXPct: p.pinXPct,
-            pinYPct: p.pinYPct,
-            label: p.label.trim() || null,
-            labelVi: p.label.trim() || null,
-            slotLabel: p.slotLabel.trim() || null,
-            sortOrder: idx,
-          })),
-        }),
-      },
-    );
-    setSavingPins(false);
-
-    if (res.ok) {
-      onNotify({
-        kind: 'success',
-        title: 'LƯU LOOKBOOK HOTSPOTS',
-        message: `Đã lưu ${validPins.length} điểm ghim Shoppable cho "${selectedCollection.name}".`,
-      });
-      await loadHotspots(selectedCollection);
-    } else {
-      onNotify({
-        kind: 'error',
-        title: 'LƯU HOTSPOTS THẤT BẠI',
-        message: res.error?.message || 'Không thể lưu tọa độ Hotspot Lookbook.',
-      });
-    }
-  };
-
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410]';
-
-  return (
-    <section data-testid="editorial-hotspots-panel" className={`rounded-3xl border p-6 ${cardCls}`}>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
-        <div>
-          <p className={`ledger-eyebrow ${goldTextCls}`}>
-            Shoppable Lookbook Hotspot Editor · PUT /api/v1/admin/lookbooks/:id/hotspots
-          </p>
-          <h3 className="font-editorial mt-0.5 text-2xl">
-            Ghim Điểm Sản phẩm trên Ảnh Lookbook (Click / Kéo thả tọa độ %)
-          </h3>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={selectedCollectionKey}
-            onChange={(e) => setSelectedCollectionKey(e.target.value)}
-            aria-label="Chọn bộ sưu tập Lookbook"
-            className={`rounded-full border px-4 py-1.5 text-xs ${inputCls}`}
-          >
-            {collections.map((col) => (
-              <option
-                key={`${col.collectionType}:${col.id}`}
-                value={`${col.collectionType}:${col.id}`}
-              >
-                [{col.collectionType}] {col.name}
-              </option>
-            ))}
-          </select>
-
-          {canWrite && selectedCollection ? (
-            <button
-              type="button"
-              data-testid="hotspot-save-btn"
-              disabled={savingPins}
-              onClick={() => void handleSaveHotspots()}
-              className={`rounded-full px-5 py-1.5 text-xs font-semibold uppercase tracking-[0.12em] disabled:opacity-50 ${
-                darkMode
-                  ? 'bg-[#EBCF8F] text-[#1C1410]'
-                  : 'bg-[#1C1410] text-[#EBCF8F]'
-              }`}
-            >
-              {savingPins ? 'Đang lưu...' : `Lưu ${pins.length} Hotspot`}
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {!selectedCollection ? (
-        <p className={`py-8 text-center text-xs ${mutedCls}`}>
-          Chưa có bộ sưu tập Mùa hoặc Dịp mặc nào để gắn Hotspot.
-        </p>
-      ) : (
-        <div className="mt-5 grid gap-6 lg:grid-cols-[1.25fr_1fr]">
-          {/* Interactive Image Canvas */}
-          <div>
-            <p className={`mb-2 text-[11px] ${mutedCls}`}>
-              Nhấn vào bất kỳ vị trí nào trên ảnh để đặt ghim mới, hoặc kéo thả ghim để căn tọa độ{' '}
-              <code>(pin_x_pct, pin_y_pct)</code>.
-            </p>
-            <div
-              ref={canvasRef}
-              data-testid="hotspot-interactive-canvas"
-              onClick={handleCanvasClick}
-              onPointerMove={handlePointerMove}
-              onPointerUp={() => setDraggingLocalId(null)}
-              onPointerLeave={() => setDraggingLocalId(null)}
-              className="relative aspect-[4/3] w-full cursor-crosshair select-none overflow-hidden rounded-2xl border border-[#B08A4A]/40 bg-gradient-to-br from-[#231912] via-[#3A2A1E] to-[#16100C]"
-            >
-              {selectedCollection.imageUrl ? (
-                <img
-                  src={selectedCollection.imageUrl}
-                  alt={selectedCollection.name}
-                  draggable={false}
-                  className="pointer-events-none h-full w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-[#EBCF8F]/75">
-                  <p className="font-editorial text-2xl">{selectedCollection.name}</p>
-                  <p className="mt-1 font-mono text-[11px]">
-                    Chưa có ảnh Hero URL — vẫn có thể căn đặt tọa độ % trên khung tỷ lệ 4:3
-                  </p>
-                </div>
-              )}
-
-              {/* Draggable Hotspot Pins */}
-              {pins.map((pin, idx) => {
-                const isSelected = pin.localId === selectedPinLocalId;
-                return (
-                  <button
-                    key={pin.localId}
-                    type="button"
-                    data-hotspot-pin="true"
-                    data-testid={`hotspot-pin-${idx + 1}`}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setSelectedPinLocalId(pin.localId);
-                      if (canWrite) setDraggingLocalId(pin.localId);
-                    }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedPinLocalId(pin.localId);
-                      const targetPage = Math.floor(idx / pinsPag.pageSize) + 1;
-                      if (targetPage !== pinsPag.page) {
-                        pinsPag.setPage(targetPage);
-                      }
-                    }}
-                    style={{
-                      left: `${pin.pinXPct}%`,
-                      top: `${pin.pinYPct}%`,
-                    }}
-                    title={`${pin.label || 'Hotspot'} (${pin.pinXPct}%, ${pin.pinYPct}%)`}
-                    className={`absolute -translate-x-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-full border-2 font-mono text-xs font-bold shadow-lg transition-transform ${
-                      isSelected
-                        ? 'z-20 scale-115 border-white bg-[#B08A4A] text-[#16100C] ring-4 ring-[#EBCF8F]/45'
-                        : 'z-10 border-[#EBCF8F] bg-[#1C1410]/90 text-[#EBCF8F] hover:scale-105'
-                    }`}
-                  >
-                    {idx + 1}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Right Inspector List */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <p className={`text-xs font-semibold uppercase tracking-[0.12em] ${goldTextCls}`}>
-                Danh sách Ghim ({pins.length})
-              </p>
-              {loadingPins ? (
-                <span className={`font-mono text-[10px] ${mutedCls}`}>Đang tải...</span>
-              ) : null}
-            </div>
-
-            {pins.length === 0 ? (
-              <div className={`rounded-2xl border p-5 text-center text-xs ${subCardCls} ${mutedCls}`}>
-                Chưa có điểm ghim nào. Nhấn trực tiếp lên khung ảnh bên trái để tạo Hotspot đầu tiên.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                <div className="max-h-[430px] space-y-2.5 overflow-y-auto pr-1">
-                  {pinsPag.paginatedItems.map(({ pin, idx }) => {
-                    const isSelected = pin.localId === selectedPinLocalId;
-                    const linkedProd = productById.get(pin.productId);
-                    return (
-                      <div
-                        key={pin.localId}
-                        onClick={() => setSelectedPinLocalId(pin.localId)}
-                        className={`rounded-2xl border p-3.5 text-xs transition-colors ${subCardCls} ${
-                          isSelected ? 'ring-2 ring-[#B08A4A]' : ''
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] font-bold">
-                            #{idx + 1} · ({pin.pinXPct}%, {pin.pinYPct}%)
-                          </span>
-                          {canWrite ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPins((prev) => prev.filter((p) => p.localId !== pin.localId));
-                              }}
-                              className="rounded-full border border-[#8B2E2E]/45 px-2.5 py-0.5 text-[10px] text-[#8B2E2E] dark:text-rose-300"
-                            >
-                              Xóa
-                            </button>
-                          ) : null}
-                        </div>
-
-                        <div className="mt-2.5 space-y-2">
-                          <label className="block text-[11px]">
-                            <span className={mutedCls}>Sản phẩm SPU gắn kết *</span>
-                            <select
-                              disabled={!canWrite}
-                              value={pin.productId}
-                              onChange={(e) => {
-                                const nextProdId = e.target.value;
-                                const prod = productById.get(nextProdId);
-                                setPins((prev) =>
-                                  prev.map((row) =>
-                                    row.localId === pin.localId
-                                      ? {
-                                          ...row,
-                                          productId: nextProdId,
-                                          label: row.label || prod?.name || '',
-                                        }
-                                      : row,
-                                  ),
-                                );
-                              }}
-                              className={`mt-1 w-full rounded-xl border px-2.5 py-1.5 text-xs ${inputCls}`}
-                            >
-                              <option value="">— Chọn sản phẩm SPU —</option>
-                              {products.map((prod) => (
-                                <option key={prod.id} value={prod.id}>
-                                  {prod.name}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-
-                          <div className="grid grid-cols-2 gap-2">
-                            <label className="text-[11px]">
-                              <span className={mutedCls}>Nhãn hiển thị (Label)</span>
-                              <input
-                                type="text"
-                                disabled={!canWrite}
-                                value={pin.label}
-                                onChange={(e) =>
-                                  setPins((prev) =>
-                                    prev.map((row) =>
-                                      row.localId === pin.localId
-                                        ? { ...row, label: e.target.value }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                placeholder={linkedProd?.name || 'VD: Áo Khoác Lụa'}
-                                className={`mt-1 w-full rounded-xl border px-2.5 py-1 text-xs ${inputCls}`}
-                              />
-                            </label>
-                            <label className="text-[11px]">
-                              <span className={mutedCls}>Nhóm phối (Slot)</span>
-                              <input
-                                type="text"
-                                disabled={!canWrite}
-                                value={pin.slotLabel}
-                                onChange={(e) =>
-                                  setPins((prev) =>
-                                    prev.map((row) =>
-                                      row.localId === pin.localId
-                                        ? { ...row, slotLabel: e.target.value }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                placeholder="Áo ngoài / Đầm chính"
-                                className={`mt-1 w-full rounded-xl border px-2.5 py-1 text-xs ${inputCls}`}
-                              />
-                            </label>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2">
-                            <label className="text-[10.5px]">
-                              <span className={mutedCls}>Tọa độ X (0–100%)</span>
-                              <input
-                                type="number"
-                                step="0.5"
-                                min={0}
-                                max={100}
-                                disabled={!canWrite}
-                                value={pin.pinXPct}
-                                onChange={(e) =>
-                                  setPins((prev) =>
-                                    prev.map((row) =>
-                                      row.localId === pin.localId
-                                        ? { ...row, pinXPct: clampPct(Number(e.target.value)) }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                              />
-                            </label>
-                            <label className="text-[10.5px]">
-                              <span className={mutedCls}>Tọa độ Y (0–100%)</span>
-                              <input
-                                type="number"
-                                step="0.5"
-                                min={0}
-                                max={100}
-                                disabled={!canWrite}
-                                value={pin.pinYPct}
-                                onChange={(e) =>
-                                  setPins((prev) =>
-                                    prev.map((row) =>
-                                      row.localId === pin.localId
-                                        ? { ...row, pinYPct: clampPct(Number(e.target.value)) }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                className={`mt-0.5 w-full rounded-lg border px-2 py-1 font-mono text-xs ${inputCls}`}
-                              />
-                            </label>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="overflow-hidden rounded-2xl border border-[#B08A4A]/20">
-                  <PaginationBar
-                    page={pinsPag.page}
-                    pageSize={pinsPag.pageSize}
-                    totalItems={pinsPag.totalItems}
-                    onPageChange={pinsPag.setPage}
-                    onPageSizeChange={pinsPag.setPageSize}
-                    pageSizeOptions={pinsPag.pageSizeOptions}
-                    itemLabel="điểm ghim"
-                    compact
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </section>
-  );
 }
 
 // ============================================================================
@@ -579,7 +62,11 @@ export function SeoMetadataEditorPanel({
   onSaved,
 }: SeoMetadataEditorPanelProps) {
   const [kind, setKind] = useState<SeoTargetKind>('PRODUCT');
-  const [selectedId, setSelectedId] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [seoFilter, setSeoFilter] = useState<'ALL' | 'CONFIGURED' | 'DEFAULT'>(
+    'ALL',
+  );
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [seoTitle, setSeoTitle] = useState('');
   const [seoDescription, setSeoDescription] = useState('');
   const [ogImageUrl, setOgImageUrl] = useState('');
@@ -589,13 +76,24 @@ export function SeoMetadataEditorPanel({
     if (kind === 'PRODUCT') {
       return products.map((p) => {
         const raw = p as unknown as Record<string, unknown>;
+        const firstVar = Array.isArray(p.variants) ? p.variants[0] : undefined;
+        const rawThumb =
+          firstVar?.lookbookMainUrl ||
+          firstVar?.rackFrontUrl ||
+          (typeof raw.lookbookMainUrl === 'string' ? raw.lookbookMainUrl : '') ||
+          (typeof raw.thumbnailUrl === 'string' ? raw.thumbnailUrl : '') ||
+          (typeof raw.ogImageUrl === 'string' ? raw.ogImageUrl : '');
         return {
           id: p.id,
           slug: p.slug,
           name: p.name,
           urlPath: `/san-pham/${p.slug}`,
+          thumbUrl: rawThumb.trim()
+            ? normalizeAdminMediaUrl(rawThumb.trim()) || rawThumb.trim()
+            : '',
           seoTitle: typeof raw.seoTitle === 'string' ? raw.seoTitle : '',
-          seoDescription: typeof raw.seoDescription === 'string' ? raw.seoDescription : '',
+          seoDescription:
+            typeof raw.seoDescription === 'string' ? raw.seoDescription : '',
           ogImageUrl: typeof raw.ogImageUrl === 'string' ? raw.ogImageUrl : '',
           fallbackDesc: p.subtitle || p.description || '',
         };
@@ -607,42 +105,75 @@ export function SeoMetadataEditorPanel({
         : LookbookCollectionType.SEASONAL;
     return collections
       .filter((c) => c.collectionType === targetType)
-      .map((c) => ({
-        id: c.id,
-        slug: c.slug,
-        name: c.name,
-        urlPath: kind === 'OCCASION' ? `/dip-mac/${c.slug}` : `/bo-suu-tap?season=${c.slug}`,
-        seoTitle: c.seoTitle ?? '',
-        seoDescription: c.seoDescription ?? '',
-        ogImageUrl: c.ogImageUrl ?? c.imageUrl ?? '',
-        fallbackDesc: `Khám phá bộ sưu tập ${c.name} tại TryVibe Fashion Atelier.`,
-      }));
+      .map((c) => {
+        const rawThumb = (c.ogImageUrl || c.imageUrl || '').trim();
+        return {
+          id: c.id,
+          slug: c.slug,
+          name: c.name,
+          urlPath:
+            kind === 'OCCASION'
+              ? `/bo-suu-tap/${c.slug}`
+              : `/bo-suu-tap?season=${c.slug}`,
+          thumbUrl: rawThumb
+            ? normalizeAdminMediaUrl(rawThumb) || rawThumb
+            : '',
+          seoTitle: c.seoTitle ?? '',
+          seoDescription: c.seoDescription ?? '',
+          ogImageUrl: c.ogImageUrl ?? c.imageUrl ?? '',
+          fallbackDesc: `Khám phá bộ sưu tập ${c.name} tại TryVibe.`,
+        };
+      });
   }, [collections, kind, products]);
 
-  const currentItem = useMemo(
-    () => items.find((it) => it.id === selectedId) ?? items[0] ?? null,
-    [items, selectedId],
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return items.filter((it) => {
+      const hasCustomSeo = Boolean(
+        it.seoTitle.trim() || it.seoDescription.trim() || it.ogImageUrl.trim(),
+      );
+      if (seoFilter === 'CONFIGURED' && !hasCustomSeo) return false;
+      if (seoFilter === 'DEFAULT' && hasCustomSeo) return false;
+      if (q) {
+        const hay =
+          `${it.name} ${it.urlPath} ${it.seoTitle} ${it.seoDescription}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, searchQuery, seoFilter]);
+
+  const seoPag = usePagination(filteredItems, {
+    defaultPageSize: 10,
+    pageSizeOptions: [10, 20, 50, 100],
+    resetDeps: [kind, searchQuery, seoFilter],
+  });
+
+  const editingItem = useMemo(
+    () =>
+      editingItemId
+        ? (items.find((it) => it.id === editingItemId) ?? null)
+        : null,
+    [items, editingItemId],
   );
 
-  useEffect(() => {
-    if (currentItem) {
-      setSelectedId(currentItem.id);
-      setSeoTitle(currentItem.seoTitle);
-      setSeoDescription(currentItem.seoDescription);
-      setOgImageUrl(currentItem.ogImageUrl);
-    }
-  }, [currentItem]);
+  const openSeoEditor = (item: (typeof items)[number]) => {
+    setEditingItemId(item.id);
+    setSeoTitle(item.seoTitle);
+    setSeoDescription(item.seoDescription);
+    setOgImageUrl(item.ogImageUrl);
+  };
 
   const handleSaveSeo = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!currentItem || !canWrite) return;
+    if (!editingItem || !canWrite) return;
     setSaving(true);
     const endpoint =
       kind === 'PRODUCT'
-        ? `/api/v1/admin/products/${encodeURIComponent(currentItem.id)}`
+        ? `/api/v1/admin/products/${encodeURIComponent(editingItem.id)}`
         : kind === 'OCCASION'
-          ? `/api/v1/admin/occasions/${encodeURIComponent(currentItem.id)}`
-          : `/api/v1/admin/seasons/${encodeURIComponent(currentItem.id)}`;
+          ? `/api/v1/admin/occasions/${encodeURIComponent(editingItem.id)}`
+          : `/api/v1/admin/seasons/${encodeURIComponent(editingItem.id)}`;
 
     const res = await adminFetch<unknown>(endpoint, {
       method: 'PATCH',
@@ -655,50 +186,62 @@ export function SeoMetadataEditorPanel({
     setSaving(false);
 
     if (res.ok) {
+      const savedName = editingItem.name;
+      setEditingItemId(null);
       onNotify({
         kind: 'success',
-        title: 'CẬP NHẬT SEO 2.0 METADATA',
-        message: `Đã lưu thẻ SEO / OpenGraph cho "${currentItem.name}".`,
+        title: 'ĐÃ LƯU THÔNG TIN TÌM KIẾM GOOGLE',
+        message: `Đã lưu tiêu đề, mô tả tìm kiếm và ảnh chia sẻ cho "${savedName}".`,
       });
       onSaved();
     } else {
       onNotify({
         kind: 'error',
-        title: 'LƯU SEO THẤT BẠI',
-        message: res.error?.message || 'Không thể cập nhật SEO metadata.',
+        title: 'LƯU THẤT BẠI',
+        message:
+          res.error?.message ||
+          'Không thể cập nhật tiêu đề và mô tả tìm kiếm Google.',
       });
     }
   };
 
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
-  const inputCls = darkMode
-    ? 'border-[#B08A4A]/35 bg-[#140E0A] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/35 bg-white text-[#1C1410]';
+  const cardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+  const goldTextCls = 'text-[var(--adm-text)]';
+  const inputCls =
+    'border-[var(--adm-border-strong)] bg-[var(--adm-surface)] text-[var(--adm-text)] placeholder:text-[var(--adm-text-muted)] focus:border-[var(--adm-text)]';
+  const tableHeadCls =
+    'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
 
   return (
-    <section data-testid="editorial-seo-panel" className={`rounded-3xl border p-6 ${cardCls}`}>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
+    <section
+      data-testid="editorial-seo-panel"
+      className={`overflow-hidden rounded-2xl border ${cardCls}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] px-5 py-3.5">
         <div>
-          <p className={`ledger-eyebrow ${goldTextCls}`}>
-            SEO 2.0 Metadata · OpenGraph &amp; Search Snippet Governance
-          </p>
-          <h3 className="font-editorial mt-0.5 text-2xl">
-            Quản trị Thẻ SEO (seo_title, seo_description, og_image_url)
+          <h3 className="text-lg font-semibold tracking-tight">
+            Quản lý Tiêu đề &amp; Mô tả Tìm kiếm Google
           </h3>
+          <p className={`mt-0.5 text-xs ${mutedCls}`}>
+            Tối ưu tiêu đề tìm kiếm, đoạn mô tả tóm tắt và ảnh đại diện khi chia sẻ liên kết qua Facebook, Zalo hoặc TikTok.
+          </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {(
             [
-              ['PRODUCT', `Sản phẩm SPU (${products.length})`],
-              ['OCCASION', 'Dịp mặc'],
-              ['SEASON', '6 Mùa Lookbook'],
+              ['PRODUCT', `Sản phẩm (${products.length})`],
+              [
+                'OCCASION',
+                `Dịp mặc (${collections.filter((c) => c.collectionType === LookbookCollectionType.OCCASION).length})`,
+              ],
+              [
+                'SEASON',
+                `Mùa Lookbook (${collections.filter((c) => c.collectionType === LookbookCollectionType.SEASONAL).length})`,
+              ],
             ] as const
           ).map(([k, lbl]) => (
             <button
@@ -706,14 +249,12 @@ export function SeoMetadataEditorPanel({
               type="button"
               onClick={() => {
                 setKind(k);
-                setSelectedId('');
+                setEditingItemId(null);
               }}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                 kind === k
-                  ? darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                  : 'border border-[#B08A4A]/35'
+                  ? 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
+                  : 'border border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
               }`}
             >
               {lbl}
@@ -722,138 +263,326 @@ export function SeoMetadataEditorPanel({
         </div>
       </div>
 
-      {!currentItem ? (
+      {/* Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--adm-border)] px-5 py-3">
+        <input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Tìm theo tên mục, đường dẫn hoặc tiêu đề..."
+          aria-label="Tìm mục cần chỉnh sửa SEO"
+          className={`min-w-[220px] flex-1 rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+        />
+        <select
+          aria-label="Lọc trạng thái cấu hình tìm kiếm"
+          value={seoFilter}
+          onChange={(e) =>
+            setSeoFilter(e.target.value as 'ALL' | 'CONFIGURED' | 'DEFAULT')
+          }
+          className={`rounded-full border px-3.5 py-1.5 text-xs outline-none ${inputCls}`}
+        >
+          <option value="ALL">Tất cả mục ({items.length})</option>
+          <option value="CONFIGURED">Đã tùy chỉnh tiêu đề riêng</option>
+          <option value="DEFAULT">Đang dùng mẫu mặc định</option>
+        </select>
+      </div>
+
+      {filteredItems.length === 0 ? (
         <p className={`py-8 text-center text-xs ${mutedCls}`}>
-          Chưa có dữ liệu đối tượng để cấu hình SEO.
+          Không có mục nào khớp điều kiện lọc hiện tại.
         </p>
       ) : (
-        <div className="mt-5 grid gap-6 lg:grid-cols-2">
-          <form onSubmit={handleSaveSeo} className="space-y-4">
-            <label className="block text-xs">
-              <span className={mutedCls}>Chọn đối tượng chỉnh sửa SEO</span>
-              <select
-                value={currentItem.id}
-                onChange={(e) => setSelectedId(e.target.value)}
-                className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
+        <>
+          <div className="overflow-x-auto w-full">
+            <table className="w-full text-left text-xs">
+              <thead
+                className={`text-[10px] uppercase tracking-[0.12em] ${tableHeadCls}`}
               >
-                {items.map((it) => (
-                  <option key={it.id} value={it.id}>
-                    {it.name} ({it.urlPath})
-                  </option>
-                ))}
-              </select>
-            </label>
+                <tr>
+                  <th className="whitespace-nowrap px-5 py-3">Tên mục</th>
+                  <th className="whitespace-nowrap px-4 py-3">
+                    Tiêu đề tìm kiếm Google
+                  </th>
+                  <th className="whitespace-nowrap px-4 py-3">Mô tả tóm tắt</th>
+                  <th className="whitespace-nowrap px-4 py-3">
+                    Ảnh chia sẻ mạng xã hội
+                  </th>
+                  <th className="whitespace-nowrap px-5 py-3 text-right">
+                    Thao tác
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--adm-border)]">
+                {seoPag.paginatedItems.map((item) => {
+                  const effectiveTitle =
+                    item.seoTitle.trim() || `${item.name} | TryVibe`;
+                  const effectiveDesc =
+                    item.seoDescription.trim() || item.fallbackDesc || '—';
+                  const socialImg = item.ogImageUrl.trim()
+                    ? normalizeAdminMediaUrl(item.ogImageUrl.trim()) ||
+                      item.ogImageUrl.trim()
+                    : item.thumbUrl;
+                  const hasCustomSeo = Boolean(
+                    item.seoTitle.trim() || item.seoDescription.trim(),
+                  );
 
-            <label className="block text-xs">
-              <div className="flex items-center justify-between">
-                <span className={mutedCls}>Tiêu đề SEO (seo_title)</span>
-                <span
-                  className={`font-mono text-[10px] ${
-                    seoTitle.length > 65 ? 'text-amber-500' : mutedCls
-                  }`}
-                >
-                  {seoTitle.length}/60 ký tự khuyến nghị
+                  return (
+                    <tr
+                      key={item.id}
+                      className="hover:bg-[var(--adm-surface-subtle)]"
+                    >
+                      <td className="px-5 py-3">
+                        <div className="flex items-center gap-3">
+                          {item.thumbUrl ? (
+                            <img
+                              src={item.thumbUrl}
+                              alt={item.name}
+                              className="h-12 w-9 shrink-0 rounded-lg border border-[var(--adm-border)] object-cover"
+                            />
+                          ) : (
+                            <span className="flex h-12 w-9 shrink-0 items-center justify-center rounded-lg border border-dashed border-[var(--adm-border-strong)] px-1 text-center text-[8.5px] leading-tight text-[var(--adm-text-muted)]">
+                              Chưa ảnh
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <p
+                              title={item.name}
+                              className="max-w-[220px] truncate font-semibold"
+                            >
+                              {item.name}
+                            </p>
+                            <p
+                              title={item.urlPath}
+                              className={`max-w-[220px] truncate font-mono text-[10.5px] ${mutedCls}`}
+                            >
+                              {item.urlPath}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="px-4 py-3">
+                        <p
+                          title={effectiveTitle}
+                          className="max-w-[230px] truncate font-medium"
+                        >
+                          {effectiveTitle}
+                        </p>
+                        <span
+                          className={`mt-0.5 inline-block whitespace-nowrap rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${
+                            hasCustomSeo
+                              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
+                          }`}
+                        >
+                          {hasCustomSeo ? 'Đã tùy chỉnh' : 'Tự động từ tên mục'}
+                        </span>
+                      </td>
+
+                      <td className="px-4 py-3">
+                        <p
+                          title={effectiveDesc}
+                          className={`max-w-[260px] truncate text-[11.5px] ${mutedCls}`}
+                        >
+                          {effectiveDesc}
+                        </p>
+                      </td>
+
+                      <td className="whitespace-nowrap px-4 py-3">
+                        {socialImg ? (
+                          <div className="inline-flex items-center gap-2">
+                            <img
+                              src={socialImg}
+                              alt={`Ảnh chia sẻ ${item.name}`}
+                              className="h-9 w-14 shrink-0 rounded-md border border-[var(--adm-border)] object-cover"
+                            />
+                            <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              {item.ogImageUrl.trim()
+                                ? 'Ảnh riêng'
+                                : 'Ảnh sản phẩm'}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className={`text-[11px] ${mutedCls}`}>
+                            Ảnh mặc định cửa hàng
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="whitespace-nowrap px-5 py-3 text-right">
+                        <button
+                          type="button"
+                          data-testid={`seo-edit-btn-${item.id}`}
+                          onClick={() => openSeoEditor(item)}
+                          className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] bg-[var(--adm-surface)] px-3.5 py-1.5 text-xs font-semibold hover:border-[var(--adm-text)]"
+                        >
+                          Chỉnh sửa SEO
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <PaginationBar
+            page={seoPag.page}
+            pageSize={seoPag.pageSize}
+            totalItems={seoPag.totalItems}
+            onPageChange={seoPag.setPage}
+            onPageSizeChange={seoPag.setPageSize}
+            pageSizeOptions={seoPag.pageSizeOptions}
+            itemLabel="mục hiển thị"
+          />
+        </>
+      )}
+
+      {/* Slide-Over Drawer: Edit SEO Metadata + Live Google & Social Preview */}
+      <AdminModalShell
+        open={Boolean(editingItem)}
+        darkMode={darkMode}
+        layout="drawer"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        ariaLabel="Chỉnh sửa Tiêu đề và Mô tả Tìm kiếm Google"
+        title={
+          editingItem
+            ? `Chỉnh sửa SEO: ${editingItem.name}`
+            : 'Chỉnh sửa Tiêu đề & Mô tả Google'
+        }
+        headerExtra={
+          editingItem ? (
+            <p className={`mt-0.5 font-mono text-[11px] ${mutedCls}`}>
+              Đường dẫn trang bán hàng: {editingItem.urlPath}
+            </p>
+          ) : null
+        }
+        onClose={() => setEditingItemId(null)}
+        onSubmit={handleSaveSeo}
+        cancelLabel="Đóng"
+        submitLabel={canWrite ? 'Lưu thông tin tìm kiếm' : undefined}
+        submittingLabel="Đang lưu..."
+        submitting={saving}
+        submitTestId="seo-save-btn"
+      >
+        {editingItem ? (
+          <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
+            <div className="space-y-3.5">
+              <label className="block">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">
+                    Tiêu đề hiển thị trên Google
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      seoTitle.length > 65 ? 'text-amber-600' : mutedCls
+                    }`}
+                  >
+                    {seoTitle.length}/60 ký tự khuyến nghị
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  maxLength={200}
+                  disabled={!canWrite}
+                  value={seoTitle}
+                  onChange={(e) => setSeoTitle(e.target.value)}
+                  placeholder={`${editingItem.name} | TryVibe`}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">
+                    Mô tả tóm tắt trên Google
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      seoDescription.length > 165 ? 'text-amber-600' : mutedCls
+                    }`}
+                  >
+                    {seoDescription.length}/160 ký tự khuyến nghị
+                  </span>
+                </div>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  disabled={!canWrite}
+                  value={seoDescription}
+                  onChange={(e) => setSeoDescription(e.target.value)}
+                  placeholder={editingItem.fallbackDesc}
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
+                />
+              </label>
+
+              <label className="block">
+                <span className="font-semibold">
+                  Ảnh đại diện khi chia sẻ liên kết (tỷ lệ 1200×630)
                 </span>
-              </div>
-              <input
-                type="text"
-                maxLength={200}
-                disabled={!canWrite}
-                value={seoTitle}
-                onChange={(e) => setSeoTitle(e.target.value)}
-                placeholder={`${currentItem.name} | TryVibe Fashion Atelier`}
-                className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-              />
-            </label>
-
-            <label className="block text-xs">
-              <div className="flex items-center justify-between">
-                <span className={mutedCls}>Mô tả SEO (seo_description)</span>
-                <span
-                  className={`font-mono text-[10px] ${
-                    seoDescription.length > 165 ? 'text-amber-500' : mutedCls
-                  }`}
-                >
-                  {seoDescription.length}/160 ký tự khuyến nghị
-                </span>
-              </div>
-              <textarea
-                rows={3}
-                maxLength={500}
-                disabled={!canWrite}
-                value={seoDescription}
-                onChange={(e) => setSeoDescription(e.target.value)}
-                placeholder={currentItem.fallbackDesc}
-                className={`mt-1 w-full rounded-xl border px-3 py-2 text-xs ${inputCls}`}
-              />
-            </label>
-
-            <label className="block text-xs">
-              <span className={mutedCls}>Ảnh chia sẻ Mạng xã hội (og_image_url · 1200x630)</span>
-              <input
-                type="text"
-                disabled={!canWrite}
-                value={ogImageUrl}
-                onChange={(e) => setOgImageUrl(e.target.value)}
-                placeholder="https://..."
-                className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs ${inputCls}`}
-              />
-            </label>
-
-            {canWrite ? (
-              <button
-                type="submit"
-                disabled={saving}
-                data-testid="seo-save-btn"
-                className={`rounded-full px-6 py-2 text-xs font-semibold uppercase tracking-[0.14em] disabled:opacity-50 ${
-                  darkMode
-                    ? 'bg-[#EBCF8F] text-[#1C1410]'
-                    : 'bg-[#1C1410] text-[#EBCF8F]'
-                }`}
-              >
-                {saving ? 'Đang lưu SEO...' : 'Lưu SEO Metadata'}
-              </button>
-            ) : null}
-          </form>
-
-          {/* Live Google SERP & OG Preview */}
-          <div className="space-y-4">
-            <div className={`rounded-2xl border p-4 ${subCardCls}`}>
-              <p className={`font-mono text-[10px] uppercase ${goldTextCls}`}>
-                Xem trước Kết quả Tìm kiếm (Google SERP)
-              </p>
-              <p className={`mt-2 font-mono text-[11px] ${mutedCls}`}>
-                https://tryvibe.atelier{currentItem.urlPath}
-              </p>
-              <p className="mt-1 text-base font-semibold text-sky-600 dark:text-sky-300">
-                {seoTitle.trim() || `${currentItem.name} | TryVibe Fashion Atelier`}
-              </p>
-              <p className={`mt-1 line-clamp-2 text-xs leading-relaxed ${mutedCls}`}>
-                {seoDescription.trim() || currentItem.fallbackDesc}
-              </p>
+                <input
+                  type="text"
+                  disabled={!canWrite}
+                  value={ogImageUrl}
+                  onChange={(e) => setOgImageUrl(e.target.value)}
+                  placeholder="/products/... hoặc https://..."
+                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none ${inputCls}`}
+                />
+              </label>
             </div>
 
-            <div className={`overflow-hidden rounded-2xl border ${subCardCls}`}>
-              <p className={`border-b border-[#B08A4A]/20 px-4 py-2 font-mono text-[10px] uppercase ${goldTextCls}`}>
-                Xem trước Thẻ OpenGraph (Facebook / Zalo / TikTok)
-              </p>
-              <div className="aspect-[1200/630] w-full bg-[#1C1410]/10">
-                {ogImageUrl.trim() ? (
-                  <img
-                    src={ogImageUrl.trim()}
-                    alt="OG Preview"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className={`flex h-full items-center justify-center text-xs ${mutedCls}`}>
-                    Chưa có og_image_url (sẽ tự dùng OpenGraph động của Storefront)
-                  </div>
-                )}
+            {/* Live Google Search & Social Card Preview */}
+            <div className="space-y-4 border-t border-[var(--adm-border)] pt-4">
+              <div className={`rounded-2xl border p-4 ${subCardCls}`}>
+                <p className={`text-[11px] font-semibold ${goldTextCls}`}>
+                  Xem trước kết quả tìm kiếm trên Google
+                </p>
+                <p className={`mt-2 font-mono text-[11px] ${mutedCls}`}>
+                  {buildStorefrontLiveUrl(editingItem.urlPath)}
+                </p>
+                <p className="mt-1 text-base font-semibold text-sky-600 dark:text-sky-300">
+                  {seoTitle.trim() || `${editingItem.name} | TryVibe`}
+                </p>
+                <p
+                  className={`mt-1 line-clamp-2 text-xs leading-relaxed ${mutedCls}`}
+                >
+                  {seoDescription.trim() || editingItem.fallbackDesc}
+                </p>
+              </div>
+
+              <div className={`overflow-hidden rounded-2xl border ${subCardCls}`}>
+                <p
+                  className={`border-b border-[var(--adm-border)] px-4 py-2 text-[11px] font-semibold ${goldTextCls}`}
+                >
+                  Xem trước thẻ chia sẻ (Facebook / Zalo / TikTok)
+                </p>
+                <div className="aspect-[1200/630] w-full bg-[var(--adm-surface-subtle)]">
+                  {ogImageUrl.trim() || editingItem.thumbUrl ? (
+                    <img
+                      src={
+                        normalizeAdminMediaUrl(
+                          ogImageUrl.trim() || editingItem.thumbUrl,
+                        ) ||
+                        ogImageUrl.trim() ||
+                        editingItem.thumbUrl
+                      }
+                      alt={`Ảnh chia sẻ ${editingItem.name}`}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div
+                      className={`flex h-full items-center justify-center text-xs ${mutedCls}`}
+                    >
+                      Chưa chọn ảnh riêng — sẽ tự động dùng ảnh bìa của trang bán hàng
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        ) : null}
+      </AdminModalShell>
     </section>
   );
 }
@@ -878,7 +607,8 @@ interface FeedCheckState {
 const INITIAL_FEED_STATE: FeedCheckState = {
   status: 'IDLE',
   itemCount: null,
-  summary: 'Chưa kiểm tra — nhấn "Kiểm tra Feed" để xác thực trực tiếp từ BFF.',
+  summary:
+    'Chưa kiểm tra — nhấn "Kiểm tra nguồn cấp" để đối chiếu dữ liệu sản phẩm mới nhất.',
   previewSnippet: '',
   checkedAt: null,
 };
@@ -893,27 +623,30 @@ export function SocialProductFeedsHealthPanel({
       [
         {
           key: 'google',
-          name: 'Google Shopping XML (RSS 2.0)',
+          name: 'Nguồn cấp Google Shopping',
           format: 'XML',
           path: '/bff/v1/storefront/feeds/google-shopping.xml',
           url: `${bffBase}/bff/v1/storefront/feeds/google-shopping.xml`,
-          spec: 'xmlns:g · g:id, g:title, g:price, g:sale_price, g:availability',
+          descVi:
+            'Tự động đồng bộ tên sản phẩm, giá bán thực tế, giá khuyến mãi và tình trạng tồn kho lên Google Merchant Center.',
         },
         {
           key: 'meta',
-          name: 'Meta Commerce Catalog (Facebook / IG)',
+          name: 'Nguồn cấp Danh mục Facebook & Instagram',
           format: 'CSV',
           path: '/bff/v1/storefront/feeds/meta-catalog.csv',
           url: `${bffBase}/bff/v1/storefront/feeds/meta-catalog.csv`,
-          spec: 'UTF-8 CSV · id,title,description,availability,condition,price,link,image_link,brand',
+          descVi:
+            'Bảng danh mục sản phẩm chuẩn tiếng Việt dành cho quảng cáo động trên Facebook và Instagram.',
         },
         {
           key: 'tiktok',
-          name: 'TikTok Shop / Catalog Feed',
-          format: 'JSON',
+          name: 'Nguồn cấp Danh mục TikTok Shop',
+          format: 'Dữ liệu trực tuyến',
           path: '/bff/v1/storefront/feeds/tiktok-catalog.json',
           url: `${bffBase}/bff/v1/storefront/feeds/tiktok-catalog.json`,
-          spec: 'JSON · { generatedAt, totalActiveProducts, currency: VND, items }',
+          descVi:
+            'Đồng bộ danh sách sản phẩm đang mở bán, đơn vị tiền tệ VND và số lượng tồn kho cho kênh TikTok.',
         },
       ] as const,
     [bffBase],
@@ -924,115 +657,132 @@ export function SocialProductFeedsHealthPanel({
     meta: INITIAL_FEED_STATE,
     tiktok: INITIAL_FEED_STATE,
   });
+  const [samplePreviewKey, setSamplePreviewKey] = useState<string | null>(null);
 
-  const validateFeed = useCallback(async (key: 'google' | 'meta' | 'tiktok', path: string) => {
-    setChecks((prev) => ({
-      ...prev,
-      [key]: { ...INITIAL_FEED_STATE, status: 'CHECKING', summary: 'Đang tải & kiểm định...' },
-    }));
-
-    const res = await adminFetchText(path, { timeoutMs: 12000 });
-    const nowLabel = new Intl.DateTimeFormat('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    }).format(new Date());
-
-    if (!res.ok || !res.data) {
+  const validateFeed = useCallback(
+    async (key: 'google' | 'meta' | 'tiktok', path: string) => {
       setChecks((prev) => ({
         ...prev,
         [key]: {
-          status: 'ERROR',
-          itemCount: null,
-          summary: res.error?.message || `Lỗi kết nối HTTP ${res.status}`,
-          previewSnippet: '',
-          checkedAt: nowLabel,
+          ...INITIAL_FEED_STATE,
+          status: 'CHECKING',
+          summary: 'Đang tải và đối chiếu dữ liệu sản phẩm...',
         },
       }));
-      return;
-    }
 
-    const raw = res.data;
-    try {
-      if (key === 'google') {
-        const hasRss = raw.includes('<rss') && raw.includes('base.google.com/ns/1.0');
-        const matches = raw.match(/<item[\s>]/g);
-        const count = matches ? matches.length : 0;
+      const res = await adminFetchText(path, { timeoutMs: 12000 });
+      const nowLabel = new Intl.DateTimeFormat('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }).format(new Date());
+
+      if (!res.ok || !res.data) {
         setChecks((prev) => ({
           ...prev,
-          google: {
-            status: hasRss ? 'HEALTHY' : 'ERROR',
-            itemCount: count,
-            summary: hasRss
-              ? `Hợp lệ RSS 2.0 Google Merchant · ${count} sản phẩm ACTIVE.`
-              : 'Thiếu thẻ <rss> hoặc namespace xmlns:g.',
-            previewSnippet: raw.slice(0, 800),
+          [key]: {
+            status: 'ERROR',
+            itemCount: null,
+            summary:
+              res.error?.message ||
+              `Chưa thể kết nối nguồn cấp (mã phản hồi ${res.status}).`,
+            previewSnippet: '',
             checkedAt: nowLabel,
           },
         }));
-      } else if (key === 'meta') {
-        const lines = raw
-          .replace(/^\uFEFF/, '')
-          .split(/\r?\n/)
-          .filter((l) => l.trim().length > 0);
-        const header = (lines[0] ?? '').toLowerCase();
-        const headerValid = header.includes('id') && header.includes('title') && header.includes('price');
-        const rowCount = Math.max(0, lines.length - 1);
+        return;
+      }
+
+      const raw = res.data;
+      try {
+        if (key === 'google') {
+          const hasRss =
+            raw.includes('<rss') && raw.includes('base.google.com/ns/1.0');
+          const matches = raw.match(/<item[\s>]/g);
+          const count = matches ? matches.length : 0;
+          setChecks((prev) => ({
+            ...prev,
+            google: {
+              status: hasRss ? 'HEALTHY' : 'ERROR',
+              itemCount: count,
+              summary: hasRss
+                ? `Hoạt động tốt · Đang đồng bộ ${count} sản phẩm mở bán.`
+                : 'Dữ liệu nguồn cấp Google Shopping chưa đúng định dạng chuẩn.',
+              previewSnippet: raw.slice(0, 800),
+              checkedAt: nowLabel,
+            },
+          }));
+        } else if (key === 'meta') {
+          const lines = raw
+            .replace(/^\uFEFF/, '')
+            .split(/\r?\n/)
+            .filter((l) => l.trim().length > 0);
+          const header = (lines[0] ?? '').toLowerCase();
+          const headerValid =
+            header.includes('id') &&
+            header.includes('title') &&
+            header.includes('price');
+          const rowCount = Math.max(0, lines.length - 1);
+          setChecks((prev) => ({
+            ...prev,
+            meta: {
+              status: headerValid ? 'HEALTHY' : 'ERROR',
+              itemCount: rowCount,
+              summary: headerValid
+                ? `Hoạt động tốt · Đang đồng bộ ${rowCount} dòng sản phẩm mở bán.`
+                : 'Thiếu cột tiêu chuẩn danh mục quảng cáo Facebook / Instagram.',
+              previewSnippet: lines.slice(0, 8).join('\n'),
+              checkedAt: nowLabel,
+            },
+          }));
+        } else {
+          const parsed = JSON.parse(raw) as {
+            totalActiveProducts?: number;
+            currency?: string;
+            items?: unknown[];
+          };
+          const itemsArr = Array.isArray(parsed.items) ? parsed.items : [];
+          const count =
+            typeof parsed.totalActiveProducts === 'number'
+              ? parsed.totalActiveProducts
+              : itemsArr.length;
+          setChecks((prev) => ({
+            ...prev,
+            tiktok: {
+              status: 'HEALTHY',
+              itemCount: count,
+              summary: `Hoạt động tốt (${parsed.currency || 'VND'}) · Đang đồng bộ ${count} sản phẩm mở bán.`,
+              previewSnippet: JSON.stringify(
+                {
+                  totalActiveProducts: count,
+                  currency: parsed.currency || 'VND',
+                  sampleItems: itemsArr.slice(0, 2),
+                },
+                null,
+                2,
+              ),
+              checkedAt: nowLabel,
+            },
+          }));
+        }
+      } catch (err) {
         setChecks((prev) => ({
           ...prev,
-          meta: {
-            status: headerValid ? 'HEALTHY' : 'ERROR',
-            itemCount: rowCount,
-            summary: headerValid
-              ? `Hợp lệ Meta CSV · ${rowCount} dòng sản phẩm ACTIVE.`
-              : 'Thiếu cột tiêu chuẩn Meta Catalog CSV.',
-            previewSnippet: lines.slice(0, 8).join('\n'),
-            checkedAt: nowLabel,
-          },
-        }));
-      } else {
-        const parsed = JSON.parse(raw) as {
-          totalActiveProducts?: number;
-          currency?: string;
-          items?: unknown[];
-        };
-        const itemsArr = Array.isArray(parsed.items) ? parsed.items : [];
-        const count =
-          typeof parsed.totalActiveProducts === 'number'
-            ? parsed.totalActiveProducts
-            : itemsArr.length;
-        setChecks((prev) => ({
-          ...prev,
-          tiktok: {
-            status: 'HEALTHY',
-            itemCount: count,
-            summary: `Hợp lệ TikTok JSON (${parsed.currency || 'VND'}) · ${count} sản phẩm ACTIVE.`,
-            previewSnippet: JSON.stringify(
-              {
-                totalActiveProducts: count,
-                currency: parsed.currency || 'VND',
-                sampleItems: itemsArr.slice(0, 2),
-              },
-              null,
-              2,
-            ),
+          [key]: {
+            status: 'ERROR',
+            itemCount: null,
+            summary:
+              err instanceof Error
+                ? `Không đọc được dữ liệu nguồn cấp: ${err.message}`
+                : 'Dữ liệu nguồn cấp không hợp lệ.',
+            previewSnippet: raw.slice(0, 400),
             checkedAt: nowLabel,
           },
         }));
       }
-    } catch (err) {
-      setChecks((prev) => ({
-        ...prev,
-        [key]: {
-          status: 'ERROR',
-          itemCount: null,
-          summary: err instanceof Error ? `Lỗi phân tích dữ liệu: ${err.message}` : 'Dữ liệu không hợp lệ',
-          previewSnippet: raw.slice(0, 400),
-          checkedAt: nowLabel,
-        },
-      }));
-    }
-  }, []);
+    },
+    [],
+  );
 
   const handleValidateAll = () => {
     feedConfigs.forEach((f) => {
@@ -1045,83 +795,86 @@ export function SocialProductFeedsHealthPanel({
       await navigator.clipboard.writeText(url);
       onNotify({
         kind: 'success',
-        title: `ĐÃ SAO CHÉP URL ${label}`,
-        message: url,
+        title: 'ĐÃ SAO CHÉP ĐƯỜNG DẪN NGUỒN CẤP',
+        message: `Đã sao chép đường dẫn ${label} vào bộ nhớ tạm.`,
       });
     } catch {
       onNotify({ kind: 'info', title: label, message: url });
     }
   };
 
-  const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
-  const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
+  const cardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
+  const subCardCls =
+    'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+  const mutedCls = 'text-[var(--adm-text-muted)]';
+
+  const activeSampleFeed = samplePreviewKey
+    ? (feedConfigs.find((f) => f.key === samplePreviewKey) ?? null)
+    : null;
+  const activeSampleState = samplePreviewKey
+    ? (checks[samplePreviewKey] ?? null)
+    : null;
 
   return (
-    <section data-testid="editorial-feeds-panel" className={`rounded-3xl border p-6 ${cardCls}`}>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
+    <section
+      data-testid="editorial-feeds-panel"
+      className={`rounded-2xl border p-5 ${cardCls}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--adm-border)] pb-4">
         <div>
-          <p className={`ledger-eyebrow ${goldTextCls}`}>
-            Social Commerce Product Feeds · Live Flash Sale &amp; Stock Merged
-          </p>
-          <h3 className="font-editorial mt-0.5 text-2xl">
-            Nguồn cấp Sản phẩm Google Shopping, Meta &amp; TikTok Catalog
+          <h3 className="text-lg font-semibold tracking-tight">
+            Đồng bộ Nguồn cấp Sản phẩm Quảng cáo
           </h3>
+          <p className={`mt-0.5 text-xs ${mutedCls}`}>
+            Cung cấp đường dẫn danh mục sản phẩm tự động cập nhật giá ưu đãi và tồn kho cho Google Shopping, Facebook / Instagram và TikTok.
+          </p>
         </div>
         <button
           type="button"
           data-testid="feeds-validate-all-btn"
           onClick={handleValidateAll}
-          className={`rounded-full px-5 py-2 text-xs font-semibold uppercase tracking-[0.12em] ${
-            darkMode
-              ? 'bg-[#EBCF8F] text-[#1C1410]'
-              : 'bg-[#1C1410] text-[#EBCF8F]'
-          }`}
+          className="rounded-full bg-[var(--adm-text)] px-5 py-2 text-xs font-semibold text-[var(--adm-surface)]"
         >
-          Kiểm tra Sức khỏe cả 3 Feed
+          Kiểm tra cả 3 nguồn cấp
         </button>
       </div>
 
-      <div className="mt-5 space-y-4">
+      <div className="mt-5 space-y-3.5">
         {feedConfigs.map((feed) => {
           const st = checks[feed.key] ?? INITIAL_FEED_STATE;
           return (
-            <article key={feed.key} className={`rounded-2xl border p-4 ${subCardCls}`}>
+            <article
+              key={feed.key}
+              className={`rounded-2xl border p-4 ${subCardCls}`}
+            >
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-md bg-[#1C1410] px-2 py-0.5 font-mono text-[10px] font-bold text-[#EBCF8F]">
+                    <span className="rounded-md bg-[var(--adm-text)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--adm-surface)]">
                       {feed.format}
                     </span>
                     <h4 className="font-semibold">{feed.name}</h4>
                     <span
-                      className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
                         st.status === 'HEALTHY'
-                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-500'
+                          ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                           : st.status === 'ERROR'
-                            ? 'border-rose-500/45 bg-rose-500/15 text-rose-500'
-                            : 'border-[#B08A4A]/40 text-[#B08A4A]'
+                            ? 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            : 'border-[var(--adm-border-strong)] text-[var(--adm-text-muted)]'
                       }`}
                     >
                       {st.status === 'HEALTHY'
-                        ? `✓ HEALTHY (${st.itemCount ?? 0} SP)`
+                        ? `Hoạt động tốt (${st.itemCount ?? 0} sản phẩm)`
                         : st.status === 'CHECKING'
-                          ? 'ĐANG KIỂM TRA...'
+                          ? 'Đang kiểm tra...'
                           : st.status === 'ERROR'
-                            ? '✕ LỖI FEED'
-                            : 'SẴN SÀNG'}
+                            ? 'Cần kiểm tra lại'
+                            : 'Sẵn sàng'}
                     </span>
                   </div>
-                  <p className={`mt-1 font-mono text-[10.5px] ${mutedCls}`}>{feed.spec}</p>
-                  <p className="mt-1.5 break-all font-mono text-[11px] text-[#8A672C] dark:text-[#EBCF8F]">
-                    {feed.url}
-                  </p>
-                  <p className={`mt-1 text-xs ${mutedCls}`}>
+                  <p className={`mt-1 text-xs ${mutedCls}`}>{feed.descVi}</p>
+                  <p className={`mt-1.5 text-xs font-medium`}>
                     {st.summary}
                     {st.checkedAt ? ` · Kiểm tra lúc ${st.checkedAt}` : ''}
                   </p>
@@ -1130,49 +883,64 @@ export function SocialProductFeedsHealthPanel({
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void handleCopyUrl(feed.url, feed.format)}
-                    className="rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[11px]"
+                    onClick={() => void handleCopyUrl(feed.url, feed.name)}
+                    className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-3 py-1.5 text-[11px] font-medium hover:border-[var(--adm-text)]"
                   >
-                    Sao chép URL
+                    Sao chép đường dẫn nguồn cấp
                   </button>
-                  <a
-                    href={feed.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="rounded-full border border-[#B08A4A]/45 px-3 py-1 text-[11px]"
-                  >
-                    Mở Preview ↗
-                  </a>
+                  {st.previewSnippet ? (
+                    <button
+                      type="button"
+                      onClick={() => setSamplePreviewKey(feed.key)}
+                      className="whitespace-nowrap rounded-full border border-[var(--adm-border-strong)] px-3 py-1.5 text-[11px] font-medium hover:border-[var(--adm-text)]"
+                    >
+                      Xem dữ liệu mẫu
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => void validateFeed(feed.key, feed.path)}
-                    className={`rounded-full px-3.5 py-1 text-[11px] font-medium ${
-                      darkMode
-                        ? 'bg-[#EBCF8F] text-[#1C1410]'
-                        : 'bg-[#1C1410] text-[#EBCF8F]'
-                    }`}
+                    className="whitespace-nowrap rounded-full bg-[var(--adm-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--adm-surface)]"
                   >
-                    Kiểm tra Feed
+                    Kiểm tra nguồn cấp
                   </button>
                 </div>
               </div>
-
-              {st.previewSnippet ? (
-                <pre className="mt-3 max-h-44 overflow-auto rounded-xl bg-[#16100C] p-3 font-mono text-[10.5px] text-[#EBCF8F]">
-                  {st.previewSnippet}
-                </pre>
-              ) : null}
             </article>
           );
         })}
       </div>
+
+      {/* Slide-Over Drawer: Sample Feed Data Preview */}
+      <AdminModalShell
+        open={Boolean(activeSampleFeed && activeSampleState?.previewSnippet)}
+        darkMode={darkMode}
+        layout="drawer"
+        maxWidthClassName="max-w-2xl"
+        eyebrow=""
+        ariaLabel="Dữ liệu mẫu nguồn cấp sản phẩm"
+        title={
+          activeSampleFeed
+            ? `Dữ liệu mẫu: ${activeSampleFeed.name}`
+            : 'Dữ liệu mẫu nguồn cấp'
+        }
+        onClose={() => setSamplePreviewKey(null)}
+        cancelLabel="Đóng"
+      >
+        {activeSampleFeed && activeSampleState ? (
+          <div className="flex-1 space-y-3 overflow-y-auto px-6 py-5 text-xs">
+            <p className={mutedCls}>{activeSampleState.summary}</p>
+            <pre className="max-h-[65vh] overflow-auto rounded-xl bg-[#111214] p-4 font-mono text-[11px] text-[#F4F4F5]">
+              {activeSampleState.previewSnippet}
+            </pre>
+          </div>
+        ) : null}
+      </AdminModalShell>
     </section>
   );
 }
 
 export {
   EditorialArticlesPublisherPanel,
-  SocialPostKitStationPanel,
   type EditorialArticlesPublisherPanelProps,
-  type SocialPostKitStationPanelProps,
 } from './editorial/EditorialArticlesAndSocialPanels';

@@ -56,11 +56,11 @@
 
 | STT | Hạng mục nghiệm thu Mã A | Nội dung đối chiếu thực tế | Tài liệu bàn giao (nhánh `Le_Bao`) | Kết quả |
 | :--- | :--- | :--- | :--- | :--- |
-| A1 | Phiếu khảo sát người dùng | Biểu mẫu Google Forms thu thập thói quen mua sắm thời trang, nỗi lo chọn sai size và yêu cầu bảo mật ảnh thử đồ | [ggform](../../ggform) | Đạt |
+| A1 | Phiếu khảo sát người dùng | Biểu mẫu Google Forms thu thập thói quen mua sắm thời trang, nỗi lo chọn sai size và yêu cầu bảo mật ảnh thử đồ | [Google Forms Khảo sát](https://docs.google.com/forms/d/e/1FAIpQLSeKyBQ2fccS9u2IAB5LNuSt_mmJluwkCugLTn0Hi4vhYQqGnQ/viewform) | Đạt |
 | A2 | Hồ sơ khởi tạo dự án (bản v2) | Xác định bài toán kinh doanh, mục tiêu sản phẩm, các bên liên quan và định hướng tiết giảm chi phí AI | [BT01_KhoiTaoDuAn_TamXuan_v2.docx](../BT01_KhoiTaoDuAn_TamXuan_v2.docx) | Đạt |
-| A3 | Biểu mẫu khởi tạo BT01 Nhóm 3 | Biểu mẫu chuẩn học phần MAN104 ghi nhận danh sách thành viên, vai trò TV1/TV2/TV3 và lịch trình tổng thể | [templace_BT01_nhóm_3.doc](../BT/BT_Buoi1/templace_BT01_nhóm_3.doc) | Đạt |
-| A4 | Đường cơ sở phạm vi (Scope Baseline) | Xác lập ranh giới Trong phạm vi (bán hàng thời trang 2 cổng, kho đa điểm, gợi ý & thử đồ AI cục bộ) và Ngoài phạm vi | [BT02_ScopeBaseline_nhóm_3.doc](../BT/BT_Buoi1/BT02_ScopeBaseline_nhóm_3.doc) | Đạt |
-| A5 | Cấu trúc phân rã công việc (WBS) | Cây WBS chuẩn hóa các gói công việc Mã A, B, C, D, E gắn chủ trì và thời lượng thực thi | [WBS_nhóm_3.csv](../BT/BT_Buoi1/WBS_nhóm_3.csv) | Đạt |
+| A3 | Biểu mẫu khởi tạo BT01 Nhóm 3 | Biểu mẫu chuẩn học phần MAN104 ghi nhận danh sách thành viên, vai trò TV1/TV2/TV3 và lịch trình tổng thể | [templace_BT01_nhóm_3.doc](../BT_Trên_Lớp/BaiTap1/templace_BT01_nhóm_3.doc) | Đạt |
+| A4 | Đường cơ sở phạm vi (Scope Baseline) | Xác lập ranh giới Trong phạm vi (bán hàng thời trang 2 cổng, kho đa điểm, gợi ý & thử đồ AI cục bộ) và Ngoài phạm vi | [BT02_ScopeBaseline_nhóm_3.doc](../BT_Trên_Lớp/BaiTap2/BT02_ScopeBaseline_nhóm_3.doc) | Đạt |
+| A5 | Cấu trúc phân rã công việc (WBS) | Cây WBS chuẩn hóa các gói công việc Mã A, B, C, D, E gắn chủ trì và thời lượng thực thi | [WBS_nhóm_3.csv](../BT_Trên_Lớp/BaiTap2/WBS_nhóm_3.csv) | Đạt |
 
 ### 1.2. Kết luận chốt phạm vi từ Mã A
 
@@ -80,7 +80,7 @@
 | STT | Hạng mục nghiệm thu Mã B | Nội dung đối chiếu thực tế | Tài liệu bàn giao (nhánh `Le_Bao`) | Kết quả |
 | :--- | :--- | :--- | :--- | :--- |
 | B1 | Đặc tả nghiệp vụ hệ thống (SRS) | Luồng mua hàng Storefront, vận hành đơn hàng OMS/POS/Kho đa điểm Admin, RBAC và luồng thử đồ ảo AI | [DacTaNghiepVu_WebThoiTrang.docx](../../DacTaNghiepVu_WebThoiTrang.docx) | Đạt |
-| B2 | Quản lý chi phí, EVM & ROI/NPV | Bảng dự toán BAC `72,50 tr`, phí Cloud AI `0đ`, Bảng B5 EVM (`A+B+C = 27,40 tr`), `NPV +75,98 tr`, `ROI 146,67%` | [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT/BT_Buoi4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc) | Đạt |
+| B2 | Quản lý chi phí, EVM & ROI/NPV | Bảng dự toán BAC `72,50 tr`, phí Cloud AI `0đ`, Bảng B5 EVM (`A+B+C = 27,40 tr`), `NPV +75,98 tr`, `ROI 146,67%` | [BT04_QuanLyChiPhi_TryVibe_nhom_3.doc](../BT_Trên_Lớp/BaiTap4/BT04_QuanLyChiPhi_TryVibe_nhom_3.doc) | Đạt |
 | B3 | Kịch bản trình bày & bảo vệ 10 phút | Lộ trình thuyết trình trực tiếp hệ thống TryVibe, phân công vai diễn và minh chứng kỹ thuật Local AI 0đ | [KICH_BAN_BAO_VE_10_PHUT.md](../KICH_BAN_BAO_VE_10_PHUT.md) | Đạt |
 | B4 | Hồ sơ tổng kết bản lưu sử (v3.0) | Tài liệu tổng kết bản cũ v3.0 được giữ nguyên để bảo toàn lịch sử nhóm; bản thiết kế cập nhật v9.0 2 cổng xem tại `docs/ma-c/` | [TONG_KET_KIEN_TRUC_VA_NGHIEM_THU.md](../TONG_KET_KIEN_TRUC_VA_NGHIEM_THU.md) | Lưu sử |
 

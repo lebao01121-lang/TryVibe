@@ -278,19 +278,19 @@ export function BiProfitabilityExportPanel({
 
   // Theme tokens
   const cardCls = darkMode
-    ? 'border-[#B08A4A]/30 bg-[#1A130E] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/25 bg-[#FFFDF9] text-[#1C1410]';
+    ? 'border-white/10 bg-[#17181C] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface)] text-[var(--adm-text)]';
   const subCardCls = darkMode
-    ? 'border-[#B08A4A]/25 bg-[#231912] text-[#FBF7EF]'
-    : 'border-[#B08A4A]/20 bg-[#FBF7EF] text-[#1C1410]';
-  const mutedCls = darkMode ? 'text-[#B4A391]' : 'text-[#7A6A5B]';
-  const goldTextCls = darkMode ? 'text-[#EBCF8F]' : 'text-[#8A672C]';
+    ? 'border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text)]';
+    const mutedCls = darkMode ? 'text-[#A1A1AA]' : 'text-[var(--adm-text-muted)]';
+  const goldTextCls = darkMode ? 'text-[#F4F4F5]' : 'text-[var(--adm-text-muted)]';
   const tableHeadCls = darkMode
-    ? 'border-b border-[#B08A4A]/25 bg-[#241A13] text-[#EBCF8F]'
-    : 'border-b border-[#B08A4A]/20 bg-[#F4EBDA]/75 text-[#8A672C]';
-  const rowHoverCls = darkMode ? 'hover:bg-[#251B14]' : 'hover:bg-[#FBF7EF]/85';
+    ? 'border-b border-white/10 bg-[#202227] text-[#F4F4F5]'
+    : 'border-b border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]';
+  const rowHoverCls = darkMode ? 'hover:bg-[#272930]' : 'hover:bg-[var(--adm-surface-subtle)]';
   const paginationCls = darkMode
-    ? '!border-[#B08A4A]/25 !bg-[#231912] [&_p]:!text-[#B4A391] [&_p_span]:!text-[#FBF7EF]'
+    ? '!border-[var(--adm-border)] !bg-[#202227] [&_p]:!text-[#A1A1AA] [&_p_span]:!text-[#F4F4F5]'
     : '';
 
   const renderDimensionTable = (
@@ -320,7 +320,7 @@ export function BiProfitabilityExportPanel({
               )}
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#B08A4A]/15">
+          <tbody className="divide-y divide-[var(--adm-border)]">
             {rows.length === 0 ? (
               <tr>
                 <td
@@ -376,7 +376,7 @@ export function BiProfitabilityExportPanel({
                           {typeof row.grossProfitVnd === 'number' ? (
                             <span
                               className={
-                                darkMode ? 'text-emerald-300' : 'text-[#1E4B32]'
+                              darkMode ? 'text-emerald-300' : 'text-[#15803D]'
                               }
                             >
                               {formatVnd(row.grossProfitVnd)}
@@ -453,7 +453,7 @@ export function BiProfitabilityExportPanel({
         data-testid="bi-profitability-panel"
         className={`overflow-hidden rounded-3xl border ${cardCls}`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#B08A4A]/20 px-6 py-5">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--adm-border)] px-6 py-5">
           <div>
             <p className={`ledger-eyebrow ${goldTextCls}`}>
               Stage 9B · Multi-Dimensional GMROI &amp; Profitability Rankings
@@ -483,11 +483,11 @@ export function BiProfitabilityExportPanel({
                 className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                   activeTab === tKey
                     ? darkMode
-                      ? 'bg-[#EBCF8F] font-semibold text-[#1C1410]'
-                      : 'bg-[#1C1410] text-[#EBCF8F]'
+                      ? 'bg-white font-semibold text-[#111111]'
+                      : 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                     : darkMode
-                      ? 'border border-[#B08A4A]/30 bg-[#231912] text-[#DFD2C2]'
-                      : 'border border-[#B08A4A]/30 bg-[#FBF7EF] text-[#5C4B41]'
+                      ? 'border border-white/10 bg-[#202227] text-[#A1A1AA]'
+                      : 'border border-[var(--adm-border)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
                 }`}
               >
                 {tLabel}
@@ -518,7 +518,7 @@ export function BiProfitabilityExportPanel({
                     )}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#B08A4A]/15">
+                <tbody className="divide-y divide-[var(--adm-border)]">
                   {loadingExtra && !supplierData ? (
                     <tr>
                       <td
@@ -557,8 +557,8 @@ export function BiProfitabilityExportPanel({
                                 <span
                                   className={`whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${
                                     darkMode
-                                      ? 'border-[#EBCF8F]/40 bg-[#2C2017] text-[#EBCF8F]'
-                                      : 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#7A571F]'
+                                      ? 'border-white/20 bg-[#202227] text-[#F4F4F5]'
+                                      : 'border-[var(--adm-border-strong)] bg-[var(--adm-surface-subtle)] text-[var(--adm-text-muted)]'
                                   }`}
                                 >
                                   Hạng {sup.slaTier}
@@ -584,7 +584,7 @@ export function BiProfitabilityExportPanel({
                                 sup.onTimeInFullPct >= 90
                                   ? darkMode
                                     ? 'text-emerald-300'
-                                    : 'text-[#1E4B32]'
+                                  : 'text-[#15803D]'
                                   : 'text-amber-600'
                               }
                             >
@@ -627,7 +627,7 @@ export function BiProfitabilityExportPanel({
                                     className={
                                       darkMode
                                         ? 'text-emerald-300'
-                                        : 'text-[#1E4B32]'
+                                        : 'text-[#15803D]'
                                     }
                                   >
                                     {formatVnd(sup.grossProfitVnd)}
@@ -717,7 +717,7 @@ export function BiProfitabilityExportPanel({
             )}
 
             {roasData ? (
-              <div className="border-t border-[#B08A4A]/20 px-6 py-4">
+              <div className="border-t border-[var(--adm-border)] px-6 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className={`font-mono text-[10px] font-semibold uppercase tracking-[0.14em] ${goldTextCls}`}>
@@ -743,7 +743,7 @@ export function BiProfitabilityExportPanel({
                         POAS:{' '}
                         <strong
                           className={
-                            darkMode ? 'text-emerald-300' : 'text-[#1E4B32]'
+                          darkMode ? 'text-emerald-300' : 'text-[#15803D]'
                           }
                         >
                           {roasData.summary.poas.toFixed(2)}x
@@ -809,7 +809,7 @@ export function BiProfitabilityExportPanel({
                       pageSizeOptions={roasPag.pageSizeOptions}
                       itemLabel="nguồn UTM"
                       compact
-                      className={`mt-3 rounded-2xl border border-[#B08A4A]/20 ${paginationCls}`}
+                      className={`mt-3 rounded-2xl border border-[var(--adm-border)] ${paginationCls}`}
                     />
                   </>
                 ) : null}
@@ -841,8 +841,8 @@ export function BiProfitabilityExportPanel({
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[10.5px] font-semibold ${
                 darkMode
-                  ? 'border-[#EBCF8F]/40 bg-[#261C14] text-[#EBCF8F]'
-                  : 'border-[#B08A4A]/55 bg-[#FFF8EB] text-[#7A5316]'
+ ? 'border-white/20 bg-[#202227] text-[#F4F4F5]'
+ : 'border-[var(--adm-border-strong)] bg-[#B45309]/10 text-[var(--adm-text-muted)]'
               }`}
             >
               <ShieldLockIcon size={13} />
@@ -869,13 +869,13 @@ export function BiProfitabilityExportPanel({
                   {card.description}
                 </p>
                 {effectiveCostRedacted && card.costSensitiveNote ? (
-                  <p className="mt-1.5 font-mono text-[10px] text-[#B08A4A]">
+                  <p className="mt-1.5 font-mono text-[10px] text-[var(--adm-text-muted)]">
                     🔒 {card.costSensitiveNote}
                   </p>
                 ) : null}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 border-t border-[#B08A4A]/15 pt-3">
+              <div className="flex flex-wrap items-center gap-2 border-t border-[var(--adm-border)] pt-3">
                 {(
                   [
                     [BiExportFormat.CSV, 'CSV (UTF-8 BOM)', true],
@@ -896,11 +896,11 @@ export function BiProfitabilityExportPanel({
                       className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-opacity disabled:opacity-50 ${
                         primary
                           ? darkMode
-                            ? 'bg-[#EBCF8F] text-[#1C1410]'
-                            : 'bg-[#1C1410] text-[#EBCF8F]'
+                            ? 'bg-white text-[#111111]'
+                            : 'bg-[var(--adm-text)] text-[var(--adm-surface)]'
                           : darkMode
-                            ? 'border border-[#EBCF8F]/40 bg-[#1A130E] text-[#EBCF8F] hover:bg-[#2C2017]'
-                            : 'border border-[#B08A4A]/50 bg-white text-[#1C1410] hover:bg-[#F4EBDA]'
+                            ? 'border border-white/20 bg-[#17181C] text-[#F4F4F5] hover:bg-[#202227]'
+                            : 'border border-[var(--adm-border-strong)] bg-white text-[var(--adm-text)] hover:bg-[var(--adm-surface-subtle)]'
                       }`}
                     >
                       <DownloadIcon size={12} />

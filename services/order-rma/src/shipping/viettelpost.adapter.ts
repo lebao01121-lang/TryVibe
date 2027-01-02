@@ -1,6 +1,7 @@
-import * as crypto from 'node:crypto';
-import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
-import { createLogger, type HeaderBag } from '@atelier/observability';
+import { HttpStatus } from '@nestjs/common';
+import { ErrorCode, OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
+import { createLogger, isProductionRuntime, type HeaderBag } from '@atelier/observability';
+import { ApiDomainException } from '../common/api-exception';
 import { SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import type {
   CancelShipmentRequest,
@@ -15,8 +16,11 @@ import type {
 import {
   addHoursIso,
   buildDeterministicEventId,
+  computeZoneBasedLocalQuote,
   fetchCarrierJsonWithRetry,
+  generateLocalCarrierTrackingCode,
   resolveVnLocation,
+  toShippingQuoteRequest,
   verifyCarrierWebhookSignature,
 } from './vn-location.helper';
 
@@ -35,7 +39,9 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
       this.config.shipping.viettelpost ?? {
         token: null,
         apiUrl: 'https://partner.viettelpost.vn/v2',
-        webhookSecret: 'Atelier_ViettelPost_Webhook_2026!',
+        webhookSecret: isProductionRuntime(this.config.nodeEnv)
+          ? ''
+          : 'Atelier_ViettelPost_Webhook_2026!',
         groupAddressId: 10001,
       }
     );
@@ -46,81 +52,25 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
   }
 
   private computeLocalQuote(request: ShippingQuoteRequest): ShippingQuoteResult {
-    const location = resolveVnLocation(request);
-    const weightGrams = Math.max(100, Math.round(request.weightGrams ?? 500));
-    const orderValueVnd = Math.max(0, Math.round(request.orderValueVnd ?? 0));
-    const codAmountVnd = Math.max(0, Math.round(request.codAmountVnd ?? 0));
-
-    // Check origin province vs destination province dynamically
-    const originLoc = request.origin
-      ? resolveVnLocation({
-          provinceCode: request.origin.provinceCode,
-          provinceName: request.origin.provinceName,
-          districtCode: request.origin.districtCode,
-          districtName: request.origin.districtName,
-        })
-      : null;
-    const sameProvince = Boolean(
-      originLoc?.provinceCode &&
-        location.provinceCode &&
-        originLoc.provinceCode === location.provinceCode,
-    );
-    const sameRegion = Boolean(originLoc && originLoc.region === location.region);
-
-    let effectiveZone = location.zone;
-    if (originLoc) {
-      effectiveZone = sameProvince ? 'INTRA_CITY' : sameRegion ? 'INTRA_REGION' : 'INTER_REGION';
-    }
-
-    let baseFeeVnd = 21_000;
-    let estimatedDeliveryHours = 24;
-    if (effectiveZone === 'INTRA_CITY') {
-      baseFeeVnd = location.isInnerDistrict ? 21_000 : 24_000;
-      estimatedDeliveryHours = 24;
-    } else if (effectiveZone === 'INTRA_REGION') {
-      baseFeeVnd = 27_000;
-      estimatedDeliveryHours = 36;
-    } else if (location.region === 'CENTRAL') {
-      baseFeeVnd = 32_000;
-      estimatedDeliveryHours = 48;
-    } else {
-      baseFeeVnd = 36_000;
-      estimatedDeliveryHours = 66;
-    }
-
-    const extraWeightUnits = Math.max(0, Math.ceil((weightGrams - 500) / 500));
-    const weightSurchargeVnd = extraWeightUnits * 4_500;
-    const insuranceFeeVnd =
-      orderValueVnd > 3_000_000 ? Math.min(42_000, Math.round(orderValueVnd * 0.005)) : 0;
-    const codFeeVnd = codAmountVnd > 2_500_000 ? 4_500 : 0;
-    const remoteAreaFeeVnd =
-      effectiveZone === 'INTER_REGION' && !location.isInnerDistrict ? 3_500 : 0;
-
-    const feeVnd =
-      baseFeeVnd + weightSurchargeVnd + insuranceFeeVnd + codFeeVnd + remoteAreaFeeVnd;
-
-    return {
+    return computeZoneBasedLocalQuote(request, {
       provider: this.slug,
       shippingMethod: this.shippingMethod,
-      feeVnd,
-      estimatedDeliveryHours,
-      estimatedDeliveryDate: addHoursIso(estimatedDeliveryHours),
       serviceName: 'Viettel Post (VCN Chuyển phát Nhanh Toàn quốc)',
-      mode: 'SANDBOX_LOCAL',
-      available: true,
-      breakdown: {
-        baseFeeVnd,
-        weightSurchargeVnd,
-        insuranceFeeVnd,
-        codFeeVnd,
-        remoteAreaFeeVnd,
-        zone: effectiveZone,
-        weightGrams,
-        provinceCode: location.provinceCode,
-        districtCode: location.districtCode,
-        wardCode: location.wardCode,
-      },
-    };
+      intraCityInnerFee: 21_000,
+      intraCityOuterFee: 24_000,
+      intraCityHours: 24,
+      intraRegionFee: 27_000,
+      intraRegionHours: 36,
+      centralInterFee: 32_000,
+      centralInterHours: 48,
+      otherInterFee: 36_000,
+      otherInterHours: 66,
+      weightStepFeeVnd: 4_500,
+      insuranceMaxVnd: 42_000,
+      codThresholdVnd: 2_500_000,
+      codFeeVnd: 4_500,
+      remoteAreaFeeVnd: 3_500,
+    });
   }
 
   async quote(request: ShippingQuoteRequest): Promise<ShippingQuoteResult> {
@@ -204,35 +154,11 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
     }
   }
 
-  private generateLocalTrackingCode(orderCode: string): string {
-    const dateTag = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-    const cleanOrder = orderCode
-      .replace(/^TX-/, '')
-      .replace(/[^A-Z0-9]/gi, '')
-      .toUpperCase()
-      .slice(-6);
-    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
-    return `VTP${dateTag}${cleanOrder}${suffix}`;
-  }
-
   async createShipment(request: CreateShipmentRequest): Promise<CreateShipmentResult> {
-    const quoteRes = await this.quote({
-      provinceCode: request.provinceCode,
-      districtCode: request.districtCode,
-      wardCode: request.wardCode,
-      provinceName: request.provinceName,
-      districtName: request.districtName,
-      wardName: request.wardName,
-      streetLine: request.streetLine,
-      shippingMethod: this.shippingMethod,
-      weightGrams: request.weightGrams,
-      orderValueVnd: request.orderValueVnd,
-      codAmountVnd: request.codAmountVnd,
-      origin: request.origin,
-    });
+    const quoteRes = await this.quote(toShippingQuoteRequest(request, this.shippingMethod));
 
     if (!this.isLiveConfigured()) {
-      const trackingCode = this.generateLocalTrackingCode(request.orderCode);
+      const trackingCode = generateLocalCarrierTrackingCode(request.orderCode, 'VTP');
       return {
         provider: this.slug,
         trackingCode,
@@ -262,14 +188,14 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
       RECEIVER_FULLNAME: request.recipientName,
       RECEIVER_ADDRESS: `${request.streetLine}, ${location.wardName}, ${location.districtName}, ${location.provinceName}`,
       RECEIVER_PHONE: request.recipientPhone,
-      PRODUCT_NAME: `Trang phục TryVibe Atelier (${request.orderCode})`,
+      PRODUCT_NAME: `Trang phục TryVibe Fashion Store (${request.orderCode})`,
       PRODUCT_QUANTITY: request.items.reduce((sum, i) => sum + i.qty, 0) || 1,
       PRODUCT_PRICE: Math.max(0, Math.round(request.orderValueVnd)),
       PRODUCT_WEIGHT: Math.max(100, Math.round(request.weightGrams)),
       PRODUCT_TYPE: 'HH',
       ORDER_PAYMENT: request.codAmountVnd > 0 ? 3 : 1,
       ORDER_SERVICE: 'VCN',
-      ORDER_NOTE: request.note || `Đơn hàng TryVibe Atelier ${request.orderCode}`,
+      ORDER_NOTE: request.note || `Đơn hàng TryVibe Fashion Store ${request.orderCode}`,
       MONEY_COLLECTION: Math.max(0, Math.round(request.codAmountVnd)),
       LIST_ITEM: request.items.map((item) => ({
         PRODUCT_NAME: item.name,
@@ -321,7 +247,7 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
       );
     }
 
-    const trackingCode = this.generateLocalTrackingCode(request.orderCode);
+    const trackingCode = generateLocalCarrierTrackingCode(request.orderCode, 'VTP');
     return {
       provider: this.slug,
       trackingCode,
@@ -357,51 +283,46 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
     }
 
     const vtp = this.vtpConfig;
-    try {
-      const res = await fetchCarrierJsonWithRetry(
-        `${vtp.apiUrl}/order/UpdateOrder`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Token: vtp.token!,
-          },
-          body: JSON.stringify({
-            TYPE: 4, // 4 = Cancel order in ViettelPost API v2
-            ORDER_NUMBER: request.trackingCode,
-            NOTE: request.reason ?? 'ADMIN_CANCELLED',
-          }),
+    const res = await fetchCarrierJsonWithRetry(
+      `${vtp.apiUrl}/order/UpdateOrder`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Token: vtp.token!,
         },
-        { timeoutMs: 8_000, maxRetries: 1 },
-      );
-      if (res.ok && Number(res.json?.status ?? 200) === 200) {
-        return {
-          provider: this.slug,
-          trackingCode: request.trackingCode,
-          cancelled: true,
-          mode: 'LIVE',
-          message: `ViettelPost shipment ${request.trackingCode} cancelled via live API.`,
-          rawProviderResponse: res.json ?? {},
-        };
-      }
-      this.logger.warn(
-        { status: res.status, trackingCode: request.trackingCode },
-        'ViettelPost live cancelShipment returned non-success; marking locally cancelled',
-      );
-    } catch (error: unknown) {
-      this.logger.warn(
-        { err: error instanceof Error ? error.message : String(error), trackingCode: request.trackingCode },
-        'ViettelPost live cancelShipment failed; marking locally cancelled',
-      );
+        body: JSON.stringify({
+          TYPE: 4, // 4 = Cancel order in ViettelPost API v2
+          ORDER_NUMBER: request.trackingCode,
+          NOTE: request.reason ?? 'ADMIN_CANCELLED',
+        }),
+      },
+      { timeoutMs: 8_000, maxRetries: 1 },
+    );
+    if (res.ok && Number(res.json?.status ?? 200) === 200 && res.json?.error !== true) {
+      return {
+        provider: this.slug,
+        trackingCode: request.trackingCode,
+        cancelled: true,
+        mode: 'LIVE',
+        message: `ViettelPost shipment ${request.trackingCode} cancelled via live API.`,
+        rawProviderResponse: res.json ?? {},
+      };
     }
-
-    return {
-      provider: this.slug,
-      trackingCode: request.trackingCode,
-      cancelled: true,
-      mode: 'SANDBOX_LOCAL',
-      message: `ViettelPost shipment ${request.trackingCode} marked cancelled locally after fallback.`,
-    };
+    const vtpErrMsg =
+      typeof res.json?.message === 'string' && res.json.message.trim()
+        ? res.json.message.trim()
+        : `HTTP ${res.status}`;
+    this.logger.warn(
+      { status: res.status, trackingCode: request.trackingCode, message: vtpErrMsg },
+      'ViettelPost live cancelShipment rejected by carrier',
+    );
+    throw new ApiDomainException(
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.DEPENDENCY_UNAVAILABLE,
+      `Hãng vận chuyển ViettelPost từ chối hủy vận đơn "${request.trackingCode}": ${vtpErrMsg}`,
+      { provider: this.slug, trackingCode: request.trackingCode, status: res.status },
+    );
   }
 
   verifyWebhook(headers: HeaderBag, rawBody: string | Buffer): boolean {
@@ -410,6 +331,10 @@ export class ViettelPostShippingAdapter implements IShippingProviderAdapter {
       rawBody,
       ['x-viettelpost-signature', 'x-vtp-signature', 'x-signature'],
       this.vtpConfig.webhookSecret,
+      {
+        nodeEnv: this.config.nodeEnv,
+        allowSandboxStaticToken: this.config.nodeEnv === 'test' || this.config.nodeEnv === 'development',
+      },
     );
   }
 

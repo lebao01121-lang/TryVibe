@@ -1,7 +1,11 @@
 import * as crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
-import type { OrderRmaConfig } from '../config/env';
+import {
+  isInsecureShippingWebhookSecret,
+  loadOrderRmaConfig,
+  type OrderRmaConfig,
+} from '../config/env';
 import { AhaMoveAdapter } from './ahamove.adapter';
 import { buildAwbLabelPdf } from './awb-pdf.helper';
 import { GhnAdapter } from './ghn.adapter';
@@ -61,7 +65,7 @@ function createShippingConfig(overrides?: {
       originWardName: 'Phường Quán Thánh',
       originAddress: '18 Phan Đình Phùng, Ba Đình, Hà Nội',
       originPhone: '02438882026',
-      originName: 'TryVibe Fashion Atelier',
+      originName: 'TryVibe Fashion Store',
       ghn: {
         token: overrides?.ghnLive ? 'ghn-live-token' : null,
         shopId: overrides?.ghnLive ? '123456' : null,
@@ -140,7 +144,28 @@ describe('vn-location.helper — GSO Mapping, HMAC timingSafeEqual & Retry', () 
 
     expect(verifyCarrierWebhookSignature({ 'x-ghn-signature': validSig }, rawBody, ['x-ghn-signature'], secret)).toBe(true);
     expect(verifyCarrierWebhookSignature({ 'x-ghn-signature': `sha256=${validSig}` }, rawBody, ['x-ghn-signature'], secret)).toBe(true);
-    expect(verifyCarrierWebhookSignature({ 'x-webhook-token': secret }, rawBody, ['x-ghn-signature'], secret)).toBe(true);
+    // Raw static secret in signature or x-webhook-token MUST fail by default (HMAC body binding required)
+    expect(verifyCarrierWebhookSignature({ 'x-ghn-signature': secret }, rawBody, ['x-ghn-signature'], secret)).toBe(false);
+    expect(verifyCarrierWebhookSignature({ 'x-webhook-token': secret }, rawBody, ['x-ghn-signature'], secret)).toBe(false);
+    // Explicit sandbox token fallback works ONLY outside production and ALWAYS fails closed in production
+    expect(
+      verifyCarrierWebhookSignature({ 'x-webhook-token': secret }, rawBody, ['x-ghn-signature'], secret, {
+        nodeEnv: 'test',
+        allowSandboxStaticToken: true,
+      }),
+    ).toBe(true);
+    expect(
+      verifyCarrierWebhookSignature({ 'x-webhook-token': secret }, rawBody, ['x-ghn-signature'], secret, {
+        nodeEnv: 'production',
+        allowSandboxStaticToken: true,
+      }),
+    ).toBe(false);
+    expect(
+      verifyCarrierWebhookSignature({ 'x-ghn-signature': secret }, rawBody, ['x-ghn-signature'], secret, {
+        nodeEnv: 'test',
+        allowSandboxStaticToken: true,
+      }),
+    ).toBe(false);
 
     // Tampered payload MUST fail
     expect(verifyCarrierWebhookSignature({ 'x-ghn-signature': validSig }, `${rawBody} `, ['x-ghn-signature'], secret)).toBe(false);
@@ -522,6 +547,8 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
     const pdfText = pdfBuf.toString('latin1');
     expect(pdfText.startsWith('%PDF-1.4\n')).toBe(true);
     expect(pdfText).toContain('%%EOF');
+    expect(pdfText).toContain('TRYVIBE FASHION STORE - AWB');
+    expect(pdfText).toContain('TryVibe Fashion Store OMS');
     expect(pdfText).toContain(created.trackingCode);
     expect(pdfText).toContain('TX-2026VTP001');
     expect(pdfText).toContain('HCM_SHOWROOM');
@@ -585,5 +612,94 @@ describe('GhnAdapter, GhtkAdapter, AhaMoveAdapter & ShippingProviderRegistry', (
       from_district_id: 1442,
       from_ward_code: '26740',
     });
+  });
+
+  it('Phase 3B #2: propagates live carrier cancelShipment rejections across all 4 adapters instead of swallowing into fake cancelled:true', async () => {
+    const liveCfg = createShippingConfig({
+      ghnLive: true,
+      ghtkLive: true,
+      ahamoveLive: true,
+      viettelpostLive: true,
+    });
+    const registry = new ShippingProviderRegistry(liveCfg);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            code: 400,
+            status: 400,
+            success: false,
+            error: true,
+            error_code: 'CANNOT_CANCEL',
+            message: 'Bưu tá đã lấy hàng, không thể hủy vận đơn',
+            description: 'Tài xế đã nhận đơn',
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+
+    for (const method of [
+      ShippingMethod.GHN,
+      ShippingMethod.GHTK,
+      ShippingMethod.AHAMOVE_2H,
+      ShippingMethod.VIETTEL_POST,
+    ]) {
+      await expect(
+        registry.cancelShipment(method, {
+          trackingCode: `LIVE-TRK-${method}`,
+          orderCode: 'ORD-LIVE-CANCEL-FAIL',
+          reason: 'Admin cancel after pickup',
+        }),
+      ).rejects.toMatchObject({ status: 502 });
+    }
+  });
+
+  it('V-12: shipping webhooks fail closed in APP_ENV=production, reject mixed-case Atelier_*2026! defaults, and remove ViettelPost hardcoded prod fallback', () => {
+    expect(isInsecureShippingWebhookSecret('Atelier_Ghn_Webhook_2026!')).toBe(true);
+    expect(isInsecureShippingWebhookSecret('Atelier_GHN_Webhook_2026!')).toBe(true);
+    expect(isInsecureShippingWebhookSecret('Atelier_Ghtk_Webhook_2026!')).toBe(true);
+    expect(isInsecureShippingWebhookSecret('Atelier_ViettelPost_Webhook_2026!')).toBe(true);
+    expect(isInsecureShippingWebhookSecret('short')).toBe(true);
+    expect(isInsecureShippingWebhookSecret('Prod_Carrier_Webhook_Key_9f8e7d6c5b')).toBe(false);
+
+    const savedEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      APP_ENV: process.env.APP_ENV,
+      INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET,
+      ORDER_DATABASE_URL: process.env.ORDER_DATABASE_URL,
+      RABBITMQ_URL: process.env.RABBITMQ_URL,
+      GHN_WEBHOOK_SECRET: process.env.GHN_WEBHOOK_SECRET,
+      GHTK_WEBHOOK_SECRET: process.env.GHTK_WEBHOOK_SECRET,
+      AHAMOVE_WEBHOOK_SECRET: process.env.AHAMOVE_WEBHOOK_SECRET,
+      VIETTELPOST_WEBHOOK_SECRET: process.env.VIETTELPOST_WEBHOOK_SECRET,
+    };
+    try {
+      process.env.NODE_ENV = 'development';
+      process.env.APP_ENV = 'production';
+      process.env.INTERNAL_SERVICE_SECRET = 'Prod_Internal_Secret_Strong_9876543210';
+      process.env.ORDER_DATABASE_URL = 'postgresql://svc_order:StrongPass99!@10.0.0.2:5432/order_db';
+      process.env.RABBITMQ_URL = 'amqp://mq:StrongPass99!@10.0.0.3:5672';
+      process.env.GHN_WEBHOOK_SECRET = 'Atelier_Ghn_Webhook_2026!';
+      process.env.GHTK_WEBHOOK_SECRET = 'Prod_Ghtk_Secret_Strong_9876543210';
+      process.env.AHAMOVE_WEBHOOK_SECRET = 'Prod_Aha_Secret_Strong_9876543210';
+      process.env.VIETTELPOST_WEBHOOK_SECRET = 'Prod_Vtp_Secret_Strong_9876543210';
+
+      expect(() => loadOrderRmaConfig()).toThrow(/GHN_WEBHOOK_SECRET/);
+    } finally {
+      for (const [key, val] of Object.entries(savedEnv)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
+    }
+
+    // ViettelPost adapter with missing config.shipping.viettelpost MUST fail closed in production
+    const prodCfgWithoutVtp = createShippingConfig();
+    prodCfgWithoutVtp.nodeEnv = 'production';
+    delete prodCfgWithoutVtp.shipping.viettelpost;
+    const vtpAdapter = new ViettelPostShippingAdapter(prodCfgWithoutVtp);
+    const body = JSON.stringify({ DATA: { ORDER_NUMBER: 'VTP1', ORDER_STATUS: 501 } });
+    const devSig = hmacHex(body, 'Atelier_ViettelPost_Webhook_2026!');
+    expect(vtpAdapter.verifyWebhook({ 'x-vtp-signature': devSig }, body)).toBe(false);
   });
 });

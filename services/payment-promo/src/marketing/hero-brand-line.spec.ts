@@ -9,6 +9,7 @@ import {
   DEFAULT_EVENING_SATIN_LINE_SLUG,
   DEFAULT_SILK_LINEN_LINE_ID,
   DEFAULT_SILK_LINEN_LINE_SLUG,
+  DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
   HeroStageSlotSchema,
   HeroStageTrackEventType,
   HeroTargetScope,
@@ -21,13 +22,12 @@ import {
 } from '@atelier/db-client';
 import type { PaymentPromoConfig } from '../config/env';
 import type { PaymentDbService } from '../db/payment-db.service';
-import { seedDefaultFallbackHeroSlot } from '../db/seed';
+import { seedDefaultFallbackHeroSlot } from '../../test/fixtures/seed';
 import type { PromotionsService } from '../promotions/promotions.service';
 import type { CampaignsFlashSaleService } from './campaigns-flash-sale.service';
 import { DEFAULT_FALLBACK_HERO_SLOT_ID, HeroStageService } from './hero-stage.service';
 import type { KolEcosystemService } from './kol-ecosystem.service';
 import { MarketingInternalController } from './marketing-internal.controller';
-import type { SocialPostsService } from './social-posts.service';
 
 const TEST_INTERNAL_SECRET = 'test-internal-secret-hero-brand-line';
 
@@ -174,7 +174,6 @@ describe('Hero Brand & Product Line Merchandising + Atomic Engagement Metrics (p
       heroStageService,
       {} as CampaignsFlashSaleService,
       {} as PromotionsService,
-      {} as SocialPostsService,
       {} as KolEcosystemService,
       config,
     );
@@ -187,20 +186,22 @@ describe('Hero Brand & Product Line Merchandising + Atomic Engagement Metrics (p
     }
   }, 90_000);
 
-  it('1. seeds DEFAULT_FALLBACK bound to TryVibe Atelier / Dòng Lụa Tơ Tằm & preserves manual Admin override on schema re-run', async () => {
+  it('1. seeds DEFAULT_FALLBACK bound to TryVibe Men / Non Branded & preserves manual Admin override on schema re-run', async () => {
     const seeded = await heroStageService.getHeroSlotById(DEFAULT_FALLBACK_HERO_SLOT_ID);
     expect(seeded.slotKind).toBe('DEFAULT_FALLBACK');
     expect(seeded.targetScope).toBe(HeroTargetScope.BRAND_PRODUCT_LINE);
     expect(seeded.targetBrandId).toBe(DEFAULT_ATELIER_BRAND_ID);
     expect(seeded.targetBrandSlug).toBe(DEFAULT_ATELIER_BRAND_SLUG);
-    expect(seeded.targetBrandName).toBe('TryVibe Atelier');
+    expect(seeded.targetBrandName).toBe('TryVibe Men');
     expect(seeded.targetProductLineId).toBe(DEFAULT_SILK_LINEN_LINE_ID);
-    expect(seeded.targetProductLineSlug).toBe(DEFAULT_SILK_LINEN_LINE_SLUG);
-    expect(seeded.targetProductLineName).toBe('Dòng Lụa Tơ Tằm & Linen Hữu Cơ');
+    expect(seeded.targetProductLineSlug).toBe(DEFAULT_YAME_NON_BRANDED_LINE_SLUG);
+    expect(seeded.targetProductLineName).toBe('Non Branded · Gu Đơn Giản Nam');
     expect(seeded.enableHeroFilmstrip).toBe(true);
     expect(seeded.enableTryonLineCta).toBe(true);
-    expect(seeded.primaryCtaUrl).toBe('/thuong-hieu/tryvibe-atelier/lua-to-tam-linen-huu-co');
-    expect(seeded.primaryCtaLabel).toBe('Khám phá Dòng Lụa Tơ Tằm');
+    expect(seeded.primaryCtaUrl).toBe(
+      `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_YAME_NON_BRANDED_LINE_SLUG}`,
+    );
+    expect(seeded.primaryCtaLabel).toBe('Khám phá Non Branded');
     expect(seeded.metrics).toEqual({
       impressions: 0,
       filmstripOpens: 0,
@@ -224,30 +225,32 @@ describe('Hero Brand & Product Line Merchandising + Atomic Engagement Metrics (p
     await seedDefaultFallbackHeroSlot(dbClient);
     const upgraded = await heroStageService.getHeroSlotById(DEFAULT_FALLBACK_HERO_SLOT_ID);
     expect(upgraded.targetProductLineId).toBe(DEFAULT_SILK_LINEN_LINE_ID);
-    expect(upgraded.primaryCtaUrl).toBe('/thuong-hieu/tryvibe-atelier/lua-to-tam-linen-huu-co');
-    expect(upgraded.primaryCtaLabel).toBe('Khám phá Dòng Lụa Tơ Tằm');
+    expect(upgraded.primaryCtaUrl).toBe(
+      `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_YAME_NON_BRANDED_LINE_SLUG}`,
+    );
+    expect(upgraded.primaryCtaLabel).toBe('Khám phá Non Branded');
 
     // Manual Admin override (target_product_line_id IS NOT NULL) MUST NOT be overwritten on schema re-run
     await heroStageService.updateHeroSlot(DEFAULT_FALLBACK_HERO_SLOT_ID, {
       targetProductLineId: DEFAULT_EVENING_SATIN_LINE_ID,
       targetProductLineSlug: DEFAULT_EVENING_SATIN_LINE_SLUG,
-      targetProductLineName: 'Dòng Dạ Tiệc Lụa Satin & Tweed',
-      primaryCtaLabel: 'Khám phá Dòng Dạ Tiệc',
+      targetProductLineName: 'The CEO · Sơ Mi & Quần Tây Nam',
+      primaryCtaLabel: 'Khám phá The CEO',
       primaryCtaUrl: `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_EVENING_SATIN_LINE_SLUG}`,
     });
     await seedDefaultFallbackHeroSlot(dbClient);
     const preserved = await heroStageService.getHeroSlotById(DEFAULT_FALLBACK_HERO_SLOT_ID);
     expect(preserved.targetProductLineId).toBe(DEFAULT_EVENING_SATIN_LINE_ID);
     expect(preserved.targetProductLineSlug).toBe(DEFAULT_EVENING_SATIN_LINE_SLUG);
-    expect(preserved.primaryCtaLabel).toBe('Khám phá Dòng Dạ Tiệc');
+    expect(preserved.primaryCtaLabel).toBe('Khám phá The CEO');
 
-    // Restore DEFAULT_FALLBACK back to default Silk & Linen seed for subsequent tests
+    // Restore DEFAULT_FALLBACK back to default Non Branded seed for subsequent tests
     await heroStageService.updateHeroSlot(DEFAULT_FALLBACK_HERO_SLOT_ID, {
       targetProductLineId: DEFAULT_SILK_LINEN_LINE_ID,
-      targetProductLineSlug: DEFAULT_SILK_LINEN_LINE_SLUG,
-      targetProductLineName: 'Dòng Lụa Tơ Tằm & Linen Hữu Cơ',
-      primaryCtaLabel: 'Khám phá Dòng Lụa Tơ Tằm',
-      primaryCtaUrl: '/thuong-hieu/tryvibe-atelier/lua-to-tam-linen-huu-co',
+      targetProductLineSlug: DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+      targetProductLineName: 'Non Branded · Gu Đơn Giản Nam',
+      primaryCtaLabel: 'Khám phá Non Branded',
+      primaryCtaUrl: `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_YAME_NON_BRANDED_LINE_SLUG}`,
     });
   });
 
@@ -437,7 +440,7 @@ describe('Hero Brand & Product Line Merchandising + Atomic Engagement Metrics (p
     expect(failoverToDefault.activeSlot.id).toBe(DEFAULT_FALLBACK_HERO_SLOT_ID);
     expect(failoverToDefault.activeSlot.slotKind).toBe('DEFAULT_FALLBACK');
     expect(failoverToDefault.activeSlot.targetBrandSlug).toBe(DEFAULT_ATELIER_BRAND_SLUG);
-    expect(failoverToDefault.activeSlot.targetProductLineSlug).toBe(DEFAULT_SILK_LINEN_LINE_SLUG);
+    expect(failoverToDefault.activeSlot.targetProductLineSlug).toBe(DEFAULT_YAME_NON_BRANDED_LINE_SLUG);
 
     // Controller endpoint enforces x-internal-secret and passes excludeSlotIds cleanly
     await expect(

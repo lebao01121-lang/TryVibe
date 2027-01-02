@@ -3,16 +3,33 @@ import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
 import { z } from 'zod';
 import {
   ErrorCode,
+  HERO_AUTO_SLIDE_DEFAULT_MS,
+  HERO_AUTO_SLIDE_MAX_MS,
+  HERO_AUTO_SLIDE_MIN_MS,
+  HeroCategoryPillLabelSchema,
   HeroFeaturedLineItemSchema,
+  HeroStageDisplayModeSchema,
   HeroStageTrackEventSchema,
   HeroTargetScopeSchema,
+  normalizeHeroDisplayMode,
+  SafeOptionalCtaUrlSchema,
+  toIso,
+  toIsoNullable,
+  type CampaignLiveHighlightsDto,
+  type HeroCarouselSlideDto,
   type HeroFeaturedLineItem,
   type HeroStageMetricsSummary,
   type HeroStageTrackEventType,
   type HeroTargetScope,
+  type TrendingShowcaseItemDto,
 } from '@atelier/contracts';
 import { PaymentApiException } from '../common/payment-api.exception';
-import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from '../config/env';
+import {
+  DEV_DEFAULT_SECRETS,
+  isProductionRuntime,
+  PAYMENT_CONFIG_TOKEN,
+  type PaymentPromoConfig,
+} from '../config/env';
 import { PaymentDbService } from '../db/payment-db.service';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -30,7 +47,6 @@ export type OnVideoMissingPolicy = 'AUTO_UNPUBLISH_HERO' | 'FALLBACK_TO_POSTER';
 export type HeroSlotStatus = 'DRAFT' | 'SCHEDULED' | 'ACTIVE' | 'PAUSED' | 'EXPIRED';
 
 const HeroSlotKindEnum = z.enum(['CAMPAIGN_TAKEOVER', 'DEFAULT_FALLBACK']);
-const HeroDisplayModeEnum = z.enum(['EXCLUSIVE_TAKEOVER', 'CAROUSEL_SLIDE']);
 const OnVideoMissingPolicyEnum = z.enum(['AUTO_UNPUBLISH_HERO', 'FALLBACK_TO_POSTER']);
 const HeroSlotStatusEnum = z.enum(['DRAFT', 'SCHEDULED', 'ACTIVE', 'PAUSED', 'EXPIRED']);
 
@@ -75,15 +91,23 @@ const CreateHeroSlotSchema = z.object({
   enableTryonLineCta: z.boolean().default(true),
   featuredLineItems: z.array(HeroFeaturedLineItemSchema).max(20).optional(),
   featuredLineItemsJsonb: z.array(HeroFeaturedLineItemSchema).max(20).optional(),
-  displayMode: HeroDisplayModeEnum.default('EXCLUSIVE_TAKEOVER'),
+  displayMode: HeroStageDisplayModeSchema.default('CAROUSEL_SLIDE'),
+  autoSlideIntervalMs: z.coerce
+    .number()
+    .int()
+    .min(HERO_AUTO_SLIDE_MIN_MS)
+    .max(HERO_AUTO_SLIDE_MAX_MS)
+    .default(HERO_AUTO_SLIDE_DEFAULT_MS),
+  includeFallbackInCarousel: z.boolean().default(false),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
   priority: z.coerce.number().int().min(-1000).max(10_000).default(10),
   eyebrowText: z.string().max(255).nullable().optional(),
   headlineVi: z.string().trim().min(1).max(300),
   subheadlineVi: z.string().max(1500).nullable().optional(),
   primaryCtaLabel: z.string().max(120).nullable().optional(),
-  primaryCtaUrl: z.string().max(500).nullable().optional(),
+  primaryCtaUrl: SafeOptionalCtaUrlSchema,
   secondaryCtaLabel: z.string().max(120).nullable().optional(),
-  secondaryCtaUrl: z.string().max(500).nullable().optional(),
+  secondaryCtaUrl: SafeOptionalCtaUrlSchema,
   videoDesktopAssetId: z.string().trim().max(128).nullable().optional(),
   videoDesktopUrl: z.string().max(1500).nullable().optional(),
   videoMobileAssetId: z.string().trim().max(128).nullable().optional(),
@@ -129,6 +153,10 @@ const HERO_SELECT_WITH_METRICS_SQL = `
   c.slug AS campaign_slug,
   c.name AS campaign_name,
   c.status AS campaign_status,
+  c.campaign_type AS campaign_type,
+  c.display_mode AS campaign_display_mode,
+  c.auto_slide_interval_ms AS campaign_auto_slide_interval_ms,
+  c.category_pill_label AS campaign_category_pill_label,
   COALESCE(m.impressions, 0)::bigint AS metric_impressions,
   COALESCE(m.filmstrip_opens, 0)::bigint AS metric_filmstrip_opens,
   COALESCE(m.line_cta_clicks, 0)::bigint AS metric_line_cta_clicks,
@@ -142,6 +170,10 @@ interface HeroStageSlotRow {
   campaign_slug?: string | null;
   campaign_name?: string | null;
   campaign_status?: string | null;
+  campaign_type?: string | null;
+  campaign_display_mode?: string | null;
+  campaign_auto_slide_interval_ms?: number | string | null;
+  campaign_category_pill_label?: string | null;
   target_scope?: HeroTargetScope | null;
   target_brand_id?: string | null;
   target_brand_slug?: string | null;
@@ -158,6 +190,9 @@ interface HeroStageSlotRow {
   metric_line_cta_clicks?: string | number | bigint | null;
   metric_tryon_launches?: string | number | bigint | null;
   display_mode: HeroDisplayMode;
+  auto_slide_interval_ms?: number | string | null;
+  include_fallback_in_carousel?: boolean | null;
+  category_pill_label?: string | null;
   priority: number;
   eyebrow_text: string | null;
   headline_vi: string;
@@ -205,6 +240,9 @@ export interface HeroStageSlotDto {
   featuredLineItemsJsonb: HeroFeaturedLineItem[];
   metrics: HeroStageMetricsSummary;
   displayMode: HeroDisplayMode;
+  autoSlideIntervalMs: number;
+  includeFallbackInCarousel: boolean;
+  categoryPillLabel: string | null;
   priority: number;
   eyebrowText: string | null;
   headlineVi: string;
@@ -246,6 +284,10 @@ export interface HomeStageResolvedDto {
   activeSlot: HeroStageSlotDto;
   fallbackSlot: HeroStageSlotDto;
   carouselSlots: HeroStageSlotDto[];
+  activeSlides: HeroCarouselSlideDto[];
+  trendingShowcaseItems: TrendingShowcaseItemDto[];
+  autoSlideIntervalMs: number;
+  includeFallbackInCarousel: boolean;
   activeCampaign: {
     id: string;
     slug: string | null;
@@ -293,20 +335,6 @@ export interface HeroAssetDeletedResult {
     newStatus: HeroSlotStatus;
     policyApplied: OnVideoMissingPolicy;
   }>;
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? value : d.toISOString();
-  }
-  return new Date().toISOString();
-}
-
-function toIsoNullable(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  return toIso(value);
 }
 
 function parseJsonObject(raw: Record<string, unknown> | string | null | undefined): Record<string, unknown> {
@@ -408,11 +436,29 @@ export class HeroStageService {
   ) {}
 
   private getPreviewHmacSecret(): string {
-    return (
-      this.config?.marketing?.previewHmacSecret ||
-      this.config?.internalServiceSecret ||
+    const configured =
+      this.config?.marketing?.previewHmacSecret?.trim() ||
       process.env.HERO_PREVIEW_HMAC_SECRET?.trim() ||
-      'Atelier_Hero_Preview_Hmac_2026!'
+      process.env.RECEIPT_PREVIEW_HMAC_SECRET?.trim() ||
+      '';
+    if (isProductionRuntime(this.config?.nodeEnv)) {
+      if (
+        !configured ||
+        configured === DEV_DEFAULT_SECRETS.HERO_PREVIEW_HMAC_SECRET ||
+        (this.config?.internalServiceSecret && configured === this.config.internalServiceSecret)
+      ) {
+        throw new PaymentApiException(
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          ErrorCode.INTERNAL_ERROR,
+          'HERO_PREVIEW_HMAC_SECRET must be configured independently in production.',
+        );
+      }
+      return configured;
+    }
+    return (
+      configured ||
+      this.config?.internalServiceSecret ||
+      DEV_DEFAULT_SECRETS.HERO_PREVIEW_HMAC_SECRET
     );
   }
 
@@ -454,7 +500,28 @@ export class HeroStageService {
       featuredLineItems,
       featuredLineItemsJsonb: featuredLineItems,
       metrics,
-      displayMode: row.display_mode,
+      displayMode: normalizeHeroDisplayMode(row.display_mode ?? row.campaign_display_mode),
+      autoSlideIntervalMs: Math.min(
+        HERO_AUTO_SLIDE_MAX_MS,
+        Math.max(
+          HERO_AUTO_SLIDE_MIN_MS,
+          Number(
+            row.auto_slide_interval_ms ??
+              row.campaign_auto_slide_interval_ms ??
+              HERO_AUTO_SLIDE_DEFAULT_MS,
+          ) || HERO_AUTO_SLIDE_DEFAULT_MS,
+        ),
+      ),
+      includeFallbackInCarousel: Boolean(row.include_fallback_in_carousel),
+      categoryPillLabel:
+        normalizeNullableText(row.category_pill_label ?? row.campaign_category_pill_label) ??
+        (row.campaign_type === 'FLASH_SALE' || row.target_scope === 'FLASH_SALE_CAMPAIGN'
+          ? '⚡ Flash Sale'
+          : row.campaign_type === 'VIP_PRIVATE'
+            ? 'Ưu Đãi VIP'
+            : row.target_scope === 'BRAND_PRODUCT_LINE'
+              ? 'Dòng Sản Phẩm Thương Hiệu'
+              : 'Bộ Sưu Tập Mới'),
       priority: Number(row.priority ?? 0),
       eyebrowText: row.eyebrow_text ?? null,
       headlineVi: row.headline_vi,
@@ -491,11 +558,11 @@ export class HeroStageService {
   private buildHardcodedFallbackSlot(nowMs = Date.now()): HeroStageSlotDto {
     const nowIso = new Date(nowMs).toISOString();
     const moodOverlay = {
-      tintColor: '#1C1410',
+      tintColor: '#1C2024',
       tintOpacity: 0.35,
       gradientDirection: 'to-t',
       textTone: 'LIGHT',
-      badgeColor: '#B08A4A',
+      badgeColor: '#000000',
     };
     return {
       id: DEFAULT_FALLBACK_HERO_SLOT_ID,
@@ -516,22 +583,25 @@ export class HeroStageService {
       featuredLineItems: [],
       featuredLineItemsJsonb: [],
       metrics: buildMetricsSummary(),
-      displayMode: 'EXCLUSIVE_TAKEOVER',
+      displayMode: 'CAROUSEL_SLIDE',
+      autoSlideIntervalMs: HERO_AUTO_SLIDE_DEFAULT_MS,
+      includeFallbackInCarousel: false,
+      categoryPillLabel: 'Dòng Sản Phẩm Thương Hiệu',
       priority: 0,
-      eyebrowText: 'TRYVIBE FASHION STORE',
-      headlineVi: 'TryVibe',
+      eyebrowText: 'TRYVIBE MEN · PHOM F1–F5 · FREESHIP ĐƠN TỪ 50K · BẢO HÀNH 365 NGÀY',
+      headlineVi: 'Bền. Mềm. Không lỗi mốt.',
       subheadlineVi:
-        'Sân khấu bộ sưu tập đang được quản trị viên cập nhật hình ảnh và sản phẩm thật.',
+        'Thời trang & Phụ kiện Nam chuẩn phom Việt F1–F5 — Mới mở bán giảm 20%, chiết khấu VIP trọn đời 5–15%.',
       primaryCtaLabel: 'Khám phá Bộ Sưu Tập',
       primaryCtaUrl: '/bo-suu-tap',
-      secondaryCtaLabel: 'Phòng Thử Đồ AI',
-      secondaryCtaUrl: '/thu-do-ai',
+      secondaryCtaLabel: 'Phòng Phối Đồ Nam',
+      secondaryCtaUrl: '/phoi-do',
       videoDesktopAssetId: null,
       videoDesktopUrl: null,
       videoMobileAssetId: null,
       videoMobileUrl: null,
       posterImageAssetId: null,
-      posterImageUrl: null,
+      posterImageUrl: `${(process.env.MINIO_PUBLIC_URL?.trim() || 'http://127.0.0.1:9000').replace(/\/+$/, '')}/${process.env.MINIO_BUCKET_PUBLIC?.trim() || 'atelier-public'}/campaigns/hero-left-mo-ban.webp`,
       moodOverlayJsonb: moodOverlay,
       moodOverlay,
       hotspotsJsonb: [],
@@ -740,7 +810,8 @@ export class HeroStageService {
     await this.db.query(
       `
       INSERT INTO hero_stage_slots (
-        id, slot_kind, campaign_id, display_mode, priority,
+        id, slot_kind, campaign_id, display_mode, auto_slide_interval_ms,
+        include_fallback_in_carousel, category_pill_label, priority,
         target_scope, target_brand_id, target_brand_slug, target_brand_name,
         target_product_line_id, target_product_line_slug, target_product_line_name,
         target_collection_slug, enable_hero_filmstrip, enable_tryon_line_cta,
@@ -754,7 +825,8 @@ export class HeroStageService {
         teaser_starts_at, starts_at, ends_at, status, updated_by
       )
       VALUES (
-        $1::uuid, $2, $3::uuid, $4, $5::int,
+        $1::uuid, $2, $3::uuid, $4, $39::int,
+        $40, $41, $5::int,
         $6, $7::uuid, $8, $9,
         $10::uuid, $11, $12,
         $13, $14, $15,
@@ -807,6 +879,9 @@ export class HeroStageService {
         new Date(endsMs).toISOString(),
         effectiveStatus,
         actor ?? null,
+        input.autoSlideIntervalMs ?? HERO_AUTO_SLIDE_DEFAULT_MS,
+        input.includeFallbackInCarousel ?? false,
+        normalizeNullableText(input.categoryPillLabel),
       ],
     );
 
@@ -920,6 +995,9 @@ export class HeroStageService {
         ends_at = $36::timestamptz,
         status = $37,
         updated_by = COALESCE($38, updated_by),
+        auto_slide_interval_ms = $39::int,
+        include_fallback_in_carousel = $40,
+        category_pill_label = $41,
         updated_at = NOW()
       WHERE id = $1::uuid
       `,
@@ -990,6 +1068,11 @@ export class HeroStageService {
         nextEndsAt,
         input.status ?? existing.status,
         actor ?? null,
+        input.autoSlideIntervalMs ?? existing.autoSlideIntervalMs,
+        input.includeFallbackInCarousel ?? existing.includeFallbackInCarousel,
+        input.categoryPillLabel !== undefined
+          ? normalizeNullableText(input.categoryPillLabel)
+          : existing.categoryPillLabel,
       ],
     );
 
@@ -1194,12 +1277,9 @@ export class HeroStageService {
     if (params.token && params.token.trim().length > 0) {
       const verified = this.verifyPreviewToken(params.token);
       isPreview = true;
-      effectivePreviewCampaignId = verified.campaignId ?? params.previewCampaignId ?? null;
-      effectivePreviewSlotId = verified.slotId ?? params.previewSlotId ?? null;
-      const requestedAt = params.at ? new Date(params.at) : new Date(verified.at);
-      effectiveNowDate = Number.isNaN(requestedAt.getTime())
-        ? new Date(verified.at)
-        : requestedAt;
+      effectivePreviewCampaignId = verified.campaignId ?? null;
+      effectivePreviewSlotId = verified.slotId ?? null;
+      effectiveNowDate = new Date(verified.at);
     }
 
     const effectiveNowIso = effectiveNowDate.toISOString();
@@ -1253,7 +1333,7 @@ export class HeroStageService {
         LEFT JOIN marketing_campaigns c ON c.id = h.campaign_id
         ${HERO_METRICS_LEFT_JOIN_SQL}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY h.priority DESC, h.starts_at ASC, h.created_at DESC
+        ORDER BY h.priority DESC, h.ends_at ASC, h.starts_at ASC, h.created_at DESC
         `,
         qParams,
       );
@@ -1281,7 +1361,7 @@ export class HeroStageService {
         LEFT JOIN marketing_campaigns c ON c.id = h.campaign_id
         ${HERO_METRICS_LEFT_JOIN_SQL}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY h.priority DESC, h.starts_at ASC, h.created_at DESC
+        ORDER BY h.priority DESC, h.ends_at ASC, h.starts_at ASC, h.created_at DESC
         `,
         qParams,
       );
@@ -1292,14 +1372,194 @@ export class HeroStageService {
       .map((r) => this.mapSlotRow(r, effectiveNowMs))
       .filter((slot) => this.isSlotRenderable(slot));
 
-    const activeSlot = renderableCandidates[0] ?? fallbackSlot;
-    const carouselSlots =
-      renderableCandidates.length > 0 && activeSlot.displayMode === 'CAROUSEL_SLIDE'
-        ? renderableCandidates.filter((s) => s.displayMode === 'CAROUSEL_SLIDE')
-        : [activeSlot];
+    let carouselSlots: HeroStageSlotDto[];
+    if (renderableCandidates.length === 0) {
+      carouselSlots = [fallbackSlot];
+    } else if (renderableCandidates[0]!.displayMode === 'EXCLUSIVE_TAKEOVER') {
+      carouselSlots = [renderableCandidates[0]!];
+    } else {
+      const multi = renderableCandidates
+        .filter((s) => s.displayMode === 'CAROUSEL_SLIDE')
+        .slice(0, 6);
+      const includeFallback =
+        multi.some((s) => s.includeFallbackInCarousel) || fallbackSlot.includeFallbackInCarousel;
+      if (includeFallback && multi.length < 6 && !multi.some((s) => s.id === fallbackSlot.id)) {
+        multi.push(fallbackSlot);
+      }
+      carouselSlots = multi.length > 0 ? multi : [fallbackSlot];
+    }
+    const activeSlot = carouselSlots[0] ?? fallbackSlot;
 
-    // Compute nearest upcoming transition timestamp (teaser_starts_at / starts_at / ends_at > now)
-    // for Dynamic Redis TTL precision in BFF!
+    // Batch-fetch campaign public voucher codes & active Flash Sale remaining quota / max markdown
+    const slideCampaignIds = Array.from(
+      new Set(
+        carouselSlots
+          .map((s) => s.campaignId)
+          .filter((cid): cid is string => Boolean(cid && UUID_REGEX.test(cid))),
+      ),
+    );
+    const voucherByCampaign = new Map<
+      string,
+      { code: string; promoType: string; discountValue: number }
+    >();
+    const flashByCampaign = new Map<
+      string,
+      { remainingQuota: number; maxDiscountPct: number; endsAt: string | null }
+    >();
+
+    if (slideCampaignIds.length > 0) {
+      const [promoRes, flashRes] = await Promise.all([
+        this.db.query<{
+          campaign_id: string;
+          code: string;
+          promo_type: string;
+          discount_value: string | number;
+        }>(
+          `
+          SELECT campaign_id, code, promo_type, discount_value
+          FROM promotions
+          WHERE campaign_id = ANY($1::uuid[])
+            AND status = 'ACTIVE'
+            AND COALESCE(is_private, FALSE) = FALSE
+            AND start_at <= $2::timestamptz
+            AND end_at > $2::timestamptz
+          ORDER BY discount_value DESC, created_at DESC
+          `,
+          [slideCampaignIds, effectiveNowIso],
+        ),
+        this.db.query<{
+          campaign_id: string;
+          remaining_quota: string | number;
+          max_pct: string | number;
+          ends_at: Date | string;
+        }>(
+          `
+          SELECT
+            fe.campaign_id,
+            COALESCE(SUM(GREATEST(0, fi.flash_quota - fi.flash_sold)), 0)::int AS remaining_quota,
+            COALESCE(
+              MAX(
+                CASE
+                  WHEN fi.regular_price_vnd > fi.flash_price_vnd AND fi.regular_price_vnd > 0
+                  THEN ROUND(((fi.regular_price_vnd - fi.flash_price_vnd)::numeric * 100.0) / fi.regular_price_vnd)
+                  ELSE 0
+                END
+              ),
+              0
+            )::int AS max_pct,
+            MIN(fe.ends_at) AS ends_at
+          FROM flash_sale_events fe
+          LEFT JOIN flash_sale_items fi ON fi.flash_sale_id = fe.id
+          WHERE fe.campaign_id = ANY($1::uuid[])
+            AND fe.status = 'ACTIVE'
+            AND fe.starts_at <= $2::timestamptz
+            AND fe.ends_at > $2::timestamptz
+          GROUP BY fe.campaign_id
+          `,
+          [slideCampaignIds, effectiveNowIso],
+        ),
+      ]);
+
+      for (const p of promoRes.rows) {
+        if (!voucherByCampaign.has(p.campaign_id)) {
+          voucherByCampaign.set(p.campaign_id, {
+            code: p.code,
+            promoType: p.promo_type,
+            discountValue: Number(p.discount_value ?? 0),
+          });
+        }
+      }
+      for (const f of flashRes.rows) {
+        flashByCampaign.set(f.campaign_id, {
+          remainingQuota: Math.max(0, Number(f.remaining_quota ?? 0)),
+          maxDiscountPct: Math.max(0, Math.min(100, Number(f.max_pct ?? 0))),
+          endsAt: f.ends_at ? toIso(f.ends_at) : null,
+        });
+      }
+    }
+
+    const activeSlides: HeroCarouselSlideDto[] = carouselSlots.map((slot) => {
+      const voucher = slot.campaignId ? voucherByCampaign.get(slot.campaignId) : undefined;
+      const flash = slot.campaignId ? flashByCampaign.get(slot.campaignId) : undefined;
+      const promoPct =
+        voucher?.promoType === 'PERCENT' ? Math.round(voucher.discountValue) : 0;
+      const maxDiscountPct = Math.max(flash?.maxDiscountPct ?? 0, promoPct, slot.slotKind === 'DEFAULT_FALLBACK' ? 20 : 0);
+      const discountLabel =
+        maxDiscountPct > 0
+          ? `Ưu đãi tới -${maxDiscountPct}%`
+          : voucher && voucher.promoType === 'FIXED'
+            ? `Giảm ${voucher.discountValue.toLocaleString('vi-VN')}₫`
+            : 'Freeship 100% đơn từ 50K';
+      const desktopVid = slot.videoDesktopUrl;
+      const mobileVid = slot.videoMobileUrl;
+      const videoWebmUrl =
+        desktopVid?.toLowerCase().endsWith('.webm')
+          ? desktopVid
+          : mobileVid?.toLowerCase().endsWith('.webm')
+            ? mobileVid
+            : null;
+      const videoMp4Url =
+        desktopVid && !desktopVid.toLowerCase().endsWith('.webm')
+          ? desktopVid
+          : mobileVid && !mobileVid.toLowerCase().endsWith('.webm')
+            ? mobileVid
+            : null;
+      const isDefault = slot.slotKind === 'DEFAULT_FALLBACK';
+      const liveHighlights: CampaignLiveHighlightsDto = {
+        discountLabel,
+        maxDiscountPct,
+        inStockDesignCount: slot.featuredLineItems.length,
+        voucherCode: voucher?.code ?? null,
+        remainingQuota: flash ? flash.remainingQuota : null,
+        endsAt: isDefault ? null : (flash?.endsAt ?? slot.endsAt),
+        statusLabel: slot.isTeaserPhase
+          ? 'Sắp mở bán'
+          : flash
+            ? `⚡ Còn ${flash.remainingQuota} suất Flash Sale`
+            : isDefault
+              ? 'Đang mở bán · Bảo hành 365 ngày'
+              : 'Đang diễn ra',
+      };
+
+      return {
+        slotId: slot.id,
+        campaignId: slot.campaignId,
+        campaignSlug: slot.campaignSlug,
+        campaignName: slot.campaignName,
+        slotKind: slot.slotKind,
+        targetScope: slot.targetScope,
+        displayMode: slot.displayMode,
+        priority: slot.priority,
+        categoryPillLabel: slot.categoryPillLabel,
+        badgeLabel:
+          slot.eyebrowText ||
+          (slot.targetBrandName && slot.targetProductLineName
+            ? `✦ ${slot.targetBrandName.toUpperCase()} · ${slot.targetProductLineName.toUpperCase()}`
+            : slot.campaignName || '✦ TRYVIBE MEN'),
+        headlineVi: slot.headlineVi,
+        subheadlineVi: slot.subheadlineVi ? slot.subheadlineVi.slice(0, 600) : null,
+        posterImageUrl: slot.posterImageUrl,
+        videoWebmUrl,
+        videoMp4Url,
+        primaryCtaLabel: slot.primaryCtaLabel,
+        primaryCtaUrl: slot.primaryCtaUrl ?? undefined,
+        secondaryCtaLabel: slot.secondaryCtaLabel,
+        secondaryCtaUrl: slot.secondaryCtaUrl ?? undefined,
+        startsAt: slot.startsAt,
+        endsAt: isDefault ? null : slot.endsAt,
+        autoSlideIntervalMs: slot.autoSlideIntervalMs,
+        includeFallbackInCarousel: slot.includeFallbackInCarousel,
+        showCountdown: slot.showCountdown || Boolean(flash),
+        brandSlug: slot.targetBrandSlug,
+        brandName: slot.targetBrandName,
+        lineSlug: slot.targetProductLineSlug,
+        lineName: slot.targetProductLineName,
+        liveHighlights,
+        promotedProducts: [],
+      };
+    });
+
+    // Compute nearest upcoming transition timestamp across ALL active & upcoming slots, campaigns & flash sales
     const transParams: unknown[] = [effectiveNowIso];
     let transExcludeSql = '';
     if (excludedIds.length > 0) {
@@ -1335,6 +1595,21 @@ export class HeroStageService {
           AND status IN ('SCHEDULED', 'ACTIVE')
           AND ends_at > $1::timestamptz
           ${transExcludeSql}
+        UNION ALL
+        SELECT starts_at AS transition_at
+        FROM marketing_campaigns
+        WHERE status IN ('SCHEDULED', 'ACTIVE')
+          AND starts_at > $1::timestamptz
+        UNION ALL
+        SELECT ends_at AS transition_at
+        FROM marketing_campaigns
+        WHERE status IN ('SCHEDULED', 'ACTIVE')
+          AND ends_at > $1::timestamptz
+        UNION ALL
+        SELECT ends_at AS transition_at
+        FROM flash_sale_events
+        WHERE status IN ('SCHEDULED', 'ACTIVE')
+          AND ends_at > $1::timestamptz
       ) transitions
       `,
       transParams,
@@ -1368,6 +1643,13 @@ export class HeroStageService {
       activeSlot,
       fallbackSlot,
       carouselSlots,
+      activeSlides,
+      trendingShowcaseItems: [],
+      autoSlideIntervalMs: activeSlot.autoSlideIntervalMs ?? HERO_AUTO_SLIDE_DEFAULT_MS,
+      includeFallbackInCarousel: Boolean(
+        carouselSlots.some((s) => s.includeFallbackInCarousel) ||
+          fallbackSlot.includeFallbackInCarousel,
+      ),
       activeCampaign,
       effectiveMediaMode: activeSlot.effectiveMediaMode,
       recommendedTtlSeconds,

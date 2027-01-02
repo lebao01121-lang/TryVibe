@@ -11,6 +11,7 @@ import {
 } from '../config/env';
 
 export const PRIVATE_DOCUMENTS_BUCKET = 'atelier-documents' as const;
+export const MAX_MEMORY_STORE_ENTRIES = 64;
 
 export interface StoredDocumentObject {
   buffer: Buffer;
@@ -64,6 +65,20 @@ export class DocumentStorageService implements OnModuleInit {
 
   getBucketName(): string {
     return this.minioCfg.documentsBucket || PRIVATE_DOCUMENTS_BUCKET;
+  }
+
+  getMemoryStoreSize(): number {
+    return this.memoryStore.size;
+  }
+
+  private putMemoryStore(key: string, body: Buffer, contentType: string): void {
+    this.memoryStore.delete(key);
+    this.memoryStore.set(key, { buffer: Buffer.from(body), contentType });
+    while (this.memoryStore.size > MAX_MEMORY_STORE_ENTRIES) {
+      const oldestKey = this.memoryStore.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.memoryStore.delete(oldestKey);
+    }
   }
 
   async onModuleInit(): Promise<void> {
@@ -250,9 +265,6 @@ export class DocumentStorageService implements OnModuleInit {
     const cleanKey = objectKey.replace(/^\/+/, '');
     const bucket = this.getBucketName();
 
-    // Always keep a fast in-memory copy for immediate reads during test/fallback runs
-    this.memoryStore.set(cleanKey, { buffer: Buffer.from(body), contentType });
-
     if (this.config.nodeEnv !== 'test' && (await this.ensurePrivateBucket())) {
       try {
         const canonicalUri = encodeS3Path(`/${bucket}/${cleanKey}`);
@@ -272,6 +284,7 @@ export class DocumentStorageService implements OnModuleInit {
           4_000,
         );
         if (res.ok) {
+          this.memoryStore.delete(cleanKey);
           return { bucket, objectKey: cleanKey, storageBackend: 'MINIO' };
         }
         this.logger.warn(
@@ -291,13 +304,16 @@ export class DocumentStorageService implements OnModuleInit {
       }
     }
 
+    // Bounded in-memory LRU cache only when MinIO is disabled/unavailable (test & local fallback)
+    this.putMemoryStore(cleanKey, body, contentType);
+
     // Isolated D:-drive fallback (never C:)
     try {
       const localPath = this.resolveLocalFallbackPath(cleanKey);
       fs.mkdirSync(path.dirname(localPath), { recursive: true });
       fs.writeFileSync(localPath, body);
     } catch {
-      // Memory store already retains the exact buffer
+      // Bounded memoryStore retains recent buffers
     }
 
     return { bucket, objectKey: cleanKey, storageBackend: 'LOCAL_FALLBACK' };
@@ -342,6 +358,8 @@ export class DocumentStorageService implements OnModuleInit {
 
     const mem = this.memoryStore.get(cleanKey);
     if (mem) {
+      this.memoryStore.delete(cleanKey);
+      this.memoryStore.set(cleanKey, mem);
       return {
         buffer: Buffer.from(mem.buffer),
         contentType: mem.contentType,

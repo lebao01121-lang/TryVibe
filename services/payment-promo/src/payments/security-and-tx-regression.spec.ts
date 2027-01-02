@@ -22,10 +22,15 @@ import type { PaymentRedisService } from '../cache/payment-redis.service';
 import {
   DEV_DEFAULT_SECRETS,
   loadPaymentPromoConfig,
+  resolveMinioDocumentsConfig,
+  resolveReceiptHmacSecret,
   type PaymentPromoConfig,
 } from '../config/env';
 import type { PaymentDbService } from '../db/payment-db.service';
-import { DocumentStorageService } from '../documents/document-storage.service';
+import {
+  DocumentStorageService,
+  MAX_MEMORY_STORE_ENTRIES,
+} from '../documents/document-storage.service';
 import { OrderTaxClientService } from '../documents/order-tax-client.service';
 import { EInvoiceController } from '../einvoice/einvoice.controller';
 import type { EInvoiceService } from '../einvoice/einvoice.service';
@@ -33,9 +38,12 @@ import { AffiliateAttributionController } from '../marketing/affiliate-attributi
 import type { AffiliateAttributionService } from '../marketing/affiliate-attribution.service';
 import { CampaignsFlashSaleService } from '../marketing/campaigns-flash-sale.service';
 import type { HeroStageService } from '../marketing/hero-stage.service';
-import type { KolEcosystemService } from '../marketing/kol-ecosystem.service';
+import { isSafeKolAssetUrl, KolEcosystemService } from '../marketing/kol-ecosystem.service';
 import { MarketingInternalController } from '../marketing/marketing-internal.controller';
-import { SocialPostsService } from '../marketing/social-posts.service';
+import {
+  dispatchPinnedOutboundWebhook,
+  resolveSafeOutboundWebhookTarget,
+} from '../marketing/outbound-webhook-ssrf.util';
 import type { PaymentEventPublisherService } from '../messaging/payment-event-publisher.service';
 import { PromotionsService } from '../promotions/promotions.service';
 import { ReceiptsService } from '../receipts/receipts.service';
@@ -96,14 +104,14 @@ function createConfig(tmpDir: string, overrides?: { socialWebhookSecret?: string
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact2',
       webhookApiKey: 'sepay-test-key',
@@ -172,7 +180,6 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
   let promotionsService: PromotionsService;
   let campaignsService: CampaignsFlashSaleService;
   let receiptsService: ReceiptsService;
-  let socialPostsService: SocialPostsService;
   let sepayAdapter: SePayAdapter;
   let orderTaxClient: OrderTaxClientService;
 
@@ -237,7 +244,6 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
     );
     promotionsService = new PromotionsService(dbService, redisStub, config);
     campaignsService = new CampaignsFlashSaleService(dbService, redisStub, config);
-    socialPostsService = new SocialPostsService(dbService, config);
   }, 90_000);
 
   afterEach(() => {
@@ -569,9 +575,7 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
     expect(new Set(receipts.map((r) => r.receiptNumber)).size).toBe(1);
   });
 
-  it('P1 #4a: social-posts blocks SSRF targets, sets redirect:error, omits signature instead of INTERNAL_SERVICE_SECRET fallback, and hides raw upstream error bodies', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch');
-
+  it('P1 #4a: outbound webhook guard blocks SSRF targets (loopback, RFC1918, cloud metadata, IPv6-mapped, non-HTTP schemes)', async () => {
     const ssrfTargets = [
       'http://127.0.0.1:4006/internal/orders',
       'http://localhost:4001/v1/auth/jwks',
@@ -588,53 +592,8 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
 
     for (const badUrl of ssrfTargets) {
       await expect(
-        socialPostsService.testWebhook({ webhookTargetUrl: badUrl }),
+        resolveSafeOutboundWebhookTarget(badUrl, 'production'),
       ).rejects.toMatchObject({ status: 400, errorCode: ErrorCode.VALIDATION_ERROR });
-    }
-    expect(fetchSpy).not.toHaveBeenCalled();
-
-    // When webhookSecret & SOCIAL_WEBHOOK_HMAC_SECRET are unset, NEVER fall back to INTERNAL_SERVICE_SECRET!
-    let capturedHeaders: Record<string, string> = {};
-    let capturedRedirect: string | undefined;
-    fetchSpy.mockImplementationOnce(async (_url, init) => {
-      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
-      capturedRedirect = init?.redirect;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    });
-
-    const prevEnvSecret = process.env.SOCIAL_WEBHOOK_HMAC_SECRET;
-    delete process.env.SOCIAL_WEBHOOK_HMAC_SECRET;
-    try {
-      const ping = await socialPostsService.testWebhook({
-        webhookTargetUrl: 'https://hooks.example.com/public-endpoint',
-      });
-      expect(ping.ok).toBe(true);
-      expect(ping.signatureHeader).toBeNull();
-      expect(capturedHeaders['X-TryVibe-Signature']).toBeUndefined();
-      expect(capturedRedirect).toBe('error');
-
-      // Non-2xx response on publishSocialPost MUST NOT reflect raw upstream response body!
-      const post = await socialPostsService.createSocialPost({
-        platform: 'WEBHOOK_CUSTOM',
-        publishMode: 'WEBHOOK_DISPATCH',
-        title: 'SSRF Error Sanitization Test',
-        captionVi: 'Caption test',
-        webhookTargetUrl: 'https://hooks.example.com/fail-endpoint',
-      });
-
-      fetchSpy.mockImplementationOnce(async () => {
-        return new Response('SENSITIVE_INTERNAL_DB_PASSWORD_BANNER_12345', { status: 502 });
-      });
-      const failedPublish = await socialPostsService.publishSocialPost(post.id);
-      expect(failedPublish.ok).toBe(false);
-      expect(failedPublish.signatureHeader).toBeNull();
-      expect(failedPublish.error).toBe('Webhook responded HTTP 502');
-      expect(failedPublish.error).not.toContain('SENSITIVE_INTERNAL_DB_PASSWORD_BANNER_12345');
-      expect(failedPublish.post.lastError).not.toContain('SENSITIVE_INTERNAL_DB_PASSWORD_BANNER_12345');
-    } finally {
-      if (prevEnvSecret !== undefined) {
-        process.env.SOCIAL_WEBHOOK_HMAC_SECRET = prevEnvSecret;
-      }
     }
   });
 
@@ -718,7 +677,6 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
       {} as HeroStageService,
       campaignsService,
       promotionsService,
-      socialPostsService,
       {} as KolEcosystemService,
       config,
     );
@@ -726,7 +684,6 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
     await expect(mktCtrl.approvePromotionHitl(randomUUID(), {}, {})).rejects.toMatchObject({ status: 403 });
     await expect(mktCtrl.killSwitchCampaign(randomUUID(), {}, {})).rejects.toMatchObject({ status: 403 });
     await expect(mktCtrl.approveKolSettlement(randomUUID(), {})).rejects.toMatchObject({ status: 403 });
-    await expect(mktCtrl.testSocialWebhook({}, {})).rejects.toMatchObject({ status: 403 });
 
     const einvCtrl = new EInvoiceController({} as EInvoiceService, config);
     await expect(
@@ -739,15 +696,15 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
     const affCtrl = new AffiliateAttributionController(
       {} as AffiliateAttributionService,
       promotionsService,
-      {} as KolEcosystemService,
       config,
     );
     await expect(affCtrl.recordOrderCommission({}, {})).rejects.toMatchObject({ status: 403 });
   });
 
-  it('P1 #4c: env.ts defaults SePay/VietQR to MB Bank 970422 / 0000000000 / TRYVIBE ATELIER, INVENTORY_SERVICE_URL to :4004, socialWebhookSecret to empty, and fails closed in NODE_ENV=production on default secrets', () => {
+  it('P1 #4c & Fix #9: env.ts keeps dev/test defaults working and fails closed in NODE_ENV=production OR APP_ENV=production on missing/default secrets (DB, Redis, RabbitMQ, MinIO, preview HMAC, webhooks)', () => {
     const savedKeys = [
       'NODE_ENV',
+      'APP_ENV',
       'INVENTORY_SERVICE_URL',
       'SOCIAL_WEBHOOK_HMAC_SECRET',
       'INTERNAL_SERVICE_SECRET',
@@ -756,6 +713,13 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
       'MOMO_WEBHOOK_SECRET',
       'SEPAY_WEBHOOK_API_KEY',
       'RECEIPT_HMAC_SECRET',
+      'PAYMENT_DATABASE_URL',
+      'REDIS_URL',
+      'RABBITMQ_URL',
+      'MINIO_ROOT_PASSWORD',
+      'MINIO_SECRET_KEY',
+      'HERO_PREVIEW_HMAC_SECRET',
+      'RECEIPT_PREVIEW_HMAC_SECRET',
       'VIETQR_PROVIDER',
       'VIETQR_BANK_BIN',
       'VIETQR_ACCOUNT_NO',
@@ -772,10 +736,34 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
       backup[key] = process.env[key];
     }
 
+    const setAllValidProdSecrets = () => {
+      process.env.INTERNAL_SERVICE_SECRET = 'prod-strong-internal-secret-99887766';
+      process.env.VIETQR_WEBHOOK_SECRET = 'prod-strong-vietqr-secret-99887766';
+      process.env.VNPAY_WEBHOOK_SECRET = 'prod-strong-vnpay-secret-99887766';
+      process.env.MOMO_WEBHOOK_SECRET = 'prod-strong-momo-secret-99887766';
+      process.env.SEPAY_WEBHOOK_API_KEY = 'prod-strong-sepay-key-99887766';
+      process.env.RECEIPT_HMAC_SECRET = 'prod-strong-receipt-secret-99887766';
+      process.env.PAYMENT_DATABASE_URL = 'postgresql://prod_pay:StrongDbPass99!@db.internal:5432/payment_db';
+      process.env.REDIS_URL = 'redis://:StrongRedisPass99!@redis.internal:6379';
+      process.env.RABBITMQ_URL = 'amqp://prod_mq:StrongMqPass99!@rmq.internal:5672';
+      process.env.MINIO_ROOT_PASSWORD = 'StrongMinioProdPassword99!';
+      process.env.MINIO_SECRET_KEY = '';
+      process.env.HERO_PREVIEW_HMAC_SECRET = 'prod-strong-preview-hmac-99887766';
+      process.env.RECEIPT_PREVIEW_HMAC_SECRET = '';
+    };
+
     try {
       process.env.NODE_ENV = 'test';
+      process.env.APP_ENV = '';
       process.env.INVENTORY_SERVICE_URL = '';
       process.env.SOCIAL_WEBHOOK_HMAC_SECRET = '';
+      process.env.PAYMENT_DATABASE_URL = '';
+      process.env.REDIS_URL = '';
+      process.env.RABBITMQ_URL = '';
+      process.env.MINIO_ROOT_PASSWORD = '';
+      process.env.MINIO_SECRET_KEY = '';
+      process.env.HERO_PREVIEW_HMAC_SECRET = '';
+      process.env.RECEIPT_PREVIEW_HMAC_SECRET = '';
       process.env.VIETQR_PROVIDER = '';
       process.env.VIETQR_BANK_BIN = '';
       process.env.VIETQR_ACCOUNT_NO = '';
@@ -794,36 +782,69 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
       expect(devCfg.vietqr).toEqual({
         bankBin: '970422',
         accountNo: '0000000000',
-        accountName: 'TRYVIBE ATELIER',
+        accountName: 'TRYVIBE FASHION STORE',
       });
       expect(devCfg.sepay.bankCode).toBe('MB');
       expect(devCfg.sepay.bankBin).toBe('970422');
       expect(devCfg.sepay.bankName).toContain('MB Bank');
       expect(devCfg.sepay.accountNo).toBe('0000000000');
-      expect(devCfg.sepay.accountName).toBe('TRYVIBE ATELIER');
+      expect(devCfg.sepay.accountName).toBe('TRYVIBE FASHION STORE');
       expect(devCfg.einvoice?.sellerBankAccount).toContain('0000000000');
       expect(devCfg.einvoice?.sellerBankAccount).not.toContain('088820269999');
 
-      // Production with dev defaults MUST fail closed!
-      process.env.NODE_ENV = 'production';
-      process.env.INTERNAL_SERVICE_SECRET = DEV_DEFAULT_SECRETS.INTERNAL_SERVICE_SECRET;
-      process.env.VIETQR_WEBHOOK_SECRET = DEV_DEFAULT_SECRETS.VIETQR_WEBHOOK_SECRET;
-      process.env.VNPAY_WEBHOOK_SECRET = DEV_DEFAULT_SECRETS.VNPAY_WEBHOOK_SECRET;
-      process.env.MOMO_WEBHOOK_SECRET = DEV_DEFAULT_SECRETS.MOMO_WEBHOOK_SECRET;
-      process.env.SEPAY_WEBHOOK_API_KEY = DEV_DEFAULT_SECRETS.SEPAY_WEBHOOK_API_KEY;
-      process.env.RECEIPT_HMAC_SECRET = DEV_DEFAULT_SECRETS.RECEIPT_HMAC_SECRET;
-      expect(() => loadPaymentPromoConfig()).toThrow(/SECURITY FAIL-CLOSED/);
+      // Production via NODE_ENV=production AND via APP_ENV=production (with NODE_ENV=development)
+      for (const mode of [
+        { nodeEnv: 'production', appEnv: '' },
+        { nodeEnv: 'development', appEnv: 'production' },
+      ]) {
+        process.env.NODE_ENV = mode.nodeEnv;
+        process.env.APP_ENV = mode.appEnv;
 
-      // Production with real distinct non-default secrets loads cleanly
-      process.env.INTERNAL_SERVICE_SECRET = 'prod-strong-internal-secret-99887766';
-      process.env.VIETQR_WEBHOOK_SECRET = 'prod-strong-vietqr-secret-99887766';
-      process.env.VNPAY_WEBHOOK_SECRET = 'prod-strong-vnpay-secret-99887766';
-      process.env.MOMO_WEBHOOK_SECRET = 'prod-strong-momo-secret-99887766';
-      process.env.SEPAY_WEBHOOK_API_KEY = 'prod-strong-sepay-key-99887766';
-      process.env.RECEIPT_HMAC_SECRET = 'prod-strong-receipt-secret-99887766';
-      const prodCfg = loadPaymentPromoConfig();
-      expect(prodCfg.nodeEnv).toBe('production');
-      expect(prodCfg.upstreams.inventoryServiceUrl).toBe('http://127.0.0.1:4004');
+        // Every individual newly-guarded secret missing or hardcoded default MUST fail closed
+        const badCases: Array<() => void> = [
+          () => { process.env.PAYMENT_DATABASE_URL = ''; },
+          () => { process.env.PAYMENT_DATABASE_URL = 'postgresql://svc_payment:Atelier_Pay2026!@127.0.0.1:5432/payment_db'; },
+          () => { process.env.REDIS_URL = ''; },
+          () => { process.env.REDIS_URL = 'redis://:Atelier_Redis2026!@127.0.0.1:6379'; },
+          () => { process.env.RABBITMQ_URL = ''; },
+          () => { process.env.RABBITMQ_URL = 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672'; },
+          () => { process.env.MINIO_ROOT_PASSWORD = ''; },
+          () => { process.env.MINIO_ROOT_PASSWORD = 'Atelier_Minio2026!'; },
+          () => { process.env.HERO_PREVIEW_HMAC_SECRET = ''; },
+          () => { process.env.HERO_PREVIEW_HMAC_SECRET = DEV_DEFAULT_SECRETS.HERO_PREVIEW_HMAC_SECRET; },
+          () => { process.env.HERO_PREVIEW_HMAC_SECRET = process.env.INTERNAL_SERVICE_SECRET; },
+        ];
+
+        for (const mutate of badCases) {
+          setAllValidProdSecrets();
+          mutate();
+          expect(() => loadPaymentPromoConfig()).toThrow(/SECURITY FAIL-CLOSED/);
+        }
+
+        // All real distinct non-default secrets loads cleanly
+        setAllValidProdSecrets();
+        const prodCfg = loadPaymentPromoConfig();
+        expect(prodCfg.marketing?.previewHmacSecret).toBe('prod-strong-preview-hmac-99887766');
+        expect(prodCfg.marketing?.previewHmacSecret).not.toBe(prodCfg.internalServiceSecret);
+        expect(prodCfg.upstreams.inventoryServiceUrl).toBe('http://127.0.0.1:4004');
+
+        // Helper fallbacks refuse hardcoded defaults in production
+        process.env.RECEIPT_HMAC_SECRET = DEV_DEFAULT_SECRETS.RECEIPT_HMAC_SECRET;
+        process.env.MINIO_ROOT_PASSWORD = DEV_DEFAULT_SECRETS.MINIO_ROOT_PASSWORD;
+        const strippedCfg: PaymentPromoConfig = { ...prodCfg, receipts: undefined, minio: undefined };
+        expect(resolveReceiptHmacSecret(strippedCfg)).toBe('');
+        expect(resolveMinioDocumentsConfig(strippedCfg).secretKey).toBe('');
+      }
+
+      // RECEIPT_PREVIEW_HMAC_SECRET alias also satisfies prod previewHmacSecret guard
+      process.env.NODE_ENV = 'production';
+      process.env.APP_ENV = '';
+      setAllValidProdSecrets();
+      process.env.HERO_PREVIEW_HMAC_SECRET = '';
+      process.env.RECEIPT_PREVIEW_HMAC_SECRET = 'prod-strong-receipt-preview-hmac-99';
+      expect(loadPaymentPromoConfig().marketing?.previewHmacSecret).toBe(
+        'prod-strong-receipt-preview-hmac-99',
+      );
     } finally {
       for (const key of savedKeys) {
         if (backup[key] === undefined) {
@@ -832,6 +853,145 @@ describe('Payment-Promo Security & SQL Transaction Concurrency Regressions (P0â€
           process.env[key] = backup[key];
         }
       }
+    }
+  });
+
+  it('Phase 2D #10-payment: 100 PDF uploads never grow memoryStore unboundedly (0 in MinIO mode, <=64 LRU in fallback mode)', async () => {
+    const prodMinioCfg = { ...createConfig(tmpRoot), nodeEnv: 'production' };
+    const prodStorage = new DocumentStorageService(prodMinioCfg);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      return new Response('', { status: 200 });
+    });
+
+    try {
+      for (let i = 0; i < 100; i += 1) {
+        const res = await prodStorage.putObject(
+          `receipts/prod-doc-${i}.pdf`,
+          Buffer.from(`%PDF-1.4 prod-${i}`),
+          'application/pdf',
+        );
+        expect(res.storageBackend).toBe('MINIO');
+      }
+      // Production MinIO success path MUST NOT clone PDFs into memoryStore
+      expect(prodStorage.getMemoryStoreSize()).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Fallback/test mode caps memoryStore at MAX_MEMORY_STORE_ENTRIES (64) with LRU eviction & disk fallback read
+    const fallbackStorage = new DocumentStorageService(createConfig(tmpRoot));
+    for (let i = 0; i < 100; i += 1) {
+      const res = await fallbackStorage.putObject(
+        `receipts/fallback-doc-${i}.pdf`,
+        Buffer.from(`%PDF-1.4 fallback-${i}`),
+        'application/pdf',
+      );
+      expect(res.storageBackend).toBe('LOCAL_FALLBACK');
+    }
+    expect(fallbackStorage.getMemoryStoreSize()).toBeLessThanOrEqual(MAX_MEMORY_STORE_ENTRIES);
+    expect(fallbackStorage.getMemoryStoreSize()).toBe(MAX_MEMORY_STORE_ENTRIES);
+
+    // Evicted early key still resolves from local disk fallback
+    const evictedObj = await fallbackStorage.getObject('receipts/fallback-doc-0.pdf');
+    expect(evictedObj?.buffer.toString('utf8')).toBe('%PDF-1.4 fallback-0');
+  });
+
+  it('Phase 2D #15c: pins single-lookup validated IP against DNS rebinding TOCTOU and blocks private IPs & 3xx redirects', async () => {
+    // Simulated TTL=0 DNS rebinding resolver: 1st call returns public IP, 2nd call would return loopback
+    let lookupCalls = 0;
+    const rebindingLookup = async () => {
+      lookupCalls += 1;
+      return lookupCalls === 1
+        ? [{ address: '93.184.216.34', family: 4 }]
+        : [{ address: '127.0.0.1', family: 4 }];
+    };
+
+    const resolved = await resolveSafeOutboundWebhookTarget(
+      'https://rebind.example.com/hook',
+      'production',
+      rebindingLookup,
+    );
+    expect(lookupCalls).toBe(1);
+    expect(resolved.pinnedIp).toBe('93.184.216.34');
+    expect(resolved.ipFamily).toBe(4);
+
+    // Mixed public + cloud metadata IP in single DNS answer MUST reject with 400
+    await expect(
+      resolveSafeOutboundWebhookTarget('https://dual.example.com/hook', 'production', async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '169.254.169.254', family: 4 },
+      ]),
+    ).rejects.toMatchObject({ status: 400, errorCode: ErrorCode.VALIDATION_ERROR });
+
+    // dispatchPinnedOutboundWebhook refuses private/missing pinned IPs even if constructed manually
+    await expect(
+      dispatchPinnedOutboundWebhook(
+        {
+          url: 'https://rebind.example.com/hook',
+          parsed: new URL('https://rebind.example.com/hook'),
+          hostname: 'rebind.example.com',
+          pinnedIp: '127.0.0.1',
+          ipFamily: 4,
+        },
+        { headers: {}, body: '{}', timeoutMs: 2_000, nodeEnv: 'production' },
+      ),
+    ).rejects.toThrow(/missing or unsafe pinned IP/i);
+
+    // 3xx redirect MUST be blocked without following
+    const redirectSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } }),
+      );
+    try {
+      await expect(
+        dispatchPinnedOutboundWebhook(resolved, {
+          headers: {},
+          body: '{}',
+          timeoutMs: 2_000,
+          nodeEnv: 'test',
+        }),
+      ).rejects.toThrow(/redirect blocked/i);
+    } finally {
+      redirectSpy.mockRestore();
+    }
+  });
+
+  it('Phase 2D #15d: KOL deliverable & payment advice URLs reject javascript:, data:, //, and control chars', async () => {
+    expect(isSafeKolAssetUrl('https://tiktok.com/@kol/video/123')).toBe(true);
+    expect(isSafeKolAssetUrl('http://cdn.tryvibe.local/unc.jpg')).toBe(true);
+    expect(isSafeKolAssetUrl('/storage/kol-unc/payment-1.jpg')).toBe(true);
+    for (const bad of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      '//evil.example/unc.jpg',
+      '/\\evil.example/unc.jpg',
+      '/storage/../secret.jpg',
+      'https://ok.example/a\nX-Inject: 1',
+    ]) {
+      expect(isSafeKolAssetUrl(bad)).toBe(false);
+    }
+
+    const kolService = new KolEcosystemService(
+      dbService,
+      {} as AffiliateAttributionService,
+      promotionsService,
+      campaignsService,
+      {} as HeroStageService,
+      createConfig(tmpRoot),
+    );
+    const fakeId = randomUUID();
+
+    for (const badUrl of ['javascript:alert(1)', 'data:text/html,hi', '//evil.example/a']) {
+      await expect(
+        kolService.updateSeedingDeliverable(fakeId, { contentDeliverableUrl: badUrl }),
+      ).rejects.toMatchObject({ status: 400, errorCode: ErrorCode.VALIDATION_ERROR });
+      await expect(
+        kolService.markSettlementPaid(fakeId, {
+          bankRefCode: 'FT260001234',
+          paymentAdviceUrl: badUrl,
+        }),
+      ).rejects.toMatchObject({ status: 400, errorCode: ErrorCode.VALIDATION_ERROR });
     }
   });
 });

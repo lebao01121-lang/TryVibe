@@ -16,6 +16,7 @@ import {
 import type { Request } from 'express';
 import {
   createApiResponse,
+  readSingleHeader,
   type ApiResponse,
   type PnlWaterfallResponse,
   type SePaySyncResultDTO,
@@ -46,21 +47,9 @@ import {
   type WebhookProcessResult,
 } from './payments.service';
 
-function readSingleHeader(headers: HeaderBag, name: string): string | null {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  const candidate = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof candidate !== 'string') {
-    return null;
-  }
-  const trimmed = candidate.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
 function extractClientIp(headers: HeaderBag, req?: Request): string | null {
   return (
     readSingleHeader(headers, 'x-client-ip') ??
-    readSingleHeader(headers, 'x-forwarded-for') ??
-    req?.ip ??
     req?.socket?.remoteAddress ??
     null
   );
@@ -106,12 +95,17 @@ export class PaymentsController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PaymentReturnVerificationDTO>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.paymentsService.handlePaymentReturn(
       query,
       correlationId,
       traceparent,
+      {
+        userId: readSingleHeader(headers, 'x-user-id'),
+        guestSessionId: readSingleHeader(headers, 'x-guest-session-id'),
+      },
     );
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -238,6 +232,7 @@ export class PaymentsController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<SimulateSePayWebhookResult>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.paymentsService.simulateSePayWebhook(
@@ -285,15 +280,20 @@ export class PaymentsController {
     if (provider.trim().toLowerCase() === 'vnpay') {
       return this.paymentsService.handleVnpayIpn(query, correlationId, traceparent);
     }
+    assertInternalSecret(headers, this.config);
     const data = await this.paymentsService.handlePaymentReturn(
       query,
       correlationId,
       traceparent,
+      {
+        userId: readSingleHeader(headers, 'x-user-id'),
+        guestSessionId: readSingleHeader(headers, 'x-guest-session-id'),
+      },
     );
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
-  @Post('webhooks/payments/:provider')
+  @Post(['webhooks/payments/:provider', 'payments/webhooks/:provider'])
   @HttpCode(HttpStatus.OK)
   async handleWebhook(
     @Param('provider') provider: string,
@@ -301,32 +301,6 @@ export class PaymentsController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
     @Req() req: RawBodyRequest<Request>,
-  ): Promise<
-    ApiResponse<WebhookProcessResult> | VnpayIpnResponseDTO | SePayWebhookResponseDTO
-  > {
-    return this.dispatchLegacyWebhook(provider, query, body, headers, req);
-  }
-
-  @Post('payments/webhooks/:provider')
-  @HttpCode(HttpStatus.OK)
-  async handlePaymentsWebhookAlias(
-    @Param('provider') provider: string,
-    @Query() query: Record<string, unknown>,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-    @Req() req: RawBodyRequest<Request>,
-  ): Promise<
-    ApiResponse<WebhookProcessResult> | VnpayIpnResponseDTO | SePayWebhookResponseDTO
-  > {
-    return this.dispatchLegacyWebhook(provider, query, body, headers, req);
-  }
-
-  private async dispatchLegacyWebhook(
-    provider: string,
-    query: Record<string, unknown>,
-    body: unknown,
-    headers: HeaderBag,
-    req: RawBodyRequest<Request>,
   ): Promise<
     ApiResponse<WebhookProcessResult> | VnpayIpnResponseDTO | SePayWebhookResponseDTO
   > {
@@ -406,6 +380,7 @@ export class PaymentsController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<DevSimulateWebhookResult>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.paymentsService.devSimulateWebhook(body, correlationId, traceparent);

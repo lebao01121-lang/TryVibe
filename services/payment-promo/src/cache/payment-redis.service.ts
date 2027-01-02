@@ -1,4 +1,4 @@
-import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { createRedisClient, type AtelierRedisClient } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import {
@@ -7,7 +7,9 @@ import {
   type PaymentPromoConfig,
 } from '../config/env';
 
-const FLASH_SALE_RESERVE_LUA = `
+export const PAYMENT_REDIS_CLIENT_OVERRIDE = 'PAYMENT_REDIS_CLIENT_OVERRIDE';
+
+export const FLASH_SALE_RESERVE_LUA = `
 local soldKey = KEYS[1]
 local userKey = KEYS[2]
 local qty = tonumber(ARGV[1])
@@ -41,7 +43,7 @@ redis.call('EXPIRE', userKey, ttl)
 return {1, 'OK', nextSold, nextUser}
 `;
 
-const FLASH_SALE_RELEASE_LUA = `
+export const FLASH_SALE_RELEASE_LUA = `
 local soldKey = KEYS[1]
 local userKey = KEYS[2]
 local qty = tonumber(ARGV[1])
@@ -87,8 +89,13 @@ export class PaymentRedisService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger(SERVICE_NAME);
   private readonly client: AtelierRedisClient;
 
-  constructor(@Inject(PAYMENT_CONFIG_TOKEN) private readonly config: PaymentPromoConfig) {
-    this.client = createRedisClient({ url: this.config.infra.redisUrl });
+  constructor(
+    @Inject(PAYMENT_CONFIG_TOKEN) private readonly config: PaymentPromoConfig,
+    @Optional()
+    @Inject(PAYMENT_REDIS_CLIENT_OVERRIDE)
+    clientOverride?: AtelierRedisClient,
+  ) {
+    this.client = clientOverride ?? createRedisClient({ url: this.config.infra.redisUrl });
   }
 
   async onModuleInit(): Promise<void> {

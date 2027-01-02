@@ -9,6 +9,7 @@ import { createApiErrorResponse, ErrorCode } from '@atelier/contracts';
 import {
   createLogger,
   getOrCreateCorrelationId,
+  mapHttpStatusToErrorCode,
   type HeaderBag,
 } from '@atelier/observability';
 import type { Request, Response } from 'express';
@@ -27,29 +28,6 @@ export class CartApiException extends HttpException {
     super({ code: errorCode, message, details }, status);
     this.errorCode = errorCode;
     this.details = details;
-  }
-}
-
-function mapHttpStatusToErrorCode(status: number): ErrorCode {
-  switch (status) {
-    case HttpStatus.BAD_REQUEST:
-    case HttpStatus.UNPROCESSABLE_ENTITY:
-      return ErrorCode.VALIDATION_ERROR;
-    case HttpStatus.UNAUTHORIZED:
-      return ErrorCode.UNAUTHORIZED;
-    case HttpStatus.FORBIDDEN:
-      return ErrorCode.FORBIDDEN;
-    case HttpStatus.NOT_FOUND:
-      return ErrorCode.NOT_FOUND;
-    case HttpStatus.CONFLICT:
-      return ErrorCode.CONFLICT;
-    case HttpStatus.TOO_MANY_REQUESTS:
-      return ErrorCode.RATE_LIMITED;
-    case HttpStatus.SERVICE_UNAVAILABLE:
-    case HttpStatus.BAD_GATEWAY:
-      return ErrorCode.DEPENDENCY_UNAVAILABLE;
-    default:
-      return ErrorCode.INTERNAL_ERROR;
   }
 }
 

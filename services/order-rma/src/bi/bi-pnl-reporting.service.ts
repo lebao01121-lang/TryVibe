@@ -9,6 +9,7 @@ import {
 import {
   BiPnlWaterfallLayerCode,
   OrderStatus,
+  toIso,
   type BiLedgerReconciliationDto,
   type BiPnlDailyPointDto,
   type BiPnlDimensionBreakdownDto,
@@ -217,14 +218,7 @@ function unassignToNull(value: string | null | undefined): string | null {
   return value;
 }
 
-function toIsoString(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
-  }
-  return new Date().toISOString();
-}
+const toIsoString = toIso;
 
 @Injectable()
 export class BiPnlReportingService
@@ -236,6 +230,7 @@ export class BiPnlReportingService
   private refreshInFlight = false;
   private lastRefreshMode: 'CONCURRENTLY' | 'STANDARD' = 'CONCURRENTLY';
   private lastRefreshedAt: string | null = null;
+  private lastBackgroundWatermark: string | null = null;
 
   constructor(
     private readonly db: OrderDbService,
@@ -279,18 +274,36 @@ export class BiPnlReportingService
     }
   }
 
-  private async runPeriodicRefreshSafe(): Promise<void> {
+  private async computeBackgroundWatermark(): Promise<string> {
+    const res = await this.db.query<{ c: string | number; m: string | null }>(
+      `SELECT COUNT(*)::int AS c, COALESCE(MAX(updated_at)::text, '') AS m FROM orders`,
+    );
+    const row = res.rows[0];
+    return `${toInt(row?.c)}:${String(row?.m ?? '')}`;
+  }
+
+  public async runPeriodicRefreshSafe(): Promise<{
+    skipped: boolean;
+    watermark: string | null;
+  }> {
     if (this.refreshInFlight || !this.db.isReady()) {
-      return;
+      return { skipped: true, watermark: this.lastBackgroundWatermark };
     }
     this.refreshInFlight = true;
     try {
+      const watermark = await this.computeBackgroundWatermark();
+      if (this.lastBackgroundWatermark !== null && watermark === this.lastBackgroundWatermark) {
+        return { skipped: true, watermark };
+      }
       await this.refreshBiDailyPnlFacts();
+      this.lastBackgroundWatermark = watermark;
+      return { skipped: false, watermark };
     } catch (error: unknown) {
       this.logger.warn(
         { err: error instanceof Error ? error.message : String(error) },
         'Periodic BI P&L fact refresh warning (non-fatal)',
       );
+      return { skipped: true, watermark: this.lastBackgroundWatermark };
     } finally {
       this.refreshInFlight = false;
     }

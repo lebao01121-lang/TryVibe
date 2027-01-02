@@ -5,6 +5,7 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Post,
 } from '@nestjs/common';
@@ -15,13 +16,20 @@ import {
   type SavedOutfitDto,
 } from '@atelier/contracts';
 import type { HeaderBag } from '@atelier/observability';
-import { SERVICE_NAME } from '../config/env';
+import {
+  CART_CONFIG_TOKEN,
+  SERVICE_NAME,
+  type CartOutfitConfig,
+} from '../config/env';
 import { CartOutfitService } from './cart-outfit.service';
-import { extractCartActor } from './cart.controller';
+import { assertInternalSecret, extractCartActor } from './cart.controller';
 
 @Controller('v1/outfits')
 export class OutfitsController {
-  constructor(private readonly cartService: CartOutfitService) {}
+  constructor(
+    @Inject(CART_CONFIG_TOKEN) private readonly config: CartOutfitConfig,
+    private readonly cartService: CartOutfitService,
+  ) {}
 
   @Post('preview')
   @HttpCode(HttpStatus.OK)
@@ -42,6 +50,7 @@ export class OutfitsController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<SavedOutfitDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractCartActor(headers);
     const data = await this.cartService.createSavedOutfit(body, actor);
     return createApiResponse(data, {
@@ -54,6 +63,7 @@ export class OutfitsController {
   async listMySavedOutfits(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<SavedOutfitDto[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractCartActor(headers);
     const data = await this.cartService.listMySavedOutfits(actor);
     return createApiResponse(data, {

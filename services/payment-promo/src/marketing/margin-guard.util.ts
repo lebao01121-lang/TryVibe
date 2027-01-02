@@ -113,7 +113,10 @@ export function evaluateMarginGuard(params: {
 }
 
 /**
- * Best-effort internal lookup of SKU WAC/cost from inventory service (strictly internal; never exposed).
+ * Best-effort internal lookup of SKU Moving WAC / unit cost from inventory service
+ * (strictly internal; NEVER exposed to non-cost-authorized roles).
+ * Supports both `/v1/inventory/internal/sku-wac?skuIds=...` and the canonical
+ * `services/inventory` (`:4004`) `/v1/inventory/valuations` Moving WAC endpoint.
  */
 export async function fetchInternalSkuCostsMap(params: {
   inventoryServiceUrl?: string;
@@ -121,51 +124,151 @@ export async function fetchInternalSkuCostsMap(params: {
   skuIds: readonly string[];
 }): Promise<Map<string, number>> {
   const out = new Map<string, number>();
-  const baseUrl = params.inventoryServiceUrl?.trim();
+  const baseUrl = params.inventoryServiceUrl?.trim().replace(/\/+$/, '');
   const uniqueSkus = Array.from(new Set(params.skuIds.map((s) => s.trim()).filter(Boolean)));
   if (!baseUrl || uniqueSkus.length === 0) {
     return out;
   }
 
+  const recordCost = (key: string | undefined | null, rawCost: unknown): void => {
+    const clean = key?.trim();
+    const cost = Number(rawCost ?? 0);
+    if (!clean || !Number.isFinite(cost) || cost <= 0) {
+      return;
+    }
+    const rounded = Math.round(cost);
+    const prev = out.get(clean) ?? 0;
+    if (rounded > prev) {
+      out.set(clean, rounded);
+    }
+    const upper = clean.toUpperCase();
+    const prevUpper = out.get(upper) ?? 0;
+    if (rounded > prevUpper) {
+      out.set(upper, rounded);
+    }
+  };
+
+  type ValuationLikeRow = {
+    skuId?: string;
+    skuCode?: string;
+    wacVnd?: number;
+    weightedAvgCostVnd?: number;
+    unitCostVnd?: number;
+    lastGrnUnitCostVnd?: number | null;
+    onHandQty?: number;
+  };
+
+  const ingestValuationItems = (items: readonly ValuationLikeRow[]): void => {
+    // Aggregate weighted average across multi-warehouse rows when onHandQty > 0
+    const agg = new Map<string, { weightedSum: number; qtySum: number; maxCost: number; codes: Set<string> }>();
+    for (const entry of items) {
+      const idKey = entry.skuId?.trim() || entry.skuCode?.trim();
+      const rawCost = Number(
+        entry.weightedAvgCostVnd ??
+          entry.wacVnd ??
+          entry.unitCostVnd ??
+          entry.lastGrnUnitCostVnd ??
+          0,
+      );
+      if (!idKey || !Number.isFinite(rawCost) || rawCost <= 0) {
+        continue;
+      }
+      const qty = Math.max(0, Number(entry.onHandQty ?? 0));
+      const cur = agg.get(idKey) ?? { weightedSum: 0, qtySum: 0, maxCost: 0, codes: new Set<string>() };
+      if (qty > 0) {
+        cur.weightedSum += rawCost * qty;
+        cur.qtySum += qty;
+      }
+      if (rawCost > cur.maxCost) {
+        cur.maxCost = rawCost;
+      }
+      if (entry.skuId?.trim()) cur.codes.add(entry.skuId.trim());
+      if (entry.skuCode?.trim()) cur.codes.add(entry.skuCode.trim());
+      agg.set(idKey, cur);
+    }
+
+    for (const bucket of agg.values()) {
+      const resolvedWac =
+        bucket.qtySum > 0 ? Math.round(bucket.weightedSum / bucket.qtySum) : Math.round(bucket.maxCost);
+      for (const alias of bucket.codes) {
+        recordCost(alias, resolvedWac);
+      }
+    }
+  };
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1_500);
   try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'x-internal-secret': params.internalServiceSecret ?? '',
+    };
+
+    // 1. Direct internal batch endpoint (fast path / backward-compatible hook)
     const resp = await fetch(
-      `${baseUrl.replace(/\/+$/, '')}/v1/inventory/internal/sku-wac?skuIds=${encodeURIComponent(uniqueSkus.join(','))}`,
+      `${baseUrl}/v1/inventory/internal/sku-wac?skuIds=${encodeURIComponent(uniqueSkus.join(','))}`,
       {
         method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'x-internal-secret': params.internalServiceSecret ?? '',
-        },
+        headers,
         signal: controller.signal,
       },
-    );
-    if (!resp.ok) {
-      return out;
-    }
-    const body = (await resp.json().catch(() => null)) as {
-      data?: Record<string, number> | Array<{ skuId?: string; wacVnd?: number; unitCostVnd?: number }>;
-      items?: Array<{ skuId?: string; wacVnd?: number; unitCostVnd?: number }>;
-    } | null;
-    const rawItems = Array.isArray(body?.data)
-      ? body.data
-      : Array.isArray(body?.items)
-        ? body.items
-        : null;
-    if (rawItems) {
-      for (const entry of rawItems) {
-        const skuId = entry.skuId?.trim();
-        const cost = Number(entry.wacVnd ?? entry.unitCostVnd ?? 0);
-        if (skuId && Number.isFinite(cost) && cost > 0) {
-          out.set(skuId, Math.round(cost));
+    ).catch(() => null);
+
+    if (resp?.ok) {
+      const body = (await resp.json().catch(() => null)) as {
+        data?:
+          | Record<string, number>
+          | ValuationLikeRow[]
+          | { items?: ValuationLikeRow[] };
+        items?: ValuationLikeRow[];
+      } | null;
+      const rawItems = Array.isArray(body?.data)
+        ? body.data
+        : Array.isArray(body?.items)
+          ? body.items
+          : body?.data &&
+              typeof body.data === 'object' &&
+              Array.isArray((body.data as { items?: ValuationLikeRow[] }).items)
+            ? (body.data as { items: ValuationLikeRow[] }).items
+            : null;
+      if (rawItems) {
+        ingestValuationItems(rawItems);
+      } else if (body?.data && typeof body.data === 'object') {
+        for (const [skuKey, val] of Object.entries(body.data as Record<string, unknown>)) {
+          recordCost(skuKey, val);
         }
       }
-    } else if (body?.data && typeof body.data === 'object') {
-      for (const [skuId, val] of Object.entries(body.data)) {
-        const cost = Number(val);
-        if (skuId && Number.isFinite(cost) && cost > 0) {
-          out.set(skuId, Math.round(cost));
+    }
+
+    // 2. Canonical services/inventory (:4004) Moving WAC endpoint fallback (`/v1/inventory/valuations`)
+    const unresolvedSkus = uniqueSkus.filter(
+      (sku) => !out.has(sku) && !out.has(sku.toUpperCase()),
+    );
+    if (unresolvedSkus.length > 0) {
+      const valuationsUrl =
+        unresolvedSkus.length === 1
+          ? `${baseUrl}/v1/inventory/valuations?skuId=${encodeURIComponent(unresolvedSkus[0]!)}`
+          : `${baseUrl}/v1/inventory/valuations`;
+      const valResp = await fetch(valuationsUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      }).catch(() => null);
+
+      if (valResp?.ok) {
+        const valBody = (await valResp.json().catch(() => null)) as {
+          data?: { items?: ValuationLikeRow[] } | ValuationLikeRow[];
+          items?: ValuationLikeRow[];
+        } | null;
+        const valItems = Array.isArray(valBody?.data)
+          ? valBody.data
+          : valBody?.data && Array.isArray(valBody.data.items)
+            ? valBody.data.items
+            : Array.isArray(valBody?.items)
+              ? valBody.items
+              : [];
+        if (valItems.length > 0) {
+          ingestValuationItems(valItems);
         }
       }
     }

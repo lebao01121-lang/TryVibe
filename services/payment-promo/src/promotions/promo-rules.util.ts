@@ -13,11 +13,26 @@ export type PromotionStackingGroupCode = PromotionStackingGroup;
 export type PromotionRuleJsonb = ContractPromotionRuleJsonb;
 
 export const LOYALTY_TIER_RANK: Record<LoyaltyTierCode, number> = {
-  BRONZE: 1,
+  SLEEPING: 0,
+  MEMBER: 1,
   SILVER: 2,
   GOLD: 3,
-  DIAMOND: 4,
+  PLATINUM: 4,
+  DIAMOND: 5,
 };
+
+export function isYaMeDeepPromoLine(item: {
+  unitPriceVnd: number;
+  basePriceVnd?: number;
+  isDeepPromoItem?: boolean;
+}): boolean {
+  if (item.isDeepPromoItem) return true;
+  return Boolean(
+    item.basePriceVnd &&
+      item.basePriceVnd > 0 &&
+      (item.basePriceVnd - item.unitPriceVnd) / item.basePriceVnd >= 0.195,
+  );
+}
 
 export const LoyaltyTierCodeSchema = LoyaltyTierSchema;
 export const PromotionStackingGroupCodeSchema = PromotionStackingGroupSchema;
@@ -129,7 +144,15 @@ export function parsePromotionRuleJsonb(
 export function normalizeLoyaltyTier(raw: string | null | undefined): LoyaltyTierCode | null {
   if (!raw) return null;
   const upper = raw.trim().toUpperCase();
-  if (upper === 'BRONZE' || upper === 'SILVER' || upper === 'GOLD' || upper === 'DIAMOND') {
+  if (upper === 'BRONZE') return 'MEMBER';
+  if (
+    upper === 'SLEEPING' ||
+    upper === 'MEMBER' ||
+    upper === 'SILVER' ||
+    upper === 'GOLD' ||
+    upper === 'PLATINUM' ||
+    upper === 'DIAMOND'
+  ) {
     return upper;
   }
   return null;

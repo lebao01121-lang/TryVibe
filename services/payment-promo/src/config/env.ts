@@ -1,26 +1,27 @@
 import * as path from 'node:path';
-import { loadRootEnv } from '@atelier/db-client';
+import { YAME_FREESHIP_THRESHOLD_VND } from '@atelier/contracts';
+import {
+  isAllowedCorsOrigin,
+  loadRootEnv,
+  parseCorsOrigins,
+  parseIsolatedDatabaseTarget,
+  parsePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
 import { resolveSePayBankMeta } from '../payments/adapters/sepay-banks';
+
+export { isAllowedCorsOrigin, isProductionRuntime };
 
 export const SERVICE_NAME = '@atelier/payment-promo';
 export const BOUNDED_CONTEXT = 'payment-promo';
 export const DEFAULT_PORT = 4007;
 export const DATABASE_ENV_VAR = 'PAYMENT_DATABASE_URL';
 export const EXPECTED_DATABASE_NAME = 'payment_db';
-export const FREE_SHIP_THRESHOLD_VND = 2_000_000;
+export const FREE_SHIP_THRESHOLD_VND = YAME_FREESHIP_THRESHOLD_VND;
+const DEFAULT_PAYMENT_DATABASE_URL =
+  'postgresql://svc_payment:Atelier_Pay2026!@127.0.0.1:5432/payment_db?schema=public';
 
 export type VietQrProviderPreference = 'sepay' | 'payos' | 'auto';
-
-const DEFAULT_CORS_ORIGINS = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:4000',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'http://127.0.0.1:4000',
-  'https://localhost',
-  'https://admin.localhost',
-] as const;
 
 export interface PaymentPromoConfig {
   serviceName: string;
@@ -127,10 +128,13 @@ export interface PaymentPromoConfig {
     provider: 'SANDBOX_LOCAL' | 'MISA_MEINVOICE' | 'VNPT_INVOICE' | 'VIETTEL_SINVOICE';
     defaultVatRatePct: number;
     defaultSymbol: string;
+    agencyDisplayName?: string;
     sellerTaxCode: string;
     sellerLegalName: string;
     sellerAddress: string;
     sellerBankAccount: string;
+    hotlinePhone?: string;
+    billingEmail?: string;
     misa: {
       apiUrl: string;
       appId: string;
@@ -154,30 +158,6 @@ export interface PaymentPromoConfig {
   };
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
-}
-
-function parseCorsOrigins(raw: string | undefined): string[] {
-  const merged = new Set<string>(DEFAULT_CORS_ORIGINS);
-  if (raw && raw.trim() !== '') {
-    for (const entry of raw.split(',')) {
-      const cleaned = entry.trim().replace(/\/+$/, '');
-      if (cleaned) {
-        merged.add(cleaned);
-      }
-    }
-  }
-  return Array.from(merged);
-}
-
 export const DEV_DEFAULT_SECRETS = {
   INTERNAL_SERVICE_SECRET: 'Atelier_Internal_Svc_2026!',
   VIETQR_WEBHOOK_SECRET: 'Atelier_VietQR_Hmac_2026!',
@@ -185,55 +165,18 @@ export const DEV_DEFAULT_SECRETS = {
   MOMO_WEBHOOK_SECRET: 'Atelier_MoMo_Hmac_2026!',
   SEPAY_WEBHOOK_API_KEY: 'Atelier_SePay_ApiKey_2026!',
   RECEIPT_HMAC_SECRET: 'Atelier_Receipt_Hmac_2026!',
+  MINIO_ROOT_PASSWORD: 'Atelier_Minio2026!',
+  HERO_PREVIEW_HMAC_SECRET: 'Atelier_Hero_Preview_Hmac_2026!',
 } as const;
 
-export function isAllowedCorsOrigin(
-  origin: string | undefined,
-  allowedOrigins: readonly string[],
-  nodeEnv: string = process.env.NODE_ENV ?? 'development',
-): boolean {
-  if (!origin) {
-    return true;
-  }
-  const normalized = origin.trim().replace(/\/+$/, '');
-  if (allowedOrigins.includes(normalized)) {
-    return true;
-  }
-  if (nodeEnv.trim().toLowerCase() === 'production') {
-    return false;
-  }
-  if (/^https?:\/\/(localhost|127\.0\.0\.1):(3000|3001|4000|4007)$/i.test(normalized)) {
-    return true;
-  }
-  if (/^https:\/\/([a-z0-9-]+\.)*localhost(:\d+)?$/i.test(normalized)) {
-    return true;
-  }
-  return false;
-}
-
-function parseIsolatedDatabaseTarget(rawUrl: string | undefined): PaymentPromoConfig['database'] {
-  const fallbackUrl =
-    'postgresql://svc_payment:Atelier_Pay2026!@127.0.0.1:5432/payment_db?schema=public';
-  if (!rawUrl || rawUrl.trim() === '') {
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: fallbackUrl,
-      configured: false,
-      targetDatabase: EXPECTED_DATABASE_NAME,
-      host: '127.0.0.1',
-      port: 5432,
-    };
-  }
-  const parsed = new URL(rawUrl);
-  const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-  return {
-    envVar: DATABASE_ENV_VAR,
-    url: rawUrl.trim(),
-    configured: true,
-    targetDatabase: dbName,
-    host: parsed.hostname || '127.0.0.1',
-    port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-  };
+export function isInsecureSePayWebhookKey(raw: string | undefined): boolean {
+  const trimmed = raw?.trim() ?? '';
+  return (
+    trimmed.length < 16 ||
+    trimmed === DEV_DEFAULT_SECRETS.SEPAY_WEBHOOK_API_KEY ||
+    /^your_sepay_webhook_api_key_here$/i.test(trimmed) ||
+    /^atelier_.*sepay.*2026!?$/i.test(trimmed)
+  );
 }
 
 function parseVietQrProvider(raw: string | undefined): VietQrProviderPreference {
@@ -275,10 +218,17 @@ function parsePollIntervalMs(raw: string | undefined, fallback: number): number 
 export function loadPaymentPromoConfig(): PaymentPromoConfig {
   loadRootEnv();
 
-  const redisUrl =
-    process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
-  const rabbitmqUrl =
-    process.env.RABBITMQ_URL?.trim() || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const isProd = isProductionRuntime(nodeEnv);
+  const database = parseIsolatedDatabaseTarget(
+    process.env.PAYMENT_DATABASE_URL,
+    DEFAULT_PAYMENT_DATABASE_URL,
+    { envVar: DATABASE_ENV_VAR, expectedDbName: EXPECTED_DATABASE_NAME },
+  );
+  const rawRedisUrl = process.env.REDIS_URL?.trim() || '';
+  const redisUrl = rawRedisUrl || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
+  const rawRabbitmqUrl = process.env.RABBITMQ_URL?.trim() || '';
+  const rabbitmqUrl = rawRabbitmqUrl || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
   const orderRmaServiceUrl = (
     process.env.ORDER_RMA_SERVICE_URL?.trim() || 'http://127.0.0.1:4006'
   ).replace(/\/+$/, '');
@@ -303,8 +253,11 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   const rawInternalServiceSecret = process.env.INTERNAL_SERVICE_SECRET?.trim() || '';
   const internalServiceSecret =
     rawInternalServiceSecret || DEV_DEFAULT_SECRETS.INTERNAL_SERVICE_SECRET;
-  const previewHmacSecret =
-    process.env.HERO_PREVIEW_HMAC_SECRET?.trim() || internalServiceSecret;
+  const rawPreviewHmacSecret =
+    process.env.HERO_PREVIEW_HMAC_SECRET?.trim() ||
+    process.env.RECEIPT_PREVIEW_HMAC_SECRET?.trim() ||
+    '';
+  const previewHmacSecret = rawPreviewHmacSecret || (isProd ? '' : internalServiceSecret);
   // NEVER fall back outbound social webhook signing secret to INTERNAL_SERVICE_SECRET!
   const socialWebhookSecret = process.env.SOCIAL_WEBHOOK_HMAC_SECRET?.trim() || '';
   const metaPageId = process.env.META_PAGE_ID?.trim() || '';
@@ -351,15 +304,22 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   const sepayAccountName =
     process.env.SEPAY_ACCOUNT_NAME?.trim() ||
     process.env.VIETQR_ACCOUNT_NAME?.trim() ||
-    'TRYVIBE ATELIER';
+    'TRYVIBE FASHION STORE';
   const sepayOrderPrefix =
     (process.env.SEPAY_ORDER_PREFIX?.trim() || 'TRYVIBE')
       .replace(/[^A-Za-z0-9]/g, '')
       .toUpperCase() || 'TRYVIBE';
   const sepayQrTemplate = process.env.SEPAY_QR_TEMPLATE?.trim() || 'compact';
   const rawSePayWebhookApiKey = process.env.SEPAY_WEBHOOK_API_KEY?.trim() || '';
-  const sepayWebhookApiKey = rawSePayWebhookApiKey || 'Atelier_SePay_ApiKey_2026!';
-  const sepayWebhookApiKeyConfigured = Boolean(rawSePayWebhookApiKey);
+  const sepayWebhookApiKey =
+    rawSePayWebhookApiKey || (isProd ? '' : DEV_DEFAULT_SECRETS.SEPAY_WEBHOOK_API_KEY);
+  const sepayWebhookApiKeyConfigured = Boolean(
+    rawSePayWebhookApiKey &&
+      (isProd
+        ? !isInsecureSePayWebhookKey(rawSePayWebhookApiKey)
+        : rawSePayWebhookApiKey !== DEV_DEFAULT_SECRETS.SEPAY_WEBHOOK_API_KEY &&
+          !/^your_sepay_webhook_api_key_here$/i.test(rawSePayWebhookApiKey)),
+  );
   const sepayApiToken = process.env.SEPAY_API_TOKEN?.trim() || '';
   const sepayApiTokenConfigured = Boolean(sepayApiToken);
   const sepayApiBaseUrl = (
@@ -398,7 +358,7 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   );
 
   const minioHost = process.env.MINIO_ENDPOINT?.trim() || '127.0.0.1';
-  const minioPort = parsePort(process.env.MINIO_PORT, 9000);
+  const minioPort = parsePort(process.env.MINIO_PORT, 9000, SERVICE_NAME);
   const minioUseSsl = parseBooleanEnv(process.env.MINIO_USE_SSL, false);
   const minioEndpointUrl = (
     process.env.MINIO_PUBLIC_URL?.trim() ||
@@ -406,10 +366,9 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   ).replace(/\/+$/, '');
   const minioAccessKey =
     process.env.MINIO_ROOT_USER?.trim() || process.env.MINIO_ACCESS_KEY?.trim() || 'atelier_minio';
-  const minioSecretKey =
-    process.env.MINIO_ROOT_PASSWORD?.trim() ||
-    process.env.MINIO_SECRET_KEY?.trim() ||
-    'Atelier_Minio2026!';
+  const rawMinioSecretKey =
+    process.env.MINIO_ROOT_PASSWORD?.trim() || process.env.MINIO_SECRET_KEY?.trim() || '';
+  const minioSecretKey = rawMinioSecretKey || DEV_DEFAULT_SECRETS.MINIO_ROOT_PASSWORD;
   const minioDocumentsBucket =
     process.env.MINIO_BUCKET_DOCUMENTS?.trim() || 'atelier-documents';
   const projectTmpRoot =
@@ -422,8 +381,7 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   const receiptHmacSecret =
     rawReceiptHmacSecret || DEV_DEFAULT_SECRETS.RECEIPT_HMAC_SECRET;
 
-  const nodeEnv = process.env.NODE_ENV ?? 'development';
-  if (nodeEnv.trim().toLowerCase() === 'production') {
+  if (isProd) {
     const violations: string[] = [];
     if (
       !rawInternalServiceSecret ||
@@ -449,10 +407,7 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
     ) {
       violations.push('MOMO_WEBHOOK_SECRET');
     }
-    if (
-      !rawSePayWebhookApiKey ||
-      rawSePayWebhookApiKey === DEV_DEFAULT_SECRETS.SEPAY_WEBHOOK_API_KEY
-    ) {
+    if (isInsecureSePayWebhookKey(rawSePayWebhookApiKey)) {
       violations.push('SEPAY_WEBHOOK_API_KEY');
     }
     if (
@@ -461,10 +416,32 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
     ) {
       violations.push('RECEIPT_HMAC_SECRET');
     }
+    if (!database.configured || database.url.includes('Atelier_Pay2026!')) {
+      violations.push(DATABASE_ENV_VAR);
+    }
+    if (!rawRedisUrl || rawRedisUrl.includes('Atelier_Redis2026!')) {
+      violations.push('REDIS_URL');
+    }
+    if (!rawRabbitmqUrl || rawRabbitmqUrl.includes('Atelier_Mq2026!')) {
+      violations.push('RABBITMQ_URL');
+    }
+    if (
+      !rawMinioSecretKey ||
+      rawMinioSecretKey === DEV_DEFAULT_SECRETS.MINIO_ROOT_PASSWORD
+    ) {
+      violations.push('MINIO_ROOT_PASSWORD');
+    }
+    if (
+      !rawPreviewHmacSecret ||
+      rawPreviewHmacSecret === DEV_DEFAULT_SECRETS.HERO_PREVIEW_HMAC_SECRET ||
+      rawPreviewHmacSecret === rawInternalServiceSecret
+    ) {
+      violations.push('HERO_PREVIEW_HMAC_SECRET/RECEIPT_PREVIEW_HMAC_SECRET');
+    }
 
     if (violations.length > 0) {
       throw new Error(
-        `[SECURITY FAIL-CLOSED] ${SERVICE_NAME} refuses to start in NODE_ENV=production with missing or dev-default secrets: ${violations.join(', ')}`,
+        `[SECURITY FAIL-CLOSED] ${SERVICE_NAME} refuses to start in production with missing or dev-default secrets: ${violations.join(', ')}`,
       );
     }
   }
@@ -487,18 +464,18 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(process.env.PAYMENT_PROMO_PORT ?? process.env.PORT, DEFAULT_PORT),
+    port: parsePort(process.env.PAYMENT_PROMO_PORT ?? process.env.PORT, DEFAULT_PORT, SERVICE_NAME),
     nodeEnv,
     corsAllowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS),
     internalServiceSecret,
     storefrontPublicUrl,
     bffPublicUrl,
-    database: parseIsolatedDatabaseTarget(process.env.PAYMENT_DATABASE_URL),
+    database,
     infra: {
       redisUrl,
-      redisConfigured: Boolean(process.env.REDIS_URL?.trim()),
+      redisConfigured: Boolean(rawRedisUrl),
       rabbitmqUrl,
-      rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
+      rabbitmqConfigured: Boolean(rawRabbitmqUrl),
     },
     upstreams: {
       orderRmaServiceUrl,
@@ -589,16 +566,19 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
       provider: einvoiceProvider,
       defaultVatRatePct,
       defaultSymbol: process.env.EINVOICE_DEFAULT_SYMBOL?.trim() || '1C26TTR',
+      agencyDisplayName: process.env.AGENCY_DISPLAY_NAME?.trim() || 'TRYVIBE FASHION STORE',
       sellerTaxCode: process.env.EINVOICE_SELLER_TAX_CODE?.trim() || '0109998888',
       sellerLegalName:
         process.env.EINVOICE_SELLER_LEGAL_NAME?.trim() ||
-        'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+        'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
       sellerAddress:
         process.env.EINVOICE_SELLER_ADDRESS?.trim() ||
         'Số 88 Phố Tràng Tiền, Phường Tràng Tiền, Quận Hoàn Kiếm, Thành phố Hà Nội, Việt Nam',
       sellerBankAccount:
         process.env.EINVOICE_SELLER_BANK_ACCOUNT?.trim() ||
         `${sepayAccountNo} (${sepayAccountName}) - Ngân hàng TMCP Quân đội (MB Bank)`,
+      hotlinePhone: process.env.AGENCY_HOTLINE_PHONE?.trim() || '02438882026',
+      billingEmail: process.env.AGENCY_BILLING_EMAIL?.trim() || 'billing@tryvibe.local',
       misa: {
         apiUrl: (process.env.MISA_EINVOICE_API_URL?.trim() || 'https://testapi.meinvoice.vn').replace(
           /\/+$/,
@@ -630,11 +610,12 @@ export function loadPaymentPromoConfig(): PaymentPromoConfig {
 }
 
 export function resolveReceiptHmacSecret(config: PaymentPromoConfig): string {
-  return (
-    config.receipts?.hmacSecret ||
-    process.env.RECEIPT_HMAC_SECRET?.trim() ||
-    'Atelier_Receipt_Hmac_2026!'
-  );
+  const configured =
+    config.receipts?.hmacSecret?.trim() || process.env.RECEIPT_HMAC_SECRET?.trim() || '';
+  if (isProductionRuntime(config.nodeEnv)) {
+    return configured && configured !== DEV_DEFAULT_SECRETS.RECEIPT_HMAC_SECRET ? configured : '';
+  }
+  return configured || DEV_DEFAULT_SECRETS.RECEIPT_HMAC_SECRET;
 }
 
 export function resolveMinioDocumentsConfig(config: PaymentPromoConfig): NonNullable<PaymentPromoConfig['minio']> {
@@ -645,10 +626,17 @@ export function resolveMinioDocumentsConfig(config: PaymentPromoConfig): NonNull
     process.env.TRYON_TMP_DIR?.trim() ||
     process.env.TEMP?.trim() ||
     path.resolve(process.cwd(), '.project-data/tmp');
+  const rawSecret =
+    process.env.MINIO_ROOT_PASSWORD?.trim() || process.env.MINIO_SECRET_KEY?.trim() || '';
+  const secretKey = isProductionRuntime(config.nodeEnv)
+    ? rawSecret && rawSecret !== DEV_DEFAULT_SECRETS.MINIO_ROOT_PASSWORD
+      ? rawSecret
+      : ''
+    : rawSecret || DEV_DEFAULT_SECRETS.MINIO_ROOT_PASSWORD;
   return {
     endpointUrl: 'http://127.0.0.1:9000',
     accessKey: process.env.MINIO_ROOT_USER?.trim() || 'atelier_minio',
-    secretKey: process.env.MINIO_ROOT_PASSWORD?.trim() || 'Atelier_Minio2026!',
+    secretKey,
     documentsBucket: process.env.MINIO_BUCKET_DOCUMENTS?.trim() || 'atelier-documents',
     localFallbackDir: path.join(projectTmpRoot, 'atelier-documents'),
   };
@@ -662,11 +650,14 @@ export function resolveEInvoiceConfig(config: PaymentPromoConfig): NonNullable<P
     provider: 'SANDBOX_LOCAL',
     defaultVatRatePct: 8,
     defaultSymbol: '1C26TTR',
+    agencyDisplayName: 'TRYVIBE FASHION STORE',
     sellerTaxCode: '0109998888',
-    sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+    sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
     sellerAddress:
       'Số 88 Phố Tràng Tiền, Phường Tràng Tiền, Quận Hoàn Kiếm, Thành phố Hà Nội, Việt Nam',
-    sellerBankAccount: '0000000000 (TRYVIBE ATELIER) - Ngân hàng TMCP Quân đội (MB Bank)',
+    sellerBankAccount: '0000000000 (TRYVIBE FASHION STORE) - Ngân hàng TMCP Quân đội (MB Bank)',
+    hotlinePhone: '02438882026',
+    billingEmail: 'billing@tryvibe.local',
     misa: {
       apiUrl: 'https://testapi.meinvoice.vn',
       appId: '',

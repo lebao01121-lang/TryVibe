@@ -20,7 +20,10 @@ import {
 import type { PaymentRedisService } from '../cache/payment-redis.service';
 import type { PaymentPromoConfig } from '../config/env';
 import type { PaymentDbService } from '../db/payment-db.service';
-import { seedDefaultFallbackHeroSlot } from '../db/seed';
+import {
+  seedDefaultFallbackHeroSlot,
+  seedDefaultHeroCarouselSlides,
+} from '../../test/fixtures/seed';
 import { verifyVietQrEmvCoCrc16 } from '../payments/payment-helpers';
 import { PromotionsService } from '../promotions/promotions.service';
 import { AffiliateAttributionService } from './affiliate-attribution.service';
@@ -30,10 +33,6 @@ import {
   computeKolPitWithholding,
   KolEcosystemService,
 } from './kol-ecosystem.service';
-import {
-  signSocialWebhookPayload,
-  SocialPostsService,
-} from './social-posts.service';
 
 function createTestConfig(tmpDir: string): PaymentPromoConfig {
   return {
@@ -82,14 +81,14 @@ function createTestConfig(tmpDir: string): PaymentPromoConfig {
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact2',
       webhookApiKey: 'sepay-test-key',
@@ -168,7 +167,6 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
   let heroStageService: HeroStageService;
   let campaignsService: CampaignsFlashSaleService;
   let promotionsService: PromotionsService;
-  let socialPostsService: SocialPostsService;
   let affiliatesService: AffiliateAttributionService;
   let kolEcosystemService: KolEcosystemService;
 
@@ -204,7 +202,6 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
     heroStageService = new HeroStageService(dbService, config);
     campaignsService = new CampaignsFlashSaleService(dbService, redisStub, config);
     promotionsService = new PromotionsService(dbService, redisStub, config);
-    socialPostsService = new SocialPostsService(dbService, config);
     affiliatesService = new AffiliateAttributionService(dbService, config);
     kolEcosystemService = new KolEcosystemService(
       dbService,
@@ -212,7 +209,6 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
       promotionsService,
       campaignsService,
       heroStageService,
-      socialPostsService,
       config,
     );
   }, 90_000);
@@ -290,7 +286,7 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
     const tetSlot = await heroStageService.createHeroSlot({
       campaignId: tetCamp.id,
       priority: 100,
-      headlineVi: 'Áo Dài Lụa Tết Đoàn Viên 2027',
+      headlineVi: 'BST Non Branded Nam Tết 2027',
       posterImageUrl: 'https://cdn.tryvibe.vn/tet-poster.webp',
       onVideoMissingPolicy: 'FALLBACK_TO_POSTER',
       status: 'DRAFT',
@@ -501,119 +497,6 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
     expect(extended.promotionsUpdated).toBe(1);
     expect(extended.bannersUpdated).toBe(1);
     expect(new Date(extended.newEndsAt).getTime()).toBeGreaterThan(new Date(endsAt).getTime());
-  });
-
-  // ==========================================================================
-  // 3. Social Posts Kit: AI Copywriter + 3 Publish Modes + HMAC Signature + Scheduler
-  // ==========================================================================
-  it('3. Social Posts: AI Copywriter 3 variants with UTM, DOWNLOAD_KIT, WEBHOOK_DISPATCH HMAC signature, META_PAGE_DIRECT sandbox & scheduled dispatch', async () => {
-    const camp = await campaignsService.createCampaign({
-      slug: 'social-silk-drop-2026',
-      name: 'BST Lụa Bảo Lộc Thu 2026',
-      campaignType: CampaignType.SEASONAL_DROP,
-      status: CampaignStatus.ACTIVE,
-      startsAt: new Date(Date.now() - 3600_000).toISOString(),
-      endsAt: new Date(Date.now() + 7 * 24 * 3600_000).toISOString(),
-    });
-
-    // AI Copywriter (3 variants + exact product/price/voucher/UTM)
-    const copy = await socialPostsService.generateAiCopy({
-      campaignId: camp.id,
-      productName: 'Áo Dài Lụa Kem Ngà',
-      originalPriceVnd: 3_200_000,
-      salePriceVnd: 2_490_000,
-      voucherCode: 'LUA200K',
-      postId: 'post-ai-01',
-    });
-    expect(copy.variants.facebook.captionVi).toContain('Áo Dài Lụa Kem Ngà');
-    expect(copy.variants.facebook.captionVi).toContain('2.490.000₫');
-    expect(copy.variants.facebook.captionVi).toContain('LUA200K');
-    expect(copy.variants.facebook.utmUrl).toContain('utm_source=facebook_page');
-    expect(copy.variants.facebook.utmUrl).toContain('utm_medium=social_post');
-    expect(copy.variants.facebook.utmUrl).toContain('utm_campaign=social-silk-drop-2026');
-    expect(copy.variants.facebook.utmUrl).toContain('post_id=post-ai-01');
-    expect(copy.variants.tiktok.utmUrl).toContain('utm_source=tiktok');
-    expect(copy.variants.zalo.utmUrl).toContain('utm_source=zalo_oa');
-
-    // Mode 1: DOWNLOAD_KIT
-    const kitPost = await socialPostsService.createSocialPost({
-      campaignId: camp.id,
-      platform: 'TIKTOK',
-      publishMode: 'DOWNLOAD_KIT',
-      title: copy.variants.tiktok.title,
-      captionVi: copy.variants.tiktok.captionVi,
-      hashtags: copy.variants.tiktok.hashtags,
-      posterImageUrl: 'https://cdn.tryvibe.vn/poster-lua.png',
-      voucherCode: 'LUA200K',
-    });
-    const kitRes = await socialPostsService.publishSocialPost(kitPost.id);
-    expect(kitRes.ok).toBe(true);
-    expect(kitRes.post.status).toBe('KIT_EXPORTED');
-    expect(kitRes.kit?.posterImageUrl).toBe('https://cdn.tryvibe.vn/poster-lua.png');
-
-    // Mode 2: WEBHOOK_DISPATCH + HMAC signature verification (mocked fetch)
-    const webhookSecret = 'MyCustomWebhookSecret!99';
-    let capturedSig = '';
-    let capturedRawBody = '';
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const hdrs = (init?.headers ?? {}) as Record<string, string>;
-      capturedSig = hdrs['X-TryVibe-Signature'] ?? '';
-      capturedRawBody = typeof init?.body === 'string' ? init.body : '';
-      return new Response(JSON.stringify({ id: 'ext_wh_123', url: 'https://hooks.example.com/ok' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    });
-
-    try {
-      const ping = await socialPostsService.testWebhook({
-        webhookTargetUrl: 'https://hooks.example.com/tryvibe',
-        webhookSecret,
-      });
-      expect(ping.ok).toBe(true);
-      expect(ping.signatureHeader).toBe(signSocialWebhookPayload(capturedRawBody, webhookSecret));
-      expect(capturedSig).toMatch(/^sha256=[a-f0-9]{64}$/);
-
-      const whPost = await socialPostsService.createSocialPost({
-        campaignId: camp.id,
-        platform: 'WEBHOOK_CUSTOM',
-        publishMode: 'WEBHOOK_DISPATCH',
-        title: 'Scheduled Webhook Post',
-        captionVi: copy.variants.facebook.captionVi,
-        webhookTargetUrl: 'https://hooks.example.com/tryvibe',
-        webhookSecret,
-        scheduledAt: new Date(Date.now() + 60_000).toISOString(),
-      });
-      expect(whPost.status).toBe('SCHEDULED');
-
-      // Scheduler dispatches due post
-      const dispatched = await socialPostsService.dispatchDueScheduledPosts(
-        new Date(Date.now() + 120_000).toISOString(),
-      );
-      expect(dispatched.publishedCount).toBe(1);
-      expect(dispatched.postIds).toContain(whPost.id);
-
-      const refreshedWh = await socialPostsService.getSocialPostById(whPost.id);
-      expect(refreshedWh.status).toBe('PUBLISHED');
-      expect(refreshedWh.externalPostId).toBe('ext_wh_123');
-      expect(capturedSig).toBe(signSocialWebhookPayload(capturedRawBody, webhookSecret));
-    } finally {
-      fetchSpy.mockRestore();
-    }
-
-    // Mode 3: META_PAGE_DIRECT -> SANDBOX_SIMULATOR when META env empty
-    const metaPost = await socialPostsService.createSocialPost({
-      campaignId: camp.id,
-      platform: 'FACEBOOK_PAGE',
-      publishMode: 'META_PAGE_DIRECT',
-      title: 'Meta Sandbox Post',
-      captionVi: copy.variants.facebook.captionVi,
-    });
-    const metaRes = await socialPostsService.publishSocialPost(metaPost.id);
-    expect(metaRes.ok).toBe(true);
-    expect(metaRes.isSandbox).toBe(true);
-    expect(metaRes.post.status).toBe('PUBLISHED');
-    expect(metaRes.externalPostId).toContain('sandbox_meta_');
   });
 
   // ==========================================================================
@@ -870,5 +753,335 @@ describe('MKT-8 Marketing Platform Backend (Hero Stage, HITL Margin Guard, Socia
     expect(workspace.kolSeedings[0]?.seedingCogsVnd).toBeNull();
     expect(workspace.kolSettlements).toHaveLength(1);
     expect(workspace.roas.costRedacted).toBe(true);
+  });
+
+  // ==========================================================================
+  // 5. YaMe Stage-2 Security [F-04, F-05, F-06], VIP 5-15% & Offer Wallet
+  // ==========================================================================
+  it('5. YaMe Stage-2 Security & Offer Wallet: [F-04] expired LOCKED reaper, [F-05] safe CTA URLs, [F-06] HMAC preview scope binding, VIP 5-15% non-deep-promo rule & Offer Wallet mint/revoke', async () => {
+    const tStart = new Date(Date.now() - 3600_000).toISOString();
+    const tEnd = new Date(Date.now() + 7 * 86_400_000).toISOString();
+
+    // [F-05] Unsafe javascript: & external phishing CTA URLs blocked across Campaign, Banner & HeroSlot
+    await expect(
+      campaignsService.createCampaign({
+        slug: 'xss-camp-2026',
+        name: 'XSS Campaign',
+        campaignType: CampaignType.FLASH_SALE,
+        startsAt: tStart,
+        endsAt: tEnd,
+        heroCtaUrl: 'javascript:alert(1)',
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const safeCamp = await campaignsService.createCampaign({
+      slug: 'yame-safe-camp-2026',
+      name: 'YaMe Safe Men Drop',
+      campaignType: CampaignType.SEASONAL_DROP,
+      status: CampaignStatus.ACTIVE,
+      startsAt: tStart,
+      endsAt: tEnd,
+      heroCtaUrl: '/khuyen-mai',
+    });
+    expect(safeCamp.slug).toBe('yame-safe-camp-2026');
+
+    await expect(
+      campaignsService.createPromoBanner({
+        campaignId: safeCamp.id,
+        placement: PromoBannerPlacement.TOPBAR_ANNOUNCEMENT,
+        title: 'Phish Banner',
+        ctaUrl: 'https://evil.example/phish',
+        startsAt: tStart,
+        endsAt: tEnd,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    await expect(
+      heroStageService.createHeroSlot({
+        campaignId: safeCamp.id,
+        headlineVi: 'Bad Hero CTA',
+        primaryCtaUrl: 'javascript:confirm(1)',
+        onVideoMissingPolicy: 'FALLBACK_TO_POSTER',
+        status: 'DRAFT',
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // [F-06] Preview HMAC strictly binds campaignId & at (ignores unsigned query overrides)
+    const futureStart = new Date(Date.now() + 10 * 86_400_000).toISOString();
+    const futureEnd = new Date(Date.now() + 15 * 86_400_000).toISOString();
+    const futureCamp = await campaignsService.createCampaign({
+      slug: 'yame-future-preview-2026',
+      name: 'YaMe Future Drop',
+      campaignType: CampaignType.SEASONAL_DROP,
+      status: CampaignStatus.DRAFT,
+      startsAt: futureStart,
+      endsAt: futureEnd,
+    });
+    const futureSlot = await heroStageService.createHeroSlot({
+      campaignId: futureCamp.id,
+      priority: 99,
+      headlineVi: 'BST Non Branded Future',
+      posterImageUrl: 'https://cdn.tryvibe.vn/non-branded.webp',
+      startsAt: futureStart,
+      endsAt: futureEnd,
+      onVideoMissingPolicy: 'FALLBACK_TO_POSTER',
+      status: 'DRAFT',
+    });
+    const signedAt = new Date(new Date(futureStart).getTime() + 3600_000).toISOString();
+    const signedPreview = heroStageService.signPreviewToken({
+      campaignId: futureCamp.id,
+      at: signedAt,
+    });
+    const boundStage = await heroStageService.resolveHomeStage({
+      token: signedPreview.token,
+      // Attacker attempts to override signed campaignId & at via query params:
+      previewCampaignId: safeCamp.id,
+      at: '2020-01-01T00:00:00.000Z',
+    });
+    expect(boundStage.isPreview).toBe(true);
+    expect(boundStage.activeSlot.id).toBe(futureSlot.id);
+
+    // Offer Wallet Birthday idempotency + [F-04] expired LOCKED voucher reaper + Cashback revoke
+    const vipUserId = '50000000-0000-4000-8000-000000000999';
+    const bday1 = await promotionsService.mintOfferWalletVoucher({
+      userId: vipUserId,
+      offerKind: 'BIRTHDAY',
+      cycleYear: 2026,
+      discountPercent: 15,
+    });
+    expect(bday1.idempotentReplay).toBe(false);
+    expect(bday1.voucher.offerKind).toBe('BIRTHDAY');
+
+    const bday2 = await promotionsService.mintOfferWalletVoucher({
+      userId: vipUserId,
+      offerKind: 'BIRTHDAY',
+      cycleYear: 2026,
+      discountPercent: 15,
+    });
+    expect(bday2.idempotentReplay).toBe(true);
+    expect(bday2.voucher.code).toBe(bday1.voucher.code);
+
+    // Lock single-use birthday voucher -> backdate lock expiry -> reaper frees it back to AVAILABLE
+    const abandonedOrderId = randomUUID();
+    await promotionsService.lockPromotion({
+      orderId: abandonedOrderId,
+      userId: vipUserId,
+      loyaltyTier: 'GOLD',
+      voucherCode: bday1.voucher.code,
+      items: [{ skuId: randomUUID(), unitPriceVnd: 297_000, qty: 1 }],
+    });
+    await dbClient.query(
+      `UPDATE voucher_redemptions SET expires_at = NOW() - INTERVAL '10 minutes' WHERE order_id = $1::uuid`,
+      [abandonedOrderId],
+    );
+    const reaped = await promotionsService.reapExpiredLockedRedemptions();
+    expect(reaped).toBeGreaterThanOrEqual(1);
+
+    const walletAfterReap = await promotionsService.listUserOfferWallet(vipUserId);
+    expect(walletAfterReap.find((v) => v.code === bday1.voucher.code)?.status).toBe('AVAILABLE');
+
+    // Mint Cashback voucher tied to sourceOrderId and revoke on RMA/cancel
+    const sourceOrderId = randomUUID();
+    const cashback = await promotionsService.mintOfferWalletVoucher({
+      userId: vipUserId,
+      offerKind: 'CASHBACK',
+      sourceOrderId,
+      discountAmountVnd: 50_000,
+    });
+    expect(cashback.voucher.status).toBe('AVAILABLE');
+    const revoked = await promotionsService.revokeOrderCashbackVouchers(sourceOrderId);
+    expect(revoked.revokedCount).toBe(1);
+    const walletAfterRevoke = await promotionsService.listUserOfferWallet(vipUserId);
+    expect(walletAfterRevoke.find((v) => v.code === cashback.voucher.code)?.status).toBe('REVOKED');
+
+    // Dual-Axis VIP 5-15% applies ONLY to regular / -5% baseline items, skipping -20% Launch items
+    const vipEval = await promotionsService.evaluatePromotion({
+      userId: vipUserId,
+      loyaltyTier: 'GOLD',
+      vipDiscountPct: 10,
+      items: [
+        // Regular -5% baseline (197k -> 187k): eligible for 10% VIP = 18.700đ
+        { skuId: randomUUID(), basePriceVnd: 197_000, unitPriceVnd: 187_000, qty: 1 },
+        // -20% Launch Trial (197k -> 158k, 19.8% markdown): skipped by VIP discount!
+        { skuId: randomUUID(), basePriceVnd: 197_000, unitPriceVnd: 158_000, qty: 1 },
+      ],
+    });
+    expect(vipEval.vipDiscountPct).toBe(10);
+    expect(vipEval.vipDiscountVnd).toBe(18_700);
+    expect(vipEval.discountVnd).toBe(18_700);
+  });
+
+  // ==========================================================================
+  // 6. Dual-Zone Multi-Slide Home-Stage (Chặng 1: CAROUSEL_SLIDE vs EXCLUSIVE_TAKEOVER)
+  // ==========================================================================
+  it('6. Dual-Zone Multi-Slide Home-Stage: returns 3+ ordered CAROUSEL_SLIDE activeSlides with voucher/Flash highlights, EXCLUSIVE_TAKEOVER override, nearestTransitionAt, and 0s ends_at exclusion', async () => {
+    const baseMs = Date.parse('2028-05-01T10:00:00.000Z');
+    const tStart = new Date(baseMs - 3600_000).toISOString();
+    const tEndsSoon = new Date(baseMs + 25_000).toISOString(); // +25s -> bounds nearestTransitionAt!
+    const tEndsMid = new Date(baseMs + 3600_000).toISOString();
+    const tEndsLate = new Date(baseMs + 7200_000).toISOString();
+
+    const flashCamp = await campaignsService.createCampaign({
+      slug: 'carousel-flash-2028',
+      name: 'Flash Sale Giờ Vàng 2028',
+      campaignType: CampaignType.FLASH_SALE,
+      status: CampaignStatus.ACTIVE,
+      displayMode: 'CAROUSEL_SLIDE',
+      autoSlideIntervalMs: 5000,
+      categoryPillLabel: '⚡ Flash Sale',
+      startsAt: tStart,
+      endsAt: tEndsSoon,
+      ctaUrl: '/khuyen-mai',
+    });
+    const dropCamp = await campaignsService.createCampaign({
+      slug: 'carousel-drop-2028',
+      name: 'BST Nam Mới 2028',
+      campaignType: CampaignType.SEASONAL_DROP,
+      status: CampaignStatus.ACTIVE,
+      displayMode: 'CAROUSEL_SLIDE',
+      categoryPillLabel: 'Bộ Sưu Tập Mới',
+      startsAt: tStart,
+      endsAt: tEndsMid,
+      ctaUrl: '/bo-suu-tap',
+    });
+    const vipCamp = await campaignsService.createCampaign({
+      slug: 'carousel-vip-2028',
+      name: 'Đặc Quyền VIP 2028',
+      campaignType: CampaignType.VIP_PRIVATE,
+      status: CampaignStatus.ACTIVE,
+      displayMode: 'CAROUSEL_SLIDE',
+      categoryPillLabel: 'Ưu Đãi VIP',
+      startsAt: tStart,
+      endsAt: tEndsLate,
+      ctaUrl: '/vip',
+    });
+
+    // Attach an ACTIVE public voucher + Flash Sale to flashCamp so liveHighlights populates both!
+    await promotionsService.createPromotion({
+      code: 'FLASH28',
+      name: 'Voucher Flash 25%',
+      promoType: PromoType.PERCENT,
+      discountValue: 25,
+      status: PromoStatus.ACTIVE,
+      campaignId: flashCamp.id,
+      startsAt: tStart,
+      endsAt: tEndsSoon,
+    });
+    await campaignsService.createFlashSale({
+      campaignId: flashCamp.id,
+      code: 'FS_CAROUSEL_28',
+      name: 'Flash Sale Áo Polo 2028',
+      status: 'ACTIVE',
+      startsAt: tStart,
+      endsAt: tEndsSoon,
+      items: [
+        {
+          productId: randomUUID(),
+          skuId: randomUUID(),
+          skuCode: 'YM-POLO-28-L',
+          productName: 'Áo Polo Bông Ai Cập',
+          regularPriceVnd: 297_000,
+          flashPriceVnd: 178_000, // -40%
+          flashQuota: 20,
+          perUserLimit: 2,
+        },
+      ],
+    });
+
+    const slide1 = await heroStageService.createHeroSlot({
+      campaignId: flashCamp.id,
+      displayMode: 'CAROUSEL_SLIDE',
+      autoSlideIntervalMs: 5000,
+      categoryPillLabel: '⚡ Flash Sale',
+      priority: 95,
+      targetScope: 'FLASH_SALE_CAMPAIGN',
+      headlineVi: 'Slide 1 — Flash Sale -40%',
+      posterImageUrl: '/campaigns/promo-flash-sale.webp',
+      primaryCtaUrl: '/khuyen-mai',
+      startsAt: tStart,
+      endsAt: tEndsSoon,
+      status: 'ACTIVE',
+    });
+    const slide2 = await heroStageService.createHeroSlot({
+      campaignId: dropCamp.id,
+      displayMode: 'CAROUSEL_SLIDE',
+      categoryPillLabel: 'Bộ Sưu Tập Mới',
+      priority: 85,
+      targetScope: 'SEASONAL_COLLECTION',
+      headlineVi: 'Slide 2 — Bộ Sưu Tập Mới',
+      posterImageUrl: '/campaigns/hero-left-mo-ban.webp',
+      primaryCtaUrl: '/bo-suu-tap',
+      startsAt: tStart,
+      endsAt: tEndsMid,
+      status: 'ACTIVE',
+    });
+    const slide3 = await heroStageService.createHeroSlot({
+      campaignId: vipCamp.id,
+      displayMode: 'CAROUSEL_SLIDE',
+      includeFallbackInCarousel: true,
+      categoryPillLabel: 'Ưu Đãi VIP',
+      priority: 75,
+      targetScope: 'CUSTOM_URL',
+      headlineVi: 'Slide 3 — Đặc Quyền VIP',
+      posterImageUrl: '/campaigns/hero-right-phoi-do-vip.webp',
+      primaryCtaUrl: '/vip',
+      startsAt: tStart,
+      endsAt: tEndsLate,
+      status: 'ACTIVE',
+    });
+
+    const stageAtNow = await heroStageService.resolveHomeStage({
+      nowIso: new Date(baseMs).toISOString(),
+    });
+    expect(stageAtNow.activeSlot.id).toBe(slide1.id);
+    expect(stageAtNow.autoSlideIntervalMs).toBe(5000);
+    // 3 CAROUSEL_SLIDE slots + 1 DEFAULT_FALLBACK (because includeFallbackInCarousel = true)
+    expect(stageAtNow.activeSlides.map((s) => s.slotId)).toEqual([
+      slide1.id,
+      slide2.id,
+      slide3.id,
+      DEFAULT_FALLBACK_HERO_SLOT_ID,
+    ]);
+    expect(stageAtNow.activeSlides[0]?.liveHighlights?.voucherCode).toBe('FLASH28');
+    expect(stageAtNow.activeSlides[0]?.liveHighlights?.remainingQuota).toBe(20);
+    expect(stageAtNow.activeSlides[0]?.liveHighlights?.maxDiscountPct).toBe(40);
+    expect(stageAtNow.nearestTransitionAt).toBe(tEndsSoon);
+    expect(stageAtNow.recommendedTtlSeconds).toBe(25);
+
+    // Immediate 0s exclusion at exact tEndsSoon -> slide1 drops out, slide2 becomes activeSlides[0]!
+    const stageAfterSlide1Ends = await heroStageService.resolveHomeStage({
+      nowIso: tEndsSoon,
+    });
+    expect(stageAfterSlide1Ends.activeSlides.map((s) => s.slotId)).toEqual([
+      slide2.id,
+      slide3.id,
+      DEFAULT_FALLBACK_HERO_SLOT_ID,
+    ]);
+    expect(stageAfterSlide1Ends.activeSlot.id).toBe(slide2.id);
+
+    // EXCLUSIVE_TAKEOVER with higher priority overrides carousel rotation to a single takeover slide
+    const takeoverSlot = await heroStageService.createHeroSlot({
+      campaignId: dropCamp.id,
+      displayMode: 'EXCLUSIVE_TAKEOVER',
+      priority: 120,
+      headlineVi: 'Độc Chiếm Sân Khấu Đơn',
+      posterImageUrl: '/campaigns/promo-mo-ban-20.webp',
+      primaryCtaUrl: '/khuyen-mai',
+      startsAt: tStart,
+      endsAt: tEndsMid,
+      status: 'ACTIVE',
+    });
+    const takeoverStage = await heroStageService.resolveHomeStage({
+      nowIso: tEndsSoon,
+    });
+    expect(takeoverStage.activeSlides).toHaveLength(1);
+    expect(takeoverStage.activeSlides[0]?.slotId).toBe(takeoverSlot.id);
+    expect(takeoverStage.activeSlides[0]?.displayMode).toBe('EXCLUSIVE_TAKEOVER');
+
+    // Also verify seedDefaultHeroCarouselSlides seeds 4 concurrent CAROUSEL_SLIDE Men's slides cleanly
+    await heroStageService.deleteHeroSlot(takeoverSlot.id);
+    await seedDefaultHeroCarouselSlides(dbClient);
+    const seededLiveStage = await heroStageService.resolveHomeStage();
+    expect(seededLiveStage.activeSlides.length).toBeGreaterThanOrEqual(4);
   });
 });

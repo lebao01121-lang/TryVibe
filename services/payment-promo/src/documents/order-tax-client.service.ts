@@ -32,11 +32,21 @@ export interface OrderEInvoiceItemPayload {
   netRefundableUnitVnd?: number;
 }
 
+export interface OrderShippingAddressObject {
+  recipientName?: string | null;
+  phone?: string | null;
+  streetLine?: string | null;
+  wardName?: string | null;
+  districtName?: string | null;
+  provinceName?: string | null;
+}
+
 export interface OrderEInvoicePayload {
   orderId: string;
   orderCode: string;
   status?: string;
   orderChannel?: string;
+  cashierDisplayName?: string | null;
   paymentMethod?: string;
   shippingMethod?: string;
   customerId?: string | null;
@@ -103,11 +113,25 @@ export class OrderTaxClientService {
         data?: OrderEInvoicePayload;
       } & Partial<OrderEInvoicePayload>;
 
-      const payload = json.data ?? (json.orderId ? (json as OrderEInvoicePayload) : null);
-      if (!payload || !payload.orderId || !payload.orderCode) {
+      const rawPayload = json.data ?? (json.orderId ? (json as Record<string, unknown>) : null);
+      if (!rawPayload || !rawPayload.orderId || !rawPayload.orderCode) {
         return null;
       }
-      return payload;
+      const rawAddr = (rawPayload as { shippingAddress?: unknown }).shippingAddress;
+      let normalizedShippingAddress: string | null = null;
+      if (typeof rawAddr === 'string') {
+        normalizedShippingAddress = rawAddr.trim() || null;
+      } else if (rawAddr && typeof rawAddr === 'object') {
+        const obj = rawAddr as OrderShippingAddressObject;
+        const parts = [obj.streetLine, obj.wardName, obj.districtName, obj.provinceName]
+          .map((p) => (typeof p === 'string' ? p.trim() : ''))
+          .filter(Boolean);
+        normalizedShippingAddress = parts.length > 0 ? parts.join(', ') : null;
+      }
+      return {
+        ...(rawPayload as OrderEInvoicePayload),
+        shippingAddress: normalizedShippingAddress,
+      };
     } catch (error: unknown) {
       this.logger.warn(
         {

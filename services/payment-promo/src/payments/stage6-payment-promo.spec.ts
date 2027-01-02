@@ -59,14 +59,14 @@ function createConfig(): PaymentPromoConfig {
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact2',
       webhookApiKey: 'sepay-test-key',

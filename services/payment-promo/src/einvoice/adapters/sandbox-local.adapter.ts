@@ -16,8 +16,109 @@ import type {
   EInvoiceProviderIssueResult,
 } from './einvoice-provider.interface';
 
-function sha256Hex(raw: string): string {
+export function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function buildValidatedTT78XmlAndPdf(params: {
+  req: EInvoiceProviderIssueRequest;
+  provider: EInvoiceProvider;
+  cqtCode: string;
+  lookupCode: string;
+  sellerDigest: string;
+  cqtDigest: string;
+  signedXmlOverride?: string;
+  invalidXmlHttpStatus?: HttpStatus;
+  invalidXmlErrorCode?: ErrorCode;
+  invalidXmlPrefix?: string;
+}): { xmlContent: string; xmlSha256: string; pdfBuffer: Buffer } {
+  const { req } = params;
+  const xmlContent =
+    params.signedXmlOverride?.trim() ||
+    buildTT78InvoiceXml({
+      invoiceKind: req.invoiceKind,
+      formCode: req.formCode,
+      symbol: req.symbol,
+      invoiceNumber: req.invoiceNumber,
+      issuedDate: req.issuedAtIso.slice(0, 10),
+      paymentMethodLabel: req.paymentMethodLabel,
+      seller: req.seller,
+      buyer: req.buyer,
+      items: req.items,
+      subtotalBeforeVatVnd: req.subtotalBeforeVatVnd,
+      discountTotalVnd: req.discountTotalVnd,
+      shippingFeeBeforeVatVnd: req.shippingFeeBeforeVatVnd,
+      vatRatePct: req.vatRatePct,
+      vatAmountVnd: req.vatAmountVnd,
+      grandTotalVnd: req.grandTotalVnd,
+      amountInWordsVi: req.amountInWordsVi,
+      cqtCode: params.cqtCode,
+      lookupCode: params.lookupCode,
+      signedAtIso: req.issuedAtIso,
+      sellerCertDigestHex: params.sellerDigest,
+      cqtCertDigestHex: params.cqtDigest,
+      relatedInvoice: req.relatedInvoice ?? null,
+    });
+
+  const validation = validateTT78Xml(xmlContent, {
+    invoiceKind: req.invoiceKind,
+    requireCqtCode: true,
+    requireSignatureBlock: true,
+  });
+  if (!validation.valid) {
+    throw new PaymentApiException(
+      params.invalidXmlHttpStatus ?? HttpStatus.INTERNAL_SERVER_ERROR,
+      params.invalidXmlErrorCode ?? ErrorCode.INTERNAL_ERROR,
+      `${params.invalidXmlPrefix ?? 'XML HĐĐT TT 78 sinh ra không vượt qua kiểm định cấu trúc'}: ${validation.errors.join(' | ')}`,
+      { errors: validation.errors },
+    );
+  }
+
+  const xmlSha256 = sha256Hex(xmlContent);
+  const qrLookupUrl = `${req.storefrontPublicUrl}/don-hang/${encodeURIComponent(req.orderCode)}?einvoiceLookup=${encodeURIComponent(params.lookupCode)}&cqt=${encodeURIComponent(params.cqtCode)}`;
+
+  const pdfBuffer = buildVietnamEInvoicePdf({
+    invoiceKind: req.invoiceKind,
+    formCode: req.formCode,
+    symbol: req.symbol,
+    invoiceNumber: req.invoiceNumber,
+    issuedAtIso: req.issuedAtIso,
+    orderCode: req.orderCode,
+    cqtCode: params.cqtCode,
+    lookupCode: params.lookupCode,
+    provider: params.provider,
+    sellerLegalName: req.seller.legalName,
+    sellerTaxCode: req.seller.taxCode,
+    sellerAddress: req.seller.address,
+    sellerBankAccount: req.seller.bankAccount ?? null,
+    buyerType: req.buyer.buyerType,
+    buyerCompanyName: req.buyer.companyName ?? null,
+    buyerFullName: req.buyer.fullName,
+    buyerTaxCode: req.buyer.taxCode ?? null,
+    buyerAddress: req.buyer.address,
+    buyerEmail: req.buyer.email,
+    paymentMethodLabel: req.paymentMethodLabel,
+    subtotalBeforeVatVnd: req.subtotalBeforeVatVnd,
+    discountTotalVnd: req.discountTotalVnd,
+    shippingFeeBeforeVatVnd: req.shippingFeeBeforeVatVnd,
+    vatRatePct: req.vatRatePct,
+    vatAmountVnd: req.vatAmountVnd,
+    grandTotalVnd: req.grandTotalVnd,
+    amountInWordsVi: req.amountInWordsVi,
+    parentRef: req.relatedInvoice
+      ? {
+          symbol: req.relatedInvoice.symbol,
+          invoiceNumber: req.relatedInvoice.invoiceNumber,
+          issuedDate: req.relatedInvoice.issuedDate,
+          reason: req.relatedInvoice.note ?? null,
+        }
+      : null,
+    qrLookupUrl,
+    xmlSha256,
+    items: req.items,
+  });
+
+  return { xmlContent, xmlSha256, pdfBuffer };
 }
 
 /**
@@ -56,88 +157,13 @@ export class SandboxLocalEInvoiceAdapter implements EInvoiceProviderAdapter {
     );
     const cqtDigest = sha256Hex(`CQT_SIG|${cqtCode}|${req.issuedAtIso}`);
 
-    const xmlContent = buildTT78InvoiceXml({
-      invoiceKind: req.invoiceKind,
-      formCode: req.formCode,
-      symbol: req.symbol,
-      invoiceNumber: req.invoiceNumber,
-      issuedDate: req.issuedAtIso.slice(0, 10),
-      paymentMethodLabel: req.paymentMethodLabel,
-      seller: req.seller,
-      buyer: req.buyer,
-      items: req.items,
-      subtotalBeforeVatVnd: req.subtotalBeforeVatVnd,
-      discountTotalVnd: req.discountTotalVnd,
-      shippingFeeBeforeVatVnd: req.shippingFeeBeforeVatVnd,
-      vatRatePct: req.vatRatePct,
-      vatAmountVnd: req.vatAmountVnd,
-      grandTotalVnd: req.grandTotalVnd,
-      amountInWordsVi: req.amountInWordsVi,
-      cqtCode,
-      lookupCode,
-      signedAtIso: req.issuedAtIso,
-      sellerCertDigestHex: sellerDigest,
-      cqtCertDigestHex: cqtDigest,
-      relatedInvoice: req.relatedInvoice ?? null,
-    });
-
-    // Strict TT 78 structural & arithmetic validation right before CQT sign-off!
-    const validation = validateTT78Xml(xmlContent, {
-      invoiceKind: req.invoiceKind,
-      requireCqtCode: true,
-      requireSignatureBlock: true,
-    });
-    if (!validation.valid) {
-      throw new PaymentApiException(
-        HttpStatus.INTERNAL_SERVER_ERROR,
-        ErrorCode.INTERNAL_ERROR,
-        `XML HĐĐT TT 78 sinh ra không vượt qua kiểm định cấu trúc: ${validation.errors.join(' | ')}`,
-        { errors: validation.errors },
-      );
-    }
-
-    const xmlSha256 = sha256Hex(xmlContent);
-    const qrLookupUrl = `${req.storefrontPublicUrl}/don-hang/${encodeURIComponent(req.orderCode)}?einvoiceLookup=${encodeURIComponent(lookupCode)}&cqt=${encodeURIComponent(cqtCode)}`;
-
-    const pdfBuffer = buildVietnamEInvoicePdf({
-      invoiceKind: req.invoiceKind,
-      formCode: req.formCode,
-      symbol: req.symbol,
-      invoiceNumber: req.invoiceNumber,
-      issuedAtIso: req.issuedAtIso,
-      orderCode: req.orderCode,
-      cqtCode,
-      lookupCode,
+    const { xmlContent, xmlSha256, pdfBuffer } = buildValidatedTT78XmlAndPdf({
+      req,
       provider: this.providerName,
-      sellerLegalName: req.seller.legalName,
-      sellerTaxCode: req.seller.taxCode,
-      sellerAddress: req.seller.address,
-      sellerBankAccount: req.seller.bankAccount ?? null,
-      buyerType: req.buyer.buyerType,
-      buyerCompanyName: req.buyer.companyName ?? null,
-      buyerFullName: req.buyer.fullName,
-      buyerTaxCode: req.buyer.taxCode ?? null,
-      buyerAddress: req.buyer.address,
-      buyerEmail: req.buyer.email,
-      paymentMethodLabel: req.paymentMethodLabel,
-      subtotalBeforeVatVnd: req.subtotalBeforeVatVnd,
-      discountTotalVnd: req.discountTotalVnd,
-      shippingFeeBeforeVatVnd: req.shippingFeeBeforeVatVnd,
-      vatRatePct: req.vatRatePct,
-      vatAmountVnd: req.vatAmountVnd,
-      grandTotalVnd: req.grandTotalVnd,
-      amountInWordsVi: req.amountInWordsVi,
-      parentRef: req.relatedInvoice
-        ? {
-            symbol: req.relatedInvoice.symbol,
-            invoiceNumber: req.relatedInvoice.invoiceNumber,
-            issuedDate: req.relatedInvoice.issuedDate,
-            reason: req.relatedInvoice.note ?? null,
-          }
-        : null,
-      qrLookupUrl,
-      xmlSha256,
-      items: req.items,
+      cqtCode,
+      lookupCode,
+      sellerDigest,
+      cqtDigest,
     });
 
     return {

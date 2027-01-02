@@ -15,9 +15,14 @@ import {
 import type { Response } from 'express';
 import {
   createApiResponse,
+  ErrorCode,
+  isValidUuid,
+  type AdminOrdersRmaKpiCountsDto,
+  type ApiMeta,
   type ApiResponse,
   type CodSettlementBatchDTO,
   type OrderEditHistoryDTO,
+  type OrderTransferReferenceResolveResponse,
   type PickingListDTO,
   type PnlWaterfallResponse,
   type PublicOrderLookupResponse,
@@ -25,32 +30,28 @@ import {
 import {
   getOrCreateCorrelationId,
   getOrCreateTraceparent,
+  hasValidInternalSecret,
   type HeaderBag,
 } from '@atelier/observability';
 import {
+  ApiDomainException,
   assertInternalSecret,
   extractHeader,
-  timingSafeSecretEqual,
 } from '../common/api-exception';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import {
   OrderRmaService,
-  type CampaignRevenueSummaryDto,
   type CheckoutOrderResult,
   type ExtendedOrderDTO,
   type ExtendedShipmentDTO,
   type InternalAttributionSummaryDto,
   type InternalRfmMetricsResponseDto,
-  type KolSeedingOrderResult,
-  type KolSeedingSummaryDto,
   type OrderActorContext,
   type OrderEInvoicePayloadDto,
   type OrderMutationResult,
   type OrderOpsMetricsDto,
   type ReorderOrderResultDto,
 } from '../services/order-rma.service';
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function extractOrderActor(
   headers: HeaderBag,
@@ -63,23 +64,37 @@ export function extractOrderActor(
   const rawGuestId = extractHeader(headers, 'x-guest-session-id');
   const rawLoyaltyTier = extractHeader(headers, 'x-loyalty-tier');
   const rawRoles = extractHeader(headers, 'x-actor-roles');
-  const providedInternalSecret = extractHeader(headers, 'x-internal-secret');
+  const portalScope = extractHeader(headers, 'x-portal-scope')?.toUpperCase();
 
-  const actorRoles = rawRoles
-    ? rawRoles
-        .split(',')
-        .map((role) => role.trim().toUpperCase())
-        .filter((role) => role.length > 0)
-    : [];
+  const hasVerifiedInternalSecret = hasValidInternalSecret(headers, internalServiceSecret);
 
-  const isInternal = Boolean(
-    internalServiceSecret &&
-      providedInternalSecret &&
-      timingSafeSecretEqual(providedInternalSecret, internalServiceSecret),
+  // SEC-COM-07: Never trust raw x-actor-roles unless verified by x-internal-secret!
+  const actorRoles =
+    hasVerifiedInternalSecret && rawRoles
+      ? rawRoles
+          .split(',')
+          .map((role) => role.trim().toUpperCase())
+          .filter((role) => role.length > 0)
+      : [];
+
+  const hasStaffRole =
+    actorRoles.includes('SUPER_ADMIN') ||
+    actorRoles.includes('ORDER_STAFF') ||
+    actorRoles.includes('WAREHOUSE_MANAGER');
+  const hasCustomerOrGuestIdentity = Boolean(
+    (rawUserId && isValidUuid(rawUserId)) ||
+      rawGuestId ||
+      actorRoles.includes('CUSTOMER'),
   );
+  // Privileged internal bypass applies ONLY to verified machine-to-machine or admin/staff calls,
+  // NEVER to BFF-proxied customer/guest requests (preserving assertOrderOwnership & 24h VAT deadline).
+  const isInternal =
+    hasVerifiedInternalSecret &&
+    portalScope !== 'STOREFRONT' &&
+    (hasStaffRole || !hasCustomerOrGuestIdentity);
 
   return {
-    userId: rawUserId && UUID_REGEX.test(rawUserId) ? rawUserId : null,
+    userId: rawUserId && isValidUuid(rawUserId) ? rawUserId : null,
     actorEmail: rawUserEmail ? rawUserEmail.slice(0, 180) : null,
     guestSessionId: rawGuestId ? rawGuestId.slice(0, 128) : null,
     loyaltyTier: rawLoyaltyTier ? rawLoyaltyTier.toUpperCase() : null,
@@ -113,7 +128,14 @@ export class OrdersController {
     @Query('to') to: string | undefined,
     @Query('limit') limitRaw: string | undefined,
     @Headers() headers: HeaderBag,
+    @Query('orderChannel') orderChannel?: string,
+    @Query('externalOrderSn') externalOrderSn?: string,
+    @Query('externalBuyerHash') externalBuyerHash?: string,
+    @Query('channel') channel?: string,
+    @Query('affiliateCode') affiliateCode?: string,
+    @Query('externalCreatorHandle') externalCreatorHandle?: string,
   ): Promise<ApiResponse<ExtendedOrderDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
     const data = await this.orderRmaService.listAdminOrders({
@@ -121,6 +143,11 @@ export class OrdersController {
       q,
       from,
       to,
+      orderChannel: orderChannel ?? channel,
+      externalOrderSn,
+      externalBuyerHash,
+      affiliateCode,
+      externalCreatorHandle,
       limit: Number.isFinite(parsedLimit) ? parsedLimit : 500,
     });
     return createApiResponse(data, {
@@ -135,6 +162,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CheckoutOrderResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const idempotencyKey =
       extractHeader(headers, 'idempotency-key') ?? extractHeader(headers, 'Idempotency-Key');
@@ -149,10 +177,65 @@ export class OrdersController {
   async listMyOrders(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.listMyOrders(actor.userId);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('v1/orders/me/resolve-reference')
+  async resolveMyOrderTransferReference(
+    @Query('query') query: string | undefined,
+    @Query('q') q: string | undefined,
+    @Query('reference') reference: string | undefined,
+    @Query('orderCode') orderCode: string | undefined,
+    @Query('receiptNumber') receiptNumber: string | undefined,
+    @Query('transferContent') transferContent: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<OrderTransferReferenceResolveResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const callerUserId = extractHeader(headers, 'x-user-id')?.trim();
+    if (!callerUserId) {
+      throw new ApiDomainException(
+        HttpStatus.UNAUTHORIZED,
+        ErrorCode.UNAUTHORIZED,
+        'Yêu cầu đối soát tham chiếu đơn hàng cá nhân bắt buộc có định danh khách hàng đã xác thực.',
+      );
+    }
+    const data = await this.orderRmaService.resolveOrderTransferReference({
+      query,
+      q,
+      reference,
+      orderCode,
+      receiptNumber,
+      transferContent,
+      customerId: callerUserId,
+    });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('v1/orders/email-access/:orderCode')
+  async getOrderBySignedEmailToken(
+    @Param('orderCode') orderCode: string,
+    @Query('t') token: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<OrderRmaService['getOrderBySignedEmailToken']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.orderRmaService.getOrderBySignedEmailToken(
+      orderCode,
+      token,
+      correlationId,
+    );
+    return createApiResponse(data, {
+      correlationId,
       service: SERVICE_NAME,
     });
   }
@@ -162,6 +245,7 @@ export class OrdersController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PublicOrderLookupResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.orderRmaService.lookupPublicOrder(query);
     return createApiResponse(data, {
@@ -170,12 +254,32 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/admin/create')
+  @Post(['v1/orders/public-lookup/rma', 'v1/orders/public/lookup/rma'])
+  @HttpCode(HttpStatus.CREATED)
+  async createPublicLookupRma(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Awaited<ReturnType<OrderRmaService['createPublicLookupRmaRequest']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const traceparent = getOrCreateTraceparent(headers);
+    const data = await this.orderRmaService.createPublicLookupRmaRequest(body, {
+      correlationId,
+      traceparent,
+    });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post(['v1/orders/admin/create', 'v1/admin/orders'])
   @HttpCode(HttpStatus.CREATED)
   async createAdminOrderPrimary(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CheckoutOrderResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const idempotencyKey =
       extractHeader(headers, 'idempotency-key') ?? extractHeader(headers, 'Idempotency-Key');
@@ -186,12 +290,13 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/admin/cod-settlements/import')
+  @Post(['v1/orders/admin/cod-settlements/import', 'v1/admin/cod-settlements/import'])
   @HttpCode(HttpStatus.CREATED)
   async importCodSettlementPrimary(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CodSettlementBatchDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.importCodSettlement(body, actor);
     return createApiResponse(data, {
@@ -200,13 +305,14 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/admin/cod-settlements')
+  @Get(['v1/orders/admin/cod-settlements', 'v1/admin/cod-settlements'])
   async listCodSettlementsPrimary(
     @Query('carrier') carrier: string | undefined,
     @Query('status') status: string | undefined,
     @Query('limit') limitRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CodSettlementBatchDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
     const data = await this.orderRmaService.listCodSettlementBatches({
@@ -220,11 +326,12 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/admin/cod-settlements/:batchId')
+  @Get(['v1/orders/admin/cod-settlements/:batchId', 'v1/admin/cod-settlements/:batchId'])
   async getCodSettlementByIdPrimary(
     @Param('batchId') batchId: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CodSettlementBatchDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.orderRmaService.getCodSettlementBatchById(batchId);
     return createApiResponse(data, {
@@ -233,12 +340,13 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/admin/shipments/:id/label-pdf')
+  @Get(['v1/orders/admin/shipments/:id/label-pdf', 'v1/admin/shipments/:id/label-pdf'])
   async getShipmentLabelPdfPrimary(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.orderRmaService.getShipmentLabelPdf(id, {
@@ -252,13 +360,14 @@ export class OrdersController {
     res.status(HttpStatus.OK).send(result.buffer);
   }
 
-  @Get('v1/orders/admin/shipments/:id/qr-svg')
+  @Get(['v1/orders/admin/shipments/:id/qr-svg', 'v1/admin/shipments/:id/qr-svg'])
   async getShipmentQrSvgPrimary(
     @Param('id') id: string,
     @Query('format') format: string | undefined,
     @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const result = await this.orderRmaService.getShipmentQrSvg(id);
     res.setHeader('X-Correlation-Id', correlationId);
@@ -276,13 +385,14 @@ export class OrdersController {
     res.status(HttpStatus.OK).send(result.svg);
   }
 
-  @Post('v1/orders/admin/shipments/:id/cancel')
+  @Post(['v1/orders/admin/shipments/:id/cancel', 'v1/admin/shipments/:id/cancel'])
   @HttpCode(HttpStatus.OK)
   async cancelShipmentPrimary(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ shipment: ExtendedShipmentDTO; carrierResult: Record<string, unknown> }>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.cancelShipmentById(id, body, actor);
     return createApiResponse(data, {
@@ -291,13 +401,14 @@ export class OrdersController {
     });
   }
 
-  @Patch('v1/orders/admin/:code')
+  @Patch(['v1/orders/admin/:code', 'v1/admin/orders/:code'])
   @HttpCode(HttpStatus.OK)
   async editAdminOrderPrimary(
     @Param('code') code: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.editOrderByAdmin(code, body, actor);
     return createApiResponse(data, {
@@ -306,11 +417,28 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/admin/:code/edit-history')
+  @Post(['v1/orders/admin/:code/confirm-cod', 'v1/admin/orders/:code/confirm-cod'])
+  @HttpCode(HttpStatus.OK)
+  async confirmCodOrderPrimary(
+    @Param('code') code: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
+    const data = await this.orderRmaService.confirmCodOrder(code, body, actor);
+    return createApiResponse(data, {
+      correlationId: actor.correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get(['v1/orders/admin/:code/edit-history', 'v1/admin/orders/:code/edit-history'])
   async getOrderEditHistoryPrimary(
     @Param('code') code: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderEditHistoryDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.orderRmaService.getOrderEditHistory(code);
     return createApiResponse(data, {
@@ -319,7 +447,7 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/admin/:code/items/:itemId/cancel')
+  @Post(['v1/orders/admin/:code/items/:itemId/cancel', 'v1/admin/orders/:code/items/:itemId/cancel'])
   @HttpCode(HttpStatus.OK)
   async cancelOrderItemPrimary(
     @Param('code') code: string,
@@ -335,6 +463,7 @@ export class OrdersController {
       }
     >
   > {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.cancelOrderItemByAdmin(code, itemId, body, actor);
     return createApiResponse(data, {
@@ -343,13 +472,14 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/admin/:code/split-shipments')
+  @Post(['v1/orders/admin/:code/split-shipments', 'v1/admin/orders/:code/split-shipments'])
   @HttpCode(HttpStatus.OK)
   async splitOrderShipmentsPrimary(
     @Param('code') code: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.splitOrderShipments(code, body, actor);
     return createApiResponse(data, {
@@ -358,11 +488,12 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/admin/:code/picking-list')
+  @Get(['v1/orders/admin/:code/picking-list', 'v1/admin/orders/:code/picking-list'])
   async getPickingListPrimary(
     @Param('code') code: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PickingListDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.orderRmaService.getPickingList(code, { correlationId, traceparent });
@@ -372,13 +503,14 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/admin/:code/ship')
+  @Post(['v1/orders/admin/:code/ship', 'v1/admin/orders/:code/ship'])
   @HttpCode(HttpStatus.OK)
-  async shipOrderOrdersAdminAlias(
+  async shipOrder(
     @Param('code') code: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.shipOrder(code, actor, body);
     return createApiResponse(data, {
@@ -387,11 +519,12 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/orders/reports/pnl-source')
+  @Get(['v1/orders/reports/pnl-source', 'v1/admin/orders/reports/pnl-source'])
   async getPnlSourceReport(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PnlWaterfallResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.orderRmaService.getPnlSourceReport(query);
     return createApiResponse(data, {
@@ -400,12 +533,17 @@ export class OrdersController {
     });
   }
 
-  @Get('v1/admin/orders/reports/pnl-source')
-  async getAdminPnlSourceReport(
-    @Query() query: Record<string, unknown>,
+  @Get(['v1/orders/internal/kpi-counts', 'v1/admin/kpi-counts', 'v1/admin/orders/kpi-counts'])
+  async getAdminKpiCounts(
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<PnlWaterfallResponse>> {
-    return this.getPnlSourceReport(query, headers);
+  ): Promise<ApiResponse<AdminOrdersRmaKpiCountsDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.orderRmaService.getAdminKpiCounts();
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
   }
 
   @Get('v1/orders/internal/rfm-metrics')
@@ -436,62 +574,27 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/orders/internal/kol-seeding')
-  @HttpCode(HttpStatus.CREATED)
-  async createKolSeedingOrderAlias(
-    @Body() body: unknown,
+  @Get('v1/orders/internal/resolve-reference')
+  async resolveOrderTransferReferenceAlias(
+    @Query('query') query: string | undefined,
+    @Query('q') q: string | undefined,
+    @Query('reference') reference: string | undefined,
+    @Query('orderCode') orderCode: string | undefined,
+    @Query('receiptNumber') receiptNumber: string | undefined,
+    @Query('transferContent') transferContent: string | undefined,
+    @Query('customerId') customerId: string | undefined,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<KolSeedingOrderResult>> {
-    assertInternalSecret(headers, this.config.internalServiceSecret);
-    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
-    const idempotencyKey =
-      extractHeader(headers, 'idempotency-key') ?? extractHeader(headers, 'Idempotency-Key');
-    const data = await this.orderRmaService.createKolSeedingOrder(body, idempotencyKey, actor);
-    return createApiResponse(data, {
-      correlationId: actor.correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('v1/orders/internal/kol-seeding-summary')
-  async getKolSeedingSummaryAlias(
-    @Query('campaignId') campaignId: string | undefined,
-    @Query('affiliateId') affiliateId: string | undefined,
-    @Query('affiliateCode') affiliateCode: string | undefined,
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<KolSeedingSummaryDto>> {
+  ): Promise<ApiResponse<OrderTransferReferenceResolveResponse>> {
     assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getKolSeedingSummary({
-      campaignId,
-      affiliateId,
-      affiliateCode,
-      from,
-      to,
-    });
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('v1/orders/internal/campaign-revenue-summary')
-  async getCampaignRevenueSummaryAlias(
-    @Query('campaignId') campaignId: string | undefined,
-    @Query('utmCampaign') utmCampaign: string | undefined,
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CampaignRevenueSummaryDto>> {
-    assertInternalSecret(headers, this.config.internalServiceSecret);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getCampaignRevenueSummary({
-      campaignId,
-      utmCampaign,
-      from,
-      to,
+    const data = await this.orderRmaService.resolveOrderTransferReference({
+      query,
+      q,
+      reference,
+      orderCode,
+      receiptNumber,
+      transferContent,
+      customerId,
     });
     return createApiResponse(data, {
       correlationId,
@@ -518,6 +621,7 @@ export class OrdersController {
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.getOrderByCode(orderCode, actor);
     return createApiResponse(data, {
@@ -532,6 +636,7 @@ export class OrdersController {
     @Param('code') code: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ReorderOrderResultDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.reorderFromOrder(code, actor);
     return createApiResponse(data, {
@@ -547,8 +652,11 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO | OrderMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
-    const data = isAdminOrderActor(actor)
+    const hasAdminRole =
+      actor.actorRoles.includes('SUPER_ADMIN') || actor.actorRoles.includes('ORDER_STAFF');
+    const data = hasAdminRole
       ? await this.orderRmaService.cancelOrderByAdmin(orderCode, body, actor)
       : await this.orderRmaService.cancelOrderByCustomer(orderCode, body, actor);
     return createApiResponse(data, {
@@ -564,7 +672,15 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
+    if (!isAdminOrderActor(actor)) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Không có quyền hoàn tất đơn hàng trực tiếp.',
+      );
+    }
     const data = await this.orderRmaService.completeOrder(orderCode, body, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
@@ -579,6 +695,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderEInvoicePayloadDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.requestOrderEInvoice(code, body, actor);
     return createApiResponse(data, {
@@ -591,6 +708,7 @@ export class OrdersController {
   async getOrderOpsMetrics(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderOpsMetricsDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.orderRmaService.getOrderOpsMetrics();
     return createApiResponse(data, {
@@ -605,22 +723,53 @@ export class OrdersController {
     @Query('q') q: string | undefined,
     @Query('from') from: string | undefined,
     @Query('to') to: string | undefined,
+    @Query('page') pageRaw: string | undefined,
     @Query('limit') limitRaw: string | undefined,
+    @Query('offset') offsetRaw: string | undefined,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<ExtendedOrderDTO[]>> {
+    @Query('orderChannel') orderChannel?: string,
+    @Query('externalOrderSn') externalOrderSn?: string,
+    @Query('externalBuyerHash') externalBuyerHash?: string,
+    @Query('channel') channel?: string,
+    @Query('affiliateCode') affiliateCode?: string,
+    @Query('externalCreatorHandle') externalCreatorHandle?: string,
+  ): Promise<
+    ApiResponse<{
+      items: ExtendedOrderDTO[];
+      total: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+      pagination: { page: number; limit: number; total: number; totalPages: number };
+    }>
+  > {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
+    const parsedPage = pageRaw ? Number.parseInt(pageRaw, 10) : undefined;
     const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
-    const data = await this.orderRmaService.listAdminOrders({
+    const parsedOffset = offsetRaw ? Number.parseInt(offsetRaw, 10) : undefined;
+    const data = await this.orderRmaService.listAdminOrdersPaginated({
       status,
       q,
       from,
       to,
+      orderChannel: orderChannel ?? channel,
+      externalOrderSn,
+      externalBuyerHash,
+      affiliateCode,
+      externalCreatorHandle,
+      page: Number.isFinite(parsedPage) ? parsedPage : undefined,
       limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
     });
     return createApiResponse(data, {
       correlationId,
       service: SERVICE_NAME,
-    });
+      total: data.total,
+      page: data.page,
+      limit: data.limit,
+      totalPages: data.totalPages,
+    } as Partial<ApiMeta>);
   }
 
   @Post('v1/admin/orders/:orderCode/cancel')
@@ -630,6 +779,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.cancelOrderByAdmin(orderCode, body, actor);
     return createApiResponse(data, {
@@ -645,6 +795,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<OrderMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.completeOrder(orderCode, body, actor);
     return createApiResponse(data, {
@@ -660,6 +811,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.orderRmaService.packOrder(orderCode, body, {
@@ -672,141 +824,6 @@ export class OrdersController {
     });
   }
 
-  @Post('v1/admin/orders/:orderCode/ship')
-  @HttpCode(HttpStatus.OK)
-  async shipOrder(
-    @Param('orderCode') orderCode: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<ExtendedOrderDTO>> {
-    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
-    const data = await this.orderRmaService.shipOrder(orderCode, actor, body);
-    return createApiResponse(data, {
-      correlationId: actor.correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('v1/admin/orders')
-  @HttpCode(HttpStatus.CREATED)
-  async createAdminOrderAlias(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CheckoutOrderResult>> {
-    return this.createAdminOrderPrimary(body, headers);
-  }
-
-  @Patch('v1/admin/orders/:orderCode')
-  @HttpCode(HttpStatus.OK)
-  async editAdminOrderAlias(
-    @Param('orderCode') orderCode: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<OrderMutationResult>> {
-    return this.editAdminOrderPrimary(orderCode, body, headers);
-  }
-
-  @Get('v1/admin/orders/:orderCode/edit-history')
-  async getOrderEditHistoryAlias(
-    @Param('orderCode') orderCode: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<OrderEditHistoryDTO[]>> {
-    return this.getOrderEditHistoryPrimary(orderCode, headers);
-  }
-
-  @Post('v1/admin/orders/:orderCode/items/:itemId/cancel')
-  @HttpCode(HttpStatus.OK)
-  async cancelOrderItemAlias(
-    @Param('orderCode') orderCode: string,
-    @Param('itemId') itemId: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<
-      OrderMutationResult & {
-        cancelledOrderItemId: string;
-        cancelledQty: number;
-        refundAmountVnd: number;
-      }
-    >
-  > {
-    return this.cancelOrderItemPrimary(orderCode, itemId, body, headers);
-  }
-
-  @Post('v1/admin/orders/:orderCode/split-shipments')
-  @HttpCode(HttpStatus.OK)
-  async splitOrderShipmentsAlias(
-    @Param('orderCode') orderCode: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<ExtendedOrderDTO>> {
-    return this.splitOrderShipmentsPrimary(orderCode, body, headers);
-  }
-
-  @Get('v1/admin/orders/:orderCode/picking-list')
-  async getPickingListAlias(
-    @Param('orderCode') orderCode: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<PickingListDTO>> {
-    return this.getPickingListPrimary(orderCode, headers);
-  }
-
-  @Get('v1/admin/shipments/:id/label-pdf')
-  async getShipmentLabelPdfAlias(
-    @Param('id') id: string,
-    @Headers() headers: HeaderBag,
-    @Res() res: Response,
-  ): Promise<void> {
-    return this.getShipmentLabelPdfPrimary(id, headers, res);
-  }
-
-  @Get('v1/admin/shipments/:id/qr-svg')
-  async getShipmentQrSvgAlias(
-    @Param('id') id: string,
-    @Query('format') format: string | undefined,
-    @Headers() headers: HeaderBag,
-    @Res() res: Response,
-  ): Promise<void> {
-    return this.getShipmentQrSvgPrimary(id, format, headers, res);
-  }
-
-  @Post('v1/admin/shipments/:id/cancel')
-  @HttpCode(HttpStatus.OK)
-  async cancelShipmentAlias(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<{ shipment: ExtendedShipmentDTO; carrierResult: Record<string, unknown> }>> {
-    return this.cancelShipmentPrimary(id, body, headers);
-  }
-
-  @Post('v1/admin/cod-settlements/import')
-  @HttpCode(HttpStatus.CREATED)
-  async importCodSettlementAlias(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CodSettlementBatchDTO>> {
-    return this.importCodSettlementPrimary(body, headers);
-  }
-
-  @Get('v1/admin/cod-settlements')
-  async listCodSettlementsAlias(
-    @Query('carrier') carrier: string | undefined,
-    @Query('status') status: string | undefined,
-    @Query('limit') limitRaw: string | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CodSettlementBatchDTO[]>> {
-    return this.listCodSettlementsPrimary(carrier, status, limitRaw, headers);
-  }
-
-  @Get('v1/admin/cod-settlements/:batchId')
-  async getCodSettlementByIdAlias(
-    @Param('batchId') batchId: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CodSettlementBatchDTO>> {
-    return this.getCodSettlementByIdPrimary(batchId, headers);
-  }
-
   @Post('v1/admin/orders/:orderCode/deliver')
   @HttpCode(HttpStatus.OK)
   async deliverOrder(
@@ -814,6 +831,7 @@ export class OrdersController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ExtendedOrderDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.orderRmaService.deliverOrder(
@@ -836,6 +854,7 @@ export class OrdersController {
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<OrderRmaService['refundLatePayment']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.orderRmaService.refundLatePayment(orderCode, {

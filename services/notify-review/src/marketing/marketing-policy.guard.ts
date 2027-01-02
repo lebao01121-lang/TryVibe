@@ -37,6 +37,7 @@ export interface PolicyEvaluationInput {
   recipientPhone?: string | null;
   channel: MarketingChannel;
   now?: Date;
+  bypassQuietHours?: boolean;
 }
 
 export interface PolicyEvaluationResult {
@@ -496,20 +497,22 @@ export class MarketingPolicyGuard {
     }
 
     // 3) Vietnam Quiet Hours check (22:00 – 08:00 UTC+7 -> reschedule to 08:05 UTC+7)
-    const quiet = evaluateVietnamQuietHours(
-      now,
-      preferences.quietHoursStart,
-      preferences.quietHoursEnd,
-    );
-    if (quiet.inQuietHours) {
-      return {
-        decision: 'RESCHEDULE',
-        suppressionReason: 'QUIET_HOURS_DEFERRED',
-        rescheduledFor: quiet.nextAllowedAt,
-        sentInLast7Days,
-        maxMktPerWeek: preferences.maxMktPerWeek,
-        preferences,
-      };
+    if (!input.bypassQuietHours) {
+      const quiet = evaluateVietnamQuietHours(
+        now,
+        preferences.quietHoursStart,
+        preferences.quietHoursEnd,
+      );
+      if (quiet.inQuietHours) {
+        return {
+          decision: 'RESCHEDULE',
+          suppressionReason: 'QUIET_HOURS_DEFERRED',
+          rescheduledFor: quiet.nextAllowedAt,
+          sentInLast7Days,
+          maxMktPerWeek: preferences.maxMktPerWeek,
+          preferences,
+        };
+      }
     }
 
     return {

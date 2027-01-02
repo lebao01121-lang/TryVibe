@@ -53,7 +53,7 @@ function createNotifyConfig(): NotifyReviewConfig {
       smtpPort: 1025,
       smtpSecure: false,
       mailpitUiPort: 8025,
-      smtpFrom: 'TryVibe Atelier <no-reply@atelier.local>',
+      smtpFrom: 'TryVibe Fashion Store <noreply@tryvibe.local>',
       mailpitConfigured: false,
       rabbitmqUrl: 'amqp://localhost:5672',
       rabbitmqConfigured: false,
@@ -234,6 +234,10 @@ describe('Stage 7 Notify-Review Receipt & E-Invoice Vietnamese Templates & Idemp
       text: string;
     };
     expect(einvMail.to).toBe('ketoan@luaviet.vn');
+    expect(einvMail.subject).toContain('TryVibe Fashion Store');
+    expect(einvMail.subject).not.toContain('TryVibe Atelier');
+    expect(einvMail.html).toContain('TryVibe Fashion Store');
+    expect(einvMail.html).not.toContain('TryVibe Atelier');
     expect(einvMail.html).toContain('1C26TTR');
     expect(einvMail.html).toContain('00000001');
     expect(einvMail.html).toContain('M1-26-A8B9C-00000000001');

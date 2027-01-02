@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import type { HeaderBag } from '@atelier/observability';
+import { isProductionRuntime, type HeaderBag } from '@atelier/observability';
 import { extractHeader, timingSafeSecretEqual } from '../common/api-exception';
 import type { ShippingZoneType } from './shipping-provider.interface';
 
@@ -371,6 +371,134 @@ export function addHoursIso(hours: number, fromMs: number = Date.now()): string 
   return new Date(fromMs + Math.max(1, hours) * 3_600_000).toISOString();
 }
 
+export interface ZoneShippingRateCard {
+  provider: 'ghn' | 'ghtk' | 'viettelpost';
+  shippingMethod: import('@atelier/contracts').ShippingMethod;
+  serviceName: string;
+  intraCityInnerFee: number;
+  intraCityOuterFee: number;
+  intraCityHours: number;
+  intraRegionFee: number;
+  intraRegionHours: number;
+  centralInterFee: number;
+  centralInterHours: number;
+  otherInterFee: number;
+  otherInterHours: number;
+  weightStepFeeVnd: number;
+  insuranceMaxVnd: number;
+  codThresholdVnd: number;
+  codFeeVnd: number;
+  remoteAreaFeeVnd: number;
+}
+
+export function computeZoneBasedLocalQuote(
+  request: import('./shipping-provider.interface').ShippingQuoteRequest,
+  card: ZoneShippingRateCard,
+): import('./shipping-provider.interface').ShippingQuoteResult {
+  const location = resolveVnLocation(request);
+  const weightGrams = Math.max(100, Math.round(request.weightGrams ?? 500));
+  const orderValueVnd = Math.max(0, Math.round(request.orderValueVnd ?? 0));
+  const codAmountVnd = Math.max(0, Math.round(request.codAmountVnd ?? 0));
+  const originLoc = request.origin
+    ? resolveVnLocation({
+        provinceCode: request.origin.provinceCode,
+        provinceName: request.origin.provinceName,
+        districtCode: request.origin.districtCode,
+        districtName: request.origin.districtName,
+      })
+    : null;
+  const effectiveZone = originLoc
+    ? originLoc.provinceCode && location.provinceCode && originLoc.provinceCode === location.provinceCode
+      ? 'INTRA_CITY'
+      : originLoc.region === location.region
+        ? 'INTRA_REGION'
+        : 'INTER_REGION'
+    : location.zone;
+
+  let baseFeeVnd = card.intraCityInnerFee;
+  let estimatedDeliveryHours = card.intraCityHours;
+  if (effectiveZone === 'INTRA_CITY') {
+    baseFeeVnd = location.isInnerDistrict ? card.intraCityInnerFee : card.intraCityOuterFee;
+    estimatedDeliveryHours = card.intraCityHours;
+  } else if (effectiveZone === 'INTRA_REGION') {
+    baseFeeVnd = card.intraRegionFee;
+    estimatedDeliveryHours = card.intraRegionHours;
+  } else if (location.region === 'CENTRAL') {
+    baseFeeVnd = card.centralInterFee;
+    estimatedDeliveryHours = card.centralInterHours;
+  } else {
+    baseFeeVnd = card.otherInterFee;
+    estimatedDeliveryHours = card.otherInterHours;
+  }
+
+  const weightSurchargeVnd = Math.max(0, Math.ceil((weightGrams - 500) / 500)) * card.weightStepFeeVnd;
+  const insuranceFeeVnd =
+    orderValueVnd > 3_000_000 ? Math.min(card.insuranceMaxVnd, Math.round(orderValueVnd * 0.005)) : 0;
+  const codFeeVnd = codAmountVnd > card.codThresholdVnd ? card.codFeeVnd : 0;
+  const remoteAreaFeeVnd =
+    effectiveZone === 'INTER_REGION' && !location.isInnerDistrict ? card.remoteAreaFeeVnd : 0;
+  const feeVnd = baseFeeVnd + weightSurchargeVnd + insuranceFeeVnd + codFeeVnd + remoteAreaFeeVnd;
+
+  return {
+    provider: card.provider,
+    shippingMethod: card.shippingMethod,
+    feeVnd,
+    estimatedDeliveryHours,
+    estimatedDeliveryDate: addHoursIso(estimatedDeliveryHours),
+    serviceName: card.serviceName,
+    mode: 'SANDBOX_LOCAL',
+    available: true,
+    breakdown: {
+      baseFeeVnd,
+      weightSurchargeVnd,
+      insuranceFeeVnd,
+      codFeeVnd,
+      remoteAreaFeeVnd,
+      zone: effectiveZone,
+      weightGrams,
+      provinceCode: location.provinceCode,
+      districtCode: location.districtCode,
+      wardCode: location.wardCode,
+    },
+  };
+}
+
+export function generateLocalCarrierTrackingCode(
+  orderCode: string,
+  prefix: string,
+  opts?: { includeDateTag?: boolean; separator?: string },
+): string {
+  const sep = opts?.separator ?? '';
+  const dateTag = opts?.includeDateTag === false ? '' : new Date().toISOString().slice(2, 10).replace(/-/g, '');
+  const cleanOrder = orderCode
+    .replace(/^TX-/, '')
+    .replace(/[^A-Z0-9]/gi, '')
+    .toUpperCase()
+    .slice(-6);
+  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return dateTag ? `${prefix}${sep}${dateTag}${sep}${cleanOrder}${suffix}` : `${prefix}${sep}${cleanOrder}${suffix}`;
+}
+
+export function toShippingQuoteRequest(
+  request: import('./shipping-provider.interface').CreateShipmentRequest,
+  shippingMethod: import('@atelier/contracts').ShippingMethod,
+): import('./shipping-provider.interface').ShippingQuoteRequest {
+  return {
+    provinceCode: request.provinceCode,
+    districtCode: request.districtCode,
+    wardCode: request.wardCode,
+    provinceName: request.provinceName,
+    districtName: request.districtName,
+    wardName: request.wardName,
+    streetLine: request.streetLine,
+    shippingMethod,
+    weightGrams: request.weightGrams,
+    orderValueVnd: request.orderValueVnd,
+    codAmountVnd: request.codAmountVnd,
+    origin: request.origin,
+  };
+}
+
 export interface HttpRetryResult {
   ok: boolean;
   status: number;
@@ -445,23 +573,24 @@ export async function fetchCarrierJsonWithRetry(
   throw lastError ?? new Error('Carrier HTTP request exhausted retries');
 }
 
+export interface CarrierWebhookVerifyOptions {
+  nodeEnv?: string;
+  allowSandboxStaticToken?: boolean;
+}
+
 /**
- * Validates provider webhook signature (`x-*-signature` HMAC-SHA256 hex or direct token)
- * or `x-webhook-token` using constant-time comparison (`crypto.timingSafeEqual`).
+ * Validates provider webhook HMAC-SHA256 signature over rawBody using constant-time comparison.
+ * Raw static `x-webhook-token` is rejected by default and ALWAYS rejected in production.
  */
 export function verifyCarrierWebhookSignature(
   headers: HeaderBag,
   rawBody: string | Buffer,
   signatureHeaderNames: readonly string[],
   secret: string,
+  options?: CarrierWebhookVerifyOptions,
 ): boolean {
   if (!secret || secret.trim().length === 0) {
     return false;
-  }
-
-  const webhookToken = extractHeader(headers, 'x-webhook-token');
-  if (webhookToken && timingSafeSecretEqual(webhookToken, secret)) {
-    return true;
   }
 
   const bodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, 'utf8');
@@ -473,8 +602,7 @@ export function verifyCarrierWebhookSignature(
       continue;
     }
 
-    const stripped = providedRaw.replace(/^sha256=/i, '').trim();
-    const normalizedHex = stripped.toLowerCase();
+    const normalizedHex = providedRaw.replace(/^sha256=/i, '').trim().toLowerCase();
 
     if (
       /^[0-9a-f]{64}$/.test(normalizedHex) &&
@@ -482,8 +610,11 @@ export function verifyCarrierWebhookSignature(
     ) {
       return true;
     }
+  }
 
-    if (timingSafeSecretEqual(providedRaw, secret)) {
+  if (options?.allowSandboxStaticToken === true && !isProductionRuntime(options.nodeEnv)) {
+    const webhookToken = extractHeader(headers, 'x-webhook-token');
+    if (webhookToken && timingSafeSecretEqual(webhookToken, secret)) {
       return true;
     }
   }

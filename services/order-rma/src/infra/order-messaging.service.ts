@@ -9,6 +9,7 @@ import {
   EVENT_NAMES,
   RABBITMQ_DLQ_QUEUES,
   RABBITMQ_EXCHANGES,
+  V10_OUTBOX_EVENT_NAMES,
 } from '@atelier/contracts';
 import {
   AmqpEventBusClient,
@@ -19,6 +20,7 @@ import {
 import { createLogger } from '@atelier/observability';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import { OrderDbService } from '../db/order-db.service';
+import { OrderRabbitMqService } from './rabbitmq.service';
 import { OrderRmaService } from '../services/order-rma.service';
 import type { TraceContext } from '../clients/upstream-services.client';
 
@@ -53,6 +55,7 @@ export class OrderMessagingLifecycleService
     @Inject(ORDER_CONFIG_TOKEN) private readonly config: OrderRmaConfig,
     private readonly db: OrderDbService,
     private readonly orderRmaService: OrderRmaService,
+    private readonly rabbitmq?: OrderRabbitMqService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -72,12 +75,32 @@ export class OrderMessagingLifecycleService
       },
     });
 
+    const paymentPromoOutboxUrl = `${this.config.upstreams.paymentPromoServiceUrl}/internal/events/outbox`;
+    const notifyReviewOutboxUrl = `${this.config.upstreams.notifyReviewServiceUrl}/internal/events/outbox`;
+    const inventoryOutboxUrl = `${this.config.upstreams.inventoryServiceUrl}/internal/events/outbox`;
+
     this.outboxRelay = new OutboxRelayRunner({
       db: this.db,
       amqpClient: this.amqpClient,
       exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
       pollIntervalMs: 1_500,
       batchSize: 25,
+      localHttpRelay: {
+        enabled: true,
+        internalServiceSecret: this.config.internalServiceSecret,
+        routes: {
+          [EVENT_NAMES.ORDER_CANCELLED_PAID]: paymentPromoOutboxUrl,
+          [EVENT_NAMES.ORDER_ITEM_CANCELLED_PAID]: paymentPromoOutboxUrl,
+          [EVENT_NAMES.ORDER_COD_COLLECTED]: paymentPromoOutboxUrl,
+          [EVENT_NAMES.RMA_REFUND_APPROVED]: paymentPromoOutboxUrl,
+          [EVENT_NAMES.PAYMENT_LATE_DETECTED]: paymentPromoOutboxUrl,
+          [V10_OUTBOX_EVENT_NAMES.ORDER_RESERVED_IN_STORE]: notifyReviewOutboxUrl,
+          'order.confirmed': notifyReviewOutboxUrl,
+          'order.delivered': notifyReviewOutboxUrl,
+          'order.cancelled': [notifyReviewOutboxUrl, inventoryOutboxUrl],
+          'order.completed': notifyReviewOutboxUrl,
+        },
+      },
       onError: (err, ctx) => {
         this.logger.warn(
           { context: ctx, err: err instanceof Error ? err.message : String(err) },
@@ -102,8 +125,11 @@ export class OrderMessagingLifecycleService
       },
     });
 
-    if (this.amqpClient.isConfigured()) {
+    if (this.amqpClient.isConfigured() || this.outboxRelay.hasLocalHttpRelay()) {
       this.outboxRelay.start();
+      this.rabbitmq?.registerOutboxWakeup(() => {
+        this.outboxRelay?.notifyNewEvent();
+      });
     }
 
     this.logger.info(
@@ -130,6 +156,7 @@ export class OrderMessagingLifecycleService
       return;
     }
     this.stopped = true;
+    this.rabbitmq?.registerOutboxWakeup(null);
 
     if (this.outboxRelay) {
       await this.outboxRelay.stop();

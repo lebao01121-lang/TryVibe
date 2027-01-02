@@ -43,6 +43,11 @@ export class CartDbService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  async runSchemaMigration(): Promise<void> {
+    const schemaSql = this.loadSchemaSql();
+    await this.ensureClient().exec(schemaSql);
+  }
+
   async onModuleDestroy(): Promise<void> {
     if (this.client) {
       await this.client.close();

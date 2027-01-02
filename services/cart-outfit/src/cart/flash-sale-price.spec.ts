@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { CartRedisService } from '../cache/cart-redis.service';
 import { UpstreamClientService } from '../clients/upstream.client';
 import { loadCartOutfitConfig } from '../config/env';
@@ -6,6 +6,10 @@ import type { CartDbService } from '../db/cart-db.service';
 import { CartOutfitService } from './cart-outfit.service';
 
 const USER_ID = 'user-1';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 /** Cart with 2 x sku-sale and 1 x sku-sold-out, both 1,000,000 VND, and the given answer from payment-promo. */
 async function cartTotal(flashSales: () => Promise<Response>) {

@@ -1,6 +1,8 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
+import { isProductionRuntime } from '@atelier/observability';
 import {
+  isInsecureSePayWebhookKey,
   PAYMENT_CONFIG_TOKEN,
   type PaymentPromoConfig,
 } from '../../config/env';
@@ -508,7 +510,15 @@ export class SePayAdapter {
 
   verifyWebhookAuth(headers: SePayHeaderBag): SePayWebhookAuthResult {
     const extracted = extractSePayApiKey(headers);
-    const valid = verifySePayApiKey(extracted.apiKey, this.config.sepay.webhookApiKey);
+    const expectedKey = this.config.sepay.webhookApiKey;
+    if (isProductionRuntime(this.config.nodeEnv) && isInsecureSePayWebhookKey(expectedKey)) {
+      return {
+        valid: false,
+        providedHeader: extracted.rawHeader,
+        headerName: extracted.headerName,
+      };
+    }
+    const valid = verifySePayApiKey(extracted.apiKey, expectedKey);
     return {
       valid,
       providedHeader: extracted.rawHeader,
@@ -601,15 +611,20 @@ export class SePayAdapter {
   }
 
   async refundTransaction(input: SePayRefundInput): Promise<ProviderRefundResult> {
+    const mode: PaymentProviderMode = this.isLiveConfigured ? 'LIVE' : 'SANDBOX_LOCAL';
     return {
       ok: true,
-      mode: this.isLiveConfigured ? 'LIVE' : 'SANDBOX_LOCAL',
+      mode,
       providerRefundId: `SEPAY-REF-${randomUUID().slice(0, 8).toUpperCase()}`,
-      providerCode: '00',
+      providerCode: mode === 'LIVE' ? 'PENDING_MANUAL_PAYOUT' : '00',
+      pendingManualPayout: mode === 'LIVE',
       message:
-        'Đã ghi nhận hoàn tiền chuyển khoản ngân hàng SePay (payout hoàn trả cho khách hàng).',
+        mode === 'LIVE'
+          ? 'Đã tạo yêu cầu hoàn tiền chuyển khoản ngân hàng SePay (chờ kế toán đối soát & chuyển khoản hoàn trả).'
+          : 'Đã ghi nhận hoàn tiền chuyển khoản ngân hàng SePay (sandbox/local).',
       rawResponse: {
         provider: 'SEPAY',
+        mode,
         orderCode: input.orderCode,
         amountVnd: input.amountVnd,
         reason: input.reason,

@@ -994,4 +994,69 @@ describe('Stage 8 Order-RMA: Attribution, Loyalty + Stacked Vouchers (0 VND E-In
     expect(selfOrder.affiliateCode).toBeNull();
     expect(upstreamMocks.recordAffiliateOrderNonFatal).not.toHaveBeenCalled();
   });
+
+  it('V-07: locks auto-applied promotion (autoAppliedCode) during checkout, persists orders.voucher_code, and releases it on cancellation', async () => {
+    upstreamMocks.lockPromotion.mockClear();
+    upstreamMocks.releasePromotionNonFatal.mockClear();
+    upstreamMocks.evaluatePromotions.mockResolvedValueOnce({
+      reachable: true,
+      valid: true,
+      promotionId: 'promo-auto-welcome',
+      campaignId: null,
+      voucherCode: 'AUTO_WELCOME_100K',
+      autoAppliedCode: 'AUTO_WELCOME_100K',
+      linkedAffiliateId: null,
+      affiliateCode: null,
+      linkedAffiliateUserId: null,
+      shippingPromotionId: null,
+      shippingVoucherCode: null,
+      promoType: 'FIXED_AMOUNT',
+      comboDiscountVnd: 0,
+      voucherDiscountVnd: 100_000,
+      discountVnd: 100_000,
+      shippingFeeVnd: 35_000,
+      shippingDiscountVnd: 0,
+      totalDiscountVnd: 100_000,
+      marginGuardPassed: true,
+      marginGuard: { marginGuardPassed: true },
+      allocatedItems: [],
+      reason: null,
+    });
+
+    const autoOrder = await service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [{ skuId: SKU_PANT, qty: 1 }],
+      },
+      `s8-auto-apply-${randomUUID()}`,
+      customerActor,
+    );
+
+    expect(autoOrder.voucherCode).toBe('AUTO_WELCOME_100K');
+    expect(autoOrder.voucherDiscountVnd).toBe(100_000);
+    expect(upstreamMocks.lockPromotion).toHaveBeenCalledWith(
+      expect.objectContaining({
+        promotionId: 'promo-auto-welcome',
+        voucherCode: 'AUTO_WELCOME_100K',
+        orderId: autoOrder.id,
+        discountVnd: 100_000,
+      }),
+      expect.anything(),
+    );
+
+    await service.cancelOrderByCustomer(
+      autoOrder.orderCode,
+      { reason: 'Đổi ý' },
+      customerActor,
+    );
+    expect(upstreamMocks.releasePromotionNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voucherCode: 'AUTO_WELCOME_100K',
+        orderId: autoOrder.id,
+      }),
+      expect.anything(),
+    );
+  });
 });

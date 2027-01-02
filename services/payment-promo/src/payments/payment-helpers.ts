@@ -137,10 +137,10 @@ export function buildVietQrPayload(
       opts.accountName ??
         process.env.SEPAY_ACCOUNT_NAME?.trim() ??
         process.env.VIETQR_ACCOUNT_NAME?.trim() ??
-        'TRYVIBE ATELIER',
+        'TRYVIBE FASHION STORE',
       25,
       true,
-    ) || 'TRYVIBE ATELIER';
+    ) || 'TRYVIBE FASHION STORE';
   const description =
     sanitizeEmvAscii(opts.description ?? `TRYVIBE ${orderCode}`, 50, true) ||
     `TRYVIBE ${sanitizeEmvAscii(orderCode, 32, true)}`;

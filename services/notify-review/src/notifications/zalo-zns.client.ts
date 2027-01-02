@@ -171,6 +171,64 @@ export class ZaloZnsClient implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * Hot-applies runtime `omnichannel` Zalo ZNS settings in 0ms.
+   * When `zaloZnsEnabled === false`, clears active tokens in `NOTIFY_CONFIG_TOKEN.zaloZns`,
+   * in-memory cache, and Redis cache so `isLiveConfigured()` safely stays in `LOCAL_SANDBOX_DRYRUN`.
+   */
+  public async applyRuntimeZaloZnsConfig(input: {
+    zaloZnsEnabled: boolean;
+    zaloZnsAppId?: string;
+    zaloZnsSecretKey?: string;
+    zaloZnsRefreshToken?: string;
+    zaloZnsAccessToken?: string;
+    zaloZnsTemplateOrderConfirmed?: string;
+    zaloZnsTemplateOrderShipped?: string;
+    zaloZnsTemplateRmaUpdate?: string;
+  }): Promise<void> {
+    this.memoryCache.clear();
+    if (this.redis) {
+      await this.redis
+        .del(ZALO_ACCESS_TOKEN_REDIS_KEY, ZALO_REFRESH_TOKEN_REDIS_KEY)
+        .catch(() => undefined);
+    }
+
+    if (input.zaloZnsTemplateOrderConfirmed?.trim()) {
+      this.config.zaloZns.templates.orderConfirmed =
+        input.zaloZnsTemplateOrderConfirmed.trim();
+    }
+    if (input.zaloZnsTemplateOrderShipped?.trim()) {
+      const shippedTmpl = input.zaloZnsTemplateOrderShipped.trim();
+      this.config.zaloZns.templates.orderShipped = shippedTmpl;
+      this.config.zaloZns.templates.orderPacked = shippedTmpl;
+    }
+    if (input.zaloZnsTemplateRmaUpdate?.trim()) {
+      this.config.zaloZns.templates.rmaUpdate = input.zaloZnsTemplateRmaUpdate.trim();
+    }
+
+    if (!input.zaloZnsEnabled) {
+      this.config.zaloZns.appId = null;
+      this.config.zaloZns.secretKey = null;
+      this.config.zaloZns.refreshToken = null;
+      this.config.zaloZns.accessToken = null;
+    } else {
+      this.config.zaloZns.appId = input.zaloZnsAppId?.trim() || null;
+      this.config.zaloZns.secretKey = input.zaloZnsSecretKey?.trim() || null;
+      this.config.zaloZns.refreshToken = input.zaloZnsRefreshToken?.trim() || null;
+      this.config.zaloZns.accessToken = input.zaloZnsAccessToken?.trim() || null;
+    }
+
+    this.logger.info(
+      {
+        zaloZnsEnabled: input.zaloZnsEnabled,
+        liveConfigured: this.isLiveConfigured(),
+        deliveryMode: this.isLiveConfigured() ? 'LIVE' : 'LOCAL_SANDBOX_DRYRUN',
+        templates: this.config.zaloZns.templates,
+      },
+      'Hot-applied runtime Zalo ZNS configuration in notify-review (0ms restart)',
+    );
+  }
+
   public resolveTemplateId(templateCode: string): string {
     const normalized = templateCode.trim().toUpperCase();
     const templates = this.config.zaloZns.templates;

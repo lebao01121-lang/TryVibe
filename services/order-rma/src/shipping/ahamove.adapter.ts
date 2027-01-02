@@ -1,6 +1,7 @@
-import * as crypto from 'node:crypto';
-import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
+import { HttpStatus } from '@nestjs/common';
+import { ErrorCode, OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
 import { createLogger, type HeaderBag } from '@atelier/observability';
+import { ApiDomainException } from '../common/api-exception';
 import { SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import type {
   CancelShipmentRequest,
@@ -17,7 +18,9 @@ import {
   addHoursIso,
   buildDeterministicEventId,
   fetchCarrierJsonWithRetry,
+  generateLocalCarrierTrackingCode,
   resolveVnLocation,
+  toShippingQuoteRequest,
   verifyCarrierWebhookSignature,
 } from './vn-location.helper';
 
@@ -77,7 +80,7 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
       estimatedDeliveryDate: addHoursIso(2),
       serviceName: location.isHcm
         ? 'AhaMove Hỏa Tốc 2H · Xuất kho Showroom TP.HCM'
-        : 'AhaMove Hỏa Tốc 2H · Xuất kho Atelier Hà Nội',
+        : 'AhaMove Hỏa Tốc 2H · Xuất kho TryVibe Hà Nội',
       mode: 'SANDBOX_LOCAL',
       available: true,
       breakdown: {
@@ -108,7 +111,7 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
     const pickupName = origin?.warehouseName
       ? origin.warehouseName
       : location.isHcm
-        ? 'TryVibe Atelier · Showroom TP.HCM'
+        ? 'TryVibe Fashion Store · Showroom TP.HCM'
         : this.config.shipping.originName;
     const pickupPhone = origin?.phone || this.config.shipping.originPhone;
 
@@ -200,38 +203,18 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
     }
   }
 
-  private generateLocalTrackingCode(orderCode: string, isHcm: boolean): string {
-    const cityTag = isHcm ? 'HCM' : 'HN';
-    const cleanOrder = orderCode
-      .replace(/^TX-/, '')
-      .replace(/[^A-Z0-9]/gi, '')
-      .toUpperCase()
-      .slice(-6);
-    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
-    return `AHA2H${cityTag}${cleanOrder}${suffix}`;
-  }
-
   async createShipment(request: CreateShipmentRequest): Promise<CreateShipmentResult> {
     const location = resolveVnLocation(request);
-    const quoteRes = await this.quote({
-      provinceCode: request.provinceCode,
-      districtCode: request.districtCode,
-      wardCode: request.wardCode,
-      provinceName: request.provinceName,
-      districtName: request.districtName,
-      wardName: request.wardName,
-      streetLine: request.streetLine,
-      shippingMethod: this.shippingMethod,
-      weightGrams: request.weightGrams,
-      orderValueVnd: request.orderValueVnd,
-      codAmountVnd: request.codAmountVnd,
-      origin: request.origin,
-    });
+    const quoteRes = await this.quote(toShippingQuoteRequest(request, this.shippingMethod));
 
     const fallbackFee = quoteRes.feeVnd > 0 ? quoteRes.feeVnd : 55_000;
 
     if (!this.isLiveConfigured() || !location.isAhaMoveEligible) {
-      const trackingCode = this.generateLocalTrackingCode(request.orderCode, location.isHcm);
+      const trackingCode = generateLocalCarrierTrackingCode(
+        request.orderCode,
+        `AHA2H${location.isHcm ? 'HCM' : 'HN'}`,
+        { includeDateTag: false },
+      );
       return {
         provider: this.slug,
         trackingCode,
@@ -265,7 +248,7 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
             service_id: serviceId,
             order_time: 0,
             payment_method: 'BALANCE',
-            remarks: request.note || `Đơn hàng hỏa tốc 2H TryVibe Atelier (${request.orderCode})`,
+            remarks: request.note || `Đơn hàng hỏa tốc 2H TryVibe Fashion Store (${request.orderCode})`,
             path: this.buildAhaMovePath(
               location,
               {
@@ -315,7 +298,11 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
       );
     }
 
-    const trackingCode = this.generateLocalTrackingCode(request.orderCode, location.isHcm);
+    const trackingCode = generateLocalCarrierTrackingCode(
+      request.orderCode,
+      `AHA2H${location.isHcm ? 'HCM' : 'HN'}`,
+      { includeDateTag: false },
+    );
     return {
       provider: this.slug,
       trackingCode,
@@ -350,51 +337,48 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
     }
 
     const ahamove = this.config.shipping.ahamove;
-    try {
-      const res = await fetchCarrierJsonWithRetry(
-        `${ahamove.apiUrl}/v1/order/cancel`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${ahamove.token!}`,
-          },
-          body: JSON.stringify({
-            token: ahamove.token!,
-            order_id: request.trackingCode,
-            comment: request.reason ?? 'ADMIN_CANCELLED',
-          }),
+    const res = await fetchCarrierJsonWithRetry(
+      `${ahamove.apiUrl}/v1/order/cancel`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ahamove.token!}`,
         },
-        { timeoutMs: 8_000, maxRetries: 1 },
-      );
-      if (res.ok) {
-        return {
-          provider: this.slug,
-          trackingCode: request.trackingCode,
-          cancelled: true,
-          mode: 'LIVE',
-          message: `AhaMove shipment ${request.trackingCode} cancelled via live API.`,
-          rawProviderResponse: res.json ?? {},
-        };
-      }
-      this.logger.warn(
-        { status: res.status, trackingCode: request.trackingCode },
-        'AhaMove live cancelShipment returned non-success; marking locally cancelled',
-      );
-    } catch (error: unknown) {
-      this.logger.warn(
-        { err: error instanceof Error ? error.message : String(error), trackingCode: request.trackingCode },
-        'AhaMove live cancelShipment failed; marking locally cancelled',
-      );
+        body: JSON.stringify({
+          token: ahamove.token!,
+          order_id: request.trackingCode,
+          comment: request.reason ?? 'ADMIN_CANCELLED',
+        }),
+      },
+      { timeoutMs: 8_000, maxRetries: 1 },
+    );
+    if (res.ok && res.json?.error_code === undefined && res.json?.code === undefined) {
+      return {
+        provider: this.slug,
+        trackingCode: request.trackingCode,
+        cancelled: true,
+        mode: 'LIVE',
+        message: `AhaMove shipment ${request.trackingCode} cancelled via live API.`,
+        rawProviderResponse: res.json ?? {},
+      };
     }
-
-    return {
-      provider: this.slug,
-      trackingCode: request.trackingCode,
-      cancelled: true,
-      mode: 'SANDBOX_LOCAL',
-      message: `AhaMove shipment ${request.trackingCode} marked cancelled locally after fallback.`,
-    };
+    const ahaErrMsg =
+      typeof res.json?.description === 'string' && res.json.description.trim()
+        ? res.json.description.trim()
+        : typeof res.json?.title === 'string' && res.json.title.trim()
+          ? res.json.title.trim()
+          : `HTTP ${res.status}`;
+    this.logger.warn(
+      { status: res.status, trackingCode: request.trackingCode, message: ahaErrMsg },
+      'AhaMove live cancelShipment rejected by carrier',
+    );
+    throw new ApiDomainException(
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.DEPENDENCY_UNAVAILABLE,
+      `Hãng vận chuyển AhaMove từ chối hủy vận đơn "${request.trackingCode}": ${ahaErrMsg}`,
+      { provider: this.slug, trackingCode: request.trackingCode, status: res.status },
+    );
   }
 
   verifyWebhook(headers: HeaderBag, rawBody: string | Buffer): boolean {
@@ -403,6 +387,7 @@ export class AhaMoveAdapter implements IShippingProviderAdapter {
       rawBody,
       ['x-ahamove-signature', 'x-signature'],
       this.config.shipping.ahamove.webhookSecret,
+      { nodeEnv: this.config.nodeEnv },
     );
   }
 

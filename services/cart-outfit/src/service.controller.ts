@@ -106,7 +106,7 @@ export class CartOutfitController {
           },
           freeShipThresholdVnd: this.config.freeShipThresholdVnd,
         },
-        aggregates: ['carts', 'cart_items', 'saved_outfits'],
+        aggregates: ['carts', 'cart_items', 'saved_outfits', 'customer_saved_outfits'],
         outfitStudioLayers: ['TOP', 'BOTTOM', 'ONE_PIECE', 'OUTERWEAR', 'ACCESSORY'],
         upstreams: this.config.upstreams,
         messaging: {

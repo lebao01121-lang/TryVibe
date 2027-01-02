@@ -8,8 +8,14 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import { ErrorCode, HTTP_HEADERS } from '@atelier/contracts';
+import { ErrorCode, formatVnd, HTTP_HEADERS, isValidUuid, toIso } from '@atelier/contracts';
 import { createChildTraceparent, createLogger, TRACEPARENT_HEADER } from '@atelier/observability';
+import {
+  assertValidMarketingCtaUrl,
+  sanitizeMarketingHtml,
+  sanitizeMarketingImageUrl,
+  sanitizeSafeHttpUrl,
+} from '../common/html-sanitize';
 import { NOTIFY_CONFIG_TOKEN, SERVICE_NAME, type NotifyReviewConfig } from '../config/env';
 import { NotifyDbService } from '../db/notify-db.service';
 import { NotificationService } from '../notifications/notification.service';
@@ -394,23 +400,6 @@ interface TryonDemandEventRow {
   tried_at: Date | string;
 }
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function isValidUuid(value: string | null | undefined): value is string {
-  return typeof value === 'string' && UUID_REGEX.test(value.trim());
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (!value) {
-    return new Date().toISOString();
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
-}
-
 function parseDateOrNow(raw: Date | string | undefined): Date {
   if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
     return raw;
@@ -456,11 +445,6 @@ function parseStringArray(raw: unknown): string[] {
     }
   }
   return [];
-}
-
-function formatVnd(amount: number | null | undefined): string {
-  const safe = typeof amount === 'number' && Number.isFinite(amount) ? Math.round(amount) : 0;
-  return `${safe.toLocaleString('vi-VN')} ₫`;
 }
 
 function escapeHtml(value: string): string {
@@ -513,9 +497,7 @@ export class RemarketingAutomationService
         );
       });
     }, intervalMs);
-    if (typeof this.tickTimer.unref === 'function') {
-      this.tickTimer.unref();
-    }
+    this.tickTimer.unref?.();
     this.logger.info(
       { intervalMs },
       'In-process NestJS 6-Flow Remarketing Scheduler initialized',
@@ -1386,7 +1368,7 @@ export class RemarketingAutomationService
             productId: item.productId ?? sub.product_id,
             skuCode: item.skuCode ?? sub.sku_code,
             sizeCode: item.sizeCode ?? sub.size_code ?? 'M',
-            productName: item.productName ?? sub.product_name ?? 'Thiết kế TryVibe Atelier',
+            productName: item.productName ?? sub.product_name ?? 'Thiết kế TryVibe Fashion Store',
             productSlug: item.productSlug ?? null,
             imageUrl: item.imageUrl ?? null,
             availableQty: item.availableQty,
@@ -1630,7 +1612,7 @@ export class RemarketingAutomationService
         orderId: input.orderId ?? null,
         orderCode: input.orderCode.trim(),
         deliveredAt: deliveredAt.toISOString(),
-        productName: input.productName ?? 'Thiết kế TryVibe Atelier',
+        productName: input.productName ?? 'Thiết kế TryVibe Fashion Store',
         productSlug: input.productSlug ?? null,
         imageUrl: input.imageUrl ?? null,
         loyaltyBonusPoints: Number(parseJsonObj(flow.config_jsonb).loyaltyBonusPoints ?? 50),
@@ -1774,7 +1756,7 @@ export class RemarketingAutomationService
               payload: {
                 cartId: cart.cartId,
                 stage: '24H_ZNS',
-                productName: firstItem?.productName ?? 'Thiết kế TryVibe Atelier',
+                productName: firstItem?.productName ?? 'Thiết kế TryVibe Fashion Store',
                 subtotalVnd: cart.subtotalVnd ?? firstItem?.unitPriceVnd ?? 0,
                 ...(promoCampaignId ? { campaignId: promoCampaignId } : {}),
                 ...(promoCampaignName ? { campaignName: promoCampaignName } : {}),
@@ -1873,7 +1855,7 @@ export class RemarketingAutomationService
                 productId: ev.product_id,
                 skuId: ev.sku_id,
                 skuCode: ev.sku_code,
-                productName: ev.product_name ?? 'Thiết kế TryVibe Atelier',
+                productName: ev.product_name ?? 'Thiết kế TryVibe Fashion Store',
                 sizeCode: sizeLabel,
                 availableQty,
                 scarcityMessage,
@@ -1997,6 +1979,7 @@ export class RemarketingAutomationService
         method: 'GET',
         headers: {
           Accept: 'application/json',
+          'x-internal-secret': this.config.internalServiceSecret,
           [HTTP_HEADERS.CORRELATION_ID]: correlationId,
           [TRACEPARENT_HEADER]: createChildTraceparent(traceparent),
         },
@@ -2287,11 +2270,13 @@ export class RemarketingAutomationService
       // Allowed -> dispatch via NotificationService (Email or Zalo ZNS)
       try {
         const payload = parseJsonObj(enrollment.payload_jsonb);
+        const effectiveEmail = enrollment.recipient_email ?? policy.preferences.email ?? null;
         const message = this.renderFlowMessage(
           enrollment.flow_code as AutomationFlowCodeValue,
           enrollment.recipient_name,
           payload,
           flow.template_code,
+          effectiveEmail,
         );
         const eventId = `mkt:${enrollment.flow_code}:${enrollment.dedupe_key}`;
 
@@ -2410,7 +2395,8 @@ export class RemarketingAutomationService
     flowCode: AutomationFlowCodeValue,
     recipientName: string | null,
     payload: Record<string, unknown>,
-    templateCode: string,
+    _templateCode: string,
+    recipientEmail?: string | null,
   ): {
     eyebrow: string;
     title: string;
@@ -2423,12 +2409,12 @@ export class RemarketingAutomationService
     ctaLabel: string;
     productImageUrl: string | null;
   } {
-    const storefrontBase = this.config.infra.storefrontUrl ?? 'http://localhost:3000';
+    const storefrontBase = this.notificationService.resolveStorefrontBaseUrl();
     const greeting = recipientName?.trim() || 'Quý khách';
     const productName =
       typeof payload.productName === 'string' && payload.productName.trim()
         ? payload.productName.trim()
-        : 'Thiết kế TryVibe Atelier';
+        : 'Thiết kế TryVibe Fashion Store';
     const productSlug =
       typeof payload.productSlug === 'string' && payload.productSlug.trim()
         ? payload.productSlug.trim()
@@ -2453,9 +2439,9 @@ export class RemarketingAutomationService
             ? payload.campaignName.trim()
             : null;
         const subject = voucherCode
-          ? `TryVibe Atelier · Giỏ hàng của bạn đang chờ + Mã ưu đãi ${voucherCode} (${productName})`
-          : `TryVibe Atelier · Giỏ hàng của bạn đang chờ hoàn tất (${productName})`;
-        const lead = `Xin chào ${greeting}, thiết kế bạn vừa chọn vẫn đang được giữ sẵn tại TryVibe Atelier.`;
+          ? `TryVibe Fashion Store · Giỏ hàng của bạn đang chờ + Mã ưu đãi ${voucherCode} (${productName})`
+          : `TryVibe Fashion Store · Giỏ hàng của bạn đang chờ hoàn tất (${productName})`;
+        const lead = `Xin chào ${greeting}, thiết kế bạn vừa chọn vẫn đang được giữ sẵn tại TryVibe Fashion Store.`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
           `<p style="margin:0;font-size:14px;color:#1C1410;"><strong>${escapeHtml(productName)}</strong></p>`,
@@ -2466,13 +2452,13 @@ export class RemarketingAutomationService
             ? `<p style="margin:10px 0 0;font-size:13px;color:#1C1410;">Ưu đãi chiến dịch${campaignName ? ` <strong>${escapeHtml(campaignName)}</strong>` : ''}: Nhập mã <strong style="color:#8A672C;background:#FFF9EE;border:1px dashed #B08A4A;padding:2px 8px;border-radius:4px;">${escapeHtml(voucherCode)}</strong> khi thanh toán.</p>`
             : '',
           '</div>',
-          '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Hoàn tất đơn hàng ngay hôm nay để nhận quyền lợi đổi size miễn phí 7–14 ngày và đóng gói hộp lụa chuẩn TryVibe.</p>',
+          '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Hoàn tất đơn hàng ngay hôm nay để nhận quyền lợi đổi hàng 14 ngày toàn hệ thống, bảo hành 365 ngày và Freeship 100% đơn từ 50.000₫.</p>',
         ].join('');
         const text = voucherCode
-          ? `Xin chào ${greeting}, giỏ hàng TryVibe Atelier của bạn (${productName}) đang chờ hoàn tất. Nhập mã ưu đãi ${voucherCode} tại ${storefrontBase}/thanh-toan.`
-          : `Xin chào ${greeting}, giỏ hàng TryVibe Atelier của bạn (${productName}) đang chờ hoàn tất tại ${storefrontBase}/thanh-toan.`;
+          ? `Xin chào ${greeting}, giỏ hàng TryVibe Fashion Store của bạn (${productName}) đang chờ hoàn tất. Nhập mã ưu đãi ${voucherCode} tại ${storefrontBase}/thanh-toan.`
+          : `Xin chào ${greeting}, giỏ hàng TryVibe Fashion Store của bạn (${productName}) đang chờ hoàn tất tại ${storefrontBase}/thanh-toan.`;
         return {
-          eyebrow: 'TryVibe Atelier · Giỏ hàng của bạn',
+          eyebrow: 'TryVibe Fashion Store · Giỏ hàng của bạn',
           title: 'Thiết kế bạn chọn vẫn đang chờ đợi',
           lead,
           subject,
@@ -2496,7 +2482,7 @@ export class RemarketingAutomationService
           typeof payload.scarcityMessage === 'string'
             ? payload.scarcityMessage
             : `Thiết kế bạn vừa thử tại Phòng Thử Đồ AI hiện chỉ còn ${availQty} chiếc size ${sizeCode}`;
-        const subject = `TryVibe Atelier · Chỉ còn ${availQty} chiếc size ${sizeCode} cho thiết kế bạn vừa thử`;
+        const subject = `TryVibe Fashion Store · Chỉ còn ${availQty} chiếc size ${sizeCode} cho thiết kế bạn vừa thử`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
           `<p style="margin:0;font-size:15px;font-weight:600;color:#8B2E2E;">${escapeHtml(scarcityCopy)}</p>`,
@@ -2505,7 +2491,7 @@ export class RemarketingAutomationService
           '<p style="margin:0;font-size:13px;color:#5A493B;line-height:1.6;">Mỗi bộ sưu tập tại TryVibe đều tuyển chọn số lượng giới hạn theo từng size. Hãy đặt mua sớm trước khi hết size của bạn.</p>',
         ].join('');
         return {
-          eyebrow: 'TryVibe Atelier · Phòng Thử Đồ AI',
+          eyebrow: 'TryVibe Fashion Store · Phòng Thử Đồ AI',
           title: `Chỉ còn ${availQty} chiếc size ${sizeCode}`,
           lead: `Xin chào ${greeting}, ${scarcityCopy}.`,
           subject,
@@ -2521,7 +2507,7 @@ export class RemarketingAutomationService
       case 'BACK_IN_STOCK': {
         const sizeCode = typeof payload.sizeCode === 'string' ? payload.sizeCode : 'M';
         const availQty = typeof payload.availableQty === 'number' ? payload.availableQty : 1;
-        const subject = `TryVibe Atelier · ${productName} (Size ${sizeCode}) đã có hàng trở lại`;
+        const subject = `TryVibe Fashion Store · ${productName} (Size ${sizeCode}) đã có hàng trở lại`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
           `<p style="margin:0;font-size:14px;color:#1C1410;"><strong>${escapeHtml(productName)}</strong> · Size <strong>${escapeHtml(sizeCode)}</strong></p>`,
@@ -2529,7 +2515,7 @@ export class RemarketingAutomationService
           '</div>',
         ].join('');
         return {
-          eyebrow: 'TryVibe Atelier · Back In Stock',
+          eyebrow: 'TryVibe Fashion Store · Hàng mới về lại',
           title: `${productName} đã có hàng lại`,
           lead: `Tin vui cho ${greeting}! Thiết kế size ${sizeCode} bạn đăng ký theo dõi đã sẵn sàng giao ngay.`,
           subject,
@@ -2548,8 +2534,8 @@ export class RemarketingAutomationService
           typeof payload.previousPriceVnd === 'number' ? payload.previousPriceVnd : null;
         const isFlash = payload.source === 'FLASH_SALE';
         const subject = isFlash
-          ? `TryVibe Atelier · Flash Sale đang mở cho ${productName} (${formatVnd(newPrice)})`
-          : `TryVibe Atelier · Thiết kế yêu thích ${productName} vừa giảm giá còn ${formatVnd(newPrice)}`;
+          ? `TryVibe Fashion Store · Flash Sale đang mở cho ${productName} (${formatVnd(newPrice)})`
+          : `TryVibe Fashion Store · Thiết kế yêu thích ${productName} vừa giảm giá còn ${formatVnd(newPrice)}`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
           `<p style="margin:0;font-size:14px;color:#1C1410;"><strong>${escapeHtml(productName)}</strong></p>`,
@@ -2557,7 +2543,7 @@ export class RemarketingAutomationService
           '</div>',
         ].join('');
         return {
-          eyebrow: isFlash ? 'TryVibe Atelier · Flash Sale Alert' : 'TryVibe Atelier · Price Drop',
+          eyebrow: isFlash ? 'TryVibe Fashion Store · Sự kiện Flash Sale' : 'TryVibe Fashion Store · Ưu đãi giảm giá',
           title: isFlash ? 'Ưu đãi Flash Sale cho mục Yêu thích' : 'Thiết kế yêu thích vừa giảm giá',
           lead: `Xin chào ${greeting}, sản phẩm trong danh sách yêu thích của bạn hiện có mức giá đặc biệt ${formatVnd(newPrice)}.`,
           subject,
@@ -2574,8 +2560,15 @@ export class RemarketingAutomationService
         const orderCode = typeof payload.orderCode === 'string' ? payload.orderCode : '';
         const bonusPoints =
           typeof payload.loyaltyBonusPoints === 'number' ? payload.loyaltyBonusPoints : 50;
-        const subject = `TryVibe Atelier · Chia sẻ cảm nhận đơn ${orderCode} & nhận +${bonusPoints} điểm Loyalty`;
-        const reviewUrl = `${storefrontBase}/tai-khoan`;
+        const subject = `TryVibe Fashion Store · Chia sẻ cảm nhận đơn ${orderCode} & nhận +${bonusPoints} điểm Loyalty`;
+        const reviewUrl =
+          orderCode.trim() && recipientEmail?.trim()
+            ? this.notificationService.buildCustomerOrderEmailUrl(
+                orderCode.trim(),
+                recipientEmail.trim(),
+                { action: 'review' },
+              )
+            : `${storefrontBase}/tai-khoan?tab=orders`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
           `<p style="margin:0;font-size:14px;color:#1C1410;">Đơn hàng <strong>${escapeHtml(orderCode)}</strong> đã được giao thành công 3 ngày trước.</p>`,
@@ -2583,7 +2576,7 @@ export class RemarketingAutomationService
           '</div>',
         ].join('');
         return {
-          eyebrow: 'TryVibe Atelier · Verified Fit Review',
+          eyebrow: 'TryVibe Fashion Store · Đánh giá trải nghiệm sản phẩm',
           title: `Gửi đánh giá nhận +${bonusPoints} điểm thưởng`,
           lead: `Xin chào ${greeting}, hy vọng bạn hài lòng với thiết kế từ đơn hàng ${orderCode}.`,
           subject,
@@ -2591,7 +2584,7 @@ export class RemarketingAutomationService
           text: `Xin chào ${greeting}, hãy chia sẻ đánh giá độ vừa kèm ảnh cho đơn ${orderCode} để nhận +${bonusPoints} điểm Loyalty tại ${reviewUrl}`,
           znsSummary: `Đánh giá đơn ${orderCode} kèm ảnh để nhận +${bonusPoints} điểm thưởng.`,
           ctaUrl: reviewUrl,
-          ctaLabel: 'Viết Đánh giá & Nhận Điểm',
+          ctaLabel: 'Xem Đơn hàng & Đánh giá Nhận Điểm',
           productImageUrl: imageUrl,
         };
       }
@@ -2601,20 +2594,20 @@ export class RemarketingAutomationService
         const bucketDays =
           typeof payload.inactivityBucketDays === 'number' ? payload.inactivityBucketDays : 45;
         const tier = typeof payload.loyaltyTier === 'string' ? payload.loyaltyTier : 'VIP';
-        const subject = `TryVibe Atelier · Đặc quyền Tri ân Thành viên ${tier} dành riêng cho bạn`;
+        const subject = `TryVibe Fashion Store · Đặc quyền Tri ân Thành viên ${tier} dành riêng cho bạn`;
         const bodyHtml = [
           '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
-          `<p style="margin:0;font-size:14px;color:#1C1410;">Đã ${bucketDays} ngày từ lần ghé thăm gần nhất — TryVibe Atelier trân trọng mời bạn khám phá bộ sưu tập mới cùng đặc quyền dành riêng cho hạng <strong>${escapeHtml(tier)}</strong>.</p>`,
+          `<p style="margin:0;font-size:14px;color:#1C1410;">Đã ${bucketDays} ngày từ lần ghé thăm gần nhất — TryVibe Fashion Store trân trọng mời bạn khám phá bộ sưu tập mới cùng đặc quyền dành riêng cho hạng <strong>${escapeHtml(tier)}</strong>.</p>`,
           '</div>',
         ].join('');
         return {
-          eyebrow: `TryVibe Atelier · VIP Private Offer (${templateCode})`,
+          eyebrow: 'TryVibe Fashion Store · Đặc quyền thành viên VIP',
           title: `Đặc quyền quay lại cho Thành viên ${tier}`,
           lead: `Xin chào ${greeting}, TryVibe luôn trân quý sự đồng hành của bạn.`,
           subject,
           bodyHtml,
           text: `Xin chào ${greeting}, khám phá đặc quyền quay lại dành riêng cho Thành viên ${tier} tại ${storefrontBase}/khuyen-mai`,
-          znsSummary: `Đặc quyền VIP quay lại dành riêng cho bạn tại TryVibe Atelier.`,
+          znsSummary: `Đặc quyền VIP quay lại dành riêng cho bạn tại TryVibe Fashion Store.`,
           ctaUrl: `${storefrontBase}/khuyen-mai`,
           ctaLabel: 'Khám phá Đặc quyền VIP',
           productImageUrl: imageUrl,
@@ -2676,8 +2669,10 @@ export class RemarketingAutomationService
     const id = randomUUID();
     const cleanCampaignId = isValidUuid(input.campaignId) ? input.campaignId.trim() : null;
     const channel: BroadcastChannelValue = input.channel ?? 'EMAIL';
-    const bodyHtml = (input.bodyHtml ?? input.body ?? '').trim();
+    const rawBodyHtml = (input.bodyHtml ?? input.body ?? '').trim();
+    const bodyHtml = sanitizeMarketingHtml(rawBodyHtml);
     const bodyText = input.bodyText ?? input.body ?? null;
+    const safeCtaUrl = assertValidMarketingCtaUrl(input.ctaUrl);
     const segments = (input.targetRfmSegments ?? []).map((s) => s.trim().toUpperCase()).filter(Boolean);
     const scheduledFor = input.scheduledFor ? parseDateOrNow(input.scheduledFor).toISOString() : null;
     const status = scheduledFor ? 'SCHEDULED' : 'DRAFT';
@@ -2704,7 +2699,7 @@ export class RemarketingAutomationService
         channel,
         JSON.stringify(segments),
         input.voucherCode?.trim() || null,
-        input.ctaUrl?.trim() || null,
+        safeCtaUrl,
         input.ctaLabel?.trim() || null,
         status,
         scheduledFor,
@@ -2862,14 +2857,14 @@ export class RemarketingAutomationService
                 eventId,
                 recipientEmail: email,
                 recipientName: rec.name ?? null,
-                eyebrow: 'TryVibe Fashion Store · Private Editorial',
+                eyebrow: 'TryVibe Fashion Store · Bản tin ưu đãi thành viên',
                 title: broadcastRow.title,
                 lead: `Xin chào ${rec.name?.trim() || 'Quý khách'},`,
-                bodyHtml: broadcastRow.body_html,
+                bodyHtml: sanitizeMarketingHtml(broadcastRow.body_html),
                 text: broadcastRow.body_text ?? broadcastRow.subject,
                 subject: broadcastRow.subject,
                 templateCode: 'MKT_BROADCAST_VI',
-                ctaUrl: broadcastRow.cta_url,
+                ctaUrl: sanitizeSafeHttpUrl(broadcastRow.cta_url),
                 ctaLabel: broadcastRow.cta_label,
                 payload: {
                   broadcastId: broadcastRow.id,
@@ -2938,12 +2933,94 @@ export class RemarketingAutomationService
     targetSegments: readonly string[],
     correlationId: string,
     traceparent?: string,
+    options?: { minLoyaltyTier?: string | null },
   ): Promise<BroadcastRecipientInput[]> {
     const out: BroadcastRecipientInput[] = [];
     const seenEmails = new Set<string>();
+    const loyaltyTierNames = new Set([
+      'SLEEPING',
+      'MEMBER',
+      'BRONZE',
+      'SILVER',
+      'GOLD',
+      'PLATINUM',
+      'DIAMOND',
+    ]);
+    const cleanSegments = targetSegments.map((s) => s.trim().toUpperCase()).filter(Boolean);
+    const tierSegments = cleanSegments.filter((s) => loyaltyTierNames.has(s));
+    const rfmSegments = cleanSegments.filter((s) => !loyaltyTierNames.has(s));
+    const rawMinTier = options?.minLoyaltyTier?.trim().toUpperCase() || null;
+    const minLoyaltyTier = rawMinTier && rawMinTier !== 'ALL' ? rawMinTier : null;
 
-    // 1. Try RFM segments from auth-customer when targeting RFM segments
-    if (targetSegments.length > 0 && this.config.infra.authCustomerServiceUrl) {
+    let fetchedFromAuth = false;
+
+    // 1. Primary source of truth: active opt-in customers from auth-customer (:4001)
+    if (this.config.infra.authCustomerServiceUrl && rfmSegments.length === 0) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const qs = minLoyaltyTier
+          ? `?minLoyaltyTier=${encodeURIComponent(minLoyaltyTier)}`
+          : '';
+        const res = await fetch(
+          `${this.config.infra.authCustomerServiceUrl}/internal/customers/marketing-recipients${qs}`,
+          {
+            method: 'GET',
+            headers: {
+              'x-internal-secret': this.config.internalServiceSecret,
+              [HTTP_HEADERS.CORRELATION_ID]: correlationId,
+              [TRACEPARENT_HEADER]: createChildTraceparent(traceparent),
+            },
+            signal: controller.signal,
+          },
+        );
+        if (res.ok) {
+          fetchedFromAuth = true;
+          const json = (await res.json().catch(() => null)) as {
+            data?: Array<{
+              userId?: string;
+              email?: string;
+              phone?: string | null;
+              fullName?: string;
+              loyaltyTier?: string;
+            }>;
+          } | null;
+          const list = Array.isArray(json?.data)
+            ? json.data
+            : Array.isArray(json)
+              ? (json as Array<{
+                  userId?: string;
+                  email?: string;
+                  phone?: string | null;
+                  fullName?: string;
+                  loyaltyTier?: string;
+                }>)
+              : [];
+          const tierSegSet = tierSegments.length > 0 ? new Set(tierSegments) : null;
+          for (const c of list) {
+            const tier = (c.loyaltyTier ?? 'MEMBER').trim().toUpperCase();
+            if (tierSegSet && !tierSegSet.has(tier)) continue;
+            const email = c.email?.trim().toLowerCase() ?? null;
+            if (!email || seenEmails.has(email)) continue;
+            seenEmails.add(email);
+            out.push({
+              userId: c.userId ?? null,
+              email,
+              phone: c.phone ?? null,
+              name: c.fullName ?? null,
+              rfmSegment: tier,
+            });
+          }
+        }
+      } catch {
+        // Fallback to local preferences / newsletter when :4001 is offline (e.g. unit test harness)
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // 2. RFM segments from auth-customer when targeting RFM segments specifically
+    if (rfmSegments.length > 0 && this.config.infra.authCustomerServiceUrl) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 2500);
       try {
@@ -2960,6 +3037,7 @@ export class RemarketingAutomationService
           },
         );
         if (res.ok) {
+          fetchedFromAuth = true;
           const json = (await res.json().catch(() => null)) as {
             data?: {
               customers?: Array<{
@@ -2978,11 +3056,12 @@ export class RemarketingAutomationService
               }>;
             };
           } | null;
-          const segSet = new Set(targetSegments.map((s) => s.toUpperCase()));
+          const segSet = new Set(rfmSegments);
           const list = json?.data?.customers ?? json?.data?.items ?? [];
           for (const c of list) {
             if (c.rfmSegment && segSet.has(c.rfmSegment.toUpperCase())) {
               const email = c.email?.trim().toLowerCase() ?? null;
+              if (email && seenEmails.has(email)) continue;
               if (email) seenEmails.add(email);
               out.push({
                 userId: c.userId ?? null,
@@ -2995,31 +3074,38 @@ export class RemarketingAutomationService
           }
         }
       } catch {
-        // Fallback to local preferences / newsletter below
+        // Fallback below if offline
       } finally {
         clearTimeout(timer);
       }
     }
 
-    // 2. Fallback / broad audience from local opted-in preferences & newsletter subscribers
-    if (out.length === 0) {
+    // 3. Merge subscribed newsletter emails for shop-wide broadcasts (no tier/RFM restriction),
+    // and fall back to local customer_channel_preferences only when auth-customer was unreachable
+    const isUnfilteredBroadcast = !minLoyaltyTier && cleanSegments.length === 0;
+    if (!fetchedFromAuth || isUnfilteredBroadcast) {
       const [prefsRes, newsRes] = await Promise.all([
-        this.db.query<{ user_id: string; email: string | null; phone: string | null }>(
-          `SELECT user_id, email, phone
-           FROM customer_channel_preferences
-           WHERE email IS NOT NULL OR phone IS NOT NULL
-           LIMIT 200`,
-        ),
-        this.db.query<{ email: string; full_name: string | null }>(
-          `SELECT email, full_name
-           FROM newsletter_subscribers
-           WHERE status = 'SUBSCRIBED'
-           LIMIT 200`,
-        ),
+        !fetchedFromAuth
+          ? this.db.query<{ user_id: string; email: string | null; phone: string | null }>(
+              `SELECT user_id, email, phone
+               FROM customer_channel_preferences
+               WHERE marketing_email_opt_in = TRUE AND (email IS NOT NULL OR phone IS NOT NULL)
+               LIMIT 500`,
+            )
+          : Promise.resolve({ rows: [] as Array<{ user_id: string; email: string | null; phone: string | null }> }),
+        isUnfilteredBroadcast
+          ? this.db.query<{ email: string; full_name: string | null }>(
+              `SELECT email, full_name
+               FROM newsletter_subscribers
+               WHERE status = 'SUBSCRIBED'
+               LIMIT 500`,
+            )
+          : Promise.resolve({ rows: [] as Array<{ email: string; full_name: string | null }> }),
       ]);
 
       for (const p of prefsRes.rows) {
         const email = p.email?.trim().toLowerCase() ?? null;
+        if (email && seenEmails.has(email)) continue;
         if (email) seenEmails.add(email);
         out.push({ userId: p.user_id, email, phone: p.phone });
       }
@@ -3033,6 +3119,346 @@ export class RemarketingAutomationService
     }
 
     return out;
+  }
+
+  private normalizeBroadcastAssetUrl(rawUrl: string | null | undefined): string | null {
+    if (!rawUrl || !rawUrl.trim()) return null;
+    const trimmed = rawUrl.trim();
+    const storefrontBase = this.notificationService.resolveStorefrontBaseUrl().replace(
+      /\/+$/,
+      '',
+    );
+    if (trimmed.startsWith('/storage/') || trimmed.startsWith('/media/')) {
+      return `${storefrontBase}${trimmed}`;
+    }
+    const minioMatch = trimmed.match(/^https?:\/\/[^/]+:9000\/(atelier-[^?#]+)$/i);
+    if (minioMatch) {
+      return `${storefrontBase}/storage/${minioMatch[1]}`;
+    }
+    return sanitizeMarketingImageUrl(trimmed);
+  }
+
+  public async dispatchFlashSaleBroadcast(
+    input: {
+      flashSaleId: string;
+      code: string;
+      name: string;
+      description?: string | null;
+      startsAt: string;
+      endsAt: string;
+      bypassQuietHours?: boolean;
+      dryRunCountOnly?: boolean;
+      now?: Date | string;
+      items: Array<{
+        productName: string;
+        skuCode?: string | null;
+        imageUrl?: string | null;
+        regularPriceVnd: number;
+        flashPriceVnd: number;
+      }>;
+    },
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<{
+    flashSaleId: string;
+    totalTargeted: number;
+    sentCount: number;
+    suppressedCount: number;
+    scheduledQuietCount: number;
+  }> {
+    const now = parseDateOrNow(input.now);
+    const recipients = await this.resolveBroadcastRecipients([], correlationId, traceparent);
+    const storefrontBase = this.notificationService.resolveStorefrontBaseUrl().replace(
+      /\/+$/,
+      '',
+    );
+
+    let eligibleTargeted = 0;
+    let sentCount = 0;
+    let suppressedCount = 0;
+    let scheduledQuietCount = 0;
+
+    const startsVi = new Date(input.startsAt).toLocaleString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+    const endsVi = new Date(input.endsAt).toLocaleString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+    const heroImage =
+      input.items
+        .map((it) => this.normalizeBroadcastAssetUrl(it.imageUrl))
+        .find((u): u is string => Boolean(u)) ?? null;
+
+    const itemsRowsHtml = input.items
+      .slice(0, 8)
+      .map((it) => {
+        const discountPct =
+          it.regularPriceVnd > it.flashPriceVnd && it.regularPriceVnd > 0
+            ? Math.round((1 - it.flashPriceVnd / it.regularPriceVnd) * 100)
+            : 0;
+        return [
+          '<tr>',
+          `<td style="padding:10px 0;border-bottom:1px solid #EADFD0;font-size:13px;color:#1C1410;"><strong>${escapeHtml(it.productName)}</strong>${it.skuCode ? ` <span style="color:#6F5D4E;font-size:11px;">(${escapeHtml(it.skuCode)})</span>` : ''}</td>`,
+          `<td style="padding:10px 0;border-bottom:1px solid #EADFD0;text-align:right;font-size:13px;white-space:nowrap;"><strong style="color:#8B2E2E;font-size:14px;">${escapeHtml(formatVnd(it.flashPriceVnd))}</strong>${it.regularPriceVnd > it.flashPriceVnd ? ` <span style="text-decoration:line-through;color:#8A796B;font-size:12px;">${escapeHtml(formatVnd(it.regularPriceVnd))}</span>` : ''}${discountPct > 0 ? ` <span style="background:#8B2E2E;color:#FBF7EF;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;">-${discountPct}%</span>` : ''}</td>`,
+          '</tr>',
+        ].join('');
+      })
+      .join('');
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #DFCFAF;border-radius:8px;padding:16px 18px;margin-bottom:16px;">',
+      `<p style="margin:0;font-size:13px;color:#5A493B;">Mã sự kiện: <strong style="color:#1C1410;">${escapeHtml(input.code)}</strong></p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Khung giờ ưu đãi: <strong style="color:#1C1410;">${escapeHtml(startsVi)} — ${escapeHtml(endsVi)}</strong></p>`,
+      input.description?.trim()
+        ? `<p style="margin:8px 0 0;font-size:13px;color:#3A2D25;line-height:1.55;">${escapeHtml(input.description.trim())}</p>`
+        : '',
+      '</div>',
+      itemsRowsHtml
+        ? `<table style="width:100%;border-collapse:collapse;margin-bottom:12px;">${itemsRowsHtml}</table>`
+        : '',
+    ].join('');
+
+    for (const rec of recipients) {
+      const email = rec.email?.trim().toLowerCase();
+      if (!email) continue;
+
+      const policy = await this.policyGuard.evaluateSendPolicy({
+        userId: rec.userId,
+        recipientEmail: email,
+        recipientPhone: rec.phone,
+        channel: 'EMAIL',
+        now,
+        bypassQuietHours: Boolean(input.bypassQuietHours),
+      });
+
+      if (policy.decision === 'SUPPRESS') {
+        suppressedCount += 1;
+        if (policy.suppressionReason !== 'OPTED_OUT') {
+          eligibleTargeted += 1;
+        }
+        continue;
+      }
+
+      eligibleTargeted += 1;
+
+      if (policy.decision === 'RESCHEDULE') {
+        scheduledQuietCount += 1;
+        continue;
+      }
+
+      if (input.dryRunCountOnly) {
+        continue;
+      }
+
+      const eventId = `flash-sale-announce:${input.flashSaleId.trim()}:${email}`;
+      const greeting = rec.name?.trim() || 'Quý khách';
+      const dispatchRes = await this.notificationService.sendMarketingEmail(
+        {
+          eventId,
+          recipientEmail: email,
+          recipientName: rec.name ?? null,
+          eyebrow: 'TryVibe Fashion Store · Sự kiện Flash Sale',
+          title: input.name,
+          lead: `Xin chào ${greeting}, sự kiện Flash Sale "${input.name}" đang mở bán giới hạn tại TryVibe Fashion Store.`,
+          bodyHtml,
+          text: [
+            `Xin chào ${greeting},`,
+            `Sự kiện Flash Sale ${input.name} (${input.code}) đang diễn ra từ ${startsVi} đến ${endsVi}.`,
+            ...input.items
+              .slice(0, 8)
+              .map(
+                (it) =>
+                  `- ${it.productName}: ${formatVnd(it.flashPriceVnd)} (giá gốc ${formatVnd(it.regularPriceVnd)})`,
+              ),
+            `Săn ưu đãi ngay tại: ${storefrontBase}/khuyen-mai`,
+          ].join('\n'),
+          subject: `[TryVibe Fashion Store] Flash Sale ${input.name} — Ưu đãi số lượng giới hạn`,
+          templateCode: 'FLASH_SALE_BROADCAST_VI',
+          ctaUrl: `${storefrontBase}/khuyen-mai`,
+          ctaLabel: 'Săn Flash Sale Ngay',
+          productImageUrl: heroImage,
+          payload: {
+            flashSaleId: input.flashSaleId,
+            code: input.code,
+            itemCount: input.items.length,
+          },
+        },
+        correlationId,
+        traceparent,
+      );
+
+      if (dispatchRes.emailStatus === 'SENT') {
+        sentCount += 1;
+      } else {
+        suppressedCount += 1;
+      }
+    }
+
+    return {
+      flashSaleId: input.flashSaleId,
+      totalTargeted: eligibleTargeted,
+      sentCount,
+      suppressedCount,
+      scheduledQuietCount,
+    };
+  }
+
+  public async dispatchPromotionBroadcast(
+    input: {
+      promotionId: string;
+      code: string;
+      name: string;
+      description?: string | null;
+      discountLabelVi: string;
+      minOrderVnd?: number | null;
+      minLoyaltyTier?: string | null;
+      startsAt?: string | null;
+      endsAt?: string | null;
+      bypassQuietHours?: boolean;
+      dryRunCountOnly?: boolean;
+      now?: Date | string;
+    },
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<{
+    promotionId: string;
+    totalTargeted: number;
+    sentCount: number;
+    suppressedCount: number;
+    scheduledQuietCount: number;
+  }> {
+    const now = parseDateOrNow(input.now);
+    const rawTier = input.minLoyaltyTier?.trim().toUpperCase() || null;
+    const minLoyaltyTier = rawTier && rawTier !== 'ALL' ? rawTier : null;
+    const recipients = await this.resolveBroadcastRecipients([], correlationId, traceparent, {
+      minLoyaltyTier,
+    });
+    const storefrontBase = this.notificationService.resolveStorefrontBaseUrl().replace(
+      /\/+$/,
+      '',
+    );
+
+    const tierLabelMapVi: Record<string, string> = {
+      SLEEPING: 'Thành viên',
+      MEMBER: 'Tất cả Thành viên',
+      BRONZE: 'Thành viên Đồng trở lên',
+      SILVER: 'Thành viên VIP Bạc trở lên',
+      GOLD: 'Thành viên VIP Vàng trở lên',
+      PLATINUM: 'Thành viên VIP Bạch Kim trở lên',
+      DIAMOND: 'Thành viên VIP Kim Cương',
+    };
+    const tierDisplayVi = minLoyaltyTier
+      ? (tierLabelMapVi[minLoyaltyTier] ?? `Hạng ${minLoyaltyTier} trở lên`)
+      : 'Tất cả khách hàng thành viên';
+    const minOrderVi =
+      typeof input.minOrderVnd === 'number' && input.minOrderVnd > 0
+        ? `Đơn tối thiểu từ ${formatVnd(input.minOrderVnd)}`
+        : 'Không giới hạn giá trị đơn tối thiểu';
+    const endsVi = input.endsAt
+      ? new Date(input.endsAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+      : null;
+
+    const bodyHtml = [
+      '<div style="background:#F4EBDA;border:1px solid #B08A4A;border-radius:8px;padding:18px 20px;margin-bottom:16px;">',
+      `<p style="margin:0;font-size:12px;color:#6F5D4E;text-transform:uppercase;letter-spacing:0.12em;">Mã ưu đãi chính thức</p>`,
+      `<p style="margin:6px 0;font-size:22px;font-weight:700;color:#1C1410;font-family:monospace;letter-spacing:0.12em;">${escapeHtml(input.code)}</p>`,
+      `<p style="margin:6px 0 0;font-size:15px;color:#8D6E3B;font-weight:600;">${escapeHtml(input.discountLabelVi)}</p>`,
+      `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Điều kiện: <strong>${escapeHtml(minOrderVi)}</strong> · Đối tượng: <strong>${escapeHtml(tierDisplayVi)}</strong></p>`,
+      endsVi
+        ? `<p style="margin:6px 0 0;font-size:13px;color:#5A493B;">Hiệu lực đến: <strong>${escapeHtml(endsVi)}</strong></p>`
+        : '',
+      input.description?.trim()
+        ? `<p style="margin:10px 0 0;font-size:13px;color:#3A2D25;line-height:1.55;">${escapeHtml(input.description.trim())}</p>`
+        : '',
+      '</div>',
+    ].join('');
+
+    let eligibleTargeted = 0;
+    let sentCount = 0;
+    let suppressedCount = 0;
+    let scheduledQuietCount = 0;
+
+    for (const rec of recipients) {
+      const email = rec.email?.trim().toLowerCase();
+      if (!email) continue;
+
+      const policy = await this.policyGuard.evaluateSendPolicy({
+        userId: rec.userId,
+        recipientEmail: email,
+        recipientPhone: rec.phone,
+        channel: 'EMAIL',
+        now,
+        bypassQuietHours: Boolean(input.bypassQuietHours),
+      });
+
+      if (policy.decision === 'SUPPRESS') {
+        suppressedCount += 1;
+        if (policy.suppressionReason !== 'OPTED_OUT') {
+          eligibleTargeted += 1;
+        }
+        continue;
+      }
+
+      eligibleTargeted += 1;
+
+      if (policy.decision === 'RESCHEDULE') {
+        scheduledQuietCount += 1;
+        continue;
+      }
+
+      if (input.dryRunCountOnly) {
+        continue;
+      }
+
+      const eventId = `promo-announce:${input.promotionId.trim()}:${email}`;
+      const greeting = rec.name?.trim() || 'Quý khách';
+      const ctaUrl = `${storefrontBase}/thanh-toan?voucher=${encodeURIComponent(input.code)}`;
+      const dispatchRes = await this.notificationService.sendMarketingEmail(
+        {
+          eventId,
+          recipientEmail: email,
+          recipientName: rec.name ?? null,
+          eyebrow: 'TryVibe Fashion Store · Ưu đãi & Mã khuyến mãi',
+          title: input.name,
+          lead: `Xin chào ${greeting}, TryVibe Fashion Store trân trọng gửi tặng bạn chương trình ưu đãi "${input.name}".`,
+          bodyHtml,
+          text: [
+            `Xin chào ${greeting},`,
+            `Chương trình khuyến mãi: ${input.name}`,
+            `Mã ưu đãi: ${input.code} — ${input.discountLabelVi}`,
+            `Điều kiện: ${minOrderVi} (${tierDisplayVi})`,
+            ...(endsVi ? [`Hạn dùng: ${endsVi}`] : []),
+            `Áp dụng ngay tại: ${ctaUrl}`,
+          ].join('\n'),
+          subject: `[TryVibe Fashion Store] Ưu đãi ${input.name} — Mã ${input.code} (${input.discountLabelVi})`,
+          templateCode: 'PROMOTION_BROADCAST_VI',
+          ctaUrl,
+          ctaLabel: 'Áp dụng Mã Ưu đãi Ngay',
+          payload: {
+            promotionId: input.promotionId,
+            code: input.code,
+            discountLabelVi: input.discountLabelVi,
+            minLoyaltyTier,
+          },
+        },
+        correlationId,
+        traceparent,
+      );
+
+      if (dispatchRes.emailStatus === 'SENT') {
+        sentCount += 1;
+      } else {
+        suppressedCount += 1;
+      }
+    }
+
+    return {
+      promotionId: input.promotionId,
+      totalTargeted: eligibleTargeted,
+      sentCount,
+      suppressedCount,
+      scheduledQuietCount,
+    };
   }
 
   public async getCampaignMarketingStats(campaignId: string): Promise<{

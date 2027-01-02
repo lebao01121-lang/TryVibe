@@ -26,7 +26,6 @@
   },
   "devDependencies": {
     "@atelier/typescript-config": "workspace:*",
-    "@types/amqplib": "^0.10.5",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
     "tsx": "^4.19.2",

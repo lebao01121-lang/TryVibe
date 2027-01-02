@@ -171,7 +171,7 @@ export async function createMomoPayment(
     input.requestId?.trim() || `${input.orderCode}-${randomUUID().slice(0, 8)}`;
   const redirectUrl = input.redirectUrl || config.redirectUrl;
   const ipnUrl = input.ipnUrl || config.ipnUrl;
-  const orderInfo = input.orderInfo || `TryVibe Atelier ${input.orderCode}`;
+  const orderInfo = input.orderInfo || `TryVibe Fashion Store ${input.orderCode}`;
   const extraData = input.extraData ?? '';
   const requestType = 'captureWallet';
 
@@ -214,7 +214,7 @@ export async function createMomoPayment(
 
   const requestBody = {
     partnerCode: config.partnerCode,
-    partnerName: 'TryVibe Atelier',
+    partnerName: 'TryVibe Fashion Store',
     storeId: 'TryVibeAtelier',
     requestId,
     amount,

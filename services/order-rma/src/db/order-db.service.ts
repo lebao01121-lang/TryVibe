@@ -29,6 +29,7 @@ export class OrderDbService implements OnModuleInit, OnModuleDestroy {
     const schemaSql = this.loadSchemaSql();
     await this.client.exec(schemaSql);
     await this.ensureStage7OrderVatColumns(this.client);
+    await this.ensureStageU1ExternalOrderColumns(this.client);
     await ensureOutboxAndProcessedEventsSchema(this.client);
 
     this.ready = true;
@@ -98,6 +99,26 @@ export class OrderDbService implements OnModuleInit, OnModuleDestroy {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_invoice_requested BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_vat_info_jsonb JSONB NULL;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_request_deadline_at TIMESTAMPTZ NULL;
+    `);
+  }
+
+  private async ensureStageU1ExternalOrderColumns(client: AtelierDbClient): Promise<void> {
+    await client.exec(`
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_order_sn VARCHAR(64) NULL;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_buyer_hash VARCHAR(64) NULL;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_metadata_jsonb JSONB NOT NULL DEFAULT '{}'::jsonb;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_channel_external_sn
+        ON orders (order_channel, external_order_sn)
+        WHERE external_order_sn IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_orders_external_order_sn_lookup
+        ON orders (external_order_sn)
+        WHERE external_order_sn IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_orders_upper_external_order_sn_lookup
+        ON orders (UPPER(external_order_sn))
+        WHERE external_order_sn IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_orders_external_buyer_hash_created
+        ON orders (external_buyer_hash, created_at DESC)
+        WHERE external_buyer_hash IS NOT NULL;
     `);
   }
 

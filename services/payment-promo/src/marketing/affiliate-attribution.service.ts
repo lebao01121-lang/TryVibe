@@ -17,7 +17,10 @@ import {
   AffiliateStatusSchema,
   ErrorCode,
   EVENT_NAMES,
+  toIso,
+  toIsoNullable,
   TrackAttributionSchema,
+  type AffiliateAttributionSource,
   type AffiliateCommissionDTO,
   type AttributionAnalyticsDTO,
   type AttributionChannelMetric,
@@ -33,6 +36,7 @@ import {
   type PaymentPromoConfig,
 } from '../config/env';
 import { PaymentDbService } from '../db/payment-db.service';
+import { getOrCreateKolPortalAndViewsService } from './kol-portal-and-views.service';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
@@ -87,21 +91,58 @@ const CreateAffiliateInputSchema = z.object({
 
 const UpdateAffiliateInputSchema = CreateAffiliateInputSchema.partial();
 
-const RecordOrderCommissionSchema = z.object({
-  orderId: z.string().regex(UUID_REGEX, 'orderId phải là UUID hợp lệ.'),
-  orderCode: z.string().trim().min(1).max(32),
-  affiliateCode: z.string().trim().min(1).max(40),
-  campaignId: z.string().regex(UUID_REGEX).nullable().optional(),
-  attributionSource: z.enum(['REF_LINK', 'VOUCHER', 'VOUCHER_CODE']).default('REF_LINK'),
-  customerId: z.string().trim().max(128).nullable().optional(),
-  customerEmail: z.string().trim().email().nullable().optional().or(z.literal('')),
-  netOrderBasisVnd: z.coerce.number().int().nonnegative(),
-  utmSource: z.string().trim().max(80).nullable().optional(),
-  utmMedium: z.string().trim().max(80).nullable().optional(),
-  utmCampaign: z.string().trim().max(120).nullable().optional(),
-  utmContent: z.string().trim().max(120).nullable().optional(),
-  orderCreatedAt: z.string().optional(),
+const RecordOrderItemSchema = z.object({
+  orderItemId: z.string().trim().min(1).max(80),
+  productId: z.string().trim().max(128).nullable().optional(),
+  skuId: z.string().trim().max(128).nullable().optional(),
+  skuCode: z.string().trim().max(64).nullable().optional(),
+  productName: z.string().trim().max(255).nullable().optional(),
+  categorySlug: z.string().trim().max(120).nullable().optional(),
+  qty: z.coerce.number().int().positive(),
+  unitPriceVnd: z.coerce.number().int().nonnegative().optional(),
 });
+
+const RecordOrderCommissionSchema = z
+  .object({
+    orderId: z.string().regex(UUID_REGEX, 'orderId phải là UUID hợp lệ.'),
+    orderCode: z.string().trim().min(1).max(48),
+    orderChannel: z.string().trim().max(32).nullable().optional(),
+    affiliateCode: z.string().trim().max(40).nullable().optional(),
+    voucherCode: z.string().trim().max(64).nullable().optional(),
+    externalCreatorHandle: z.string().trim().max(160).nullable().optional(),
+    buyerFingerprint: z.string().trim().max(128).nullable().optional(),
+    items: z.array(RecordOrderItemSchema).max(200).optional(),
+    campaignId: z.string().regex(UUID_REGEX).nullable().optional(),
+    attributionSource: z
+      .enum([
+        'REF_LINK',
+        'VOUCHER',
+        'VOUCHER_CODE',
+        'SHORTLINK_UTM',
+        'MARKETPLACE_CREATOR',
+        'TIKTOK_CREATOR',
+        'SHOPEE_AFFILIATE',
+      ])
+      .default('REF_LINK'),
+    customerId: z.string().trim().max(128).nullable().optional(),
+    customerEmail: z.string().trim().email().nullable().optional().or(z.literal('')),
+    netOrderBasisVnd: z.coerce.number().int().nonnegative(),
+    utmSource: z.string().trim().max(80).nullable().optional(),
+    utmMedium: z.string().trim().max(80).nullable().optional(),
+    utmCampaign: z.string().trim().max(120).nullable().optional(),
+    utmContent: z.string().trim().max(120).nullable().optional(),
+    orderCreatedAt: z.string().optional(),
+  })
+  .refine(
+    (v) =>
+      Boolean(
+        v.affiliateCode?.trim() || v.voucherCode?.trim() || v.externalCreatorHandle?.trim(),
+      ),
+    {
+      message:
+        'Cần cung cấp ít nhất một trong các trường affiliateCode, voucherCode hoặc externalCreatorHandle.',
+    },
+  );
 
 const OrderDeliveredCommissionSchema = z
   .object({
@@ -113,13 +154,22 @@ const OrderDeliveredCommissionSchema = z
     message: 'Cần cung cấp orderId hoặc orderCode.',
   });
 
+const ClawbackRmaItemSchema = z.object({
+  orderItemId: z.string().trim().max(80).optional(),
+  productId: z.string().trim().max(128).nullable().optional(),
+  skuId: z.string().trim().max(128).nullable().optional(),
+  skuCode: z.string().trim().max(64).nullable().optional(),
+  returnedQty: z.coerce.number().int().positive(),
+});
+
 const ClawbackRmaSchema = z
   .object({
     orderId: z.string().regex(UUID_REGEX).optional(),
-    orderCode: z.string().trim().min(1).max(32).optional(),
+    orderCode: z.string().trim().min(1).max(48).optional(),
     rmaId: z.string().trim().min(1).max(128).nullable().optional(),
     refundAmountVnd: z.coerce.number().int().nonnegative(),
     isFullRefund: z.boolean().optional(),
+    items: z.array(ClawbackRmaItemSchema).max(200).optional(),
     reason: z.string().trim().max(500).nullable().optional(),
     eventId: z.string().trim().max(160).optional(),
   })
@@ -220,7 +270,7 @@ interface CommissionLedgerRow {
 
 export interface RichAffiliateCommissionDto extends AffiliateCommissionDTO {
   campaignId: string | null;
-  attributionSource: string;
+  attributionSource: AffiliateAttributionSource;
   appliedTierLabel: string | null;
   kpiBonusVnd: number;
   settlementId: string | null;
@@ -255,20 +305,6 @@ export interface AffiliatePnlSummaryResult {
   paidCommissionVnd: number;
   clawbackVnd: number;
   dailyCommissionMap: Map<string, number>;
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
-  }
-  return new Date().toISOString();
-}
-
-function toIsoNullable(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  return toIso(value);
 }
 
 function parseStringArray(raw: string[] | string | null | undefined): string[] {
@@ -448,7 +484,7 @@ export class AffiliateAttributionService
       orderId: row.order_id,
       orderCode: row.order_code,
       campaignId: row.campaign_id ?? null,
-      attributionSource: row.attribution_source ?? 'REF_LINK',
+      attributionSource: (row.attribution_source ?? 'REF_LINK') as AffiliateAttributionSource,
       appliedTierLabel: row.applied_tier_label ?? null,
       kpiBonusVnd: Number(row.kpi_bonus_vnd ?? 0),
       settlementId: row.settlement_id ?? null,
@@ -869,19 +905,81 @@ export class AffiliateAttributionService
     }
 
     const input = parsed.data;
-    const normalizedCode = input.affiliateCode.trim().toUpperCase();
-    const affRes = await this.db.query<KolAffiliateRow>(
-      `SELECT * FROM kol_affiliates WHERE UPPER(code) = $1 LIMIT 1`,
-      [normalizedCode],
-    );
-    const affiliate = affRes.rows[0];
+    if (input.orderChannel && input.orderChannel.trim().toUpperCase() === 'KOL_SEEDING') {
+      return {
+        recorded: false,
+        blocked: true,
+        idempotentReplay: false,
+        reason: 'KOL_SEEDING_EXCLUDED_FROM_GMV',
+        message:
+          'Đơn tặng mẫu KOL_SEEDING (0₫) không tính vào doanh thu GMV hoặc hoa hồng bán hàng.',
+        commission: null,
+      };
+    }
+
+    const portalViews = getOrCreateKolPortalAndViewsService(this.db, this.config);
+    let affiliate: KolAffiliateRow | undefined;
+    let resolvedAttributionSource = input.attributionSource;
+
+    if (input.affiliateCode?.trim()) {
+      const normalizedCode = input.affiliateCode.trim().toUpperCase();
+      const affRes = await this.db.query<KolAffiliateRow>(
+        `SELECT * FROM kol_affiliates WHERE UPPER(code) = $1 LIMIT 1`,
+        [normalizedCode],
+      );
+      affiliate = affRes.rows[0];
+    }
+
+    if (!affiliate && input.voucherCode?.trim()) {
+      const voucherNorm = input.voucherCode.trim().toUpperCase();
+      const voucherRes = await this.db.query<KolAffiliateRow>(
+        `
+        SELECT a.*
+        FROM promotions p
+        JOIN kol_affiliates a
+          ON (a.id = p.linked_affiliate_id OR UPPER(a.code) = UPPER(COALESCE(p.affiliate_code, '')))
+        WHERE UPPER(p.code) = $1
+        LIMIT 1
+        `,
+        [voucherNorm],
+      );
+      if (voucherRes.rows[0]) {
+        affiliate = voucherRes.rows[0];
+        resolvedAttributionSource = 'VOUCHER_CODE';
+      }
+    }
+
+    if (!affiliate && input.externalCreatorHandle?.trim()) {
+      const cleanHandle = input.externalCreatorHandle.trim().replace(/^@+/, '').toLowerCase();
+      if (cleanHandle) {
+        const handleRes = await this.db.query<KolAffiliateRow>(
+          `
+          SELECT * FROM kol_affiliates
+          WHERE LOWER(REPLACE(COALESCE(social_handle, ''), '@', '')) = $1
+             OR LOWER(code) = $1
+          LIMIT 1
+          `,
+          [cleanHandle],
+        );
+        if (handleRes.rows[0]) {
+          affiliate = handleRes.rows[0];
+          resolvedAttributionSource = 'MARKETPLACE_CREATOR';
+        }
+      }
+    }
+
     if (!affiliate || affiliate.status !== AffiliateStatus.ACTIVE) {
+      const attemptedRef =
+        input.affiliateCode?.trim() ||
+        input.voucherCode?.trim() ||
+        input.externalCreatorHandle?.trim() ||
+        '';
       return {
         recorded: false,
         blocked: false,
         idempotentReplay: false,
         reason: 'AFFILIATE_NOT_ACTIVE',
-        message: `Mã KOL/Affiliate "${normalizedCode}" không tồn tại hoặc đang tạm ngưng.`,
+        message: `Mã KOL/Affiliate "${attemptedRef}" không tồn tại hoặc đang tạm ngưng.`,
         commission: null,
       };
     }
@@ -943,6 +1041,21 @@ export class AffiliateAttributionService
         [affiliate.id, input.orderId],
       );
       if (existingRes.rows[0]) {
+        if (input.items && input.items.length > 0) {
+          await portalViews.recordAttributedOrderItems(
+            {
+              affiliateId: affiliate.id,
+              affiliateCode: affiliate.code,
+              orderId: input.orderId,
+              orderCode: input.orderCode,
+              orderChannel: input.orderChannel,
+              attributionSource: resolvedAttributionSource,
+              buyerFingerprint: input.buyerFingerprint,
+              items: input.items,
+            },
+            tx,
+          );
+        }
         return {
           recorded: true,
           blocked: false,
@@ -975,10 +1088,10 @@ export class AffiliateAttributionService
           affiliate.id,
           affiliate.code,
           input.orderId,
-          input.orderCode,
+          input.orderCode.slice(0, 32),
           input.campaignId ?? null,
           input.customerId?.trim() || null,
-          input.attributionSource,
+          resolvedAttributionSource,
           appliedTierLabel,
           input.utmSource?.trim() || null,
           input.utmMedium?.trim() || null,
@@ -989,6 +1102,22 @@ export class AffiliateAttributionService
           commissionVnd,
         ],
       );
+
+      if (input.items && input.items.length > 0) {
+        await portalViews.recordAttributedOrderItems(
+          {
+            affiliateId: affiliate.id,
+            affiliateCode: affiliate.code,
+            orderId: input.orderId,
+            orderCode: input.orderCode,
+            orderChannel: input.orderChannel,
+            attributionSource: resolvedAttributionSource,
+            buyerFingerprint: input.buyerFingerprint,
+            items: input.items,
+          },
+          tx,
+        );
+      }
 
       await insertOutboxEvent(tx, {
         eventId: `affiliate.commission.recorded:${ledgerId}`,
@@ -1071,6 +1200,12 @@ export class AffiliateAttributionService
           [input.orderCode, deliveredIso, unlockAfterIso],
         );
 
+    await getOrCreateKolPortalAndViewsService(this.db, this.config).onOrderDeliveredItems({
+      orderId: input.orderId,
+      orderCode: input.orderCode,
+      deliveredAt: deliveredIso,
+    });
+
     return {
       updatedCount: res.rows.length,
       deliveredAt: deliveredIso,
@@ -1104,6 +1239,10 @@ export class AffiliateAttributionService
       [effectiveIso],
     );
 
+    await getOrCreateKolPortalAndViewsService(this.db, this.config).reconcileKolKpiContracts({
+      nowIso: effectiveIso,
+    });
+
     return {
       unlockedCount: res.rows.length,
       commissionIds: res.rows.map((r) => r.id),
@@ -1135,7 +1274,7 @@ export class AffiliateAttributionService
       input.eventId?.trim() ||
       (input.rmaId ? `rma:${input.rmaId.trim()}` : `refund:${input.refundAmountVnd}:${Date.now()}`);
 
-    return this.db.transaction(async (tx) => {
+    const txResult = await this.db.transaction(async (tx) => {
       const findRes = input.orderId
         ? await tx.query<CommissionLedgerRow>(
             `
@@ -1218,6 +1357,17 @@ export class AffiliateAttributionService
         commission: this.mapCommissionRow(updatedRes.rows[0]!),
       };
     });
+
+    if (!txResult.duplicate) {
+      await getOrCreateKolPortalAndViewsService(this.db, this.config).onOrderRmaClawbackItems({
+        orderId: input.orderId,
+        orderCode: input.orderCode,
+        isFullRefund: input.isFullRefund ?? true,
+        items: input.items,
+      });
+    }
+
+    return txResult;
   }
 
   async cancelOrderCommission(rawBody: unknown): Promise<{
@@ -1265,6 +1415,11 @@ export class AffiliateAttributionService
           `,
           [input.orderCode, reason],
         );
+
+    await getOrCreateKolPortalAndViewsService(this.db, this.config).onOrderCancelledItems({
+      orderId: input.orderId,
+      orderCode: input.orderCode,
+    });
 
     return {
       cancelledCount: res.rows.length,

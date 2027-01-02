@@ -1,6 +1,7 @@
-import * as crypto from 'node:crypto';
-import { OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
+import { HttpStatus } from '@nestjs/common';
+import { ErrorCode, OrderStatus, RmaStatus, ShipmentStatus, ShippingMethod } from '@atelier/contracts';
 import { createLogger, type HeaderBag } from '@atelier/observability';
+import { ApiDomainException } from '../common/api-exception';
 import { SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import type {
   CancelShipmentRequest,
@@ -13,11 +14,13 @@ import type {
   ShippingQuoteResult,
 } from './shipping-provider.interface';
 import {
-  addHoursIso,
   buildDeterministicEventId,
+  computeZoneBasedLocalQuote,
   fetchCarrierJsonWithRetry,
+  generateLocalCarrierTrackingCode,
   resolveGhnDistrictId,
   resolveVnLocation,
+  toShippingQuoteRequest,
   verifyCarrierWebhookSignature,
 } from './vn-location.helper';
 
@@ -33,77 +36,25 @@ export class GhnAdapter implements IShippingProviderAdapter {
   }
 
   private computeLocalQuote(request: ShippingQuoteRequest): ShippingQuoteResult {
-    const location = resolveVnLocation(request);
-    const weightGrams = Math.max(100, Math.round(request.weightGrams ?? 500));
-    const orderValueVnd = Math.max(0, Math.round(request.orderValueVnd ?? 0));
-    const codAmountVnd = Math.max(0, Math.round(request.codAmountVnd ?? 0));
-
-    const originLoc = request.origin
-      ? resolveVnLocation({
-          provinceCode: request.origin.provinceCode,
-          provinceName: request.origin.provinceName,
-          districtCode: request.origin.districtCode,
-          districtName: request.origin.districtName,
-        })
-      : null;
-    const effectiveZone = originLoc
-      ? originLoc.provinceCode &&
-        location.provinceCode &&
-        originLoc.provinceCode === location.provinceCode
-        ? 'INTRA_CITY'
-        : originLoc.region === location.region
-          ? 'INTRA_REGION'
-          : 'INTER_REGION'
-      : location.zone;
-
-    let baseFeeVnd = 22_000;
-    let estimatedDeliveryHours = 24;
-    if (effectiveZone === 'INTRA_CITY') {
-      baseFeeVnd = location.isInnerDistrict ? 22_000 : 25_000;
-      estimatedDeliveryHours = 24;
-    } else if (effectiveZone === 'INTRA_REGION') {
-      baseFeeVnd = 28_000;
-      estimatedDeliveryHours = 36;
-    } else if (location.region === 'CENTRAL') {
-      baseFeeVnd = 34_000;
-      estimatedDeliveryHours = 48;
-    } else {
-      baseFeeVnd = 38_000;
-      estimatedDeliveryHours = 72;
-    }
-
-    const extraWeightUnits = Math.max(0, Math.ceil((weightGrams - 500) / 500));
-    const weightSurchargeVnd = extraWeightUnits * 5_000;
-    const insuranceFeeVnd =
-      orderValueVnd > 3_000_000 ? Math.min(45_000, Math.round(orderValueVnd * 0.005)) : 0;
-    const codFeeVnd = codAmountVnd > 2_000_000 ? 5_000 : 0;
-    const remoteAreaFeeVnd = effectiveZone === 'INTER_REGION' && !location.isInnerDistrict ? 4_000 : 0;
-
-    const feeVnd =
-      baseFeeVnd + weightSurchargeVnd + insuranceFeeVnd + codFeeVnd + remoteAreaFeeVnd;
-
-    return {
+    return computeZoneBasedLocalQuote(request, {
       provider: this.slug,
       shippingMethod: this.shippingMethod,
-      feeVnd,
-      estimatedDeliveryHours,
-      estimatedDeliveryDate: addHoursIso(estimatedDeliveryHours),
       serviceName: 'Giao Hàng Nhanh (GHN Chuẩn Thương mại Điện tử)',
-      mode: 'SANDBOX_LOCAL',
-      available: true,
-      breakdown: {
-        baseFeeVnd,
-        weightSurchargeVnd,
-        insuranceFeeVnd,
-        codFeeVnd,
-        remoteAreaFeeVnd,
-        zone: effectiveZone,
-        weightGrams,
-        provinceCode: location.provinceCode,
-        districtCode: location.districtCode,
-        wardCode: location.wardCode,
-      },
-    };
+      intraCityInnerFee: 22_000,
+      intraCityOuterFee: 25_000,
+      intraCityHours: 24,
+      intraRegionFee: 28_000,
+      intraRegionHours: 36,
+      centralInterFee: 34_000,
+      centralInterHours: 48,
+      otherInterFee: 38_000,
+      otherInterHours: 72,
+      weightStepFeeVnd: 5_000,
+      insuranceMaxVnd: 45_000,
+      codThresholdVnd: 2_000_000,
+      codFeeVnd: 5_000,
+      remoteAreaFeeVnd: 4_000,
+    });
   }
 
   async quote(request: ShippingQuoteRequest): Promise<ShippingQuoteResult> {
@@ -222,35 +173,11 @@ export class GhnAdapter implements IShippingProviderAdapter {
     }
   }
 
-  private generateLocalTrackingCode(orderCode: string): string {
-    const dateTag = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-    const cleanOrder = orderCode
-      .replace(/^TX-/, '')
-      .replace(/[^A-Z0-9]/gi, '')
-      .toUpperCase()
-      .slice(-6);
-    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
-    return `GHN${dateTag}${cleanOrder}${suffix}`;
-  }
-
   async createShipment(request: CreateShipmentRequest): Promise<CreateShipmentResult> {
-    const quoteRes = await this.quote({
-      provinceCode: request.provinceCode,
-      districtCode: request.districtCode,
-      wardCode: request.wardCode,
-      provinceName: request.provinceName,
-      districtName: request.districtName,
-      wardName: request.wardName,
-      streetLine: request.streetLine,
-      shippingMethod: this.shippingMethod,
-      weightGrams: request.weightGrams,
-      orderValueVnd: request.orderValueVnd,
-      codAmountVnd: request.codAmountVnd,
-      origin: request.origin,
-    });
+    const quoteRes = await this.quote(toShippingQuoteRequest(request, this.shippingMethod));
 
     if (!this.isLiveConfigured()) {
-      const trackingCode = this.generateLocalTrackingCode(request.orderCode);
+      const trackingCode = generateLocalCarrierTrackingCode(request.orderCode, 'GHN');
       return {
         provider: this.slug,
         trackingCode,
@@ -287,7 +214,7 @@ export class GhnAdapter implements IShippingProviderAdapter {
 
     const payload = {
       payment_type_id: request.codAmountVnd > 0 ? 2 : 1,
-      note: request.note || `Đơn hàng TryVibe Atelier ${request.orderCode}`,
+      note: request.note || `Đơn hàng TryVibe Fashion Store ${request.orderCode}`,
       required_note: 'CHOXEMHANGKHONGTHU',
       from_name: request.origin?.warehouseName || this.config.shipping.originName,
       from_phone: request.origin?.phone || this.config.shipping.originPhone,
@@ -307,7 +234,7 @@ export class GhnAdapter implements IShippingProviderAdapter {
       to_district_name: location.districtName,
       to_province_name: location.provinceName,
       cod_amount: Math.max(0, Math.round(request.codAmountVnd)),
-      content: `Trang phục TryVibe Atelier (${request.orderCode})`,
+      content: `Trang phục TryVibe Fashion Store (${request.orderCode})`,
       weight: Math.max(100, Math.round(request.weightGrams)),
       length: 35,
       width: 25,
@@ -370,7 +297,7 @@ export class GhnAdapter implements IShippingProviderAdapter {
       );
     }
 
-    const trackingCode = this.generateLocalTrackingCode(request.orderCode);
+    const trackingCode = generateLocalCarrierTrackingCode(request.orderCode, 'GHN');
     return {
       provider: this.slug,
       trackingCode,
@@ -405,48 +332,43 @@ export class GhnAdapter implements IShippingProviderAdapter {
     }
 
     const ghn = this.config.shipping.ghn;
-    try {
-      const res = await fetchCarrierJsonWithRetry(
-        `${ghn.apiUrl}/v2/switch-status/cancel`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Token: ghn.token!,
-            ShopId: ghn.shopId!,
-          },
-          body: JSON.stringify({ order_codes: [request.trackingCode] }),
+    const res = await fetchCarrierJsonWithRetry(
+      `${ghn.apiUrl}/v2/switch-status/cancel`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Token: ghn.token!,
+          ShopId: ghn.shopId!,
         },
-        { timeoutMs: 8_000, maxRetries: 1 },
-      );
-      if (res.ok && Number(res.json?.code ?? 200) === 200) {
-        return {
-          provider: this.slug,
-          trackingCode: request.trackingCode,
-          cancelled: true,
-          mode: 'LIVE',
-          message: `GHN shipment ${request.trackingCode} cancelled via live API.`,
-          rawProviderResponse: res.json ?? {},
-        };
-      }
-      this.logger.warn(
-        { status: res.status, trackingCode: request.trackingCode },
-        'GHN live cancelShipment returned non-success; marking locally cancelled',
-      );
-    } catch (error: unknown) {
-      this.logger.warn(
-        { err: error instanceof Error ? error.message : String(error), trackingCode: request.trackingCode },
-        'GHN live cancelShipment failed; marking locally cancelled',
-      );
+        body: JSON.stringify({ order_codes: [request.trackingCode] }),
+      },
+      { timeoutMs: 8_000, maxRetries: 1 },
+    );
+    if (res.ok && Number(res.json?.code ?? 200) === 200) {
+      return {
+        provider: this.slug,
+        trackingCode: request.trackingCode,
+        cancelled: true,
+        mode: 'LIVE',
+        message: `GHN shipment ${request.trackingCode} cancelled via live API.`,
+        rawProviderResponse: res.json ?? {},
+      };
     }
-
-    return {
-      provider: this.slug,
-      trackingCode: request.trackingCode,
-      cancelled: true,
-      mode: 'SANDBOX_LOCAL',
-      message: `GHN shipment ${request.trackingCode} marked cancelled locally after fallback.`,
-    };
+    const ghnErrMsg =
+      typeof res.json?.message === 'string' && res.json.message.trim()
+        ? res.json.message.trim()
+        : `HTTP ${res.status}`;
+    this.logger.warn(
+      { status: res.status, trackingCode: request.trackingCode, message: ghnErrMsg },
+      'GHN live cancelShipment rejected by carrier',
+    );
+    throw new ApiDomainException(
+      HttpStatus.BAD_GATEWAY,
+      ErrorCode.DEPENDENCY_UNAVAILABLE,
+      `Hãng vận chuyển GHN từ chối hủy vận đơn "${request.trackingCode}": ${ghnErrMsg}`,
+      { provider: this.slug, trackingCode: request.trackingCode, status: res.status },
+    );
   }
 
   verifyWebhook(headers: HeaderBag, rawBody: string | Buffer): boolean {
@@ -455,6 +377,7 @@ export class GhnAdapter implements IShippingProviderAdapter {
       rawBody,
       ['x-ghn-signature', 'x-signature'],
       this.config.shipping.ghn.webhookSecret,
+      { nodeEnv: this.config.nodeEnv },
     );
   }
 

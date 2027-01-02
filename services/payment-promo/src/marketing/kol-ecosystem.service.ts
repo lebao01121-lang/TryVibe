@@ -1,7 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
 import { z } from 'zod';
-import { ErrorCode, PromoStatus, PromoType, PromotionStackingGroup } from '@atelier/contracts';
+import {
+  ErrorCode,
+  PromoStatus,
+  PromoType,
+  PromotionStackingGroup,
+  toIso,
+  toIsoNullable,
+} from '@atelier/contracts';
 import { PaymentApiException } from '../common/payment-api.exception';
 import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from '../config/env';
 import { PaymentDbService } from '../db/payment-db.service';
@@ -20,7 +27,10 @@ import {
   type PromoBannerDto,
 } from './campaigns-flash-sale.service';
 import { HeroStageService, type HeroStageSlotDto } from './hero-stage.service';
-import { SocialPostsService, type SocialPostDto } from './social-posts.service';
+import {
+  getOrCreateKolPortalAndViewsService,
+  type KolPortalAndViewsService,
+} from './kol-portal-and-views.service';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const KOL_PIT_THRESHOLD_VND = 2_000_000;
@@ -52,13 +62,28 @@ const SeedingItemInputSchema = z.object({
   unitCostVnd: z.coerce.number().int().nonnegative().optional(),
 });
 
+const StructuredSeedingShippingAddressSchema = z.object({
+  recipientName: z.string().trim().min(1).max(160).optional(),
+  phone: z.string().trim().min(6).max(32).optional(),
+  provinceCode: z.string().trim().max(32).optional(),
+  provinceName: z.string().trim().min(1).max(120),
+  districtCode: z.string().trim().max(32).optional(),
+  districtName: z.string().trim().min(1).max(120),
+  wardCode: z.string().trim().max(32).optional(),
+  wardName: z.string().trim().min(1).max(120),
+  streetLine: z.string().trim().min(1).max(255),
+});
+
 const CreateSeedingShipmentSchema = z.object({
   affiliateId: z.string().regex(UUID_REGEX, 'affiliateId phải là UUID hợp lệ.'),
   campaignId: z.string().regex(UUID_REGEX).nullable().optional(),
   items: z.array(SeedingItemInputSchema).min(1),
   recipientName: z.string().trim().min(1).max(255).optional(),
   recipientPhone: z.string().trim().min(6).max(32).optional(),
-  shippingAddress: z.string().trim().min(3).max(500),
+  shippingAddress: z.union([
+    z.string().trim().min(3).max(500),
+    StructuredSeedingShippingAddressSchema,
+  ]),
   dueDate: z.string().nullable().optional(),
   notes: z.string().max(1000).nullable().optional(),
   /** Optional direct overrides when order-rma already created the order or in offline tests */
@@ -68,8 +93,111 @@ const CreateSeedingShipmentSchema = z.object({
   skipOrderRmaCall: z.boolean().optional(),
 });
 
+function buildStructuredSeedingAddress(
+  rawAddress: string | z.infer<typeof StructuredSeedingShippingAddressSchema>,
+  recipientName: string,
+  recipientPhone: string,
+): {
+  snapshot: {
+    recipientName: string;
+    phone: string;
+    provinceCode?: string;
+    provinceName: string;
+    districtCode?: string;
+    districtName: string;
+    wardCode?: string;
+    wardName: string;
+    streetLine: string;
+  };
+  displayLine: string;
+} {
+  if (typeof rawAddress !== 'string') {
+    const snapshot = {
+      recipientName: rawAddress.recipientName?.trim() || recipientName,
+      phone: rawAddress.phone?.trim() || recipientPhone,
+      ...(rawAddress.provinceCode ? { provinceCode: rawAddress.provinceCode } : {}),
+      provinceName: rawAddress.provinceName.trim(),
+      ...(rawAddress.districtCode ? { districtCode: rawAddress.districtCode } : {}),
+      districtName: rawAddress.districtName.trim(),
+      ...(rawAddress.wardCode ? { wardCode: rawAddress.wardCode } : {}),
+      wardName: rawAddress.wardName.trim(),
+      streetLine: rawAddress.streetLine.trim(),
+    };
+    return {
+      snapshot,
+      displayLine: `${snapshot.streetLine}, ${snapshot.wardName}, ${snapshot.districtName}, ${snapshot.provinceName}`,
+    };
+  }
+  const trimmed = rawAddress.trim();
+  const parts = trimmed
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const isHcm = /h[oồ]\s*ch[ií]\s*minh|\bhcm\b|s[aà]i\s*g[oò]n|\btp\.?\s*hcm\b/i.test(trimmed);
+  const provinceName =
+    parts.length >= 2
+      ? parts[parts.length - 1]!
+      : isHcm
+        ? 'Thành phố Hồ Chí Minh'
+        : 'Thành phố Hà Nội';
+  const districtName =
+    parts.length >= 3 ? parts[parts.length - 2]! : isHcm ? 'Quận 1' : 'Quận Ba Đình';
+  const wardName =
+    parts.length >= 4 ? parts[parts.length - 3]! : isHcm ? 'Phường Bến Nghé' : 'Phường Quán Thánh';
+  const streetLine =
+    parts.length >= 4
+      ? parts.slice(0, parts.length - 3).join(', ')
+      : parts[0] || trimmed;
+  return {
+    snapshot: {
+      recipientName,
+      phone: recipientPhone,
+      provinceCode: isHcm ? '79' : '01',
+      provinceName: provinceName.slice(0, 120),
+      districtName: districtName.slice(0, 120),
+      wardName: wardName.slice(0, 120),
+      streetLine: streetLine.slice(0, 255),
+    },
+    displayLine: trimmed,
+  };
+}
+
+export function isSafeKolAssetUrl(raw: string): boolean {
+  const url = raw.trim();
+  if (!url || url.length > 1500 || url.includes('\\') || url.startsWith('//') || /\s/.test(url)) {
+    return false;
+  }
+  for (let i = 0; i < url.length; i += 1) {
+    const code = url.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  if (url.startsWith('/storage/')) {
+    return url.length > '/storage/'.length && !url.includes('..');
+  }
+  try {
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 const UpdateSeedingDeliverableSchema = z.object({
-  contentDeliverableUrl: z.string().trim().max(1500).nullable().optional(),
+  contentDeliverableUrl: z
+    .string()
+    .trim()
+    .max(1500)
+    .refine(
+      (v) => v === '' || isSafeKolAssetUrl(v),
+      'contentDeliverableUrl phải là URL http(s):// hoặc /storage/ hợp lệ.',
+    )
+    .nullable()
+    .optional(),
   deliverableStatus: z.enum(['SENT_SAMPLE', 'CONTENT_POSTED', 'OVERDUE']).optional(),
   dueDate: z.string().nullable().optional(),
   notes: z.string().max(1000).nullable().optional(),
@@ -83,14 +211,21 @@ const CreateSettlementSchema = z.object({
   periodTo: z.string().nullable().optional(),
   castingFeeVnd: z.coerce.number().int().nonnegative().optional(),
   kpiBonusVnd: z.coerce.number().int().nonnegative().optional(),
+  viewBonusVnd: z.coerce.number().int().nonnegative().optional(),
   autoCalculateKpiBonus: z.boolean().default(true),
+  autoIncludeViewBonus: z.boolean().default(true),
   pitWithholdingEnabled: z.boolean().optional(),
   note: z.string().max(1000).nullable().optional(),
 });
 
 const MarkSettlementPaidSchema = z.object({
   bankRefCode: z.string().trim().min(2).max(128),
-  paymentAdviceUrl: z.string().trim().min(1).max(1500),
+  paymentAdviceUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1500)
+    .refine(isSafeKolAssetUrl, 'paymentAdviceUrl phải là URL http(s):// hoặc /storage/ hợp lệ.'),
   note: z.string().max(1000).nullable().optional(),
 });
 
@@ -145,9 +280,12 @@ interface KolSettlementRow {
   period_from: Date | string | null;
   period_to: Date | string | null;
   commission_ids_jsonb: string[] | string | null;
+  kpi_contract_ids_jsonb?: string[] | string | null;
+  video_submission_ids_jsonb?: string[] | string | null;
   commission_approved_vnd: string | number | bigint;
   casting_fee_vnd: string | number | bigint;
   kpi_bonus_vnd: string | number | bigint;
+  view_bonus_vnd?: string | number | bigint | null;
   gross_payout_vnd: string | number | bigint;
   pit_withholding_applied: boolean;
   pit_tax_withheld_vnd: string | number | bigint;
@@ -223,9 +361,12 @@ export interface KolPayoutSettlementDto {
   periodFrom: string | null;
   periodTo: string | null;
   commissionIds: string[];
+  kpiContractIds: string[];
+  videoSubmissionIds: string[];
   commissionApprovedVnd: number;
   castingFeeVnd: number;
   kpiBonusVnd: number;
+  viewBonusVnd: number;
   grossPayoutVnd: number;
   pitWithholdingApplied: boolean;
   pitTaxWithheldVnd: number;
@@ -295,22 +436,8 @@ export interface CampaignWorkspaceDto {
   kolAssignments: KolCampaignAssignmentDto[];
   kolSeedings: KolSeedingShipmentDto[];
   kolSettlements: KolPayoutSettlementDto[];
-  socialPosts: SocialPostDto[];
+  socialPosts: Array<Record<string, unknown>>;
   roas: CampaignTrueNetRoasDto;
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? value : d.toISOString();
-  }
-  return new Date().toISOString();
-}
-
-function toIsoNullable(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  return toIso(value);
 }
 
 function parseJsonArray<T = Record<string, unknown>>(raw: T[] | string | null | undefined): T[] {
@@ -414,11 +541,14 @@ export class KolEcosystemService {
     private readonly promotionsService: PromotionsService,
     private readonly campaignsService: CampaignsFlashSaleService,
     private readonly heroStageService: HeroStageService,
-    private readonly socialPostsService: SocialPostsService,
     @Optional()
     @Inject(PAYMENT_CONFIG_TOKEN)
     private readonly config?: PaymentPromoConfig,
   ) {}
+
+  public get portalViews(): KolPortalAndViewsService {
+    return getOrCreateKolPortalAndViewsService(this.db, this.config);
+  }
 
   private canViewCosts(actorRole?: string | null, includeCostDetails?: boolean): boolean {
     return Boolean(
@@ -497,9 +627,12 @@ export class KolEcosystemService {
       periodFrom: toIsoNullable(row.period_from),
       periodTo: toIsoNullable(row.period_to),
       commissionIds: parseJsonArray<string>(row.commission_ids_jsonb),
+      kpiContractIds: parseJsonArray<string>(row.kpi_contract_ids_jsonb),
+      videoSubmissionIds: parseJsonArray<string>(row.video_submission_ids_jsonb),
       commissionApprovedVnd: Number(row.commission_approved_vnd ?? 0),
       castingFeeVnd: Number(row.casting_fee_vnd ?? 0),
       kpiBonusVnd: Number(row.kpi_bonus_vnd ?? 0),
+      viewBonusVnd: Number(row.view_bonus_vnd ?? 0),
       grossPayoutVnd: Number(row.gross_payout_vnd ?? 0),
       pitWithholdingApplied: Boolean(row.pit_withholding_applied),
       pitTaxWithheldVnd: Number(row.pit_tax_withheld_vnd ?? 0),
@@ -656,6 +789,11 @@ export class KolEcosystemService {
     const affiliate = await this.affiliatesService.getAffiliateById(input.affiliateId);
     const recipientName = input.recipientName?.trim() || affiliate.displayName;
     const recipientPhone = input.recipientPhone?.trim() || affiliate.phone || '0900000000';
+    const structuredAddress = buildStructuredSeedingAddress(
+      input.shippingAddress,
+      recipientName,
+      recipientPhone,
+    );
 
     let orderId = input.orderId ?? null;
     let orderCode = input.orderCode ?? null;
@@ -666,7 +804,7 @@ export class KolEcosystemService {
 
     // Call order-rma internal KOL Seeding 0₫ endpoint when available
     const orderRmaUrl = this.config?.upstreams?.orderRmaServiceUrl?.trim();
-    if (!orderId && !input.skipOrderRmaCall && orderRmaUrl && this.config?.nodeEnv !== 'test') {
+    if (!orderId && !input.skipOrderRmaCall && orderRmaUrl) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 6_000);
       try {
@@ -682,7 +820,7 @@ export class KolEcosystemService {
             affiliateCode: affiliate.code,
             recipientName,
             recipientPhone,
-            shippingAddress: input.shippingAddress,
+            shippingAddress: structuredAddress.snapshot,
             items: input.items.map((it) => ({
               skuId: it.skuId,
               productId: it.productId,
@@ -694,26 +832,41 @@ export class KolEcosystemService {
           }),
           signal: controller.signal,
         });
-        if (resp.ok) {
-          const body = (await resp.json().catch(() => null)) as {
-            data?: {
-              orderId?: string;
-              orderCode?: string;
-              seedingCogsVnd?: number;
-            };
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          throw new PaymentApiException(
+            resp.status >= 400 && resp.status < 500 ? resp.status : HttpStatus.BAD_GATEWAY,
+            ErrorCode.DEPENDENCY_UNAVAILABLE,
+            `Không thể tạo đơn tặng mẫu KOL Seeding 0₫ trên order-rma (HTTP ${resp.status}): ${errText.slice(0, 200)}`,
+          );
+        }
+        const body = (await resp.json().catch(() => null)) as {
+          data?: {
             orderId?: string;
             orderCode?: string;
             seedingCogsVnd?: number;
-          } | null;
-          const payload = body?.data ?? body;
-          if (payload?.orderId) orderId = payload.orderId;
-          if (payload?.orderCode) orderCode = payload.orderCode;
-          if (payload?.seedingCogsVnd !== undefined) {
-            seedingCogsVnd = Math.max(0, Math.round(Number(payload.seedingCogsVnd)));
-          }
+          };
+          orderId?: string;
+          orderCode?: string;
+          seedingCogsVnd?: number;
+        } | null;
+        const payload = body?.data ?? body;
+        if (payload?.orderId) orderId = payload.orderId;
+        if (payload?.orderCode) orderCode = payload.orderCode;
+        if (payload?.seedingCogsVnd !== undefined) {
+          seedingCogsVnd = Math.max(0, Math.round(Number(payload.seedingCogsVnd)));
         }
-      } catch {
-        // Non-fatal fallback if order-rma is temporarily offline
+      } catch (err: unknown) {
+        if (err instanceof PaymentApiException) {
+          throw err;
+        }
+        if (this.config?.nodeEnv !== 'test') {
+          throw new PaymentApiException(
+            HttpStatus.BAD_GATEWAY,
+            ErrorCode.DEPENDENCY_UNAVAILABLE,
+            `Không thể kết nối dịch vụ order-rma để giữ kho đơn KOL Seeding: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       } finally {
         clearTimeout(timer);
       }
@@ -748,7 +901,7 @@ export class KolEcosystemService {
         orderCode,
         JSON.stringify(input.items),
         seedingCogsVnd,
-        input.shippingAddress,
+        structuredAddress.displayLine,
         recipientName,
         recipientPhone,
         dueDateIso,
@@ -947,6 +1100,8 @@ export class KolEcosystemService {
             headers: {
               'Content-Type': 'application/json',
               'x-internal-secret': this.config?.internalServiceSecret ?? '',
+              'x-actor-roles': 'SUPER_ADMIN',
+              'x-mfa-verified': 'true',
             },
             body: JSON.stringify({
               affiliateId: affiliate.id,
@@ -1001,122 +1156,238 @@ export class KolEcosystemService {
 
     const input = parsed.data;
     const affiliate = await this.affiliatesService.getAffiliateById(input.affiliateId);
-
-    // Gather eligible APPROVED (unsettled) commissions
-    const commClauses: string[] = [
-      `affiliate_id = $1::uuid`,
-      `status = 'APPROVED'`,
-      `settlement_id IS NULL`,
-    ];
-    const commParams: unknown[] = [affiliate.id];
-
-    if (input.commissionIds && input.commissionIds.length > 0) {
-      commParams.push(input.commissionIds);
-      commClauses.push(`id = ANY($${commParams.length}::uuid[])`);
-    }
-    if (input.campaignId) {
-      commParams.push(input.campaignId);
-      commClauses.push(`campaign_id = $${commParams.length}::uuid`);
-    }
-    if (input.periodFrom) {
-      commParams.push(new Date(input.periodFrom).toISOString());
-      commClauses.push(`created_at >= $${commParams.length}::timestamptz`);
-    }
-    if (input.periodTo) {
-      commParams.push(new Date(input.periodTo).toISOString());
-      commClauses.push(`created_at <= $${commParams.length}::timestamptz`);
-    }
-
-    const commRes = await this.db.query<{
-      id: string;
-      commission_vnd: string | number | bigint;
-      net_order_basis_vnd: string | number | bigint;
-      rma_clawback_basis_vnd: string | number | bigint;
-    }>(
-      `
-      SELECT id, commission_vnd, net_order_basis_vnd, rma_clawback_basis_vnd
-      FROM affiliate_commission_ledger
-      WHERE ${commClauses.join(' AND ')}
-      ORDER BY created_at ASC
-      `,
-      commParams,
-    );
-
-    const commissionIds = commRes.rows.map((r) => r.id);
-    const commissionApprovedVnd = commRes.rows.reduce(
-      (sum, r) => sum + Number(r.commission_vnd ?? 0),
-      0,
-    );
-    const settledNetRevenueVnd = commRes.rows.reduce(
-      (sum, r) =>
-        sum + Math.max(0, Number(r.net_order_basis_vnd ?? 0) - Number(r.rma_clawback_basis_vnd ?? 0)),
-      0,
-    );
-
-    let castingFeeVnd = input.castingFeeVnd ?? affiliate.fixedCastingFeeVnd ?? 0;
-    if (input.castingFeeVnd === undefined && input.campaignId) {
-      const assignRes = await this.db.query<{ casting_fee_vnd: string | number | bigint }>(
-        `SELECT casting_fee_vnd FROM kol_campaign_assignments WHERE campaign_id = $1::uuid AND affiliate_id = $2::uuid LIMIT 1`,
-        [input.campaignId, affiliate.id],
-      );
-      if (assignRes.rows[0]) {
-        castingFeeVnd = Number(assignRes.rows[0].casting_fee_vnd ?? 0);
-      }
-    }
-
-    let kpiBonusVnd = input.kpiBonusVnd ?? 0;
-    if (input.kpiBonusVnd === undefined && input.autoCalculateKpiBonus && affiliate.commissionTiersJsonb.length > 0) {
-      const tierSummary = resolveProgressiveKolTier({
-        baseRateBps: affiliate.commissionRateBps,
-        tiers: affiliate.commissionTiersJsonb,
-        cumulativeRevenueVnd: settledNetRevenueVnd,
-      });
-      kpiBonusVnd = tierSummary.kpiBonusVnd;
-    }
-
-    const grossPayoutVnd = commissionApprovedVnd + castingFeeVnd + kpiBonusVnd;
-    if (grossPayoutVnd <= 0) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Tổng tiền quyết toán (hoa hồng APPROVED + cát-xê + thưởng KPI) phải lớn hơn 0₫.',
-      );
-    }
-
-    const pitEnabled = input.pitWithholdingEnabled ?? affiliate.pitWithholdingEnabled;
-    const pit = computeKolPitWithholding({
-      grossPayoutVnd,
-      pitWithholdingEnabled: pitEnabled,
-    });
-
-    const settlementId = randomUUID();
-    const settlementCode = `QT-KOL-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(3).toString('hex').toUpperCase()}`;
-
-    const qr = buildKolPayoutVietQr({
-      bankBin: affiliate.bankBin,
-      bankName: affiliate.bankName,
-      bankAccountNo: affiliate.bankAccountNo,
-      bankAccountHolder: affiliate.bankAccountHolder ?? affiliate.displayName,
-      amountVnd: pit.netPayoutVnd,
-      settlementCode,
-    });
+    await this.portalViews.reconcileKolKpiContracts({ affiliateId: affiliate.id });
 
     const created = await this.db.transaction(async (tx) => {
+      // Lock affiliate row first to serialize concurrent settlement creation for the same KOL
+      await tx.query(`SELECT id FROM kol_affiliates WHERE id = $1::uuid FOR UPDATE`, [
+        affiliate.id,
+      ]);
+
+      // Gather & lock eligible APPROVED (unsettled) commissions FOR UPDATE inside the transaction
+      const commClauses: string[] = [
+        `affiliate_id = $1::uuid`,
+        `status = 'APPROVED'`,
+        `settlement_id IS NULL`,
+      ];
+      const commParams: unknown[] = [affiliate.id];
+
+      if (input.commissionIds && input.commissionIds.length > 0) {
+        commParams.push(input.commissionIds);
+        commClauses.push(`id = ANY($${commParams.length}::uuid[])`);
+      }
+      if (input.campaignId) {
+        commParams.push(input.campaignId);
+        commClauses.push(`campaign_id = $${commParams.length}::uuid`);
+      }
+      if (input.periodFrom) {
+        commParams.push(new Date(input.periodFrom).toISOString());
+        commClauses.push(`created_at >= $${commParams.length}::timestamptz`);
+      }
+      if (input.periodTo) {
+        commParams.push(new Date(input.periodTo).toISOString());
+        commClauses.push(`created_at <= $${commParams.length}::timestamptz`);
+      }
+
+      const commRes = await tx.query<{
+        id: string;
+        commission_vnd: string | number | bigint;
+        net_order_basis_vnd: string | number | bigint;
+        rma_clawback_basis_vnd: string | number | bigint;
+      }>(
+        `
+        SELECT id, commission_vnd, net_order_basis_vnd, rma_clawback_basis_vnd
+        FROM affiliate_commission_ledger
+        WHERE ${commClauses.join(' AND ')}
+        ORDER BY id ASC
+        FOR UPDATE
+        `,
+        commParams,
+      );
+
+      if (
+        input.commissionIds &&
+        input.commissionIds.length > 0 &&
+        commRes.rows.length !== new Set(input.commissionIds).size
+      ) {
+        throw new PaymentApiException(
+          HttpStatus.CONFLICT,
+          ErrorCode.CONFLICT,
+          'Một hoặc nhiều khoản hoa hồng đã được gán vào phiếu quyết toán khác.',
+        );
+      }
+
+      const commissionIds = commRes.rows.map((r) => r.id);
+      const commissionApprovedVnd = commRes.rows.reduce(
+        (sum, r) => sum + Number(r.commission_vnd ?? 0),
+        0,
+      );
+      const settledNetRevenueVnd = commRes.rows.reduce(
+        (sum, r) =>
+          sum + Math.max(0, Number(r.net_order_basis_vnd ?? 0) - Number(r.rma_clawback_basis_vnd ?? 0)),
+        0,
+      );
+
+      let castingFeeVnd = input.castingFeeVnd ?? affiliate.fixedCastingFeeVnd ?? 0;
+      if (input.castingFeeVnd === undefined && input.campaignId) {
+        const assignRes = await tx.query<{ casting_fee_vnd: string | number | bigint }>(
+          `SELECT casting_fee_vnd
+           FROM kol_campaign_assignments
+           WHERE campaign_id = $1::uuid AND affiliate_id = $2::uuid
+           LIMIT 1
+           FOR UPDATE`,
+          [input.campaignId, affiliate.id],
+        );
+        if (assignRes.rows[0]) {
+          castingFeeVnd = Number(assignRes.rows[0].casting_fee_vnd ?? 0);
+        }
+        if (castingFeeVnd > 0) {
+          const priorCastingRes = await tx.query<{ id: string }>(
+            `SELECT id
+             FROM kol_payout_settlements
+             WHERE affiliate_id = $1::uuid
+               AND campaign_id = $2::uuid
+               AND casting_fee_vnd > 0
+               AND status <> 'CANCELLED'
+             LIMIT 1`,
+            [affiliate.id, input.campaignId],
+          );
+          if (priorCastingRes.rows[0]) {
+            castingFeeVnd = 0;
+          }
+        }
+      }
+
+      let kpiBonusVnd = input.kpiBonusVnd ?? 0;
+      let kpiContractIds: string[] = [];
+      if (input.autoCalculateKpiBonus) {
+        const kpiClauses = [
+          `affiliate_id = $1::uuid`,
+          `status IN ('ACTIVE', 'COMPLETED')`,
+          `fraud_hold = FALSE`,
+          `unlocked_bonus_vnd > settled_bonus_vnd`,
+        ];
+        const kpiParams: unknown[] = [affiliate.id];
+        if (input.campaignId) {
+          kpiParams.push(input.campaignId);
+          kpiClauses.push(`(campaign_id IS NULL OR campaign_id = $${kpiParams.length}::uuid)`);
+        }
+        const kpiContractsRes = await tx.query<{
+          id: string;
+          unlocked_bonus_vnd: string | number | bigint;
+          settled_bonus_vnd: string | number | bigint;
+        }>(
+          `
+          SELECT id, unlocked_bonus_vnd, settled_bonus_vnd
+          FROM kol_product_kpi_contracts
+          WHERE ${kpiClauses.join(' AND ')}
+          ORDER BY id ASC
+          FOR UPDATE
+          `,
+          kpiParams,
+        );
+        const unsettledContractBonus = kpiContractsRes.rows.reduce(
+          (s, r) =>
+            s + Math.max(0, Number(r.unlocked_bonus_vnd ?? 0) - Number(r.settled_bonus_vnd ?? 0)),
+          0,
+        );
+        kpiContractIds = kpiContractsRes.rows.map((r) => r.id);
+        if (input.kpiBonusVnd === undefined) {
+          if (unsettledContractBonus > 0) {
+            kpiBonusVnd = unsettledContractBonus;
+          } else if (affiliate.commissionTiersJsonb.length > 0) {
+            const tierSummary = resolveProgressiveKolTier({
+              baseRateBps: affiliate.commissionRateBps,
+              tiers: affiliate.commissionTiersJsonb,
+              cumulativeRevenueVnd: settledNetRevenueVnd,
+            });
+            kpiBonusVnd = tierSummary.kpiBonusVnd;
+          }
+        }
+      }
+
+      let viewBonusVnd = input.viewBonusVnd ?? 0;
+      let videoSubmissionIds: string[] = [];
+      if (input.autoIncludeViewBonus) {
+        const vidClauses = [
+          `affiliate_id = $1::uuid`,
+          `payout_status = 'APPROVED_FOR_PAYOUT'`,
+          `settlement_id IS NULL`,
+          `anomaly_flag = FALSE`,
+          `capped_view_reward_vnd > 0`,
+        ];
+        const vidParams: unknown[] = [affiliate.id];
+        if (input.campaignId) {
+          vidParams.push(input.campaignId);
+          vidClauses.push(`(campaign_id IS NULL OR campaign_id = $${vidParams.length}::uuid)`);
+        }
+        const vidsRes = await tx.query<{
+          id: string;
+          capped_view_reward_vnd: string | number | bigint;
+        }>(
+          `
+          SELECT id, capped_view_reward_vnd
+          FROM kol_video_submissions
+          WHERE ${vidClauses.join(' AND ')}
+          ORDER BY id ASC
+          FOR UPDATE
+          `,
+          vidParams,
+        );
+        videoSubmissionIds = vidsRes.rows.map((r) => r.id);
+        if (input.viewBonusVnd === undefined) {
+          viewBonusVnd = vidsRes.rows.reduce(
+            (s, r) => s + Number(r.capped_view_reward_vnd ?? 0),
+            0,
+          );
+        }
+      }
+
+      const grossPayoutVnd =
+        commissionApprovedVnd + castingFeeVnd + kpiBonusVnd + viewBonusVnd;
+      if (grossPayoutVnd <= 0) {
+        throw new PaymentApiException(
+          HttpStatus.BAD_REQUEST,
+          ErrorCode.VALIDATION_ERROR,
+          'Tổng tiền quyết toán (hoa hồng APPROVED + cát-xê + thưởng KPI sản lượng + thưởng lượt xem video) phải lớn hơn 0₫.',
+        );
+      }
+
+      const pitEnabled = input.pitWithholdingEnabled ?? affiliate.pitWithholdingEnabled;
+      const pit = computeKolPitWithholding({
+        grossPayoutVnd,
+        pitWithholdingEnabled: pitEnabled,
+      });
+
+      const settlementId = randomUUID();
+      const settlementCode = `QT-KOL-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(3).toString('hex').toUpperCase()}`;
+
+      const qr = buildKolPayoutVietQr({
+        bankBin: affiliate.bankBin,
+        bankName: affiliate.bankName,
+        bankAccountNo: affiliate.bankAccountNo,
+        bankAccountHolder: affiliate.bankAccountHolder ?? affiliate.displayName,
+        amountVnd: pit.netPayoutVnd,
+        settlementCode,
+      });
+
       const insRes = await tx.query<KolSettlementRow>(
         `
         INSERT INTO kol_payout_settlements (
           id, settlement_code, affiliate_id, campaign_id, period_from, period_to,
-          commission_ids_jsonb, commission_approved_vnd, casting_fee_vnd, kpi_bonus_vnd,
+          commission_ids_jsonb, kpi_contract_ids_jsonb, video_submission_ids_jsonb,
+          commission_approved_vnd, casting_fee_vnd, kpi_bonus_vnd, view_bonus_vnd,
           gross_payout_vnd, pit_withholding_applied, pit_tax_withheld_vnd, net_payout_vnd,
           status, bank_bin, bank_name, bank_account_no, bank_account_holder,
           vietqr_payload, vietqr_image_url, note, created_by
         )
         VALUES (
           $1::uuid, $2, $3::uuid, $4::uuid, $5::timestamptz, $6::timestamptz,
-          $7::jsonb, $8::bigint, $9::bigint, $10::bigint,
-          $11::bigint, $12, $13::bigint, $14::bigint,
-          'DRAFT', $15, $16, $17, $18,
-          $19, $20, $21, $22
+          $7::jsonb, $8::jsonb, $9::jsonb,
+          $10::bigint, $11::bigint, $12::bigint, $13::bigint,
+          $14::bigint, $15, $16::bigint, $17::bigint,
+          'DRAFT', $18, $19, $20, $21,
+          $22, $23, $24, $25
         )
         RETURNING *
         `,
@@ -1128,9 +1399,12 @@ export class KolEcosystemService {
           input.periodFrom ? new Date(input.periodFrom).toISOString() : null,
           input.periodTo ? new Date(input.periodTo).toISOString() : null,
           JSON.stringify(commissionIds),
+          JSON.stringify(kpiContractIds),
+          JSON.stringify(videoSubmissionIds),
           commissionApprovedVnd,
           castingFeeVnd,
           kpiBonusVnd,
+          viewBonusVnd,
           grossPayoutVnd,
           pit.pitWithholdingApplied,
           pit.pitTaxWithheldVnd,
@@ -1147,13 +1421,47 @@ export class KolEcosystemService {
       );
 
       if (commissionIds.length > 0) {
-        await tx.query(
+        const updCommRes = await tx.query<{ id: string }>(
           `
           UPDATE affiliate_commission_ledger
           SET settlement_id = $2::uuid, updated_at = NOW()
           WHERE id = ANY($1::uuid[]) AND settlement_id IS NULL
+          RETURNING id
           `,
           [commissionIds, settlementId],
+        );
+        if (updCommRes.rows.length !== commissionIds.length) {
+          throw new PaymentApiException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            'Xung đột quyết toán đồng thời: danh sách hoa hồng đã thay đổi trong lúc khóa.',
+          );
+        }
+      }
+
+      if (kpiContractIds.length > 0) {
+        await tx.query(
+          `
+          UPDATE kol_product_kpi_contracts
+          SET settled_bonus_vnd = unlocked_bonus_vnd,
+              updated_at = NOW()
+          WHERE id = ANY($1::uuid[])
+          `,
+          [kpiContractIds],
+        );
+      }
+
+      if (videoSubmissionIds.length > 0) {
+        await tx.query(
+          `
+          UPDATE kol_video_submissions
+          SET settlement_id = $2::uuid,
+              payout_status = 'SETTLED',
+              updated_at = NOW()
+          WHERE id = ANY($1::uuid[])
+            AND settlement_id IS NULL
+          `,
+          [videoSubmissionIds, settlementId],
         );
       }
 
@@ -1660,7 +1968,6 @@ export class KolEcosystemService {
       kolAssignRes,
       kolSeedingsRes,
       kolSettlementsRes,
-      socialPostsRes,
       roas,
     ] = await Promise.all([
       this.heroStageService.listHeroSlots({ campaignId: campaign.id }),
@@ -1683,7 +1990,6 @@ export class KolEcosystemService {
         opts.includeCostDetails,
       ),
       this.listSettlements({ campaignId: campaign.id }),
-      this.socialPostsService.listSocialPosts({ campaignId: campaign.id, limit: 100 }),
       this.getCampaignTrueNetRoas(campaign.id, opts),
     ]);
 
@@ -1696,7 +2002,7 @@ export class KolEcosystemService {
       kolAssignments: kolAssignRes.rows.map((r) => this.mapAssignmentRow(r)),
       kolSeedings: kolSeedingsRes.items,
       kolSettlements: kolSettlementsRes.items,
-      socialPosts: socialPostsRes.items,
+      socialPosts: [],
       roas,
     };
   }

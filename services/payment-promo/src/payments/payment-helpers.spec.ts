@@ -127,14 +127,14 @@ function createPaymentConfig(overrides?: {
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank (Ngân hàng TMCP Quân đội)',
       accountNo: sepayAccountNo,
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact',
       webhookApiKey: sepayWebhookApiKey,
@@ -182,7 +182,7 @@ describe('VietQR EMVCo NAPAS 247, CRC16-CCITT & ISO/IEC 18004 QR Artifacts', () 
     const payload = buildVietQrPayload('TX-2026QR01', 1_850_000, {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     });
 
     expect(payload.startsWith('000201010212')).toBe(true);
@@ -193,10 +193,10 @@ describe('VietQR EMVCo NAPAS 247, CRC16-CCITT & ISO/IEC 18004 QR Artifacts', () 
     expect(payload).toContain('5303704'); // VND ISO 4217 currency code
     expect(payload).toContain('54071850000'); // Exact integer amount
     expect(payload).toContain('5802VN');
-    expect(payload).toContain('5915TRYVIBE ATELIER');
+    expect(payload).toContain('5921TRYVIBE FASHION STORE');
     expect(verifyVietQrEmvCoCrc16(payload)).toBe(true);
 
-    // Default fallback (without env or explicit opts) must ALSO encode MB Bank 970422 / 0000000000 / TRYVIBE ATELIER
+    // Default fallback (without env or explicit opts) must ALSO encode MB Bank 970422 / 0000000000 / TRYVIBE FASHION STORE
     const savedBins = {
       SEPAY_BANK_BIN: process.env.SEPAY_BANK_BIN,
       VIETQR_BANK_BIN: process.env.VIETQR_BANK_BIN,
@@ -215,7 +215,7 @@ describe('VietQR EMVCo NAPAS 247, CRC16-CCITT & ISO/IEC 18004 QR Artifacts', () 
       const defaultPayload = buildVietQrPayload('TX-2026DEF', 990_000);
       expect(defaultPayload).toContain('970422');
       expect(defaultPayload).toContain('0000000000');
-      expect(defaultPayload).toContain('5915TRYVIBE ATELIER');
+      expect(defaultPayload).toContain('5921TRYVIBE FASHION STORE');
       expect(defaultPayload).not.toContain('088820269999');
       expect(verifyVietQrEmvCoCrc16(defaultPayload)).toBe(true);
     } finally {
@@ -442,7 +442,7 @@ describe('VNPay v2.1.0, MoMo v2 & PayOS Signature Adapters', () => {
             paymentLinkId: 'pl_live_001',
             bin: '970422',
             accountNumber: '0000000000',
-            accountName: 'TRYVIBE ATELIER',
+            accountName: 'TRYVIBE FASHION STORE',
           },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -587,13 +587,12 @@ class InMemoryPaymentPromoDb {
     const now = new Date().toISOString();
 
     // payment_transactions
-    if (norm.startsWith("SELECT * FROM payment_transactions WHERE idempotency_key = $1 AND tx_type = 'REFUND'")) {
-      const onlySucceeded = norm.includes("status = 'SUCCEEDED'");
+    if (norm.startsWith("SELECT * FROM payment_transactions WHERE tx_type = 'REFUND' AND status <> 'FAILED' AND (idempotency_key = $1")) {
       const rows = this.txs.filter(
         (t) =>
           t.idempotency_key === params[0] &&
           t.tx_type === 'REFUND' &&
-          (!onlySucceeded || t.status === PaymentTransactionStatus.SUCCEEDED),
+          t.status !== PaymentTransactionStatus.FAILED,
       );
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
@@ -1285,17 +1284,17 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     expect(intent.bankBin).toBe('970422');
     expect(intent.bankName).toContain('MB Bank');
     expect(intent.accountNo).toBe('0000000000');
-    expect(intent.accountName).toBe('TRYVIBE ATELIER');
+    expect(intent.accountName).toBe('TRYVIBE FASHION STORE');
     expect(intent.bankInfo).toMatchObject({
       bankBin: '970422',
       bankCode: 'MB',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     });
     expect(intent.bankInfo?.bankName).toContain('MB Bank');
     expect(intent.qrPayload).toContain('970422');
     expect(intent.qrPayload).toContain('0000000000');
-    expect(intent.qrPayload).toContain('5915TRYVIBE ATELIER');
+    expect(intent.qrPayload).toContain('5921TRYVIBE FASHION STORE');
     expect(verifyVietQrEmvCoCrc16(intent.qrPayload!)).toBe(true);
 
     // 1b. Accepting 'SEPAY' provider alias normalizes cleanly to canonical VIETQR + SePay MB Bank
@@ -1308,7 +1307,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     expect(aliasIntent.bankCode).toBe('MB');
     expect(aliasIntent.bankBin).toBe('970422');
     expect(aliasIntent.accountNo).toBe('0000000000');
-    expect(aliasIntent.accountName).toBe('TRYVIBE ATELIER');
+    expect(aliasIntent.accountName).toBe('TRYVIBE FASHION STORE');
     expect(aliasIntent.sepayQrImageUrl).toBe(
       'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=450000&des=TRYVIBE+TXSEPAYALIAS&template=compact',
     );
@@ -1323,7 +1322,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     expect(cfgStatus.bankName).toContain('MB Bank');
     expect(cfgStatus.accountNo).toBe('0000000000');
     expect(cfgStatus.accountNoMasked).toBe('0000****0000');
-    expect(cfgStatus.accountName).toBe('TRYVIBE ATELIER');
+    expect(cfgStatus.accountName).toBe('TRYVIBE FASHION STORE');
     expect(cfgStatus.webhookConfigured).toBe(true);
     expect(cfgStatus.webhookApiKeyConfigured).toBe(true);
     expect(cfgStatus.apiTokenConfigured).toBe(false);
@@ -1435,7 +1434,7 @@ describe('PaymentsService — Intents, Webhooks/IPNs & netRefundableVnd REFUND_E
     expect(paidStatus.bankBin).toBe('970422');
     expect(paidStatus.bankName).toContain('MB Bank');
     expect(paidStatus.accountNo).toBe('0000000000');
-    expect(paidStatus.accountName).toBe('TRYVIBE ATELIER');
+    expect(paidStatus.accountName).toBe('TRYVIBE FASHION STORE');
     expect(paidStatus.transferContent).toBe('TRYVIBE TXSEPAY01');
     expect(paidStatus.sepayQrImageUrl).toBe(
       'https://qr.sepay.vn/img?acc=0000000000&bank=MB&amount=1250000&des=TRYVIBE+TXSEPAY01&template=compact',
@@ -1769,7 +1768,7 @@ describe('PromotionsService — PERCENTAGE, FIXED_AMOUNT, FREESHIP, minOrderVnd 
     expect(pctRes.voucherDiscountVnd).toBe(300_000);
     expect(pctRes.allocatedItems.reduce((s, i) => s + i.allocatedDiscountVnd, 0)).toBe(400_000);
 
-    // 3. FIXED_AMOUNT discount
+    // 3. FIXED_AMOUNT discount (900K >= 50K YaMe Freeship threshold -> 0đ shipping)
     const fixedRes = await service.evaluatePromotion({
       voucherCode: 'FLAT150K',
       items: [{ skuId: 'sku-1', unitPriceVnd: 900_000, qty: 1 }],
@@ -1777,13 +1776,14 @@ describe('PromotionsService — PERCENTAGE, FIXED_AMOUNT, FREESHIP, minOrderVnd 
     });
     expect(fixedRes.valid).toBe(true);
     expect(fixedRes.voucherDiscountVnd).toBe(150_000);
-    expect(fixedRes.shippingFeeVnd).toBe(35_000);
+    expect(fixedRes.shippingFeeVnd).toBe(0);
 
-    // 4. FREESHIP discount zeroes shipping fee
+    // 4. FREESHIP discount zeroes express 2H shipping fee
     const freeshipRes = await service.evaluatePromotion({
       voucherCode: 'FREESHIPVN',
       items: [{ skuId: 'sku-1', unitPriceVnd: 600_000, qty: 1 }],
       shippingMethod: 'AHAMOVE_2H',
+      shippingFeeVnd: 55_000,
     });
     expect(freeshipRes.valid).toBe(true);
     expect(freeshipRes.shippingDiscountVnd).toBe(55_000);

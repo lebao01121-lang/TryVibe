@@ -10,10 +10,12 @@ import {
   EVENT_NAMES,
   RABBITMQ_DLQ_QUEUES,
   RABBITMQ_EXCHANGES,
+  V10_OUTBOX_EVENT_NAMES,
 } from '@atelier/contracts';
 import {
   AmqpEventBusClient,
   OutboxRelayRunner,
+  type LocalHttpOutboxRelayOptions,
   type OutboxFlushResult,
   type OutboxPublishFn,
 } from '@atelier/db-client';
@@ -29,11 +31,16 @@ import {
   NotificationService,
   type NotificationDispatchResult,
 } from '../notifications/notification.service';
+import {
+  OmnichannelOrderCardDispatcher,
+  type OmnichannelOrderCardDispatchInput,
+} from '../notifications/omnichannel-order-card.dispatcher';
 
 const NOTIFY_CONSUMER_GROUP = 'notify-review';
 const NOTIFY_CONSUMER_QUEUE = 'notify-review.events';
 const NOTIFY_SUBSCRIBED_ROUTING_KEYS = [
   EVENT_NAMES.ORDER_CREATED,
+  V10_OUTBOX_EVENT_NAMES.ORDER_RESERVED_IN_STORE,
   EVENT_NAMES.PAYMENT_SUCCEEDED,
   EVENT_NAMES.ORDER_CANCELLED_PAID,
   EVENT_NAMES.RMA_REFUND_APPROVED,
@@ -128,6 +135,7 @@ export class NotifyMessagingLifecycleService
     private readonly db: NotifyDbService,
     private readonly notificationService: NotificationService,
     @Optional() private readonly remarketing?: RemarketingAutomationService,
+    @Optional() private readonly orderCardDispatcher?: OmnichannelOrderCardDispatcher,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -153,6 +161,7 @@ export class NotifyMessagingLifecycleService
       exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
       pollIntervalMs: 1_500,
       batchSize: 25,
+      localHttpRelay: this.buildLocalHttpRelayOptions(),
       onError: (err, ctx) => {
         this.logger.warn(
           { context: ctx, err: err instanceof Error ? err.message : String(err) },
@@ -180,7 +189,7 @@ export class NotifyMessagingLifecycleService
       },
     });
 
-    if (this.amqpClient.isConfigured()) {
+    if (this.amqpClient.isConfigured() || this.outboxRelay.hasLocalHttpRelay()) {
       this.outboxRelay.start();
     }
 
@@ -190,9 +199,29 @@ export class NotifyMessagingLifecycleService
         queue: NOTIFY_CONSUMER_QUEUE,
         subscribed,
         relayRunning: this.outboxRelay.isRunning(),
+        localHttpRelayEnabled: this.outboxRelay.hasLocalHttpRelay(),
       },
       'notify-review in-process Outbox Relay & RabbitMQ consumers initialized',
     );
+  }
+
+  public buildLocalHttpRelayOptions(
+    overrides?: Partial<LocalHttpOutboxRelayOptions>,
+  ): LocalHttpOutboxRelayOptions {
+    const catalogBase = (
+      this.config.infra.catalogServiceUrl?.trim() || 'http://127.0.0.1:4002'
+    ).replace(/\/+$/, '');
+    const catalogOutboxUrl = `${catalogBase}/internal/events/outbox`;
+
+    return {
+      enabled: true,
+      routes: {
+        [EVENT_NAMES.REVIEW_FIT_STATS_AGGREGATED]: catalogOutboxUrl,
+        'review.*': catalogOutboxUrl,
+      },
+      internalServiceSecret: this.config.internalServiceSecret,
+      ...overrides,
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
@@ -220,14 +249,19 @@ export class NotifyMessagingLifecycleService
     }
   }
 
-  async flushOutboxOnce(publishFn?: OutboxPublishFn): Promise<OutboxFlushResult> {
-    const runner = publishFn
-      ? new OutboxRelayRunner({
-          db: this.db,
-          publishFn,
-          exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
-        })
-      : this.outboxRelay;
+  async flushOutboxOnce(
+    publishFn?: OutboxPublishFn,
+    localHttpRelayOverrides?: Partial<LocalHttpOutboxRelayOptions>,
+  ): Promise<OutboxFlushResult> {
+    const runner =
+      publishFn || localHttpRelayOverrides
+        ? new OutboxRelayRunner({
+            db: this.db,
+            ...(publishFn ? { publishFn } : {}),
+            exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
+            localHttpRelay: this.buildLocalHttpRelayOptions(localHttpRelayOverrides),
+          })
+        : this.outboxRelay;
     if (!runner) {
       return { claimed: 0, published: 0, retried: 0, deadLettered: 0 };
     }
@@ -250,6 +284,7 @@ export class NotifyMessagingLifecycleService
     const normalizedKey = routingKey.trim().toLowerCase();
     const isSupported =
       normalizedKey === EVENT_NAMES.ORDER_CREATED ||
+      normalizedKey === V10_OUTBOX_EVENT_NAMES.ORDER_RESERVED_IN_STORE ||
       normalizedKey === EVENT_NAMES.PAYMENT_SUCCEEDED ||
       normalizedKey === 'order.confirmed' ||
       normalizedKey === EVENT_NAMES.ORDER_CANCELLED_PAID ||
@@ -353,6 +388,24 @@ export class NotifyMessagingLifecycleService
       'customer_name',
     );
 
+    if (normalizedKey === V10_OUTBOX_EVENT_NAMES.ORDER_RESERVED_IN_STORE) {
+      if (this.orderCardDispatcher) {
+        await this.orderCardDispatcher.dispatchOrderCard(
+          payload as unknown as OmnichannelOrderCardDispatchInput,
+          {
+            idempotencyKey: eventId,
+            correlationId,
+          },
+        );
+      }
+      return {
+        processed: true,
+        duplicate: false,
+        routingKey,
+        eventId,
+      };
+    }
+
     if (normalizedKey === EVENT_NAMES.RECEIPT_ISSUED) {
       const receiptNumber =
         readString(payload, 'receiptNumber', 'receipt_number') ?? `BL-${orderCode}`;
@@ -362,11 +415,18 @@ export class NotifyMessagingLifecycleService
           receiptId: readString(payload, 'receiptId', 'receipt_id'),
           receiptNumber,
           receiptType: readString(payload, 'receiptType', 'receipt_type'),
+          parentReceiptNumber: readString(payload, 'parentReceiptNumber', 'parent_receipt_number'),
+          verificationShortCode: readString(
+            payload,
+            'verificationShortCode',
+            'verification_short_code',
+          ),
           orderCode,
           customerEmail,
           customerPhone,
           customerName,
           amountVnd: readNumber(payload, 'amountVnd', 'amount_vnd', 'grandTotalVnd'),
+          amountInWordsVi: readString(payload, 'amountInWordsVi', 'amount_in_words_vi'),
           paymentMethod: readString(payload, 'paymentMethod', 'payment_method', 'provider'),
           paidAt: readString(payload, 'paidAt', 'paid_at', 'issuedAt', 'issued_at'),
           publicVerifyToken: readString(payload, 'publicVerifyToken', 'public_verify_token'),

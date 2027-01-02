@@ -50,7 +50,7 @@ async function bootstrap(): Promise<void> {
   app.useGlobalFilters(new ApiExceptionFilter());
   app.enableShutdownHooks();
 
-  await app.listen(config.port);
+  await app.listen(config.port, process.env.BIND_HOST || '127.0.0.1');
 
   logger.info(
     {

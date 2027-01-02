@@ -7,7 +7,6 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import { z } from 'zod';
 import {
   AdminPaymentTransactionsQuerySchema,
   AdminPaymentWebhooksQuerySchema,
@@ -21,24 +20,19 @@ import {
   PnlWaterfallQuerySchema,
   ReceiptType,
   RmaRefundApprovedPayloadSchema,
-  SePayWebhookPayloadSchema,
-  type PagePagination,
-  type PaymentBankInfoDTO,
-  type PaymentIntentResponseDTO,
   type PaymentRefundRecordDTO,
   type PaymentTransactionAdminDTO,
   type PaymentWebhookLogDTO,
   type PnlWaterfallDailyPointDto,
+  toIso,
   type PnlWaterfallResponse,
-  type RefundResponseDTO,
-  type SePayConfigStatusDTO,
-  type SePayOrderStatusDTO,
   type SePaySyncResultDTO,
-  type SePayWebhookPayloadDTO,
 } from '@atelier/contracts';
 import {
   consumeEventIdempotently,
   insertOutboxEvent,
+  tryClaimProcessedEvent,
+  type AtelierDbExecutor,
 } from '@atelier/db-client';
 import {
   createChildTraceparent,
@@ -67,467 +61,89 @@ import { MomoAdapter } from './adapters/momo.adapter';
 import { PayOsAdapter } from './adapters/payos.adapter';
 import {
   SePayAdapter,
-  buildSePayQrImageUrl,
   buildSePayTransferContent,
-  extractOrderCodeCandidatesFromSePay,
-  maskAccountNumber,
   normalizeCompactOrderCode,
   resolveSePayBankMeta,
   type SePayHeaderBag,
 } from './adapters/sepay.adapter';
 import { VnpayAdapter } from './adapters/vnpay.adapter';
 import {
-  buildRawVietQrSvgDataUrl,
-  buildVietQrSvgDataUrl,
-  computeHmacSha256Hex,
   normalizeWebhookProviderParam,
   verifyHmacSha256Signature,
   VIETQR_STANDARD,
 } from './payment-helpers';
+import {
+  computeGatewayFeeVnd,
+  executeCheckSePayOrderStatus,
+  executeDevSimulateWebhook,
+  executeGetSePayConfigStatus,
+  executePaymentReturnVerification,
+  executeSePayWebhook,
+  executeSimulateSePayWebhook,
+  executeSyncPendingSePayTransactions,
+  ExtendedCreateIntentSchema,
+  FlexibleRefundRequestSchema,
+  FlexibleWebhookBodySchema,
+  mapTransactionToIntentDto,
+  mapTransactionView,
+  maskSignature,
+  parseJsonRecord,
+  UUID_REGEX,
+  type AdminPaymentTransactionsListResult,
+  type AdminPaymentWebhooksListResult,
+  type DevSimulateWebhookResult,
+  type PaymentOpsMetrics,
+  type PaymentPnlSourceResult,
+  type PaymentReturnVerificationDTO,
+  type PaymentTransactionRow,
+  type PaymentTransactionView,
+  type ProcessedWebhookRow,
+  type RichPaymentIntentResponseDTO,
+  type RichRefundResponseDTO,
+  type RichSePayConfigStatusDTO,
+  type RichSePayOrderStatusDTO,
+  type SePayAndReturnHelperContext,
+  type SePayWebhookResponseDTO,
+  type SimulateSePayWebhookResult,
+  type VnpayIpnResponseDTO,
+  type WebhookProcessResult,
+} from './payment-sepay-poller.helper';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export {
+  computeGatewayFeeVnd,
+  type AdminPaymentTransactionsListResult,
+  type AdminPaymentWebhooksListResult,
+  type DevSimulateWebhookResult,
+  type PaymentOpsMetrics,
+  type PaymentPnlSourceResult,
+  type PaymentReturnVerificationDTO,
+  type PaymentTransactionView,
+  type RichPaymentIntentResponseDTO,
+  type RichRefundResponseDTO,
+  type RichSePayConfigStatusDTO,
+  type RichSePayOrderStatusDTO,
+  type SePayWebhookResponseDTO,
+  type SimulateSePayWebhookResult,
+  type VnpayIpnResponseDTO,
+  type WebhookProcessResult,
+} from './payment-sepay-poller.helper';
 
-const NormalizedPaymentProviderSchema = z.preprocess(
-  (value) => {
-    if (typeof value === 'string' && value.trim().toUpperCase() === 'SEPAY') {
-      return PaymentProvider.VIETQR;
-    }
-    return value;
-  },
-  z.enum([
-    PaymentProvider.VIETQR,
-    PaymentProvider.VNPAY,
-    PaymentProvider.MOMO,
-    PaymentProvider.COD,
-    PaymentProvider.CASH,
-    PaymentProvider.POS_CARD,
-  ]),
-);
-
-const ExtendedCreateIntentSchema = z.object({
-  orderId: z.string().min(1),
-  orderCode: z.string().min(1),
-  provider: NormalizedPaymentProviderSchema,
-  amountVnd: z.number().int().nonnegative(),
-  expiresAt: z.string().optional(),
-  returnUrl: z.string().url().optional(),
-  userId: z.string().max(128).nullable().optional(),
-  customerId: z.string().max(128).nullable().optional(),
-  customerEmail: z.string().email().nullable().optional(),
-  idempotencyKey: z.string().min(1).max(128).optional(),
-  clientIp: z.string().max(64).optional(),
-});
-
-const FlexibleWebhookBodySchema = z.object({
-  eventId: z.string().min(1).optional(),
-  providerEventId: z.string().min(1).optional(),
-  provider: z.string().optional(),
-  orderId: z.string().min(1).optional(),
-  orderCode: z.string().min(1).optional(),
-  providerTransactionId: z.string().min(1).optional(),
-  providerTxId: z.string().min(1).optional(),
-  amountVnd: z.number().int().nonnegative(),
-  status: z.enum(['SUCCEEDED', 'FAILED']).default('SUCCEEDED'),
-  paidAt: z.string().optional(),
-});
-
-const FlexibleDevSimulateSchema = z.object({
-  orderId: z.string().min(1).optional(),
-  orderCode: z.string().min(1).optional(),
-  provider: z.string().optional(),
-  eventId: z.string().min(1).optional(),
-  providerEventId: z.string().min(1).optional(),
-  amountVnd: z.number().int().nonnegative().optional(),
-  simulateLate: z.boolean().optional(),
-});
-
-const SimulateSePayWebhookSchema = z.object({
-  orderId: z.string().min(1).optional(),
-  orderCode: z.string().min(1).optional(),
-  amountVnd: z.coerce.number().int().positive().optional(),
-  gateway: z.string().trim().min(1).optional(),
-  transferType: z.enum(['in', 'out']).optional(),
-  content: z.string().trim().min(1).optional(),
-  referenceCode: z.string().trim().min(1).optional(),
-  id: z.union([z.number().int(), z.string().min(1)]).optional(),
-});
-
-const FlexibleRefundRequestSchema = z
-  .object({
-    transactionId: z.string().trim().min(1).optional(),
-    orderId: z.string().trim().min(1).optional(),
-    orderCode: z.string().trim().min(1).optional(),
-    amountVnd: z.coerce.number().int().positive(),
-    reason: z.string().trim().min(1).max(500),
-    rmaId: z.string().min(1).nullable().optional(),
-    idempotencyKey: z.string().min(1).optional(),
-  })
-  .refine((v) => Boolean(v.transactionId || v.orderId || v.orderCode), {
-    message: 'Cần cung cấp transactionId, orderId hoặc orderCode để hoàn tiền.',
-  });
-
-export interface RichPaymentIntentResponseDTO extends PaymentIntentResponseDTO {
-  qrPayload: string | null;
-  qrImageUrl: string | null;
-  qrDataUrl: string | null;
-  qrSvgDataUrl: string | null;
-  rawQrSvgDataUrl: string | null;
-  rawQrPngDataUrl: string | null;
-  qrStandard: typeof VIETQR_STANDARD | null;
-  sepayQrImageUrl: string | null;
-  transferContent: string | null;
-  vietqrProvider?: 'SEPAY' | 'PAYOS' | 'LOCAL';
-  providerMode: PaymentProviderMode;
-  bankCode?: string | null;
-  bankName?: string | null;
-  bankBin?: string | null;
-  accountNo?: string | null;
-  accountName?: string | null;
-  bankInfo?: PaymentBankInfoDTO | null;
-}
-
-export interface RichSePayOrderStatusDTO extends SePayOrderStatusDTO {
-  bankCode: string;
-  bankName: string;
-  bankBin: string;
-  accountNo: string;
-  accountName: string;
-  bankInfo: PaymentBankInfoDTO;
-  transferContent: string;
-  sepayQrImageUrl: string | null;
-  qrDataUrl: string | null;
-}
-
-export interface RichSePayConfigStatusDTO extends SePayConfigStatusDTO {
-  accountNo: string;
-  webhookConfigured: boolean;
-  sampleQrImageUrl: string;
-}
-
-export type SePayWebhookResponseDTO =
-  | (WebhookProcessResult & {
-      success: true;
-      matched: true;
-      overpaidVnd?: number;
-    })
-  | {
-      success: true;
-      ok: true;
-      ignored?: boolean;
-      matched?: boolean;
-      processed: false;
-      reason?: string;
-      status?: string;
-      orderCode?: string;
-      expectedAmountVnd?: number;
-      receivedAmountVnd?: number;
-    };
-
-export type SimulateSePayWebhookResult = SePayWebhookResponseDTO & {
-  simulated: true;
-  sepayPayload: SePayWebhookPayloadDTO;
-};
-
-export interface PaymentReturnVerificationDTO {
-  verified: boolean;
-  paid: boolean;
-  status: string;
-  orderCode: string | null;
-  provider: 'VIETQR' | 'VNPAY' | 'MOMO' | null;
-  amountVnd: number | null;
-  message: string;
-  responseCode: string | null;
-  transactionId: string | null;
-  orderStatus: string | null;
-}
-
-export interface VnpayIpnResponseDTO {
-  RspCode: string;
-  Message: string;
-}
-
-interface ProcessedWebhookRow {
-  provider: PaymentProvider;
-  provider_event_id: string;
-  order_code: string | null;
-  signature_valid: boolean | null;
-  signature_header: string | null;
-  status: string | null;
-  payload_summary: string | null;
-  raw_payload_jsonb: Record<string, unknown> | string | null;
-  received_at: Date | string;
-  tx_status?: string | null;
-  tx_raw_payload_jsonb?: Record<string, unknown> | string | null;
-}
-
-export interface AdminPaymentTransactionsListResult {
-  items: PaymentTransactionAdminDTO[];
-  pagination: PagePagination;
-  summary: {
-    totalCount: number;
-    totalChargedVnd: number;
-    totalRefundedVnd: number;
-    totalNetVnd: number;
-  };
-}
-
-export interface AdminPaymentWebhooksListResult {
-  items: PaymentWebhookLogDTO[];
-  pagination: PagePagination;
-}
-
-export interface RichRefundResponseDTO extends RefundResponseDTO {
-  refundTxId: string;
-  refundedAmountVnd: number;
-  netRefundableVnd: number;
-  providerMode?: PaymentProviderMode;
-  providerRefundId?: string | null;
-  before: {
-    status: PaymentTransactionStatus;
-    refundedAmountVnd: number;
-    netRefundableVnd: number;
-  };
-  after: {
-    status: PaymentTransactionStatus;
-    refundedAmountVnd: number;
-    netRefundableVnd: number;
-  };
-}
-
-interface PaymentTransactionRow {
-  id: string;
-  order_id: string;
-  order_code: string;
-  provider: PaymentProvider;
-  tx_type: 'CHARGE' | 'REFUND';
-  amount_vnd: string | number | bigint;
-  gateway_fee_vnd?: string | number | bigint | null;
-  net_settled_vnd?: string | number | bigint | null;
-  status: PaymentTransactionStatus;
-  provider_tx_id: string | null;
-  idempotency_key: string;
-  qr_payload: string | null;
-  payment_url: string | null;
-  signature_verified: boolean;
-  raw_payload_jsonb: Record<string, unknown> | string | null;
-  expires_at: Date | string | null;
-  created_at: Date | string;
-  paid_at: Date | string | null;
-}
-
-export interface PaymentTransactionView {
-  id: string;
-  orderId: string;
-  orderCode: string;
-  provider: PaymentProvider;
-  txType: 'CHARGE' | 'REFUND';
-  amountVnd: number;
-  gatewayFeeVnd: number;
-  netSettledVnd: number;
-  status: PaymentTransactionStatus;
-  providerTxId: string | null;
-  idempotencyKey: string;
-  qrPayload: string | null;
-  paymentUrl: string | null;
-  signatureVerified: boolean;
-  expiresAt: string | null;
-  createdAt: string;
-  paidAt: string | null;
-}
-
-export interface PaymentPnlSourceResult {
-  dateFrom?: string;
-  dateTo?: string;
-  totalChargedVnd: number;
-  totalRefundedVnd: number;
-  gatewayFeeVnd: number;
-  affiliateCommissionVnd: number;
-  netSettledVnd: number;
-  succeededChargeCount: number;
-  refundCount: number;
-  byProvider: Array<{
-    provider: string;
-    chargeCount: number;
-    chargedVnd: number;
-    refundedVnd: number;
-    gatewayFeeVnd: number;
-    netSettledVnd: number;
-  }>;
-  dailySeries: Array<{
-    date: string;
-    chargedVnd: number;
-    refundedVnd: number;
-    gatewayFeeVnd: number;
-    affiliateCommissionVnd: number;
-    netSettledVnd: number;
-  }>;
-  generatedAt: string;
-}
-
-/**
- * Deterministic gateway MDR / COD collection fee schedule (VND).
- * - VIETQR (NAPAS bank transfer via SePay/PayOS): 0 VND
- * - VNPAY: 1.1% + 1,650 VND
- * - MOMO: 1.5%
- * - COD: 1.0% collection fee
- */
-export function computeGatewayFeeVnd(
-  provider: PaymentProvider | string,
-  amountVnd: number,
-): number {
-  const safeAmount = Math.max(0, Math.round(Number(amountVnd) || 0));
-  if (safeAmount <= 0) {
-    return 0;
-  }
-  switch (String(provider).trim().toUpperCase()) {
-    case PaymentProvider.VIETQR:
-    case PaymentProvider.CASH:
-      return 0;
-    case PaymentProvider.POS_CARD:
-      return Math.round(safeAmount * 0.012);
-    case PaymentProvider.VNPAY:
-      return Math.round(safeAmount * 0.011) + 1_650;
-    case PaymentProvider.MOMO:
-      return Math.round(safeAmount * 0.015);
-    case PaymentProvider.COD:
-      return Math.round(safeAmount * 0.01);
-    default:
-      return 0;
-  }
-}
-
-export interface WebhookProcessResult {
-  ok: true;
-  deduplicated: boolean;
-  processed: boolean;
-  provider: 'VIETQR' | 'VNPAY' | 'MOMO';
-  providerEventId: string;
-  transactionId: string;
-  orderId: string;
-  orderCode: string;
-  amountVnd: number;
-  status: string;
-  orderStatus?: string | null;
-}
-
-export interface DevSimulateWebhookResult extends WebhookProcessResult {
-  simulated: true;
-  signatureHeader: string;
-}
-
-export interface PaymentOpsMetrics {
-  totalChargeTransactions: number;
-  succeededCharges: number;
-  refundedTransactions: number;
-  totalPaidVnd: number;
-  totalRefundedVnd: number;
-  processedWebhooksCount: number;
-  activePromotionsCount: number;
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (typeof value === 'string' && value.length > 0) {
-    return value;
-  }
-  return new Date().toISOString();
-}
-
-function parseJsonRecord(
-  raw: Record<string, unknown> | string | null | undefined,
-): Record<string, unknown> | null {
-  if (!raw) {
-    return null;
-  }
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return raw;
-}
-
-function maskSignature(signature: string | null | undefined): string | null {
-  if (!signature || signature.trim().length === 0) {
-    return null;
-  }
-  const s = signature.trim();
-  if (s.length <= 18) {
-    return `${s.slice(0, 6)}...`;
-  }
-  return `${s.slice(0, 12)}...${s.slice(-6)}`;
-}
-
-function describeVnpayResponseCode(code: string): string {
-  switch (code) {
-    case '00':
-      return 'Giao dịch VNPay đã được xác thực thành công.';
-    case '24':
-      return 'Bạn đã hủy giao dịch thanh toán trên cổng VNPay.';
-    case '11':
-      return 'Phiên thanh toán VNPay đã hết hạn chờ thanh toán.';
-    case '51':
-      return 'Tài khoản không đủ số dư để thực hiện giao dịch VNPay.';
-    case '65':
-      return 'Tài khoản đã vượt quá hạn mức giao dịch trong ngày.';
-    case '75':
-      return 'Ngân hàng thanh toán đang bảo trì.';
-    case '97':
-      return 'Chữ ký xác thực VNPay (HMAC-SHA512) không hợp lệ.';
-    default:
-      return `Giao dịch VNPay chưa thành công (mã phản hồi ${code || 'UNKNOWN'}).`;
-  }
-}
-
-function describeMomoResultCode(code: string, fallbackMsg?: string): string {
-  if (code === '0') {
-    return 'Giao dịch ví MoMo đã được xác thực thành công.';
-  }
-  if (code === '1006') {
-    return 'Bạn đã từ chối hoặc hủy xác nhận thanh toán trên ví MoMo.';
-  }
-  if (code === '1005') {
-    return 'Phiên thanh toán MoMo đã hết hạn.';
-  }
-  if (code === '1001') {
-    return 'Tài khoản ví MoMo không đủ số dư để thanh toán.';
-  }
-  if (fallbackMsg && fallbackMsg.trim()) {
-    return fallbackMsg.trim();
-  }
-  return `Giao dịch MoMo chưa thành công (mã kết quả ${code || 'UNKNOWN'}).`;
-}
-
-function parseSePayTransactionDate(raw: string | null | undefined): string {
-  if (!raw || raw.trim().length === 0) {
-    return new Date().toISOString();
-  }
-  const trimmed = raw.trim();
-  const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(trimmed)
-    ? `${trimmed.replace(' ', 'T')}+07:00`
-    : trimmed;
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
-}
-
-function normalizeAccountForCompare(raw: string | null | undefined): string {
-  return (raw ?? '').trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-}
+/** A gateway call gives up after about 20 seconds, so a refund still open after this long has lost its sender. */
+const REFUND_IN_FLIGHT_MS = 5 * 60_000;
 
 @Injectable()
 export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger(SERVICE_NAME);
   private sepayPollTimer: ReturnType<typeof setInterval> | null = null;
-  private sepaySyncInFlight = false;
-  private lastSePayPollAt: string | null = null;
-  private lastSePayPollError: string | null = null;
+  private readonly sepayPollerState: {
+    inFlight: boolean;
+    lastPollAt: string | null;
+    lastPollError: string | null;
+  } = {
+    inFlight: false,
+    lastPollAt: null,
+    lastPollError: null,
+  };
 
   constructor(
     @Inject(PAYMENT_CONFIG_TOKEN) private readonly config: PaymentPromoConfig,
@@ -617,11 +233,28 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
-    if (
+    this.reconcileSePayAutoPoller();
+  }
+
+  reconcileSePayAutoPoller(): void {
+    const shouldPoll = Boolean(
       this.sepayAdapter.apiTokenConfigured &&
-      this.config.sepay.autoPollEnabled &&
-      this.config.nodeEnv !== 'test'
-    ) {
+        this.config.sepay.isLiveConfigured &&
+        this.config.sepay.autoPollEnabled &&
+        this.config.nodeEnv !== 'test' &&
+        !process.env.VITEST &&
+        process.env.NODE_ENV !== 'test',
+    );
+
+    if (!shouldPoll) {
+      if (this.sepayPollTimer) {
+        clearInterval(this.sepayPollTimer);
+        this.sepayPollTimer = null;
+      }
+      return;
+    }
+
+    if (!this.sepayPollTimer) {
       const intervalMs = this.config.sepay.pollIntervalMs;
       this.logger.info(
         { intervalMs, bankCode: this.config.sepay.bankCode },
@@ -642,7 +275,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runScheduledSePayPoll(): Promise<void> {
-    if (this.sepaySyncInFlight || !this.sepayAdapter.apiTokenConfigured) {
+    if (this.sepayPollerState.inFlight || !this.sepayAdapter.apiTokenConfigured) {
       return;
     }
     try {
@@ -659,13 +292,33 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       }
       await this.syncPendingSePayTransactions(`sepay-poll-${Date.now()}`);
     } catch (error: unknown) {
-      this.lastSePayPollError =
+      this.sepayPollerState.lastPollError =
         error instanceof Error ? error.message : String(error);
       this.logger.warn(
-        { err: this.lastSePayPollError },
+        { err: this.sepayPollerState.lastPollError },
         'SePay scheduled background poll failed',
       );
     }
+  }
+
+  private buildSePayHelperContext(): SePayAndReturnHelperContext {
+    return {
+      db: this.db,
+      config: this.config,
+      sepayAdapter: this.sepayAdapter,
+      payosAdapter: this.payosAdapter,
+      vnpayAdapter: this.vnpayAdapter,
+      momoAdapter: this.momoAdapter,
+      orderTaxClient: this.orderTaxClient,
+      resolveActiveVietQrProvider: () => this.resolveActiveVietQrProvider(),
+      findChargeTransaction: (lookup) => this.findChargeTransaction(lookup),
+      logInvalidSignatureWebhook: (params) => this.logInvalidSignatureWebhook(params),
+      settleVerifiedProviderCallback: (params) => this.settleVerifiedProviderCallback(params),
+      syncPendingSePayTransactions: (corr, trace) =>
+        this.syncPendingSePayTransactions(corr, trace),
+      processPaymentWebhook: (prov, rawText, sig, body, corr, trace) =>
+        this.processPaymentWebhook(prov, rawText, sig, body, corr, trace),
+    };
   }
 
   private resolveActiveVietQrProvider(): 'SEPAY' | 'PAYOS' {
@@ -682,187 +335,11 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     return 'SEPAY';
   }
 
-  private resolveTransactionBankInfo(
-    row: PaymentTransactionRow,
-    rawMeta: Record<string, unknown> | null,
-    forceDefault = false,
-  ): PaymentBankInfoDTO | null {
-    const bankInfoRaw =
-      rawMeta?.bankInfo && typeof rawMeta.bankInfo === 'object'
-        ? (rawMeta.bankInfo as Record<string, unknown>)
-        : null;
-    if (
-      bankInfoRaw &&
-      typeof bankInfoRaw.bankBin === 'string' &&
-      typeof bankInfoRaw.accountNo === 'string' &&
-      typeof bankInfoRaw.accountName === 'string'
-    ) {
-      const resolvedMeta = resolveSePayBankMeta(
-        typeof bankInfoRaw.bankCode === 'string' ? bankInfoRaw.bankCode : undefined,
-        bankInfoRaw.bankBin,
-      );
-      return {
-        bankBin: bankInfoRaw.bankBin,
-        bankCode:
-          typeof bankInfoRaw.bankCode === 'string'
-            ? bankInfoRaw.bankCode
-            : resolvedMeta.bankCode,
-        bankName:
-          typeof bankInfoRaw.bankName === 'string'
-            ? bankInfoRaw.bankName
-            : resolvedMeta.bankName,
-        accountNo: bankInfoRaw.accountNo,
-        accountName: bankInfoRaw.accountName,
-      };
-    }
-    if (forceDefault || row.provider === PaymentProvider.VIETQR) {
-      return {
-        bankBin: this.config.sepay.bankBin,
-        bankCode: this.config.sepay.bankCode,
-        bankName: this.config.sepay.bankName,
-        accountNo: this.config.sepay.accountNo,
-        accountName: this.config.sepay.accountName,
-      };
-    }
-    return null;
+  private mapTransactionToIntentDto(row: PaymentTransactionRow): RichPaymentIntentResponseDTO {
+    return mapTransactionToIntentDto(this.config, row);
   }
 
-  private mapTransactionToIntentDto(
-    row: PaymentTransactionRow,
-  ): RichPaymentIntentResponseDTO {
-    const qrPayload = row.qr_payload ?? null;
-    const rawMeta = parseJsonRecord(row.raw_payload_jsonb);
-
-    let qrSvgDataUrl =
-      typeof rawMeta?.qrSvgDataUrl === 'string'
-        ? rawMeta.qrSvgDataUrl
-        : typeof rawMeta?.vietQrImageUrl === 'string'
-          ? rawMeta.vietQrImageUrl
-          : null;
-    let rawQrSvgDataUrl =
-      typeof rawMeta?.rawQrSvgDataUrl === 'string' ? rawMeta.rawQrSvgDataUrl : null;
-    const rawQrPngDataUrl =
-      typeof rawMeta?.rawQrPngDataUrl === 'string' ? rawMeta.rawQrPngDataUrl : null;
-    const transferContent =
-      typeof rawMeta?.transferContent === 'string'
-        ? rawMeta.transferContent
-        : row.provider === PaymentProvider.VIETQR
-          ? buildSePayTransferContent(row.order_code, this.config.sepay.orderPrefix)
-          : null;
-
-    if (row.provider === PaymentProvider.VIETQR && qrPayload) {
-      if (!qrSvgDataUrl) {
-        qrSvgDataUrl = buildVietQrSvgDataUrl(
-          row.order_code,
-          Number(row.amount_vnd),
-          qrPayload,
-        );
-      }
-      if (!rawQrSvgDataUrl) {
-        rawQrSvgDataUrl = buildRawVietQrSvgDataUrl(qrPayload);
-      }
-    }
-
-    const providerMode: PaymentProviderMode =
-      rawMeta?.providerMode === 'LIVE' ? 'LIVE' : 'SANDBOX_LOCAL';
-    const storedSepayQrImageUrl =
-      typeof rawMeta?.sepayQrImageUrl === 'string' ? rawMeta.sepayQrImageUrl : null;
-    const vietqrProvider: 'SEPAY' | 'PAYOS' | 'LOCAL' | undefined =
-      rawMeta?.vietqrProvider === 'SEPAY' ||
-      rawMeta?.vietqrProvider === 'PAYOS' ||
-      rawMeta?.vietqrProvider === 'LOCAL'
-        ? rawMeta.vietqrProvider
-        : row.provider === PaymentProvider.VIETQR
-          ? storedSepayQrImageUrl
-            ? 'SEPAY'
-            : 'LOCAL'
-          : undefined;
-    const qrStandard =
-      rawMeta?.qrStandard === VIETQR_STANDARD ||
-      (row.provider === PaymentProvider.VIETQR && Boolean(qrPayload))
-        ? VIETQR_STANDARD
-        : null;
-
-    const bankInfo = this.resolveTransactionBankInfo(row, rawMeta);
-    const sepayQrImageUrl =
-      storedSepayQrImageUrl ??
-      (row.provider === PaymentProvider.VIETQR &&
-      vietqrProvider === 'SEPAY' &&
-      bankInfo &&
-      transferContent
-        ? buildSePayQrImageUrl({
-            accountNo: bankInfo.accountNo,
-            bankCode: bankInfo.bankCode ?? this.config.sepay.bankCode,
-            amountVnd: Number(row.amount_vnd),
-            transferContent,
-            template: this.config.sepay.qrTemplate,
-          })
-        : null);
-
-    return {
-      transactionId: row.id,
-      orderId: row.order_id,
-      orderCode: row.order_code,
-      provider: row.provider,
-      paymentUrl: row.payment_url ?? null,
-      vietQrPayload: qrPayload,
-      vietQrImageUrl: qrSvgDataUrl,
-      sepayQrImageUrl,
-      transferContent,
-      ...(vietqrProvider ? { vietqrProvider } : {}),
-      qrPayload,
-      qrImageUrl: qrSvgDataUrl,
-      qrDataUrl: rawQrPngDataUrl ?? qrSvgDataUrl ?? null,
-      qrSvgDataUrl,
-      rawQrSvgDataUrl,
-      rawQrPngDataUrl,
-      qrStandard,
-      providerMode,
-      ...(bankInfo
-        ? {
-            bankCode: bankInfo.bankCode ?? this.config.sepay.bankCode,
-            bankName: bankInfo.bankName ?? this.config.sepay.bankName,
-            bankBin: bankInfo.bankBin,
-            accountNo: bankInfo.accountNo,
-            accountName: bankInfo.accountName,
-          }
-        : {}),
-      bankInfo,
-      amountVnd: Number(row.amount_vnd),
-      expiresAt: toIso(row.expires_at ?? new Date(Date.now() + 15 * 60 * 1000)),
-    };
-  }
-
-  private mapTransactionView(row: PaymentTransactionRow): PaymentTransactionView {
-    const amountVnd = Number(row.amount_vnd);
-    const gatewayFeeVnd = Math.max(0, Number(row.gateway_fee_vnd ?? 0));
-    const netSettledVnd =
-      row.net_settled_vnd !== undefined && row.net_settled_vnd !== null
-        ? Number(row.net_settled_vnd)
-        : row.tx_type === 'REFUND'
-          ? -amountVnd
-          : Math.max(0, amountVnd - gatewayFeeVnd);
-
-    return {
-      id: row.id,
-      orderId: row.order_id,
-      orderCode: row.order_code,
-      provider: row.provider,
-      txType: row.tx_type,
-      amountVnd,
-      gatewayFeeVnd,
-      netSettledVnd,
-      status: row.status,
-      providerTxId: row.provider_tx_id ?? null,
-      idempotencyKey: row.idempotency_key,
-      qrPayload: row.qr_payload ?? null,
-      paymentUrl: row.payment_url ?? null,
-      signatureVerified: Boolean(row.signature_verified),
-      expiresAt: row.expires_at ? toIso(row.expires_at) : null,
-      createdAt: toIso(row.created_at),
-      paidAt: row.paid_at ? toIso(row.paid_at) : null,
-    };
-  }
+  private mapTransactionView = mapTransactionView;
 
   async createPaymentIntent(
     rawBody: unknown,
@@ -1034,9 +511,11 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       : null;
 
     const intentOwnerId = input.userId?.trim() || input.customerId?.trim() || null;
+    const intentGuestSessionId = input.guestSessionId?.trim() || null;
     const rawMeta: Record<string, unknown> = {
       returnUrl,
       ...(intentOwnerId ? { userId: intentOwnerId, customerId: intentOwnerId } : {}),
+      ...(intentGuestSessionId ? { guestSessionId: intentGuestSessionId } : {}),
       customerEmail: input.customerEmail ?? null,
       providerMode,
       ...(isInstantPosProvider
@@ -1091,14 +570,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             return null;
           }
 
-          await txDb.query(
-            `UPDATE voucher_redemptions SET status = 'REDEEMED' WHERE order_id = $1 AND status = 'LOCKED'`,
-            [input.orderId],
-          );
-          await txDb.query(
-            `UPDATE voucher_code_pools SET status = 'REDEEMED', redeemed_at = NOW() WHERE redeemed_order_id = $1 AND status = 'LOCKED'`,
-            [input.orderId],
-          );
+          await this.redeemLockedVouchers(txDb, input.orderId);
 
           const posEventId = `pos:${row.id}`;
           const posPaidAt = toIso(row.paid_at ?? row.created_at);
@@ -1125,8 +597,8 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
 
           return row;
         })
-      : (
-          await this.db.query<PaymentTransactionRow>(
+      : await this.db.transaction(async (txDb) => {
+          const intentIns = await txDb.query<PaymentTransactionRow>(
             `
             INSERT INTO payment_transactions (
               id, order_id, order_code, provider, tx_type, amount_vnd,
@@ -1154,8 +626,14 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
               JSON.stringify(rawMeta),
               expiresAt,
             ],
-          )
-        ).rows[0] ?? null;
+          );
+          const row = intentIns.rows[0] ?? null;
+          // COD has no payment step that would redeem the voucher later, so its 15-minute lock would run out.
+          if (row && input.provider === PaymentProvider.COD) {
+            await this.redeemLockedVouchers(txDb, input.orderId);
+          }
+          return row;
+        });
 
     if (insertedRow) {
       if (isInstantPosProvider) {
@@ -1188,6 +666,18 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return this.mapTransactionToIntentDto(replayRes.rows[0]);
+  }
+
+  /** Marks the vouchers an order locked as used, so the 15-minute lock can no longer give them back. */
+  private async redeemLockedVouchers(db: AtelierDbExecutor, orderId: string): Promise<void> {
+    await db.query(
+      `UPDATE voucher_redemptions SET status = 'REDEEMED' WHERE order_id = $1 AND status = 'LOCKED'`,
+      [orderId],
+    );
+    await db.query(
+      `UPDATE voucher_code_pools SET status = 'REDEEMED', redeemed_at = NOW() WHERE redeemed_order_id = $1 AND status = 'LOCKED'`,
+      [orderId],
+    );
   }
 
   private async logInvalidSignatureWebhook(params: {
@@ -1341,6 +831,9 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     } = params;
 
     const payloadSummary = `${provider} ${nextTxStatus} · ${chargeTx.order_code} · ${amountVnd.toLocaleString('vi-VN')}₫`;
+    const isPaid = nextTxStatus === PaymentTransactionStatus.SUCCEEDED;
+    // MoMo reuses one transaction id for "processing" and "paid", so a failure must not use up the id of the payment.
+    const webhookLogId = isPaid ? providerEventId : `failed:${providerEventId}`.slice(0, 128);
 
     // ACID Webhook Idempotency + Row-Locked State Commit inside one transaction
     const txOutcome = await this.db.transaction(async (txDb) => {
@@ -1356,7 +849,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         `,
         [
           provider,
-          providerEventId,
+          webhookLogId,
           chargeTx.order_code,
           maskSignature(signatureHeader),
           nextTxStatus,
@@ -1401,9 +894,24 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         lockedTx.status === PaymentTransactionStatus.LATE_SUCCEEDED ||
         lockedTx.status === PaymentTransactionStatus.REFUNDED;
 
-      if (alreadySettled || lockedTx.status !== PaymentTransactionStatus.PENDING) {
+      // Only a bank transfer can be made twice; the gateways pay one order at most once.
+      const extraTransfer =
+        alreadySettled &&
+        isPaid &&
+        providerEventId.startsWith('sepay:') &&
+        lockedTx.provider_tx_id !== providerTxId;
+      if (extraTransfer) {
+        await txDb.query(
+          `UPDATE processed_webhooks SET status = 'DUPLICATE_PAYMENT' WHERE provider = $1 AND provider_event_id = $2`,
+          [provider, webhookLogId],
+        );
+      }
+
+      // Money that arrives after a "failed" or "expired" notice still counts as paid.
+      if (alreadySettled || (lockedTx.status !== PaymentTransactionStatus.PENDING && !isPaid)) {
         return {
           processed: false,
+          extraTransfer,
           shouldNotify: false,
           currentStatus: lockedTx.status,
           gatewayFeeVnd: 0,
@@ -1435,7 +943,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           paid_at = COALESCE($5::timestamptz, paid_at),
           gateway_fee_vnd = $6,
           net_settled_vnd = $7
-        WHERE id = $1 AND status = 'PENDING'
+        WHERE id = $1 AND status = $8
         RETURNING id
         `,
         [
@@ -1451,6 +959,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           nextPaidAt,
           gatewayFeeVnd,
           netSettledVnd,
+          lockedTx.status,
         ],
       );
 
@@ -1465,23 +974,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       }
 
       if (nextTxStatus === PaymentTransactionStatus.SUCCEEDED) {
-        await txDb.query(
-          `
-          UPDATE voucher_redemptions
-          SET status = 'REDEEMED'
-          WHERE order_id = $1 AND status = 'LOCKED'
-          `,
-          [lockedTx.order_id],
-        );
-
-        await txDb.query(
-          `
-          UPDATE voucher_code_pools
-          SET status = 'REDEEMED', redeemed_at = NOW()
-          WHERE redeemed_order_id = $1 AND status = 'LOCKED'
-          `,
-          [lockedTx.order_id],
-        );
+        await this.redeemLockedVouchers(txDb, lockedTx.order_id);
 
         await insertOutboxEvent(txDb, {
           eventId: canonicalEventId,
@@ -1514,6 +1007,29 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         netSettledVnd,
       };
     });
+
+    if (txOutcome.extraTransfer) {
+      const receivedVnd = Number(rawPayloadObj.receivedAmountVnd ?? amountVnd);
+      this.logger.warn(
+        { orderCode: chargeTx.order_code, providerEventId, receivedVnd, correlationId },
+        'Customer transferred again for an order that was already paid; the extra money has to be returned',
+      );
+      await this.emitRealtimePaymentUpdateFallback(
+        {
+          event: 'payment:late-alert',
+          orderId: chargeTx.order_id,
+          orderCode: chargeTx.order_code,
+          status: txOutcome.currentStatus,
+          provider,
+          providerTransactionId: providerTxId,
+          amountVnd: receivedVnd,
+          paidAt,
+          message: `Đơn đã được thanh toán trước đó, nên khoản chuyển thêm ${receivedVnd.toLocaleString('vi-VN')}₫ đang chờ cửa hàng hoàn lại cho bạn.`,
+        },
+        correlationId,
+        traceparent,
+      );
+    }
 
     if (!txOutcome.processed) {
       return {
@@ -1738,6 +1254,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       providerTransactionId: string;
       amountVnd: number;
       paidAt: string;
+      message?: string;
     },
     correlationId: string,
     traceparent?: string,
@@ -1774,6 +1291,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             providerTransactionId: payload.providerTransactionId,
             amountVnd: payload.amountVnd,
             paidAt: payload.paidAt,
+            message: payload.message,
           },
         }),
         signal: controller.signal,
@@ -2248,466 +1766,33 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async logSePayAmountMismatchWebhook(params: {
-    sepayTxId: string;
-    orderCode: string;
-    expectedAmountVnd: number;
-    receivedAmountVnd: number;
-    signatureHeader: string | null;
-    rawPayload: Record<string, unknown>;
-  }): Promise<void> {
-    const providerEventId = `sepay:mismatch:${params.sepayTxId}`;
-    const summary = `SePay AMOUNT_MISMATCH · ${params.orderCode} · nhận ${params.receivedAmountVnd.toLocaleString('vi-VN')}₫ / yêu cầu ${params.expectedAmountVnd.toLocaleString('vi-VN')}₫`;
-    await this.db
-      .query(
-        `
-        INSERT INTO processed_webhooks (
-          provider, provider_event_id, order_code, signature_valid,
-          signature_header, status, payload_summary, raw_payload_jsonb
-        )
-        VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7::jsonb)
-        ON CONFLICT (provider, provider_event_id) DO NOTHING
-        `,
-        [
-          PaymentProvider.VIETQR,
-          providerEventId,
-          params.orderCode.slice(0, 32),
-          maskSignature(params.signatureHeader),
-          'AMOUNT_MISMATCH',
-          summary,
-          JSON.stringify({
-            ...params.rawPayload,
-            expectedAmountVnd: params.expectedAmountVnd,
-            receivedAmountVnd: params.receivedAmountVnd,
-          }),
-        ],
-      )
-      .catch(() => undefined);
-  }
-
-  /**
-   * Official SePay Webhook handler (`Authorization: Apikey <SEPAY_WEBHOOK_API_KEY>`).
-   * Matches Vietnamese bank transfers (both hyphenated and hyphen-stripped order codes),
-   * guards underpayment, deduplicates atomically, and settles orders automatically.
-   */
   async handleSePayWebhook(
     rawBody: unknown,
     headers: SePayHeaderBag,
     correlationId: string,
     traceparent?: string,
   ): Promise<SePayWebhookResponseDTO> {
-    const rawObj =
-      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
-
-    const auth = this.sepayAdapter.verifyWebhookAuth(headers);
-    if (!auth.valid) {
-      const candidateHint =
-        extractOrderCodeCandidatesFromSePay(
-          {
-            code: typeof rawObj.code === 'string' ? rawObj.code : null,
-            content: typeof rawObj.content === 'string' ? rawObj.content : null,
-            description:
-              typeof rawObj.description === 'string' ? rawObj.description : null,
-          },
-          this.config.sepay.orderPrefix,
-        )[0] ?? null;
-
-      await this.logInvalidSignatureWebhook({
-        provider: PaymentProvider.VIETQR,
-        orderCode: candidateHint,
-        eventIdHint: String(rawObj.id ?? rawObj.referenceCode ?? 'sepay-webhook'),
-        signatureHeader: auth.providedHeader,
-        summary: `SePay API Key verification failed${candidateHint ? ` (${candidateHint})` : ''}`,
-        rawPayload: rawObj,
-      });
-
-      throw new PaymentApiException(
-        HttpStatus.UNAUTHORIZED,
-        ErrorCode.PAYMENT_SIGNATURE_INVALID,
-        'API Key xác thực webhook SePay không hợp lệ hoặc bị thiếu. / Invalid or missing SePay webhook API Key.',
-        { provider: PaymentProvider.VIETQR },
-      );
-    }
-
-    const parsed = SePayWebhookPayloadSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Nội dung webhook SePay không hợp lệ. / Invalid SePay webhook payload.',
-        { issues: parsed.error.issues },
-      );
-    }
-
-    const payload = parsed.data;
-
-    if (payload.transferType !== 'in') {
-      return {
-        success: true,
-        ok: true,
-        ignored: true,
-        processed: false,
-        reason: 'OUTGOING_TRANSFER',
-      };
-    }
-
-    if (this.sepayAdapter.isLiveConfigured) {
-      const configuredAcc = normalizeAccountForCompare(this.config.sepay.accountNo);
-      const payloadAcc = normalizeAccountForCompare(payload.accountNumber);
-      const payloadSubAcc = normalizeAccountForCompare(payload.subAccount);
-      if (
-        configuredAcc &&
-        payloadAcc &&
-        payloadAcc !== configuredAcc &&
-        payloadSubAcc !== configuredAcc
-      ) {
-        return {
-          success: true,
-          ok: true,
-          ignored: true,
-          processed: false,
-          reason: 'ACCOUNT_MISMATCH',
-        };
-      }
-    }
-
-    const candidates = extractOrderCodeCandidatesFromSePay(
-      payload,
-      this.config.sepay.orderPrefix,
-    );
-
-    let chargeTx: PaymentTransactionRow | null = null;
-    for (const candidate of candidates) {
-      chargeTx = await this.findChargeTransaction({
-        orderCode: candidate,
-        compactOrderCode: candidate,
-      });
-      if (chargeTx) {
-        break;
-      }
-    }
-
-    if (!chargeTx) {
-      return {
-        success: true,
-        ok: true,
-        matched: false,
-        processed: false,
-        reason: 'ORDER_NOT_FOUND',
-      };
-    }
-
-    const expectedAmountVnd = Number(chargeTx.amount_vnd);
-    const receivedAmountVnd = Math.round(payload.transferAmount);
-
-    if (receivedAmountVnd < expectedAmountVnd) {
-      await this.logSePayAmountMismatchWebhook({
-        sepayTxId: String(payload.id),
-        orderCode: chargeTx.order_code,
-        expectedAmountVnd,
-        receivedAmountVnd,
-        signatureHeader: auth.providedHeader,
-        rawPayload: payload as unknown as Record<string, unknown>,
-      });
-
-      return {
-        success: true,
-        ok: true,
-        matched: true,
-        processed: false,
-        status: 'AMOUNT_MISMATCH',
-        expectedAmountVnd,
-        receivedAmountVnd,
-        orderCode: chargeTx.order_code,
-      };
-    }
-
-    const overpaidVnd = Math.max(0, receivedAmountVnd - expectedAmountVnd);
-    const providerEventId = `sepay:${String(payload.id)}`;
-    const providerTxId = payload.referenceCode?.trim() || `SEPAY-${String(payload.id)}`;
-    const paidAt = parseSePayTransactionDate(payload.transactionDate);
-
-    const settled = await this.settleVerifiedProviderCallback({
-      provider: PaymentProvider.VIETQR,
-      providerEventId,
-      chargeTx,
-      providerTxId,
-      amountVnd: expectedAmountVnd,
-      nextTxStatus: PaymentTransactionStatus.SUCCEEDED,
-      paidAt,
-      signatureHeader: auth.providedHeader,
-      rawPayloadObj: {
-        ...payload,
-        sepayMatchedBy: 'webhook',
-        receivedAmountVnd,
-        ...(overpaidVnd > 0 ? { overpaidVnd } : {}),
-      },
+    return executeSePayWebhook(
+      this.buildSePayHelperContext(),
+      rawBody,
+      headers,
       correlationId,
       traceparent,
-    });
-
-    return {
-      ...settled,
-      success: true,
-      matched: true,
-      ...(overpaidVnd > 0 ? { overpaidVnd } : {}),
-    };
+    );
   }
 
-  /**
-   * Synchronizes all pending VIETQR charge transactions against SePay User API
-   * (`GET /transactions/list` or `/v2/transactions`). Safe to call from both
-   * background auto-poller and manual admin trigger.
-   */
   async syncPendingSePayTransactions(
     correlationId: string,
     traceparent?: string,
   ): Promise<SePaySyncResultDTO> {
-    const mode: PaymentProviderMode = this.sepayAdapter.isLiveConfigured
-      ? 'LIVE'
-      : 'SANDBOX_LOCAL';
-
-    if (this.sepaySyncInFlight) {
-      return {
-        ok: true,
-        mode,
-        checkedPendingCount: 0,
-        fetchedTransactionsCount: 0,
-        settledOrderCodes: [],
-        skippedReason: 'SYNC_IN_PROGRESS',
-        syncedAt: new Date().toISOString(),
-      };
-    }
-
-    this.sepaySyncInFlight = true;
-    try {
-      const syncedAt = new Date().toISOString();
-      const pendingRes = await this.db.query<PaymentTransactionRow>(
-        `
-        SELECT * FROM payment_transactions
-        WHERE provider = 'VIETQR' AND tx_type = 'CHARGE' AND status = 'PENDING'
-          AND (expires_at IS NULL OR expires_at > NOW() - INTERVAL '2 hours')
-        ORDER BY created_at DESC
-        LIMIT 100
-        `,
-      );
-      const pendingRows = pendingRes.rows;
-
-      if (!this.sepayAdapter.apiTokenConfigured) {
-        this.lastSePayPollAt = syncedAt;
-        this.lastSePayPollError = null;
-        return {
-          ok: true,
-          mode,
-          checkedPendingCount: pendingRows.length,
-          fetchedTransactionsCount: 0,
-          settledOrderCodes: [],
-          skippedReason: 'SEPAY_API_TOKEN_NOT_CONFIGURED',
-          syncedAt,
-        };
-      }
-
-      if (pendingRows.length === 0) {
-        this.lastSePayPollAt = syncedAt;
-        this.lastSePayPollError = null;
-        return {
-          ok: true,
-          mode,
-          checkedPendingCount: 0,
-          fetchedTransactionsCount: 0,
-          settledOrderCodes: [],
-          skippedReason: 'NO_PENDING_VIETQR_ORDERS',
-          syncedAt,
-        };
-      }
-
-      const fetchResult = await this.sepayAdapter.fetchRecentIncomingTransactions({
-        limit: 50,
-      });
-
-      if (!fetchResult.ok) {
-        this.lastSePayPollAt = syncedAt;
-        this.lastSePayPollError = fetchResult.error ?? `SePay API HTTP ${fetchResult.status}`;
-        return {
-          ok: false,
-          mode,
-          checkedPendingCount: pendingRows.length,
-          fetchedTransactionsCount: 0,
-          settledOrderCodes: [],
-          skippedReason: this.lastSePayPollError,
-          syncedAt,
-        };
-      }
-
-      const pendingByKey = new Map<string, PaymentTransactionRow>();
-      for (const row of pendingRows) {
-        const upperCode = row.order_code.trim().toUpperCase();
-        const compactCode = normalizeCompactOrderCode(row.order_code);
-        pendingByKey.set(upperCode, row);
-        if (compactCode) {
-          pendingByKey.set(compactCode, row);
-        }
-        const rawMeta = parseJsonRecord(row.raw_payload_jsonb);
-        if (typeof rawMeta?.compactOrderCode === 'string' && rawMeta.compactOrderCode.trim()) {
-          pendingByKey.set(rawMeta.compactOrderCode.trim().toUpperCase(), row);
-        }
-      }
-
-      const settledOrderCodes: string[] = [];
-      const settledTxIds = new Set<string>();
-
-      for (const tx of fetchResult.transactions) {
-        const candidates = extractOrderCodeCandidatesFromSePay(
-          tx,
-          this.config.sepay.orderPrefix,
-        );
-        let matchedRow: PaymentTransactionRow | null = null;
-        for (const candidate of candidates) {
-          const found = pendingByKey.get(candidate.toUpperCase());
-          if (found && !settledTxIds.has(found.id)) {
-            matchedRow = found;
-            break;
-          }
-        }
-        if (!matchedRow) {
-          continue;
-        }
-
-        const expectedAmountVnd = Number(matchedRow.amount_vnd);
-        const receivedAmountVnd = Math.round(tx.transferAmount);
-
-        if (receivedAmountVnd < expectedAmountVnd) {
-          await this.logSePayAmountMismatchWebhook({
-            sepayTxId: tx.id,
-            orderCode: matchedRow.order_code,
-            expectedAmountVnd,
-            receivedAmountVnd,
-            signatureHeader: 'sepay-api-poll',
-            rawPayload: tx.raw,
-          });
-          continue;
-        }
-
-        const overpaidVnd = Math.max(0, receivedAmountVnd - expectedAmountVnd);
-        const providerEventId = `sepay:${tx.id}`;
-        const providerTxId = tx.referenceCode?.trim() || `SEPAY-${tx.id}`;
-        const paidAt = parseSePayTransactionDate(tx.transactionDate);
-
-        const settled = await this.settleVerifiedProviderCallback({
-          provider: PaymentProvider.VIETQR,
-          providerEventId,
-          chargeTx: matchedRow,
-          providerTxId,
-          amountVnd: expectedAmountVnd,
-          nextTxStatus: PaymentTransactionStatus.SUCCEEDED,
-          paidAt,
-          signatureHeader: 'sepay-api-poll',
-          rawPayloadObj: {
-            ...tx.raw,
-            sepayMatchedBy: 'api_poll',
-            receivedAmountVnd,
-            ...(overpaidVnd > 0 ? { overpaidVnd } : {}),
-          },
-          correlationId,
-          traceparent,
-        });
-
-        settledTxIds.add(matchedRow.id);
-        if (settled.processed) {
-          settledOrderCodes.push(matchedRow.order_code);
-        }
-      }
-
-      this.lastSePayPollAt = syncedAt;
-      this.lastSePayPollError = null;
-
-      return {
-        ok: true,
-        mode,
-        checkedPendingCount: pendingRows.length,
-        fetchedTransactionsCount: fetchResult.transactions.length,
-        settledOrderCodes,
-        skippedReason: null,
-        syncedAt,
-      };
-    } finally {
-      this.sepaySyncInFlight = false;
-    }
+    return executeSyncPendingSePayTransactions(
+      this.buildSePayHelperContext(),
+      this.sepayPollerState,
+      correlationId,
+      traceparent,
+    );
   }
 
-  private async resolveOrderOwnershipInfo(
-    orderCode: string,
-    correlationId: string,
-    traceparent?: string,
-  ): Promise<{ customerId: string | null; customerEmail: string | null } | null> {
-    if (this.orderTaxClient) {
-      const payload = await this.orderTaxClient.fetchOrderEInvoicePayload(
-        orderCode,
-        correlationId,
-        traceparent,
-      );
-      if (!payload) {
-        return null;
-      }
-      return {
-        customerId: payload.customerId ?? null,
-        customerEmail: payload.customerEmail ?? null,
-      };
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3_500);
-    try {
-      const url = `${this.config.upstreams.orderRmaServiceUrl}/v1/orders/internal/${encodeURIComponent(orderCode)}/einvoice-payload`;
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'x-internal-secret': this.config.internalServiceSecret,
-          'X-Correlation-Id': correlationId,
-          [TRACEPARENT_HEADER]: createChildTraceparent(traceparent),
-        },
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        return null;
-      }
-      const json = (await response.json()) as {
-        data?: { customerId?: string | null; userId?: string | null; customerEmail?: string | null };
-        customerId?: string | null;
-        userId?: string | null;
-        customerEmail?: string | null;
-      };
-      const payload = json.data ?? json;
-      const customerId =
-        typeof payload.customerId === 'string' && payload.customerId.trim()
-          ? payload.customerId.trim()
-          : typeof payload.userId === 'string' && payload.userId.trim()
-            ? payload.userId.trim()
-            : null;
-      const customerEmail =
-        typeof payload.customerEmail === 'string' && payload.customerEmail.trim()
-          ? payload.customerEmail.trim()
-          : null;
-      if (!customerId && !customerEmail) {
-        return null;
-      }
-      return { customerId, customerEmail };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Checks SePay payment status for a single order. When still PENDING and
-   * `SEPAY_API_TOKEN` is configured, performs an immediate on-demand SePay sync.
-   * When a non-admin customer `userId` is supplied, strictly verifies the order's
-   * owner matches the caller (HTTP 403 on mismatch) BEFORE triggering any sync.
-   */
   async checkSePayOrderStatus(
     orderCode: string,
     correlationId: string,
@@ -2718,730 +1803,46 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       isAdmin?: boolean;
     },
   ): Promise<RichSePayOrderStatusDTO> {
-    const trimmed = orderCode.trim();
-    let chargeTx = await this.findChargeTransaction({
-      orderCode: trimmed,
-      compactOrderCode: trimmed,
-    });
-
-    if (!chargeTx) {
-      throw new PaymentApiException(
-        HttpStatus.NOT_FOUND,
-        ErrorCode.NOT_FOUND,
-        `Không tìm thấy giao dịch thanh toán cho đơn hàng "${trimmed}". / Payment transaction not found.`,
-      );
-    }
-
-    const callerUserId = callerContext?.userId?.trim() || null;
-    if (callerUserId && !callerContext?.isAdmin) {
-      const rawMeta = parseJsonRecord(chargeTx.raw_payload_jsonb);
-      const metaOwnerId =
-        (typeof rawMeta?.userId === 'string' && rawMeta.userId.trim()) ||
-        (typeof rawMeta?.customerId === 'string' && rawMeta.customerId.trim()) ||
-        null;
-      const metaCustomerEmail =
-        typeof rawMeta?.customerEmail === 'string' && rawMeta.customerEmail.trim()
-          ? rawMeta.customerEmail.trim().toLowerCase()
-          : null;
-
-      const orderOwner = await this.resolveOrderOwnershipInfo(
-        chargeTx.order_code,
-        correlationId,
-        traceparent,
-      );
-      const effectiveOwnerId = orderOwner?.customerId?.trim() || metaOwnerId;
-      const effectiveOwnerEmail =
-        orderOwner?.customerEmail?.trim().toLowerCase() || metaCustomerEmail;
-      const callerEmail = callerContext?.userEmail?.trim().toLowerCase() || null;
-
-      const ownerMatches = effectiveOwnerId
-        ? effectiveOwnerId === callerUserId
-        : Boolean(callerEmail && effectiveOwnerEmail && callerEmail === effectiveOwnerEmail);
-
-      if (!ownerMatches) {
-        throw new PaymentApiException(
-          HttpStatus.FORBIDDEN,
-          ErrorCode.FORBIDDEN,
-          'Bạn không có quyền truy cập trạng thái thanh toán của đơn hàng này. / Forbidden: payment status belongs to another customer.',
-        );
-      }
-    }
-
-    const extractMetaInfo = (row: PaymentTransactionRow) => {
-      const rawMeta = parseJsonRecord(row.raw_payload_jsonb);
-      const providerMode: PaymentProviderMode =
-        rawMeta?.providerMode === 'LIVE'
-          ? 'LIVE'
-          : this.sepayAdapter.isLiveConfigured
-            ? 'LIVE'
-            : 'SANDBOX_LOCAL';
-      const vietqrProvider: 'SEPAY' | 'PAYOS' | 'LOCAL' =
-        rawMeta?.vietqrProvider === 'SEPAY' ||
-        rawMeta?.vietqrProvider === 'PAYOS' ||
-        rawMeta?.vietqrProvider === 'LOCAL'
-          ? rawMeta.vietqrProvider
-          : this.resolveActiveVietQrProvider();
-      return { providerMode, vietqrProvider };
-    };
-
-    const isSettledStatus = (status: PaymentTransactionStatus): boolean =>
-      status === PaymentTransactionStatus.SUCCEEDED ||
-      status === PaymentTransactionStatus.LATE_SUCCEEDED ||
-      status === PaymentTransactionStatus.REFUNDED;
-
-    let sepaySyncedNow = false;
-    if (
-      chargeTx.status === PaymentTransactionStatus.PENDING &&
-      chargeTx.provider === PaymentProvider.VIETQR &&
-      this.sepayAdapter.apiTokenConfigured
-    ) {
-      await this.syncPendingSePayTransactions(correlationId, traceparent);
-      sepaySyncedNow = true;
-      const refreshed = await this.findChargeTransaction({
-        orderCode: chargeTx.order_code,
-      });
-      if (refreshed) {
-        chargeTx = refreshed;
-      }
-    }
-
-    const { providerMode, vietqrProvider } = extractMetaInfo(chargeTx);
-    const paid = isSettledStatus(chargeTx.status);
-    const chargeMeta = parseJsonRecord(chargeTx.raw_payload_jsonb);
-    const resolvedBankInfo = this.resolveTransactionBankInfo(chargeTx, chargeMeta, true) ?? {
-      bankBin: this.config.sepay.bankBin,
-      bankCode: this.config.sepay.bankCode,
-      bankName: this.config.sepay.bankName,
-      accountNo: this.config.sepay.accountNo,
-      accountName: this.config.sepay.accountName,
-    };
-    const resolvedBankCode = resolvedBankInfo.bankCode ?? this.config.sepay.bankCode;
-    const resolvedBankName = resolvedBankInfo.bankName ?? this.config.sepay.bankName;
-    const transferContent =
-      typeof chargeMeta?.transferContent === 'string' && chargeMeta.transferContent.trim()
-        ? chargeMeta.transferContent.trim()
-        : buildSePayTransferContent(chargeTx.order_code, this.config.sepay.orderPrefix);
-    const sepayQrImageUrl =
-      typeof chargeMeta?.sepayQrImageUrl === 'string' && chargeMeta.sepayQrImageUrl.trim()
-        ? chargeMeta.sepayQrImageUrl.trim()
-        : vietqrProvider === 'SEPAY'
-          ? buildSePayQrImageUrl({
-              accountNo: resolvedBankInfo.accountNo,
-              bankCode: resolvedBankCode,
-              amountVnd: Number(chargeTx.amount_vnd),
-              transferContent,
-              template: this.config.sepay.qrTemplate,
-            })
-          : null;
-    const qrDataUrl =
-      (typeof chargeMeta?.rawQrPngDataUrl === 'string' && chargeMeta.rawQrPngDataUrl.trim()) ||
-      (typeof chargeMeta?.qrSvgDataUrl === 'string' && chargeMeta.qrSvgDataUrl.trim()) ||
-      (typeof chargeMeta?.vietQrImageUrl === 'string' && chargeMeta.vietQrImageUrl.trim()) ||
-      (chargeTx.qr_payload
-        ? buildVietQrSvgDataUrl(
-            chargeTx.order_code,
-            Number(chargeTx.amount_vnd),
-            chargeTx.qr_payload,
-          )
-        : null);
-
-    const message = paid
-      ? sepaySyncedNow
-        ? 'SePay đã đối soát thành công giao dịch chuyển khoản của bạn!'
-        : 'Giao dịch VietQR · SePay đã được xác nhận thanh toán thành công.'
-      : chargeTx.status === PaymentTransactionStatus.PENDING
-        ? sepaySyncedNow
-          ? 'Chưa ghi nhận giao dịch chuyển khoản khớp mã đơn trên SePay. Vui lòng đợi 5–15 giây sau khi chuyển khoản và thử lại.'
-          : 'Đang chờ SePay xác nhận giao dịch chuyển khoản ngân hàng.'
-        : `Trạng thái giao dịch hiện tại: ${chargeTx.status}.`;
-
-    return {
-      orderCode: chargeTx.order_code,
-      paid,
-      status: chargeTx.status,
-      amountVnd: Number(chargeTx.amount_vnd),
-      provider: chargeTx.provider,
-      providerMode,
-      vietqrProvider,
-      sepaySyncedNow,
-      providerTxId: chargeTx.provider_tx_id ?? null,
-      paidAt: chargeTx.paid_at ? toIso(chargeTx.paid_at) : null,
-      orderStatus: null,
-      message,
-      bankCode: resolvedBankCode,
-      bankName: resolvedBankName,
-      bankBin: resolvedBankInfo.bankBin,
-      accountNo: resolvedBankInfo.accountNo,
-      accountName: resolvedBankInfo.accountName,
-      bankInfo: {
-        ...resolvedBankInfo,
-        bankCode: resolvedBankCode,
-        bankName: resolvedBankName,
-      },
-      transferContent,
-      sepayQrImageUrl,
-      qrDataUrl,
-    };
-  }
-
-  /**
-   * Returns current SePay integration configuration and operational health
-   * for the Admin Payment Ledger SePay panel.
-   */
-  async getSePayConfigStatus(): Promise<RichSePayConfigStatusDTO> {
-    const countRes = await this.db.query<{ cnt: string | number }>(
-      `
-      SELECT COUNT(*)::int AS cnt FROM payment_transactions
-      WHERE provider = 'VIETQR' AND tx_type = 'CHARGE' AND status = 'PENDING'
-      `,
+    return executeCheckSePayOrderStatus(
+      this.buildSePayHelperContext(),
+      orderCode,
+      correlationId,
+      traceparent,
+      callerContext,
     );
-    const pendingVietQrCount = Number(countRes.rows[0]?.cnt ?? 0);
-    const activeVietQrProvider = this.resolveActiveVietQrProvider();
-    const sampleQrImageUrl = buildSePayQrImageUrl({
-      accountNo: this.config.sepay.accountNo,
-      bankCode: this.config.sepay.bankCode,
-      amountVnd: 10_000,
-      transferContent: `${this.config.sepay.orderPrefix} TEST001`,
-      template: this.config.sepay.qrTemplate,
-    });
-
-    return {
-      enabled: activeVietQrProvider === 'SEPAY',
-      activeVietQrProvider,
-      mode: this.sepayAdapter.isLiveConfigured ? 'LIVE' : 'SANDBOX_LOCAL',
-      bankCode: this.config.sepay.bankCode,
-      bankBin: this.config.sepay.bankBin,
-      bankName: this.config.sepay.bankName,
-      accountNo: this.config.sepay.accountNo,
-      accountNoMasked: maskAccountNumber(this.config.sepay.accountNo),
-      accountName: this.config.sepay.accountName,
-      orderPrefix: this.config.sepay.orderPrefix,
-      qrTemplate: this.config.sepay.qrTemplate,
-      webhookUrl: `${this.config.bffPublicUrl}/bff/v1/payments/sepay/webhook`,
-      webhookAuthHeaderExample: 'Authorization: Apikey <SEPAY_WEBHOOK_API_KEY>',
-      webhookConfigured: this.sepayAdapter.webhookApiKeyConfigured,
-      webhookApiKeyConfigured: this.sepayAdapter.webhookApiKeyConfigured,
-      apiTokenConfigured: this.sepayAdapter.apiTokenConfigured,
-      autoPollEnabled: this.config.sepay.autoPollEnabled,
-      pollIntervalMs: this.config.sepay.pollIntervalMs,
-      lastPollAt: this.lastSePayPollAt,
-      lastPollError: this.lastSePayPollError,
-      pendingVietQrCount,
-      sampleQrImageUrl,
-    };
   }
 
-  /**
-   * Dev/Sandbox simulator that builds an authentic SePay webhook payload and
-   * dispatches it through `handleSePayWebhook` with the real `Authorization: Apikey` header.
-   * Disabled in production.
-   */
+  async getSePayConfigStatus(): Promise<RichSePayConfigStatusDTO> {
+    return executeGetSePayConfigStatus(this.buildSePayHelperContext(), this.sepayPollerState);
+  }
+
   async simulateSePayWebhook(
     rawBody: unknown,
     correlationId: string,
     traceparent?: string,
   ): Promise<SimulateSePayWebhookResult> {
-    if (this.config.nodeEnv === 'production') {
-      throw new PaymentApiException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Endpoint mô phỏng webhook SePay bị vô hiệu hóa ở môi trường production. / SePay simulator is disabled in production.',
-      );
-    }
-
-    const parsed = SimulateSePayWebhookSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Dữ liệu mô phỏng webhook SePay không hợp lệ. / Invalid SePay simulate payload.',
-        { issues: parsed.error.issues },
-      );
-    }
-
-    const input = parsed.data;
-    if (!input.orderCode && !input.orderId) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Cần cung cấp orderCode hoặc orderId để mô phỏng chuyển khoản SePay. / Either orderCode or orderId is required.',
-      );
-    }
-
-    const chargeTx = await this.findChargeTransaction({
-      orderCode: input.orderCode,
-      compactOrderCode: input.orderCode,
-      orderId: input.orderId,
-    });
-    if (!chargeTx) {
-      throw new PaymentApiException(
-        HttpStatus.NOT_FOUND,
-        ErrorCode.NOT_FOUND,
-        `Không tìm thấy phiên thanh toán cho đơn "${input.orderCode ?? input.orderId}". / Payment transaction not found.`,
-      );
-    }
-
-    const rawMeta = parseJsonRecord(chargeTx.raw_payload_jsonb);
-    const transferContent =
-      input.content ??
-      (typeof rawMeta?.transferContent === 'string' && rawMeta.transferContent.trim()
-        ? rawMeta.transferContent.trim()
-        : buildSePayTransferContent(chargeTx.order_code, this.config.sepay.orderPrefix));
-    const amountVnd = input.amountVnd ?? Number(chargeTx.amount_vnd);
-    const vnTime = new Date(Date.now() + 7 * 60 * 60 * 1000);
-    const transactionDate = vnTime.toISOString().slice(0, 19).replace('T', ' ');
-    const simId = input.id ?? Math.floor(10_000_000 + Math.random() * 89_000_000);
-
-    const sepayPayload: SePayWebhookPayloadDTO = {
-      id: simId,
-      gateway: input.gateway ?? this.config.sepay.bankCode,
-      transactionDate,
-      accountNumber: this.config.sepay.accountNo,
-      subAccount: null,
-      code: normalizeCompactOrderCode(chargeTx.order_code),
-      content: transferContent,
-      transferType: input.transferType ?? 'in',
-      description: `BankAPINotify ${transferContent}`,
-      transferAmount: amountVnd,
-      accumulated: amountVnd,
-      referenceCode: input.referenceCode ?? `FT${Date.now().toString().slice(-10)}`,
-    };
-
-    const result = await this.handleSePayWebhook(
-      sepayPayload,
-      {
-        authorization: `Apikey ${this.sepayAdapter.webhookApiKey}`,
-      },
+    return executeSimulateSePayWebhook(
+      this.buildSePayHelperContext(),
+      (body, headers, corr, trace) => this.handleSePayWebhook(body, headers, corr, trace),
+      rawBody,
       correlationId,
       traceparent,
     );
-
-    return {
-      ...result,
-      simulated: true,
-      sepayPayload,
-    };
   }
 
-  /**
-   * Verifies Return URL query params from VNPay, MoMo, or PayOS/VietQR,
-   * syncs verified payment status idempotently, and returns structured UI status.
-   */
   async handlePaymentReturn(
     rawQuery: Record<string, unknown>,
     correlationId: string,
     traceparent?: string,
+    caller?: { userId?: string | null; guestSessionId?: string | null },
   ): Promise<PaymentReturnVerificationDTO> {
-    const hasVnpay =
-      Boolean(toSingleQueryValue(rawQuery.vnp_TxnRef)) ||
-      Boolean(toSingleQueryValue(rawQuery.vnp_SecureHash)) ||
-      Boolean(toSingleQueryValue(rawQuery.vnp_ResponseCode));
-
-    const hasMomo =
-      Boolean(toSingleQueryValue(rawQuery.partnerCode)) ||
-      (Boolean(toSingleQueryValue(rawQuery.orderId)) &&
-        toSingleQueryValue(rawQuery.resultCode) !== '');
-
-    if (hasVnpay) {
-      return this.verifyVnpayReturn(rawQuery, correlationId, traceparent);
-    }
-    if (hasMomo) {
-      return this.verifyMomoReturn(rawQuery, correlationId, traceparent);
-    }
-
-    const payosOrderCode = toSingleQueryValue(rawQuery.orderCode).trim();
-    const payosLinkId = toSingleQueryValue(rawQuery.id).trim();
-    if (payosOrderCode || payosLinkId) {
-      return this.verifyPayOsReturn(rawQuery, correlationId, traceparent);
-    }
-
-    return {
-      verified: false,
-      paid: false,
-      status: 'INVALID_REQUEST',
-      orderCode: null,
-      provider: null,
-      amountVnd: null,
-      message: 'Không tìm thấy tham số xác thực kết quả thanh toán từ cổng giao dịch.',
-      responseCode: 'MISSING_PARAMS',
-      transactionId: null,
-      orderStatus: null,
-    };
-  }
-
-  private async verifyVnpayReturn(
-    rawQuery: Record<string, unknown>,
-    correlationId: string,
-    traceparent?: string,
-  ): Promise<PaymentReturnVerificationDTO> {
-    const orderCode = toSingleQueryValue(rawQuery.vnp_TxnRef).trim() || null;
-    const responseCode = toSingleQueryValue(rawQuery.vnp_ResponseCode).trim() || null;
-    const transactionStatus = toSingleQueryValue(rawQuery.vnp_TransactionStatus).trim();
-    const transactionNo = toSingleQueryValue(rawQuery.vnp_TransactionNo).trim();
-    const payDate = toSingleQueryValue(rawQuery.vnp_PayDate).trim();
-    const rawAmount = Number(toSingleQueryValue(rawQuery.vnp_Amount));
-    const parsedAmountVnd =
-      Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount / 100) : null;
-
-    const sigValid = this.vnpayAdapter.verifySignature(rawQuery);
-    if (!sigValid) {
-      return {
-        verified: false,
-        paid: false,
-        status: 'SIGNATURE_INVALID',
-        orderCode,
-        provider: PaymentProvider.VNPAY,
-        amountVnd: parsedAmountVnd,
-        message: 'Chữ ký xác thực VNPay (HMAC-SHA512) không hợp lệ. Vui lòng không tin cậy liên kết này.',
-        responseCode: responseCode ?? '97',
-        transactionId: null,
-        orderStatus: null,
-      };
-    }
-
-    const chargeTx = orderCode
-      ? await this.findChargeTransaction({ orderCode })
-      : null;
-
-    if (!chargeTx) {
-      return {
-        verified: true,
-        paid: false,
-        status: 'NOT_FOUND',
-        orderCode,
-        provider: PaymentProvider.VNPAY,
-        amountVnd: parsedAmountVnd,
-        message: `Không tìm thấy giao dịch VNPay tương ứng với đơn hàng ${orderCode ?? ''}.`,
-        responseCode: responseCode ?? '01',
-        transactionId: null,
-        orderStatus: null,
-      };
-    }
-
-    const expectedAmountVnd = Number(chargeTx.amount_vnd);
-    if (parsedAmountVnd !== null && parsedAmountVnd !== expectedAmountVnd) {
-      return {
-        verified: false,
-        paid: false,
-        status: 'AMOUNT_MISMATCH',
-        orderCode: chargeTx.order_code,
-        provider: PaymentProvider.VNPAY,
-        amountVnd: parsedAmountVnd,
-        message: 'Số tiền phản hồi từ VNPay không khớp với giá trị đơn hàng.',
-        responseCode: '04',
-        transactionId: chargeTx.id,
-        orderStatus: null,
-      };
-    }
-
-    const isPaid =
-      responseCode === '00' &&
-      (transactionStatus === '' || transactionStatus === '00');
-
-    const providerEventId = transactionNo
-      ? `vnpay:${transactionNo}`
-      : `vnpay:${chargeTx.order_code}:${payDate || responseCode || 'return'}`;
-
-    const settled = await this.settleVerifiedProviderCallback({
-      provider: PaymentProvider.VNPAY,
-      providerEventId,
-      chargeTx,
-      providerTxId: transactionNo || providerEventId,
-      amountVnd: expectedAmountVnd,
-      nextTxStatus: isPaid
-        ? PaymentTransactionStatus.SUCCEEDED
-        : PaymentTransactionStatus.FAILED,
-      paidAt: new Date().toISOString(),
-      signatureHeader: toSingleQueryValue(rawQuery.vnp_SecureHash) || null,
-      rawPayloadObj: rawQuery,
+    return executePaymentReturnVerification(
+      this.buildSePayHelperContext(),
+      rawQuery,
       correlationId,
       traceparent,
-    });
-
-    const finalPaid =
-      isPaid ||
-      settled.status === PaymentTransactionStatus.SUCCEEDED ||
-      settled.status === PaymentTransactionStatus.LATE_SUCCEEDED;
-
-    return {
-      verified: true,
-      paid: finalPaid,
-      status: finalPaid
-        ? settled.status
-        : responseCode === '24'
-          ? 'CANCELLED'
-          : 'FAILED',
-      orderCode: chargeTx.order_code,
-      provider: PaymentProvider.VNPAY,
-      amountVnd: expectedAmountVnd,
-      message: describeVnpayResponseCode(responseCode ?? ''),
-      responseCode,
-      transactionId: chargeTx.id,
-      orderStatus: settled.orderStatus ?? null,
-    };
-  }
-
-  private async verifyMomoReturn(
-    rawQuery: Record<string, unknown>,
-    correlationId: string,
-    traceparent?: string,
-  ): Promise<PaymentReturnVerificationDTO> {
-    const orderCode = toSingleQueryValue(rawQuery.orderId).trim() || null;
-    const resultCode = toSingleQueryValue(rawQuery.resultCode).trim();
-    const transId = toSingleQueryValue(rawQuery.transId).trim();
-    const requestId = toSingleQueryValue(rawQuery.requestId).trim();
-    const momoMsg = toSingleQueryValue(rawQuery.message).trim();
-    const rawAmount = Number(toSingleQueryValue(rawQuery.amount));
-    const parsedAmountVnd =
-      Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount) : null;
-
-    const sigValid = this.momoAdapter.verifyIpnSignature(rawQuery);
-    if (!sigValid) {
-      return {
-        verified: false,
-        paid: false,
-        status: 'SIGNATURE_INVALID',
-        orderCode,
-        provider: PaymentProvider.MOMO,
-        amountVnd: parsedAmountVnd,
-        message: 'Chữ ký xác thực MoMo (HMAC-SHA256) không hợp lệ. Giao dịch không được xác nhận.',
-        responseCode: resultCode || 'INVALID_SIGNATURE',
-        transactionId: null,
-        orderStatus: null,
-      };
-    }
-
-    const chargeTx = orderCode
-      ? await this.findChargeTransaction({ orderCode })
-      : null;
-
-    if (!chargeTx) {
-      return {
-        verified: true,
-        paid: false,
-        status: 'NOT_FOUND',
-        orderCode,
-        provider: PaymentProvider.MOMO,
-        amountVnd: parsedAmountVnd,
-        message: `Không tìm thấy giao dịch MoMo cho đơn hàng ${orderCode ?? ''}.`,
-        responseCode: resultCode || '404',
-        transactionId: null,
-        orderStatus: null,
-      };
-    }
-
-    const expectedAmountVnd = Number(chargeTx.amount_vnd);
-    if (parsedAmountVnd !== null && parsedAmountVnd !== expectedAmountVnd) {
-      return {
-        verified: false,
-        paid: false,
-        status: 'AMOUNT_MISMATCH',
-        orderCode: chargeTx.order_code,
-        provider: PaymentProvider.MOMO,
-        amountVnd: parsedAmountVnd,
-        message: 'Số tiền phản hồi từ MoMo không khớp với giá trị đơn hàng.',
-        responseCode: 'AMOUNT_MISMATCH',
-        transactionId: chargeTx.id,
-        orderStatus: null,
-      };
-    }
-
-    const isPaid = resultCode === '0';
-    const providerEventId = transId
-      ? `momo:${transId}`
-      : `momo:${requestId || chargeTx.order_code}`;
-
-    const settled = await this.settleVerifiedProviderCallback({
-      provider: PaymentProvider.MOMO,
-      providerEventId,
-      chargeTx,
-      providerTxId: transId || providerEventId,
-      amountVnd: expectedAmountVnd,
-      nextTxStatus: isPaid
-        ? PaymentTransactionStatus.SUCCEEDED
-        : PaymentTransactionStatus.FAILED,
-      paidAt: new Date().toISOString(),
-      signatureHeader: toSingleQueryValue(rawQuery.signature) || null,
-      rawPayloadObj: {
-        ...rawQuery,
-        momoTransId: transId || undefined,
-      },
-      correlationId,
-      traceparent,
-    });
-
-    const finalPaid =
-      isPaid ||
-      settled.status === PaymentTransactionStatus.SUCCEEDED ||
-      settled.status === PaymentTransactionStatus.LATE_SUCCEEDED;
-
-    return {
-      verified: true,
-      paid: finalPaid,
-      status: finalPaid
-        ? settled.status
-        : resultCode === '1006'
-          ? 'CANCELLED'
-          : 'FAILED',
-      orderCode: chargeTx.order_code,
-      provider: PaymentProvider.MOMO,
-      amountVnd: expectedAmountVnd,
-      message: describeMomoResultCode(resultCode, momoMsg),
-      responseCode: resultCode || null,
-      transactionId: chargeTx.id,
-      orderStatus: settled.orderStatus ?? null,
-    };
-  }
-
-  private async verifyPayOsReturn(
-    rawQuery: Record<string, unknown>,
-    correlationId: string,
-    traceparent?: string,
-  ): Promise<PaymentReturnVerificationDTO> {
-    const orderCodeParam = toSingleQueryValue(rawQuery.orderCode).trim();
-    const linkIdParam = toSingleQueryValue(rawQuery.id).trim();
-    const statusParam = toSingleQueryValue(rawQuery.status).trim().toUpperCase();
-    const cancelParam = toSingleQueryValue(rawQuery.cancel).trim().toLowerCase();
-    const codeParam = toSingleQueryValue(rawQuery.code).trim() || null;
-
-    const chargeTx = await this.findChargeTransaction({
-      orderCode: orderCodeParam || null,
-      compactOrderCode: orderCodeParam || null,
-      payosOrderCode: orderCodeParam || null,
-      providerTxId: linkIdParam || null,
-    });
-
-    if (!chargeTx) {
-      return {
-        verified: false,
-        paid: false,
-        status: 'NOT_FOUND',
-        orderCode: orderCodeParam || null,
-        provider: PaymentProvider.VIETQR,
-        amountVnd: null,
-        message: 'Không tìm thấy giao dịch VietQR / PayOS tương ứng.',
-        responseCode: codeParam ?? '404',
-        transactionId: null,
-        orderStatus: null,
-      };
-    }
-
-    const amountVnd = Number(chargeTx.amount_vnd);
-
-    if (
-      chargeTx.status === PaymentTransactionStatus.SUCCEEDED ||
-      chargeTx.status === PaymentTransactionStatus.LATE_SUCCEEDED
-    ) {
-      return {
-        verified: true,
-        paid: true,
-        status: chargeTx.status,
-        orderCode: chargeTx.order_code,
-        provider: PaymentProvider.VIETQR,
-        amountVnd,
-        message: 'Thanh toán VietQR / PayOS đã được đối soát thành công.',
-        responseCode: codeParam ?? '00',
-        transactionId: chargeTx.id,
-        orderStatus: null,
-      };
-    }
-
-    // If PayOS live API is configured, verify server-to-server instead of trusting query params
-    if (this.payosAdapter.isLiveConfigured && chargeTx.status === PaymentTransactionStatus.PENDING) {
-      const rawMeta = parseJsonRecord(chargeTx.raw_payload_jsonb);
-      const lookupId =
-        chargeTx.provider_tx_id ||
-        linkIdParam ||
-        (rawMeta?.payosOrderCode ? String(rawMeta.payosOrderCode) : '');
-      if (lookupId) {
-        const liveStatus = await this.payosAdapter.fetchLivePaymentStatus(lookupId);
-        if (liveStatus.ok && liveStatus.status === 'PAID' && liveStatus.amountPaid >= amountVnd) {
-          const settled = await this.settleVerifiedProviderCallback({
-            provider: PaymentProvider.VIETQR,
-            providerEventId: `payos:${lookupId}`,
-            chargeTx,
-            providerTxId: lookupId,
-            amountVnd,
-            nextTxStatus: PaymentTransactionStatus.SUCCEEDED,
-            paidAt: new Date().toISOString(),
-            signatureHeader: null,
-            rawPayloadObj: liveStatus.rawResponse ?? rawQuery,
-            correlationId,
-            traceparent,
-          });
-          return {
-            verified: true,
-            paid: true,
-            status: settled.status,
-            orderCode: chargeTx.order_code,
-            provider: PaymentProvider.VIETQR,
-            amountVnd,
-            message: 'Thanh toán PayOS đã được xác thực trực tiếp từ máy chủ PayOS.',
-            responseCode: '00',
-            transactionId: chargeTx.id,
-            orderStatus: settled.orderStatus ?? null,
-          };
-        }
-      }
-    }
-
-    // If SePay User API is configured and still PENDING, sync on-demand before returning
-    if (
-      this.sepayAdapter.apiTokenConfigured &&
-      chargeTx.status === PaymentTransactionStatus.PENDING
-    ) {
-      await this.syncPendingSePayTransactions(correlationId, traceparent);
-      const updatedTx = await this.findChargeTransaction({
-        orderCode: chargeTx.order_code,
-      });
-      if (
-        updatedTx &&
-        (updatedTx.status === PaymentTransactionStatus.SUCCEEDED ||
-          updatedTx.status === PaymentTransactionStatus.LATE_SUCCEEDED)
-      ) {
-        return {
-          verified: true,
-          paid: true,
-          status: updatedTx.status,
-          orderCode: updatedTx.order_code,
-          provider: PaymentProvider.VIETQR,
-          amountVnd,
-          message: 'Thanh toán VietQR · SePay đã được đối soát tự động thành công.',
-          responseCode: '00',
-          transactionId: updatedTx.id,
-          orderStatus: null,
-        };
-      }
-    }
-
-    if (cancelParam === 'true' || statusParam === 'CANCELLED') {
-      return {
-        verified: true,
-        paid: false,
-        status: 'CANCELLED',
-        orderCode: chargeTx.order_code,
-        provider: PaymentProvider.VIETQR,
-        amountVnd,
-        message: 'Bạn đã hủy thao tác thanh toán VietQR / PayOS.',
-        responseCode: codeParam ?? 'CANCELLED',
-        transactionId: chargeTx.id,
-        orderStatus: null,
-      };
-    }
-
-    return {
-      verified: true,
-      paid: false,
-      status: chargeTx.status,
-      orderCode: chargeTx.order_code,
-      provider: PaymentProvider.VIETQR,
-      amountVnd,
-      message:
-        'Giao dịch đang chờ đối soát tự động từ ngân hàng. Vui lòng đợi vài giây hoặc kiểm tra lại.',
-      responseCode: codeParam ?? 'PENDING',
-      transactionId: chargeTx.id,
-      orderStatus: null,
-    };
+      caller,
+    );
   }
 
   async devSimulateWebhook(
@@ -3449,82 +1850,12 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     correlationId: string,
     traceparent?: string,
   ): Promise<DevSimulateWebhookResult> {
-    if (this.config.nodeEnv === 'production') {
-      throw new PaymentApiException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Endpoint mô phỏng webhook bị vô hiệu hóa ở môi trường production. / Dev webhook simulator is disabled in production.',
-      );
-    }
-
-    const parsed = FlexibleDevSimulateSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Dữ liệu mô phỏng webhook thanh toán không hợp lệ. / Invalid dev-simulate-webhook payload.',
-        { issues: parsed.error.issues },
-      );
-    }
-
-    const input = parsed.data;
-    if (!input.orderCode && !input.orderId) {
-      throw new PaymentApiException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Cần cung cấp orderCode hoặc orderId để mô phỏng thanh toán. / Either orderCode or orderId is required.',
-      );
-    }
-
-    const chargeTx = await this.findChargeTransaction({
-      orderCode: input.orderCode,
-      orderId: input.orderId,
-    });
-    if (!chargeTx) {
-      throw new PaymentApiException(
-        HttpStatus.NOT_FOUND,
-        ErrorCode.NOT_FOUND,
-        `Không tìm thấy phiên thanh toán cho đơn "${input.orderCode ?? input.orderId}". / Payment transaction not found.`,
-      );
-    }
-
-    const resolvedProvider =
-      normalizeWebhookProviderParam(input.provider ?? chargeTx.provider) ?? PaymentProvider.VIETQR;
-    const providerEventId =
-      input.providerEventId?.trim() ||
-      input.eventId?.trim() ||
-      `sim-${chargeTx.order_code}-${randomUUID().slice(0, 8)}`;
-
-    const canonicalPayload = {
-      eventId: providerEventId,
-      providerEventId,
-      provider: resolvedProvider,
-      orderId: chargeTx.order_id,
-      orderCode: chargeTx.order_code,
-      providerTransactionId: `TX-${providerEventId}`,
-      amountVnd: input.amountVnd ?? Number(chargeTx.amount_vnd),
-      status: 'SUCCEEDED' as const,
-      paidAt: new Date().toISOString(),
-    };
-
-    const rawJson = JSON.stringify(canonicalPayload);
-    const secret = this.config.webhookSecrets[resolvedProvider];
-    const signature = computeHmacSha256Hex(rawJson, secret);
-
-    const result = await this.processPaymentWebhook(
-      resolvedProvider,
-      rawJson,
-      signature,
-      canonicalPayload,
+    return executeDevSimulateWebhook(
+      this.buildSePayHelperContext(),
+      rawBody,
       correlationId,
       traceparent,
     );
-
-    return {
-      ...result,
-      simulated: true,
-      signatureHeader: signature,
-    };
   }
 
   private async executeProviderRefund(
@@ -3711,10 +2042,12 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       const originalAmountVnd = Number(lockedCharge.amount_vnd);
 
       if (hasExplicitIdempotency) {
+        // A return is refunded once: its own key also matches a refund staff already made by hand for it.
         const existingRefundRes = await txDb.query<PaymentTransactionRow>(
           `
           SELECT * FROM payment_transactions
-          WHERE idempotency_key = $1 AND tx_type = 'REFUND'
+          WHERE tx_type = 'REFUND' AND status <> 'FAILED'
+            AND (idempotency_key = $1 OR 'rma-refund:' || (raw_payload_jsonb->>'rmaId') = $1)
           LIMIT 1
           `,
           [idempotencyKey],
@@ -3765,24 +2098,45 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           }
 
           if (existingRefund.status === PaymentTransactionStatus.PENDING) {
-            throw new PaymentApiException(
-              HttpStatus.CONFLICT,
-              ErrorCode.CONFLICT,
-              'Yêu cầu hoàn tiền với cùng khóa idempotency đang được xử lý. / Refund with this idempotency key is already in progress.',
-              {
-                refundId: existingRefund.id,
-                idempotencyKey,
-              },
-            );
+            const rawPendingMeta = parseJsonRecord(existingRefund.raw_payload_jsonb);
+            if (!rawPendingMeta?.pendingManualPayout) {
+              throw new PaymentApiException(
+                HttpStatus.CONFLICT,
+                ErrorCode.CONFLICT,
+                'Yêu cầu hoàn tiền với cùng khóa idempotency đang được xử lý. / Refund with this idempotency key is already in progress.',
+                {
+                  refundId: existingRefund.id,
+                  idempotencyKey,
+                },
+              );
+            }
           }
         }
       }
+
+      const pendingManualRes = await txDb.query<PaymentTransactionRow>(
+        `
+        SELECT * FROM payment_transactions
+        WHERE order_id = $1 AND tx_type = 'REFUND' AND status = 'PENDING'
+          AND COALESCE((raw_payload_jsonb->>'pendingManualPayout')::boolean, FALSE) = TRUE
+          AND amount_vnd = $2
+        ORDER BY created_at ASC
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [lockedCharge.order_id, input.amountVnd],
+      );
+      const adoptablePendingManual = pendingManualRes.rows[0] ?? null;
 
       const reservedOrRefundedRes = await txDb.query<{ refunded_total: string | number | bigint }>(
         `
         SELECT COALESCE(SUM(amount_vnd), 0) AS refunded_total
         FROM payment_transactions
-        WHERE order_id = $1 AND tx_type = 'REFUND' AND status IN ('PENDING', 'SUCCEEDED')
+        WHERE order_id = $1 AND tx_type = 'REFUND'
+          AND (
+            status = 'SUCCEEDED'
+            OR (status = 'PENDING' AND COALESCE((raw_payload_jsonb->>'pendingManualPayout')::boolean, FALSE) = FALSE)
+          )
         `,
         [lockedCharge.order_id],
       );
@@ -3803,43 +2157,62 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         );
       }
 
-      const refundId = randomUUID();
       const isFullRefundHint = alreadyRefundedVnd + input.amountVnd >= originalAmountVnd;
-      const pendingIns = await txDb.query<PaymentTransactionRow>(
-        `
-        INSERT INTO payment_transactions (
-          id, order_id, order_code, provider, tx_type, amount_vnd,
-          status, provider_tx_id, idempotency_key, signature_verified,
-          raw_payload_jsonb, paid_at
-        )
-        VALUES ($1, $2, $3, $4, 'REFUND', $5, 'PENDING', NULL, $6, FALSE, $7::jsonb, NULL)
-        ON CONFLICT (idempotency_key) DO NOTHING
-        RETURNING *
-        `,
-        [
-          refundId,
-          lockedCharge.order_id,
-          lockedCharge.order_code,
-          lockedCharge.provider,
-          input.amountVnd,
-          idempotencyKey,
-          JSON.stringify({
-            reason: input.reason,
-            rmaId: input.rmaId ?? null,
-            originalChargeId: lockedCharge.id,
-            fullRefund: isFullRefundHint,
-            phase: 'PHASE_1_PENDING',
-          }),
-        ],
-      );
-
-      if (pendingIns.rows.length === 0) {
-        throw new PaymentApiException(
-          HttpStatus.CONFLICT,
-          ErrorCode.CONFLICT,
-          'Yêu cầu hoàn tiền với cùng khóa idempotency đã tồn tại. / Duplicate refund idempotency key.',
-          { idempotencyKey },
+      let refundId = adoptablePendingManual?.id ?? randomUUID();
+      if (adoptablePendingManual) {
+        await txDb.query(
+          `
+          UPDATE payment_transactions
+          SET raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $2::jsonb
+          WHERE id = $1 AND status = 'PENDING'
+          `,
+          [
+            refundId,
+            JSON.stringify({
+              pendingManualPayout: false,
+              manualCompletionReason: input.reason,
+              phase: 'PHASE_1_MANUAL_SETTLE',
+            }),
+          ],
         );
+      } else {
+        const pendingIns = await txDb.query<PaymentTransactionRow>(
+          `
+          INSERT INTO payment_transactions (
+            id, order_id, order_code, provider, tx_type, amount_vnd,
+            status, provider_tx_id, idempotency_key, signature_verified,
+            raw_payload_jsonb, paid_at
+          )
+          VALUES ($1, $2, $3, $4, 'REFUND', $5, 'PENDING', NULL, $6, FALSE, $7::jsonb, NULL)
+          ON CONFLICT (idempotency_key) DO NOTHING
+          RETURNING *
+          `,
+          [
+            refundId,
+            lockedCharge.order_id,
+            lockedCharge.order_code,
+            lockedCharge.provider,
+            input.amountVnd,
+            idempotencyKey,
+            JSON.stringify({
+              reason: input.reason,
+              rmaId: input.rmaId ?? null,
+              originalChargeId: lockedCharge.id,
+              fullRefund: isFullRefundHint,
+              phase: 'PHASE_1_PENDING',
+            }),
+          ],
+        );
+
+        if (pendingIns.rows.length === 0) {
+          throw new PaymentApiException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            'Yêu cầu hoàn tiền với cùng khóa idempotency đã tồn tại. / Duplicate refund idempotency key.',
+            { idempotencyKey },
+          );
+        }
+        refundId = pendingIns.rows[0]!.id;
       }
 
       return {
@@ -3867,52 +2240,24 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     } = phase1;
     const refundedAt = new Date().toISOString();
 
-    // Invoke real provider adapter OUTSIDE DB lock while the PENDING row holds the balance reservation
-    let providerRefund: ProviderRefundResult;
-    try {
-      providerRefund = await this.executeProviderRefund(
-        lockedCharge,
-        input.amountVnd,
-        isFullRefundHint,
-        input.reason,
-        clientIp,
-      );
-    } catch (gatewayErr: unknown) {
-      providerRefund = {
-        ok: false,
-        mode: 'LIVE',
-        providerRefundId: null,
-        providerCode: 'GATEWAY_EXCEPTION',
-        message: gatewayErr instanceof Error ? gatewayErr.message : String(gatewayErr),
-        rawResponse: null,
-      };
-    }
+    const providerRefund = await this.invokeProviderRefundSafely(
+      lockedCharge,
+      input.amountVnd,
+      isFullRefundHint,
+      input.reason,
+      clientIp ?? null,
+    );
 
-    // PHASE-2 TX: Lock CHARGE and REFUND rows FOR UPDATE (in consistent CHARGE -> REFUND order),
-    // finalize PENDING -> SUCCEEDED (or FAILED on gateway error), recompute exact SUCCEEDED sum,
-    // mark CHARGE -> REFUNDED if fully refunded, and write transactional outbox event in the SAME TX.
     if (!providerRefund.ok) {
       const failedIdemKey = `failed:${refundId.slice(0, 8)}:${idempotencyKey}`.slice(0, 128);
       await this.db.transaction(async (txDb) => {
+        await txDb.query(`SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`, [lockedCharge.id]);
+        await txDb.query(`SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`, [refundId]);
         await txDb.query(
-          `SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`,
-          [lockedCharge.id],
-        );
-        await txDb.query(
-          `SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`,
-          [refundId],
-        );
-        await txDb.query(
-          `
-          UPDATE payment_transactions
-          SET
-            status = 'FAILED',
-            idempotency_key = $2,
-            signature_verified = FALSE,
-            raw_payload_jsonb = $3::jsonb,
-            paid_at = NULL
-          WHERE id = $1 AND status = 'PENDING'
-          `,
+          `UPDATE payment_transactions
+           SET status = 'FAILED', idempotency_key = $2, signature_verified = FALSE,
+               raw_payload_jsonb = $3::jsonb, paid_at = NULL
+           WHERE id = $1 AND status = 'PENDING'`,
           [
             refundId,
             failedIdemKey,
@@ -3946,132 +2291,42 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     const providerRefundTxId =
       providerRefund.providerRefundId ?? `REF-${refundId.slice(0, 8).toUpperCase()}`;
 
-    const phase2 = await this.db.transaction(async (txDb) => {
-      const chargeLockRes = await txDb.query<PaymentTransactionRow>(
-        `SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE`,
-        [lockedCharge.id],
-      );
-      const lockedChargeNow = chargeLockRes.rows[0] ?? lockedCharge;
-
-      await txDb.query(
-        `SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`,
-        [refundId],
-      );
-
-      await txDb.query(
-        `
-        UPDATE payment_transactions
-        SET
-          status = 'SUCCEEDED',
-          provider_tx_id = $2,
-          signature_verified = TRUE,
-          raw_payload_jsonb = $3::jsonb,
-          paid_at = $4
-        WHERE id = $1 AND status = 'PENDING'
-        `,
-        [
-          refundId,
-          providerRefundTxId,
-          JSON.stringify({
-            reason: input.reason,
-            rmaId: input.rmaId ?? null,
-            originalChargeId: lockedChargeNow.id,
-            fullRefund: isFullRefundHint,
-            providerMode: providerRefund.mode,
-            providerCode: providerRefund.providerCode,
-            providerMessage: providerRefund.message,
-            rawProviderResponse: providerRefund.rawResponse ?? null,
-          }),
-          refundedAt,
-        ],
-      );
-
-      const succeededSumRes = await txDb.query<{ refunded_total: string | number | bigint }>(
-        `
-        SELECT COALESCE(SUM(amount_vnd), 0) AS refunded_total
-        FROM payment_transactions
-        WHERE order_id = $1 AND tx_type = 'REFUND' AND status = 'SUCCEEDED'
-        `,
-        [lockedChargeNow.order_id],
-      );
-      const totalRefundedAfter = Number(succeededSumRes.rows[0]?.refunded_total ?? 0);
-      const netRefundableAfter = Math.max(0, originalAmountVnd - totalRefundedAfter);
-      const isFullRefundActual = totalRefundedAfter >= originalAmountVnd;
-      const nextChargeStatus = isFullRefundActual
-        ? PaymentTransactionStatus.REFUNDED
-        : lockedChargeNow.status;
-
-      if (isFullRefundActual) {
-        await txDb.query(
-          `
-          UPDATE payment_transactions
-          SET status = 'REFUNDED'
-          WHERE id = $1
-          `,
-          [lockedChargeNow.id],
-        );
-      }
-
-      await insertOutboxEvent(txDb, {
-        eventId: `payment.refunded:${refundId}`,
-        eventType: 'payment.refunded',
-        routingKey: 'payment.refunded',
-        aggregateType: 'payment',
-        aggregateId: lockedChargeNow.order_id,
-        correlationId: `refund:${refundId}`,
-        payload: {
-          refundId,
-          originalChargeId: lockedChargeNow.id,
-          orderId: lockedChargeNow.order_id,
-          orderCode: lockedChargeNow.order_code,
-          rmaId: input.rmaId ?? null,
-          provider: lockedChargeNow.provider,
-          providerRefundId: providerRefundTxId,
-          amountVnd: input.amountVnd,
-          totalRefundedVnd: totalRefundedAfter,
-          netRefundableVnd: netRefundableAfter,
-          fullRefund: isFullRefundActual,
-          reason: input.reason,
-          refundedAt,
-        },
-      });
-
-      return {
-        beforeChargeStatus: lockedChargeNow.status,
-        nextChargeStatus,
-        totalRefundedAfter,
-        netRefundableAfter,
-      };
+    const phase2 = await this.finalizeSucceededRefundTx({
+      fallbackCharge: lockedCharge,
+      originalAmountVnd,
+      refundId,
+      amountVnd: input.amountVnd,
+      providerRefundTxId,
+      refundedAt,
+      rmaId: input.rmaId ?? null,
+      reason: input.reason,
+      correlationId: `refund:${refundId}`,
+      replaceRawPayload: {
+        reason: input.reason,
+        rmaId: input.rmaId ?? null,
+        originalChargeId: lockedCharge.id,
+        fullRefund: isFullRefundHint,
+        providerMode: providerRefund.mode,
+        providerCode: providerRefund.providerCode,
+        providerMessage: providerRefund.message,
+        rawProviderResponse: providerRefund.rawResponse ?? null,
+      },
     });
 
-    if (this.receiptsService) {
-      await this.receiptsService
-        .issueReceipt(
-          {
-            orderId: lockedCharge.order_id,
-            orderCode: lockedCharge.order_code,
-            paymentTxId: refundId,
-            rmaId: input.rmaId && UUID_REGEX.test(input.rmaId) ? input.rmaId : null,
-            receiptType: ReceiptType.REFUND_VOUCHER,
-            amountVnd: input.amountVnd,
-            paymentMethod: lockedCharge.provider,
-            paidAt: refundedAt,
-            providerTxId: providerRefundTxId,
-            reason: input.reason,
-          },
-          `refund:${refundId}`,
-        )
-        .catch((err: unknown) => {
-          this.logger.warn(
-            {
-              refundId,
-              orderCode: lockedCharge.order_code,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            'Non-fatal error issuing REFUND_VOUCHER receipt on createRefund',
-          );
-        });
-    }
+    await this.issueRefundVoucherNonFatal(
+      {
+        orderId: lockedCharge.order_id,
+        orderCode: lockedCharge.order_code,
+        paymentTxId: refundId,
+        rmaId: input.rmaId && UUID_REGEX.test(input.rmaId) ? input.rmaId : null,
+        amountVnd: input.amountVnd,
+        paymentMethod: lockedCharge.provider,
+        paidAt: refundedAt,
+        providerTxId: providerRefundTxId,
+        reason: input.reason,
+      },
+      `refund:${refundId}`,
+    );
 
     return {
       refundId,
@@ -4457,14 +2712,449 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async invokeProviderRefundSafely(
+    chargeTx: PaymentTransactionRow,
+    amountVnd: number,
+    isFullRefundHint: boolean,
+    reason: string,
+    clientIp: string | null,
+  ): Promise<ProviderRefundResult> {
+    try {
+      return await this.executeProviderRefund(
+        chargeTx,
+        amountVnd,
+        isFullRefundHint,
+        reason,
+        clientIp,
+      );
+    } catch (gatewayErr: unknown) {
+      return {
+        ok: false,
+        mode: 'LIVE',
+        providerRefundId: null,
+        providerCode: 'GATEWAY_EXCEPTION',
+        message: gatewayErr instanceof Error ? gatewayErr.message : String(gatewayErr),
+        rawResponse: null,
+      };
+    }
+  }
+
+  private async finalizeSucceededRefundTx(params: {
+    fallbackCharge: PaymentTransactionRow;
+    originalAmountVnd: number;
+    refundId: string;
+    amountVnd: number;
+    providerRefundTxId: string;
+    refundedAt: string;
+    rmaId: string | null;
+    reason: string;
+    correlationId: string;
+    setNetSettled?: boolean;
+    replaceRawPayload?: Record<string, unknown>;
+    mergeRawPayload?: Record<string, unknown>;
+  }): Promise<{
+    beforeChargeStatus: PaymentTransactionStatus;
+    nextChargeStatus: PaymentTransactionStatus;
+    totalRefundedAfter: number;
+    netRefundableAfter: number;
+  }> {
+    return this.db.transaction(async (txDb) => {
+      const chargeLockRes = await txDb.query<PaymentTransactionRow>(
+        `SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE`,
+        [params.fallbackCharge.id],
+      );
+      const lockedChargeNow = chargeLockRes.rows[0] ?? params.fallbackCharge;
+      await txDb.query(`SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`, [
+        params.refundId,
+      ]);
+
+      if (params.replaceRawPayload) {
+        await txDb.query(
+          `UPDATE payment_transactions
+           SET status = 'SUCCEEDED', provider_tx_id = $2, signature_verified = TRUE,
+               raw_payload_jsonb = $3::jsonb, paid_at = $4
+           WHERE id = $1 AND status = 'PENDING'`,
+          [
+            params.refundId,
+            params.providerRefundTxId,
+            JSON.stringify({ ...params.replaceRawPayload, originalChargeId: lockedChargeNow.id }),
+            params.refundedAt,
+          ],
+        );
+      } else {
+        await txDb.query(
+          `UPDATE payment_transactions
+           SET status = 'SUCCEEDED', net_settled_vnd = $2, provider_tx_id = $3,
+               signature_verified = TRUE,
+               raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $4::jsonb,
+               paid_at = $5::timestamptz
+           WHERE id = $1 AND status = 'PENDING'`,
+          [
+            params.refundId,
+            params.setNetSettled ? -params.amountVnd : null,
+            params.providerRefundTxId,
+            JSON.stringify(params.mergeRawPayload ?? {}),
+            params.refundedAt,
+          ],
+        );
+      }
+
+      const succeededSumRes = await txDb.query<{ refunded_total: string | number | bigint }>(
+        `SELECT COALESCE(SUM(amount_vnd), 0) AS refunded_total
+         FROM payment_transactions
+         WHERE order_id = $1 AND tx_type = 'REFUND' AND status = 'SUCCEEDED'`,
+        [lockedChargeNow.order_id],
+      );
+      const totalRefundedAfter = Number(succeededSumRes.rows[0]?.refunded_total ?? 0);
+      const netRefundableAfter = Math.max(0, params.originalAmountVnd - totalRefundedAfter);
+      const isFullRefundActual = totalRefundedAfter >= params.originalAmountVnd;
+      const nextChargeStatus = isFullRefundActual
+        ? PaymentTransactionStatus.REFUNDED
+        : lockedChargeNow.status;
+
+      if (isFullRefundActual) {
+        await txDb.query(`UPDATE payment_transactions SET status = 'REFUNDED' WHERE id = $1`, [
+          lockedChargeNow.id,
+        ]);
+      }
+
+      await insertOutboxEvent(txDb, {
+        eventId: `payment.refunded:${params.refundId}`,
+        eventType: 'payment.refunded',
+        routingKey: 'payment.refunded',
+        aggregateType: 'payment',
+        aggregateId: lockedChargeNow.order_id,
+        correlationId: params.correlationId,
+        payload: {
+          refundId: params.refundId,
+          originalChargeId: lockedChargeNow.id,
+          orderId: lockedChargeNow.order_id,
+          orderCode: lockedChargeNow.order_code,
+          rmaId: params.rmaId,
+          provider: lockedChargeNow.provider,
+          providerRefundId: params.providerRefundTxId,
+          amountVnd: params.amountVnd,
+          totalRefundedVnd: totalRefundedAfter,
+          netRefundableVnd: netRefundableAfter,
+          fullRefund: isFullRefundActual,
+          reason: params.reason,
+          refundedAt: params.refundedAt,
+        },
+      });
+
+      return {
+        beforeChargeStatus: lockedChargeNow.status,
+        nextChargeStatus,
+        totalRefundedAfter,
+        netRefundableAfter,
+      };
+    });
+  }
+
+  private async issueRefundVoucherNonFatal(
+    params: {
+      orderId: string;
+      orderCode: string;
+      paymentTxId: string | null;
+      rmaId?: string | null;
+      amountVnd: number;
+      paymentMethod: string;
+      paidAt: string;
+      providerTxId?: string;
+      buyerEmail?: string | null;
+      buyerPhone?: string | null;
+      reason?: string;
+      items?: Array<{
+        orderItemId?: string;
+        skuCode?: string;
+        productName: string;
+        qty: number;
+        unitPriceVnd: number;
+        lineTotalVnd: number;
+      }>;
+    },
+    correlationId: string,
+  ): Promise<void> {
+    if (!this.receiptsService) return;
+    await this.receiptsService
+      .issueReceipt(
+        {
+          ...params,
+          receiptType: ReceiptType.REFUND_VOUCHER,
+        },
+        correlationId,
+      )
+      .catch((err: unknown) => {
+        this.logger.warn(
+          {
+            orderCode: params.orderCode,
+            paymentTxId: params.paymentTxId,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Non-fatal error issuing REFUND_VOUCHER receipt',
+        );
+      });
+  }
+
+  private async autoAdjustEInvoiceForRefundNonFatal(
+    params: Parameters<EInvoiceService['autoAdjustForRmaRefund']>[0] & { actorId: string },
+    correlationId: string,
+  ): Promise<void> {
+    if (!this.einvoiceService) return;
+    await this.einvoiceService
+      .autoAdjustForRmaRefund(params, {
+        actorId: params.actorId,
+        actorRole: 'SYSTEM',
+        correlationId,
+      })
+      .catch((err: unknown) => {
+        this.logger.warn(
+          {
+            orderId: params.orderId,
+            rmaId: params.rmaId,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Non-fatal error auto-issuing ADJUSTMENT_DECREASE E-Invoice on refund',
+        );
+      });
+  }
+
   // ============================================================================
   // Stage 5: Idempotent Domain Event Consumers (B2 Paid-Cancel Refund, B3 COD, RMA)
   // ============================================================================
 
+  /** A refund calls the gateway outside any transaction, so its event is only marked as done afterwards. */
+  private async isEventProcessed(eventId: string): Promise<boolean> {
+    const res = await this.db.query(
+      `SELECT 1 FROM processed_events WHERE consumer_group = 'payment-promo' AND event_id = $1`,
+      [eventId],
+    );
+    return res.rows.length > 0;
+  }
+
+  private async executeOutboxGatewayRefund(params: {
+    orderId: string;
+    requestedAmountVnd: number;
+    refundIdempotencyKey: string;
+    reason: string;
+    rmaId?: string | null;
+    extraMeta: Record<string, unknown>;
+    correlationId: string;
+  }): Promise<{
+    refunded: boolean;
+    pendingManual: boolean;
+    refundTxId: string | null;
+    refundAmountVnd: number;
+  }> {
+    const phase1 = await this.db.transaction(async (tx) => {
+      const chargeRes = await tx.query<PaymentTransactionRow>(
+        `SELECT * FROM payment_transactions
+         WHERE order_id = $1 AND tx_type = 'CHARGE'
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [params.orderId],
+      );
+      const existingRefundRes = await tx.query<PaymentTransactionRow>(
+        `SELECT * FROM payment_transactions
+         WHERE tx_type = 'REFUND' AND status <> 'FAILED'
+           AND (idempotency_key = $1 OR ($2::text IS NOT NULL AND raw_payload_jsonb->>'rmaId' = $2))
+         LIMIT 1`,
+        [params.refundIdempotencyKey, params.rmaId ?? null],
+      );
+      const existingRefund = existingRefundRes.rows[0];
+      if (existingRefund) {
+        // No outcome saved yet: either the gateway is being called right now, or that attempt died halfway.
+        const outcomeUnknown =
+          existingRefund.status === PaymentTransactionStatus.PENDING &&
+          !parseJsonRecord(existingRefund.raw_payload_jsonb)?.pendingManualPayout;
+        if (outcomeUnknown) {
+          if (Date.now() - new Date(existingRefund.created_at).getTime() < REFUND_IN_FLIGHT_MS) {
+            throw new PaymentApiException(
+              HttpStatus.CONFLICT,
+              ErrorCode.CONFLICT,
+              'Khoản hoàn tiền này đang được xử lý, hệ thống sẽ kiểm tra lại sau. / Refund is still in progress.',
+              { refundId: existingRefund.id },
+            );
+          }
+          // The money may already have left, so a person checks the gateway instead of us paying twice.
+          await tx.query(
+            `UPDATE payment_transactions
+             SET raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $2::jsonb
+             WHERE id = $1`,
+            [
+              existingRefund.id,
+              JSON.stringify({
+                pendingManualPayout: true,
+                providerMessage: 'Không rõ kết quả: kiểm tra trên cổng thanh toán trước khi hoàn lại.',
+              }),
+            ],
+          );
+        }
+        return {
+          action: 'EXISTING' as const,
+          pendingManual: outcomeUnknown,
+          refundTxId: existingRefund.id,
+          refundAmountVnd: Number(existingRefund.amount_vnd ?? 0),
+        };
+      }
+
+      const chargeTx = chargeRes.rows[0];
+      if (
+        !chargeTx ||
+        !(
+          [
+            PaymentTransactionStatus.SUCCEEDED,
+            PaymentTransactionStatus.LATE_SUCCEEDED,
+            PaymentTransactionStatus.REFUNDED,
+          ] as PaymentTransactionStatus[]
+        ).includes(chargeTx.status)
+      ) {
+        return { action: 'NOOP' as const };
+      }
+
+      const refundedRes = await tx.query<{
+        reserved_total: string | number | bigint;
+        succeeded_total: string | number | bigint;
+      }>(
+        `SELECT
+           COALESCE(SUM(amount_vnd) FILTER (WHERE status IN ('PENDING', 'SUCCEEDED')), 0) AS reserved_total,
+           COALESCE(SUM(amount_vnd) FILTER (WHERE status = 'SUCCEEDED'), 0) AS succeeded_total
+         FROM payment_transactions
+         WHERE order_id = $1 AND tx_type = 'REFUND'`,
+        [params.orderId],
+      );
+      const alreadyReservedOrRefunded = Number(refundedRes.rows[0]?.reserved_total ?? 0);
+      const alreadySucceeded = Number(refundedRes.rows[0]?.succeeded_total ?? 0);
+      const chargeAmountVnd = Number(chargeTx.amount_vnd);
+      const netRefundable = Math.max(0, chargeAmountVnd - alreadyReservedOrRefunded);
+      const refundAmountVnd = Math.min(netRefundable, params.requestedAmountVnd);
+      if (refundAmountVnd <= 0) {
+        return { action: 'NOOP' as const };
+      }
+
+      const refundTxId = randomUUID();
+      const isFullRefundHint = alreadySucceeded + refundAmountVnd >= chargeAmountVnd;
+      await tx.query(
+        `INSERT INTO payment_transactions (
+           id, order_id, order_code, provider, tx_type, amount_vnd,
+           gateway_fee_vnd, net_settled_vnd, status,
+           provider_tx_id, idempotency_key, signature_verified,
+           raw_payload_jsonb, paid_at
+         ) VALUES ($1, $2, $3, $4, 'REFUND', $5, 0, NULL, 'PENDING', NULL, $6, FALSE, $7::jsonb, NULL)`,
+        [
+          refundTxId,
+          chargeTx.order_id,
+          chargeTx.order_code,
+          chargeTx.provider,
+          refundAmountVnd,
+          params.refundIdempotencyKey,
+          JSON.stringify({
+            ...params.extraMeta,
+            originalChargeId: chargeTx.id,
+            reason: params.reason,
+            fullRefund: isFullRefundHint,
+            phase: 'OUTBOX_PHASE_1_PENDING',
+            correlationId: params.correlationId,
+          }),
+        ],
+      );
+
+      return {
+        action: 'EXECUTE' as const,
+        chargeTx,
+        chargeAmountVnd,
+        refundTxId,
+        refundAmountVnd,
+        isFullRefundHint,
+      };
+    });
+
+    if (phase1.action === 'EXISTING') {
+      return {
+        refunded: false,
+        pendingManual: phase1.pendingManual,
+        refundTxId: phase1.refundTxId,
+        refundAmountVnd: phase1.refundAmountVnd,
+      };
+    }
+    if (phase1.action === 'NOOP') {
+      return { refunded: false, pendingManual: false, refundTxId: null, refundAmountVnd: 0 };
+    }
+
+    const providerRefund = await this.invokeProviderRefundSafely(
+      phase1.chargeTx,
+      phase1.refundAmountVnd,
+      phase1.isFullRefundHint,
+      params.reason,
+      null,
+    );
+
+    const requiresManualPayout = !providerRefund.ok || Boolean(providerRefund.pendingManualPayout);
+    const providerRefundId =
+      providerRefund.providerRefundId ??
+      (requiresManualPayout
+        ? `PENDING-REF-${phase1.refundTxId.slice(0, 8).toUpperCase()}`
+        : `REF-${phase1.refundTxId.slice(0, 8).toUpperCase()}`);
+
+    if (requiresManualPayout) {
+      await this.db.transaction(async (tx) => {
+        await tx.query(`SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`, [
+          phase1.chargeTx.id,
+        ]);
+        await tx.query(`SELECT id FROM payment_transactions WHERE id = $1 FOR UPDATE`, [
+          phase1.refundTxId,
+        ]);
+        await tx.query(
+          `UPDATE payment_transactions
+           SET status = 'PENDING', provider_tx_id = $2, signature_verified = FALSE,
+               raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $3::jsonb,
+               paid_at = NULL
+           WHERE id = $1 AND status = 'PENDING'`,
+          [
+            phase1.refundTxId,
+            providerRefundId,
+            JSON.stringify({
+              pendingManualPayout: true,
+              providerMode: providerRefund.mode,
+              providerCode: providerRefund.providerCode,
+              providerMessage: providerRefund.message,
+              rawProviderResponse: providerRefund.rawResponse ?? null,
+            }),
+          ],
+        );
+      });
+    } else {
+      await this.finalizeSucceededRefundTx({
+        fallbackCharge: phase1.chargeTx,
+        originalAmountVnd: phase1.chargeAmountVnd,
+        refundId: phase1.refundTxId,
+        amountVnd: phase1.refundAmountVnd,
+        providerRefundTxId: providerRefundId,
+        refundedAt: new Date().toISOString(),
+        rmaId: params.rmaId ?? null,
+        reason: params.reason,
+        correlationId: params.correlationId,
+        setNetSettled: true,
+        mergeRawPayload: {
+          pendingManualPayout: false,
+          providerMode: providerRefund.mode,
+          providerCode: providerRefund.providerCode,
+          providerMessage: providerRefund.message,
+          rawProviderResponse: providerRefund.rawResponse ?? null,
+        },
+      });
+    }
+
+    return {
+      refunded: !requiresManualPayout,
+      pendingManual: requiresManualPayout,
+      refundTxId: phase1.refundTxId,
+      refundAmountVnd: phase1.refundAmountVnd,
+    };
+  }
+
   /**
    * B2 Consumer: Receives `order.cancelled_paid` via RabbitMQ/Outbox and idempotently
-   * creates a full `REFUND` record in `payment_transactions` (deduped via BOTH
-   * `processed_events(consumer_group, event_id)` and `idempotency_key`).
+   * executes a real gateway refund (or books a PENDING manual-payout refund for live SePay/bank transfer).
    */
   async handleOrderCancelledPaidEvent(
     eventId: string,
@@ -4474,6 +3164,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     processed: boolean;
     duplicate: boolean;
     refunded: boolean;
+    pendingManual?: boolean;
     refundTxId: string | null;
     refundAmountVnd: number;
   }> {
@@ -4493,132 +3184,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const payload = parsed.data;
-    const outcome = await consumeEventIdempotently(
-      this.db,
-      'payment-promo',
-      eventId,
-      async (tx) => {
-        const refundIdempotencyKey = `cancel-refund:${payload.orderId}`;
-
-        // Lock CHARGE row FOR UPDATE first so concurrent refunds serialize cleanly
-        const chargeRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'CHARGE'
-          ORDER BY created_at DESC
-          LIMIT 1
-          FOR UPDATE
-          `,
-          [payload.orderId],
-        );
-
-        // Secondary guard: idempotency_key dedup even across different eventIds
-        const existingRefundRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE idempotency_key = $1 AND tx_type = 'REFUND'
-          LIMIT 1
-          `,
-          [refundIdempotencyKey],
-        );
-        if (existingRefundRes.rows[0]) {
-          return {
-            refunded: false,
-            refundTxId: existingRefundRes.rows[0].id,
-            refundAmountVnd: Number(existingRefundRes.rows[0].amount_vnd ?? 0),
-          };
-        }
-
-        const chargeTx = chargeRes.rows[0];
-        if (
-          !chargeTx ||
-          !(
-            [
-              PaymentTransactionStatus.SUCCEEDED,
-              PaymentTransactionStatus.LATE_SUCCEEDED,
-              PaymentTransactionStatus.REFUNDED,
-            ] as PaymentTransactionStatus[]
-          ).includes(chargeTx.status)
-        ) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundedRes = await tx.query<{
-          reserved_total: string | number | bigint;
-          succeeded_total: string | number | bigint;
-        }>(
-          `
-          SELECT
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status IN ('PENDING', 'SUCCEEDED')), 0) AS reserved_total,
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status = 'SUCCEEDED'), 0) AS succeeded_total
-          FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'REFUND'
-          `,
-          [payload.orderId],
-        );
-        const alreadyReservedOrRefunded = Number(refundedRes.rows[0]?.reserved_total ?? 0);
-        const alreadySucceeded = Number(refundedRes.rows[0]?.succeeded_total ?? 0);
-        const chargeAmountVnd = Number(chargeTx.amount_vnd);
-        const netRefundable = Math.max(0, chargeAmountVnd - alreadyReservedOrRefunded);
-        const refundAmountVnd = Math.min(netRefundable, payload.refundAmountVnd);
-        if (refundAmountVnd <= 0) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundTxId = randomUUID();
-        const providerRefundId = `AUTO-CANCEL-REF-${refundTxId.slice(0, 8).toUpperCase()}`;
-        await tx.query(
-          `
-          INSERT INTO payment_transactions (
-            id, order_id, order_code, provider, tx_type, amount_vnd,
-            gateway_fee_vnd, net_settled_vnd, status,
-            provider_tx_id, idempotency_key, signature_verified,
-            raw_payload_jsonb, paid_at
-          )
-          VALUES (
-            $1, $2, $3, $4, 'REFUND', $5,
-            0, $6, 'SUCCEEDED',
-            $7, $8, TRUE,
-            $9::jsonb, NOW()
-          )
-          `,
-          [
-            refundTxId,
-            chargeTx.order_id,
-            chargeTx.order_code,
-            chargeTx.provider,
-            refundAmountVnd,
-            -refundAmountVnd,
-            providerRefundId,
-            refundIdempotencyKey,
-            JSON.stringify({
-              source: EVENT_NAMES.ORDER_CANCELLED_PAID,
-              eventId,
-              originalChargeId: chargeTx.id,
-              reason: payload.reason,
-              cancelledBy: payload.cancelledBy ?? null,
-              cancelledAt: payload.cancelledAt,
-              correlationId,
-            }),
-          ],
-        );
-
-        if (alreadySucceeded + refundAmountVnd >= chargeAmountVnd) {
-          await tx.query(
-            `
-            UPDATE payment_transactions
-            SET status = 'REFUNDED'
-            WHERE id = $1
-            `,
-            [chargeTx.id],
-          );
-        }
-
-        return { refunded: true, refundTxId, refundAmountVnd };
-      },
-    );
-
-    if (outcome.duplicate) {
+    if (await this.isEventProcessed(eventId)) {
       return {
         processed: false,
         duplicate: true,
@@ -4628,22 +3194,45 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
-    if (outcome.result?.refunded && outcome.result.refundTxId && this.receiptsService) {
-      await this.receiptsService
-        .issueReceipt(
-          {
-            orderId: payload.orderId,
-            orderCode: payload.orderCode,
-            paymentTxId: outcome.result.refundTxId,
-            receiptType: ReceiptType.REFUND_VOUCHER,
-            amountVnd: outcome.result.refundAmountVnd,
-            paymentMethod: payload.provider ?? 'VIETQR',
-            paidAt: payload.cancelledAt,
-            reason: payload.reason,
-          },
-          correlationId,
-        )
-        .catch(() => undefined);
+    const refundOutcome = await this.executeOutboxGatewayRefund({
+      orderId: payload.orderId,
+      requestedAmountVnd: payload.refundAmountVnd,
+      refundIdempotencyKey: `cancel-refund:${payload.orderId}`,
+      reason: payload.reason ?? 'Hủy đơn hàng đã thanh toán',
+      extraMeta: {
+        source: EVENT_NAMES.ORDER_CANCELLED_PAID,
+        eventId,
+        cancelledBy: payload.cancelledBy ?? null,
+        cancelledAt: payload.cancelledAt,
+      },
+      correlationId,
+    });
+
+    if (refundOutcome.refunded && refundOutcome.refundTxId) {
+      await this.issueRefundVoucherNonFatal(
+        {
+          orderId: payload.orderId,
+          orderCode: payload.orderCode,
+          paymentTxId: refundOutcome.refundTxId,
+          amountVnd: refundOutcome.refundAmountVnd,
+          paymentMethod: payload.provider ?? 'VIETQR',
+          paidAt: payload.cancelledAt,
+          reason: payload.reason,
+        },
+        correlationId,
+      );
+      await this.autoAdjustEInvoiceForRefundNonFatal(
+        {
+          orderId: payload.orderId,
+          orderCode: payload.orderCode,
+          rmaId: refundOutcome.refundTxId,
+          refundAmountVnd: refundOutcome.refundAmountVnd,
+          isPartialRefund: false,
+          reason: payload.reason ?? 'Hủy đơn hàng đã thanh toán',
+          actorId: payload.cancelledBy ?? 'SYSTEM_ORDER_CANCEL',
+        },
+        correlationId,
+      );
     }
 
     if (this.affiliateAttributionService) {
@@ -4656,19 +3245,20 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         .catch(() => undefined);
     }
 
+    await tryClaimProcessedEvent(this.db, 'payment-promo', eventId);
     return {
       processed: true,
       duplicate: false,
-      refunded: outcome.result?.refunded ?? false,
-      refundTxId: outcome.result?.refundTxId ?? null,
-      refundAmountVnd: outcome.result?.refundAmountVnd ?? 0,
+      refunded: refundOutcome.refunded,
+      pendingManual: refundOutcome.pendingManual,
+      refundTxId: refundOutcome.refundTxId,
+      refundAmountVnd: refundOutcome.refundAmountVnd,
     };
   }
 
   /**
    * Stage 6 Partial Item Cancel Consumer: Receives `order.item_cancelled_paid` via Outbox/RabbitMQ
-   * and idempotently books a partial `REFUND` transaction (deduped by BOTH `processed_events` AND
-   * `idempotency_key = 'item-cancel-refund:' + orderId + ':' + orderItemId + ':' + cancelledQty`).
+   * and idempotently executes a partial gateway refund (or books PENDING manual payout for live SePay).
    */
   async handleOrderItemCancelledPaidEvent(
     eventId: string,
@@ -4678,6 +3268,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     processed: boolean;
     duplicate: boolean;
     refunded: boolean;
+    pendingManual?: boolean;
     refundTxId: string | null;
     refundAmountVnd: number;
   }> {
@@ -4697,134 +3288,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const payload = parsed.data;
-    const outcome = await consumeEventIdempotently(
-      this.db,
-      'payment-promo',
-      eventId,
-      async (tx) => {
-        const expectedPrefix = `order.item_cancelled_paid:${payload.orderId}:${payload.orderItemId}:`;
-        const cumulativeSuffix = eventId.startsWith(expectedPrefix)
-          ? eventId.slice(expectedPrefix.length) || String(payload.cancelledQty)
-          : String(payload.cancelledQty);
-        const refundIdempotencyKey = `item-cancel-refund:${payload.orderId}:${payload.orderItemId}:${cumulativeSuffix}`;
-
-        // Lock CHARGE row FOR UPDATE first so concurrent partial refunds serialize cleanly
-        const chargeRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'CHARGE'
-          ORDER BY created_at DESC
-          LIMIT 1
-          FOR UPDATE
-          `,
-          [payload.orderId],
-        );
-
-        const existingRefundRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE idempotency_key = $1 AND tx_type = 'REFUND'
-          LIMIT 1
-          `,
-          [refundIdempotencyKey],
-        );
-        if (existingRefundRes.rows[0]) {
-          return {
-            refunded: false,
-            refundTxId: existingRefundRes.rows[0].id,
-            refundAmountVnd: Number(existingRefundRes.rows[0].amount_vnd ?? 0),
-          };
-        }
-
-        const chargeTx = chargeRes.rows[0];
-        if (
-          !chargeTx ||
-          !(
-            [
-              PaymentTransactionStatus.SUCCEEDED,
-              PaymentTransactionStatus.LATE_SUCCEEDED,
-              PaymentTransactionStatus.REFUNDED,
-            ] as PaymentTransactionStatus[]
-          ).includes(chargeTx.status)
-        ) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundedRes = await tx.query<{
-          reserved_total: string | number | bigint;
-          succeeded_total: string | number | bigint;
-        }>(
-          `
-          SELECT
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status IN ('PENDING', 'SUCCEEDED')), 0) AS reserved_total,
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status = 'SUCCEEDED'), 0) AS succeeded_total
-          FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'REFUND'
-          `,
-          [payload.orderId],
-        );
-        const alreadyReservedOrRefunded = Number(refundedRes.rows[0]?.reserved_total ?? 0);
-        const alreadySucceeded = Number(refundedRes.rows[0]?.succeeded_total ?? 0);
-        const chargeAmountVnd = Number(chargeTx.amount_vnd);
-        const netRefundable = Math.max(0, chargeAmountVnd - alreadyReservedOrRefunded);
-        const refundAmountVnd = Math.min(netRefundable, payload.refundAmountVnd);
-        if (refundAmountVnd <= 0) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundTxId = randomUUID();
-        const providerRefundId = `PARTIAL-CANCEL-REF-${refundTxId.slice(0, 8).toUpperCase()}`;
-        await tx.query(
-          `
-          INSERT INTO payment_transactions (
-            id, order_id, order_code, provider, tx_type, amount_vnd,
-            gateway_fee_vnd, net_settled_vnd, status,
-            provider_tx_id, idempotency_key, signature_verified,
-            raw_payload_jsonb, paid_at
-          )
-          VALUES (
-            $1, $2, $3, $4, 'REFUND', $5,
-            0, $6, 'SUCCEEDED',
-            $7, $8, TRUE,
-            $9::jsonb, NOW()
-          )
-          `,
-          [
-            refundTxId,
-            chargeTx.order_id,
-            chargeTx.order_code,
-            chargeTx.provider,
-            refundAmountVnd,
-            -refundAmountVnd,
-            providerRefundId,
-            refundIdempotencyKey,
-            JSON.stringify({
-              source: EVENT_NAMES.ORDER_ITEM_CANCELLED_PAID,
-              eventId,
-              originalChargeId: chargeTx.id,
-              orderItemId: payload.orderItemId,
-              skuId: payload.skuId,
-              cancelledQty: payload.cancelledQty,
-              reason: payload.reason,
-              cancelledBy: payload.cancelledBy ?? null,
-              cancelledAt: payload.cancelledAt,
-              correlationId,
-            }),
-          ],
-        );
-
-        if (alreadySucceeded + refundAmountVnd >= chargeAmountVnd) {
-          await tx.query(
-            `UPDATE payment_transactions SET status = 'REFUNDED' WHERE id = $1`,
-            [chargeTx.id],
-          );
-        }
-
-        return { refunded: true, refundTxId, refundAmountVnd };
-      },
-    );
-
-    if (outcome.duplicate) {
+    if (await this.isEventProcessed(eventId)) {
       return {
         processed: false,
         duplicate: true,
@@ -4834,30 +3298,62 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
-    if (outcome.result?.refunded && outcome.result.refundTxId && this.receiptsService) {
-      await this.receiptsService
-        .issueReceipt(
-          {
-            orderId: payload.orderId,
-            orderCode: payload.orderCode,
-            paymentTxId: outcome.result.refundTxId,
-            receiptType: ReceiptType.REFUND_VOUCHER,
-            amountVnd: outcome.result.refundAmountVnd,
-            paymentMethod: payload.provider ?? 'VIETQR',
-            paidAt: payload.cancelledAt,
-            reason: payload.reason,
-          },
-          correlationId,
-        )
-        .catch(() => undefined);
+    const expectedPrefix = `order.item_cancelled_paid:${payload.orderId}:${payload.orderItemId}:`;
+    const cumulativeSuffix = eventId.startsWith(expectedPrefix)
+      ? eventId.slice(expectedPrefix.length) || String(payload.cancelledQty)
+      : String(payload.cancelledQty);
+    const refundIdempotencyKey = `item-cancel-refund:${payload.orderId}:${payload.orderItemId}:${cumulativeSuffix}`;
+
+    const refundOutcome = await this.executeOutboxGatewayRefund({
+      orderId: payload.orderId,
+      requestedAmountVnd: payload.refundAmountVnd,
+      refundIdempotencyKey,
+      reason: payload.reason ?? 'Hủy một phần sản phẩm trong đơn đã thanh toán',
+      extraMeta: {
+        source: EVENT_NAMES.ORDER_ITEM_CANCELLED_PAID,
+        eventId,
+        orderItemId: payload.orderItemId,
+        skuId: payload.skuId,
+        cancelledQty: payload.cancelledQty,
+        cancelledBy: payload.cancelledBy ?? null,
+        cancelledAt: payload.cancelledAt,
+      },
+      correlationId,
+    });
+
+    if (refundOutcome.refunded && refundOutcome.refundTxId) {
+      await this.issueRefundVoucherNonFatal(
+        {
+          orderId: payload.orderId,
+          orderCode: payload.orderCode,
+          paymentTxId: refundOutcome.refundTxId,
+          amountVnd: refundOutcome.refundAmountVnd,
+          paymentMethod: payload.provider ?? 'VIETQR',
+          paidAt: payload.cancelledAt,
+          reason: payload.reason,
+        },
+        correlationId,
+      );
+      await this.autoAdjustEInvoiceForRefundNonFatal(
+        {
+          orderId: payload.orderId,
+          orderCode: payload.orderCode,
+          rmaId: refundOutcome.refundTxId,
+          refundAmountVnd: refundOutcome.refundAmountVnd,
+          isPartialRefund: true,
+          reason: payload.reason ?? 'Hủy một phần sản phẩm trong đơn đã thanh toán',
+          actorId: payload.cancelledBy ?? 'SYSTEM_ITEM_CANCEL',
+        },
+        correlationId,
+      );
     }
 
-    if (this.affiliateAttributionService && (outcome.result?.refundAmountVnd ?? payload.refundAmountVnd) > 0) {
+    if (this.affiliateAttributionService && (refundOutcome.refundAmountVnd || payload.refundAmountVnd) > 0) {
       await this.affiliateAttributionService
         .clawbackForRmaRefund({
           orderId: payload.orderId,
           orderCode: payload.orderCode,
-          refundAmountVnd: outcome.result?.refundAmountVnd ?? payload.refundAmountVnd,
+          refundAmountVnd: refundOutcome.refundAmountVnd || payload.refundAmountVnd,
           isFullRefund: false,
           reason: payload.reason ?? 'Khấu trừ hoa hồng do hủy một phần sản phẩm trong đơn',
           eventId,
@@ -4865,12 +3361,14 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         .catch(() => undefined);
     }
 
+    await tryClaimProcessedEvent(this.db, 'payment-promo', eventId);
     return {
       processed: true,
       duplicate: false,
-      refunded: outcome.result?.refunded ?? false,
-      refundTxId: outcome.result?.refundTxId ?? null,
-      refundAmountVnd: outcome.result?.refundAmountVnd ?? 0,
+      refunded: refundOutcome.refunded,
+      pendingManual: refundOutcome.pendingManual,
+      refundTxId: refundOutcome.refundTxId,
+      refundAmountVnd: refundOutcome.refundAmountVnd,
     };
   }
 
@@ -4923,7 +3421,12 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           [payload.orderId],
         );
         const existing = chargeRes.rows[0];
-        const amountVnd = existing ? Number(existing.amount_vnd) : payload.amountVnd;
+        // The order can shrink after checkout (an item cancelled), so a delivery books what was collected.
+        // A settlement covers one parcel only, so it never changes the amount.
+        const keepsAmount =
+          existing &&
+          (existing.status !== PaymentTransactionStatus.PENDING || eventId.includes(':settlement:'));
+        const amountVnd = keepsAmount ? Number(existing.amount_vnd) : payload.amountVnd;
         const gatewayFeeVnd =
           payload.gatewayFeeVnd ?? computeGatewayFeeVnd(PaymentProvider.COD, amountVnd);
         const netSettledVnd =
@@ -4950,7 +3453,8 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
                 paid_at = COALESCE(paid_at, $3::timestamptz),
                 gateway_fee_vnd = $4,
                 net_settled_vnd = $5,
-                raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $6::jsonb
+                raw_payload_jsonb = COALESCE(raw_payload_jsonb, '{}'::jsonb) || $6::jsonb,
+                amount_vnd = $7
               WHERE id = $1
               `,
               [
@@ -4970,6 +3474,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
                   netSettledVnd,
                   correlationId,
                 }),
+                amountVnd,
               ],
             );
             updated = true;
@@ -5015,24 +3520,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           updated = true;
         }
 
-        // Redeem any locked vouchers on COD collection
-        await tx.query(
-          `
-          UPDATE voucher_redemptions
-          SET status = 'REDEEMED'
-          WHERE order_id = $1 AND status = 'LOCKED'
-          `,
-          [payload.orderId],
-        );
-
-        await tx.query(
-          `
-          UPDATE voucher_code_pools
-          SET status = 'REDEEMED', redeemed_at = NOW()
-          WHERE redeemed_order_id = $1 AND status = 'LOCKED'
-          `,
-          [payload.orderId],
-        );
+        await this.redeemLockedVouchers(tx, payload.orderId);
 
         return { updated, transactionId, gatewayFeeVnd, netSettledVnd };
       },
@@ -5086,6 +3574,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     processed: boolean;
     duplicate: boolean;
     refunded: boolean;
+    pendingManual?: boolean;
     refundTxId: string | null;
     refundAmountVnd: number;
   }> {
@@ -5105,128 +3594,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const payload = parsed.data;
-    const outcome = await consumeEventIdempotently(
-      this.db,
-      'payment-promo',
-      eventId,
-      async (tx) => {
-        const idempotencyKey = `rma-refund:${payload.rmaId}`;
-
-        // Lock CHARGE row FOR UPDATE first so concurrent RMA refunds serialize cleanly
-        const chargeRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'CHARGE'
-          ORDER BY created_at DESC
-          LIMIT 1
-          FOR UPDATE
-          `,
-          [payload.orderId],
-        );
-
-        const existingRes = await tx.query<PaymentTransactionRow>(
-          `
-          SELECT * FROM payment_transactions
-          WHERE tx_type = 'REFUND'
-            AND (idempotency_key = $1 OR raw_payload_jsonb->>'rmaId' = $2)
-          LIMIT 1
-          `,
-          [idempotencyKey, payload.rmaId],
-        );
-        if (existingRes.rows[0]) {
-          return {
-            refunded: false,
-            refundTxId: existingRes.rows[0].id,
-            refundAmountVnd: Number(existingRes.rows[0].amount_vnd ?? 0),
-          };
-        }
-
-        const chargeTx = chargeRes.rows[0];
-        if (
-          !chargeTx ||
-          !(
-            [
-              PaymentTransactionStatus.SUCCEEDED,
-              PaymentTransactionStatus.LATE_SUCCEEDED,
-            ] as PaymentTransactionStatus[]
-          ).includes(chargeTx.status)
-        ) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundedRes = await tx.query<{
-          reserved_total: string | number | bigint;
-          succeeded_total: string | number | bigint;
-        }>(
-          `
-          SELECT
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status IN ('PENDING', 'SUCCEEDED')), 0) AS reserved_total,
-            COALESCE(SUM(amount_vnd) FILTER (WHERE status = 'SUCCEEDED'), 0) AS succeeded_total
-          FROM payment_transactions
-          WHERE order_id = $1 AND tx_type = 'REFUND'
-          `,
-          [payload.orderId],
-        );
-        const alreadyReservedOrRefunded = Number(refundedRes.rows[0]?.reserved_total ?? 0);
-        const alreadySucceeded = Number(refundedRes.rows[0]?.succeeded_total ?? 0);
-        const chargeAmountVnd = Number(chargeTx.amount_vnd);
-        const netRefundable = Math.max(0, chargeAmountVnd - alreadyReservedOrRefunded);
-        const refundAmountVnd = Math.min(netRefundable, payload.refundAmountVnd);
-        if (refundAmountVnd <= 0) {
-          return { refunded: false, refundTxId: null, refundAmountVnd: 0 };
-        }
-
-        const refundTxId = randomUUID();
-        const providerRefundId = `RMA-REF-${refundTxId.slice(0, 8).toUpperCase()}`;
-        await tx.query(
-          `
-          INSERT INTO payment_transactions (
-            id, order_id, order_code, provider, tx_type, amount_vnd,
-            gateway_fee_vnd, net_settled_vnd, status,
-            provider_tx_id, idempotency_key, signature_verified,
-            raw_payload_jsonb, paid_at
-          )
-          VALUES (
-            $1, $2, $3, $4, 'REFUND', $5,
-            0, $6, 'SUCCEEDED',
-            $7, $8, TRUE,
-            $9::jsonb, NOW()
-          )
-          `,
-          [
-            refundTxId,
-            chargeTx.order_id,
-            chargeTx.order_code,
-            chargeTx.provider,
-            refundAmountVnd,
-            -refundAmountVnd,
-            providerRefundId,
-            idempotencyKey,
-            JSON.stringify({
-              source: EVENT_NAMES.RMA_REFUND_APPROVED,
-              eventId,
-              rmaId: payload.rmaId,
-              originalChargeId: chargeTx.id,
-              reason: payload.reason ?? 'RMA refund approved',
-              approvedBy: payload.approvedBy ?? null,
-              approvedAt: payload.approvedAt,
-              correlationId,
-            }),
-          ],
-        );
-
-        if (alreadySucceeded + refundAmountVnd >= chargeAmountVnd) {
-          await tx.query(
-            `UPDATE payment_transactions SET status = 'REFUNDED' WHERE id = $1`,
-            [chargeTx.id],
-          );
-        }
-
-        return { refunded: true, refundTxId, refundAmountVnd };
-      },
-    );
-
-    if (outcome.duplicate) {
+    if (await this.isEventProcessed(eventId)) {
       return {
         processed: false,
         duplicate: true,
@@ -5236,53 +3604,56 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
+    const refundOutcome = await this.executeOutboxGatewayRefund({
+      orderId: payload.orderId,
+      requestedAmountVnd: payload.refundAmountVnd,
+      refundIdempotencyKey: `rma-refund:${payload.rmaId}`,
+      rmaId: payload.rmaId,
+      reason: payload.reason ?? 'RMA refund approved',
+      extraMeta: {
+        source: EVENT_NAMES.RMA_REFUND_APPROVED,
+        eventId,
+        rmaId: payload.rmaId,
+        approvedBy: payload.approvedBy ?? null,
+        approvedAt: payload.approvedAt,
+      },
+      correlationId,
+    });
+
     const effectiveRefundAmount =
-      outcome.result?.refundAmountVnd && outcome.result.refundAmountVnd > 0
-        ? outcome.result.refundAmountVnd
-        : payload.refundAmountVnd;
+      refundOutcome.refundAmountVnd > 0 ? refundOutcome.refundAmountVnd : payload.refundAmountVnd;
     const effectiveOrderCode = payload.orderCode || `ORD-${payload.orderId.slice(0, 8).toUpperCase()}`;
 
-    if (effectiveRefundAmount > 0 && this.receiptsService) {
-      await this.receiptsService
-        .issueReceipt(
-          {
-            orderId: payload.orderId,
-            orderCode: effectiveOrderCode,
-            paymentTxId: outcome.result?.refundTxId ?? null,
-            rmaId: UUID_REGEX.test(payload.rmaId) ? payload.rmaId : null,
-            receiptType: ReceiptType.REFUND_VOUCHER,
-            amountVnd: effectiveRefundAmount,
-            paymentMethod: 'RMA_REFUND',
-            paidAt: payload.approvedAt,
-            buyerEmail: payload.customerEmail ?? null,
-            buyerPhone: payload.customerPhone ?? null,
-            reason: payload.reason ?? 'Hoàn tiền theo yêu cầu RMA đã duyệt',
-            items: (payload.rmaItems ?? []).map((it) => ({
-              orderItemId: it.orderItemId,
-              skuCode: it.skuCode,
-              productName: it.itemName || it.productName || 'Sản phẩm trả hàng RMA',
-              qty: it.qty,
-              unitPriceVnd: it.netRefundableUnitVnd ?? it.unitPriceVnd ?? Math.round(effectiveRefundAmount / Math.max(1, it.qty)),
-              lineTotalVnd: it.refundLineVnd ?? (it.netRefundableUnitVnd ?? it.unitPriceVnd ?? 0) * it.qty,
-            })),
-          },
-          correlationId,
-        )
-        .catch((err: unknown) => {
-          this.logger.warn(
-            {
-              rmaId: payload.rmaId,
-              orderId: payload.orderId,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            'Non-fatal error issuing REFUND_VOUCHER receipt on rma.refund_approved',
-          );
-        });
-    }
-
-    if (effectiveRefundAmount > 0 && this.einvoiceService && UUID_REGEX.test(payload.rmaId)) {
-      await this.einvoiceService
-        .autoAdjustForRmaRefund(
+    if (!refundOutcome.pendingManual && effectiveRefundAmount > 0) {
+      await this.issueRefundVoucherNonFatal(
+        {
+          orderId: payload.orderId,
+          orderCode: effectiveOrderCode,
+          paymentTxId: refundOutcome.refundTxId,
+          rmaId: UUID_REGEX.test(payload.rmaId) ? payload.rmaId : null,
+          amountVnd: effectiveRefundAmount,
+          paymentMethod: 'RMA_REFUND',
+          paidAt: payload.approvedAt,
+          buyerEmail: payload.customerEmail ?? null,
+          buyerPhone: payload.customerPhone ?? null,
+          reason: payload.reason ?? 'Hoàn tiền theo yêu cầu RMA đã duyệt',
+          items: (payload.rmaItems ?? []).map((it) => ({
+            orderItemId: it.orderItemId,
+            skuCode: it.skuCode,
+            productName: it.itemName || it.productName || 'Sản phẩm trả hàng RMA',
+            qty: it.qty,
+            unitPriceVnd:
+              it.netRefundableUnitVnd ??
+              it.unitPriceVnd ??
+              Math.round(effectiveRefundAmount / Math.max(1, it.qty)),
+            lineTotalVnd:
+              it.refundLineVnd ?? (it.netRefundableUnitVnd ?? it.unitPriceVnd ?? 0) * it.qty,
+          })),
+        },
+        correlationId,
+      );
+      if (UUID_REGEX.test(payload.rmaId)) {
+        await this.autoAdjustEInvoiceForRefundNonFatal(
           {
             orderId: payload.orderId,
             orderCode: payload.orderCode,
@@ -5293,22 +3664,9 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             actorId: payload.approvedBy ?? 'SYSTEM_RMA',
             rmaItems: payload.rmaItems,
           },
-          {
-            actorId: payload.approvedBy ?? 'SYSTEM_RMA',
-            actorRole: 'SYSTEM',
-            correlationId,
-          },
-        )
-        .catch((err: unknown) => {
-          this.logger.warn(
-            {
-              rmaId: payload.rmaId,
-              orderId: payload.orderId,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            'Non-fatal error auto-issuing ADJUSTMENT_DECREASE E-Invoice on rma.refund_approved',
-          );
-        });
+          correlationId,
+        );
+      }
     }
 
     if (effectiveRefundAmount > 0 && this.affiliateAttributionService) {
@@ -5334,12 +3692,14 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         });
     }
 
+    await tryClaimProcessedEvent(this.db, 'payment-promo', eventId);
     return {
       processed: true,
       duplicate: false,
-      refunded: outcome.result?.refunded ?? false,
-      refundTxId: outcome.result?.refundTxId ?? null,
-      refundAmountVnd: outcome.result?.refundAmountVnd ?? 0,
+      refunded: refundOutcome.refunded,
+      pendingManual: refundOutcome.pendingManual,
+      refundTxId: refundOutcome.refundTxId,
+      refundAmountVnd: refundOutcome.refundAmountVnd,
     };
   }
 

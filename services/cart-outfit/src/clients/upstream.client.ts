@@ -57,7 +57,7 @@ const DEFAULT_PACKAGING_OPTIONS: readonly PackagingOptionInfo[] = [
   {
     id: 'hop-lua-co-dien',
     code: 'hop-lua-co-dien',
-    name: 'Hộp Lụa Cổ Điển Ivory',
+    name: 'Hộp Quà Nam Tối Giản YaMe',
     priceVnd: 80_000,
     isDefault: false,
   },

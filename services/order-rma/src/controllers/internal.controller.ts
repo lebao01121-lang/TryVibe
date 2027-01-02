@@ -6,11 +6,18 @@ import {
   HttpCode,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Post,
   Query,
 } from '@nestjs/common';
-import { createApiResponse, type ApiResponse } from '@atelier/contracts';
+import {
+  createApiResponse,
+  type AdminOrdersRmaKpiCountsDto,
+  type ApiResponse,
+  type MirroredExternalOrderSummary,
+  type OrderTransferReferenceResolveResponse,
+} from '@atelier/contracts';
 import {
   getOrCreateCorrelationId,
   getOrCreateTraceparent,
@@ -18,13 +25,11 @@ import {
 } from '@atelier/observability';
 import { assertInternalSecret, extractHeader } from '../common/api-exception';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
+import { OrderMessagingLifecycleService } from '../infra/order-messaging.service';
 import {
   OrderRmaService,
-  type CampaignRevenueSummaryDto,
-  type InternalAttributionSummaryDto,
-  type InternalRfmMetricsResponseDto,
+  type ExtendedOrderDTO,
   type KolSeedingOrderResult,
-  type KolSeedingSummaryDto,
   type OrderEInvoicePayloadDto,
 } from '../services/order-rma.service';
 import { extractOrderActor } from './orders.controller';
@@ -34,7 +39,66 @@ export class InternalOrderController {
   constructor(
     @Inject(ORDER_CONFIG_TOKEN) private readonly config: OrderRmaConfig,
     private readonly orderRmaService: OrderRmaService,
+    @Optional() private readonly orderMessaging?: OrderMessagingLifecycleService,
   ) {}
+
+  @Post('events/outbox')
+  @HttpCode(HttpStatus.OK)
+  async handleOutboxEventRelay(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Record<string, unknown>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const traceparent = getOrCreateTraceparent(headers);
+
+    const envelope =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const routingKey = String(
+      envelope.routingKey ??
+        envelope.eventName ??
+        envelope.eventType ??
+        extractHeader(headers, 'x-outbox-routing-key') ??
+        '',
+    ).trim();
+    const eventId = String(
+      envelope.eventId ??
+        extractHeader(headers, 'x-outbox-event-id') ??
+        correlationId,
+    ).trim();
+    const payload =
+      envelope.payload &&
+      typeof envelope.payload === 'object' &&
+      !Array.isArray(envelope.payload)
+        ? (envelope.payload as Record<string, unknown>)
+        : envelope;
+
+    const trace = { correlationId, traceparent };
+    const result = this.orderMessaging
+      ? await this.orderMessaging.consumeDomainEvent(routingKey, eventId, payload, trace)
+      : await new OrderMessagingLifecycleService(
+          this.config,
+          undefined as never,
+          this.orderRmaService,
+        ).consumeDomainEvent(routingKey, eventId, payload, trace);
+
+    return createApiResponse(
+      {
+        ok: true,
+        routingKey,
+        eventId,
+        handled: result.ignored !== true,
+        duplicate: Boolean(result.deduplicated),
+        result,
+      },
+      {
+        correlationId,
+        service: SERVICE_NAME,
+      },
+    );
+  }
 
   @Post('events/payment-succeeded')
   @HttpCode(HttpStatus.OK)
@@ -128,28 +192,13 @@ export class InternalOrderController {
     );
   }
 
-  @Get('orders/rfm-metrics')
-  async getRfmMetricsAlias(
+  @Get(['kpi-counts', 'orders/kpi-counts'])
+  async getInternalKpiCounts(
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<InternalRfmMetricsResponseDto>> {
+  ): Promise<ApiResponse<AdminOrdersRmaKpiCountsDto>> {
     assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getInternalRfmMetrics();
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('orders/attribution-summary')
-  async getAttributionSummaryAlias(
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<InternalAttributionSummaryDto>> {
-    assertInternalSecret(headers, this.config.internalServiceSecret);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getInternalAttributionSummary({ from, to });
+    const data = await this.orderRmaService.getAdminKpiCounts();
     return createApiResponse(data, {
       correlationId,
       service: SERVICE_NAME,
@@ -173,23 +222,45 @@ export class InternalOrderController {
     });
   }
 
-  @Get('orders/kol-seeding-summary')
-  async getKolSeedingSummary(
-    @Query('campaignId') campaignId: string | undefined,
-    @Query('affiliateId') affiliateId: string | undefined,
-    @Query('affiliateCode') affiliateCode: string | undefined,
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
+  @Post('orders/mirror-external')
+  @HttpCode(HttpStatus.OK)
+  async mirrorExternalOrder(
+    @Body() body: unknown,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<KolSeedingSummaryDto>> {
+  ): Promise<ApiResponse<MirroredExternalOrderSummary>> {
     assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getKolSeedingSummary({
-      campaignId,
-      affiliateId,
-      affiliateCode,
-      from,
-      to,
+    const data = await this.orderRmaService.mirrorExternalOrder(body);
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('orders/by-external-sn')
+  async lookupOrdersByExternalSn(
+    @Query('externalOrderSn') externalOrderSn: string | undefined,
+    @Query('orderChannel') orderChannel: string | undefined,
+    @Query('externalBuyerHash') externalBuyerHash: string | undefined,
+    @Query('userId') userId: string | undefined,
+    @Query('limit') limitRaw: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      matched: boolean;
+      order: ExtendedOrderDTO | null;
+      orders: ExtendedOrderDTO[];
+    }>
+  > {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+    const data = await this.orderRmaService.lookupInternalOrdersByExternalSn({
+      externalOrderSn,
+      orderChannel,
+      externalBuyerHash,
+      userId,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
     });
     return createApiResponse(data, {
       correlationId,
@@ -197,21 +268,27 @@ export class InternalOrderController {
     });
   }
 
-  @Get('orders/campaign-revenue-summary')
-  async getCampaignRevenueSummary(
-    @Query('campaignId') campaignId: string | undefined,
-    @Query('utmCampaign') utmCampaign: string | undefined,
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
+  @Get('orders/resolve-reference')
+  async resolveOrderTransferReferenceInternal(
+    @Query('query') query: string | undefined,
+    @Query('q') q: string | undefined,
+    @Query('reference') reference: string | undefined,
+    @Query('orderCode') orderCode: string | undefined,
+    @Query('receiptNumber') receiptNumber: string | undefined,
+    @Query('transferContent') transferContent: string | undefined,
+    @Query('customerId') customerId: string | undefined,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CampaignRevenueSummaryDto>> {
+  ): Promise<ApiResponse<OrderTransferReferenceResolveResponse>> {
     assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.orderRmaService.getCampaignRevenueSummary({
-      campaignId,
-      utmCampaign,
-      from,
-      to,
+    const data = await this.orderRmaService.resolveOrderTransferReference({
+      query,
+      q,
+      reference,
+      orderCode,
+      receiptNumber,
+      transferContent,
+      customerId,
     });
     return createApiResponse(data, {
       correlationId,

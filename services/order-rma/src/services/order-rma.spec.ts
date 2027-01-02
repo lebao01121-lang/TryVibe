@@ -13,9 +13,9 @@ import {
   ShippingMethod,
 } from '@atelier/contracts';
 import type { AtelierDbExecutor } from '@atelier/db-client';
-import type {
-  CatalogSkuSnapshot,
+import {
   UpstreamServicesClient,
+  type CatalogSkuSnapshot,
 } from '../clients/upstream-services.client';
 import { ApiDomainException } from '../common/api-exception';
 import type { OrderRmaConfig } from '../config/env';
@@ -351,7 +351,7 @@ class InMemoryOrderDb {
         order.cancelled_at = now;
         order.cancel_reason = 'PAYMENT_TIMEOUT_EXPIRED';
       } else if (norm.includes('cancel_reason = $3, cancelled_by = $4')) {
-        const allowed = params.slice(4);
+        const allowed = Array.isArray(params[4]) ? params[4] : params.slice(4);
         if (!allowed.includes(order.status)) return { rows: [], rowCount: 0 };
         order.status = String(params[1]);
         order.cancelled_at = now;
@@ -393,6 +393,31 @@ class InMemoryOrderDb {
 
     // order_items
     if (norm.startsWith('INSERT INTO order_items')) {
+      if (Array.isArray(params[0])) {
+        const ids = params[0] as string[];
+        for (let i = 0; i < ids.length; i += 1) {
+          state.orderItems.push({
+            id: String(ids[i]),
+            order_id: String(params[1]),
+            product_id: String((params[2] as unknown[])[i]),
+            variant_id: String((params[3] as unknown[])[i]),
+            sku_id: String((params[4] as unknown[])[i]),
+            sku_code: String((params[5] as unknown[])[i]),
+            product_name: String((params[6] as unknown[])[i]),
+            color_name: String((params[7] as unknown[])[i]),
+            size_code: String((params[8] as unknown[])[i]),
+            image_url: ((params[9] as unknown[])[i] as string | null) ?? null,
+            unit_price_vnd: Number((params[10] as unknown[])[i]),
+            allocated_discount_vnd: Number((params[11] as unknown[])[i]),
+            net_refundable_unit_vnd: Number((params[12] as unknown[])[i]),
+            qty: Number((params[13] as unknown[])[i]),
+            bundle_group_id: ((params[14] as unknown[])[i] as string | null) ?? null,
+            is_returnable: Boolean((params[15] as unknown[])[i]),
+            supplier_batch_code: null,
+          });
+        }
+        return { rows: [], rowCount: ids.length };
+      }
       state.orderItems.push({
         id: String(params[0]),
         order_id: String(params[1]),
@@ -443,6 +468,30 @@ class InMemoryOrderDb {
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith('INSERT INTO shipments')) {
+      if (Array.isArray(params[0])) {
+        const ids = params[0] as string[];
+        const inserted: FakeShipmentRow[] = [];
+        for (let i = 0; i < ids.length; i += 1) {
+          const row: FakeShipmentRow = {
+            id: String(ids[i]),
+            order_id: String(params[1]),
+            warehouse_code: String((params[4] as unknown[])[i]),
+            carrier: String(params[2]),
+            tracking_code: String((params[5] as unknown[])[i]),
+            status: String(params[3]),
+            pack_photo_url: null,
+            cod_collect_vnd: Number((params[6] as unknown[])[i]),
+            actual_fee_vnd: null,
+            provider_mode: null,
+            expected_delivery_time: null,
+            provider_response_jsonb: null,
+            updated_at: now,
+          };
+          state.shipments.push(row);
+          inserted.push(row);
+        }
+        return { rows: inserted as unknown as T[], rowCount: inserted.length };
+      }
       const row: FakeShipmentRow = {
         id: String(params[0]),
         order_id: String(params[1]),
@@ -461,7 +510,30 @@ class InMemoryOrderDb {
       state.shipments.push(row);
       return { rows: [row] as unknown as T[], rowCount: 1 };
     }
+    if (norm.startsWith('UPDATE shipments s SET')) {
+      const ids = params[1] as string[];
+      const matched = state.shipments.filter((s) => ids.includes(s.id));
+      for (const ship of matched) {
+        ship.status = String(params[0]);
+        ship.updated_at = now;
+      }
+      return { rows: matched as unknown as T[], rowCount: matched.length };
+    }
     if (norm.startsWith('UPDATE shipments SET')) {
+      if (norm.includes('WHERE id = ANY($1::uuid[])')) {
+        const ids = params[0] as string[];
+        const matched = state.shipments.filter((s) => ids.includes(s.id));
+        for (const ship of matched) {
+          if (norm.includes('pack_photo_url = $2')) {
+            ship.pack_photo_url = String(params[1]);
+            ship.status = String(params[2]);
+          } else {
+            ship.status = String(params[1]);
+          }
+          ship.updated_at = now;
+        }
+        return { rows: matched as unknown as T[], rowCount: matched.length };
+      }
       const ship = norm.includes('WHERE order_id = $1')
         ? state.shipments.find((s) => s.order_id === params[0])
         : state.shipments.find((s) => s.id === params[0]);
@@ -514,6 +586,22 @@ class InMemoryOrderDb {
       return { rows: [], rowCount: 1 };
     }
     if (norm.startsWith('INSERT INTO rma_items')) {
+      if (Array.isArray(params[0])) {
+        const ids = params[0] as string[];
+        for (let i = 0; i < ids.length; i += 1) {
+          state.rmaItems.push({
+            id: String(ids[i]),
+            rma_id: String(params[1]),
+            order_item_id: String((params[2] as unknown[])[i]),
+            sku_id: String((params[3] as unknown[])[i]),
+            product_id: String((params[4] as unknown[])[i]),
+            size_purchased: String((params[5] as unknown[])[i]),
+            qty: Number((params[6] as unknown[])[i]),
+            supplier_batch_code: ((params[7] as unknown[])[i] as string | null) ?? null,
+          });
+        }
+        return { rows: [], rowCount: ids.length };
+      }
       state.rmaItems.push({
         id: String(params[0]),
         rma_id: String(params[1]),
@@ -525,6 +613,32 @@ class InMemoryOrderDb {
         supplier_batch_code: (params[7] as string | null) ?? null,
       });
       return { rows: [], rowCount: 1 };
+    }
+    if (norm.includes('COALESCE(SUM(ri.qty), 0)::int AS claimed_qty')) {
+      const orderId = String(params[0]);
+      const itemIds = params[1] as string[];
+      const activeRmas = new Map(
+        state.rmas
+          .filter((r) => r.order_id === orderId && r.status !== 'RMA_REJECTED' && r.status !== 'QC_FAILED')
+          .map((r) => [r.id, r]),
+      );
+      const grouped = new Map<string, { order_item_id: string; claimed_qty: number; active_size_exchange_code: string | null }>();
+      for (const ri of state.rmaItems) {
+        const r = activeRmas.get(ri.rma_id);
+        if (!r || !itemIds.includes(ri.order_item_id)) continue;
+        const cur = grouped.get(ri.order_item_id) ?? {
+          order_item_id: ri.order_item_id,
+          claimed_qty: 0,
+          active_size_exchange_code: null,
+        };
+        cur.claimed_qty += ri.qty;
+        if (r.rma_type === 'SIZE_EXCHANGE' && r.status !== 'RMA_COMPLETED') {
+          cur.active_size_exchange_code = r.rma_code;
+        }
+        grouped.set(ri.order_item_id, cur);
+      }
+      const rows = Array.from(grouped.values());
+      return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith('SELECT * FROM rma_requests WHERE return_tracking_code = $1 OR exchange_tracking_code = $1')) {
       const rows = state.rmas
@@ -797,6 +911,27 @@ function createOrderHarness(overrides?: { codTrustScore?: number; loyaltyTier?: 
         inStock: true,
       },
     ],
+    [
+      SKU_EXCHANGE_L,
+      {
+        skuId: SKU_EXCHANGE_L,
+        skuCode: 'AT-BLZ-L',
+        productId: PROD_1,
+        productSlug: 'ao-blazer-linen',
+        productName: 'Áo Blazer Linen Hữu Cơ',
+        variantId: 'var-1',
+        colorName: 'Ngà',
+        colorHex: '#F5F0E6',
+        sizeCode: 'L',
+        imageUrl: null,
+        basePriceVnd: 1_500_000,
+        salePriceVnd: 1_500_000,
+        effectivePriceVnd: 1_500_000,
+        weightGrams: 560,
+        isReturnable: true,
+        inStock: true,
+      },
+    ],
   ]);
 
   const upstream = {
@@ -984,7 +1119,7 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
   });
 
   it('executes Checkout Saga with proportional discount allocation, idempotency, and COD Risk Shield enforcement', async () => {
-    const { service, upstream, actor } = createOrderHarness({ codTrustScore: 85 });
+    const { service, actor } = createOrderHarness({ codTrustScore: 85 });
 
     // Missing Idempotency-Key -> 400
     await expect(
@@ -1048,8 +1183,9 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
       ),
     ).rejects.toMatchObject({ code: ErrorCode.COD_RISK_DEPOSIT_REQUIRED });
 
-    // With confirmCodDeposit=true -> succeeds with 20% deposit & immediate CONFIRMED + shipment
-    const codConfirmed = await service.createOrder(
+    // SEC-COM-11: With confirmCodDeposit=true -> creates 20% deposit payment intent and stays AWAITING_PAYMENT
+    // until deposit settlement via handlePaymentSucceededEvent transitions it to CONFIRMED + shipment
+    const codPendingDeposit = await service.createOrder(
       {
         shippingAddress: SAMPLE_ADDRESS,
         shippingMethod: ShippingMethod.GHN,
@@ -1060,17 +1196,48 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
       'idem-cod-high-ok',
       actor,
     );
+    expect(codPendingDeposit.status).toBe(OrderStatus.AWAITING_PAYMENT);
+    expect(codPendingDeposit.depositRequiredVnd).toBe(
+      Math.round(codPendingDeposit.grandTotalVnd * 0.2),
+    );
+    expect(codPendingDeposit.shipment).toBeNull();
+
+    // Settle exact 20% deposit -> transitions to CONFIRMED + shipment with remaining COD collect amount
+    const depositSettled = await service.handlePaymentSucceededEvent(
+      {
+        eventId: `evt-cod-deposit-${codPendingDeposit.id}`,
+        orderId: codPendingDeposit.id,
+        orderCode: codPendingDeposit.orderCode,
+        provider: PaymentMethod.VIETQR,
+        amountVnd: codPendingDeposit.depositRequiredVnd,
+      },
+      actor,
+    );
+    expect(depositSettled.status).toBe(OrderStatus.CONFIRMED);
+    const codConfirmed = await service.getOrderByCode(codPendingDeposit.orderCode, actor);
     expect(codConfirmed.status).toBe(OrderStatus.CONFIRMED);
-    expect(codConfirmed.depositRequiredVnd).toBe(Math.round(codConfirmed.grandTotalVnd * 0.2));
     expect(codConfirmed.shipment?.codCollectVnd).toBe(
       codConfirmed.grandTotalVnd - codConfirmed.depositRequiredVnd,
     );
-    // Nothing is paid yet, so the shopper must not be told that the payment arrived
-    expect(upstream.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'order:updated', orderCode: codConfirmed.orderCode }),
+
+    // 2b. Low-value COD immediate confirm emits order:updated (NOT order:paid, since nothing is paid yet)
+    const normalCodHarness = createOrderHarness({ codTrustScore: 85 });
+    const normalCod = await normalCodHarness.service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [{ skuId: SKU_2, qty: 1 }],
+      },
+      'idem-cod-normal-ok',
+      normalCodHarness.actor,
+    );
+    expect(normalCod.status).toBe(OrderStatus.CONFIRMED);
+    expect(normalCodHarness.upstream.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode: normalCod.orderCode }),
       expect.anything(),
     );
-    expect(upstream.emitRealtimeOrderEventNonFatal).not.toHaveBeenCalledWith(
+    expect(normalCodHarness.upstream.emitRealtimeOrderEventNonFatal).not.toHaveBeenCalledWith(
       expect.objectContaining({ event: 'order:paid' }),
       expect.anything(),
     );
@@ -1175,7 +1342,9 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
     // Shipping quote + Pack + Ship + Webhook delivered + Complete
     const quote = await service.quoteShipping({ provinceCode: '01', districtCode: '001', orderValueVnd: 1_500_000 });
     expect(quote.quotes).toHaveLength(5);
-    expect(quote.freeShippingEligible).toBe(false);
+    expect(quote.freeShippingEligible).toBe(true);
+    const microQuote = await service.quoteShipping({ provinceCode: '01', districtCode: '001', orderValueVnd: 45_000 });
+    expect(microQuote.freeShippingEligible).toBe(false);
 
     const packed = await service.packOrder(order.orderCode, { packPhotoUrl: 'https://cdn.test/pack.jpg' }, 'corr-pack');
     expect(packed.status).toBe(OrderStatus.PACKING);
@@ -1301,5 +1470,27 @@ describe('OrderRmaService — Checkout Saga, COD Risk Shield & Fulfillment', () 
 
     service.onModuleInit();
     service.onModuleDestroy();
+  });
+
+  it('UpstreamServicesClient.fetchCart forwards x-internal-secret alongside x-user-id', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ data: { items: [], packagingOptionId: null, giftNote: null } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const client = new UpstreamServicesClient({
+      internalServiceSecret: 'order-rma-internal-secret-test',
+      upstreams: { cartOutfitServiceUrl: 'http://127.0.0.1:4005' },
+    } as OrderRmaConfig);
+
+    await client.fetchCart({ userId: USER_ID, guestSessionId: null }, 'corr-cart-sec');
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(url).toBe('http://127.0.0.1:4005/v1/cart');
+    const hdrs = init?.headers as Record<string, string>;
+    expect(hdrs['x-internal-secret']).toBe('order-rma-internal-secret-test');
+    expect(hdrs['x-user-id']).toBe(USER_ID);
   });
 });

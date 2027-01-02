@@ -1,5 +1,4 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import * as amqplib from 'amqplib';
 import {
   createEventEnvelope,
   EVENT_NAMES,
@@ -8,7 +7,7 @@ import {
   type ProductFitStatsDto,
   type ReviewFitStatsAggregatedPayload,
 } from '@atelier/contracts';
-import { isTcpReachable } from '@atelier/db-client';
+import { AmqpEventBusClient, isTcpReachable } from '@atelier/db-client';
 import {
   createChildTraceparent,
   createLogger,
@@ -20,114 +19,45 @@ import {
   type NotifyReviewConfig,
 } from '../config/env';
 
-type AmqpConnection = Awaited<ReturnType<typeof amqplib.connect>>;
-type AmqpChannel = Awaited<ReturnType<AmqpConnection['createChannel']>>;
-
-function parseHostPort(rawUrl: string, defaultPort: number): { host: string; port: number } {
-  try {
-    const parsed = new URL(rawUrl);
-    return {
-      host: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number.parseInt(parsed.port, 10) : defaultPort,
-    };
-  } catch {
-    return { host: '127.0.0.1', port: defaultPort };
-  }
-}
-
 @Injectable()
 export class ReviewEventPublisherService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger(`${SERVICE_NAME}:events`);
-  private connection: AmqpConnection | null = null;
-  private channel: AmqpChannel | null = null;
+  private readonly bus: AmqpEventBusClient;
 
   constructor(
     @Inject(NOTIFY_CONFIG_TOKEN)
     private readonly config: NotifyReviewConfig,
-  ) {}
+  ) {
+    this.bus = new AmqpEventBusClient({
+      url: this.config.infra.rabbitmqUrl,
+      exchange: RABBITMQ_EXCHANGES.DOMAIN_TOPIC,
+      connectTimeoutMs: 750,
+      reconnectCooldownMs: 5000,
+      onError: (err, context) => {
+        this.logger.warn(
+          { context, err: err instanceof Error ? err.message : String(err) },
+          'RabbitMQ event bus warning in notify-review',
+        );
+      },
+    });
+  }
 
   async onModuleInit(): Promise<void> {
-    await this.tryConnect();
+    const connected = await this.bus.connect();
+    if (!connected) {
+      this.logger.warn(
+        { exchange: RABBITMQ_EXCHANGES.DOMAIN_TOPIC },
+        'RabbitMQ is offline (local harness mode); review.fit_stats.aggregated publishing will skip gracefully',
+      );
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
-    const ch = this.channel;
-    const conn = this.connection;
-    this.channel = null;
-    this.connection = null;
-
-    if (ch) {
-      await ch.close().catch(() => undefined);
-    }
-    if (conn) {
-      await conn.close().catch(() => undefined);
-    }
+    await this.bus.close();
   }
 
   public isConnected(): boolean {
-    return this.channel !== null && this.connection !== null;
-  }
-
-  private async tryConnect(): Promise<AmqpChannel | null> {
-    if (this.channel) {
-      return this.channel;
-    }
-
-    const { host, port } = parseHostPort(this.config.infra.rabbitmqUrl, 5672);
-    const reachable = await isTcpReachable(host, port, 750);
-    if (!reachable) {
-      this.logger.warn(
-        { host, port, exchange: RABBITMQ_EXCHANGES.DOMAIN_TOPIC },
-        'RabbitMQ is offline (local harness mode); review.fit_stats.aggregated publishing will skip gracefully',
-      );
-      return null;
-    }
-
-    try {
-      const conn = await amqplib.connect(this.config.infra.rabbitmqUrl, { timeout: 2500 });
-      conn.on('error', (err: unknown) => {
-        this.logger.warn(
-          { err: err instanceof Error ? err.message : String(err) },
-          'RabbitMQ connection error in notify-review',
-        );
-        this.channel = null;
-        this.connection = null;
-      });
-      conn.on('close', () => {
-        this.channel = null;
-        this.connection = null;
-      });
-
-      const ch = await conn.createChannel();
-      ch.on('error', () => {
-        this.channel = null;
-      });
-      ch.on('close', () => {
-        this.channel = null;
-      });
-
-      await ch.assertExchange(RABBITMQ_EXCHANGES.DOMAIN_TOPIC, 'topic', { durable: true });
-
-      this.connection = conn;
-      this.channel = ch;
-      this.logger.info(
-        { host, port, exchange: RABBITMQ_EXCHANGES.DOMAIN_TOPIC },
-        'Connected to RabbitMQ domain topic exchange',
-      );
-      return ch;
-    } catch (error: unknown) {
-      this.logger.warn(
-        {
-          host,
-          port,
-          err: error instanceof Error ? error.message : String(error),
-        },
-        'Failed to connect to RabbitMQ (non-fatal; continuing without broker)',
-      );
-      this.channel = null;
-      this.connection = null;
-      return null;
-    }
+    return this.bus.isConnected();
   }
 
   /**
@@ -196,8 +126,12 @@ export class ReviewEventPublisherService implements OnModuleInit, OnModuleDestro
       payload,
     });
 
-    const ch = await this.tryConnect();
-    if (!ch) {
+    const published = await this.bus.publish(EVENT_NAMES.REVIEW_FIT_STATS_AGGREGATED, envelope, {
+      messageId: envelope.eventId,
+      correlationId,
+      traceparent,
+    });
+    if (!published) {
       this.logger.warn(
         {
           eventId: envelope.eventId,
@@ -210,48 +144,18 @@ export class ReviewEventPublisherService implements OnModuleInit, OnModuleDestro
       return false;
     }
 
-    try {
-      const body = Buffer.from(JSON.stringify(envelope), 'utf8');
-      ch.publish(
-        RABBITMQ_EXCHANGES.DOMAIN_TOPIC,
-        EVENT_NAMES.REVIEW_FIT_STATS_AGGREGATED,
-        body,
-        {
-          persistent: true,
-          contentType: 'application/json',
-          messageId: envelope.eventId,
-          correlationId,
-          headers: {
-            [TRACEPARENT_HEADER]: traceparent,
-            'x-correlation-id': correlationId,
-          },
-          timestamp: Date.now(),
-        },
-      );
-      this.logger.info(
-        {
-          eventId: envelope.eventId,
-          productId: fitStats.productId,
-          totalReviews: fitStats.totalReviews,
-          runsSmallPct: fitStats.runsSmallPct,
-          correlationId,
-          traceparent,
-        },
-        'Published review.fit_stats.aggregated domain event',
-      );
-      return true;
-    } catch (error: unknown) {
-      this.logger.warn(
-        {
-          productId: fitStats.productId,
-          correlationId,
-          traceparent,
-          err: error instanceof Error ? error.message : String(error),
-        },
-        'Non-fatal failure publishing review.fit_stats.aggregated event',
-      );
-      return false;
-    }
+    this.logger.info(
+      {
+        eventId: envelope.eventId,
+        productId: fitStats.productId,
+        totalReviews: fitStats.totalReviews,
+        runsSmallPct: fitStats.runsSmallPct,
+        correlationId,
+        traceparent,
+      },
+      'Published review.fit_stats.aggregated domain event',
+    );
+    return true;
   }
 
   private async notifyCatalogService(
@@ -260,7 +164,15 @@ export class ReviewEventPublisherService implements OnModuleInit, OnModuleDestro
     traceparent: string,
   ): Promise<boolean> {
     const endpoint = `${this.config.infra.catalogServiceUrl}/v1/catalog/internal/fit-stats-updated`;
-    const { host, port } = parseHostPort(endpoint, 4002);
+    let host = '127.0.0.1';
+    let port = 4002;
+    try {
+      const parsed = new URL(endpoint);
+      host = parsed.hostname || '127.0.0.1';
+      port = parsed.port ? Number.parseInt(parsed.port, 10) : 4002;
+    } catch {
+      // use defaults
+    }
     const reachable = await isTcpReachable(host, port, 400);
     if (!reachable) {
       return false;

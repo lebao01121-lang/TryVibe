@@ -14,6 +14,7 @@ import {
 import {
   AmqpEventBusClient,
   OutboxRelayRunner,
+  type LocalHttpOutboxRelayOptions,
   type OutboxFlushResult,
   type OutboxPublishFn,
 } from '@atelier/db-client';
@@ -65,6 +66,45 @@ export class PaymentMessagingLifecycleService
     @Optional() private readonly affiliateAttributionService?: AffiliateAttributionService,
   ) {}
 
+  buildLocalHttpRelayOptions(): LocalHttpOutboxRelayOptions {
+    const notifyReviewServiceUrl = (
+      this.config.upstreams.notifyReviewServiceUrl?.trim() ||
+      process.env.NOTIFY_REVIEW_SERVICE_URL?.trim() ||
+      'http://127.0.0.1:4008'
+    ).replace(/\/+$/, '');
+    const orderRmaServiceUrl = (
+      this.config.upstreams.orderRmaServiceUrl?.trim() ||
+      process.env.ORDER_RMA_SERVICE_URL?.trim() ||
+      'http://127.0.0.1:4006'
+    ).replace(/\/+$/, '');
+
+    const notifyOutboxUrl = `${notifyReviewServiceUrl}/internal/events/outbox`;
+    const orderRmaOutboxUrl = `${orderRmaServiceUrl}/internal/events/outbox`;
+
+    return {
+      enabled: true,
+      internalServiceSecret: this.config.internalServiceSecret,
+      routes: {
+        'einvoice.*': notifyOutboxUrl,
+        'receipt.*': notifyOutboxUrl,
+        'flash_sale.*': notifyOutboxUrl,
+        'campaign.flash_sale.*': notifyOutboxUrl,
+        'payment.*': orderRmaOutboxUrl,
+      },
+      onFallbackDispatched: (message, meta) => {
+        this.logger.info(
+          {
+            eventId: message.eventId,
+            routingKey: message.routingKey,
+            targets: meta.targets,
+            mode: meta.mode,
+          },
+          'payment-promo outbox event delivered via local HTTP fallback relay',
+        );
+      },
+    };
+  }
+
   async onModuleInit(): Promise<void> {
     if (this.config.nodeEnv === 'test') {
       return;
@@ -82,12 +122,15 @@ export class PaymentMessagingLifecycleService
       },
     });
 
+    const localHttpRelay = this.buildLocalHttpRelayOptions();
+
     this.outboxRelay = new OutboxRelayRunner({
       db: this.db,
       amqpClient: this.amqpClient,
       exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
       pollIntervalMs: 1_500,
       batchSize: 25,
+      localHttpRelay,
       onError: (err, ctx) => {
         this.logger.warn(
           { context: ctx, err: err instanceof Error ? err.message : String(err) },
@@ -114,7 +157,7 @@ export class PaymentMessagingLifecycleService
       },
     });
 
-    if (this.amqpClient.isConfigured()) {
+    if (this.amqpClient.isConfigured() || this.outboxRelay.hasLocalHttpRelay()) {
       this.outboxRelay.start();
     }
 
@@ -124,6 +167,7 @@ export class PaymentMessagingLifecycleService
         queue: PAYMENT_CONSUMER_QUEUE,
         subscribed,
         relayRunning: this.outboxRelay.isRunning(),
+        localHttpRelayEnabled: this.outboxRelay.hasLocalHttpRelay(),
       },
       'payment-promo in-process Outbox Relay & RabbitMQ consumers initialized',
     );

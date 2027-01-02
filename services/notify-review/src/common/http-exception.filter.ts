@@ -6,26 +6,14 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { createApiErrorResponse, ErrorCode } from '@atelier/contracts';
-import { createLogger, getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import {
+  createLogger,
+  getOrCreateCorrelationId,
+  mapHttpStatusToErrorCode,
+  type HeaderBag,
+} from '@atelier/observability';
 import type { Request, Response } from 'express';
 import { SERVICE_NAME } from '../config/env';
-
-function mapStatusToErrorCode(status: number): ErrorCode {
-  switch (status) {
-    case HttpStatus.BAD_REQUEST:
-      return ErrorCode.VALIDATION_ERROR;
-    case HttpStatus.UNAUTHORIZED:
-      return ErrorCode.UNAUTHORIZED;
-    case HttpStatus.FORBIDDEN:
-      return ErrorCode.FORBIDDEN;
-    case HttpStatus.NOT_FOUND:
-      return ErrorCode.NOT_FOUND;
-    case HttpStatus.CONFLICT:
-      return ErrorCode.CONFLICT;
-    default:
-      return ErrorCode.INTERNAL_ERROR;
-  }
-}
 
 @Catch()
 export class NotifyHttpExceptionFilter implements ExceptionFilter {
@@ -44,7 +32,7 @@ export class NotifyHttpExceptionFilter implements ExceptionFilter {
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
-      code = mapStatusToErrorCode(status);
+      code = mapHttpStatusToErrorCode(status);
       const body = exception.getResponse();
 
       if (typeof body === 'string') {

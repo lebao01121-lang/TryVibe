@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import {
   createApiResponse,
+  type ApiMeta,
   type ApiResponse,
   type RmaRequestDTO,
   type RmaStatsSummaryDTO,
@@ -21,6 +22,7 @@ import {
   getOrCreateTraceparent,
   type HeaderBag,
 } from '@atelier/observability';
+import { assertInternalSecret } from '../common/api-exception';
 import { ORDER_CONFIG_TOKEN, SERVICE_NAME, type OrderRmaConfig } from '../config/env';
 import {
   OrderRmaService,
@@ -43,6 +45,7 @@ export class RmaController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.createRmaRequest(orderCode, body, actor);
     return createApiResponse(data, {
@@ -56,6 +59,7 @@ export class RmaController {
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.listOrderRmas(orderCode, actor);
     return createApiResponse(data, {
@@ -70,6 +74,7 @@ export class RmaController {
     @Query('periodDays') periodDaysRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaStatsSummaryDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsedDays = periodDaysRaw ? Number.parseInt(periodDaysRaw, 10) : 30;
     const data = await this.orderRmaService.getRmaStats({
@@ -94,6 +99,7 @@ export class RmaController {
     @Query('limit') limitRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO[]>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
     const data = await this.orderRmaService.listAdminRmas({
@@ -112,13 +118,14 @@ export class RmaController {
     });
   }
 
-  @Post('v1/rma/:rmaId/reject')
+  @Post(['v1/rma/:rmaId/reject', 'v1/admin/rma/:rmaId/reject'])
   @HttpCode(HttpStatus.OK)
-  async rejectRmaDirect(
+  async rejectRma(
     @Param('rmaId') rmaId: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaMutationResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.rejectRma(rmaId, body, actor);
     return createApiResponse(data, {
@@ -136,12 +143,26 @@ export class RmaController {
     @Query('productId') productId: string | undefined,
     @Query('from') from: string | undefined,
     @Query('to') to: string | undefined,
+    @Query('page') pageRaw: string | undefined,
     @Query('limit') limitRaw: string | undefined,
+    @Query('offset') offsetRaw: string | undefined,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<RmaRequestDTO[]>> {
+  ): Promise<
+    ApiResponse<{
+      items: RmaRequestDTO[];
+      total: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+      pagination: { page: number; limit: number; total: number; totalPages: number };
+    }>
+  > {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
+    const parsedPage = pageRaw ? Number.parseInt(pageRaw, 10) : undefined;
     const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
-    const data = await this.orderRmaService.listAdminRmas({
+    const parsedOffset = offsetRaw ? Number.parseInt(offsetRaw, 10) : undefined;
+    const data = await this.orderRmaService.listAdminRmasPaginated({
       status,
       rmaType,
       reasonCode,
@@ -149,25 +170,30 @@ export class RmaController {
       productId,
       from,
       to,
+      page: Number.isFinite(parsedPage) ? parsedPage : undefined,
       limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
     });
     return createApiResponse(data, {
       correlationId,
       service: SERVICE_NAME,
-    });
+      total: data.total,
+      page: data.page,
+      limit: data.limit,
+      totalPages: data.totalPages,
+    } as Partial<ApiMeta>);
   }
 
-  @Post('v1/admin/rma/:rmaId/reject')
-  @HttpCode(HttpStatus.OK)
-  async rejectRmaAdmin(
-    @Param('rmaId') rmaId: string,
-    @Body() body: unknown,
+  @Get(['v1/admin/rma/:id', 'v1/rma/:id'])
+  async getAdminRmaById(
+    @Param('id') id: string,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<RmaMutationResult>> {
-    const actor = extractOrderActor(headers, this.config.internalServiceSecret);
-    const data = await this.orderRmaService.rejectRma(rmaId, body, actor);
+  ): Promise<ApiResponse<RmaRequestDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const data = await this.orderRmaService.getAdminRmaById(id);
     return createApiResponse(data, {
-      correlationId: actor.correlationId,
+      correlationId,
       service: SERVICE_NAME,
     });
   }
@@ -179,6 +205,7 @@ export class RmaController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const data = await this.orderRmaService.approveRma(rmaId, body, {
@@ -198,6 +225,7 @@ export class RmaController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RmaRequestDTO>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.completeRmaQc(rmaId, body, actor);
     return createApiResponse(data, {
@@ -206,28 +234,22 @@ export class RmaController {
     });
   }
 
-  @Post('v1/orders/admin/rma/:rmaId/create-replacement-order')
+  @Post([
+    'v1/orders/admin/rma/:rmaId/create-replacement-order',
+    'v1/admin/rma/:rmaId/create-replacement-order',
+  ])
   @HttpCode(HttpStatus.CREATED)
   async createReplacementOrderPrimary(
     @Param('rmaId') rmaId: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CreateReplacementOrderResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const actor = extractOrderActor(headers, this.config.internalServiceSecret);
     const data = await this.orderRmaService.createReplacementOrderForRma(rmaId, body, actor);
     return createApiResponse(data, {
       correlationId: actor.correlationId,
       service: SERVICE_NAME,
     });
-  }
-
-  @Post('v1/admin/rma/:rmaId/create-replacement-order')
-  @HttpCode(HttpStatus.CREATED)
-  async createReplacementOrderAlias(
-    @Param('rmaId') rmaId: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<CreateReplacementOrderResult>> {
-    return this.createReplacementOrderPrimary(rmaId, body, headers);
   }
 }

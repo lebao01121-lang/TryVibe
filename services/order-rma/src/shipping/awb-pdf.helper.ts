@@ -113,7 +113,7 @@ export function buildAwbLabelPdf(input: AwbLabelPdfInput): Buffer {
 
   // Header text (Ivory)
   ops.push('0.98 0.97 0.94 rg');
-  ops.push(`BT /F2 11 Tf 18 ${pageH - 26} Td (TRYVIBE ATELIER - AWB) Tj ET`);
+  ops.push(`BT /F2 10 Tf 18 ${pageH - 26} Td (TRYVIBE FASHION STORE - AWB) Tj ET`);
   ops.push(
     `BT /F2 10 Tf ${pageW - 102} ${pageH - 26} Td (${toPdfAscii(input.carrier.toUpperCase()).slice(0, 14)}) Tj ET`,
   );
@@ -177,7 +177,7 @@ export function buildAwbLabelPdf(input: AwbLabelPdfInput): Buffer {
     `BT /F1 7.5 Tf 18 ${cursorY} Td (${toPdfAscii(input.warehouseName || input.warehouseCode).slice(0, 34)}) Tj ET`,
   );
   cursorY -= 10;
-  const whAddr = toPdfAscii(input.warehouseAddress || 'TryVibe Atelier Warehouse');
+  const whAddr = toPdfAscii(input.warehouseAddress || 'TryVibe Fashion Store Warehouse');
   ops.push(`BT /F1 7 Tf 18 ${cursorY} Td (${whAddr.slice(0, 36)}) Tj ET`);
   if (whAddr.length > 36) {
     cursorY -= 9;
@@ -251,7 +251,7 @@ export function buildAwbLabelPdf(input: AwbLabelPdfInput): Buffer {
   // Footer
   ops.push('0.45 0.40 0.35 rg');
   ops.push(
-    `BT /F1 6.5 Tf 18 16 Td (Shipment ID: ${toPdfAscii(input.shipmentId)} | TryVibe Atelier OMS) Tj ET`,
+    `BT /F1 6.5 Tf 18 16 Td (Shipment ID: ${toPdfAscii(input.shipmentId)} | TryVibe Fashion Store OMS) Tj ET`,
   );
 
   const streamContent = ops.join('\n');

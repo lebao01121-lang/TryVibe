@@ -133,6 +133,7 @@ export class MarketingController {
   async listAutomations(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: AutomationFlowViewDto[]; flows: AutomationFlowViewDto[] }>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const items = await this.remarketing.listAutomationFlows();
     return createApiResponse(
@@ -147,6 +148,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AutomationFlowViewDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateAutomationFlowSchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
@@ -180,6 +182,7 @@ export class MarketingController {
       totalPages: number;
     }>
   > {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const page = pageRaw ? Number.parseInt(pageRaw, 10) || 1 : 1;
     const limit = Number.parseInt(limitRaw ?? pageSizeRaw ?? '50', 10) || 50;
@@ -200,6 +203,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RunAutomationTickResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const parsed = RunTickRequestSchema.safeParse(rawBody ?? {});
@@ -224,6 +228,7 @@ export class MarketingController {
     @Query('status') status: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: MarketingBroadcastViewDto[] }>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const items = await this.remarketing.listBroadcasts({ campaignId, status });
     return createApiResponse({ items }, { correlationId, service: this.config.serviceName });
@@ -235,6 +240,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<MarketingBroadcastViewDto>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const parsed = CreateBroadcastBodySchema.safeParse(rawBody ?? {});
@@ -268,6 +274,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<RemarketingAutomationService['sendBroadcast']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const parsed = SendBroadcastBodySchema.safeParse(rawBody ?? {});
@@ -292,6 +299,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<RemarketingAutomationService['subscribeBackInStock']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = ExtendedBackInStockSchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
@@ -315,6 +323,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<RemarketingAutomationService['subscribePriceDrop']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = ExtendedPriceDropSchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
@@ -344,6 +353,7 @@ export class MarketingController {
     @Param('userId') userId: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CustomerChannelPreferencesRecord>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const prefs = await this.remarketing.getCustomerPreferences(userId);
     return createApiResponse(prefs, { correlationId, service: this.config.serviceName });
@@ -355,6 +365,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CustomerChannelPreferencesRecord>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdatePreferencesBodySchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
@@ -374,6 +385,7 @@ export class MarketingController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<RemarketingAutomationService['subscribeNewsletter']>>>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = NewsletterSubscribeSchema.safeParse(rawBody ?? {});
     if (!parsed.success) {

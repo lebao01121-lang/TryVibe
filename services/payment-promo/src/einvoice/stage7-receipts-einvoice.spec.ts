@@ -77,14 +77,14 @@ function createStage7Config(tmpDir: string): PaymentPromoConfig {
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact2',
       webhookApiKey: 'sepay-test-key',
@@ -136,10 +136,10 @@ function createStage7Config(tmpDir: string): PaymentPromoConfig {
       defaultVatRatePct: 8,
       defaultSymbol: '1C26TTR',
       sellerTaxCode: '0109998888',
-      sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+      sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
       sellerAddress:
         'Số 88 Phố Tràng Tiền, Phường Tràng Tiền, Quận Hoàn Kiếm, Thành phố Hà Nội, Việt Nam',
-      sellerBankAccount: '0000000000 (TRYVIBE ATELIER) - MB Bank',
+      sellerBankAccount: '0000000000 (TRYVIBE FASHION STORE) - MB Bank',
       misa: {
         apiUrl: 'https://testapi.meinvoice.vn',
         appId: '',
@@ -480,7 +480,7 @@ describe('Stage 7 Receipts PDF/QR HMAC & Vietnam E-Invoice NĐ 123/TT 78 (Real P
             },
         items: [
           { skuCode: `SKU-1-${idx}`, itemName: 'Áo Khoác Len Atelier', qty: 1, unitPriceGrossVnd: item1Price },
-          { skuCode: `SKU-2-${idx}`, itemName: 'Chân Váy Midi Lụa', qty: 1, unitPriceGrossVnd: item2Price },
+          { skuCode: `SKU-2-${idx}`, itemName: 'Quần Tây Nam Xếp Ly', qty: 1, unitPriceGrossVnd: item2Price },
         ],
         totalDiscountVnd: discount,
         shippingFeeVnd: shipping,

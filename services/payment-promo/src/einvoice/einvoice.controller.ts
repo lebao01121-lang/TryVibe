@@ -17,15 +17,17 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import {
-  createApiResponse,
+  ErrorCode,
+  readSingleHeader,
   type ApiResponse,
   type EInvoiceAuditLogDTO,
   type EInvoiceDTO,
   type EInvoiceSeriesDTO,
 } from '@atelier/contracts';
 import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
-import { assertInternalSecret } from '../common/internal-auth.util';
-import { PAYMENT_CONFIG_TOKEN, SERVICE_NAME, type PaymentPromoConfig } from '../config/env';
+import { assertInternalSecret, runInternalApi } from '../common/internal-auth.util';
+import { PaymentApiException } from '../common/payment-api.exception';
+import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from '../config/env';
 import {
   EInvoiceService,
   type AdminEInvoicesListResult,
@@ -34,24 +36,19 @@ import {
   type IssueForOrderInput,
 } from './einvoice.service';
 
-function readHeader(headers: HeaderBag, name: string): string | undefined {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
-}
-
-function buildActorCtx(headers: HeaderBag): EInvoiceActorContext {
+function buildActorCtx(headers: HeaderBag, correlationId?: string): EInvoiceActorContext {
   return {
     actorId:
-      readHeader(headers, 'x-admin-user-id') ??
-      readHeader(headers, 'x-actor-id') ??
-      readHeader(headers, 'x-user-id') ??
+      readSingleHeader(headers, 'x-admin-user-id') ??
+      readSingleHeader(headers, 'x-actor-id') ??
+      readSingleHeader(headers, 'x-user-id') ??
       'SYSTEM',
     actorRole:
-      readHeader(headers, 'x-admin-role') ??
-      readHeader(headers, 'x-actor-role') ??
-      readHeader(headers, 'x-user-role'),
-    correlationId: getOrCreateCorrelationId(headers),
+      readSingleHeader(headers, 'x-admin-role') ??
+      readSingleHeader(headers, 'x-actor-role') ??
+      readSingleHeader(headers, 'x-user-role') ??
+      undefined,
+    correlationId: correlationId ?? getOrCreateCorrelationId(headers),
   };
 }
 
@@ -64,24 +61,53 @@ export class EInvoiceController {
     private readonly config?: PaymentPromoConfig,
   ) {}
 
+  private async resolveByOrderInvoiceOrThrow(
+    orderCode: string,
+    einvoiceId?: string,
+  ): Promise<EInvoiceDTO> {
+    const list = await this.einvoiceService.getByOrderCode(orderCode);
+    const trimmed = einvoiceId?.trim();
+    const target = trimmed
+      ? list.find((i) => i.id === trimmed)
+      : (list.find((i) => i.invoiceKind === 'ORIGINAL') ?? list[0]);
+    if (!target) {
+      throw new PaymentApiException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        trimmed
+          ? `Không tìm thấy hóa đơn điện tử "${trimmed}" thuộc đơn hàng "${orderCode}".`
+          : `Chưa có hóa đơn điện tử cho đơn hàng "${orderCode}".`,
+      );
+    }
+    return target;
+  }
+
+  private sendPdf(res: Response, filename: string, buffer: Buffer): void {
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.status(HttpStatus.OK).send(buffer);
+  }
+
+  private sendXml(res: Response, filename: string, xml: string, sha256?: string | null): void {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    if (sha256) res.setHeader('X-Xml-Sha256', sha256);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.status(HttpStatus.OK).send(xml);
+  }
+
   @Get('series')
-  async listSeries(
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<EInvoiceSeriesDTO[]>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.listSeries();
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  listSeries(@Headers() headers: HeaderBag): Promise<ApiResponse<EInvoiceSeriesDTO[]>> {
+    return runInternalApi(headers, this.config, () => this.einvoiceService.listSeries());
   }
 
   @Post('series')
-  async createSeries(
+  createSeries(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceSeriesDTO>> {
-    assertInternalSecret(headers, this.config);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.createSeries(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.einvoiceService.createSeries(body));
   }
 
   @Get('export')
@@ -101,255 +127,202 @@ export class EInvoiceController {
       }>
   > {
     assertInternalSecret(headers, this.config);
-    const correlationId = getOrCreateCorrelationId(headers);
     const bundle = await this.einvoiceService.exportTaxDeclarationBundle(query);
-    const format = String(query.format ?? 'json').trim().toLowerCase();
-
-    if (format === 'xml') {
+    if (String(query.format ?? 'json').trim().toLowerCase() === 'xml') {
       const xmlDocs = bundle.invoices
-        .map((inv) =>
-          (inv.xmlContent ?? '').replace(/^<\?xml[^?]*\?>\s*/i, '').trim(),
-        )
+        .map((inv) => (inv.xmlContent ?? '').replace(/^<\?xml[^?]*\?>\s*/i, '').trim())
         .filter(Boolean)
         .join('\n');
-      const wrappedXml = `<?xml version="1.0" encoding="UTF-8"?>\n<GoiKeKhaiHDDT generatedAt="${bundle.generatedAt}" count="${bundle.totalInvoices}">\n${xmlDocs}\n</GoiKeKhaiHDDT>`;
       res.setHeader('Content-Type', 'application/xml; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="tryvibe-einvoices-export-${bundle.generatedAt.slice(0, 10)}.xml"`,
       );
-      return wrappedXml;
+      return `<?xml version="1.0" encoding="UTF-8"?>\n<GoiKeKhaiHDDT generatedAt="${bundle.generatedAt}" count="${bundle.totalInvoices}">\n${xmlDocs}\n</GoiKeKhaiHDDT>`;
     }
-
-    return createApiResponse(bundle, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => bundle);
   }
 
   @Get('by-order/:orderCode')
-  async getByOrderCode(
+  getByOrderCode(
     @Param('orderCode') orderCode: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO[]>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.getByOrderCode(orderCode);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.einvoiceService.getByOrderCode(orderCode),
+    );
   }
 
   @Get('by-order/:orderCode/pdf')
   async downloadByOrderPdf(
     @Param('orderCode') orderCode: string,
     @Query('einvoiceId') einvoiceId: string | undefined,
+    @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
-    let targetId = einvoiceId?.trim();
-    if (!targetId) {
-      const list = await this.einvoiceService.getByOrderCode(orderCode);
-      targetId = (list.find((i) => i.invoiceKind === 'ORIGINAL') ?? list[0])?.id;
-    }
-    const { buffer, filename } = await this.einvoiceService.getEInvoicePdf(targetId ?? '');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.status(HttpStatus.OK).send(buffer);
+    assertInternalSecret(headers, this.config);
+    const target = await this.resolveByOrderInvoiceOrThrow(orderCode, einvoiceId);
+    const { buffer, filename } = await this.einvoiceService.getEInvoicePdf(target.id);
+    this.sendPdf(res, filename, buffer);
   }
 
   @Get('by-order/:orderCode/xml')
   async downloadByOrderXml(
     @Param('orderCode') orderCode: string,
     @Query('einvoiceId') einvoiceId: string | undefined,
+    @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
-    let targetId = einvoiceId?.trim();
-    if (!targetId) {
-      const list = await this.einvoiceService.getByOrderCode(orderCode);
-      targetId = (list.find((i) => i.invoiceKind === 'ORIGINAL') ?? list[0])?.id;
-    }
-    const { xml, filename, sha256 } = await this.einvoiceService.getEInvoiceXml(targetId ?? '');
-    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    if (sha256) {
-      res.setHeader('X-Xml-Sha256', sha256);
-    }
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.status(HttpStatus.OK).send(xml);
+    assertInternalSecret(headers, this.config);
+    const target = await this.resolveByOrderInvoiceOrThrow(orderCode, einvoiceId);
+    const { xml, filename, sha256 } = await this.einvoiceService.getEInvoiceXml(target.id);
+    this.sendXml(res, filename, xml, sha256);
   }
 
   @Post('issue-for-order')
   @HttpCode(HttpStatus.OK)
-  async issueForOrder(
+  issueForOrder(
     @Body() body: IssueForOrderInput,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.issueForOrder(body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.issueForOrder(body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Post('internal/rma-refund')
   @HttpCode(HttpStatus.OK)
-  async handleInternalRmaRefund(
+  handleInternalRmaRefund(
     @Body() body: AutoRmaAdjustmentInput,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ adjusted: boolean; reason?: string; einvoice: EInvoiceDTO | null }>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.autoAdjustForRmaRefund(body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.autoAdjustForRmaRefund(body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Get()
-  async listEInvoices(
+  listEInvoices(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AdminEInvoicesListResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.listAdminEInvoices(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.einvoiceService.listAdminEInvoices(query),
+    );
   }
 
   @Post(':id/issue')
   @HttpCode(HttpStatus.OK)
-  async issueDraft(
+  issueDraft(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.issueDraftById(id, body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.issueDraftById(id, body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Post(':id/adjust')
   @HttpCode(HttpStatus.OK)
-  async adjustEInvoice(
+  adjustEInvoice(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.adjustEInvoice(id, body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.adjustEInvoice(id, body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Post(':id/replace')
   @HttpCode(HttpStatus.OK)
-  async replaceEInvoice(
+  replaceEInvoice(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.replaceEInvoice(id, body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.replaceEInvoice(id, body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
-  async cancelEInvoice(
+  cancelEInvoice(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.cancelEInvoice(id, body, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.cancelEInvoice(id, body, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Post(':id/resend')
   @HttpCode(HttpStatus.OK)
-  async resendEInvoice(
+  resendEInvoice(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ resent: true; einvoice: EInvoiceDTO }>> {
-    assertInternalSecret(headers, this.config);
-    const ctx = buildActorCtx(headers);
-    const data = await this.einvoiceService.resendEInvoiceEmail(id, ctx);
-    return createApiResponse(data, {
-      correlationId: ctx.correlationId!,
-      service: SERVICE_NAME,
-    });
+    return runInternalApi(headers, this.config, ({ correlationId }) =>
+      this.einvoiceService.resendEInvoiceEmail(id, buildActorCtx(headers, correlationId)),
+    );
   }
 
   @Get(':id/pdf')
   async downloadPdf(
     @Param('id') id: string,
+    @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
+    assertInternalSecret(headers, this.config);
     const { buffer, filename } = await this.einvoiceService.getEInvoicePdf(id);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.status(HttpStatus.OK).send(buffer);
+    this.sendPdf(res, filename, buffer);
   }
 
   @Get(':id/xml')
   async downloadXml(
     @Param('id') id: string,
+    @Headers() headers: HeaderBag,
     @Res() res: Response,
   ): Promise<void> {
+    assertInternalSecret(headers, this.config);
     const { xml, filename, sha256 } = await this.einvoiceService.getEInvoiceXml(id);
-    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    if (sha256) {
-      res.setHeader('X-Xml-Sha256', sha256);
-    }
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.status(HttpStatus.OK).send(xml);
+    this.sendXml(res, filename, xml, sha256);
   }
 
   @Get(':id/audit-logs')
-  async getAuditLogs(
+  getAuditLogs(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceAuditLogDTO[]>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.getAuditLogs(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.einvoiceService.getAuditLogs(id));
   }
 
   @Get(':id')
-  async getById(
+  getById(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EInvoiceDTO>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.einvoiceService.getById(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.einvoiceService.getById(id));
   }
 
   @Patch(':id')
-  async rejectPatch(@Param('id') id: string): Promise<never> {
+  rejectPatch(@Param('id') id: string, @Headers() headers: HeaderBag): Promise<never> {
+    assertInternalSecret(headers, this.config);
     return this.einvoiceService.rejectDirectMutation(id, 'UPDATE');
   }
 
   @Put(':id')
-  async rejectPut(@Param('id') id: string): Promise<never> {
+  rejectPut(@Param('id') id: string, @Headers() headers: HeaderBag): Promise<never> {
+    assertInternalSecret(headers, this.config);
     return this.einvoiceService.rejectDirectMutation(id, 'UPDATE');
   }
 
   @Delete(':id')
-  async rejectDelete(@Param('id') id: string): Promise<never> {
+  rejectDelete(@Param('id') id: string, @Headers() headers: HeaderBag): Promise<never> {
+    assertInternalSecret(headers, this.config);
     return this.einvoiceService.rejectDirectMutation(id, 'DELETE');
   }
 }

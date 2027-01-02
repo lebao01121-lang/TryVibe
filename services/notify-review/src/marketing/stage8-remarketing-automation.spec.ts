@@ -62,7 +62,7 @@ function createNotifyConfig(): NotifyReviewConfig {
       smtpPort: 1025,
       smtpSecure: false,
       mailpitUiPort: 8025,
-      smtpFrom: 'TryVibe Atelier <no-reply@atelier.local>',
+      smtpFrom: 'TryVibe Fashion Store <noreply@tryvibe.local>',
       mailpitConfigured: false,
       rabbitmqUrl: 'amqp://localhost:5672',
       rabbitmqConfigured: false,

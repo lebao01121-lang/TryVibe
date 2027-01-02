@@ -13,10 +13,27 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { createApiResponse, type ApiResponse } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
-import { assertInternalSecret } from '../common/internal-auth.util';
-import { PAYMENT_CONFIG_TOKEN, SERVICE_NAME, type PaymentPromoConfig } from '../config/env';
+import {
+  readSingleHeader,
+  type ApiResponse,
+  type IssueKolPortalTokenResponseDto,
+  type KolCreatorOAuthConnectionDto,
+  type KolPortalTokenSummaryDto,
+  type KolProductKpiContractDto,
+  type KolVideoPlatform,
+  type KolVideoSubmissionDto,
+  type KolViewRewardRuleDto,
+  type PublicKolPortalSnapshotDto,
+} from '@atelier/contracts';
+import type { HeaderBag } from '@atelier/observability';
+import {
+  assertSuperAdminMfaForVipPerk,
+  readActorHeader,
+  readIncludeCostFlag,
+  readRoleHeader,
+  runInternalApi,
+} from '../common/internal-auth.util';
+import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from '../config/env';
 import {
   PromotionsService,
   type PromotionMutationResult,
@@ -38,50 +55,6 @@ import {
   type KolPayoutSettlementDto,
   type KolSeedingShipmentDto,
 } from './kol-ecosystem.service';
-import {
-  SocialPostsService,
-  type GenerateAiCopyResult,
-  type PublishSocialPostResult,
-  type SocialPostDto,
-  type TestWebhookResult,
-} from './social-posts.service';
-
-function readActorHeader(headers: HeaderBag): string | null {
-  const raw =
-    headers['x-user-email'] ??
-    headers['X-User-Email'] ??
-    headers['x-user-id'] ??
-    headers['X-User-Id'];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
-}
-
-function readRoleHeader(headers: HeaderBag): string | null {
-  const raw =
-    headers['x-user-role'] ??
-    headers['X-User-Role'] ??
-    headers['x-actor-roles'] ??
-    headers['X-Actor-Roles'];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof val !== 'string' || !val.trim()) return null;
-  const roles = val
-    .split(',')
-    .map((r) => r.trim().toUpperCase())
-    .filter(Boolean);
-  if (roles.includes('SUPER_ADMIN')) return 'SUPER_ADMIN';
-  return roles[0] ?? null;
-}
-
-function readIncludeCostFlag(
-  query: Record<string, unknown> | undefined,
-  headers: HeaderBag,
-): boolean {
-  const qVal = query?.includeCostDetails;
-  if (qVal === true || qVal === 'true' || qVal === '1') return true;
-  const hVal = headers['x-include-cost-details'] ?? headers['X-Include-Cost-Details'];
-  const str = Array.isArray(hVal) ? hVal[0] : hVal;
-  return str === 'true' || str === '1';
-}
 
 @Controller('internal')
 export class MarketingInternalController {
@@ -89,23 +62,14 @@ export class MarketingInternalController {
     private readonly heroStageService: HeroStageService,
     private readonly campaignsService: CampaignsFlashSaleService,
     private readonly promotionsService: PromotionsService,
-    private readonly socialPostsService: SocialPostsService,
     private readonly kolEcosystemService: KolEcosystemService,
     @Optional()
     @Inject(PAYMENT_CONFIG_TOKEN)
     private readonly config?: PaymentPromoConfig,
   ) {}
 
-  private assertInternalSecret(headers: HeaderBag): void {
-    assertInternalSecret(headers, this.config);
-  }
-
-  // ==========================================================================
-  // 1. Dynamic Hero Stage & Asset Reference Lock
-  // ==========================================================================
-
   @Get('marketing/home-stage')
-  async resolveHomeStage(
+  resolveHomeStage(
     @Query('preview_campaign_id') previewCampaignId: string | undefined,
     @Query('preview_slot_id') previewSlotId: string | undefined,
     @Query('at') at: string | undefined,
@@ -114,68 +78,59 @@ export class MarketingInternalController {
     @Query('excludeSlotIds') excludeSlotIds: string | string[] | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HomeStageResolvedDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.resolveHomeStage({
-      previewCampaignId,
-      previewSlotId,
-      at,
-      token,
-      nowIso,
-      excludeSlotIds,
-    });
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.resolveHomeStage({
+        previewCampaignId,
+        previewSlotId,
+        at,
+        token,
+        nowIso,
+        excludeSlotIds,
+      }),
+    );
   }
 
   @Post('marketing/home-stage/track')
   @HttpCode(HttpStatus.OK)
-  async trackHomeStageEvent(
+  trackHomeStageEvent(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroStageTrackResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.trackHeroStageEvent(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.trackHeroStageEvent(body),
+    );
   }
 
   @Get('marketing/hero-slots')
-  async listHeroSlots(
+  listHeroSlots(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: HeroStageSlotDto[]; total: number }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.listHeroSlots(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.heroStageService.listHeroSlots(query));
   }
 
   @Get('marketing/hero-slots/schedule')
-  async getHeroSlotsSchedule(
+  getHeroSlotsSchedule(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: HeroStageSlotDto[]; total: number }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.listHeroSlots(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.heroStageService.listHeroSlots(query));
   }
 
   @Post('marketing/hero-slots')
   @HttpCode(HttpStatus.CREATED)
-  async createHeroSlot(
+  createHeroSlot(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroStageSlotDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.createHeroSlot(body, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.createHeroSlot(body, readActorHeader(headers)),
+    );
   }
 
   @Post('marketing/hero-slots/preview-token')
   @HttpCode(HttpStatus.OK)
-  async signPreviewToken(
+  signPreviewToken(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<
@@ -188,480 +143,546 @@ export class MarketingInternalController {
       previewPath: string;
     }>
   > {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = this.heroStageService.signPreviewToken(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.heroStageService.signPreviewToken(body));
   }
 
   @Get('marketing/hero-slots/asset-usage/:assetId')
-  async getAssetUsage(
+  getAssetUsage(
     @Param('assetId') assetId: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroAssetUsageResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.getAssetUsage(assetId);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.getAssetUsage(assetId),
+    );
   }
 
   @Post('marketing/hero-slots/on-asset-deleted')
   @HttpCode(HttpStatus.OK)
-  async onAssetDeleted(
+  onAssetDeleted(
     @Body() body: { assetId?: string; deletedBy?: string },
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroAssetDeletedResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.handleAssetDeleted(
-      body?.assetId ?? '',
-      body?.deletedBy ?? readActorHeader(headers),
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.handleAssetDeleted(
+        body?.assetId ?? '',
+        body?.deletedBy ?? readActorHeader(headers),
+      ),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Get('marketing/hero-slots/:id')
-  async getHeroSlotById(
+  getHeroSlotById(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroStageSlotDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.getHeroSlotById(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.heroStageService.getHeroSlotById(id));
   }
 
   @Patch('marketing/hero-slots/:id')
-  async updateHeroSlot(
+  updateHeroSlot(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<HeroStageSlotDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.updateHeroSlot(id, body, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.heroStageService.updateHeroSlot(id, body, readActorHeader(headers)),
+    );
   }
 
   @Delete('marketing/hero-slots/:id')
-  async deleteHeroSlot(
+  deleteHeroSlot(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ id: string; deleted: true }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.heroStageService.deleteHeroSlot(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.heroStageService.deleteHeroSlot(id));
   }
 
-  // ==========================================================================
-  // 2. Master Campaign Workspace, Sync-Status, Kill-Switch, Extend & ROAS
-  // ==========================================================================
-
   @Get('marketing/campaigns/:id/workspace')
-  async getCampaignWorkspace(
+  getCampaignWorkspace(
     @Param('id') id: string,
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CampaignWorkspaceDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.getCampaignWorkspace(id, {
-      actorRole: readRoleHeader(headers),
-      includeCostDetails: readIncludeCostFlag(query, headers),
-    });
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.getCampaignWorkspace(id, {
+        actorRole: readRoleHeader(headers),
+        includeCostDetails: readIncludeCostFlag(query, headers),
+      }),
+    );
   }
 
   @Post('marketing/campaigns/:id/sync-status')
   @HttpCode(HttpStatus.OK)
-  async syncCampaignStatus(
+  syncCampaignStatus(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.campaignsService.syncCampaignStatus(
-      id,
-      body,
-      readActorHeader(headers),
+    return runInternalApi(headers, this.config, () =>
+      this.campaignsService.syncCampaignStatus(id, body, readActorHeader(headers)),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Post('marketing/campaigns/:id/kill-switch')
   @HttpCode(HttpStatus.OK)
-  async killSwitchCampaign(
+  killSwitchCampaign(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.campaignsService.killSwitchCampaign(
-      id,
-      body,
-      readActorHeader(headers),
+    return runInternalApi(headers, this.config, () =>
+      this.campaignsService.killSwitchCampaign(id, body, readActorHeader(headers)),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Post('marketing/campaigns/:id/extend')
   @HttpCode(HttpStatus.OK)
-  async extendCampaign(
+  extendCampaign(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.campaignsService.extendCampaign(id, body, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.campaignsService.extendCampaign(id, body, readActorHeader(headers)),
+    );
   }
 
   @Get('marketing/campaigns/:id/roas')
-  async getCampaignRoas(
+  getCampaignRoas(
     @Param('id') id: string,
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CampaignTrueNetRoasDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.getCampaignTrueNetRoas(id, {
-      actorRole: readRoleHeader(headers),
-      includeCostDetails: readIncludeCostFlag(query, headers),
-    });
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.getCampaignTrueNetRoas(id, {
+        actorRole: readRoleHeader(headers),
+        includeCostDetails: readIncludeCostFlag(query, headers),
+      }),
+    );
   }
-
-  // ==========================================================================
-  // 3. Promotions HITL Approval & KOL Voucher Lookup
-  // ==========================================================================
 
   @Post('promotions/:id/approve-hitl')
   @HttpCode(HttpStatus.OK)
-  async approvePromotionHitl(
+  approvePromotionHitl(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<
     ApiResponse<PromotionMutationResult & { approved: true; approvalAuditLogId: string }>
   > {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.approveHitlPromotion(
-      id,
-      body,
-      readActorHeader(headers),
-      readRoleHeader(headers),
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.approveHitlPromotion(
+        id,
+        body,
+        readActorHeader(headers),
+        readRoleHeader(headers),
+      ),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Get('promotions/resolve-affiliate/:code')
-  async resolveAffiliateByVoucher(
+  resolveAffiliateByVoucher(
     @Param('code') code: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ResolveAffiliateByVoucherResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.resolveAffiliateByVoucherCode(code);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.resolveAffiliateByVoucherCode(code),
+    );
   }
-
-  // ==========================================================================
-  // 4. Social Posts Kit & AI Copywriter
-  // ==========================================================================
-
-  @Get('marketing/social-posts')
-  async listSocialPosts(
-    @Query() query: Record<string, unknown>,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<{
-      items: SocialPostDto[];
-      total: number;
-      page: number;
-      limit: number;
-      totalPages: number;
-    }>
-  > {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.listSocialPosts(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts')
-  @HttpCode(HttpStatus.CREATED)
-  async createSocialPost(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<SocialPostDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.createSocialPost(body, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts/generate-copy')
-  @HttpCode(HttpStatus.OK)
-  async generateAiCopy(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<GenerateAiCopyResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.generateAiCopy(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts/test-webhook')
-  @HttpCode(HttpStatus.OK)
-  async testSocialWebhook(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<TestWebhookResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.testWebhook(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts/dispatch-due')
-  @HttpCode(HttpStatus.OK)
-  async dispatchDueSocialPosts(
-    @Body() body: { nowIso?: string } | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<{
-      evaluatedCount: number;
-      publishedCount: number;
-      failedCount: number;
-      postIds: string[];
-    }>
-  > {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.dispatchDueScheduledPosts(body?.nowIso);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Get('marketing/social-posts/:id')
-  async getSocialPostById(
-    @Param('id') id: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<SocialPostDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.getSocialPostById(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Patch('marketing/social-posts/:id')
-  async updateSocialPost(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<SocialPostDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.updateSocialPost(id, body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Delete('marketing/social-posts/:id')
-  async deleteSocialPost(
-    @Param('id') id: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<{ id: string; deleted: true }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.deleteSocialPost(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts/:id/publish')
-  @HttpCode(HttpStatus.OK)
-  async publishSocialPost(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<PublishSocialPostResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.socialPostsService.publishSocialPost(id, body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('marketing/social-posts/:id/test-webhook')
-  @HttpCode(HttpStatus.OK)
-  async testSocialPostWebhook(
-    @Param('id') id: string,
-    @Body() body: { webhookTargetUrl?: string; webhookSecret?: string } | undefined,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<TestWebhookResult>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const post = await this.socialPostsService.getSocialPostById(id);
-    const data = await this.socialPostsService.testWebhook({
-      webhookTargetUrl: body?.webhookTargetUrl ?? post.webhookTargetUrl ?? '',
-      webhookSecret: body?.webhookSecret,
-      postId: post.id,
-    });
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  // ==========================================================================
-  // 5. 4-Tier KOL Compensation Ecosystem
-  // ==========================================================================
 
   @Post('marketing/kols/:id/assign-campaign')
   @HttpCode(HttpStatus.OK)
-  async assignKolToCampaign(
+  assignKolToCampaign(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.assignKolToCampaign(id, body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.assignKolToCampaign(id, body),
+    );
   }
 
   @Post('marketing/kols/:id/vip-perk')
   @HttpCode(HttpStatus.OK)
-  async grantKolVipPerk(
+  grantKolVipPerk(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.grantKolVipDiamondPerk(
-      id,
-      readActorHeader(headers),
-    );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => {
+      assertSuperAdminMfaForVipPerk(headers);
+      return this.kolEcosystemService.grantKolVipDiamondPerk(id, readActorHeader(headers));
+    });
   }
 
   @Get('marketing/kol-seedings')
-  async listKolSeedings(
+  listKolSeedings(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: KolSeedingShipmentDto[]; total: number }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.listSeedingShipments(
-      query,
-      readRoleHeader(headers),
-      readIncludeCostFlag(query, headers),
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.listSeedingShipments(
+        query,
+        readRoleHeader(headers),
+        readIncludeCostFlag(query, headers),
+      ),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Post('marketing/kol-seedings')
   @HttpCode(HttpStatus.CREATED)
-  async createKolSeeding(
+  createKolSeeding(
     @Body() body: unknown,
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<KolSeedingShipmentDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.createSeedingShipment(
-      body,
-      readActorHeader(headers),
-      readRoleHeader(headers),
-      readIncludeCostFlag(query, headers),
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.createSeedingShipment(
+        body,
+        readActorHeader(headers),
+        readRoleHeader(headers),
+        readIncludeCostFlag(query, headers),
+      ),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Patch('marketing/kol-seedings/:id')
-  async updateKolSeeding(
+  updateKolSeeding(
     @Param('id') id: string,
     @Body() body: unknown,
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<KolSeedingShipmentDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.updateSeedingDeliverable(
-      id,
-      body,
-      readRoleHeader(headers),
-      readIncludeCostFlag(query, headers),
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.updateSeedingDeliverable(
+        id,
+        body,
+        readRoleHeader(headers),
+        readIncludeCostFlag(query, headers),
+      ),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
   @Get('marketing/kol-settlements')
-  async listKolSettlements(
+  listKolSettlements(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ items: KolPayoutSettlementDto[]; total: number }>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.listSettlements(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.listSettlements(query),
+    );
   }
 
   @Post('marketing/kol-settlements')
   @HttpCode(HttpStatus.CREATED)
-  async createKolSettlement(
+  createKolSettlement(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<KolPayoutSettlementDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.createSettlement(body, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.createSettlement(body, readActorHeader(headers)),
+    );
   }
 
   @Post('marketing/kol-settlements/:id/approve')
   @HttpCode(HttpStatus.OK)
-  async approveKolSettlement(
+  approveKolSettlement(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<KolPayoutSettlementDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.approveSettlement(id, readActorHeader(headers));
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.approveSettlement(id, readActorHeader(headers)),
+    );
   }
 
-  @Post('marketing/kol-settlements/:id/mark-paid')
+  @Post(['marketing/kol-settlements/:id/mark-paid', 'marketing/kol-settlements/:id/pay'])
   @HttpCode(HttpStatus.OK)
-  async markKolSettlementPaid(
+  markKolSettlementPaid(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<KolPayoutSettlementDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.markSettlementPaid(
-      id,
-      body,
-      readActorHeader(headers),
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.markSettlementPaid(id, body, readActorHeader(headers)),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
 
-  @Post('marketing/kol-settlements/:id/pay')
+  // ---- Stage 2: KOL Product Volume KPI Contracts & 14d Return Escrow ----
+
+  @Get('marketing/kol-kpi-contracts')
+  listKolKpiContracts(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ items: KolProductKpiContractDto[]; total: number }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.listKpiContracts(query),
+    );
+  }
+
+  @Post('marketing/kol-kpi-contracts')
+  @HttpCode(HttpStatus.CREATED)
+  createKolKpiContract(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolProductKpiContractDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.createKpiContract(body),
+    );
+  }
+
+  @Post('marketing/kol-kpi-contracts/reconcile')
   @HttpCode(HttpStatus.OK)
-  async markKolSettlementPaidAlias(
+  reconcileKolKpiContracts(
+    @Body() body: { nowIso?: string; affiliateId?: string } | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      promotedItemCount: number;
+      reconciledContractsCount: number;
+      contracts: KolProductKpiContractDto[];
+    }>
+  > {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.reconcileKolKpiContracts(body ?? {}),
+    );
+  }
+
+  @Patch('marketing/kol-kpi-contracts/:id')
+  updateKolKpiContract(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<KolPayoutSettlementDto>> {
-    this.assertInternalSecret(headers);
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.kolEcosystemService.markSettlementPaid(
-      id,
-      body,
-      readActorHeader(headers),
+  ): Promise<ApiResponse<KolProductKpiContractDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.updateKpiContract(id, body),
     );
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  }
+
+  // ---- Stage 3: KOL Magic-Link Portal Tokens (SHA-256), View Rules & Anti-View-Bot ----
+
+  @Get('marketing/kols/:id/portal-tokens')
+  listKolPortalTokens(
+    @Param('id') id: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      items: KolPortalTokenSummaryDto[];
+      activeToken: KolPortalTokenSummaryDto | null;
+    }>
+  > {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.listKolPortalTokens(id),
+    );
+  }
+
+  @Post('marketing/kols/:id/portal-tokens')
+  @HttpCode(HttpStatus.CREATED)
+  issueKolPortalToken(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<IssueKolPortalTokenResponseDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.issueKolPortalToken(id, body, {
+        userId: readSingleHeader(headers, 'x-user-id'),
+        email: readSingleHeader(headers, 'x-user-email') ?? readActorHeader(headers),
+      }),
+    );
+  }
+
+  @Delete('marketing/kols/:id/portal-tokens/:tokenId')
+  revokeKolPortalTokenById(
+    @Param('id') id: string,
+    @Param('tokenId') tokenId: string,
+    @Query('hardDelete') hardDelete: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ revokedCount: number; hardDeleted: boolean }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.revokeKolPortalToken(
+        id,
+        tokenId,
+        hardDelete === 'true' || hardDelete === '1',
+      ),
+    );
+  }
+
+  @Delete('marketing/kols/:id/portal-tokens')
+  revokeActiveKolPortalTokens(
+    @Param('id') id: string,
+    @Query('hardDelete') hardDelete: string | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ revokedCount: number; hardDeleted: boolean }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.revokeKolPortalToken(
+        id,
+        null,
+        hardDelete === 'true' || hardDelete === '1',
+      ),
+    );
+  }
+
+  @Get('marketing/kol-view-rules')
+  listKolViewRules(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ items: KolViewRewardRuleDto[]; total: number }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.listViewRewardRules(query),
+    );
+  }
+
+  @Post('marketing/kol-view-rules')
+  @HttpCode(HttpStatus.CREATED)
+  createKolViewRule(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolViewRewardRuleDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.createViewRewardRule(body),
+    );
+  }
+
+  @Patch('marketing/kol-view-rules/:id')
+  updateKolViewRule(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolViewRewardRuleDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.updateViewRewardRule(id, body),
+    );
+  }
+
+  @Get('marketing/kol-videos')
+  listKolVideos(
+    @Query() query: Record<string, unknown>,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      items: KolVideoSubmissionDto[];
+      total: number;
+      anomalyCount: number;
+      approvedUnsettledVnd: number;
+    }>
+  > {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.listVideoSubmissions(query),
+    );
+  }
+
+  @Post('marketing/kol-videos')
+  @HttpCode(HttpStatus.CREATED)
+  createKolVideoAsAdmin(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolVideoSubmissionDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.submitVideoAsAdmin(body),
+    );
+  }
+
+  @Post('marketing/kol-videos/:id/review')
+  @HttpCode(HttpStatus.OK)
+  reviewKolVideo(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolVideoSubmissionDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.reviewVideoSubmission(
+        id,
+        body,
+        readSingleHeader(headers, 'x-user-email') ?? readActorHeader(headers),
+      ),
+    );
+  }
+
+  @Post('marketing/kol-videos/:id/sync-metrics')
+  @HttpCode(HttpStatus.OK)
+  syncKolVideoMetrics(
+    @Param('id') id: string,
+    @Body()
+    body:
+      | Partial<{
+          viewsCount: number;
+          likesCount: number;
+          commentsCount: number;
+          sharesCount: number;
+          isPublic: boolean;
+          captionText: string;
+        }>
+      | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolVideoSubmissionDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.syncVideoMetrics(id, body),
+    );
+  }
+
+  // ---- Public /kol-portal/[token] Internal Upstream Endpoints ----
+
+  @Get('marketing/public-kol-portal/:token')
+  getPublicKolPortalSnapshot(
+    @Param('token') token: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<PublicKolPortalSnapshotDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.getPublicKolPortalSnapshotByToken(token),
+    );
+  }
+
+  @Post('marketing/public-kol-portal/:token/videos')
+  @HttpCode(HttpStatus.CREATED)
+  submitPublicKolPortalVideo(
+    @Param('token') token: string,
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<KolVideoSubmissionDto>> {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.submitVideoFromPortal(token, body),
+    );
+  }
+
+  @Post('marketing/public-kol-portal/:token/oauth/:platform/start')
+  @HttpCode(HttpStatus.OK)
+  startPublicKolCreatorOAuth(
+    @Param('token') token: string,
+    @Param('platform') platform: string,
+    @Body() body: { callbackBaseUrl?: string; portalOrigin?: string } | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      configured: boolean;
+      platform: KolVideoPlatform;
+      authorizeUrl: string | null;
+      callbackUrl: string;
+      messageVi: string;
+    }>
+  > {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.startCreatorOAuth(token, platform, {
+        callbackBaseUrl: body?.callbackBaseUrl || this.config?.bffPublicUrl || 'http://localhost:4000',
+        portalOrigin: body?.portalOrigin || 'http://localhost:3001',
+      }),
+    );
+  }
+
+  @Post('marketing/public-kol-portal/oauth/:platform/callback')
+  @HttpCode(HttpStatus.OK)
+  completePublicKolCreatorOAuthCallback(
+    @Param('platform') platform: string,
+    @Body() body: { code?: string; state?: string; error?: string } | undefined,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<{
+      ok: boolean;
+      platform: KolVideoPlatform;
+      portalOrigin: string;
+      messageVi: string;
+      connection: KolCreatorOAuthConnectionDto | null;
+    }>
+  > {
+    return runInternalApi(headers, this.config, () =>
+      this.kolEcosystemService.portalViews.completeCreatorOAuthCallback(platform, body ?? {}),
+    );
   }
 }

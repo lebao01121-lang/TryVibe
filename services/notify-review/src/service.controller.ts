@@ -20,7 +20,6 @@ import { NotifyDbService } from './db/notify-db.service';
 import { ReviewEventPublisherService } from './messaging/review-event-publisher.service';
 import { NotifyDlqService } from './notifications/notify-dlq.service';
 import { ZaloZnsClient } from './notifications/zalo-zns.client';
-import { ReviewsService } from './reviews/reviews.service';
 
 @Controller()
 export class NotifyReviewController {
@@ -31,13 +30,11 @@ export class NotifyReviewController {
     private readonly eventPublisher: ReviewEventPublisherService,
     @Inject(ZaloZnsClient) private readonly zaloZnsClient: ZaloZnsClient,
     @Inject(NotifyDlqService) private readonly notifyDlq: NotifyDlqService,
-    @Inject(ReviewsService) private readonly reviewsService: ReviewsService,
   ) {}
 
   @Get('health')
   getHealth(): StandardHealthPayload {
     const startedAtMs = Date.now();
-    const seedSummary = this.reviewsService.getLastSeedSummary();
     return buildHealthPayload(this.config.serviceName, this.config.port, {
       version: '3.0.0',
       startedAtMs,
@@ -45,7 +42,7 @@ export class NotifyReviewController {
         boundedContext: this.config.boundedContext,
         isolatedDatabase: this.config.database.targetDatabase,
         dbMode: this.db.getMode(),
-        seededReviews: seedSummary?.totalReviews ?? 0,
+        seededReviews: 0,
       },
     });
   }
@@ -118,7 +115,7 @@ export class NotifyReviewController {
         boundedContext: this.config.boundedContext,
         isolatedDatabase: this.config.database.targetDatabase,
         databaseEnvVar: this.config.database.envVar,
-        seedSummary: this.reviewsService.getLastSeedSummary(),
+        seedSummary: null,
       },
     });
   }
@@ -146,7 +143,7 @@ export class NotifyReviewController {
           activeMode: this.db.getMode(),
         },
         aggregates: ['notification_logs', 'product_reviews'],
-        seedSummary: this.reviewsService.getLastSeedSummary(),
+        seedSummary: null,
         channels: ['ZALO_ZNS', 'EMAIL_SMTP_MAILPIT', 'SMS'],
         mailpit: {
           smtpHost: this.config.infra.smtpHost,

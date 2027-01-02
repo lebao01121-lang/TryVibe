@@ -8,6 +8,7 @@ import {
   CodSettlementMatchStatus,
   ErrorCode,
   EVENT_NAMES,
+  OrderCancelledPayloadSchema,
   OrderChannel,
   OrderStatus,
   PaymentMethod,
@@ -26,6 +27,7 @@ import {
 } from '@atelier/db-client';
 import type { OrderRmaConfig } from '../config/env';
 import type { OrderDbService } from '../db/order-db.service';
+import { OrderMessagingLifecycleService } from '../infra/order-messaging.service';
 import type { OrderRabbitMqService } from '../infra/rabbitmq.service';
 import { ShippingProviderRegistry } from '../shipping/shipping-provider.registry';
 import type {
@@ -34,6 +36,7 @@ import type {
   WarehouseDirectoryItem,
 } from '../clients/upstream-services.client';
 import { OrderRmaService, type OrderActorContext } from './order-rma.service';
+import { splitCodByParcelValue } from './order-rma.types';
 
 const CUSTOMER_ID = '11111111-1111-4111-8111-111111111111';
 const STAFF_ID = '22222222-2222-4222-8222-222222222222';
@@ -1065,5 +1068,768 @@ describe('Stage 6 OMS/POS Backend Integration (Real PGlite: DoD #1, DoD #2, DoD 
     expect(cancelOutbox.rows[0]!.payload_jsonb.items).toEqual([
       expect.objectContaining({ skuId: SKU_HN, qty: 2 }),
     ]);
+  });
+
+  it('an order edit only moves contact details and the warehouse: a VIP total stays the same', async () => {
+    upstreamMocks.fetchCustomerCheckoutProfile!.mockResolvedValueOnce({
+      userId: CUSTOMER_ID,
+      email: 'truc.nguyen@atelier.vn',
+      codTrustScore: 95,
+      loyaltyTier: 'GOLD',
+      vipDiscountPct: 10,
+    });
+    const vip = await service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.VIETQR,
+        items: [{ skuId: SKU_HN, qty: 1 }],
+      },
+      'idem-edit-vip',
+      customerActor,
+    );
+    expect(vip.vipDiscountVnd).toBeGreaterThan(0);
+
+    const edited = await service.editOrderByAdmin(
+      vip.orderCode,
+      {
+        customerPhone: '0909998888',
+        items: [{ orderItemId: vip.items[0]!.id, assignedWarehouseCode: 'hcm_showroom' }],
+        reason: 'Khách đổi số điện thoại',
+      },
+      adminActor,
+    );
+    expect(edited.after.grandTotalVnd).toBe(vip.grandTotalVnd);
+    expect(edited.after.items[0]!.assignedWarehouseCode).toBe('HCM_SHOWROOM');
+
+    await expect(
+      service.editOrderByAdmin(
+        vip.orderCode,
+        {
+          items: [{ orderItemId: randomUUID(), assignedWarehouseCode: 'HCM_SHOWROOM' }],
+          reason: 'Dòng hàng của đơn khác',
+        },
+        adminActor,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('cancelling a piece of a COD order lowers what the courier collects before any deposit is refunded', async () => {
+    // 1. Two parcels: together they collect the new total, and that is what the courier is told.
+    const cod = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [
+          { skuId: SKU_HN, qty: 2, warehouseCode: 'HN_ATELIER' },
+          { skuId: SKU_HCM, qty: 1, warehouseCode: 'HCM_SHOWROOM' },
+        ],
+      },
+      'idem-cancel-cod',
+      adminActor,
+    );
+    const lessOne = await service.cancelOrderItemByAdmin(
+      cod.order.orderCode,
+      cod.order.items.find((it) => it.skuId === SKU_HN)!.id,
+      { qty: 1, reason: 'Khách bớt 1 cái' },
+      adminActor,
+    );
+    expect(lessOne.after.grandTotalVnd).toBe(cod.order.grandTotalVnd - 1_500_000);
+    const parcelCod = lessOne.after.shipments.map((parcel) => parcel.codCollectVnd);
+    expect(parcelCod).toHaveLength(2);
+    expect(parcelCod[0]! + parcelCod[1]!).toBe(lessOne.after.grandTotalVnd);
+
+    const booked = vi.spyOn(ShippingProviderRegistry.prototype, 'createShipment');
+    await service.packOrder(
+      cod.order.orderCode,
+      { packPhotoUrl: 'https://cdn.atelier.vn/pack-cod.jpg' },
+      adminActor.correlationId,
+    );
+    await service.shipOrder(cod.order.orderCode, adminActor);
+    expect(booked.mock.calls.map(([request]) => request.codAmountVnd)).toEqual(parcelCod);
+    booked.mockRestore();
+
+    // 2. Deposit order: nothing is refunded while the courier still has money to collect.
+    const deposit = await service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        confirmCodDeposit: true,
+        items: [{ skuId: SKU_HN, qty: 3 }],
+      },
+      'idem-cancel-deposit',
+      customerActor,
+    );
+    expect(deposit.depositRequiredVnd).toBeGreaterThan(0);
+    await service.handlePaymentSucceededEvent(
+      { eventId: 'pay-cancel-deposit', orderId: deposit.id, amountVnd: deposit.depositRequiredVnd },
+      adminActor.correlationId,
+    );
+    const cancelPieces = (qty: number) =>
+      service.cancelOrderItemByAdmin(
+        deposit.orderCode,
+        deposit.items[0]!.id,
+        { qty, reason: 'Khách bớt món' },
+        adminActor,
+      );
+    const twoLess = await cancelPieces(2);
+    expect(twoLess.refundAmountVnd).toBe(0);
+    expect(twoLess.after.shipments[0]!.codCollectVnd).toBe(
+      twoLess.after.grandTotalVnd - deposit.depositRequiredVnd,
+    );
+    expect((await cancelPieces(1)).refundAmountVnd).toBe(deposit.depositRequiredVnd);
+
+    // 3. Rounding never loses or invents a dong.
+    expect(splitCodByParcelValue(3, [1, 1, 0])).toEqual([2, 1, 0]);
+    expect(splitCodByParcelValue(100, [0, 0, 0])).toEqual([33, 33, 34]);
+  });
+
+  it('a courier message that failed halfway still counts when the courier sends it again', async () => {
+    const cod = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.VIETTEL_POST,
+        paymentMethod: PaymentMethod.COD,
+        items: [{ skuId: SKU_HN, qty: 1 }],
+      },
+      'idem-courier-retry',
+      adminActor,
+    );
+    await service.packOrder(
+      cod.order.orderCode,
+      { packPhotoUrl: 'https://cdn.atelier.vn/pack-courier.jpg' },
+      adminActor.correlationId,
+    );
+    const shipped = await service.shipOrder(cod.order.orderCode, adminActor);
+    const body = {
+      DATA: {
+        ORDER_NUMBER: shipped.shipments[0]!.trackingCode,
+        ORDER_REFERENCE: cod.order.orderCode,
+        ORDER_STATUS: 501,
+        ORDER_STATUSDATE: '2026-12-01T10:00:00Z',
+      },
+    };
+    const deliver = () =>
+      service.handleShippingWebhook(
+        'viettelpost',
+        body,
+        JSON.stringify(body),
+        { 'x-webhook-token': 'vtp-sec' },
+        adminActor.correlationId,
+      );
+
+    vi.spyOn(pgClient, 'transaction').mockRejectedValueOnce(new Error('connection terminated'));
+    await expect(deliver()).rejects.toThrow('connection terminated');
+    expect(await deliver()).toMatchObject({ deduplicated: false, orderUpdated: true });
+    expect(await deliver()).toMatchObject({ deduplicated: true, orderUpdated: false });
+    expect((await service.getOrderByCode(cod.order.orderCode, adminActor)).status).toBe(
+      OrderStatus.DELIVERED,
+    );
+  });
+
+  it('ordering again after a temporary failure makes a new order; repeating a finished one does not', async () => {
+    const order = (key: string) =>
+      service.createOrder(
+        {
+          shippingAddress: SAMPLE_ADDRESS,
+          shippingMethod: ShippingMethod.GHN,
+          paymentMethod: PaymentMethod.COD,
+          items: [{ skuId: SKU_HN, qty: 1 }],
+        },
+        key,
+        customerActor,
+      );
+    upstreamMocks.createPaymentIntent!.mockRejectedValueOnce(new Error('payment service is restarting'));
+    await expect(order('idem-press-twice')).rejects.toThrow('payment service is restarting');
+
+    const again = await order('idem-press-twice');
+    expect(again).toMatchObject({ status: OrderStatus.CONFIRMED });
+    expect(again.idempotentReplay).toBeFalsy();
+    expect(await order('idem-press-twice')).toMatchObject({ id: again.id, idempotentReplay: true });
+
+    // A finished order that was cancelled later is still the answer to its own key.
+    await service.cancelOrderByAdmin(again.orderCode, { reason: 'Khách đổi ý' }, adminActor);
+    expect(await order('idem-press-twice')).toMatchObject({
+      id: again.id,
+      status: OrderStatus.CANCELLED,
+    });
+  });
+
+  it('a return whose refund failed once can be finished by pressing again', async () => {
+    const order = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [{ skuId: SKU_HN, qty: 1, warehouseCode: 'HN_ATELIER' }],
+      },
+      'idem-return-retry',
+      adminActor,
+    );
+    await pgClient.query(
+      `UPDATE orders SET status = 'DELIVERED', paid_at = NOW(), delivered_at = NOW() WHERE id = $1`,
+      [order.order.id],
+    );
+    const rma = await service.createRmaRequest(
+      order.order.orderCode,
+      {
+        type: RmaType.RETURN_REFUND,
+        reasonCode: RmaReasonCode.LOI_SAN_XUAT,
+        items: [{ orderItemId: order.order.items[0]!.id, qty: 1 }],
+      },
+      adminActor,
+    );
+    const finish = (passed: boolean, warehouseCode: string) =>
+      service.completeRmaQc(
+        rma.id,
+        { tagsIntact: true, unwashed: true, noStainsOrOdor: true, passed, warehouseCode },
+        adminActor,
+      );
+
+    upstreamMocks.createRefund!.mockRejectedValueOnce(new Error('gateway timeout'));
+    await expect(finish(true, 'HN_ATELIER')).rejects.toThrow('gateway timeout');
+    await expect(finish(false, 'HN_ATELIER')).rejects.toMatchObject({ status: 409 });
+
+    // The goods went back to the first warehouse, so the second press keeps it.
+    expect(await finish(true, 'HCM_SHOWROOM')).toMatchObject({
+      status: RmaStatus.RMA_COMPLETED,
+      refundAmountVnd: 1_500_000,
+    });
+    const saved = await pgClient.query<{ qc_warehouse_code: string }>(
+      'SELECT qc_warehouse_code FROM rma_requests WHERE id = $1',
+      [rma.id],
+    );
+    expect(saved.rows[0]?.qc_warehouse_code).toBe('HN_ATELIER');
+  });
+
+  it('a cancelled order never adds stock by hand: the stock service is asked again by event', async () => {
+    const line = { skuId: SKU_HN, qty: 1 };
+    const confirmed = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [line],
+      },
+      'idem-cancel-stock',
+      adminActor,
+    );
+    const unpaid = await service.createOrder(
+      {
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.VIETQR,
+        items: [line],
+      },
+      'idem-expire-stock',
+      customerActor,
+    );
+
+    // No answer within 4 seconds: the goods may already be back, so nothing else may be added.
+    upstreamMocks.rmaRestock!.mockClear();
+    upstreamMocks.releaseReservationNonFatal!.mockResolvedValueOnce(false);
+    await service.cancelOrderByAdmin(confirmed.order.orderCode, { reason: 'Khách đổi ý' }, adminActor);
+    expect(upstreamMocks.rmaRestock).not.toHaveBeenCalled();
+
+    await pgClient.query(
+      `UPDATE orders SET reservation_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`,
+      [unpaid.id],
+    );
+    await service.runExpirySweep(adminActor.correlationId);
+
+    // Both cancellations reach the stock service even without RabbitMQ, in the shape it accepts.
+    const orderIds = [confirmed.order.id, unpaid.id];
+    await pgClient.query(
+      `UPDATE outbox_events SET published_at = NOW()
+       WHERE event_name <> 'order.cancelled' OR aggregate_id <> ALL($1::text[])`,
+      [orderIds],
+    );
+    const posted = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('{}', { status: 200 }));
+    const config = { ...createTestConfig(), nodeEnv: 'development' };
+    const messaging = new OrderMessagingLifecycleService(config, wrapDbService(pgClient), service);
+    await messaging.onModuleInit();
+    await messaging.flushOutboxOnce();
+    await messaging.shutdown();
+
+    const toStock = posted.mock.calls
+      .filter(([url]) => String(url).startsWith(config.upstreams.inventoryServiceUrl))
+      .map(([, init]) => JSON.parse(String(init?.body)) as { payload: { orderId: string } });
+    posted.mockRestore();
+    expect(toStock.map((event) => event.payload.orderId).sort()).toEqual([...orderIds].sort());
+    for (const event of toStock) {
+      expect(OrderCancelledPayloadSchema.safeParse(event.payload).success).toBe(true);
+    }
+  });
+
+  it('Phase B OMS + Multi-Line Single-Reservation RMA + 365-Day WARRANTY_REPAIR', async () => {
+    // 1. confirmCodOrder records codConfirmedAt/codConfirmedBy & order_edit_history; fast packOrder requires packPhotoUrl ONLY when packagingFeeVnd > 0
+    const stdCod = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerId: CUSTOMER_ID,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        customerEmail: 'truc.nguyen@atelier.vn',
+        shippingAddress: SAMPLE_ADDRESS,
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        items: [
+          { skuId: SKU_HN, qty: 1, warehouseCode: 'HN_ATELIER' },
+          { skuId: SKU_HCM, qty: 1, warehouseCode: 'HCM_SHOWROOM' },
+        ],
+      },
+      'idem-phase-b-cod-multiline',
+      adminActor,
+    );
+
+    const codConfirmed = await service.confirmCodOrder(
+      stdCod.order.orderCode,
+      { confirmedBy: 'telesale-01@atelier.vn', note: 'Khách nghe máy xác nhận giao giờ hành chính' },
+      adminActor,
+    );
+    expect(codConfirmed.codConfirmedAt).toBeTruthy();
+    expect(codConfirmed.codConfirmedBy).toBe('telesale-01@atelier.vn');
+    const codHistory = await service.getOrderEditHistory(stdCod.order.orderCode);
+    expect(codHistory.some((h) => h.reason.includes('giờ hành chính'))).toBe(true);
+
+    // Fast packing WITHOUT packPhotoUrl succeeds on standard order (packagingFeeVnd === 0)
+    const fastPacked = await service.packOrder(
+      stdCod.order.orderCode,
+      {},
+      adminActor.correlationId,
+    );
+    expect(fastPacked.status).toBe(OrderStatus.PACKING);
+
+    // Paid gift-box order (packaging_fee_vnd > 0) MUST reject missing packPhotoUrl with 400 VALIDATION_ERROR
+    await pgClient.query(`UPDATE orders SET packaging_fee_vnd = 45000, status = 'CONFIRMED' WHERE id = $1`, [
+      stdCod.order.id,
+    ]);
+    await expect(
+      service.packOrder(stdCod.order.orderCode, {}, adminActor.correlationId),
+    ).rejects.toMatchObject({ status: 400, code: ErrorCode.VALIDATION_ERROR });
+
+    const giftPacked = await service.packOrder(
+      stdCod.order.orderCode,
+      { packPhotoUrl: 'https://cdn.atelier.vn/gift-box-packed.jpg' },
+      adminActor.correlationId,
+    );
+    expect(giftPacked.status).toBe(OrderStatus.PACKING);
+
+    // Ship & deliver order so items carry supplierBatchCode on Admin order DTO
+    const shippedMulti = await service.shipOrder(stdCod.order.orderCode, adminActor, {
+      carrier: ShippingMethod.GHN,
+    });
+    for (const sh of shippedMulti.shipments) {
+      await service.deliverOrder(stdCod.order.orderCode, adminActor.correlationId, {
+        shipmentId: sh.id,
+      });
+    }
+    const deliveredOrder = await service.getOrderByCode(stdCod.order.orderCode, adminActor);
+    expect(deliveredOrder.status).toBe(OrderStatus.DELIVERED);
+    expect(deliveredOrder.items.every((it) => Boolean(it.supplierBatchCode))).toBe(true);
+
+    // 2. Multi-Line RMA Exchange: approveRma reserves ALL lines (zero LIMIT 1 truncation) & createReplacementOrder releases prior RMA reservation (strictly 1 committed reservation!)
+    const lineA = deliveredOrder.items.find((i) => i.skuId === SKU_HN)!;
+    const lineB = deliveredOrder.items.find((i) => i.skuId === SKU_HCM)!;
+    const customerActor: OrderActorContext = {
+      userId: CUSTOMER_ID,
+      guestSessionId: null,
+      loyaltyTier: 'GOLD',
+      actorRoles: ['CUSTOMER'],
+      isInternal: false,
+      correlationId: 'corr-phase-b-rma',
+    };
+
+    const multiRma = await service.createRmaRequest(
+      deliveredOrder.orderCode,
+      {
+        type: RmaType.SIZE_EXCHANGE,
+        exchangeMode: RmaExchangeMode.STANDARD_QC,
+        reasonCode: RmaReasonCode.SAI_KICH_CO_CHAT,
+        customerNote: 'Đổi cả 2 sản phẩm sang size L',
+        returnTrackingNumber: 'GHN-RET-MULTI-01',
+        returnCarrierCode: 'GHN',
+        items: [
+          { orderItemId: lineA.id, targetSkuId: SKU_EXCHANGE_L, qty: 1, evidencePhotoUrls: [] },
+          { orderItemId: lineB.id, targetSkuId: SKU_HCM, qty: 1, evidencePhotoUrls: [] },
+        ],
+      },
+      customerActor,
+    );
+    expect(multiRma.returnTrackingNumber).toBe('GHN-RET-MULTI-01');
+    expect(multiRma.returnCarrierCode).toBe('GHN');
+
+    upstreamMocks.reserveStock.mockClear();
+    upstreamMocks.commitReservation.mockClear();
+    upstreamMocks.releaseReservationNonFatal.mockClear();
+
+    const approvedMulti = await service.approveRma(multiRma.id, {}, adminActor.correlationId);
+    expect(approvedMulti.status).toBe(RmaStatus.EXCHANGE_RESERVED);
+    expect(upstreamMocks.reserveStock).toHaveBeenCalledTimes(1);
+    const reservedItemsArg = upstreamMocks.reserveStock.mock.calls[0]?.[0]?.items as Array<{
+      skuId: string;
+      qty: number;
+    }>;
+    // BOTH lines reserved (not truncated to 1 line by LIMIT 1!)
+    expect(reservedItemsArg).toHaveLength(2);
+    expect(reservedItemsArg).toEqual(
+      expect.arrayContaining([
+        { skuId: SKU_EXCHANGE_L, qty: 1 },
+        { skuId: SKU_HCM, qty: 1 },
+      ]),
+    );
+    const initialExchangeResId = approvedMulti.exchangeReservationId!;
+    expect(initialExchangeResId).toBeTruthy();
+
+    await service.completeRmaQc(
+      multiRma.id,
+      { tagsIntact: true, unwashed: true, noStainsOrOdor: true, passed: true },
+      adminActor,
+    );
+    expect(upstreamMocks.commitReservation).toHaveBeenCalledTimes(1);
+
+    const replacementRes = await service.createReplacementOrderForRma(
+      multiRma.id,
+      {},
+      adminActor,
+    );
+    // Prior RMA reservation MUST be released atomically so committed_qty is deducted strictly ONCE!
+    expect(upstreamMocks.releaseReservationNonFatal).toHaveBeenCalledWith(
+      multiRma.id,
+      'CANCEL_RELEASE',
+      initialExchangeResId,
+      adminActor,
+    );
+    expect(replacementRes.replacementOrder.items).toHaveLength(2);
+
+    // 3. 365-Day WARRANTY_REPAIR: order delivered 200 days ago rejects 14d SIZE_EXCHANGE, succeeds for WARRANTY_REPAIR with 0 stock reservation & 0 refund
+    const oldOrder = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.SHOWROOM_POS,
+        customerId: CUSTOMER_ID,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        customerEmail: 'truc.nguyen@atelier.vn',
+        shippingMethod: ShippingMethod.PICKUP,
+        paymentMethod: PaymentMethod.CASH,
+        immediateCounterHandover: true,
+        items: [{ skuId: SKU_HN, qty: 1, warehouseCode: 'HN_ATELIER' }],
+      },
+      'idem-phase-b-warranty-200d',
+      adminActor,
+    );
+    const twoHundredDaysAgoIso = new Date(Date.now() - 200 * 86_400_000).toISOString();
+    await pgClient.query(`UPDATE orders SET delivered_at = $2::timestamptz WHERE id = $1`, [
+      oldOrder.order.id,
+      twoHundredDaysAgoIso,
+    ]);
+    const oldItem = oldOrder.order.items[0]!;
+
+    await expect(
+      service.createRmaRequest(
+        oldOrder.order.orderCode,
+        {
+          orderItemId: oldItem.id,
+          qty: 1,
+          type: RmaType.SIZE_EXCHANGE,
+          targetSkuId: SKU_EXCHANGE_L,
+          reasonCode: RmaReasonCode.SAI_KICH_CO_CHAT,
+        },
+        customerActor,
+      ),
+    ).rejects.toMatchObject({ code: ErrorCode.RMA_WINDOW_EXPIRED });
+
+    upstreamMocks.reserveStock.mockClear();
+    upstreamMocks.rmaRestock.mockClear();
+    upstreamMocks.createRefund.mockClear();
+
+    const warrantyRma = await service.createRmaRequest(
+      oldOrder.order.orderCode,
+      {
+        orderItemId: oldItem.id,
+        qty: 1,
+        type: RmaType.WARRANTY_REPAIR,
+        reasonCode: RmaReasonCode.LOI_SAN_XUAT,
+        customerNote: 'Bảo hành đường chỉ khóa kéo tháng thứ 7',
+        returnTrackingNumber: 'VTP-BH365-001',
+        returnCarrierCode: 'VIETTEL_POST',
+      },
+      customerActor,
+    );
+    expect(warrantyRma.type).toBe(RmaType.WARRANTY_REPAIR);
+    expect(warrantyRma.returnTrackingNumber).toBe('VTP-BH365-001');
+    expect(warrantyRma.returnCarrierCode).toBe('VIETTEL_POST');
+
+    const approvedWarranty = await service.approveRma(
+      warrantyRma.id,
+      {},
+      adminActor.correlationId,
+    );
+    expect(approvedWarranty.status).toBe(RmaStatus.RETURN_IN_TRANSIT);
+    expect(approvedWarranty.exchangeReservationId).toBeNull();
+    expect(upstreamMocks.reserveStock).not.toHaveBeenCalled();
+
+    const completedWarranty = await service.completeRmaQc(
+      warrantyRma.id,
+      {
+        tagsIntact: false,
+        unwashed: false,
+        noStainsOrOdor: true,
+        passed: true,
+        inspectorNote: 'Xưởng đã may lại đường chỉ và gửi trả khách',
+      },
+      adminActor,
+    );
+    expect(completedWarranty.status).toBe(RmaStatus.RMA_COMPLETED);
+    expect(completedWarranty.refundAmountVnd).toBeNull();
+    expect(upstreamMocks.rmaRestock).not.toHaveBeenCalled();
+    expect(upstreamMocks.createRefund).not.toHaveBeenCalled();
+  });
+
+  it('Phase D (GAP-11): emits <1s realtime order:updated events across admin order edit, item cancel, split/cancel shipment, COD settlement, and RMA lifecycle', async () => {
+    const created = await service.createAdminOrder(
+      {
+        orderChannel: OrderChannel.TELESALE,
+        customerId: CUSTOMER_ID,
+        customerName: SAMPLE_ADDRESS.recipientName,
+        customerPhone: SAMPLE_ADDRESS.phone,
+        customerEmail: 'truc.nguyen@atelier.vn',
+        shippingMethod: ShippingMethod.GHN,
+        paymentMethod: PaymentMethod.COD,
+        shippingAddress: SAMPLE_ADDRESS,
+        items: [
+          { skuId: SKU_HN, qty: 2, warehouseCode: 'HN_ATELIER' },
+          { skuId: SKU_HCM, qty: 1, warehouseCode: 'HCM_SHOWROOM' },
+        ],
+      },
+      'idem-phase-d-realtime-oms',
+      adminActor,
+    );
+    const orderCode = created.order.orderCode;
+
+    // 1. confirmCodOrder
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.confirmCodOrder(orderCode, { note: 'Xác nhận COD qua điện thoại' }, adminActor);
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 2. editOrderByAdmin
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.editOrderByAdmin(
+      orderCode,
+      {
+        internalNote: 'Khách dặn giao giờ hành chính',
+        reason: 'Cập nhật ghi chú giao hàng CSKH',
+      },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 3. cancelOrderItemByAdmin (partial cancel 1 of 2 units on SKU_HN)
+    const hnItem = created.order.items.find((it) => it.skuId === SKU_HN)!;
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.cancelOrderItemByAdmin(
+      orderCode,
+      hnItem.id,
+      { qty: 1, reason: 'Khách giảm số lượng từ 2 xuống 1' },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 4. splitOrderShipments
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    const afterSplit = await service.splitOrderShipments(orderCode, {}, adminActor);
+    expect(afterSplit.shipments?.length).toBeGreaterThanOrEqual(2);
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 5. cancelShipmentById (cancel one shipment)
+    const secondShipment = afterSplit.shipments![1]!;
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.cancelShipmentById(
+      secondShipment.id,
+      { reason: 'Gộp kiện vận chuyển' },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 6. importCodSettlement on active shipment
+    const activeShipment = afterSplit.shipments![0]!;
+    await pgClient.query(
+      `UPDATE orders SET status = 'DELIVERED', delivered_at = NOW() WHERE id = $1`,
+      [created.order.id],
+    );
+    await pgClient.query(
+      `UPDATE shipments SET status = 'DELIVERED', cod_collect_vnd = 1500000, cod_reconciliation_status = 'UNRECONCILED' WHERE id = $1`,
+      [activeShipment.id],
+    );
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.importCodSettlement(
+      {
+        carrier: activeShipment.carrier,
+        autoConfirmMatched: true,
+        lines: [
+          {
+            trackingCode: activeShipment.trackingCode!,
+            orderCode,
+            actualCodVnd: 1_500_000,
+            actualFeeVnd: 30_000,
+          },
+        ],
+      },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 7. RMA lifecycle: approveRma, createReplacementOrderForRma, completeRmaQc, and rejectRma all emit order:updated on parent orderCode
+    const rmaExchange = await service.createRmaRequest(
+      orderCode,
+      {
+        orderItemId: hnItem.id,
+        qty: 1,
+        type: RmaType.SIZE_EXCHANGE,
+        targetSkuId: SKU_EXCHANGE_L,
+        reasonCode: RmaReasonCode.SAI_KICH_CO_CHAT,
+      },
+      customerActor,
+    );
+
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.approveRma(rmaExchange.id, {}, adminActor.correlationId);
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.createReplacementOrderForRma(
+      rmaExchange.id,
+      { targetSkuId: SKU_EXCHANGE_L },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.completeRmaQc(
+      rmaExchange.id,
+      {
+        tagsIntact: true,
+        unwashed: true,
+        noStainsOrOdor: true,
+        passed: true,
+      },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    const hcmItem = created.order.items.find((it) => it.skuId === SKU_HCM)!;
+    const rmaToReject = await service.createRmaRequest(
+      orderCode,
+      {
+        orderItemId: hcmItem.id,
+        qty: 1,
+        type: RmaType.RETURN_REFUND,
+        reasonCode: RmaReasonCode.KHAC,
+      },
+      customerActor,
+    );
+    upstreamMocks.emitRealtimeOrderEventNonFatal.mockClear();
+    await service.rejectRma(
+      rmaToReject.id,
+      { reason: 'Sản phẩm đã tháo tag bảo hành' },
+      adminActor,
+    );
+    expect(upstreamMocks.emitRealtimeOrderEventNonFatal).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'order:updated', orderCode }),
+      expect.anything(),
+    );
+
+    // 8. Phase E: Public Guest Order Lookup returns live `rmas` array & contact-verified Guest RMA creation supports 365d WARRANTY_REPAIR
+    await expect(
+      service.createPublicLookupRmaRequest(
+        {
+          orderCode,
+          contact: '0999888777',
+          type: RmaType.WARRANTY_REPAIR,
+          reasonCode: RmaReasonCode.LOI_SAN_XUAT,
+          skuId: SKU_HCM,
+          qty: 1,
+        },
+        adminActor,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+
+    const guestWarranty = await service.createPublicLookupRmaRequest(
+      {
+        orderCode,
+        contact: SAMPLE_ADDRESS.phone,
+        type: RmaType.WARRANTY_REPAIR,
+        reasonCode: RmaReasonCode.LOI_SAN_XUAT,
+        skuId: SKU_HCM,
+        qty: 1,
+        customerNote: 'Khách vãng lai gửi bảo hành khóa kéo 365 ngày',
+      },
+      adminActor,
+    );
+    expect(guestWarranty.type).toBe(RmaType.WARRANTY_REPAIR);
+
+    const lookupWithRmas = (await service.lookupPublicOrder({
+      orderCode,
+      contact: SAMPLE_ADDRESS.phone,
+    })) as unknown as {
+      rmas?: Array<{ id: string; rmaType: string; status: string }>;
+    };
+    expect(Array.isArray(lookupWithRmas.rmas)).toBe(true);
+    expect(
+      lookupWithRmas.rmas?.some(
+        (r) => r.id === guestWarranty.id && r.rmaType === RmaType.WARRANTY_REPAIR,
+      ),
+    ).toBe(true);
+
+    // Operational Upgrade Phase 1 & 2: listAdminOrders matches shipping_address_jsonb->>'recipientName' and spaced shipping phone digits
+    const byRecipientName = await service.listAdminOrders({ q: SAMPLE_ADDRESS.recipientName });
+    expect(byRecipientName.some((o) => o.orderCode === orderCode)).toBe(true);
+
+    const spacedPhone = `${SAMPLE_ADDRESS.phone.slice(0, 4)} ${SAMPLE_ADDRESS.phone.slice(4, 7)} ${SAMPLE_ADDRESS.phone.slice(7)}`;
+    const bySpacedShippingPhone = await service.listAdminOrders({ q: spacedPhone });
+    expect(bySpacedShippingPhone.some((o) => o.orderCode === orderCode)).toBe(true);
   });
 });

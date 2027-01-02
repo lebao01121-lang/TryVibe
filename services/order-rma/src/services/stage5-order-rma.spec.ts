@@ -853,7 +853,7 @@ describe('Stage 5 Order-RMA Integration (Real PGlite: B2, B3, B4, B7, B11, B12)'
     expect(raceOutbox.rows.map((r) => r.event_name)).toContain(EVENT_NAMES.PAYMENT_LATE_DETECTED);
     expect(raceOutbox.rows.map((r) => r.event_name)).not.toContain('order.confirmed');
 
-    // 2. completeRmaQc rejects RMA already claimed in QC_PASSED / REFUND_PROCESSING with 409 CONFLICT
+    // 2. A return stuck in REFUND_PROCESSING can be finished; two people doing it at once still refund it once
     const rmaOrder = await service.createOrder(
       {
         items: [{ skuId: SKU_1, qty: 1 }],
@@ -886,19 +886,26 @@ describe('Stage 5 Order-RMA Integration (Real PGlite: B2, B3, B4, B7, B11, B12)'
     await service.approveRma(rma.id, {}, adminActor);
     await pgClient.query(`UPDATE rma_requests SET status = $2 WHERE id = $1`, [
       rma.id,
-      RmaStatus.QC_PASSED,
+      RmaStatus.REFUND_PROCESSING,
     ]);
 
     upstreamMocks.rmaRestock.mockClear();
     upstreamMocks.createRefund.mockClear();
-    await expect(
+    const finish = () =>
       service.completeRmaQc(
         rma.id,
         { tagsIntact: true, unwashed: true, noStainsOrOdor: true, passed: true },
         adminActor,
-      ),
-    ).rejects.toMatchObject({ code: ErrorCode.CONFLICT });
-    expect(upstreamMocks.rmaRestock).not.toHaveBeenCalled();
-    expect(upstreamMocks.createRefund).not.toHaveBeenCalled();
+      );
+    const outcomes = await Promise.allSettled([finish(), finish()]);
+    expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+    expect(outcomes.find((o) => o.status === 'rejected')).toMatchObject({
+      reason: { code: ErrorCode.CONFLICT },
+    });
+    expect(upstreamMocks.createRefund).toHaveBeenCalledTimes(1);
+    // Inventory restocks a return once per rmaId, so both calls must carry it.
+    for (const [request] of upstreamMocks.rmaRestock.mock.calls) {
+      expect(request).toMatchObject({ rmaId: rma.id });
+    }
   });
 });

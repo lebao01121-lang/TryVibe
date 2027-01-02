@@ -6,6 +6,7 @@ export interface ProviderRefundResult {
   providerRefundId: string | null;
   providerCode: string;
   message: string;
+  pendingManualPayout?: boolean;
   rawResponse?: Record<string, unknown> | null;
 }
 

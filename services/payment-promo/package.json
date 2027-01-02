@@ -5,7 +5,7 @@
   "description": "Payment Gateways, HMAC Webhooks and Promotion Engine microservice",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
     "dev": "tsx watch src/main.ts",
@@ -27,7 +27,6 @@
   },
   "devDependencies": {
     "@atelier/typescript-config": "workspace:*",
-    "@types/amqplib": "^0.10.5",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.6",

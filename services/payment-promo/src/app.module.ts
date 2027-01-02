@@ -24,15 +24,19 @@ import { CampaignsFlashSaleService } from './marketing/campaigns-flash-sale.serv
 import { HeroStageService } from './marketing/hero-stage.service';
 import { KolEcosystemService } from './marketing/kol-ecosystem.service';
 import { MarketingInternalController } from './marketing/marketing-internal.controller';
-import { SocialPostsService } from './marketing/social-posts.service';
 import { PaymentEventPublisherService } from './messaging/payment-event-publisher.service';
 import { PaymentMessagingLifecycleService } from './messaging/payment-messaging.service';
+import { PaymentOutboxEventsController } from './messaging/payment-outbox-events.controller';
 import { MomoAdapter } from './payments/adapters/momo.adapter';
 import { PayOsAdapter } from './payments/adapters/payos.adapter';
 import { SePayAdapter } from './payments/adapters/sepay.adapter';
 import { VnpayAdapter } from './payments/adapters/vnpay.adapter';
 import { PaymentsController } from './payments/payments.controller';
 import { PaymentsService } from './payments/payments.service';
+import { CashflowVouchersController } from './payments/cashflow-vouchers.controller';
+import { CashflowVouchersService } from './payments/cashflow-vouchers.service';
+import { RuntimePaymentConfigSyncService } from './payments/runtime-payment-config-sync.service';
+import { RuntimePaymentConfigController } from './payments/runtime-payment-config.controller';
 import { PromotionsController } from './promotions/promotions.controller';
 import { PromotionsService } from './promotions/promotions.service';
 import { ReceiptsController } from './receipts/receipts.controller';
@@ -47,9 +51,12 @@ import { PaymentPromoController } from './service.controller';
     AffiliateAttributionController,
     MarketingInternalController,
     PaymentsController,
+    CashflowVouchersController,
+    RuntimePaymentConfigController,
     BiPaymentSummaryController,
     ReceiptsController,
     EInvoiceController,
+    PaymentOutboxEventsController,
   ],
   providers: [
     {
@@ -79,10 +86,11 @@ import { PaymentPromoController } from './service.controller';
     PromotionsService,
     CampaignsFlashSaleService,
     HeroStageService,
-    SocialPostsService,
     AffiliateAttributionService,
     KolEcosystemService,
     PaymentsService,
+    CashflowVouchersService,
+    RuntimePaymentConfigSyncService,
     BiPaymentSummaryService,
     PaymentMessagingLifecycleService,
   ],

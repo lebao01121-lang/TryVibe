@@ -154,7 +154,7 @@ export function calculateZeroVarianceVat(input: VatCalculationInput): ComputedVa
     return {
       skuId: item.skuId?.trim() || null,
       skuCode: item.skuCode?.trim() || null,
-      itemName: item.itemName.trim() || 'Sản phẩm thời trang TryVibe Atelier',
+      itemName: item.itemName.trim() || 'Sản phẩm thời trang TryVibe Fashion Store',
       unitName: item.unitName?.trim() || 'Chiếc',
       qty,
       unitPriceGross,

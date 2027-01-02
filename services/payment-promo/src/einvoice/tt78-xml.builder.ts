@@ -1,4 +1,4 @@
-import { EInvoiceKind, numberToVietnameseDongWords } from '@atelier/contracts';
+import { EInvoiceKind, escapeXml, numberToVietnameseDongWords } from '@atelier/contracts';
 
 export interface TT78XmlLineItemInput {
   lineNo: number;
@@ -57,15 +57,6 @@ export interface TT78XmlBuildInput {
   sellerCertDigestHex: string;
   cqtCertDigestHex: string;
   relatedInvoice?: TT78XmlRelatedInvoiceInput | null;
-}
-
-function escapeXml(raw: string | number | null | undefined): string {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
 }
 
 function resolveInvoiceTitleVi(kind: EInvoiceKind): string {

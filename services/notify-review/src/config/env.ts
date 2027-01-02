@@ -1,5 +1,11 @@
 import * as fs from 'node:fs';
-import { loadRootEnv as loadMonorepoEnv } from '@atelier/db-client';
+import { parseOptionalBoolean } from '@atelier/contracts';
+import {
+  loadRootEnv as loadMonorepoEnv,
+  parseIsolatedDatabaseTarget,
+  parsePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
 
 export const SERVICE_NAME = '@atelier/notify-review';
 export const BOUNDED_CONTEXT = 'notify-review';
@@ -68,6 +74,7 @@ export interface NotifyReviewConfig {
     rabbitmqConfigured: boolean;
     catalogServiceUrl: string;
     orderRmaServiceUrl: string;
+    mediaPipelineServiceUrl?: string;
     authCustomerServiceUrl?: string;
     inventoryServiceUrl?: string;
     cartOutfitServiceUrl?: string;
@@ -94,71 +101,19 @@ export function loadRootEnv(): void {
   loadMonorepoEnv(__dirname);
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
-}
-
-function parseOptionalBoolean(raw: string | undefined, fallback: boolean): boolean {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') {
-    return true;
-  }
-  if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
-    return false;
-  }
-  return fallback;
-}
-
-function parseIsolatedDatabaseTarget(rawUrl: string | undefined): NotifyReviewConfig['database'] {
-  const configured = Boolean(rawUrl && rawUrl.trim() !== '');
-  const effectiveUrl = configured ? rawUrl!.trim() : DEFAULT_NOTIFY_DB_URL;
-
-  try {
-    const parsed = new URL(effectiveUrl);
-    const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: effectiveUrl,
-      configured,
-      targetDatabase: dbName,
-      host: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-    };
-  } catch {
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: DEFAULT_NOTIFY_DB_URL,
-      configured,
-      targetDatabase: EXPECTED_DATABASE_NAME,
-      host: '127.0.0.1',
-      port: 5432,
-    };
-  }
-}
-
 export function loadNotifyReviewConfig(): NotifyReviewConfig {
   loadRootEnv();
 
   const smtpHost = process.env.SMTP_HOST?.trim() || '127.0.0.1';
-  const smtpPort = parsePort(process.env.SMTP_PORT, 1025);
+  const smtpPort = parsePort(process.env.SMTP_PORT, 1025, SERVICE_NAME);
   const smtpSecure = parseOptionalBoolean(process.env.SMTP_SECURE, smtpPort === 465);
   const smtpUser = process.env.SMTP_USER?.trim() || undefined;
   const smtpPass = process.env.SMTP_PASS?.trim() || undefined;
-  const mailpitUiPort = parsePort(process.env.MAILPIT_UI_PORT, 8025);
+  const mailpitUiPort = parsePort(process.env.MAILPIT_UI_PORT, 8025, SERVICE_NAME);
   const smtpFrom =
     process.env.SMTP_FROM?.trim() ||
     smtpUser ||
-    'TryVibe Atelier <noreply@tryvibe.local>';
+    'TryVibe Fashion Store <no-reply@tryvibe.local>';
   const rabbitmqUrl = process.env.RABBITMQ_URL?.trim() || DEFAULT_RABBITMQ_URL;
   const catalogServiceUrl = (
     process.env.CATALOG_SERVICE_URL?.trim() || DEFAULT_CATALOG_SERVICE_URL
@@ -191,9 +146,13 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
       : DEFAULT_ZALO_ZNS_TIMEOUT_MS;
 
   const nodeEnv = process.env.NODE_ENV ?? 'development';
-  const database = parseIsolatedDatabaseTarget(process.env.NOTIFY_DATABASE_URL);
+  const database = parseIsolatedDatabaseTarget(
+    process.env.NOTIFY_DATABASE_URL,
+    DEFAULT_NOTIFY_DB_URL,
+    { envVar: DATABASE_ENV_VAR, expectedDbName: EXPECTED_DATABASE_NAME },
+  );
 
-  if (nodeEnv.trim().toLowerCase() === 'production') {
+  if (isProductionRuntime(nodeEnv)) {
     const violations: string[] = [];
     if (
       !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
@@ -221,7 +180,7 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(process.env.NOTIFY_REVIEW_PORT ?? process.env.PORT, DEFAULT_PORT),
+    port: parsePort(process.env.NOTIFY_REVIEW_PORT ?? process.env.PORT, DEFAULT_PORT, SERVICE_NAME),
     nodeEnv,
     internalServiceSecret,
     database,
@@ -264,6 +223,11 @@ export function loadNotifyReviewConfig(): NotifyReviewConfig {
       rabbitmqConfigured: Boolean(process.env.RABBITMQ_URL?.trim()),
       catalogServiceUrl,
       orderRmaServiceUrl,
+      mediaPipelineServiceUrl: (
+        process.env.MEDIA_PIPELINE_SERVICE_URL?.trim() ||
+        process.env.MEDIA_SERVICE_URL?.trim() ||
+        'http://127.0.0.1:4003'
+      ).replace(/\/+$/, ''),
       authCustomerServiceUrl: (
         process.env.AUTH_CUSTOMER_SERVICE_URL?.trim() ||
         process.env.AUTH_SERVICE_URL?.trim() ||

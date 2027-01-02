@@ -1,5 +1,10 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import {
+  loadRootEnv as loadWorkspaceRootEnv,
+  parseCorsOrigins,
+  parseIsolatedDatabaseTarget,
+  parsePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
 
 export const SERVICE_NAME = '@atelier/order-rma';
 export const BOUNDED_CONTEXT = 'order-rma';
@@ -88,52 +93,7 @@ export function loadRootEnv(): void {
     return;
   }
   envLoaded = true;
-
-  const candidates = [
-    path.resolve(process.cwd(), '.env'),
-    path.resolve(__dirname, '../../../.env'),
-    path.resolve(__dirname, '../../../../.env'),
-  ];
-
-  const envPath = candidates.find((candidate) => fs.existsSync(candidate));
-  if (!envPath) {
-    return;
-  }
-
-  const raw = fs.readFileSync(envPath, 'utf8');
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      continue;
-    }
-    const eqIndex = trimmed.indexOf('=');
-    if (eqIndex <= 0) {
-      continue;
-    }
-    const key = trimmed.slice(0, eqIndex).trim();
-    if (!key || process.env[key] !== undefined) {
-      continue;
-    }
-    let value = trimmed.slice(eqIndex + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    process.env[key] = value;
-  }
-}
-
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
+  loadWorkspaceRootEnv(__dirname);
 }
 
 function normalizeUrl(raw: string | undefined, fallback: string): string {
@@ -142,59 +102,40 @@ function normalizeUrl(raw: string | undefined, fallback: string): string {
   return base.replace(/\/+$/, '');
 }
 
-function parseCorsOrigins(raw: string | undefined): string[] {
-  const defaults = [
-    'http://localhost:3000',
-    'http://localhost:3001',
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:3001',
-    'http://127.0.0.1:4000',
-    'http://localhost:4000',
-  ];
-  if (!raw || raw.trim() === '') {
-    return defaults;
-  }
-  const parsed = raw
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-  return parsed.length > 0 ? Array.from(new Set([...parsed, ...defaults])) : defaults;
-}
-
-function parseIsolatedDatabaseTarget(rawUrl: string | undefined): OrderRmaConfig['database'] {
-  const configured = Boolean(rawUrl && rawUrl.trim().length > 0);
-  const effectiveUrl = configured ? rawUrl!.trim() : DEFAULT_ORDER_DATABASE_URL;
-  const parsed = new URL(effectiveUrl);
-  const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-  return {
-    envVar: DATABASE_ENV_VAR,
-    configured,
-    url: effectiveUrl,
-    targetDatabase: dbName,
-    host: parsed.hostname || '127.0.0.1',
-    port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-  };
+export function isInsecureShippingWebhookSecret(raw: string | undefined): boolean {
+  const trimmed = raw?.trim() ?? '';
+  return (
+    trimmed.length < 16 ||
+    /^atelier_.*2026!?$/i.test(trimmed) ||
+    /^your_.*secret.*here$/i.test(trimmed)
+  );
 }
 
 export function loadOrderRmaConfig(): OrderRmaConfig {
   loadRootEnv();
   const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const isProd = isProductionRuntime(nodeEnv);
   const internalServiceSecret =
-    process.env.INTERNAL_SERVICE_SECRET?.trim() || DEFAULT_INTERNAL_SECRET;
+    process.env.INTERNAL_SERVICE_SECRET?.trim() || (isProd ? '' : DEFAULT_INTERNAL_SECRET);
   const rabbitmqUrl = process.env.RABBITMQ_URL?.trim() ?? '';
   const rabbitmqConfigured = rabbitmqUrl.length > 0;
   const effectiveRabbitmqUrl = rabbitmqUrl || 'amqp://atelier_mq:Atelier_Mq2026!@127.0.0.1:5672';
-  const database = parseIsolatedDatabaseTarget(process.env.ORDER_DATABASE_URL);
-  const ghnWebhookSecret =
-    process.env.GHN_WEBHOOK_SECRET?.trim() || 'Atelier_GHN_Webhook_2026!';
-  const ghtkWebhookSecret =
-    process.env.GHTK_WEBHOOK_SECRET?.trim() || 'Atelier_GHTK_Webhook_2026!';
-  const ahamoveWebhookSecret =
-    process.env.AHAMOVE_WEBHOOK_SECRET?.trim() || 'Atelier_AhaMove_Webhook_2026!';
+  const database = parseIsolatedDatabaseTarget(
+    process.env.ORDER_DATABASE_URL,
+    DEFAULT_ORDER_DATABASE_URL,
+    { envVar: DATABASE_ENV_VAR, expectedDbName: EXPECTED_DATABASE_NAME },
+  );
+  const rawGhnSecret = process.env.GHN_WEBHOOK_SECRET?.trim() || '';
+  const rawGhtkSecret = process.env.GHTK_WEBHOOK_SECRET?.trim() || '';
+  const rawAhamoveSecret = process.env.AHAMOVE_WEBHOOK_SECRET?.trim() || '';
+  const rawViettelpostSecret = process.env.VIETTELPOST_WEBHOOK_SECRET?.trim() || '';
+  const ghnWebhookSecret = rawGhnSecret || (isProd ? '' : 'Atelier_GHN_Webhook_2026!');
+  const ghtkWebhookSecret = rawGhtkSecret || (isProd ? '' : 'Atelier_GHTK_Webhook_2026!');
+  const ahamoveWebhookSecret = rawAhamoveSecret || (isProd ? '' : 'Atelier_AhaMove_Webhook_2026!');
   const viettelpostWebhookSecret =
-    process.env.VIETTELPOST_WEBHOOK_SECRET?.trim() || 'Atelier_ViettelPost_Webhook_2026!';
+    rawViettelpostSecret || (isProd ? '' : 'Atelier_ViettelPost_Webhook_2026!');
 
-  if (nodeEnv.trim().toLowerCase() === 'production') {
+  if (isProd) {
     const violations: string[] = [];
     if (
       !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
@@ -209,22 +150,16 @@ export function loadOrderRmaConfig(): OrderRmaConfig {
     if (effectiveRabbitmqUrl.includes('Atelier_Mq2026!')) {
       violations.push('RABBITMQ_URL');
     }
-    if (!process.env.GHN_WEBHOOK_SECRET?.trim() || ghnWebhookSecret === 'Atelier_GHN_Webhook_2026!') {
+    if (isInsecureShippingWebhookSecret(rawGhnSecret)) {
       violations.push('GHN_WEBHOOK_SECRET');
     }
-    if (!process.env.GHTK_WEBHOOK_SECRET?.trim() || ghtkWebhookSecret === 'Atelier_GHTK_Webhook_2026!') {
+    if (isInsecureShippingWebhookSecret(rawGhtkSecret)) {
       violations.push('GHTK_WEBHOOK_SECRET');
     }
-    if (
-      !process.env.AHAMOVE_WEBHOOK_SECRET?.trim() ||
-      ahamoveWebhookSecret === 'Atelier_AhaMove_Webhook_2026!'
-    ) {
+    if (isInsecureShippingWebhookSecret(rawAhamoveSecret)) {
       violations.push('AHAMOVE_WEBHOOK_SECRET');
     }
-    if (
-      !process.env.VIETTELPOST_WEBHOOK_SECRET?.trim() ||
-      viettelpostWebhookSecret === 'Atelier_ViettelPost_Webhook_2026!'
-    ) {
+    if (isInsecureShippingWebhookSecret(rawViettelpostSecret)) {
       violations.push('VIETTELPOST_WEBHOOK_SECRET');
     }
     if (violations.length > 0) {
@@ -237,7 +172,7 @@ export function loadOrderRmaConfig(): OrderRmaConfig {
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(process.env.ORDER_RMA_PORT ?? process.env.PORT, DEFAULT_PORT),
+    port: parsePort(process.env.ORDER_RMA_PORT ?? process.env.PORT, DEFAULT_PORT, SERVICE_NAME),
     nodeEnv,
     internalServiceSecret,
     corsAllowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS),
@@ -296,7 +231,7 @@ export function loadOrderRmaConfig(): OrderRmaConfig {
         process.env.SHIPPING_ORIGIN_ADDRESS?.trim() ||
         '18 Phố Phan Đình Phùng, Phường Quán Thánh, Quận Ba Đình, Hà Nội',
       originPhone: process.env.SHIPPING_ORIGIN_PHONE?.trim() || '02438882026',
-      originName: process.env.SHIPPING_ORIGIN_NAME?.trim() || 'TryVibe Fashion Atelier',
+      originName: process.env.SHIPPING_ORIGIN_NAME?.trim() || 'TryVibe Fashion Store',
       ghn: {
         token: process.env.GHN_TOKEN?.trim() || null,
         shopId: process.env.GHN_SHOP_ID?.trim() || null,

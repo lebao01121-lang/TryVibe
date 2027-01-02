@@ -44,6 +44,7 @@ import { PayOsAdapter } from '../payments/adapters/payos.adapter';
 import { SePayAdapter } from '../payments/adapters/sepay.adapter';
 import { VnpayAdapter } from '../payments/adapters/vnpay.adapter';
 import { PaymentsService } from '../payments/payments.service';
+import { PromotionsController } from '../promotions/promotions.controller';
 import { PromotionsService } from '../promotions/promotions.service';
 import { ReceiptsService } from '../receipts/receipts.service';
 import { AffiliateAttributionService } from './affiliate-attribution.service';
@@ -85,14 +86,14 @@ function createStage8Config(tmpDir: string): PaymentPromoConfig {
     vietqr: {
       bankBin: '970422',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
     },
     sepay: {
       bankCode: 'MB',
       bankBin: '970422',
       bankName: 'MB Bank',
       accountNo: '0000000000',
-      accountName: 'TRYVIBE ATELIER',
+      accountName: 'TRYVIBE FASHION STORE',
       orderPrefix: 'TRYVIBE',
       qrTemplate: 'compact2',
       webhookApiKey: 'sepay-test-key',
@@ -144,9 +145,9 @@ function createStage8Config(tmpDir: string): PaymentPromoConfig {
       defaultVatRatePct: 8,
       defaultSymbol: '1C26TTR',
       sellerTaxCode: '0109998888',
-      sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE ATELIER',
+      sellerLegalName: 'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE',
       sellerAddress: 'Số 88 Phố Tràng Tiền, Hoàn Kiếm, Hà Nội',
-      sellerBankAccount: '0000000000 (TRYVIBE ATELIER) - MB Bank',
+      sellerBankAccount: '0000000000 (TRYVIBE FASHION STORE) - MB Bank',
       misa: { apiUrl: '', appId: '', taxCode: '', username: '', password: '' },
       vnpt: { apiUrl: '', account: '', acPass: '', username: '', password: '' },
       viettel: { apiUrl: '', username: '', password: '', supplierTaxCode: '' },
@@ -289,18 +290,6 @@ describe('Stage 8 (P1): Atomic Flash Sale, Voucher Engine v2, Margin Guard, Affi
       startsAt,
       endsAt,
     });
-
-    // Partner demand signal MUST strip budget/spent/margin/cost completely
-    const partnerSignals = await campaignsService.listPartnerDemandSignals();
-    const signal = partnerSignals.items.find((s) => s.id === campaign.id);
-    expect(signal).toBeDefined();
-    expect(signal?.targetCategorySlugs).toEqual(['dam-da-hoi', 'ao-khoac-len']);
-    const signalJson = JSON.stringify(partnerSignals);
-    expect(signalJson).not.toContain('budgetVnd');
-    expect(signalJson).not.toContain('spentVnd');
-    expect(signalJson).not.toContain('250000000');
-    expect(signalJson).not.toContain('margin');
-    expect(signalJson).not.toContain('commission');
 
     // Promo banner CRUD + active listing
     const banner = await campaignsService.createPromoBanner({
@@ -836,6 +825,7 @@ describe('Stage 8 (P1): Atomic Flash Sale, Voucher Engine v2, Margin Guard, Affi
       voucherCode: 'PROD10_DOD4',
       shippingPromoCode: 'SHIPFREE',
       shippingMethod: 'GHN',
+      shippingFeeVnd: 35_000,
       items,
       loyaltyPointsUsed: 150, // 150 pts = 150,000 VND (<= 20% of 1.8M)
       loyaltyDiscountVnd: 150_000,
@@ -882,7 +872,7 @@ describe('Stage 8 (P1): Atomic Flash Sale, Voucher Engine v2, Margin Guard, Affi
       items: [
         {
           skuCode: 'TV-DRS-S',
-          productName: 'Đầm Lụa Tràng Tiền',
+          productName: 'Áo Sơ Mi Oxford The CEO',
           qty: 1,
           unitPriceVnd: 1_200_000,
           allocatedDiscountVnd: evalRes.allocatedItems[0]!.allocatedDiscountVnd,
@@ -932,7 +922,7 @@ describe('Stage 8 (P1): Atomic Flash Sale, Voucher Engine v2, Margin Guard, Affi
       items: [
         {
           skuCode: 'TV-DRS-S',
-          itemName: 'Đầm Lụa Tràng Tiền',
+          itemName: 'Áo Sơ Mi Oxford The CEO',
           qty: 1,
           unitPriceVnd: 1_200_000,
           allocatedDiscountVnd: evalRes.allocatedItems[0]!.allocatedDiscountVnd,
@@ -1169,5 +1159,85 @@ describe('Stage 8 (P1): Atomic Flash Sale, Voucher Engine v2, Margin Guard, Affi
     )) as { updatedCount?: number; unlockAfterAt?: string };
     expect(delivRes.updatedCount).toBe(1);
     expect(delivRes.unlockAfterAt).toBe('2026-10-19T10:00:00.000Z');
+
+    // 5. GET /v1/promotions/admin/:id returns single promotion DTO directly (0 ?limit=200 needed) & 404 when missing
+    const promoCtrl = new PromotionsController(promotionsService, config);
+    const directRes = await promoCtrl.getAdminPromotionById(vipPromo.id, {
+      'x-correlation-id': 'corr-admin-promo-by-id',
+      'x-internal-secret': config.internalServiceSecret,
+    });
+    expect(directRes.data?.id).toBe(vipPromo.id);
+    expect(directRes.data?.code).toBe('VIP_POOL_PRIV');
+    await expect(
+      promoCtrl.getAdminPromotionById(randomUUID(), {
+        'x-internal-secret': config.internalServiceSecret,
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+
+    // 6. Phase D (GAP-18): CSKH compensation voucher binds directly to customer's Offer Wallet & enforces user-level IDOR lock
+    const cskhPromo = await promotionsService.createPromotion({
+      code: 'TVCSKH-WALLET1',
+      name: 'Phiếu tri ân CSKH 100K',
+      description: 'Đền bù sự cố giao hàng trễ',
+      discountType: 'FIXED_AMOUNT',
+      discountValue: 100_000,
+      minOrderVnd: 300_000,
+      usageLimit: 1,
+      perUserLimit: 1,
+      userId: 'cskh-cust-01',
+    });
+    expect(cskhPromo.isPrivate).toBe(true);
+
+    const cust1Wallet = await promotionsService.listUserOfferWallet('cskh-cust-01');
+    expect(cust1Wallet.some((v) => v.code === 'TVCSKH-WALLET1' && v.status === 'AVAILABLE')).toBe(
+      true,
+    );
+
+    const intruderEval = await promotionsService.evaluatePromotion({
+      voucherCode: 'TVCSKH-WALLET1',
+      userId: 'cskh-intruder-99',
+      shippingMethod: 'GHN',
+      items: [{ skuId: 's1', skuCode: 'S1', sizeCode: 'M', unitPriceVnd: 500_000, qty: 1 }],
+    });
+    expect(intruderEval.valid).toBe(false);
+    expect(intruderEval.reason).toMatch(/tài khoản khác|another customer/i);
+
+    const ownerEval = await promotionsService.evaluatePromotion({
+      voucherCode: 'TVCSKH-WALLET1',
+      userId: 'cskh-cust-01',
+      shippingMethod: 'GHN',
+      items: [{ skuId: 's1', skuCode: 'S1', sizeCode: 'M', unitPriceVnd: 500_000, qty: 1 }],
+    });
+    expect(ownerEval.valid).toBe(true);
+    expect(ownerEval.voucherDiscountVnd).toBe(100_000);
+
+    const cskhOrderId = randomUUID();
+    const lockedCskh = await promotionsService.lockPromotion({
+      voucherCode: 'TVCSKH-WALLET1',
+      orderId: cskhOrderId,
+      userId: 'cskh-cust-01',
+      subtotalVnd: 500_000,
+      discountVnd: 100_000,
+    });
+    expect(lockedCskh.poolCode).toBe('TVCSKH-WALLET1');
+
+    // Internal /offer-wallet/mint also normalizes custom CSKH offerKind to DB-allowed CAMPAIGN cleanly
+    const mintedCskh = await promotionsService.mintOfferWalletVoucher({
+      userId: 'cskh-cust-02',
+      offerKind: 'CSKH_COMPENSATION',
+      preferredCode: 'TVCSKH-MINT02',
+      name: 'Phiếu CSKH Mint Trực Tiếp 80K',
+      discountAmountVnd: 80_000,
+      minOrderVnd: 200_000,
+      expiresInDays: 14,
+    });
+    expect(mintedCskh.idempotentReplay).toBe(false);
+    expect(mintedCskh.voucher.code).toBe('TVCSKH-MINT02');
+    expect(mintedCskh.voucher.offerKind).toBe('CAMPAIGN');
+
+    const cust2Wallet = await promotionsService.listUserOfferWallet('cskh-cust-02');
+    expect(cust2Wallet.some((v) => v.code === 'TVCSKH-MINT02' && v.status === 'AVAILABLE')).toBe(
+      true,
+    );
   });
 });

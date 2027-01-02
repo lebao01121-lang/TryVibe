@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AdminPromotionsQuerySchema,
   ApprovePromotionDraftDtoSchema,
+  toIso,
   CreatePromotionDtoSchema,
   ErrorCode,
   GenerateVoucherCodesSchema,
@@ -14,8 +15,11 @@ import {
   PromotionStackingGroup,
   PromotionStackingGroupSchema,
   ReleasePromotionDtoSchema,
+  Role,
   UpdatePromotionDtoSchema,
   VoucherCodePoolStatus,
+  VoucherOfferKind,
+  VoucherOfferKindSchema,
   type AllocatedItemDiscount,
   type EvaluatePromotionResultDTO,
   type LoyaltyTier,
@@ -23,6 +27,7 @@ import {
   type PagePagination,
   type PromotionDTO,
   type VoucherCodePoolDTO,
+  type VoucherOfferKind as VoucherOfferKindValue,
 } from '@atelier/contracts';
 import { PaymentRedisService } from '../cache/payment-redis.service';
 import { PaymentApiException } from '../common/payment-api.exception';
@@ -42,6 +47,7 @@ import {
 import {
   computeBxgyDiscount,
   computeSpendTierDiscount,
+  isYaMeDeepPromoLine,
   meetsMinLoyaltyTier,
   normalizeLoyaltyTier,
   parsePromotionRuleJsonb,
@@ -84,7 +90,9 @@ interface EvaluateLineItemInput {
   productId?: string;
   categorySlug?: string | null;
   categorySlugs?: string[];
+  basePriceVnd?: number;
   unitPriceVnd: number;
+  isDeepPromoItem?: boolean;
   /** Strictly internal optional input for Layer-5 safe Margin Guard — NEVER echoed */
   unitCostVnd?: number | null;
   qty: number;
@@ -99,7 +107,9 @@ const ExtendedEvaluateLineItemSchema = z.object({
   productId: z.string().min(1).optional(),
   categorySlug: z.string().trim().min(1).max(120).nullable().optional(),
   categorySlugs: z.array(z.string().trim().min(1).max(120)).optional(),
+  basePriceVnd: z.number().int().nonnegative().optional(),
   unitPriceVnd: z.number().int().nonnegative(),
+  isDeepPromoItem: z.boolean().optional(),
   unitCostVnd: z.coerce.number().int().nonnegative().nullable().optional(),
   qty: z.number().int().positive(),
   slot: z.string().nullable().optional(),
@@ -114,11 +124,12 @@ const ExtendedEvaluatePromotionSchema = z.object({
   items: z.array(ExtendedEvaluateLineItemSchema).min(1),
   subtotalVnd: z.number().int().nonnegative().optional(),
   shippingFeeVnd: z.number().int().nonnegative().optional(),
-  shippingMethod: z.enum(['GHN', 'GHTK', 'AHAMOVE_2H', 'PICKUP']).optional(),
+  shippingMethod: z.enum(['GHN', 'GHTK', 'AHAMOVE_2H', 'VIETTEL_POST', 'PICKUP']).optional(),
   userId: z.string().min(1).nullable().optional(),
   isNewCustomer: z.boolean().optional(),
   isFirstOrder: z.boolean().optional(),
   loyaltyTier: LoyaltyTierSchema.nullable().optional(),
+  vipDiscountPct: z.coerce.number().int().min(0).max(15).optional(),
   loyaltyPointsUsed: z.coerce.number().int().nonnegative().optional(),
   loyaltyDiscountVnd: z.coerce.number().int().nonnegative().optional(),
   comboDistinctSlots: z.number().int().nonnegative().optional(),
@@ -127,6 +138,7 @@ const ExtendedEvaluatePromotionSchema = z.object({
 
 const ExtendedLockPromotionSchema = LockPromotionDtoSchema.extend({
   shippingPromoCode: z.string().trim().max(64).nullable().optional(),
+  shippingDiscountVnd: z.number().int().nonnegative().optional(),
   items: z.array(ExtendedEvaluateLineItemSchema).optional(),
   subtotalVnd: z.number().int().nonnegative().optional(),
   isNewCustomer: z.boolean().optional(),
@@ -229,11 +241,20 @@ interface VoucherCodePoolRow {
   code: string;
   batch_ref: string | null;
   assigned_user_id: string | null;
+  offer_kind?: VoucherOfferKindValue | string | null;
+  cycle_year?: number | null;
+  expires_at?: Date | string | null;
+  source_order_id?: string | null;
   status: VoucherCodePoolStatus;
   redeemed_order_id: string | null;
   redeemed_by_user_id: string | null;
   redeemed_at: Date | string | null;
   created_at: Date | string;
+  promo_name?: string | null;
+  promo_description?: string | null;
+  promo_type?: string | null;
+  promo_discount_value?: number | string | null;
+  promo_min_order_vnd?: number | string | null;
 }
 
 interface RedemptionRow {
@@ -391,16 +412,6 @@ export interface ReleasePromotionResult {
   releasedCodes: string[];
 }
 
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (typeof value === 'string' && value.length > 0) {
-    return value;
-  }
-  return new Date().toISOString();
-}
-
 function parseStringArray(raw: string[] | string | null | undefined): string[] {
   if (Array.isArray(raw)) {
     return raw.map((v) => String(v));
@@ -529,15 +540,31 @@ export class PromotionsService {
   }
 
   private mapCodePoolRow(row: VoucherCodePoolRow): VoucherCodePoolDTO {
+    const pType = (row.promo_type ?? '').toUpperCase();
+    const rawVal = row.promo_discount_value !== undefined && row.promo_discount_value !== null ? Number(row.promo_discount_value) : null;
+    const offerKindParsed = VoucherOfferKindSchema.safeParse(row.offer_kind);
     return {
       id: row.id,
       promotionId: row.promotion_id,
       code: row.code,
+      offerKind: offerKindParsed.success ? offerKindParsed.data : VoucherOfferKind.PUBLIC,
+      ...(row.promo_name !== undefined ? { title: row.promo_name } : {}),
+      ...(row.promo_description !== undefined ? { description: row.promo_description } : {}),
+      ...(rawVal !== null
+        ? {
+            discountPercent: pType === 'PERCENT' || pType === 'CLEARANCE_ODD_SIZE' ? rawVal : null,
+            discountAmountVnd: pType === 'FIXED' || pType === 'FLASH_SALE' || pType === 'FREESHIP' ? rawVal : null,
+          }
+        : {}),
+      ...(row.promo_min_order_vnd !== undefined && row.promo_min_order_vnd !== null
+        ? { minOrderVnd: Number(row.promo_min_order_vnd) }
+        : {}),
       status: row.status,
       assignedUserId: row.assigned_user_id ?? null,
       redeemedByUserId: row.redeemed_by_user_id ?? null,
       redeemedOrderId: row.redeemed_order_id ?? null,
       redeemedAt: row.redeemed_at ? toIso(row.redeemed_at) : null,
+      expiresAt: row.expires_at ? toIso(row.expires_at) : null,
       createdAt: toIso(row.created_at),
     };
   }
@@ -802,7 +829,23 @@ export class PromotionsService {
       input.minMarginGuardPct !== undefined && input.minMarginGuardPct !== null
         ? Number(input.minMarginGuardPct)
         : null;
-    const isPrivate = Boolean(input.isPrivate ?? false);
+    const assignedUserId =
+      typeof rawObj.assignedUserId === 'string' && rawObj.assignedUserId.trim().length > 0
+        ? rawObj.assignedUserId.trim()
+        : typeof rawObj.userId === 'string' && rawObj.userId.trim().length > 0
+          ? rawObj.userId.trim()
+          : typeof rawObj.targetUserId === 'string' && rawObj.targetUserId.trim().length > 0
+            ? rawObj.targetUserId.trim()
+            : null;
+    const walletSourceOrderId =
+      typeof rawObj.sourceOrderId === 'string' && UUID_REGEX.test(rawObj.sourceOrderId.trim())
+        ? rawObj.sourceOrderId.trim()
+        : null;
+    const walletOfferKindParsed = VoucherOfferKindSchema.safeParse(rawObj.offerKind);
+    const walletOfferKind: VoucherOfferKindValue = walletOfferKindParsed.success
+      ? walletOfferKindParsed.data
+      : VoucherOfferKind.CAMPAIGN;
+    const isPrivate = Boolean(input.isPrivate ?? (assignedUserId !== null));
     const bonusTryonCredits = input.bonusTryonCredits ?? 0;
     const campaignId =
       typeof input.campaignId === 'string' && UUID_REGEX.test(input.campaignId.trim())
@@ -937,6 +980,33 @@ export class PromotionsService {
           affiliateCode,
         ],
       );
+
+      if (assignedUserId && status === PromoStatus.ACTIVE) {
+        await this.db.query(
+          `INSERT INTO voucher_code_pools (
+             id, promotion_id, code, batch_ref, assigned_user_id, offer_kind, cycle_year,
+             expires_at, source_order_id, status
+           ) VALUES (
+             $1::uuid, $2::uuid, $3, $4, $5, $6, NULL,
+             $7::timestamptz, $8::uuid, 'AVAILABLE'
+           )
+           ON CONFLICT (code) DO UPDATE
+             SET assigned_user_id = EXCLUDED.assigned_user_id,
+                 offer_kind = EXCLUDED.offer_kind,
+                 expires_at = EXCLUDED.expires_at,
+                 source_order_id = COALESCE(EXCLUDED.source_order_id, voucher_code_pools.source_order_id)`,
+          [
+            randomUUID(),
+            id,
+            normalizedCode,
+            `WALLET-${walletOfferKind}`,
+            assignedUserId,
+            walletOfferKind,
+            endAt,
+            walletSourceOrderId,
+          ],
+        );
+      }
 
       await this.redis.clearPromotionCaches(normalizedCode);
       const mapped = this.mapPromotionRow(inserted.rows[0]);
@@ -1268,7 +1338,18 @@ export class PromotionsService {
   async approveDraftPromotion(
     idOrCode: string,
     rawBody: unknown,
-    fallbackActor?: string | null,
+    fallbackActor?:
+      | string
+      | {
+          sub?: string;
+          id?: string;
+          actorId?: string;
+          email?: string;
+          role?: string | null;
+          roles?: readonly string[] | null;
+        }
+      | null,
+    actorRole?: string | readonly string[] | null,
   ): Promise<PromotionMutationResult> {
     const parsed = ApprovePromotionDraftDtoSchema.safeParse(rawBody ?? undefined);
     if (!parsed.success) {
@@ -1286,6 +1367,73 @@ export class PromotionsService {
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
         `Không tìm thấy chiến dịch khuyến mãi "${idOrCode}". / Promotion draft not found.`,
+      );
+    }
+
+    const bodyObj =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+    const knownRoleSet: ReadonlySet<string> = new Set(Object.values(Role));
+    const explicitRoles: string[] = [];
+    let hasExplicitRoleContext = false;
+
+    const collectRoles = (input: unknown, requireKnownOnly = false): void => {
+      if (Array.isArray(input)) {
+        hasExplicitRoleContext = true;
+        for (const item of input) {
+          if (typeof item === 'string' && item.trim()) {
+            explicitRoles.push(item.trim().toUpperCase());
+          }
+        }
+        return;
+      }
+      if (typeof input === 'string' && input.trim()) {
+        const tokens = input
+          .split(',')
+          .map((t) => t.trim().toUpperCase())
+          .filter(Boolean);
+        if (tokens.length === 0) return;
+        if (requireKnownOnly && !tokens.every((t) => knownRoleSet.has(t))) {
+          return;
+        }
+        hasExplicitRoleContext = true;
+        explicitRoles.push(...tokens);
+      }
+    };
+
+    collectRoles(actorRole);
+    if (fallbackActor && typeof fallbackActor === 'object') {
+      if (fallbackActor.roles !== undefined && fallbackActor.roles !== null) {
+        collectRoles(fallbackActor.roles);
+      }
+      if (fallbackActor.role !== undefined && fallbackActor.role !== null) {
+        collectRoles(fallbackActor.role);
+      }
+    } else if (typeof fallbackActor === 'string') {
+      collectRoles(fallbackActor, true);
+    }
+    collectRoles(bodyObj.actorRoles);
+    collectRoles(bodyObj.roles);
+    collectRoles(bodyObj.actorRole);
+    collectRoles(bodyObj.role);
+    collectRoles(bodyObj.approvedByRole);
+
+    if (
+      (existing.status === PromoStatus.NHAP_AI ||
+        existing.status === PromoStatus.PENDING_HITL_APPROVAL) &&
+      hasExplicitRoleContext &&
+      !explicitRoles.includes(Role.SUPER_ADMIN)
+    ) {
+      throw new PaymentApiException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Chỉ SUPER_ADMIN mới có quyền phê duyệt kích hoạt khuyến mãi nháp AI / HITL. / SUPER_ADMIN role required to approve NHAP_AI or PENDING_HITL_APPROVAL promotion.',
+        {
+          requiredRole: Role.SUPER_ADMIN,
+          actorRoles: explicitRoles,
+          status: existing.status,
+        },
       );
     }
 
@@ -1315,8 +1463,16 @@ export class PromotionsService {
       );
     }
 
+    const resolvedFallbackActorId =
+      typeof fallbackActor === 'string'
+        ? fallbackActor.trim()
+        : (fallbackActor?.email?.trim() ||
+            fallbackActor?.sub?.trim() ||
+            fallbackActor?.actorId?.trim() ||
+            fallbackActor?.id?.trim() ||
+            '');
     const approver =
-      parsed.data?.approvedBy?.trim() || fallbackActor?.trim() || 'admin-hitl';
+      parsed.data?.approvedBy?.trim() || resolvedFallbackActorId || 'admin-hitl';
 
     // Ensure the approved draft has a valid active time window so Storefront sees it immediately
     const nowMs = Date.now();
@@ -1392,7 +1548,7 @@ export class PromotionsService {
       return Math.min(basePrice, Math.max(0, disc));
     };
 
-    // 1. Direct sample price/cost check (optionally fetching Moving WAC for sampleSkuId)
+    // 1. Direct sample price/cost check (optionally fetching Moving WAC for sampleSkuId or targetSkuCodes)
     const samplePrice = Number(params.rawObj.sampleUnitPriceVnd ?? 0);
     let sampleCost = Number(params.rawObj.sampleUnitCostVnd ?? 0);
     const sampleSkuId =
@@ -1400,13 +1556,26 @@ export class PromotionsService {
         ? params.rawObj.sampleSkuId.trim()
         : '';
 
-    if (samplePrice > 0 && sampleCost <= 0 && sampleSkuId) {
+    const candidateSkuKeys = Array.from(
+      new Set(
+        [sampleSkuId, ...(params.targetSkuCodes ?? [])]
+          .map((s) => (typeof s === 'string' ? s.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+
+    if (samplePrice > 0 && sampleCost <= 0 && candidateSkuKeys.length > 0) {
       const fetched = await fetchInternalSkuCostsMap({
         inventoryServiceUrl: this.config?.upstreams?.inventoryServiceUrl,
         internalServiceSecret: this.config?.internalServiceSecret,
-        skuIds: [sampleSkuId],
+        skuIds: candidateSkuKeys,
       });
-      sampleCost = fetched.get(sampleSkuId) ?? 0;
+      for (const key of candidateSkuKeys) {
+        const resolvedWac = fetched.get(key) ?? fetched.get(key.toUpperCase()) ?? 0;
+        if (resolvedWac > sampleCost) {
+          sampleCost = resolvedWac;
+        }
+      }
     }
 
     // Check worst-case Flash Sale discount in same campaign (if stacked)
@@ -1671,6 +1840,7 @@ export class PromotionsService {
     userId: string,
     excludeOrderId?: string,
   ): Promise<number> {
+    const activeStatusClause = `(status = 'REDEEMED' OR (status = 'LOCKED' AND (expires_at IS NULL OR expires_at > NOW())))`;
     if (excludeOrderId) {
       const res = await queryable.query<{ cnt: string | number }>(
         `
@@ -1678,7 +1848,7 @@ export class PromotionsService {
         FROM voucher_redemptions
         WHERE promotion_id = $1
           AND user_id = $2
-          AND status IN ('LOCKED', 'REDEEMED')
+          AND ${activeStatusClause}
           AND order_id <> $3
         `,
         [promotionId, userId, excludeOrderId],
@@ -1691,11 +1861,69 @@ export class PromotionsService {
       FROM voucher_redemptions
       WHERE promotion_id = $1
         AND user_id = $2
-        AND status IN ('LOCKED', 'REDEEMED')
+        AND ${activeStatusClause}
       `,
       [promotionId, userId],
     );
     return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  async reapExpiredLockedRedemptions(nowIso?: string): Promise<number> {
+    const effectiveNowIso = nowIso ?? new Date().toISOString();
+    const releasedCodes: string[] = [];
+    const reapedCount = await this.db.transaction(async (tx) => {
+      const expired = await tx.query<{
+        id: string;
+        promotion_id: string;
+        discount_vnd: string | number | null;
+        pool_code: string | null;
+      }>(
+        `SELECT id, promotion_id, discount_vnd, pool_code
+         FROM voucher_redemptions
+         WHERE status = 'LOCKED' AND expires_at < $1::timestamptz
+         ORDER BY promotion_id ASC, id ASC
+         FOR UPDATE SKIP LOCKED`,
+        [effectiveNowIso],
+      );
+      if (expired.rows.length === 0) return 0;
+
+      for (const row of expired.rows) {
+        const rel = await tx.query<{ id: string }>(
+          `UPDATE voucher_redemptions SET status = 'RELEASED' WHERE id = $1::uuid AND status = 'LOCKED' RETURNING id`,
+          [row.id],
+        );
+        if (rel.rows.length === 0) continue;
+        const refundBudget = Math.max(0, Number(row.discount_vnd ?? 0));
+        const promoUpd = await tx.query<{ code: string }>(
+          `UPDATE promotions
+           SET used_count = GREATEST(0, used_count - 1),
+               budget_spent_vnd = GREATEST(0, budget_spent_vnd - $2::bigint),
+               updated_at = NOW()
+           WHERE id = $1::uuid
+           RETURNING code`,
+          [row.promotion_id, refundBudget],
+        );
+        if (promoUpd.rows[0]?.code) {
+          releasedCodes.push(promoUpd.rows[0].code);
+        }
+        if (row.pool_code) {
+          await tx.query(
+            `UPDATE voucher_code_pools
+             SET status = 'AVAILABLE', redeemed_order_id = NULL, redeemed_by_user_id = NULL, redeemed_at = NULL
+             WHERE UPPER(code) = UPPER($1) AND status = 'LOCKED'`,
+            [row.pool_code],
+          );
+        }
+      }
+      return releasedCodes.length;
+    });
+
+    if (this.redis && releasedCodes.length > 0) {
+      for (const code of releasedCodes) {
+        await this.redis.releaseFlashCounter(code);
+      }
+    }
+    return reapedCount;
   }
 
   private async verifyNewCustomerEligibility(
@@ -1939,6 +2167,13 @@ export class PromotionsService {
       [normalized],
     );
     if (promoRes.rows[0]) {
+      if (promoRes.rows[0].is_private) {
+        const poolCheck = await this.db.query<VoucherCodePoolRow>(
+          'SELECT * FROM voucher_code_pools WHERE UPPER(code) = $1 LIMIT 1',
+          [normalized],
+        );
+        return { promo: promoRes.rows[0], poolRow: poolCheck.rows[0] ?? null };
+      }
       return { promo: promoRes.rows[0], poolRow: null };
     }
 
@@ -1991,6 +2226,17 @@ export class PromotionsService {
         return {
           valid: false,
           reason: `Mã dùng một lần "${poolRow.code}" đã được sử dụng hoặc không còn hiệu lực (${poolRow.status}). / Single-use voucher code unavailable.`,
+          stackingGroup,
+          voucherDiscountVnd: 0,
+          shippingDiscountVnd: 0,
+          eligibleIndices: [],
+          explicitPerLineVoucherDiscount: null,
+        };
+      }
+      if (poolRow.expires_at && nowMs > new Date(poolRow.expires_at).getTime()) {
+        return {
+          valid: false,
+          reason: `Mã ưu đãi "${poolRow.code}" trong Ví ưu đãi đã hết hạn. / Offer Wallet voucher expired.`,
           stackingGroup,
           voucherDiscountVnd: 0,
           shippingDiscountVnd: 0,
@@ -2286,6 +2532,8 @@ export class PromotionsService {
       );
     }
 
+    await this.reapExpiredLockedRedemptions().catch(() => 0);
+
     const input = parsed.data;
     const lineItems: EvaluateLineItemInput[] = input.items;
     const subtotalVnd = lineItems.reduce(
@@ -2304,13 +2552,16 @@ export class PromotionsService {
       input.comboDistinctSlots !== undefined ? input.comboDistinctSlots : slotSet.size;
     const comboDiscountPct = computeComboDiscountPct(distinctSlots);
     const comboDiscountVnd = Math.round((subtotalVnd * comboDiscountPct) / 100);
-    const netAfterComboVnd = Math.max(0, subtotalVnd - comboDiscountVnd);
 
-    // Pre-allocate combo discount per item so BXGY & per-item allocations stay exact
+    // Pre-allocate combo discount per item + YaMe Dual-Axis VIP 5–15% on non-deep-promo items ONLY
     const comboAllocByIdx = new Array<number>(lineItems.length).fill(0);
+    const vipAllocByIdx = new Array<number>(lineItems.length).fill(0);
+    const vipDiscountPct = Math.max(0, Math.min(15, Math.trunc(input.vipDiscountPct ?? 0)));
     let comboRunning = 0;
+    let vipDiscountVnd = 0;
     for (let idx = 0; idx < lineItems.length; idx += 1) {
-      const lineTotal = lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty;
+      const item = lineItems[idx]!;
+      const lineTotal = item.unitPriceVnd * item.qty;
       const isLast = idx === lineItems.length - 1;
       const alloc = isLast
         ? Math.max(0, comboDiscountVnd - comboRunning)
@@ -2319,20 +2570,27 @@ export class PromotionsService {
           : 0;
       comboAllocByIdx[idx] = alloc;
       comboRunning += alloc;
+
+      if (vipDiscountPct >= 5 && !isYaMeDeepPromoLine(item)) {
+        const lineAfterCombo = Math.max(0, lineTotal - alloc);
+        const lineVip = Math.round((lineAfterCombo * vipDiscountPct) / 100);
+        vipAllocByIdx[idx] = lineVip;
+        vipDiscountVnd += lineVip;
+      }
     }
+
+    const netAfterComboVnd = Math.max(0, subtotalVnd - comboDiscountVnd - vipDiscountVnd);
 
     // 2. Base Shipping Fee
     let baseShippingFeeVnd: number;
     if (input.shippingMethod === 'PICKUP') {
       baseShippingFeeVnd = 0;
+    } else if (input.shippingFeeVnd !== undefined && input.shippingFeeVnd > 0) {
+      baseShippingFeeVnd = input.shippingFeeVnd;
     } else if (netAfterComboVnd >= FREE_SHIP_THRESHOLD_VND) {
       baseShippingFeeVnd = 0;
     } else if (input.shippingMethod === 'AHAMOVE_2H') {
       baseShippingFeeVnd = 55_000;
-    } else if (input.shippingMethod === 'GHN' || input.shippingMethod === 'GHTK') {
-      baseShippingFeeVnd = 35_000;
-    } else if (input.shippingFeeVnd !== undefined && input.shippingFeeVnd > 0) {
-      baseShippingFeeVnd = input.shippingFeeVnd;
     } else {
       baseShippingFeeVnd = 35_000;
     }
@@ -2551,7 +2809,8 @@ export class PromotionsService {
           unitPriceVnd: it.unitPriceVnd,
           unitCostVnd: it.unitCostVnd ?? fetchedCosts.get(it.skuId) ?? null,
         })),
-        totalItemDiscountVnd: comboDiscountVnd + voucherDiscountVnd + loyaltyDiscountVnd,
+        totalItemDiscountVnd:
+          comboDiscountVnd + vipDiscountVnd + voucherDiscountVnd + loyaltyDiscountVnd,
       });
 
       if (!guardCheck.marginGuardPassed) {
@@ -2576,28 +2835,35 @@ export class PromotionsService {
       explicitPerLineVoucherDiscount = null;
     }
 
-    // 5. Exact per-item discount allocation so SUM(allocatedDiscountVnd) === comboDiscountVnd + voucherDiscountVnd
-    const totalItemDiscountVnd = Math.min(subtotalVnd, comboDiscountVnd + voucherDiscountVnd);
+    // 5. Exact per-item discount allocation so SUM(allocatedDiscountVnd) === comboDiscountVnd + vipDiscountVnd + voucherDiscountVnd
+    const totalItemDiscountVnd = Math.min(
+      subtotalVnd,
+      comboDiscountVnd + vipDiscountVnd + voucherDiscountVnd,
+    );
     const voucherAllocByIdx = new Array<number>(lineItems.length).fill(0);
     if (voucherDiscountVnd > 0 && explicitPerLineVoucherDiscount) {
       for (const [idx, val] of explicitPerLineVoucherDiscount.entries()) {
         const lineNet = Math.max(
           0,
-          lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty - comboAllocByIdx[idx]!,
+          lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty -
+            comboAllocByIdx[idx]! -
+            vipAllocByIdx[idx]!,
         );
         voucherAllocByIdx[idx] = Math.min(lineNet, Math.max(0, Math.round(val)));
       }
     } else if (voucherDiscountVnd > 0 && voucherEligibleIndices.length > 0) {
       const eligibleNetTotal = voucherEligibleIndices.reduce((sum, idx) => {
         const lineTotal = lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty;
-        return sum + Math.max(0, lineTotal - comboAllocByIdx[idx]!);
+        return sum + Math.max(0, lineTotal - comboAllocByIdx[idx]! - vipAllocByIdx[idx]!);
       }, 0);
       let voucherRunning = 0;
       for (let pos = 0; pos < voucherEligibleIndices.length; pos += 1) {
         const idx = voucherEligibleIndices[pos]!;
         const lineNet = Math.max(
           0,
-          lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty - comboAllocByIdx[idx]!,
+          lineItems[idx]!.unitPriceVnd * lineItems[idx]!.qty -
+            comboAllocByIdx[idx]! -
+            vipAllocByIdx[idx]!,
         );
         const isLast = pos === voucherEligibleIndices.length - 1;
         const alloc = isLast
@@ -2616,7 +2882,7 @@ export class PromotionsService {
       const lineTotal = item.unitPriceVnd * item.qty;
       const allocatedDiscountVnd = Math.min(
         lineTotal,
-        comboAllocByIdx[idx]! + voucherAllocByIdx[idx]!,
+        comboAllocByIdx[idx]! + vipAllocByIdx[idx]! + voucherAllocByIdx[idx]!,
       );
       const netLineTotal = Math.max(0, lineTotal - allocatedDiscountVnd);
       const netRefundableUnitVnd = Math.max(0, Math.round(netLineTotal / item.qty));
@@ -2687,6 +2953,8 @@ export class PromotionsService {
       subtotalVnd,
       comboDiscountPct,
       comboDiscountVnd,
+      vipDiscountPct,
+      vipDiscountVnd,
       voucherDiscountVnd,
       discountVnd: totalItemDiscountVnd,
       shippingFeeVnd: finalShippingFeeVnd,
@@ -2889,6 +3157,230 @@ export class PromotionsService {
     };
   }
 
+  async listUserOfferWallet(userId: string): Promise<VoucherCodePoolDTO[]> {
+    const cleanUserId = userId.trim();
+    if (!cleanUserId) return [];
+    await this.reapExpiredLockedRedemptions().catch(() => 0);
+    const res = await this.db.query<VoucherCodePoolRow>(
+      `SELECT vcp.*,
+              p.name AS promo_name,
+              p.description AS promo_description,
+              p.promo_type AS promo_type,
+              p.discount_value AS promo_discount_value,
+              p.min_order_vnd AS promo_min_order_vnd
+       FROM voucher_code_pools vcp
+       INNER JOIN promotions p ON p.id = vcp.promotion_id
+       WHERE vcp.assigned_user_id = $1
+       ORDER BY CASE WHEN vcp.status = 'AVAILABLE' THEN 0 ELSE 1 END ASC, vcp.created_at DESC
+       LIMIT 100`,
+      [cleanUserId],
+    );
+    return res.rows.map((r) => this.mapCodePoolRow(r));
+  }
+
+  async mintOfferWalletVoucher(rawBody: unknown): Promise<{
+    idempotentReplay: boolean;
+    voucher: VoucherCodePoolDTO;
+  }> {
+    const MintSchema = z.object({
+      userId: z.string().trim().min(1).max(128),
+      offerKind: z.preprocess(
+        (val) => {
+          if (typeof val !== 'string' || !val.trim()) return VoucherOfferKind.CAMPAIGN;
+          const upper = val.trim().toUpperCase();
+          return VoucherOfferKindSchema.safeParse(upper).success
+            ? upper
+            : VoucherOfferKind.CAMPAIGN;
+        },
+        VoucherOfferKindSchema.default(VoucherOfferKind.CAMPAIGN),
+      ),
+      cycleYear: z.coerce.number().int().min(2020).max(2100).nullable().optional(),
+      promotionCode: z.string().trim().max(64).nullable().optional(),
+      preferredCode: z.string().trim().max(64).nullable().optional(),
+      sourceOrderId: z.string().regex(UUID_REGEX).nullable().optional(),
+      name: z.string().trim().min(2).max(255).nullable().optional(),
+      description: z.string().max(1000).nullable().optional(),
+      discountPercent: z.coerce.number().min(1).max(100).optional(),
+      discountAmountVnd: z.coerce.number().int().positive().max(20_000_000).optional(),
+      maxDiscountVnd: z.coerce.number().int().nonnegative().nullable().optional(),
+      minOrderVnd: z.coerce.number().int().nonnegative().optional(),
+      expiresInDays: z.coerce.number().int().positive().max(365).default(30),
+    });
+    const parsed = MintSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new PaymentApiException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Dữ liệu phát hành phiếu Ví ưu đãi không hợp lệ.',
+        { issues: parsed.error.issues },
+      );
+    }
+    const input = parsed.data;
+    const defaultPromoCode =
+      input.promotionCode?.trim().toUpperCase() ||
+      (input.offerKind === VoucherOfferKind.BIRTHDAY
+        ? 'YAME_BDAY_15'
+        : input.offerKind === VoucherOfferKind.CASHBACK
+          ? 'YAME_CASHBACK_50K'
+          : 'YAME_VIP_CAMPAIGN');
+
+    return this.db.transaction(async (tx) => {
+      if (input.cycleYear !== null && input.cycleYear !== undefined) {
+        const existingCycle = await tx.query<VoucherCodePoolRow>(
+          `SELECT vcp.*, p.name AS promo_name, p.description AS promo_description,
+                  p.promo_type AS promo_type, p.discount_value AS promo_discount_value,
+                  p.min_order_vnd AS promo_min_order_vnd
+           FROM voucher_code_pools vcp
+           INNER JOIN promotions p ON p.id = vcp.promotion_id
+           WHERE vcp.assigned_user_id = $1 AND vcp.offer_kind = $2 AND vcp.cycle_year = $3
+           LIMIT 1`,
+          [input.userId, input.offerKind, input.cycleYear],
+        );
+        if (existingCycle.rows[0]) {
+          return { idempotentReplay: true, voucher: this.mapCodePoolRow(existingCycle.rows[0]) };
+        }
+      }
+
+      let promoRes = await tx.query<PromotionRow>(
+        `SELECT * FROM promotions WHERE UPPER(code) = $1 LIMIT 1`,
+        [defaultPromoCode],
+      );
+      if (!promoRes.rows[0]) {
+        const isPercent = Boolean(input.discountPercent || input.offerKind === VoucherOfferKind.BIRTHDAY);
+        const discVal = isPercent
+          ? Math.round(input.discountPercent ?? 15)
+          : Math.round(input.discountAmountVnd ?? 50_000);
+        const maxDisc =
+          input.maxDiscountVnd !== undefined && input.maxDiscountVnd !== null
+            ? Math.round(input.maxDiscountVnd)
+            : isPercent
+              ? 300_000
+              : discVal;
+        const minOrd = input.minOrderVnd ?? (isPercent ? 197_000 : 297_000);
+        const promoTitle =
+          input.name?.trim() ||
+          (input.offerKind === VoucherOfferKind.BIRTHDAY
+            ? 'Ví Ưu Đãi Sinh Nhật VIP YaMe (-15%)'
+            : input.offerKind === VoucherOfferKind.CASHBACK
+              ? `Ví Ưu Đãi Hoàn Tiền ${discVal.toLocaleString('vi-VN')}₫`
+              : 'Ví Ưu Đãi Chiến Dịch VIP YaMe');
+        const promoDesc =
+          input.description?.trim() ||
+          'Phiếu ưu đãi cá nhân hóa trong Ví ưu đãi thành viên YaMe.';
+        promoRes = await tx.query<PromotionRow>(
+          `INSERT INTO promotions (
+             id, code, name, description, promo_type, discount_value, max_discount_vnd,
+             min_order_vnd, usage_limit, used_count, per_user_limit, status, is_private,
+             created_by_actor_type, start_at, end_at
+           ) VALUES (
+             $1::uuid, $2, $3, $4, $5, $6, $7,
+             $8, 1000000, 0, 20, 'ACTIVE', TRUE,
+             'SYSTEM', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '5 years'
+           )
+           ON CONFLICT (code) DO UPDATE SET status = 'ACTIVE', is_private = TRUE, updated_at = NOW()
+           RETURNING *`,
+          [
+            randomUUID(),
+            defaultPromoCode,
+            promoTitle,
+            promoDesc,
+            isPercent ? 'PERCENT' : 'FIXED',
+            discVal,
+            maxDisc,
+            minOrd,
+          ],
+        );
+      } else if (!promoRes.rows[0].is_private && input.preferredCode?.trim().toUpperCase() === promoRes.rows[0].code.toUpperCase()) {
+        const privRes = await tx.query<PromotionRow>(
+          `UPDATE promotions SET is_private = TRUE, updated_at = NOW() WHERE id = $1::uuid RETURNING *`,
+          [promoRes.rows[0].id],
+        );
+        if (privRes.rows[0]) {
+          promoRes = privRes;
+        }
+      }
+      const promo = promoRes.rows[0]!;
+      const prefix =
+        input.offerKind === VoucherOfferKind.BIRTHDAY
+          ? `BDAY-${input.cycleYear ?? new Date().getUTCFullYear()}`
+          : input.offerKind === VoucherOfferKind.CASHBACK
+            ? 'CBK'
+            : 'YMV';
+      const expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000).toISOString();
+      const candidateCode =
+        input.preferredCode?.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') ||
+        `${prefix}-${generateRandomPoolToken(8)}`;
+
+      const ins = await tx.query<VoucherCodePoolRow>(
+        `INSERT INTO voucher_code_pools (
+           id, promotion_id, code, batch_ref, assigned_user_id, offer_kind, cycle_year,
+           expires_at, source_order_id, status
+         ) VALUES (
+           $1::uuid, $2::uuid, $3, $4, $5, $6, $7,
+           $8::timestamptz, $9::uuid, 'AVAILABLE'
+         )
+         ON CONFLICT DO NOTHING
+         RETURNING *`,
+        [
+          randomUUID(),
+          promo.id,
+          candidateCode,
+          `WALLET-${input.offerKind}`,
+          input.userId,
+          input.offerKind,
+          input.cycleYear ?? null,
+          expiresAt,
+          input.sourceOrderId ?? null,
+        ],
+      );
+
+      if (ins.rows[0]) {
+        return {
+          idempotentReplay: false,
+          voucher: this.mapCodePoolRow({
+            ...ins.rows[0],
+            promo_name: promo.name,
+            promo_description: promo.description,
+            promo_type: promo.promo_type,
+            promo_discount_value: promo.discount_value,
+            promo_min_order_vnd: Number(promo.min_order_vnd ?? 0),
+          }),
+        };
+      }
+
+      const reloaded = await tx.query<VoucherCodePoolRow>(
+        `SELECT vcp.*, p.name AS promo_name, p.description AS promo_description,
+                p.promo_type AS promo_type, p.discount_value AS promo_discount_value,
+                p.min_order_vnd AS promo_min_order_vnd
+         FROM voucher_code_pools vcp
+         INNER JOIN promotions p ON p.id = vcp.promotion_id
+         WHERE (vcp.assigned_user_id = $1 AND vcp.offer_kind = $2 AND vcp.cycle_year IS NOT DISTINCT FROM $3)
+            OR UPPER(vcp.code) = $4
+         ORDER BY vcp.created_at DESC
+         LIMIT 1`,
+        [input.userId, input.offerKind, input.cycleYear ?? null, candidateCode],
+      );
+      return {
+        idempotentReplay: true,
+        voucher: this.mapCodePoolRow(reloaded.rows[0]!),
+      };
+    });
+  }
+
+  async revokeOrderCashbackVouchers(orderId: string): Promise<{ revokedCount: number }> {
+    if (!UUID_REGEX.test(orderId.trim())) return { revokedCount: 0 };
+    const res = await this.db.query<{ id: string }>(
+      `UPDATE voucher_code_pools
+       SET status = 'REVOKED'
+       WHERE source_order_id = $1::uuid
+         AND offer_kind = 'CASHBACK'
+         AND status IN ('AVAILABLE', 'LOCKED')
+       RETURNING id`,
+      [orderId.trim()],
+    );
+    return { revokedCount: res.rows.length };
+  }
+
   async lockPromotion(rawBody: unknown): Promise<LockPromotionResult> {
     const parsed = ExtendedLockPromotionSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -2912,13 +3404,15 @@ export class PromotionsService {
     const shippingCode = input.shippingPromoCode?.trim().toUpperCase() || '';
     const wantsStacking =
       Boolean(shippingCode) && shippingCode !== input.voucherCode.trim().toUpperCase();
+    const resolvedShippingDiscountVnd = Math.max(0, input.shippingDiscountVnd ?? 0);
+    const resolvedPrimaryDiscountVnd = Math.max(0, input.discountVnd ?? 0);
 
     const primaryResult = await this.lockSinglePromotion({
       voucherCode: input.voucherCode,
       promotionId: input.promotionId,
       orderId: input.orderId,
       userId: input.userId ?? null,
-      discountVnd: input.discountVnd ?? 0,
+      discountVnd: resolvedPrimaryDiscountVnd,
       items: input.items,
       subtotalVnd: input.subtotalVnd,
       isFirstOrder: input.isFirstOrder ?? input.isNewCustomer,
@@ -2932,7 +3426,7 @@ export class PromotionsService {
           voucherCode: shippingCode,
           orderId: input.orderId,
           userId: input.userId ?? null,
-          discountVnd: 0,
+          discountVnd: resolvedShippingDiscountVnd,
           items: input.items,
           subtotalVnd: input.subtotalVnd,
           isFirstOrder: input.isFirstOrder ?? input.isNewCustomer,
@@ -2972,6 +3466,7 @@ export class PromotionsService {
     requiredStackingGroup?: PromotionStackingGroup;
     disallowExclusive?: boolean;
   }): Promise<LockPromotionResult> {
+    await this.reapExpiredLockedRedemptions().catch(() => 0);
     const normalizedCode = input.voucherCode.trim().toUpperCase();
     const { promo, poolRow } = await this.resolvePromotionAndPoolByCode(
       normalizedCode,

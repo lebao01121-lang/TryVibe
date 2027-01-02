@@ -59,13 +59,14 @@ async function bootstrap(): Promise<void> {
       'X-Webhook-Signature',
       'X-Hub-Signature-256',
       'X-Internal-Secret',
+      'X-Internal-Service-Secret',
     ],
     exposedHeaders: [HTTP_HEADERS.CORRELATION_ID, TRACEPARENT_HEADER],
   });
 
   app.enableShutdownHooks();
 
-  await app.listen(config.port);
+  await app.listen(config.port, process.env.BIND_HOST || '127.0.0.1');
 
   logger.info(
     {

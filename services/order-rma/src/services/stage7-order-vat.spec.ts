@@ -203,7 +203,7 @@ describe('Stage 7 Order-RMA VAT Columns, E-Invoice Request Flow & RMA Refund Out
           skuCode: 'AT-S7-SILK-M',
           variantId: VAR_1,
           productId: PROD_1,
-          productName: 'Áo Dài Lụa Tơ Tằm Ivory',
+          productName: 'Áo Sơ Mi Nam Oxford Ivory',
           productSlug: 'ao-dai-lua-ivory',
           colorName: 'Ivory',
           colorHex: '#FBF7EF',

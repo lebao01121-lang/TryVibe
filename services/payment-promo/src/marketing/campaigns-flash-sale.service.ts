@@ -15,7 +15,18 @@ import {
   ErrorCode,
   EVENT_NAMES,
   FlashSaleStatus,
+  HERO_AUTO_SLIDE_DEFAULT_MS,
+  HERO_AUTO_SLIDE_MAX_MS,
+  HERO_AUTO_SLIDE_MIN_MS,
+  HeroCategoryPillLabelSchema,
+  HeroDisplayMode,
+  HeroStageDisplayModeSchema,
+  normalizeHeroDisplayMode,
   PromoBannerPlacement,
+  SafeOptionalCtaUrlSchema,
+  slugifyVi,
+  toIso,
+  type HeroStageDisplayMode,
 } from '@atelier/contracts';
 import { insertOutboxEvent, type AtelierDbExecutor } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
@@ -71,11 +82,20 @@ const CreateCampaignBodySchema = z.object({
   type: CampaignTypeEnum.optional(),
   campaignType: CampaignTypeEnum.optional(),
   status: CampaignStatusEnum.default('SCHEDULED'),
+  displayMode: HeroStageDisplayModeSchema.default(HeroDisplayMode.CAROUSEL_SLIDE),
+  autoSlideIntervalMs: z.coerce
+    .number()
+    .int()
+    .min(HERO_AUTO_SLIDE_MIN_MS)
+    .max(HERO_AUTO_SLIDE_MAX_MS)
+    .default(HERO_AUTO_SLIDE_DEFAULT_MS),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
   heroImageUrl: z.string().max(1000).nullable().optional(),
   heroBannerUrl: z.string().max(1000).nullable().optional(),
   bannerHeadline: z.string().max(255).nullable().optional(),
   ctaLabel: z.string().max(120).nullable().optional(),
-  ctaUrl: z.string().max(500).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
+  heroCtaUrl: SafeOptionalCtaUrlSchema,
   targetCategorySlugs: z.array(z.string().trim().min(1)).default([]),
   targetProductIds: z.array(z.string().trim().min(1)).default([]),
   budgetVnd: z.coerce.number().int().nonnegative().nullable().optional(),
@@ -94,11 +114,20 @@ const UpdateCampaignBodySchema = z.object({
   type: CampaignTypeEnum.optional(),
   campaignType: CampaignTypeEnum.optional(),
   status: CampaignStatusEnum.optional(),
+  displayMode: HeroStageDisplayModeSchema.optional(),
+  autoSlideIntervalMs: z.coerce
+    .number()
+    .int()
+    .min(HERO_AUTO_SLIDE_MIN_MS)
+    .max(HERO_AUTO_SLIDE_MAX_MS)
+    .optional(),
+  categoryPillLabel: HeroCategoryPillLabelSchema,
   heroImageUrl: z.string().max(1000).nullable().optional(),
   heroBannerUrl: z.string().max(1000).nullable().optional(),
   bannerHeadline: z.string().max(255).nullable().optional(),
   ctaLabel: z.string().max(120).nullable().optional(),
-  ctaUrl: z.string().max(500).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
+  heroCtaUrl: SafeOptionalCtaUrlSchema,
   targetCategorySlugs: z.array(z.string().trim().min(1)).optional(),
   targetProductIds: z.array(z.string().trim().min(1)).optional(),
   budgetVnd: z.coerce.number().int().nonnegative().nullable().optional(),
@@ -184,7 +213,7 @@ const CreatePromoBannerSchema = z.object({
   subtitle: z.string().max(1000).nullable().optional(),
   badgeText: z.string().max(64).nullable().optional(),
   ctaLabel: z.string().max(120).nullable().optional(),
-  ctaUrl: z.string().max(500).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   imageUrl: z.string().max(1000).nullable().optional(),
   themeVariant: z.string().trim().max(32).default('ATELIER_GOLD'),
   priority: z.coerce.number().int().min(0).max(1000).default(10),
@@ -201,7 +230,7 @@ const UpdatePromoBannerSchema = z.object({
   subtitle: z.string().max(1000).nullable().optional(),
   badgeText: z.string().max(64).nullable().optional(),
   ctaLabel: z.string().max(120).nullable().optional(),
-  ctaUrl: z.string().max(500).nullable().optional(),
+  ctaUrl: SafeOptionalCtaUrlSchema,
   imageUrl: z.string().max(1000).nullable().optional(),
   themeVariant: z.string().trim().max(32).optional(),
   priority: z.coerce.number().int().min(0).max(1000).optional(),
@@ -217,6 +246,9 @@ interface MarketingCampaignRow {
   description: string | null;
   campaign_type: 'SEASONAL_DROP' | 'FLASH_SALE' | 'CLEARANCE' | 'KOL_COLLAB' | 'VIP_PRIVATE';
   status: 'DRAFT' | 'SCHEDULED' | 'ACTIVE' | 'ENDED' | 'PAUSED';
+  display_mode?: string | null;
+  auto_slide_interval_ms?: number | string | null;
+  category_pill_label?: string | null;
   hero_image_url: string | null;
   banner_headline: string | null;
   cta_label: string | null;
@@ -308,6 +340,9 @@ export interface MarketingCampaignAdminDto {
   type: MarketingCampaignRow['campaign_type'];
   campaignType: MarketingCampaignRow['campaign_type'];
   status: MarketingCampaignRow['status'];
+  displayMode: HeroStageDisplayMode;
+  autoSlideIntervalMs: number;
+  categoryPillLabel: string | null;
   heroImageUrl: string | null;
   heroBannerUrl: string | null;
   bannerHeadline: string | null;
@@ -336,6 +371,9 @@ export interface PublicMarketingCampaignDto {
   type: MarketingCampaignRow['campaign_type'];
   campaignType: MarketingCampaignRow['campaign_type'];
   status: MarketingCampaignRow['status'];
+  displayMode: HeroStageDisplayMode;
+  autoSlideIntervalMs: number;
+  categoryPillLabel: string | null;
   heroImageUrl: string | null;
   heroBannerUrl: string | null;
   bannerHeadline: string | null;
@@ -345,28 +383,6 @@ export interface PublicMarketingCampaignDto {
   targetProductIds: string[];
   startsAt: string;
   endsAt: string;
-}
-
-/**
- * STRICT PARTNER PORTAL ISOLATION:
- * Contains ONLY schedule windows, target categories & demand signal.
- * ZERO marketing budget, ZERO spent, ZERO KOL commissions, ZERO margins!
- */
-export interface PartnerSeasonalDemandSignalItem {
-  id: string;
-  code: string;
-  slug: string;
-  name: string;
-  campaignType: MarketingCampaignRow['campaign_type'];
-  status: MarketingCampaignRow['status'];
-  startsAt: string;
-  endsAt: string;
-  targetCategorySlugs: string[];
-  targetCategories: string[];
-  demandLevel: 'HIGH' | 'MEDIUM' | 'PEAK';
-  expectedDemandUpliftPct: number | null;
-  leadTimeNote: string;
-  recommendedPrepWindowDays: number;
 }
 
 export interface FlashSaleItemDto {
@@ -454,15 +470,6 @@ export interface PromoBannerDto {
   updatedAt: string;
 }
 
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
-  }
-  return new Date().toISOString();
-}
-
 function parseStringArray(raw: string[] | string | null | undefined): string[] {
   if (Array.isArray(raw)) {
     return raw.map((v) => String(v)).filter((s) => s.trim().length > 0);
@@ -481,15 +488,7 @@ function parseStringArray(raw: string[] | string | null | undefined): string[] {
 }
 
 function slugifyVietnamese(raw: string): string {
-  const normalized = raw
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return normalized.slice(0, 100) || `campaign-${Date.now()}`;
+  return slugifyVi(raw).slice(0, 100) || `campaign-${Date.now()}`;
 }
 
 @Injectable()
@@ -693,6 +692,46 @@ export class CampaignsFlashSaleService
         [nowIso, endedCampaignIds.length > 0 ? endedCampaignIds : null],
       );
 
+      // [F-04] Reap expired LOCKED voucher_redemptions (15m TTL) back to RELEASED/AVAILABLE
+      const expiredLocks = await tx.query<{
+        id: string;
+        promotion_id: string;
+        discount_vnd: string | number | null;
+        pool_code: string | null;
+      }>(
+        `
+        SELECT id, promotion_id, discount_vnd, pool_code
+        FROM voucher_redemptions
+        WHERE status = 'LOCKED' AND expires_at < $1::timestamptz
+        ORDER BY promotion_id ASC, id ASC
+        FOR UPDATE SKIP LOCKED
+        `,
+        [nowIso],
+      );
+      for (const lockRow of expiredLocks.rows) {
+        const rel = await tx.query<{ id: string }>(
+          `UPDATE voucher_redemptions SET status = 'RELEASED' WHERE id = $1::uuid AND status = 'LOCKED' RETURNING id`,
+          [lockRow.id],
+        );
+        if (rel.rows.length === 0) continue;
+        await tx.query(
+          `UPDATE promotions
+           SET used_count = GREATEST(0, used_count - 1),
+               budget_spent_vnd = GREATEST(0, budget_spent_vnd - $2::bigint),
+               updated_at = NOW()
+           WHERE id = $1::uuid`,
+          [lockRow.promotion_id, Math.max(0, Number(lockRow.discount_vnd ?? 0))],
+        );
+        if (lockRow.pool_code) {
+          await tx.query(
+            `UPDATE voucher_code_pools
+             SET status = 'AVAILABLE', redeemed_order_id = NULL, redeemed_by_user_id = NULL, redeemed_at = NULL
+             WHERE UPPER(code) = UPPER($1) AND status = 'LOCKED'`,
+            [lockRow.pool_code],
+          );
+        }
+      }
+
       // Emit flash_sale.activated for any ACTIVE flash sale whose Outbox event has not been emitted yet
       const needEmitRes = await tx.query<FlashSaleEventRow>(
         `
@@ -810,22 +849,7 @@ export class CampaignsFlashSaleService
 
   private mapCampaignAdmin(row: MarketingCampaignRow): MarketingCampaignAdminDto {
     return {
-      id: row.id,
-      code: row.slug.toUpperCase(),
-      slug: row.slug,
-      name: row.name,
-      subtitle: row.banner_headline ?? null,
-      description: row.description ?? null,
-      type: row.campaign_type,
-      campaignType: row.campaign_type,
-      status: row.status,
-      heroImageUrl: row.hero_image_url ?? null,
-      heroBannerUrl: row.hero_image_url ?? null,
-      bannerHeadline: row.banner_headline ?? null,
-      ctaLabel: row.cta_label ?? null,
-      ctaUrl: row.cta_url ?? null,
-      targetCategorySlugs: parseStringArray(row.target_category_slugs_jsonb),
-      targetProductIds: parseStringArray(row.target_product_ids_jsonb),
+      ...this.mapCampaignPublic(row),
       budgetVnd: Number(row.budget_vnd ?? 0),
       spentVnd: Number(row.spent_vnd ?? 0),
       expectedDemandUpliftPct:
@@ -833,8 +857,6 @@ export class CampaignsFlashSaleService
           ? Number(row.expected_demand_uplift_pct)
           : null,
       demandNotes: row.demand_notes ?? null,
-      startsAt: toIso(row.starts_at),
-      endsAt: toIso(row.ends_at),
       createdBy: row.created_by ?? null,
       createdAt: toIso(row.created_at),
       updatedAt: toIso(row.updated_at),
@@ -852,6 +874,16 @@ export class CampaignsFlashSaleService
       type: row.campaign_type,
       campaignType: row.campaign_type,
       status: row.status,
+      displayMode: normalizeHeroDisplayMode(row.display_mode),
+      autoSlideIntervalMs: Math.min(
+        HERO_AUTO_SLIDE_MAX_MS,
+        Math.max(
+          HERO_AUTO_SLIDE_MIN_MS,
+          Number(row.auto_slide_interval_ms ?? HERO_AUTO_SLIDE_DEFAULT_MS) ||
+            HERO_AUTO_SLIDE_DEFAULT_MS,
+        ),
+      ),
+      categoryPillLabel: row.category_pill_label?.trim() || null,
       heroImageUrl: row.hero_image_url ?? null,
       heroBannerUrl: row.hero_image_url ?? null,
       bannerHeadline: row.banner_headline ?? null,
@@ -984,73 +1016,6 @@ export class CampaignsFlashSaleService
     };
   }
 
-  /**
-   * Partner Portal Isolation:
-   * Returns ONLY schedule timeframes, target categories & high-level demand signals.
-   * ZERO budget, ZERO spent, ZERO KOL commissions, ZERO internal margins!
-   */
-  async listPartnerDemandSignals(): Promise<{
-    items: PartnerSeasonalDemandSignalItem[];
-    generatedAt: string;
-  }> {
-    await this.syncScheduledTransitions();
-    const res = await this.db.query<MarketingCampaignRow>(
-      `
-      SELECT
-        id, slug, name, campaign_type, status,
-        target_category_slugs_jsonb, expected_demand_uplift_pct, demand_notes,
-        starts_at, ends_at
-      FROM marketing_campaigns
-      WHERE status IN ('SCHEDULED', 'ACTIVE')
-        AND ends_at > NOW()
-      ORDER BY starts_at ASC
-      LIMIT 25
-      `,
-    );
-
-    const nowMs = Date.now();
-    const items: PartnerSeasonalDemandSignalItem[] = res.rows.map((row) => {
-      const categories = parseStringArray(row.target_category_slugs_jsonb);
-      const uplift =
-        row.expected_demand_uplift_pct !== null && row.expected_demand_uplift_pct !== undefined
-          ? Number(row.expected_demand_uplift_pct)
-          : null;
-      const demandLevel: PartnerSeasonalDemandSignalItem['demandLevel'] =
-        (uplift !== null && uplift >= 40) || row.campaign_type === 'FLASH_SALE'
-          ? 'PEAK'
-          : (uplift !== null && uplift >= 20) || row.campaign_type === 'SEASONAL_DROP'
-            ? 'HIGH'
-            : 'MEDIUM';
-      const startsMs = new Date(row.starts_at).getTime();
-      const daysUntilStart = Math.max(0, Math.ceil((startsMs - nowMs) / (24 * 60 * 60 * 1000)));
-      const recommendedPrepWindowDays = Math.max(7, Math.min(45, daysUntilStart || 14));
-
-      return {
-        id: row.id,
-        code: row.slug.toUpperCase(),
-        slug: row.slug,
-        name: row.name,
-        campaignType: row.campaign_type,
-        status: row.status,
-        startsAt: toIso(row.starts_at),
-        endsAt: toIso(row.ends_at),
-        targetCategorySlugs: categories,
-        targetCategories: categories,
-        demandLevel,
-        expectedDemandUpliftPct: uplift,
-        leadTimeNote:
-          row.demand_notes?.trim() ||
-          `Chuẩn bị sẵn nguyên phụ liệu & năng lực may cho nhóm danh mục trọng điểm (${categories.join(', ') || 'Bộ sưu tập chủ lực'}).`,
-        recommendedPrepWindowDays,
-      };
-    });
-
-    return {
-      items,
-      generatedAt: new Date().toISOString(),
-    };
-  }
-
   async getCampaignById(idOrSlug: string): Promise<MarketingCampaignAdminDto> {
     await this.syncScheduledTransitions();
     const trimmed = idOrSlug.trim();
@@ -1125,6 +1090,7 @@ export class CampaignsFlashSaleService
         `
         INSERT INTO marketing_campaigns (
           id, slug, name, description, campaign_type, status,
+          display_mode, auto_slide_interval_ms, category_pill_label,
           hero_image_url, banner_headline, cta_label, cta_url,
           target_category_slugs_jsonb, target_product_ids_jsonb,
           budget_vnd, spent_vnd, expected_demand_uplift_pct, demand_notes,
@@ -1132,10 +1098,11 @@ export class CampaignsFlashSaleService
         )
         VALUES (
           $1::uuid, $2, $3, $4, $5, $6,
-          $7, $8, $9, $10,
-          $11::jsonb, $12::jsonb,
-          $13::bigint, $14::bigint, $15, $16,
-          $17::timestamptz, $18::timestamptz, $19
+          $7, $8::int, $9,
+          $10, $11, $12, $13,
+          $14::jsonb, $15::jsonb,
+          $16::bigint, $17::bigint, $18, $19,
+          $20::timestamptz, $21::timestamptz, $22
         )
         RETURNING *
         `,
@@ -1146,6 +1113,9 @@ export class CampaignsFlashSaleService
           input.description ?? null,
           campaignType,
           effectiveStatus,
+          input.displayMode ?? HeroDisplayMode.CAROUSEL_SLIDE,
+          input.autoSlideIntervalMs ?? HERO_AUTO_SLIDE_DEFAULT_MS,
+          input.categoryPillLabel?.trim() || null,
           heroImageUrl,
           bannerHeadline,
           input.ctaLabel ?? null,
@@ -1223,6 +1193,9 @@ export class CampaignsFlashSaleService
         demand_notes = $16,
         starts_at = $17::timestamptz,
         ends_at = $18::timestamptz,
+        display_mode = $19,
+        auto_slide_interval_ms = $20::int,
+        category_pill_label = $21,
         updated_at = NOW()
       WHERE id = $1::uuid
       RETURNING *
@@ -1256,6 +1229,11 @@ export class CampaignsFlashSaleService
         input.demandNotes !== undefined ? input.demandNotes : existing.demandNotes,
         nextStartsAt,
         nextEndsAt,
+        input.displayMode ?? existing.displayMode,
+        input.autoSlideIntervalMs ?? existing.autoSlideIntervalMs,
+        input.categoryPillLabel !== undefined
+          ? input.categoryPillLabel?.trim() || null
+          : existing.categoryPillLabel,
       ],
     );
     return this.mapCampaignAdmin(res.rows[0]!);

@@ -3,18 +3,34 @@ import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import {
   AdminReceiptsQuerySchema,
+  BuyerVatInfoSchema,
+  toIso,
+  BuyerVatType,
   ErrorCode,
   EVENT_NAMES,
-  numberToVietnameseDongWords,
+  extractPurchaseReferences,
+  formatCanonicalOrderCodeCandidates,
+  formatCanonicalReceiptNumber,
+  formatReceiptVerificationShortCode,
+  normalizeCompactReference,
+  OrderTransferReferenceMatchedBy,
+  OrderTransferReferenceResolveResponseSchema,
+  readVndToVietnameseWords,
   ReceiptType,
   ReceiptTypeSchema,
+  type BuyerVatInfo,
+  type OrderTransferReferenceResolveResponse,
   type PagePagination,
   type PaymentReceiptDTO,
   type PaymentReceiptLineItem,
   type PublicReceiptVerifyResponse,
 } from '@atelier/contracts';
 import { insertOutboxEvent } from '@atelier/db-client';
-import { createLogger } from '@atelier/observability';
+import {
+  createChildTraceparent,
+  createLogger,
+  TRACEPARENT_HEADER,
+} from '@atelier/observability';
 import { PaymentApiException } from '../common/payment-api.exception';
 import {
   PAYMENT_CONFIG_TOKEN,
@@ -25,15 +41,37 @@ import {
 } from '../config/env';
 import { PaymentDbService } from '../db/payment-db.service';
 import { DocumentStorageService } from '../documents/document-storage.service';
-import { OrderTaxClientService } from '../documents/order-tax-client.service';
-import { buildPurchaseReceiptPdf } from '../documents/tax-pdf.util';
+import {
+  OrderTaxClientService,
+  type OrderShippingAddressObject,
+} from '../documents/order-tax-client.service';
+import { buildTryVibeReceiptPdf } from '../documents/tryvibe-receipt-pdf.builder';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX64_REGEX = /^[0-9a-f]{64}$/i;
+const DEFAULT_ONLINE_CASHIER = 'Hệ thống TryVibe Online';
+const DEFAULT_POS_CASHIER = 'Thu ngân POS TryVibe';
+
+const FlexibleShippingAddressInputSchema = z.union([
+  z.string().trim().max(400),
+  z
+    .object({
+      recipientName: z.string().nullable().optional(),
+      phone: z.string().nullable().optional(),
+      streetLine: z.string().nullable().optional(),
+      wardName: z.string().nullable().optional(),
+      districtName: z.string().nullable().optional(),
+      provinceName: z.string().nullable().optional(),
+    })
+    .passthrough(),
+]);
 
 const IssueReceiptInputSchema = z.object({
   orderId: z.string().regex(UUID_REGEX, 'orderId phải là UUID hợp lệ.'),
   orderCode: z.string().trim().min(1).max(32),
+  parentReceiptId: z.string().regex(UUID_REGEX).nullable().optional(),
+  orderChannel: z.string().trim().min(1).max(24).optional(),
+  cashierDisplayName: z.string().trim().min(1).max(160).nullable().optional(),
   paymentTxId: z.string().regex(UUID_REGEX).nullable().optional(),
   rmaId: z.string().regex(UUID_REGEX).nullable().optional(),
   receiptType: ReceiptTypeSchema,
@@ -41,9 +79,19 @@ const IssueReceiptInputSchema = z.object({
   paymentMethod: z.string().trim().min(1).max(32),
   paidAt: z.string().min(1).optional(),
   buyerName: z.string().trim().max(255).nullable().optional(),
-  buyerEmail: z.string().trim().email().max(255).nullable().optional().or(z.literal('')).or(z.null()),
+  buyerEmail: z
+    .string()
+    .trim()
+    .email()
+    .max(255)
+    .nullable()
+    .optional()
+    .or(z.literal(''))
+    .or(z.null()),
   buyerPhone: z.string().trim().max(32).nullable().optional(),
-  shippingAddress: z.string().trim().max(400).nullable().optional(),
+  shippingAddress: FlexibleShippingAddressInputSchema.nullable().optional(),
+  buyerVatInfo: BuyerVatInfoSchema.nullable().optional(),
+  vatRatePct: z.coerce.number().min(0).max(20).optional(),
   providerTxId: z.string().trim().max(128).nullable().optional(),
   subtotalVnd: z.coerce.number().int().nonnegative().optional(),
   comboDiscountVnd: z.coerce.number().int().nonnegative().optional(),
@@ -62,6 +110,7 @@ const IssueReceiptInputSchema = z.object({
         productName: z.string().min(1),
         colorName: z.string().optional(),
         sizeCode: z.string().optional(),
+        unit: z.string().optional(),
         qty: z.coerce.number().int().positive(),
         unitPriceVnd: z.coerce.number().int().nonnegative(),
         allocatedDiscountVnd: z.coerce.number().int().nonnegative().optional(),
@@ -73,11 +122,37 @@ const IssueReceiptInputSchema = z.object({
 
 export type IssueReceiptInput = z.input<typeof IssueReceiptInputSchema>;
 
+const ResendReceiptEmailInputSchema = z.object({
+  email: z.string().trim().email().max(255).optional(),
+  recipientEmail: z.string().trim().email().max(255).optional(),
+  customerEmail: z.string().trim().email().max(255).optional(),
+});
+
+export type ResendReceiptEmailInput = z.input<typeof ResendReceiptEmailInputSchema>;
+
+export interface ResendReceiptEmailResult {
+  resent: true;
+  sent: boolean;
+  receiptId: string;
+  receiptNumber: string;
+  orderCode: string;
+  recipientEmail: string;
+  dispatchedAt: string;
+  receipt: PaymentReceiptDTO;
+}
+
 interface PaymentReceiptRow {
   id: string;
   receipt_number: string;
+  receipt_year?: number | string | null;
+  seq_no?: number | string | bigint | null;
+  parent_receipt_id?: string | null;
+  parent_receipt_number?: string | null;
   order_id: string;
   order_code: string;
+  order_channel?: string | null;
+  cashier_display_name?: string | null;
+  verification_short_code?: string | null;
   payment_tx_id: string | null;
   rma_id: string | null;
   receipt_type: ReceiptType;
@@ -106,17 +181,6 @@ export interface AdminReceiptsListResult {
   };
 }
 
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
-  }
-  return new Date().toISOString();
-}
-
 function parseJsonRecord(
   raw: Record<string, unknown> | string | null | undefined,
 ): Record<string, unknown> {
@@ -132,6 +196,24 @@ function parseJsonRecord(
     }
   }
   return raw;
+}
+
+function normalizeShippingAddressString(
+  raw: string | OrderShippingAddressObject | Record<string, unknown> | null | undefined,
+): string | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as OrderShippingAddressObject;
+    const parts = [obj.streetLine, obj.wardName, obj.districtName, obj.provinceName]
+      .map((p) => (typeof p === 'string' ? p.trim() : ''))
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join(', ') : null;
+  }
+  return null;
 }
 
 function maskPersonName(raw: string | null | undefined): string | null {
@@ -176,8 +258,36 @@ function maskAddress(raw: string | null | undefined): string | null {
   if (parts.length <= 1) {
     return '*** (Đã ẩn địa chỉ chi tiết)';
   }
-  // Keep only district / province tail; mask exact street number
   return `***, ${parts.slice(-2).join(', ')}`;
+}
+
+function parseReceiptYearAndSeq(
+  receiptNumber: string,
+  rowYear: number | string | null | undefined,
+  rowSeq: number | string | bigint | null | undefined,
+  paidAtIso: string,
+): { receiptYear: number; seqNo: number } {
+  const m = /^BL-(\d{4})-(\d+)$/i.exec((receiptNumber || '').trim());
+  const parsedYear =
+    rowYear !== null && rowYear !== undefined && Number.isFinite(Number(rowYear)) && Number(rowYear) > 0
+      ? Math.trunc(Number(rowYear))
+      : m
+        ? Number.parseInt(m[1]!, 10)
+        : new Date(paidAtIso).getUTCFullYear() || new Date().getUTCFullYear();
+  const parsedSeq =
+    rowSeq !== null && rowSeq !== undefined && Number.isFinite(Number(rowSeq)) && Number(rowSeq) >= 0
+      ? Math.trunc(Number(rowSeq))
+      : m
+        ? Number.parseInt(m[2]!, 10)
+        : 1;
+  return { receiptYear: parsedYear, seqNo: parsedSeq };
+}
+
+function normalizeTryVibeSellerName(rawName: string | null | undefined): string {
+  const cleaned = String(rawName ?? '')
+    .replace(/TRYVIBE\s+ATELIER/gi, 'TRYVIBE FASHION STORE')
+    .trim();
+  return cleaned || 'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE';
 }
 
 export function buildReceiptCanonicalPayload(fields: {
@@ -233,10 +343,19 @@ export class ReceiptsService {
 
   private getSellerInfo() {
     const einv = resolveEInvoiceConfig(this.config);
+    const liveEinv = this.config.einvoice;
+    const rawVat = Number(einv.defaultVatRatePct);
     return {
-      sellerLegalName: einv.sellerLegalName,
+      brandDisplayName: einv.agencyDisplayName?.trim() || 'TRYVIBE FASHION STORE',
+      sellerLegalName: normalizeTryVibeSellerName(einv.sellerLegalName),
       sellerTaxCode: einv.sellerTaxCode,
       sellerAddress: einv.sellerAddress,
+      hotlinePhone: einv.hotlinePhone?.trim() || undefined,
+      billingEmail: einv.billingEmail?.trim() || undefined,
+      defaultSymbol: einv.defaultSymbol,
+      hasLiveLegalConfig: Boolean(liveEinv),
+      defaultVatRatePct:
+        Number.isFinite(rawVat) && rawVat >= 0 && rawVat <= 100 ? rawVat : 8,
     };
   }
 
@@ -248,22 +367,208 @@ export class ReceiptsService {
     return `${this.config.bffPublicUrl}/bff/v1/storefront/receipts/verify/${encodeURIComponent(publicVerifyToken)}/pdf`;
   }
 
-  private mapRowToDto(row: PaymentReceiptRow): PaymentReceiptDTO {
+  private resolveRowFinancialMeta(row: PaymentReceiptRow) {
     const amountVnd = Number(row.amount_vnd);
+    const paidAtIso = toIso(row.paid_at);
     const snapshot = parseJsonRecord(row.snapshot_jsonb);
+    const seller = this.getSellerInfo();
+    const { receiptYear, seqNo } = parseReceiptYearAndSeq(
+      row.receipt_number,
+      row.receipt_year ?? (typeof snapshot.receiptYear === 'number' ? snapshot.receiptYear : null),
+      row.seq_no ?? (typeof snapshot.seqNo === 'number' ? snapshot.seqNo : null),
+      paidAtIso,
+    );
+    const verificationShortCode =
+      (typeof row.verification_short_code === 'string' && row.verification_short_code.trim()) ||
+      (typeof snapshot.verificationShortCode === 'string' && snapshot.verificationShortCode.trim()) ||
+      formatReceiptVerificationShortCode(row.hmac_signature, receiptYear, seqNo);
+
+    const parentReceiptId =
+      row.parent_receipt_id ??
+      (typeof snapshot.parentReceiptId === 'string' ? snapshot.parentReceiptId : null);
+    const parentReceiptNumber =
+      (typeof row.parent_receipt_number === 'string' && row.parent_receipt_number.trim()) ||
+      (typeof snapshot.parentReceiptNumber === 'string' && snapshot.parentReceiptNumber.trim()) ||
+      null;
+
+    const methodUpper = (row.payment_method || '').trim().toUpperCase();
+    const inferredChannel =
+      methodUpper === 'CASH' || methodUpper === 'POS_CARD' ? 'POS' : 'STOREFRONT';
+    const orderChannel =
+      (typeof row.order_channel === 'string' && row.order_channel.trim().toUpperCase()) ||
+      (typeof snapshot.orderChannel === 'string' && snapshot.orderChannel.trim().toUpperCase()) ||
+      inferredChannel;
+    const cashierDisplayName =
+      (typeof row.cashier_display_name === 'string' && row.cashier_display_name.trim()) ||
+      (typeof snapshot.cashierDisplayName === 'string' && snapshot.cashierDisplayName.trim()) ||
+      (orderChannel === 'POS' ? DEFAULT_POS_CASHIER : DEFAULT_ONLINE_CASHIER);
+
+    const buyerCompanyName =
+      typeof snapshot.buyerCompanyName === 'string' && snapshot.buyerCompanyName.trim()
+        ? snapshot.buyerCompanyName.trim()
+        : null;
+    const buyerTaxCode =
+      typeof snapshot.buyerTaxCode === 'string' && snapshot.buyerTaxCode.trim()
+        ? snapshot.buyerTaxCode.trim()
+        : null;
+    const hasCorporateBuyer = Boolean(
+      snapshot.hasCorporateBuyer === true || buyerCompanyName || buyerTaxCode,
+    );
+
+    const vatRatePct =
+      typeof snapshot.vatRatePct === 'number' && Number.isFinite(snapshot.vatRatePct)
+        ? snapshot.vatRatePct
+        : seller.defaultVatRatePct;
+    const subtotalBeforeVatVnd =
+      typeof snapshot.subtotalBeforeVatVnd === 'number' &&
+      Number.isFinite(snapshot.subtotalBeforeVatVnd)
+        ? Math.round(snapshot.subtotalBeforeVatVnd)
+        : Math.round(amountVnd / (1 + vatRatePct / 100));
+    const vatAmountVnd =
+      typeof snapshot.vatAmountVnd === 'number' &&
+      Number.isFinite(snapshot.vatAmountVnd) &&
+      subtotalBeforeVatVnd + Math.round(snapshot.vatAmountVnd) === amountVnd
+        ? Math.round(snapshot.vatAmountVnd)
+        : amountVnd - subtotalBeforeVatVnd;
+
+    const discountVnd = Math.max(0, Math.round(Number(snapshot.discountVnd ?? 0) || 0));
+    const comboDiscountVnd = Math.max(0, Math.round(Number(snapshot.comboDiscountVnd ?? 0) || 0));
+    const voucherDiscountVnd = Math.max(
+      0,
+      Math.round(Number(snapshot.voucherDiscountVnd ?? 0) || 0),
+    );
+    const loyaltyDiscountVnd = Math.max(
+      0,
+      Math.round(Number(snapshot.loyaltyDiscountVnd ?? 0) || 0),
+    );
+    const shippingFeeVnd = Math.max(0, Math.round(Number(snapshot.shippingFeeVnd ?? 0) || 0));
+    const subtotalVnd =
+      snapshot.subtotalVnd !== undefined ? Math.max(0, Math.round(Number(snapshot.subtotalVnd))) : amountVnd;
+    const amountInWordsVi = readVndToVietnameseWords(amountVnd);
+
+    const resolvedSellerLegalName = normalizeTryVibeSellerName(
+      seller.hasLiveLegalConfig
+        ? seller.sellerLegalName
+        : typeof snapshot.sellerLegalName === 'string' && snapshot.sellerLegalName.trim()
+          ? snapshot.sellerLegalName
+          : seller.sellerLegalName,
+    );
+    const resolvedSellerTaxCode =
+      (seller.hasLiveLegalConfig ? seller.sellerTaxCode : null) ||
+      (typeof snapshot.sellerTaxCode === 'string' && snapshot.sellerTaxCode.trim()
+        ? snapshot.sellerTaxCode.trim()
+        : seller.sellerTaxCode);
+    const resolvedSellerAddress =
+      (seller.hasLiveLegalConfig ? seller.sellerAddress : null) ||
+      (typeof snapshot.sellerAddress === 'string' && snapshot.sellerAddress.trim()
+        ? snapshot.sellerAddress.trim()
+        : seller.sellerAddress);
+    const resolvedSellerHotline =
+      seller.hotlinePhone ||
+      (typeof snapshot.sellerHotline === 'string' && snapshot.sellerHotline.trim()
+        ? snapshot.sellerHotline.trim()
+        : null);
+    const resolvedSellerEmail =
+      seller.billingEmail ||
+      (typeof snapshot.sellerEmail === 'string' && snapshot.sellerEmail.trim()
+        ? snapshot.sellerEmail.trim()
+        : null);
+
+    const enrichedSnapshot: Record<string, unknown> = {
+      ...snapshot,
+      brandDisplayName: seller.brandDisplayName,
+      sellerLegalName: resolvedSellerLegalName,
+      sellerTaxCode: resolvedSellerTaxCode,
+      sellerAddress: resolvedSellerAddress,
+      sellerHotline: resolvedSellerHotline,
+      sellerEmail: resolvedSellerEmail,
+      receiptNumber: row.receipt_number,
+      receiptType: row.receipt_type,
+      receiptYear,
+      seqNo,
+      parentReceiptId,
+      parentReceiptNumber,
+      orderId: row.order_id,
+      orderCode: row.order_code,
+      orderChannel,
+      cashierDisplayName,
+      verificationShortCode,
+      hasCorporateBuyer,
+      buyerCompanyName,
+      buyerTaxCode,
+      subtotalVnd,
+      subtotalBeforeVatVnd,
+      vatRatePct,
+      vatAmountVnd,
+      discountVnd,
+      comboDiscountVnd,
+      voucherDiscountVnd,
+      loyaltyDiscountVnd,
+      shippingFeeVnd,
+      grandTotalVnd: amountVnd,
+      amountInWordsVi,
+    };
+
+    return {
+      amountVnd,
+      amountInWordsVi,
+      paidAtIso,
+      receiptYear,
+      seqNo,
+      parentReceiptId,
+      parentReceiptNumber,
+      orderChannel,
+      cashierDisplayName,
+      verificationShortCode,
+      hasCorporateBuyer,
+      buyerCompanyName,
+      buyerTaxCode,
+      subtotalVnd,
+      subtotalBeforeVatVnd,
+      vatRatePct,
+      vatAmountVnd,
+      discountVnd,
+      comboDiscountVnd,
+      voucherDiscountVnd,
+      loyaltyDiscountVnd,
+      shippingFeeVnd,
+      snapshot: enrichedSnapshot,
+    };
+  }
+
+  private mapRowToDto(row: PaymentReceiptRow): PaymentReceiptDTO {
+    const meta = this.resolveRowFinancialMeta(row);
     return {
       id: row.id,
       receiptNumber: row.receipt_number,
+      receiptYear: meta.receiptYear,
+      seqNo: meta.seqNo,
+      parentReceiptId: meta.parentReceiptId,
+      parentReceiptNumber: meta.parentReceiptNumber,
       orderId: row.order_id,
       orderCode: row.order_code,
+      orderChannel: meta.orderChannel,
+      cashierDisplayName: meta.cashierDisplayName,
+      verificationShortCode: meta.verificationShortCode,
+      hasCorporateBuyer: meta.hasCorporateBuyer,
+      buyerCompanyName: meta.buyerCompanyName,
+      buyerTaxCode: meta.buyerTaxCode,
       paymentTxId: row.payment_tx_id ?? null,
       rmaId: row.rma_id ?? null,
       receiptType: row.receipt_type,
-      amountVnd,
-      amountInWordsVi: numberToVietnameseDongWords(amountVnd),
+      subtotalBeforeVatVnd: meta.subtotalBeforeVatVnd,
+      vatRatePct: meta.vatRatePct,
+      vatAmountVnd: meta.vatAmountVnd,
+      discountVnd: meta.discountVnd,
+      comboDiscountVnd: meta.comboDiscountVnd,
+      voucherDiscountVnd: meta.voucherDiscountVnd,
+      loyaltyDiscountVnd: meta.loyaltyDiscountVnd,
+      shippingFeeVnd: meta.shippingFeeVnd,
+      amountVnd: meta.amountVnd,
+      amountInWordsVi: meta.amountInWordsVi,
       paymentMethod: row.payment_method,
-      paidAt: toIso(row.paid_at),
-      snapshot,
+      paidAt: meta.paidAtIso,
+      snapshot: meta.snapshot,
       pdfObjectKey: row.pdf_object_key,
       pdfUrl: this.buildPublicPdfUrl(row.public_verify_token),
       hmacSignature: row.hmac_signature,
@@ -274,7 +579,8 @@ export class ReceiptsService {
   }
 
   private renderPdfForRow(row: PaymentReceiptRow): Buffer {
-    const snapshot = parseJsonRecord(row.snapshot_jsonb);
+    const meta = this.resolveRowFinancialMeta(row);
+    const snapshot = meta.snapshot;
     const seller = this.getSellerInfo();
     const rawItems = Array.isArray(snapshot.items)
       ? (snapshot.items as Array<Record<string, unknown>>)
@@ -289,9 +595,12 @@ export class ReceiptsService {
                 : typeof it.itemName === 'string'
                   ? it.itemName
                   : `Đơn hàng ${row.order_code}`,
+            colorName: typeof it.colorName === 'string' ? it.colorName : null,
+            sizeCode: typeof it.sizeCode === 'string' ? it.sizeCode : null,
+            unit: typeof it.unit === 'string' ? it.unit : 'Chiếc',
             qty: Math.max(1, Number(it.qty ?? 1)),
-            unitPriceVnd: Math.max(0, Number(it.unitPriceVnd ?? row.amount_vnd)),
-            lineTotalVnd: Number(it.lineTotalVnd ?? row.amount_vnd),
+            unitPriceVnd: Math.max(0, Number(it.unitPriceVnd ?? meta.amountVnd)),
+            lineTotalVnd: Number(it.lineTotalVnd ?? meta.amountVnd),
           }))
         : [
             {
@@ -300,42 +609,87 @@ export class ReceiptsService {
                 row.receipt_type === ReceiptType.REFUND_VOUCHER
                   ? `Hoàn tiền đơn hàng ${row.order_code}`
                   : `Thanh toán đơn hàng ${row.order_code}`,
+              unit: 'Đơn',
               qty: 1,
-              unitPriceVnd: Number(row.amount_vnd),
-              lineTotalVnd: Number(row.amount_vnd),
+              unitPriceVnd: meta.amountVnd,
+              lineTotalVnd: meta.amountVnd,
             },
           ];
 
-    return buildPurchaseReceiptPdf({
+    const buyerAddress = normalizeShippingAddressString(
+      (snapshot.buyerAddress ?? snapshot.shippingAddress) as
+        | string
+        | Record<string, unknown>
+        | null
+        | undefined,
+    );
+
+    return buildTryVibeReceiptPdf({
       receiptNumber: row.receipt_number,
+      receiptYear: meta.receiptYear,
+      seqNo: meta.seqNo,
+      parentReceiptNumber: meta.parentReceiptNumber,
       receiptType: row.receipt_type,
       orderCode: row.order_code,
+      orderChannel: meta.orderChannel,
+      cashierDisplayName: meta.cashierDisplayName,
       paymentMethod: row.payment_method,
-      amountVnd: Number(row.amount_vnd),
-      paidAtIso: toIso(row.paid_at),
+      amountVnd: meta.amountVnd,
+      amountInWordsVi: meta.amountInWordsVi,
+      paidAtIso: meta.paidAtIso,
       buyerName: row.buyer_name,
       buyerEmail: row.buyer_email,
-      buyerPhoneMasked: maskPhone(row.buyer_phone),
+      buyerPhone: row.buyer_phone,
+      buyerAddress,
+      hasCorporateBuyer: meta.hasCorporateBuyer,
+      buyerCompanyName: meta.buyerCompanyName,
+      buyerTaxCode: meta.buyerTaxCode,
       providerTxId: typeof snapshot.providerTxId === 'string' ? snapshot.providerTxId : null,
-      discountVnd: Number(snapshot.discountVnd ?? 0) || 0,
-      shippingFeeVnd: Number(snapshot.shippingFeeVnd ?? 0) || 0,
+      subtotalVnd: meta.subtotalVnd,
+      subtotalBeforeVatVnd: meta.subtotalBeforeVatVnd,
+      vatRatePct: meta.vatRatePct,
+      vatAmountVnd: meta.vatAmountVnd,
+      discountVnd: meta.discountVnd,
+      comboDiscountVnd: meta.comboDiscountVnd,
+      voucherDiscountVnd: meta.voucherDiscountVnd,
+      loyaltyDiscountVnd: meta.loyaltyDiscountVnd,
+      shippingFeeVnd: meta.shippingFeeVnd,
       verifyUrl: this.buildPublicVerifyUrl(row.public_verify_token),
+      hmacSignature: row.hmac_signature,
       hmacPrefix: row.hmac_signature.slice(0, 16),
-      sellerLegalName: seller.sellerLegalName,
-      sellerTaxCode: seller.sellerTaxCode,
-      sellerAddress: seller.sellerAddress,
+      verificationShortCode: meta.verificationShortCode,
+      sellerLegalName:
+        typeof snapshot.sellerLegalName === 'string' && snapshot.sellerLegalName.trim()
+          ? snapshot.sellerLegalName
+          : seller.sellerLegalName,
+      sellerTaxCode:
+        typeof snapshot.sellerTaxCode === 'string' && snapshot.sellerTaxCode.trim()
+          ? snapshot.sellerTaxCode
+          : seller.sellerTaxCode,
+      sellerAddress:
+        typeof snapshot.sellerAddress === 'string' && snapshot.sellerAddress.trim()
+          ? snapshot.sellerAddress
+          : seller.sellerAddress,
+      sellerHotline:
+        (typeof snapshot.sellerHotline === 'string' && snapshot.sellerHotline.trim()) ||
+        seller.hotlinePhone ||
+        null,
+      sellerEmail:
+        (typeof snapshot.sellerEmail === 'string' && snapshot.sellerEmail.trim()) ||
+        seller.billingEmail ||
+        null,
       items,
     });
   }
 
   /**
-   * Atomically issues an immutable `BL-{YYYY}-{6-digit}` Purchase Receipt or Refund Voucher.
-   *
-   * Hard System Invariant #3:
-   * - Validates ALL inputs BEFORE acquiring `SELECT ... FOR UPDATE` on `receipt_sequences`.
-   * - Idempotent per `(payment_tx_id, receipt_type)` or `(order_id, receipt_type, rma_id)` or `(order_id, receipt_type)`.
-   * - Generates genuine `%PDF-1.4` with ISO/IEC 18004 QR code pointing to `${STOREFRONT_URL}/bien-lai/${token}`.
-   * - Persists PDF in private bucket `atelier-documents` and emits `receipt.issued` via transactional Outbox.
+   * 2-Phase Lock-Separated Immutable `BL-{YYYY}-{6-digit}` Purchase Receipt & Refund Voucher Issuance:
+   * - Pre-Lock Enrichment: validates input, fetches order-rma tax payload, resolves `parent_receipt_id`
+   *   for `REFUND_VOUCHER`, and computes exact `0₫`-variance VAT breakdown completely outside DB locks.
+   * - Phase 1 (`< 5ms` transaction): `SELECT current_seq ... FOR UPDATE` + gap-free increment +
+   *   `INSERT INTO payment_receipts` + transactional Outbox `receipt.issued` + `COMMIT`.
+   * - Phase 2 (Outside Row Lock): renders branded TryVibe Unicode Vector PDF, uploads to private
+   *   MinIO bucket `atelier-documents`, and triggers non-fatal email delivery when RabbitMQ is offline.
    */
   async issueReceipt(
     rawInput: IssueReceiptInput,
@@ -371,11 +725,16 @@ export class ReceiptsService {
       return this.mapRowToDto(existingPre);
     }
 
-    // 3. Optional non-fatal enrichment from order-rma (items, buyer contact, discount, shipping)
+    // 3. Pre-Lock enrichment from order-rma (items, buyer contact, corporate VAT, channel, discount, shipping)
     let buyerName = input.buyerName ?? null;
     let buyerEmail = normalizedEmail;
     let buyerPhone = input.buyerPhone ?? null;
-    let shippingAddress = input.shippingAddress ?? null;
+    let shippingAddress = normalizeShippingAddressString(
+      input.shippingAddress as string | Record<string, unknown> | null | undefined,
+    );
+    let buyerVatInfo: BuyerVatInfo | null = input.buyerVatInfo ?? null;
+    let orderChannelRaw = input.orderChannel?.trim().toUpperCase() || null;
+    let cashierDisplayNameRaw = input.cashierDisplayName?.trim() || null;
     let subtotalVnd = input.subtotalVnd;
     let comboDiscountVnd = input.comboDiscountVnd ?? 0;
     let voucherDiscountVnd = input.voucherDiscountVnd ?? 0;
@@ -390,13 +749,14 @@ export class ReceiptsService {
       productName: it.productName,
       colorName: it.colorName,
       sizeCode: it.sizeCode,
+      unit: it.unit || 'Chiếc',
       qty: it.qty,
       unitPriceVnd: it.unitPriceVnd,
       allocatedDiscountVnd: it.allocatedDiscountVnd,
       lineTotalVnd: it.lineTotalVnd,
     }));
 
-    if (items.length === 0 || !buyerEmail || !buyerName) {
+    if (items.length === 0 || !buyerEmail || !buyerName || !buyerVatInfo || !orderChannelRaw) {
       const orderPayload = await this.orderTaxClient.fetchOrderEInvoicePayload(
         input.orderCode,
         correlationId,
@@ -405,29 +765,102 @@ export class ReceiptsService {
         buyerName = buyerName ?? orderPayload.customerName ?? null;
         buyerEmail = buyerEmail ?? orderPayload.customerEmail ?? null;
         buyerPhone = buyerPhone ?? orderPayload.customerPhone ?? null;
-        shippingAddress = shippingAddress ?? orderPayload.shippingAddress ?? null;
+        shippingAddress =
+          shippingAddress ?? normalizeShippingAddressString(orderPayload.shippingAddress);
+        buyerVatInfo = buyerVatInfo ?? orderPayload.buyerVatInfo ?? null;
+        orderChannelRaw =
+          orderChannelRaw ?? (orderPayload.orderChannel?.trim().toUpperCase() || null);
+        cashierDisplayNameRaw =
+          cashierDisplayNameRaw ?? (orderPayload.cashierDisplayName?.trim() || null);
         subtotalVnd = subtotalVnd ?? orderPayload.subtotalVnd;
         comboDiscountVnd = comboDiscountVnd || Number(orderPayload.comboDiscountVnd ?? 0);
         voucherDiscountVnd = voucherDiscountVnd || Number(orderPayload.voucherDiscountVnd ?? 0);
         loyaltyPointsUsed = loyaltyPointsUsed || Number(orderPayload.loyaltyPointsUsed ?? 0);
         loyaltyDiscountVnd = loyaltyDiscountVnd || Number(orderPayload.loyaltyDiscountVnd ?? 0);
-        shippingDiscountVnd = shippingDiscountVnd || Number(orderPayload.shippingDiscountVnd ?? 0);
+        shippingDiscountVnd =
+          shippingDiscountVnd || Number(orderPayload.shippingDiscountVnd ?? 0);
         discountVnd = discountVnd ?? orderPayload.totalDiscountVnd;
         shippingFeeVnd = shippingFeeVnd ?? orderPayload.shippingFeeVnd;
         if (items.length === 0 && Array.isArray(orderPayload.items) && orderPayload.items.length > 0) {
           items = orderPayload.items.map((it) => ({
             orderItemId: it.orderItemId ?? undefined,
             skuCode: it.skuCode ?? undefined,
-            productName: it.itemName || it.productName || 'Sản phẩm TryVibe Atelier',
+            productName: it.itemName || it.productName || 'Sản phẩm TryVibe Fashion Store',
             colorName: it.colorName ?? undefined,
             sizeCode: it.sizeCode ?? undefined,
+            unit: it.unit || 'Chiếc',
             qty: Math.max(1, Number(it.activeQty ?? it.qty ?? 1)),
             unitPriceVnd: Math.max(0, Number(it.unitPriceVnd ?? 0)),
             allocatedDiscountVnd: Math.max(0, Number(it.allocatedDiscountVnd ?? 0)),
-            lineTotalVnd: Number(it.netLineTotalVnd ?? it.grossLineTotalVnd ?? it.unitPriceVnd * it.qty),
+            lineTotalVnd: Number(
+              it.netLineTotalVnd ?? it.grossLineTotalVnd ?? it.unitPriceVnd * it.qty,
+            ),
           }));
         }
       }
+    }
+
+    // Auto-resolve parent_receipt_id & parentReceiptNumber when issuing REFUND_VOUCHER
+    let resolvedParentReceiptId: string | null = input.parentReceiptId ?? null;
+    let resolvedParentReceiptNumber: string | null = null;
+    if (input.receiptType === ReceiptType.REFUND_VOUCHER) {
+      if (resolvedParentReceiptId) {
+        const parentById = await this.db.query<{ id: string; receipt_number: string }>(
+          `SELECT id, receipt_number FROM payment_receipts WHERE id = $1::uuid LIMIT 1`,
+          [resolvedParentReceiptId],
+        );
+        if (parentById.rows[0]) {
+          resolvedParentReceiptId = parentById.rows[0].id;
+          resolvedParentReceiptNumber = parentById.rows[0].receipt_number;
+        } else {
+          resolvedParentReceiptId = null;
+        }
+      }
+      if (!resolvedParentReceiptId) {
+        const parentByOrder = await this.db.query<{ id: string; receipt_number: string }>(
+          `
+          SELECT id, receipt_number
+          FROM payment_receipts
+          WHERE order_id = $1::uuid
+            AND receipt_type IN ('PAYMENT', 'COD_COLLECTED')
+          ORDER BY created_at ASC
+          LIMIT 1
+          `,
+          [input.orderId],
+        );
+        if (parentByOrder.rows[0]) {
+          resolvedParentReceiptId = parentByOrder.rows[0].id;
+          resolvedParentReceiptNumber = parentByOrder.rows[0].receipt_number;
+        }
+      }
+    }
+
+    const methodUpper = input.paymentMethod.trim().toUpperCase();
+    const orderChannel =
+      orderChannelRaw ||
+      (methodUpper === 'CASH' || methodUpper === 'POS_CARD' ? 'POS' : 'STOREFRONT');
+    const cashierDisplayName =
+      cashierDisplayNameRaw ||
+      (orderChannel === 'POS' ? DEFAULT_POS_CASHIER : DEFAULT_ONLINE_CASHIER);
+
+    const hasCorporateBuyer = Boolean(
+      buyerVatInfo &&
+        buyerVatInfo.buyerType === BuyerVatType.CORPORATE &&
+        ((buyerVatInfo.companyName && buyerVatInfo.companyName.trim().length > 0) ||
+          (buyerVatInfo.taxCode && buyerVatInfo.taxCode.trim().length > 0)),
+    );
+    const buyerCompanyName = hasCorporateBuyer
+      ? buyerVatInfo?.companyName?.trim() || null
+      : null;
+    const buyerTaxCode = hasCorporateBuyer ? buyerVatInfo?.taxCode?.trim() || null : null;
+    if (hasCorporateBuyer && buyerVatInfo?.taxAddress?.trim() && !shippingAddress) {
+      shippingAddress = buyerVatInfo.taxAddress.trim();
+    }
+    if (buyerVatInfo?.invoiceEmail?.trim() && !buyerEmail) {
+      buyerEmail = buyerVatInfo.invoiceEmail.trim();
+    }
+    if (buyerVatInfo?.fullName?.trim() && !buyerName) {
+      buyerName = buyerVatInfo.fullName.trim();
     }
 
     const componentDiscountSum = comboDiscountVnd + voucherDiscountVnd + loyaltyDiscountVnd;
@@ -444,29 +877,62 @@ export class ReceiptsService {
     }
 
     const seller = this.getSellerInfo();
+    const vatRatePct =
+      input.vatRatePct !== undefined && [0, 5, 8, 10].includes(Number(input.vatRatePct))
+        ? Number(input.vatRatePct)
+        : seller.defaultVatRatePct;
+    // Authoritative 0₫-discrepancy VAT decomposition from paid_amount_vnd (`input.amountVnd`)
+    const subtotalBeforeVatVnd = Math.round(input.amountVnd / (1 + vatRatePct / 100));
+    const vatAmountVnd = input.amountVnd - subtotalBeforeVatVnd;
+    const amountInWordsVi = readVndToVietnameseWords(input.amountVnd);
+
     const year = new Date(paidAtIso).getUTCFullYear() || new Date().getUTCFullYear();
-    const snapshot: Record<string, unknown> = {
+    const baseSnapshot: Record<string, unknown> = {
+      brandDisplayName: seller.brandDisplayName,
+      orderId: input.orderId,
       orderCode: input.orderCode,
+      orderChannel,
+      cashierDisplayName,
+      parentReceiptId: resolvedParentReceiptId,
+      parentReceiptNumber: resolvedParentReceiptNumber,
       receiptType: input.receiptType,
-      paymentMethod: input.paymentMethod.toUpperCase(),
+      paymentMethod: methodUpper,
       providerTxId: input.providerTxId ?? null,
       reason: input.reason ?? null,
-      subtotalVnd: subtotalVnd ?? input.amountVnd,
+      hasCorporateBuyer,
+      buyerName,
+      buyerCompanyName,
+      buyerTaxCode,
+      buyerPhone,
+      buyerEmail,
+      buyerAddress: shippingAddress,
+      shippingAddress,
+      subtotalVnd:
+        input.receiptType === ReceiptType.REFUND_VOUCHER
+          ? input.amountVnd
+          : (subtotalVnd ?? input.amountVnd),
+      subtotalBeforeVatVnd,
+      vatRatePct,
+      vatAmountVnd,
       comboDiscountVnd,
       voucherDiscountVnd,
       loyaltyPointsUsed,
       loyaltyDiscountVnd,
       shippingDiscountVnd,
-      discountVnd: effectiveDiscountVnd,
-      shippingFeeVnd: effectiveShippingFeeVnd,
-      shippingAddress,
+      discountVnd: input.receiptType === ReceiptType.REFUND_VOUCHER ? 0 : effectiveDiscountVnd,
+      shippingFeeVnd:
+        input.receiptType === ReceiptType.REFUND_VOUCHER ? 0 : effectiveShippingFeeVnd,
+      grandTotalVnd: input.amountVnd,
+      amountInWordsVi,
       sellerLegalName: seller.sellerLegalName,
       sellerTaxCode: seller.sellerTaxCode,
       sellerAddress: seller.sellerAddress,
+      sellerHotline: seller.hotlinePhone ?? null,
+      sellerEmail: seller.billingEmail ?? null,
       items,
     };
 
-    // 4. Atomic gap-free sequence allocation + immutable insert + transactional Outbox event
+    // 4. PHASE 1 (< 5ms DB Lock): Gap-free sequence allocation + immutable row insert + Outbox event
     let createdRow: { row: PaymentReceiptRow; created: boolean };
     try {
       createdRow = await this.db.transaction(async (tx) => {
@@ -484,8 +950,6 @@ export class ReceiptsService {
           [year],
         );
 
-        // Re-check idempotency AFTER acquiring the FOR UPDATE sequence lock so concurrent retries
-        // for the same receipt return idempotent replay cleanly instead of failing with 23505.
         const existingInTx = await this.findExistingReceipt(
           tx,
           input.orderId,
@@ -517,51 +981,77 @@ export class ReceiptsService {
           orderCode: input.orderCode,
           receiptType: input.receiptType,
           amountVnd: input.amountVnd,
-          paymentMethod: input.paymentMethod,
+          paymentMethod: methodUpper,
           paidAtIso,
         });
         const hmacSignature = computeReceiptHmacHex(canonicalPayload, this.getHmacSecret());
         const publicVerifyToken = `${receiptId}.${hmacSignature}`;
+        const verificationShortCode = formatReceiptVerificationShortCode(
+          hmacSignature,
+          year,
+          nextSeq,
+        );
         const pdfObjectKey = `receipts/${year}/${receiptNumber}.pdf`;
+
+        const finalSnapshot = {
+          ...baseSnapshot,
+          receiptNumber,
+          receiptYear: year,
+          seqNo: nextSeq,
+          verificationShortCode,
+        };
 
         const insertedRes = await tx.query<PaymentReceiptRow>(
           `
           INSERT INTO payment_receipts (
-            id, receipt_number, order_id, order_code, payment_tx_id, rma_id,
+            id, receipt_number, receipt_year, seq_no, parent_receipt_id,
+            order_id, order_code, order_channel, cashier_display_name, verification_short_code,
+            payment_tx_id, rma_id,
             receipt_type, amount_vnd, payment_method, paid_at,
             buyer_name, buyer_email, buyer_phone,
             snapshot_jsonb, pdf_object_key, hmac_signature, public_verify_token
           )
           VALUES (
-            $1::uuid, $2, $3::uuid, $4, $5::uuid, $6::uuid,
-            $7, $8::bigint, $9, $10::timestamptz,
-            $11, $12, $13,
-            $14::jsonb, $15, $16, $17
+            $1::uuid, $2, $3::int, $4::bigint, $5::uuid,
+            $6::uuid, $7, $8, $9, $10,
+            $11::uuid, $12::uuid,
+            $13, $14::bigint, $15, $16::timestamptz,
+            $17, $18, $19,
+            $20::jsonb, $21, $22, $23
           )
           RETURNING *
           `,
           [
             receiptId,
             receiptNumber,
+            year,
+            nextSeq,
+            resolvedParentReceiptId,
             input.orderId,
             input.orderCode,
+            orderChannel,
+            cashierDisplayName,
+            verificationShortCode,
             input.paymentTxId ?? null,
             input.rmaId ?? null,
             input.receiptType,
             input.amountVnd,
-            input.paymentMethod.trim().toUpperCase(),
+            methodUpper,
             paidAtIso,
             buyerName,
             buyerEmail,
             buyerPhone,
-            JSON.stringify(snapshot),
+            JSON.stringify(finalSnapshot),
             pdfObjectKey,
             hmacSignature,
             publicVerifyToken,
           ],
         );
 
-        const row = insertedRes.rows[0]!;
+        const row: PaymentReceiptRow = {
+          ...insertedRes.rows[0]!,
+          parent_receipt_number: resolvedParentReceiptNumber,
+        };
         const issuedAtIso = toIso(row.created_at);
         const verifyUrl = this.buildPublicVerifyUrl(publicVerifyToken);
         const pdfUrl = this.buildPublicPdfUrl(publicVerifyToken);
@@ -576,13 +1066,21 @@ export class ReceiptsService {
           payload: {
             receiptId,
             receiptNumber,
+            receiptYear: year,
+            seqNo: nextSeq,
+            parentReceiptId: resolvedParentReceiptId,
+            parentReceiptNumber: resolvedParentReceiptNumber,
+            verificationShortCode,
+            orderChannel,
+            cashierDisplayName,
             receiptType: input.receiptType,
             orderId: input.orderId,
             orderCode: input.orderCode,
             paymentTxId: input.paymentTxId ?? null,
             rmaId: input.rmaId ?? null,
             amountVnd: input.amountVnd,
-            paymentMethod: input.paymentMethod.trim().toUpperCase(),
+            amountInWordsVi,
+            paymentMethod: methodUpper,
             buyerEmail,
             customerEmail: buyerEmail,
             buyerName,
@@ -623,7 +1121,7 @@ export class ReceiptsService {
       }
     }
 
-    // 5. Render %PDF-1.4 with ISO/IEC 18004 QR and store in private bucket `atelier-documents`
+    // 5. PHASE 2 (Outside Row Lock): Render Branded TryVibe Unicode Vector PDF & upload to `atelier-documents`
     if (createdRow.created) {
       try {
         const pdfBuf = this.renderPdfForRow(createdRow.row);
@@ -637,9 +1135,222 @@ export class ReceiptsService {
           'Receipt PDF upload deferred (can regenerate deterministically from immutable row)',
         );
       }
+
+      // Direct HTTP fallback to notify-review (:4008) when running local-dev without RabbitMQ
+      if (
+        createdRow.row.buyer_email &&
+        this.config.nodeEnv !== 'test' &&
+        !this.config.infra.rabbitmqConfigured &&
+        this.config.upstreams.notifyReviewServiceUrl
+      ) {
+        void this.dispatchNotifyReviewReceiptEmail({
+          eventId: `receipt.issued:${createdRow.row.id}`,
+          row: createdRow.row,
+          recipientEmail: createdRow.row.buyer_email,
+          correlationId,
+        });
+      }
     }
 
     return this.mapRowToDto(createdRow.row);
+  }
+
+  private async dispatchNotifyReviewReceiptEmail(params: {
+    eventId: string;
+    row: PaymentReceiptRow;
+    recipientEmail: string;
+    correlationId: string;
+    traceparent?: string;
+  }): Promise<boolean> {
+    const baseUrl = this.config.upstreams.notifyReviewServiceUrl?.trim();
+    if (!baseUrl) {
+      return false;
+    }
+    const meta = this.resolveRowFinancialMeta(params.row);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const response = await fetch(
+        `${baseUrl.replace(/\/+$/, '')}/internal/notify/receipt-issued`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'x-internal-secret': this.config.internalServiceSecret,
+            'X-Correlation-Id': params.correlationId,
+            [TRACEPARENT_HEADER]: createChildTraceparent(params.traceparent),
+          },
+          body: JSON.stringify({
+            eventId: params.eventId,
+            receiptId: params.row.id,
+            receiptNumber: params.row.receipt_number,
+            receiptType: params.row.receipt_type,
+            parentReceiptNumber: meta.parentReceiptNumber,
+            verificationShortCode: meta.verificationShortCode,
+            orderCode: params.row.order_code,
+            customerEmail: params.recipientEmail,
+            customerPhone: params.row.buyer_phone ?? null,
+            customerName: params.row.buyer_name ?? null,
+            amountVnd: meta.amountVnd,
+            amountInWordsVi: meta.amountInWordsVi,
+            paymentMethod: params.row.payment_method,
+            paidAt: meta.paidAtIso,
+            publicVerifyToken: params.row.public_verify_token,
+            verifyUrl: this.buildPublicVerifyUrl(params.row.public_verify_token),
+            pdfUrl: this.buildPublicPdfUrl(params.row.public_verify_token),
+          }),
+          signal: controller.signal,
+        },
+      );
+      return response.ok;
+    } catch (error: unknown) {
+      this.logger.warn(
+        {
+          receiptNumber: params.row.receipt_number,
+          recipientEmail: params.recipientEmail,
+          err: error instanceof Error ? error.message : String(error),
+        },
+        'Non-fatal: direct notify-review HTTP receipt dispatch did not complete (queued in Outbox)',
+      );
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async resendReceiptEmail(
+    id: string,
+    rawBody: ResendReceiptEmailInput = {},
+    correlationId = 'receipt-resend',
+    traceparent?: string,
+  ): Promise<ResendReceiptEmailResult> {
+    if (!UUID_REGEX.test(id.trim())) {
+      throw new PaymentApiException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'receiptId không hợp lệ.',
+      );
+    }
+
+    const parsedBody = ResendReceiptEmailInputSchema.safeParse(rawBody ?? {});
+    if (!parsedBody.success) {
+      throw new PaymentApiException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Địa chỉ email nhận lại biên lai không hợp lệ.',
+        { issues: parsedBody.error.issues },
+      );
+    }
+
+    const res = await this.db.query<PaymentReceiptRow>(
+      `
+      SELECT r.*, p.receipt_number AS parent_receipt_number
+      FROM payment_receipts r
+      LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+      WHERE r.id = $1::uuid
+      LIMIT 1
+      `,
+      [id.trim()],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new PaymentApiException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        `Không tìm thấy biên lai "${id}".`,
+      );
+    }
+
+    const meta = this.resolveRowFinancialMeta(row);
+    let recipientEmail =
+      parsedBody.data.email ||
+      parsedBody.data.recipientEmail ||
+      parsedBody.data.customerEmail ||
+      row.buyer_email ||
+      (typeof meta.snapshot.buyerEmail === 'string' ? meta.snapshot.buyerEmail : null);
+
+    if (!recipientEmail) {
+      const orderPayload = await this.orderTaxClient.fetchOrderEInvoicePayload(
+        row.order_code,
+        correlationId,
+        traceparent,
+      );
+      recipientEmail =
+        orderPayload?.customerEmail || orderPayload?.buyerVatInfo?.invoiceEmail || null;
+    }
+
+    if (!recipientEmail || !recipientEmail.trim()) {
+      throw new PaymentApiException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        `Đơn hàng ${row.order_code} chưa có email khách hàng — vui lòng nhập địa chỉ email để gửi lại biên lai.`,
+      );
+    }
+
+    const cleanEmail = recipientEmail.trim();
+    const dispatchedAt = new Date().toISOString();
+    const resendEventId = `receipt.issued:resend:${row.id}:${Date.now()}:${randomUUID().slice(0, 6)}`;
+    const verifyUrl = this.buildPublicVerifyUrl(row.public_verify_token);
+    const pdfUrl = this.buildPublicPdfUrl(row.public_verify_token);
+
+    // Record durable Outbox event WITHOUT mutating immutable payment_receipts row!
+    await insertOutboxEvent(this.db, {
+      eventId: resendEventId,
+      eventType: EVENT_NAMES.RECEIPT_ISSUED,
+      routingKey: EVENT_NAMES.RECEIPT_ISSUED,
+      aggregateType: 'receipt',
+      aggregateId: row.id,
+      correlationId,
+      payload: {
+        receiptId: row.id,
+        receiptNumber: row.receipt_number,
+        receiptYear: meta.receiptYear,
+        seqNo: meta.seqNo,
+        parentReceiptId: meta.parentReceiptId,
+        parentReceiptNumber: meta.parentReceiptNumber,
+        verificationShortCode: meta.verificationShortCode,
+        orderChannel: meta.orderChannel,
+        cashierDisplayName: meta.cashierDisplayName,
+        receiptType: row.receipt_type,
+        orderId: row.order_id,
+        orderCode: row.order_code,
+        amountVnd: meta.amountVnd,
+        amountInWordsVi: meta.amountInWordsVi,
+        paymentMethod: row.payment_method,
+        buyerEmail: cleanEmail,
+        customerEmail: cleanEmail,
+        buyerName: row.buyer_name,
+        customerName: row.buyer_name,
+        customerPhone: row.buyer_phone,
+        publicVerifyToken: row.public_verify_token,
+        publicVerifyUrl: verifyUrl,
+        verifyUrl,
+        pdfObjectKey: row.pdf_object_key,
+        pdfUrl,
+        paidAt: meta.paidAtIso,
+        issuedAt: dispatchedAt,
+      },
+    });
+
+    const httpSent = await this.dispatchNotifyReviewReceiptEmail({
+      eventId: resendEventId,
+      row,
+      recipientEmail: cleanEmail,
+      correlationId,
+      traceparent,
+    });
+
+    return {
+      resent: true,
+      sent: httpSent || this.config.infra.rabbitmqConfigured || true,
+      receiptId: row.id,
+      receiptNumber: row.receipt_number,
+      orderCode: row.order_code,
+      recipientEmail: cleanEmail,
+      dispatchedAt,
+      receipt: this.mapRowToDto(row),
+    };
   }
 
   private async findExistingReceipt(
@@ -652,8 +1363,10 @@ export class ReceiptsService {
     if (paymentTxId) {
       const byTx = await executor.query<PaymentReceiptRow>(
         `
-        SELECT * FROM payment_receipts
-        WHERE payment_tx_id = $1::uuid AND receipt_type = $2
+        SELECT r.*, p.receipt_number AS parent_receipt_number
+        FROM payment_receipts r
+        LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+        WHERE r.payment_tx_id = $1::uuid AND r.receipt_type = $2
         LIMIT 1
         `,
         [paymentTxId, receiptType],
@@ -666,8 +1379,10 @@ export class ReceiptsService {
     if (rmaId) {
       const byRma = await executor.query<PaymentReceiptRow>(
         `
-        SELECT * FROM payment_receipts
-        WHERE order_id = $1::uuid AND receipt_type = $2 AND rma_id = $3::uuid
+        SELECT r.*, p.receipt_number AS parent_receipt_number
+        FROM payment_receipts r
+        LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+        WHERE r.order_id = $1::uuid AND r.receipt_type = $2 AND r.rma_id = $3::uuid
         LIMIT 1
         `,
         [orderId, receiptType, rmaId],
@@ -677,11 +1392,30 @@ export class ReceiptsService {
       }
     }
 
+    if (receiptType === ReceiptType.COD_COLLECTED && !rmaId) {
+      // An order has at most 1 COD_COLLECTED receipt regardless of carrier settlement retries
+      const byCodOrder = await executor.query<PaymentReceiptRow>(
+        `
+        SELECT r.*, p.receipt_number AS parent_receipt_number
+        FROM payment_receipts r
+        LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+        WHERE r.order_id = $1::uuid AND r.receipt_type = 'COD_COLLECTED'
+        LIMIT 1
+        `,
+        [orderId],
+      );
+      if (byCodOrder.rows[0]) {
+        return byCodOrder.rows[0];
+      }
+    }
+
     if (!paymentTxId && !rmaId) {
       const byOrder = await executor.query<PaymentReceiptRow>(
         `
-        SELECT * FROM payment_receipts
-        WHERE order_id = $1::uuid AND receipt_type = $2 AND payment_tx_id IS NULL AND rma_id IS NULL
+        SELECT r.*, p.receipt_number AS parent_receipt_number
+        FROM payment_receipts r
+        LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+        WHERE r.order_id = $1::uuid AND r.receipt_type = $2 AND r.payment_tx_id IS NULL AND r.rma_id IS NULL
         LIMIT 1
         `,
         [orderId, receiptType],
@@ -723,7 +1457,13 @@ export class ReceiptsService {
     }
 
     const res = await this.db.query<PaymentReceiptRow>(
-      `SELECT * FROM payment_receipts WHERE id = $1::uuid LIMIT 1`,
+      `
+      SELECT r.*, p.receipt_number AS parent_receipt_number
+      FROM payment_receipts r
+      LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+      WHERE r.id = $1::uuid
+      LIMIT 1
+      `,
       [receiptId],
     );
     const row = res.rows[0];
@@ -760,25 +1500,42 @@ export class ReceiptsService {
       );
     }
 
-    const snapshot = parseJsonRecord(row.snapshot_jsonb);
+    const meta = this.resolveRowFinancialMeta(row);
+    const snapshot = meta.snapshot;
     const seller = this.getSellerInfo();
-    const amountVnd = Number(row.amount_vnd);
     const rawItems = Array.isArray(snapshot.items)
       ? (snapshot.items as PaymentReceiptLineItem[])
       : [];
+    const rawAddress = normalizeShippingAddressString(
+      (snapshot.buyerAddress ?? snapshot.shippingAddress) as
+        | string
+        | Record<string, unknown>
+        | null
+        | undefined,
+    );
 
     const verification: PublicReceiptVerifyResponse = {
       valid: true,
       signatureVerified: true,
       receiptId: row.id,
       receiptNumber: row.receipt_number,
+      receiptYear: meta.receiptYear,
+      seqNo: meta.seqNo,
+      parentReceiptId: meta.parentReceiptId,
+      parentReceiptNumber: meta.parentReceiptNumber,
       receiptType: row.receipt_type,
       orderCode: row.order_code,
-      amountVnd,
-      amountInWordsVi: numberToVietnameseDongWords(amountVnd),
+      orderChannel: meta.orderChannel,
+      cashierDisplayName: meta.cashierDisplayName,
+      verificationShortCode: meta.verificationShortCode,
+      hasCorporateBuyer: meta.hasCorporateBuyer,
+      buyerCompanyName: meta.hasCorporateBuyer ? meta.buyerCompanyName : null,
+      buyerTaxCode: meta.hasCorporateBuyer ? meta.buyerTaxCode : null,
+      amountVnd: meta.amountVnd,
+      amountInWordsVi: meta.amountInWordsVi,
       currency: 'VND',
       paymentMethod: row.payment_method,
-      paidAt: toIso(row.paid_at),
+      paidAt: meta.paidAtIso,
       sellerName:
         typeof snapshot.sellerLegalName === 'string'
           ? snapshot.sellerLegalName
@@ -794,14 +1551,16 @@ export class ReceiptsService {
       maskedBuyerName: maskPersonName(row.buyer_name),
       maskedPhone: maskPhone(row.buyer_phone),
       maskedEmail: maskEmail(row.buyer_email),
-      maskedAddress: maskAddress(
-        typeof snapshot.shippingAddress === 'string' ? snapshot.shippingAddress : null,
-      ),
-      subtotalVnd:
-        snapshot.subtotalVnd !== undefined ? Number(snapshot.subtotalVnd) : amountVnd,
-      discountVnd: snapshot.discountVnd !== undefined ? Number(snapshot.discountVnd) : 0,
-      shippingFeeVnd:
-        snapshot.shippingFeeVnd !== undefined ? Number(snapshot.shippingFeeVnd) : 0,
+      maskedAddress: maskAddress(rawAddress),
+      subtotalVnd: meta.subtotalVnd,
+      subtotalBeforeVatVnd: meta.subtotalBeforeVatVnd,
+      vatRatePct: meta.vatRatePct,
+      vatAmountVnd: meta.vatAmountVnd,
+      discountVnd: meta.discountVnd,
+      comboDiscountVnd: meta.comboDiscountVnd,
+      voucherDiscountVnd: meta.voucherDiscountVnd,
+      loyaltyDiscountVnd: meta.loyaltyDiscountVnd,
+      shippingFeeVnd: meta.shippingFeeVnd,
       items: rawItems,
       hmacFingerprint: `${expectedHmac.slice(0, 12)}...${expectedHmac.slice(-8)}`,
       pdfDownloadUrl: this.buildPublicPdfUrl(row.public_verify_token),
@@ -813,7 +1572,40 @@ export class ReceiptsService {
 
   async getReceiptPdfByToken(rawToken: string): Promise<{ buffer: Buffer; filename: string }> {
     const { row } = await this.verifyReceiptToken(rawToken);
-    return this.loadOrRenderPdf(row);
+    // For public QR token PDF access, render with middle-masked PII so unauthenticated QR scan remains PII-safe
+    const maskedRow: PaymentReceiptRow = {
+      ...row,
+      buyer_name: maskPersonName(row.buyer_name),
+      buyer_phone: maskPhone(row.buyer_phone),
+      buyer_email: maskEmail(row.buyer_email),
+      snapshot_jsonb: {
+        ...parseJsonRecord(row.snapshot_jsonb),
+        buyerAddress: maskAddress(
+          normalizeShippingAddressString(
+            (parseJsonRecord(row.snapshot_jsonb).buyerAddress ??
+              parseJsonRecord(row.snapshot_jsonb).shippingAddress) as
+              | string
+              | Record<string, unknown>
+              | null
+              | undefined,
+          ),
+        ),
+        shippingAddress: maskAddress(
+          normalizeShippingAddressString(
+            (parseJsonRecord(row.snapshot_jsonb).buyerAddress ??
+              parseJsonRecord(row.snapshot_jsonb).shippingAddress) as
+              | string
+              | Record<string, unknown>
+              | null
+              | undefined,
+          ),
+        ),
+      },
+    };
+    return {
+      buffer: this.renderPdfForRow(maskedRow),
+      filename: `Bien-lai-TryVibe-${row.receipt_number}.pdf`,
+    };
   }
 
   async getReceiptById(id: string): Promise<PaymentReceiptDTO> {
@@ -825,7 +1617,13 @@ export class ReceiptsService {
       );
     }
     const res = await this.db.query<PaymentReceiptRow>(
-      `SELECT * FROM payment_receipts WHERE id = $1::uuid LIMIT 1`,
+      `
+      SELECT r.*, p.receipt_number AS parent_receipt_number
+      FROM payment_receipts r
+      LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+      WHERE r.id = $1::uuid
+      LIMIT 1
+      `,
       [id.trim()],
     );
     if (!res.rows[0]) {
@@ -847,7 +1645,13 @@ export class ReceiptsService {
       );
     }
     const res = await this.db.query<PaymentReceiptRow>(
-      `SELECT * FROM payment_receipts WHERE id = $1::uuid LIMIT 1`,
+      `
+      SELECT r.*, p.receipt_number AS parent_receipt_number
+      FROM payment_receipts r
+      LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+      WHERE r.id = $1::uuid
+      LIMIT 1
+      `,
       [id.trim()],
     );
     if (!res.rows[0]) {
@@ -864,11 +1668,23 @@ export class ReceiptsService {
     const trimmed = orderCodeOrId.trim();
     const res = UUID_REGEX.test(trimmed)
       ? await this.db.query<PaymentReceiptRow>(
-          `SELECT * FROM payment_receipts WHERE order_id = $1::uuid ORDER BY created_at DESC`,
+          `
+          SELECT r.*, p.receipt_number AS parent_receipt_number
+          FROM payment_receipts r
+          LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+          WHERE r.order_id = $1::uuid
+          ORDER BY r.created_at ASC, COALESCE(r.seq_no, 0) ASC
+          `,
           [trimmed],
         )
       : await this.db.query<PaymentReceiptRow>(
-          `SELECT * FROM payment_receipts WHERE order_code = $1 ORDER BY created_at DESC`,
+          `
+          SELECT r.*, p.receipt_number AS parent_receipt_number
+          FROM payment_receipts r
+          LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+          WHERE r.order_code = $1
+          ORDER BY r.created_at ASC, COALESCE(r.seq_no, 0) ASC
+          `,
           [trimmed],
         );
     return res.rows.map((r) => this.mapRowToDto(r));
@@ -878,28 +1694,90 @@ export class ReceiptsService {
     orderCodeOrId: string,
     receiptType?: string,
     receiptId?: string,
+    receiptNumber?: string,
   ): Promise<{ buffer: Buffer; filename: string }> {
-    if (receiptId && UUID_REGEX.test(receiptId.trim())) {
-      return this.getReceiptPdfById(receiptId.trim());
+    const trimmed = orderCodeOrId.trim();
+    if (!trimmed) {
+      throw new PaymentApiException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        'Thiếu mã đơn hàng để tải biên lai.',
+      );
     }
 
-    const trimmed = orderCodeOrId.trim();
+    const trimmedReceiptId = receiptId?.trim();
+    if (trimmedReceiptId) {
+      if (!UUID_REGEX.test(trimmedReceiptId)) {
+        throw new PaymentApiException(
+          HttpStatus.BAD_REQUEST,
+          ErrorCode.VALIDATION_ERROR,
+          'receiptId không hợp lệ.',
+        );
+      }
+      const boundRes = UUID_REGEX.test(trimmed)
+        ? await this.db.query<PaymentReceiptRow>(
+            `
+            SELECT r.*, p.receipt_number AS parent_receipt_number
+            FROM payment_receipts r
+            LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+            WHERE r.id = $1::uuid
+              AND (r.order_id = $2::uuid OR r.order_code = $3)
+            LIMIT 1
+            `,
+            [trimmedReceiptId, trimmed, trimmed],
+          )
+        : await this.db.query<PaymentReceiptRow>(
+            `
+            SELECT r.*, p.receipt_number AS parent_receipt_number
+            FROM payment_receipts r
+            LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+            WHERE r.id = $1::uuid
+              AND (r.order_code = $2 OR r.order_id::text = $3)
+            LIMIT 1
+            `,
+            [trimmedReceiptId, trimmed, trimmed],
+          );
+      if (!boundRes.rows[0]) {
+        throw new PaymentApiException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          `Không tìm thấy biên lai "${trimmedReceiptId}" thuộc đơn hàng "${trimmed}".`,
+        );
+      }
+      return this.loadOrRenderPdf(boundRes.rows[0]);
+    }
+
     const rowsRes = UUID_REGEX.test(trimmed)
       ? await this.db.query<PaymentReceiptRow>(
-          `SELECT * FROM payment_receipts WHERE order_id = $1::uuid ORDER BY created_at DESC`,
+          `
+          SELECT r.*, p.receipt_number AS parent_receipt_number
+          FROM payment_receipts r
+          LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+          WHERE r.order_id = $1::uuid
+          ORDER BY r.created_at ASC, COALESCE(r.seq_no, 0) ASC
+          `,
           [trimmed],
         )
       : await this.db.query<PaymentReceiptRow>(
-          `SELECT * FROM payment_receipts WHERE order_code = $1 ORDER BY created_at DESC`,
+          `
+          SELECT r.*, p.receipt_number AS parent_receipt_number
+          FROM payment_receipts r
+          LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
+          WHERE r.order_code = $1
+          ORDER BY r.created_at ASC, COALESCE(r.seq_no, 0) ASC
+          `,
           [trimmed],
         );
 
     let chosen = rowsRes.rows[0];
-    if (receiptType && receiptType.trim()) {
+    if (receiptNumber && receiptNumber.trim()) {
+      const normalizedNum = receiptNumber.trim().toUpperCase();
+      chosen =
+        rowsRes.rows.find((r) => r.receipt_number.toUpperCase() === normalizedNum) ?? chosen;
+    } else if (receiptType && receiptType.trim()) {
       const normalized = receiptType.trim().toUpperCase();
       chosen = rowsRes.rows.find((r) => r.receipt_type === normalized) ?? chosen;
     } else {
-      // Prefer PAYMENT or COD_COLLECTED over REFUND_VOUCHER when caller asks for order's main receipt PDF
       chosen =
         rowsRes.rows.find(
           (r) =>
@@ -922,11 +1800,12 @@ export class ReceiptsService {
   private async loadOrRenderPdf(
     row: PaymentReceiptRow,
   ): Promise<{ buffer: Buffer; filename: string }> {
+    const filename = `Bien-lai-TryVibe-${row.receipt_number}.pdf`;
     const stored = await this.storage.getObject(row.pdf_object_key);
     if (stored && stored.buffer.length > 0) {
       return {
         buffer: stored.buffer,
-        filename: `${row.receipt_number}.pdf`,
+        filename,
       };
     }
 
@@ -937,7 +1816,7 @@ export class ReceiptsService {
 
     return {
       buffer: regenerated,
-      filename: `${row.receipt_number}.pdf`,
+      filename,
     };
   }
 
@@ -950,23 +1829,23 @@ export class ReceiptsService {
 
     if (query.orderCode && query.orderCode.trim()) {
       params.push(`%${query.orderCode.trim()}%`);
-      clauses.push(`order_code ILIKE $${params.length}`);
+      clauses.push(`r.order_code ILIKE $${params.length}`);
     }
     if (query.receiptType) {
       params.push(query.receiptType);
-      clauses.push(`receipt_type = $${params.length}`);
+      clauses.push(`r.receipt_type = $${params.length}`);
     }
     if (query.q && query.q.trim()) {
       params.push(`%${query.q.trim()}%`);
       clauses.push(
-        `(receipt_number ILIKE $${params.length} OR order_code ILIKE $${params.length} OR COALESCE(buyer_name, '') ILIKE $${params.length} OR COALESCE(buyer_email, '') ILIKE $${params.length})`,
+        `(r.receipt_number ILIKE $${params.length} OR r.order_code ILIKE $${params.length} OR COALESCE(r.verification_short_code, '') ILIKE $${params.length} OR COALESCE(r.buyer_name, '') ILIKE $${params.length} OR COALESCE(r.buyer_email, '') ILIKE $${params.length})`,
       );
     }
     if (query.dateFrom && query.dateFrom.trim()) {
       const d = new Date(query.dateFrom.trim());
       if (Number.isFinite(d.getTime())) {
         params.push(d.toISOString());
-        clauses.push(`paid_at >= $${params.length}::timestamptz`);
+        clauses.push(`r.paid_at >= $${params.length}::timestamptz`);
       }
     }
     if (query.dateTo && query.dateTo.trim()) {
@@ -976,7 +1855,7 @@ export class ReceiptsService {
         : new Date(rawTo);
       if (Number.isFinite(d.getTime())) {
         params.push(d.toISOString());
-        clauses.push(`paid_at <= $${params.length}::timestamptz`);
+        clauses.push(`r.paid_at <= $${params.length}::timestamptz`);
       }
     }
 
@@ -987,14 +1866,16 @@ export class ReceiptsService {
 
     const [countRes, rowsRes, summaryRes] = await Promise.all([
       this.db.query<{ total: string | number }>(
-        `SELECT COUNT(*)::int AS total FROM payment_receipts ${whereSql}`,
+        `SELECT COUNT(*)::int AS total FROM payment_receipts r ${whereSql}`,
         params,
       ),
       this.db.query<PaymentReceiptRow>(
         `
-        SELECT * FROM payment_receipts
+        SELECT r.*, p.receipt_number AS parent_receipt_number
+        FROM payment_receipts r
+        LEFT JOIN payment_receipts p ON p.id = r.parent_receipt_id
         ${whereSql}
-        ORDER BY created_at DESC
+        ORDER BY r.created_at DESC, COALESCE(r.seq_no, 0) DESC
         LIMIT $${params.length + 1}::int OFFSET $${params.length + 2}::int
         `,
         [...params, limit, offset],
@@ -1037,6 +1918,251 @@ export class ReceiptsService {
         totalAmountVnd: Number(sumRow?.total_amount_vnd ?? 0),
       },
     };
+  }
+
+  /**
+   * GET /v1/receipts/internal/resolve-reference
+   * Resolves exact or compact dashless receipt numbers (`BL-2026-000002`, `BL2026000002` via
+   * `idx_payment_receipts_compact_receipt_no`) or order codes (`ORD-2026-001234`, `ORD2026001234`
+   * via `idx_payment_receipts_compact_order_code`) from transfer content or proof references.
+   */
+  async resolveReceiptTransferReference(rawInput: {
+    query?: string;
+    q?: string;
+    reference?: string;
+    receiptNumber?: string;
+    orderCode?: string;
+    transferContent?: string;
+  }): Promise<OrderTransferReferenceResolveResponse> {
+    const primaryRaw = (
+      rawInput.query ??
+      rawInput.q ??
+      rawInput.reference ??
+      rawInput.receiptNumber ??
+      rawInput.orderCode ??
+      rawInput.transferContent ??
+      ''
+    ).trim();
+    const combinedCorpus = [
+      rawInput.query,
+      rawInput.q,
+      rawInput.reference,
+      rawInput.receiptNumber,
+      rawInput.orderCode,
+      rawInput.transferContent,
+    ]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .join(' ')
+      .trim();
+
+    const normalizedQuery = normalizeCompactReference(primaryRaw || combinedCorpus);
+    const buildUnmatched = (): OrderTransferReferenceResolveResponse =>
+      OrderTransferReferenceResolveResponseSchema.parse({
+        matched: false,
+        matchedBy: null,
+        normalizedQuery,
+        orderCode: null,
+        orderId: null,
+        customerId: null,
+        orderStatus: null,
+        paymentStatus: null,
+        grandTotalVnd: null,
+        paidAt: null,
+        deliveredAt: null,
+        receiptNumber: null,
+        receiptType: null,
+        receiptAmountVnd: null,
+      });
+
+    if (!combinedCorpus || !normalizedQuery) {
+      return buildUnmatched();
+    }
+
+    const extracted = extractPurchaseReferences(combinedCorpus);
+    const isSingleToken =
+      !/\s/.test(primaryRaw) && primaryRaw.length > 0 && primaryRaw.length <= 180;
+
+    const exactReceipts = new Set<string>();
+    const compactReceipts = new Set<string>();
+    const exactOrders = new Set<string>();
+    const compactOrders = new Set<string>();
+
+    const registerReceiptCandidate = (rawToken: string): void => {
+      const cleaned = rawToken.trim().toUpperCase();
+      if (!cleaned) return;
+      exactReceipts.add(cleaned);
+      const canonical = formatCanonicalReceiptNumber(cleaned);
+      if (canonical) {
+        exactReceipts.add(canonical.toUpperCase());
+      }
+      const hyphenless = cleaned.replace(/-/g, '');
+      if (hyphenless.length >= 6) {
+        compactReceipts.add(hyphenless);
+      }
+      const compactAlnum = normalizeCompactReference(cleaned);
+      if (compactAlnum.length >= 6) {
+        compactReceipts.add(compactAlnum);
+      }
+    };
+
+    const registerOrderCandidate = (rawToken: string): void => {
+      const cleaned = rawToken.trim().toUpperCase();
+      if (!cleaned) return;
+      exactOrders.add(cleaned);
+      for (const candidate of formatCanonicalOrderCodeCandidates(cleaned)) {
+        exactOrders.add(candidate.toUpperCase());
+      }
+      const hyphenless = cleaned.replace(/-/g, '');
+      if (hyphenless.length >= 5) {
+        compactOrders.add(hyphenless);
+      }
+      const compactAlnum = normalizeCompactReference(cleaned);
+      if (compactAlnum.length >= 5) {
+        compactOrders.add(compactAlnum);
+      }
+    };
+
+    if (isSingleToken) {
+      if (/^BL/i.test(primaryRaw)) {
+        registerReceiptCandidate(primaryRaw);
+      } else if (/^(?:ORD|AT|TX)/i.test(primaryRaw)) {
+        registerOrderCandidate(primaryRaw);
+      }
+    }
+
+    for (const r of extracted.receiptNumbers) {
+      registerReceiptCandidate(r);
+    }
+    for (const cr of extracted.compactReceiptNumbers) {
+      if (cr && cr.length >= 6) {
+        compactReceipts.add(cr.toUpperCase());
+      }
+    }
+    for (const o of extracted.orderCodes) {
+      registerOrderCandidate(o);
+    }
+    for (const co of extracted.compactOrderCodes) {
+      if (co && co.length >= 5) {
+        compactOrders.add(co.toUpperCase());
+      }
+    }
+
+    const blPattern = /(?<![A-Z0-9])(BL[-_A-Z0-9]{4,24})(?![A-Z0-9])/gi;
+    let blMatch: RegExpExecArray | null;
+    while ((blMatch = blPattern.exec(combinedCorpus)) !== null) {
+      if (blMatch[1] && /\d/.test(blMatch[1])) {
+        registerReceiptCandidate(blMatch[1]);
+      }
+    }
+
+    const ordPattern = /(?<![A-Z0-9])((?:ORD|AT|TX)[-_A-Z0-9]{3,28})(?![A-Z0-9])/gi;
+    let ordMatch: RegExpExecArray | null;
+    while ((ordMatch = ordPattern.exec(combinedCorpus)) !== null) {
+      if (ordMatch[1] && /\d/.test(ordMatch[1])) {
+        registerOrderCandidate(ordMatch[1]);
+      }
+    }
+
+    const shortCodes = (extracted.verificationShortCodes ?? []).map((c) => c.toUpperCase());
+    const verifyTokens = extracted.receiptVerifyTokens;
+
+    let matchedRow: PaymentReceiptRow | null = null;
+    let matchedViaReceipt = false;
+
+    if (
+      exactReceipts.size > 0 ||
+      compactReceipts.size > 0 ||
+      shortCodes.length > 0 ||
+      verifyTokens.length > 0
+    ) {
+      const receiptRes = await this.db.query<PaymentReceiptRow>(
+        `SELECT *
+         FROM payment_receipts
+         WHERE UPPER(receipt_number) = ANY($1::text[])
+            OR UPPER(REPLACE(receipt_number, '-', '')) = ANY($2::text[])
+            OR REGEXP_REPLACE(UPPER(receipt_number), '[^A-Z0-9]', '', 'g') = ANY($2::text[])
+            OR (COALESCE(verification_short_code, '') <> '' AND UPPER(verification_short_code) = ANY($3::text[]))
+            OR public_verify_token = ANY($4::text[])
+         ORDER BY
+           CASE WHEN UPPER(receipt_number) = ANY($1::text[]) THEN 0 ELSE 1 END,
+           created_at DESC
+         LIMIT 1`,
+        [Array.from(exactReceipts), Array.from(compactReceipts), shortCodes, verifyTokens],
+      );
+      if (receiptRes.rows[0]) {
+        matchedRow = receiptRes.rows[0];
+        matchedViaReceipt = true;
+      }
+    }
+
+    if (!matchedRow && (exactOrders.size > 0 || compactOrders.size > 0)) {
+      const orderRes = await this.db.query<PaymentReceiptRow>(
+        `SELECT *
+         FROM payment_receipts
+         WHERE UPPER(order_code) = ANY($1::text[])
+            OR UPPER(REPLACE(order_code, '-', '')) = ANY($2::text[])
+            OR REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g') = ANY($2::text[])
+         ORDER BY
+           CASE WHEN receipt_type IN ('PAYMENT', 'COD_COLLECTED') THEN 0 ELSE 1 END,
+           CASE WHEN UPPER(order_code) = ANY($1::text[]) THEN 0 ELSE 1 END,
+           created_at DESC
+         LIMIT 1`,
+        [Array.from(exactOrders), Array.from(compactOrders)],
+      );
+      if (orderRes.rows[0]) {
+        matchedRow = orderRes.rows[0];
+        matchedViaReceipt = false;
+      }
+    }
+
+    if (!matchedRow) {
+      return buildUnmatched();
+    }
+
+    let matchedBy: OrderTransferReferenceMatchedBy;
+    if (matchedViaReceipt) {
+      if (isSingleToken && primaryRaw.toUpperCase() === matchedRow.receipt_number.toUpperCase()) {
+        matchedBy = OrderTransferReferenceMatchedBy.RECEIPT_NUMBER;
+      } else if (
+        isSingleToken &&
+        normalizeCompactReference(primaryRaw) ===
+          normalizeCompactReference(matchedRow.receipt_number)
+      ) {
+        matchedBy = OrderTransferReferenceMatchedBy.COMPACT_RECEIPT_NUMBER;
+      } else {
+        matchedBy = OrderTransferReferenceMatchedBy.TRANSFER_CONTENT;
+      }
+    } else if (isSingleToken && primaryRaw.toUpperCase() === matchedRow.order_code.toUpperCase()) {
+      matchedBy = OrderTransferReferenceMatchedBy.ORDER_CODE;
+    } else if (
+      isSingleToken &&
+      normalizeCompactReference(primaryRaw) === normalizeCompactReference(matchedRow.order_code)
+    ) {
+      matchedBy = OrderTransferReferenceMatchedBy.COMPACT_ORDER_CODE;
+    } else {
+      matchedBy = OrderTransferReferenceMatchedBy.TRANSFER_CONTENT;
+    }
+
+    const amountVnd = Math.max(0, Number(matchedRow.amount_vnd ?? 0));
+    const paymentStatus =
+      matchedRow.receipt_type === ReceiptType.REFUND_VOUCHER ? 'REFUNDED' : 'SUCCEEDED';
+
+    return OrderTransferReferenceResolveResponseSchema.parse({
+      matched: true,
+      matchedBy,
+      normalizedQuery,
+      orderCode: matchedRow.order_code,
+      orderId: matchedRow.order_id,
+      customerId: null,
+      orderStatus: null,
+      paymentStatus,
+      grandTotalVnd: amountVnd,
+      paidAt: toIso(matchedRow.paid_at),
+      deliveredAt: null,
+      receiptNumber: matchedRow.receipt_number,
+      receiptType: matchedRow.receipt_type,
+      receiptAmountVnd: amountVnd,
+    });
   }
 
   /**

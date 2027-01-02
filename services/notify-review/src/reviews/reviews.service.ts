@@ -16,6 +16,8 @@ import {
   NotificationChannel,
   ReviewModerationStatus,
   type FitFeedback as FitFeedbackType,
+  isValidUuid,
+  toIso,
   type ModerateReviewDto,
   type NotificationChannel as NotificationChannelType,
   type ProductFitStatsDto,
@@ -34,7 +36,6 @@ import {
   type NotifyReviewConfig,
 } from '../config/env';
 import { NotifyDbService } from '../db/notify-db.service';
-import type { NotifySeedSummary } from '../db/seed';
 import { ReviewEventPublisherService } from '../messaging/review-event-publisher.service';
 import {
   computeFallbackVietnameseSentiment,
@@ -44,7 +45,6 @@ import {
   type SentimentLabel,
 } from './sentiment.service';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_CUSTOMER_USER_ID = '33333333-3333-4333-8333-333333333301';
 
 interface ProductReviewRow {
@@ -305,10 +305,6 @@ export interface FitSummaryResponse {
   byProductId?: Record<string, ProductFitSummaryItem>;
 }
 
-function isValidUuid(value: string): boolean {
-  return UUID_REGEX.test(value.trim());
-}
-
 function toUuidOrDerive(raw: string | undefined, fallback: string): string {
   if (!raw || !raw.trim()) {
     return fallback;
@@ -425,13 +421,7 @@ function parseJsonObject(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function toIsoString(value: Date | string): string {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
-}
+const toIsoString = toIso;
 
 function normalizeSentimentLabel(
   raw: string | null | undefined,
@@ -746,7 +736,6 @@ function computeFitStatsFromRow(row: AggregateFitStatsRow): ProductFitStatsDto {
 @Injectable()
 export class ReviewsService implements OnModuleInit {
   private readonly logger = createLogger(`${SERVICE_NAME}:reviews`);
-  private lastSeedSummary: NotifySeedSummary | null = null;
 
   constructor(
     @Inject(NOTIFY_CONFIG_TOKEN) private readonly config: NotifyReviewConfig,
@@ -760,10 +749,6 @@ export class ReviewsService implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     await this.db.getClient();
     this.logger.info('ReviewsService initialized cleanly (zero auto-seed)');
-  }
-
-  public getLastSeedSummary(): NotifySeedSummary | null {
-    return this.lastSeedSummary;
   }
 
   public async computeFitStatsForProduct(productId: string): Promise<ProductFitStatsDto> {
@@ -1220,6 +1205,7 @@ export class ReviewsService implements OnModuleInit {
     params: {
       reviewId: string;
       userId: string;
+      orderId?: string | null;
       productId: string;
       photoCount: number;
     },
@@ -1234,6 +1220,8 @@ export class ReviewsService implements OnModuleInit {
       return false;
     }
 
+    const orderSegment = params.orderId?.trim() || 'no-order';
+    const idempotencyKey = `earn:review:${params.userId}:${orderSegment}:${params.productId}`;
     const endpoint = `${authBaseUrl}/v1/internal/loyalty/earn-or-burn`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
@@ -1253,7 +1241,7 @@ export class ReviewsService implements OnModuleInit {
           points: 50,
           referenceType: 'REVIEW',
           referenceId: params.reviewId,
-          idempotencyKey: `earn:review:${params.reviewId}`,
+          idempotencyKey,
           note: `Thưởng đánh giá độ vừa kèm ${params.photoCount} ảnh thực tế (SP ${params.productId})`,
         }),
         signal: controller.signal,
@@ -1374,8 +1362,39 @@ export class ReviewsService implements OnModuleInit {
           },
         });
       }
-      if (!resolvedOrderId && eligibility.orderId && isValidUuid(eligibility.orderId)) {
-        resolvedOrderId = eligibility.orderId;
+      // SEC-COM-01: Always bind to the server-resolved delivered orderId (never allow null or client-forged UUID bypass)
+      const trimmedEligibilityOrderId = eligibility.orderId?.trim();
+      if (trimmedEligibilityOrderId) {
+        const isOrderUuid = isValidUuid(trimmedEligibilityOrderId);
+        resolvedOrderId = isOrderUuid
+          ? trimmedEligibilityOrderId
+          : toUuidOrDerive(`order:${trimmedEligibilityOrderId}`, payload.productId);
+      } else if (!resolvedOrderId && eligibility.orderCode && eligibility.orderCode.trim().length > 0) {
+        resolvedOrderId = toUuidOrDerive(`order-code:${eligibility.orderCode.trim()}`, payload.productId);
+      }
+    }
+
+    // SEC-COM-01: Explicit application-level duplicate check on (user_id, order_id, product_id) before INSERT
+    if (resolvedOrderId) {
+      const existingReviewRes = await this.db.query<{ id: string }>(
+        `SELECT id
+         FROM product_reviews
+         WHERE user_id = $1::uuid
+           AND order_id = $2::uuid
+           AND product_id = $3::uuid
+         LIMIT 1`,
+        [userId, resolvedOrderId, payload.productId],
+      );
+      if (existingReviewRes.rows.length > 0) {
+        throw new ConflictException({
+          code: ErrorCode.CONFLICT,
+          message: 'Bạn đã gửi đánh giá cho sản phẩm này trong đơn hàng này rồi.',
+          details: {
+            userId,
+            orderId: resolvedOrderId,
+            productId: payload.productId,
+          },
+        });
       }
     }
 
@@ -1429,12 +1448,21 @@ export class ReviewsService implements OnModuleInit {
       );
       insertedRow = insertRes.rows[0];
     } catch (error: unknown) {
-      const pgErr = error as { code?: string; message?: string };
-      if (pgErr?.code === '23505' || pgErr?.message?.includes('order_item_id')) {
+      const pgErr = error as { code?: string; constraint?: string; message?: string };
+      if (
+        pgErr?.code === '23505' ||
+        pgErr?.constraint === 'idx_product_reviews_user_order_product' ||
+        pgErr?.message?.includes('idx_product_reviews_user_order_product') ||
+        pgErr?.message?.includes('order_item_id')
+      ) {
         throw new ConflictException({
           code: ErrorCode.CONFLICT,
-          message: 'A review has already been submitted for this orderItemId.',
-          details: { orderItemId: payload.orderItemId },
+          message: 'Bạn đã gửi đánh giá cho sản phẩm này trong đơn hàng này rồi.',
+          details: {
+            orderId: resolvedOrderId,
+            orderItemId: payload.orderItemId ?? null,
+            productId: payload.productId,
+          },
         });
       }
       throw error;
@@ -1457,6 +1485,7 @@ export class ReviewsService implements OnModuleInit {
         {
           reviewId: review.id,
           userId: review.userId,
+          orderId: resolvedOrderId,
           productId: review.productId,
           photoCount: photoUrls.length,
         },
@@ -1629,13 +1658,10 @@ export class ReviewsService implements OnModuleInit {
     };
   }
 
-  public async moderateReview(
-    reviewId: string,
-    input: ModerateReviewDto,
-    actorIdentifier: string | undefined,
-    correlationId: string,
-    traceparent?: string,
-  ): Promise<ModerateReviewResult> {
+  private async loadReviewRowOrThrow(reviewId: string): Promise<{
+    trimmedId: string;
+    row: ProductReviewRow;
+  }> {
     const trimmedId = reviewId.trim();
     if (!isValidUuid(trimmedId)) {
       throw new NotFoundException({
@@ -1643,7 +1669,6 @@ export class ReviewsService implements OnModuleInit {
         message: `Review "${reviewId}" not found.`,
       });
     }
-
     const existingRes = await this.db.query<ProductReviewRow>(
       `SELECT
          id, order_id, order_item_id, product_id, sku_id, user_id,
@@ -1655,14 +1680,40 @@ export class ReviewsService implements OnModuleInit {
        WHERE id = $1`,
       [trimmedId],
     );
-    const existingRow = existingRes.rows[0];
-    if (!existingRow) {
+    const row = existingRes.rows[0];
+    if (!row) {
       throw new NotFoundException({
         code: ErrorCode.NOT_FOUND,
         message: `Review "${reviewId}" not found.`,
       });
     }
+    return { trimmedId, row };
+  }
 
+  private async recomputeAndDispatchProductReviewStats(
+    productId: string,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<{
+    fitStats: ProductFitStatsDto;
+    sentimentSummary: ProductSentimentSummaryDto;
+  }> {
+    const [fitStats, sentimentSummary] = await Promise.all([
+      this.computeFitStatsForProduct(productId),
+      this.computeSentimentSummaryForProduct(productId),
+    ]);
+    this.eventPublisher.dispatchFitStatsUpdated(fitStats, correlationId, traceparent);
+    return { fitStats, sentimentSummary };
+  }
+
+  public async moderateReview(
+    reviewId: string,
+    input: ModerateReviewDto,
+    actorIdentifier: string | undefined,
+    correlationId: string,
+    traceparent?: string,
+  ): Promise<ModerateReviewResult> {
+    const { trimmedId, row: existingRow } = await this.loadReviewRowOrThrow(reviewId);
     const before = mapReviewRowToDto(existingRow);
 
     let nextHidden: boolean;
@@ -1714,12 +1765,11 @@ export class ReviewsService implements OnModuleInit {
     );
 
     const after = mapReviewRowToDto(updatedRes.rows[0]);
-    const [fitStats, sentimentSummary] = await Promise.all([
-      this.computeFitStatsForProduct(after.productId),
-      this.computeSentimentSummaryForProduct(after.productId),
-    ]);
-
-    this.eventPublisher.dispatchFitStatsUpdated(fitStats, correlationId, traceparent);
+    const { fitStats, sentimentSummary } = await this.recomputeAndDispatchProductReviewStats(
+      after.productId,
+      correlationId,
+      traceparent,
+    );
 
     if (
       before.moderationStatus !== ReviewModerationStatus.APPROVED &&
@@ -1731,6 +1781,7 @@ export class ReviewsService implements OnModuleInit {
         {
           reviewId: after.id,
           userId: after.userId,
+          orderId: after.orderId,
           productId: after.productId,
           photoCount: after.photoUrls.length,
         },
@@ -1756,42 +1807,15 @@ export class ReviewsService implements OnModuleInit {
     correlationId: string,
     traceparent?: string,
   ): Promise<DeleteReviewResult> {
-    const trimmedId = reviewId.trim();
-    if (!isValidUuid(trimmedId)) {
-      throw new NotFoundException({
-        code: ErrorCode.NOT_FOUND,
-        message: `Review "${reviewId}" not found.`,
-      });
-    }
-
-    const existingRes = await this.db.query<ProductReviewRow>(
-      `SELECT
-         id, order_id, order_item_id, product_id, sku_id, user_id,
-         reviewer_name, rating, fit_feedback, reviewer_height_cm,
-         reviewer_weight_kg, size_purchased, comment, photo_urls_jsonb,
-         sentiment_score, sentiment_label, moderation_status,
-         is_hidden, moderation_note, moderated_by, moderated_at, created_at
-       FROM product_reviews
-       WHERE id = $1`,
-      [trimmedId],
-    );
-    const existingRow = existingRes.rows[0];
-    if (!existingRow) {
-      throw new NotFoundException({
-        code: ErrorCode.NOT_FOUND,
-        message: `Review "${reviewId}" not found.`,
-      });
-    }
-
+    const { trimmedId, row: existingRow } = await this.loadReviewRowOrThrow(reviewId);
     const deletedReview = mapReviewRowToDto(existingRow);
     await this.db.query('DELETE FROM product_reviews WHERE id = $1', [trimmedId]);
 
-    const [fitStats, sentimentSummary] = await Promise.all([
-      this.computeFitStatsForProduct(deletedReview.productId),
-      this.computeSentimentSummaryForProduct(deletedReview.productId),
-    ]);
-
-    this.eventPublisher.dispatchFitStatsUpdated(fitStats, correlationId, traceparent);
+    const { fitStats, sentimentSummary } = await this.recomputeAndDispatchProductReviewStats(
+      deletedReview.productId,
+      correlationId,
+      traceparent,
+    );
 
     return {
       deleted: true,

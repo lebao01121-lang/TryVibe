@@ -112,7 +112,13 @@ describe('cart/pricing', () => {
       expect(totals.comboDiscountVnd).toBe(0);
       expect(totals.totalVnd).toBe(1_500_000);
       expect(totals.totalQty).toBe(3);
-      expect(totals.remainingForFreeShipVnd).toBe(FREE_SHIP_THRESHOLD_VND - 1_500_000);
+      expect(totals.remainingForFreeShipVnd).toBe(0);
+
+      const microCartTotals = computeCartTotals(
+        [makeCartItem({ id: 'micro-1', slot: OutfitSlot.ACCESSORY, unitPriceVnd: 29_000, qty: 1 })],
+        0,
+      );
+      expect(microCartTotals.remainingForFreeShipVnd).toBe(FREE_SHIP_THRESHOLD_VND - 29_000);
     });
 
     it('does not apply combo discount when a bundle has only 1 distinct slot or null slots', () => {
@@ -179,7 +185,7 @@ describe('cart/pricing', () => {
         totalVnd: 1_380_000,
         totalQty: 2,
         freeShipThresholdVnd: FREE_SHIP_THRESHOLD_VND,
-        remainingForFreeShipVnd: 670_000,
+        remainingForFreeShipVnd: 0,
       });
     });
 

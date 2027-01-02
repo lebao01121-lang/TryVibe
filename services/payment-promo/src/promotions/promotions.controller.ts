@@ -6,18 +6,25 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
 } from '@nestjs/common';
-import {
-  createApiResponse,
-  type ApiResponse,
-  type MarginGuardResult,
+import type {
+  ApiResponse,
+  MarginGuardResult,
+  VoucherCodePoolDTO,
 } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
-import { SERVICE_NAME } from '../config/env';
+import type { HeaderBag } from '@atelier/observability';
+import {
+  readActorHeader,
+  readRoleHeader,
+  runInternalApi,
+} from '../common/internal-auth.util';
+import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from '../config/env';
 import {
   PromotionsService,
   type AdminPromotionsListResult,
@@ -31,231 +38,238 @@ import {
   type RichPromotionDto,
 } from './promotions.service';
 
-function readActorHeader(headers: HeaderBag): string | null {
-  const raw =
-    headers['x-user-email'] ??
-    headers['X-User-Email'] ??
-    headers['x-user-id'] ??
-    headers['X-User-Id'];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
-}
-
-function readRoleHeader(headers: HeaderBag): string | null {
-  const raw =
-    headers['x-user-role'] ??
-    headers['X-User-Role'] ??
-    headers['x-actor-roles'] ??
-    headers['X-Actor-Roles'];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof val !== 'string' || !val.trim()) return null;
-  const roles = val
-    .split(',')
-    .map((r) => r.trim().toUpperCase())
-    .filter(Boolean);
-  if (roles.includes('SUPER_ADMIN')) return 'SUPER_ADMIN';
-  return roles[0] ?? null;
-}
-
 @Controller('v1/promotions')
 export class PromotionsController {
-  constructor(private readonly promotionsService: PromotionsService) {}
+  constructor(
+    private readonly promotionsService: PromotionsService,
+    @Optional()
+    @Inject(PAYMENT_CONFIG_TOKEN)
+    private readonly config?: PaymentPromoConfig,
+  ) {}
 
   @Get()
-  async listPromotions(
+  listPromotions(
     @Query('status') status: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichPromotionDto[]>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.listPromotions(status);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.promotionsService.listPromotions(status));
   }
 
   @Get('active')
-  async listActivePromotions(
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<RichPromotionDto[]>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.listActivePromotions();
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+  listActivePromotions(@Headers() headers: HeaderBag): Promise<ApiResponse<RichPromotionDto[]>> {
+    return runInternalApi(headers, this.config, () => this.promotionsService.listActivePromotions());
   }
 
   @Get('admin')
-  async listAdminPromotions(
+  listAdminPromotions(
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AdminPromotionsListResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.listAdminPromotions(query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.listAdminPromotions(query),
+    );
+  }
+
+  @Get('admin/:id')
+  getAdminPromotionById(
+    @Param('id') id: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<RichPromotionDto>> {
+    return runInternalApi(headers, this.config, () => this.promotionsService.getPromotionById(id));
   }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  async createPromotion(
+  createPromotion(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichPromotionDto>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.createPromotion(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.promotionsService.createPromotion(body));
   }
 
   @Post('evaluate')
   @HttpCode(HttpStatus.OK)
-  async evaluate(
+  evaluate(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichEvaluatePromotionResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.evaluatePromotion(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.evaluatePromotion(body),
+    );
   }
 
   @Post('evaluate-stack')
   @HttpCode(HttpStatus.OK)
-  async evaluateStack(
+  evaluateStack(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichEvaluatePromotionResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.evaluateStack(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.promotionsService.evaluateStack(body));
   }
 
   @Post('margin-guard-check')
   @HttpCode(HttpStatus.OK)
-  async checkMarginGuard(
+  checkMarginGuard(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<MarginGuardResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.checkMarginGuard(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.checkMarginGuard(body),
+    );
   }
 
   @Post('lock')
   @HttpCode(HttpStatus.OK)
-  async lock(
+  lock(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<LockPromotionResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.lockPromotion(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.promotionsService.lockPromotion(body));
   }
 
   @Post('release')
   @HttpCode(HttpStatus.OK)
-  async release(
+  release(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ReleasePromotionResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.releasePromotion(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.releasePromotion(body),
+    );
   }
 
   @Post('ai-clearance-draft')
-  async createAiClearanceDraft(
+  createAiClearanceDraft(
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichPromotionDto>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.createAiClearanceDraft(body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.createAiClearanceDraft(body),
+    );
   }
 
   @Get('resolve-affiliate/:code')
-  async resolveAffiliateByVoucher(
+  resolveAffiliateByVoucher(
     @Param('code') code: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ResolveAffiliateByVoucherResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.resolveAffiliateByVoucherCode(code);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.resolveAffiliateByVoucherCode(code),
+    );
+  }
+
+  @Get('internal/offer-wallet/:userId')
+  listInternalOfferWallet(
+    @Param('userId') userId: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<VoucherCodePoolDTO[]>> {
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.listUserOfferWallet(userId),
+    );
+  }
+
+  @Post('internal/offer-wallet/mint')
+  @HttpCode(HttpStatus.OK)
+  mintInternalOfferWallet(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ idempotentReplay: boolean; voucher: VoucherCodePoolDTO }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.mintOfferWalletVoucher(body),
+    );
+  }
+
+  @Post('internal/offer-wallet/revoke-order')
+  @HttpCode(HttpStatus.OK)
+  revokeInternalOrderCashback(
+    @Body() body: { orderId?: string },
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<{ revokedCount: number }>> {
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.revokeOrderCashbackVouchers(body?.orderId ?? ''),
+    );
   }
 
   @Get(':id')
-  async getPromotionById(
+  getPromotionById(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<RichPromotionDto>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.getPromotionById(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () => this.promotionsService.getPromotionById(id));
   }
 
   @Patch(':id')
-  async updatePromotion(
+  updatePromotion(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PromotionMutationResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.updatePromotion(id, body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.updatePromotion(id, body),
+    );
   }
 
   @Delete(':id')
-  async archivePromotion(
+  archivePromotion(
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PromotionMutationResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.archivePromotion(id);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.archivePromotion(id),
+    );
   }
 
   @Post(':id/generate-codes')
   @HttpCode(HttpStatus.CREATED)
-  async generateCodes(
+  generateCodes(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<GenerateVoucherCodesResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.generateVoucherCodes(id, body);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.generateVoucherCodes(id, body),
+    );
   }
 
   @Get(':id/codes')
-  async listCodes(
+  listCodes(
     @Param('id') id: string,
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ListVoucherCodesResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.promotionsService.listVoucherCodes(id, query);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.listVoucherCodes(id, query),
+    );
   }
 
   @Post(':id/approve-draft')
   @HttpCode(HttpStatus.OK)
-  async approveDraft(
+  approveDraft(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PromotionMutationResult>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const actor = readActorHeader(headers);
-    const data = await this.promotionsService.approveDraftPromotion(id, body, actor);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.approveDraftPromotion(id, body, readActorHeader(headers)),
+    );
   }
 
   @Post(':id/approve-hitl')
   @HttpCode(HttpStatus.OK)
-  async approveHitl(
+  approveHitl(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<
     ApiResponse<PromotionMutationResult & { approved: true; approvalAuditLogId: string }>
   > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const actor = readActorHeader(headers);
-    const role = readRoleHeader(headers);
-    const data = await this.promotionsService.approveHitlPromotion(id, body, actor, role);
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
+    return runInternalApi(headers, this.config, () =>
+      this.promotionsService.approveHitlPromotion(
+        id,
+        body,
+        readActorHeader(headers),
+        readRoleHeader(headers),
+      ),
+    );
   }
 }

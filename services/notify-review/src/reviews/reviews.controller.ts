@@ -18,6 +18,7 @@ import {
   createApiResponse,
   ErrorCode,
   ModerateReviewDtoSchema,
+  parseOptionalBoolean,
   type ApiResponse,
   type ProductFitStatsDto,
 } from '@atelier/contracts';
@@ -26,7 +27,11 @@ import {
   getOrCreateTraceparent,
   type HeaderBag,
 } from '@atelier/observability';
-import { hasValidInternalSecret, readHeader } from '../common/internal-secret';
+import {
+  assertInternalSecret,
+  hasValidInternalSecret,
+  readHeader,
+} from '../common/internal-secret';
 import { NOTIFY_CONFIG_TOKEN, type NotifyReviewConfig } from '../config/env';
 import {
   ReviewsService,
@@ -76,15 +81,8 @@ function safeDecodeHeader(value: string | undefined): string | undefined {
   }
 }
 
-function parseOptionalBooleanQuery(raw: string | undefined): boolean | undefined {
-  if (raw === undefined || raw === null || raw.trim() === '') {
-    return undefined;
-  }
-  const lowered = raw.trim().toLowerCase();
-  if (lowered === 'true' || lowered === '1') return true;
-  if (lowered === 'false' || lowered === '0') return false;
-  return undefined;
-}
+const parseOptionalBooleanQuery = (raw: string | undefined): boolean | undefined =>
+  parseOptionalBoolean(raw);
 
 @Controller()
 export class ReviewsController {
@@ -108,6 +106,7 @@ export class ReviewsController {
     @Query('pageSize') pageSizeRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<AdminReviewsListResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const rating = parseOptionalNumericQuery(ratingRaw, 'rating');
     const page = parseOptionalNumericQuery(pageRaw, 'page') ?? 1;
@@ -217,6 +216,7 @@ export class ReviewsController {
   async getOpsSummary(
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ReviewOpsSummaryResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const summary = await this.reviewsService.getOpsSummary();
 
@@ -232,6 +232,7 @@ export class ReviewsController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ReviewSentimentResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = AnalyzeSentimentRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -259,6 +260,7 @@ export class ReviewsController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<CreateReviewResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
 
@@ -298,6 +300,7 @@ export class ReviewsController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ModerateReviewResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const parsed = ModerateReviewDtoSchema.safeParse(rawBody ?? {});
@@ -328,6 +331,7 @@ export class ReviewsController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<DeleteReviewResult>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.reviewsService.deleteReview(
@@ -353,6 +357,7 @@ export class ReviewsController {
     @Query('search') search: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<PaginatedNotificationLogsResponse>> {
+    assertInternalSecret(headers, this.config.internalServiceSecret);
     const correlationId = getOrCreateCorrelationId(headers);
     const limit = parseOptionalNumericQuery(limitRaw ?? pageSizeRaw, 'limit') ?? 50;
     const page = parseOptionalNumericQuery(pageRaw, 'page') ?? 1;

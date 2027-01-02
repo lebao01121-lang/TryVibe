@@ -4,6 +4,8 @@ import { z } from 'zod';
 import {
   AdminAdjustEInvoiceSchema,
   AdminCancelEInvoiceSchema,
+  toIso,
+  toIsoNullable,
   AdminEInvoicesQuerySchema,
   AdminIssueEInvoiceSchema,
   AdminReplaceEInvoiceSchema,
@@ -245,20 +247,6 @@ const FINALIZED_EINVOICE_STATUSES: readonly EInvoiceStatus[] = [
   EInvoiceStatus.REPLACED,
   EInvoiceStatus.CANCELLED,
 ];
-
-function toIso(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
-  }
-  return new Date().toISOString();
-}
-
-function toIsoNullable(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  return toIso(value);
-}
 
 function parseJsonRecord(
   raw: Record<string, unknown> | string | null | undefined,
@@ -688,7 +676,7 @@ export class EInvoiceService {
     const rawBuyerInfo: BuyerVatInfo = input.buyerVatInfo ??
       orderPayload?.buyerVatInfo ?? {
         buyerType: BuyerVatType.PERSONAL,
-        fullName: orderPayload?.customerName || 'Khách lẻ TryVibe Atelier',
+        fullName: orderPayload?.customerName || 'Khách lẻ TryVibe Fashion Store',
         taxAddress: orderPayload?.shippingAddress || 'Việt Nam',
         invoiceEmail: orderPayload?.customerEmail || 'billing@tryvibe.local',
       };
@@ -713,7 +701,7 @@ export class EInvoiceService {
       buyer.fullName?.trim() ||
       buyer.companyName?.trim() ||
       orderPayload?.customerName?.trim() ||
-      'Khách lẻ TryVibe Atelier';
+      'Khách lẻ TryVibe Fashion Store';
     const buyerAddress =
       buyer.taxAddress?.trim() ||
       orderPayload?.shippingAddress?.trim() ||
@@ -756,7 +744,7 @@ export class EInvoiceService {
               orderItemId: it.orderItemId ?? null,
               skuId: it.skuId ?? null,
               skuCode: it.skuCode ?? null,
-              itemName: it.itemName || it.productName || 'Sản phẩm TryVibe Atelier',
+              itemName: it.itemName || it.productName || 'Sản phẩm TryVibe Fashion Store',
               unitName: it.unit || 'Chiếc',
               qty: Math.max(1, Number(it.activeQty ?? it.qty ?? 1)),
               unitPriceGrossVnd: Math.max(0, Number(it.unitPriceVnd ?? 0)),
@@ -780,7 +768,7 @@ export class EInvoiceService {
         orderItemId: null,
         skuId: null,
         skuCode: null,
-        itemName: `Đơn hàng thời trang TryVibe Atelier (${orderCode})`,
+        itemName: `Đơn hàng thời trang TryVibe Fashion Store (${orderCode})`,
         unitName: 'Đơn',
         qty: 1,
         unitPriceGrossVnd: fallbackGrand,

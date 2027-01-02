@@ -15,6 +15,7 @@ import {
   type StandardReadinessPayload,
 } from '@atelier/observability';
 import { PaymentRedisService } from './cache/payment-redis.service';
+import { assertInternalSecret } from './common/internal-auth.util';
 import { PAYMENT_CONFIG_TOKEN, type PaymentPromoConfig } from './config/env';
 import { PaymentDbService } from './db/payment-db.service';
 import { PaymentEventPublisherService } from './messaging/payment-event-publisher.service';
@@ -82,6 +83,7 @@ export class PaymentPromoController {
 
   @Get('api/v1/payments/meta')
   getMeta(@Headers() headers: HeaderBag): ApiResponse<Record<string, unknown>> {
+    assertInternalSecret(headers, this.config);
     const correlationId = getOrCreateCorrelationId(headers);
 
     return createApiResponse(

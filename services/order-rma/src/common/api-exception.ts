@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 import {
   ArgumentsHost,
   Catch,
@@ -11,11 +10,15 @@ import { ZodError, type ZodTypeAny, type z } from 'zod';
 import {
   createApiErrorResponse,
   ErrorCode,
+  readSingleHeader,
   type ErrorCode as ErrorCodeType,
 } from '@atelier/contracts';
 import {
+  assertValidInternalSecret,
   createLogger,
   getOrCreateCorrelationId,
+  mapHttpStatusToErrorCode,
+  verifyInternalSecretToken,
   type HeaderBag,
 } from '@atelier/observability';
 import { SERVICE_NAME } from '../config/env';
@@ -55,36 +58,18 @@ export function parseWithZod<S extends ZodTypeAny>(schema: S, input: unknown): z
 }
 
 export function extractHeader(headers: HeaderBag, name: string): string | undefined {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    const first = raw[0]?.trim();
-    return first && first.length > 0 ? first : undefined;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  return undefined;
+  return readSingleHeader(headers, name) ?? undefined;
 }
 
 export function timingSafeSecretEqual(provided: string, expected: string): boolean {
-  const bufA = Buffer.from(provided, 'utf8');
-  const bufB = Buffer.from(expected, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
+  return verifyInternalSecretToken(provided, expected);
 }
 
 export function assertInternalSecret(headers: HeaderBag, expectedSecret: string): void {
-  const provided = extractHeader(headers, 'x-internal-secret');
-  if (!provided || !timingSafeSecretEqual(provided, expectedSecret)) {
-    throw new ApiDomainException(
-      HttpStatus.FORBIDDEN,
-      ErrorCode.FORBIDDEN,
-      'Header x-internal-secret không hợp lệ hoặc bị thiếu.',
-    );
-  }
+  assertValidInternalSecret(headers, expectedSecret, {
+    message: 'Header x-internal-secret không hợp lệ hoặc bị thiếu.',
+    createError: (msg) => new ApiDomainException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, msg),
+  });
 }
 
 export function getCorrelationIdFromRequest(req: Request): string {
@@ -141,18 +126,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
       const status = exception.getStatus();
       const rawResponse = exception.getResponse();
       let message = exception.message;
-      let code: ErrorCodeType =
-        status === HttpStatus.UNAUTHORIZED
-          ? ErrorCode.UNAUTHORIZED
-          : status === HttpStatus.FORBIDDEN
-            ? ErrorCode.FORBIDDEN
-            : status === HttpStatus.NOT_FOUND
-              ? ErrorCode.NOT_FOUND
-              : status === HttpStatus.CONFLICT
-                ? ErrorCode.CONFLICT
-                : status === HttpStatus.BAD_REQUEST
-                  ? ErrorCode.VALIDATION_ERROR
-                  : ErrorCode.INTERNAL_ERROR;
+      let code: ErrorCodeType = mapHttpStatusToErrorCode(status);
       let details: Record<string, unknown> | undefined;
 
       if (typeof rawResponse === 'string') {

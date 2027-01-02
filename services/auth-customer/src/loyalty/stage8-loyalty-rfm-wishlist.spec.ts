@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ALL_ROLES,
   AuditActorType,
@@ -25,10 +25,14 @@ import {
   type AtelierDbExecutor,
 } from '@atelier/db-client';
 import { loadAuthCustomerConfig, type AuthCustomerConfig } from '../config/env';
-import { seedAuthDatabase } from '../db/seed';
+import { seedAuthDatabase } from '../../test/fixtures/seed';
 import type { DatabaseService } from '../infra/database.service';
+import { USER_PROFILE_CACHE_PREFIXES, type AuthRedisService } from '../infra/redis.service';
 import { AuditService } from '../services/audit.service';
-import { LoyaltyService } from './loyalty.service';
+import { CustomerService } from '../services/customer.service';
+import { InternalCustomerController } from '../controllers/internal-auth.controller';
+import { CrmGrowthController } from './crm-growth.controller';
+import { LoyaltyService, signVipBarcode } from './loyalty.service';
 import { RfmSegmentationService } from './rfm.service';
 import { WishlistService } from './wishlist.service';
 
@@ -48,6 +52,7 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
   let loyaltyService: LoyaltyService;
   let rfmService: RfmSegmentationService;
   let wishlistService: WishlistService;
+  let testConfig: AuthCustomerConfig;
 
   const userIds: Record<string, string> = {};
 
@@ -102,12 +107,12 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
     const dbService = wrapDb(pgClient);
     const auditService = new AuditService(dbService);
     const baseConfig = loadAuthCustomerConfig();
-    const testConfig: AuthCustomerConfig = {
+    testConfig = {
       ...baseConfig,
       nodeEnv: 'test',
     };
 
-    loyaltyService = new LoyaltyService(dbService, auditService);
+    loyaltyService = new LoyaltyService(dbService, auditService, testConfig);
     rfmService = new RfmSegmentationService(testConfig, dbService);
     wishlistService = new WishlistService(dbService);
 
@@ -176,29 +181,32 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
     ]);
   });
 
-  it('auto-provisions wallet & referral code, earns points by VIP tier with automatic tier upgrades, and enforces idempotency', async () => {
+  it('auto-provisions wallet & referral code, earns points by YaMe 6-tier Dual-Axis VIP (5–15% lifetime + rolling 12m tiers), and enforces idempotency', async () => {
     const aliceId = userIds.alice!;
     const initial = await loyaltyService.getCustomerLoyalty(aliceId);
     expect(LoyaltyWalletDtoSchema.safeParse(initial).success).toBe(true);
     expect(initial.referralCode).toMatch(/^TV-[A-Z0-9]{6}$/);
-    expect(initial.currentTier).toBe(LoyaltyTier.BRONZE);
+    expect(initial.currentTier).toBe(LoyaltyTier.MEMBER);
+    expect(initial.vipDiscountPct).toBe(5);
+    expect(initial.vipBarcode).toMatch(/^YMVIP-[A-F0-9]{8}-[A-Z0-9]+-[A-F0-9]{12}$/);
     expect(initial.availablePoints).toBe(0);
 
-    // Order 1: 6,000,000 VND at BRONZE (1%) -> earns 60 points, lifetimeSpend=6M -> upgrades to SILVER!
+    // Order 1: 2,000,000 VND at MEMBER (1%) -> earns 20 points, spend=2M -> SILVER (12m >= 1M) & 7% VIP!
     const earn1 = await loyaltyService.earnOrBurn({
       userId: aliceId,
       txType: LoyaltyTxType.EARN_ORDER,
       orderId: randomUUID(),
       orderCode: 'TX-S8-001',
-      netPaidVnd: 6_000_000,
+      netPaidVnd: 2_000_000,
     });
     expect(earn1.idempotentReplay).toBe(false);
-    expect(earn1.pointsDelta).toBe(60);
-    expect(earn1.previousTier).toBe(LoyaltyTier.BRONZE);
+    expect(earn1.pointsDelta).toBe(20);
+    expect(earn1.previousTier).toBe(LoyaltyTier.MEMBER);
     expect(earn1.currentTier).toBe(LoyaltyTier.SILVER);
     expect(earn1.tierUpgraded).toBe(true);
-    expect(earn1.wallet.availablePoints).toBe(60);
-    expect(earn1.wallet.lifetimeSpendVnd).toBe(6_000_000);
+    expect(earn1.wallet.availablePoints).toBe(20);
+    expect(earn1.wallet.lifetimeSpendVnd).toBe(2_000_000);
+    expect(earn1.wallet.vipDiscountPct).toBe(7);
 
     // Verify users.loyalty_tier & tryon_quotas synced automatically!
     const userAfterSilver = await pgClient.query<{ loyalty_tier: string; daily_limit: number }>(
@@ -216,36 +224,49 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
       userId: aliceId,
       txType: LoyaltyTxType.EARN_ORDER,
       orderCode: 'TX-S8-001',
-      netPaidVnd: 6_000_000,
+      netPaidVnd: 2_000_000,
     });
     expect(replay1.idempotentReplay).toBe(true);
-    expect(replay1.wallet.availablePoints).toBe(60);
+    expect(replay1.wallet.availablePoints).toBe(20);
 
-    // Order 2: 10,000,000 VND at SILVER (2%) -> earns 200 points, lifetimeSpend=16M -> upgrades to GOLD!
+    // Order 2: 5,000,000 VND at SILVER (2%) -> earns 100 points, spend=7M -> GOLD (>= 5M) & 12% VIP!
     const earn2 = await loyaltyService.earnOrBurn({
       userId: aliceId,
       txType: LoyaltyTxType.EARN_ORDER,
       orderId: randomUUID(),
       orderCode: 'TX-S8-002',
-      netPaidVnd: 10_000_000,
+      netPaidVnd: 5_000_000,
     });
-    expect(earn2.pointsDelta).toBe(200);
+    expect(earn2.pointsDelta).toBe(100);
     expect(earn2.currentTier).toBe(LoyaltyTier.GOLD);
-    expect(earn2.wallet.availablePoints).toBe(260);
+    expect(earn2.wallet.vipDiscountPct).toBe(12);
+    expect(earn2.wallet.availablePoints).toBe(120);
 
-    // Order 3: 25,000,000 VND at GOLD (3%) -> earns 750 points, lifetimeSpend=41M -> upgrades to DIAMOND!
+    // Order 3: 5,000,000 VND at GOLD (3%) -> earns 150 points, spend=12M -> PLATINUM (>= 10M) & 15% VIP cap!
+    const earn3a = await loyaltyService.earnOrBurn({
+      userId: aliceId,
+      txType: LoyaltyTxType.EARN_ORDER,
+      orderId: randomUUID(),
+      orderCode: 'TX-S8-002B',
+      netPaidVnd: 5_000_000,
+    });
+    expect(earn3a.pointsDelta).toBe(150);
+    expect(earn3a.currentTier).toBe(LoyaltyTier.PLATINUM);
+    expect(earn3a.wallet.vipDiscountPct).toBe(15);
+
+    // Order 4: 18,500,000 VND at PLATINUM (4%) -> earns 740 points, spend=30.5M -> DIAMOND (>= 20M) & 15% VIP!
     const earn3 = await loyaltyService.earnOrBurn({
       userId: aliceId,
       txType: LoyaltyTxType.EARN_ORDER,
       orderId: randomUUID(),
       orderCode: 'TX-S8-003',
-      netPaidVnd: 25_000_000,
+      netPaidVnd: 18_500_000,
     });
-    expect(earn3.pointsDelta).toBe(750);
+    expect(earn3.pointsDelta).toBe(740);
     expect(earn3.currentTier).toBe(LoyaltyTier.DIAMOND);
     expect(earn3.wallet.availablePoints).toBe(1010);
 
-    // Order 4: 2,000,000 VND at DIAMOND (5%) -> earns 100 points!
+    // Order 5: 2,000,000 VND at DIAMOND (5%) -> earns 100 points -> 1,110 total points!
     const earn4 = await loyaltyService.earnOrBurn({
       userId: aliceId,
       txType: LoyaltyTxType.EARN_ORDER,
@@ -492,9 +513,9 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
       productId: productA,
       preferredSkuId: skuA1,
       priceAtSaveVnd: 2_450_000,
-      productName: 'Đầm Lụa Tơ Tằm Kem Ngà',
-      productSlug: 'dam-lua-to-tam-kem-nga',
-      imageUrl: 'https://cdn.tryvibe.local/dam-kem.jpg',
+      productName: 'Áo Khoác Gió Trượt Nước The Weekend',
+      productSlug: 'ao-khoac-gio-truot-nuoc-the-weekend',
+      imageUrl: 'https://cdn.tryvibe.local/ao-khoac-nam.jpg',
       priceDropAlertEnabled: true,
     });
     expect(CustomerWishlistItemDtoSchema.safeParse(added).success).toBe(true);
@@ -687,5 +708,236 @@ describe('Stage 8 Auth-Customer: Loyalty Economy, RFM 6-Segment Matrix, Referral
       limit: 10,
     });
     expect(perkAudits.items.filter((a) => a.resourceId === kolUserId).length).toBeGreaterThanOrEqual(2);
+
+    // 4) [F-01] Security regression: x-internal-secret does NOT bypass SUPER_ADMIN + 2FA on points-adjust or kol-vip-perk,
+    // and Phase 3C enforces write RBAC + audit log on POST admin/crm/rfm-segments/recompute
+    const crmCtrl = new CrmGrowthController(
+      testConfig,
+      {} as never,
+      loyaltyService,
+      rfmService,
+      wishlistService,
+      auditService,
+    );
+    const internalCustCtrl = new InternalCustomerController(testConfig, loyaltyService);
+    const makeInternalReq = (headers: Record<string, string>) =>
+      ({
+        headers: { 'x-internal-secret': testConfig.security.internalServiceSecret, ...headers },
+        ip: '127.0.0.1',
+        socket: { remoteAddress: '127.0.0.1' },
+      }) as never;
+
+    // Read-only WAREHOUSE_MANAGER (or missing actor role) cannot invoke recomputeAdminRfmSegments to mutate VIP tiers
+    await expect(
+      crmCtrl.recomputeAdminRfmSegments(
+        {},
+        makeInternalReq({ 'x-actor-roles': 'WAREHOUSE_MANAGER', 'x-mfa-verified': 'true' }),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
+
+    await expect(
+      crmCtrl.recomputeAdminRfmSegments(
+        {},
+        makeInternalReq({ 'x-actor-roles': 'SUPER_ADMIN', 'x-mfa-verified': 'false' }),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: ErrorCode.MFA_REQUIRED });
+
+    // V-03: Role header alone without dynamic permission header must be rejected for non-SUPER_ADMIN
+    await expect(
+      crmCtrl.recomputeAdminRfmSegments(
+        { includeAllCustomers: false, metrics: [] },
+        makeInternalReq({
+          'x-actor-roles': 'CATALOG_AI_OPERATOR',
+          'x-mfa-verified': 'true',
+          'x-user-id': randomUUID(),
+          'x-user-email': 'revoked-op@tryvibe.local',
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
+
+    const rfmAdminRes = await crmCtrl.recomputeAdminRfmSegments(
+      { includeAllCustomers: false, metrics: [] },
+      makeInternalReq({
+        'x-actor-roles': 'CATALOG_AI_OPERATOR',
+        'x-actor-permissions': 'marketing.campaign.manage',
+        'x-mfa-verified': 'true',
+        'x-user-id': randomUUID(),
+        'x-user-email': 'marketing-op@tryvibe.local',
+      }),
+    );
+    expect(rfmAdminRes.data?.processedCount).toBe(0);
+    const rfmAudits = await auditService.listPaginated({
+      action: 'ADMIN_CRM_RFM_RECOMPUTED',
+      limit: 5,
+    });
+    expect(
+      rfmAudits.items.some((a) => a.actorEmail === 'marketing-op@tryvibe.local'),
+    ).toBe(true);
+
+    await expect(
+      crmCtrl.adminAdjustCustomerPoints(
+        kolUserId,
+        { pointsDelta: 500, reason: 'Staff bypass attempt' },
+        makeInternalReq({ 'x-actor-roles': 'ORDER_STAFF', 'x-mfa-verified': 'false' }),
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      crmCtrl.adminAdjustCustomerPoints(
+        kolUserId,
+        { pointsDelta: 500, reason: 'SuperAdmin missing 2FA' },
+        makeInternalReq({ 'x-actor-roles': 'SUPER_ADMIN', 'x-mfa-verified': 'false' }),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: ErrorCode.MFA_REQUIRED });
+
+    await expect(
+      internalCustCtrl.grantKolVipPerk(
+        kolUserId,
+        { affiliateCode: 'BYPASS' },
+        makeInternalReq({ 'x-actor-roles': 'CATALOG_AI_OPERATOR', 'x-mfa-verified': 'false' }),
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const okAdj = await crmCtrl.adminAdjustCustomerPoints(
+      kolUserId,
+      { pointsDelta: 50, reason: 'Verified SUPER_ADMIN + 2FA bonus' },
+      makeInternalReq({
+        'x-actor-roles': 'SUPER_ADMIN',
+        'x-mfa-verified': 'true',
+        'x-user-id': randomUUID(),
+        'x-user-email': 'admin@tryvibe.local',
+      }),
+    );
+    expect(okAdj.data?.pointsDelta).toBe(50);
+
+    // 5) POS VIP Lookup: exact phone & dynamic 5m YMVIP-* barcode + 15 req/min/staff rate limit
+    await pgClient.query('UPDATE users SET phone = $2 WHERE id = $1', [userIds.alice, '0908123456']);
+    const posByPhone = await loyaltyService.lookupVipForPos({
+      phone: '+84 908 123 456',
+      staffId: 'pos-staff-1',
+      staffEmail: 'pos1@tryvibe.local',
+      now: 1_700_000_000_000,
+    });
+    expect(posByPhone.userId).toBe(userIds.alice);
+    expect(posByPhone.vipDiscountPct).toBe(15);
+    expect(posByPhone.currentTier).toBe(LoyaltyTier.DIAMOND);
+    expect(posByPhone.maskedPhone).toBe('090****456');
+
+    const freshBarcode = signVipBarcode(
+      userIds.alice!,
+      testConfig.security.internalServiceSecret,
+      1_700_000_000_000,
+    );
+    const posByBarcode = await loyaltyService.lookupVipForPos({
+      vipBarcode: freshBarcode,
+      staffId: 'pos-staff-1',
+      now: 1_700_000_250_000, // +4m10s -> still valid
+    });
+    expect(posByBarcode.userId).toBe(userIds.alice);
+
+    // Expired barcode (+15 minutes -> outside current + prev 5m bucket) rejected 404
+    await expect(
+      loyaltyService.lookupVipForPos({
+        vipBarcode: freshBarcode,
+        staffId: 'pos-staff-1',
+        now: 1_700_000_950_000,
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+
+    // 15 req/min/staff rate limit enforced
+    for (let i = 0; i < 15; i += 1) {
+      await loyaltyService.lookupVipForPos({
+        phone: '0908123456',
+        staffId: 'pos-rate-staff',
+        now: 1_700_001_000_000 + i * 100,
+      });
+    }
+    await expect(
+      loyaltyService.lookupVipForPos({
+        phone: '0908123456',
+        staffId: 'pos-rate-staff',
+        now: 1_700_001_010_000,
+      }),
+    ).rejects.toMatchObject({ status: 429, code: ErrorCode.RATE_LIMITED });
+  });
+
+  it('Phase D GAP-14: Loyalty tier upgrades (EARN_ORDER, grantKolVipPerk, RFM recompute) flush cached user profile Redis keys post-commit and immediately update checkout-profile & /v1/auth/me without bumping permission_version', async () => {
+    const dbService = wrapDb(pgClient);
+    const auditService = new AuditService(dbService);
+    const customerService = new CustomerService(dbService, auditService);
+    const flushedUsers: string[] = [];
+    const redisStub = {
+      flushUserProfileCache: vi.fn(async (uid: string) => {
+        flushedUsers.push(uid);
+      }),
+    } as unknown as AuthRedisService;
+
+    expect(USER_PROFILE_CACHE_PREFIXES).toContain('user:profile:');
+    expect(USER_PROFILE_CACHE_PREFIXES).toContain('bff:checkout-profile:');
+    expect(USER_PROFILE_CACHE_PREFIXES).toContain('auth:me:');
+
+    const wiredLoyalty = new LoyaltyService(dbService, auditService, testConfig, redisStub);
+    const wiredRfm = new RfmSegmentationService(testConfig, dbService, redisStub);
+
+    const gap14UserId = await createCustomerUser({
+      key: 'gap14Vip',
+      email: 'gap14.vip@atelier.vn',
+      fullName: 'Khách VIP GAP-14',
+    });
+
+    // 1) EARN_ORDER crossing PLATINUM threshold (15M VND) flushes Redis profile cache & updates checkout-profile immediately
+    const earnRes = await wiredLoyalty.earnOrBurn({
+      userId: gap14UserId,
+      txType: LoyaltyTxType.EARN_ORDER,
+      orderId: randomUUID(),
+      orderCode: 'ORD-GAP14-01',
+      netPaidVnd: 16_000_000,
+    });
+    expect(earnRes.currentTier).toBe(LoyaltyTier.PLATINUM);
+    expect(flushedUsers).toContain(gap14UserId);
+    const profileAfterEarn = await customerService.getCheckoutProfile(gap14UserId);
+    expect(profileAfterEarn.loyaltyTier).toBe(LoyaltyTier.PLATINUM);
+
+    // 2) grantKolVipPerk upgrading GOLD -> DIAMOND flushes Redis profile cache & preserves permission_version
+    flushedUsers.length = 0;
+    const perkRes = await wiredLoyalty.grantKolVipPerk({
+      userId: gap14UserId,
+      affiliateCode: 'KOLGAP14',
+      grantDiamondTier: true,
+    });
+    expect(perkRes.currentLoyaltyTier).toBe(LoyaltyTier.DIAMOND);
+    expect(flushedUsers).toContain(gap14UserId);
+    const profileAfterPerk = await customerService.getCheckoutProfile(gap14UserId);
+    expect(profileAfterPerk.loyaltyTier).toBe(LoyaltyTier.DIAMOND);
+
+    const userRowAfterPerk = await pgClient.query<{ loyalty_tier: string; permission_version: number }>(
+      'SELECT loyalty_tier, permission_version FROM users WHERE id = $1',
+      [gap14UserId],
+    );
+    expect(userRowAfterPerk.rows[0]?.loyalty_tier).toBe(LoyaltyTier.DIAMOND);
+    expect(Number(userRowAfterPerk.rows[0]?.permission_version)).toBe(1);
+
+    // 3) RFM recompute upgrading a separate customer's rolling 12m tier flushes Redis profile cache post-commit
+    const rfmUserId = await createCustomerUser({
+      key: 'gap14Rfm',
+      email: 'gap14.rfm@atelier.vn',
+      fullName: 'Khách RFM GAP-14',
+    });
+    flushedUsers.length = 0;
+    await wiredRfm.recomputeRfmSegments({
+      includeAllCustomers: false,
+      metrics: [
+        {
+          userId: rfmUserId,
+          orderCount: 4,
+          totalSpendVnd: 6_500_000,
+          rolling12mSpendVnd: 6_500_000,
+          recencyDays: 5,
+        },
+      ],
+    });
+    expect(flushedUsers).toContain(rfmUserId);
+    const profileAfterRfm = await customerService.getCheckoutProfile(rfmUserId);
+    expect(profileAfterRfm.loyaltyTier).toBe(LoyaltyTier.GOLD);
   });
 });

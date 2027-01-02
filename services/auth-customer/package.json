@@ -5,12 +5,12 @@
   "description": "Auth, RBAC, 2FA and Customer Body Profile microservice",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
     "dev": "tsx watch src/main.ts",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run && tsx test/oauth-policy.test.ts",
     "test:oauth": "tsx test/oauth-policy.test.ts"
   },
   "dependencies": {

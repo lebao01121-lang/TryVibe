@@ -1,9 +1,7 @@
-import * as crypto from 'node:crypto';
 import {
   BadRequestException,
   Body,
   Controller,
-  ForbiddenException,
   Get,
   Headers,
   HttpCode,
@@ -16,11 +14,11 @@ import {
 } from '@nestjs/common';
 import {
   createApiResponse,
-  CreateBrandCopyrightInputSchema,
   CreateBrandInputSchema,
   CreateBrandProductLineInputSchema,
   ErrorCode,
-  UpdateBrandCopyrightInputSchema,
+  parseOptionalBoolean,
+  parseOptionalInt,
   UpdateBrandInputSchema,
   UpdateBrandProductLineInputSchema,
   type ApiResponse,
@@ -32,6 +30,7 @@ import {
   SERVICE_NAME,
   type CatalogLookbookConfig,
 } from '../config/env';
+import { assertCatalogInternalSecret } from '../editorial/editorial-articles.controller';
 import {
   BrandLinesService,
   slugifyVietnamese,
@@ -41,35 +40,6 @@ const AssignProductsBodySchema = z.object({
   productIds: z.array(z.string().min(1)),
   mode: z.enum(['SET', 'ADD', 'REMOVE']).default('SET'),
 });
-
-function extractHeader(headers: HeaderBag, name: string): string | undefined {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    return raw[0]?.trim() || undefined;
-  }
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-}
-
-function timingSafeSecretEquals(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-function parseOptionalBoolean(val: unknown): boolean | undefined {
-  if (val === undefined || val === null || val === '') return undefined;
-  const s = String(val).trim().toLowerCase();
-  if (s === 'true' || s === '1') return true;
-  if (s === 'false' || s === '0') return false;
-  return undefined;
-}
-
-function parseOptionalInt(val: unknown): number | undefined {
-  if (val === undefined || val === null || val === '') return undefined;
-  const n = Number.parseInt(String(val), 10);
-  return Number.isFinite(n) ? n : undefined;
-}
 
 function extractOptionalString(...values: unknown[]): string | undefined {
   for (const val of values) {
@@ -89,18 +59,8 @@ export class BrandLinesController {
     private readonly brandLines: BrandLinesService,
   ) {}
 
-  private verifyInternalSecretIfProvided(headers: HeaderBag): void {
-    const provided = extractHeader(headers, 'x-internal-secret');
-    if (!provided) {
-      return;
-    }
-    const expected = this.config.infra.internalServiceSecret;
-    if (!expected || !timingSafeSecretEquals(provided, expected)) {
-      throw new ForbiddenException({
-        code: ErrorCode.FORBIDDEN,
-        message: 'Sai header x-internal-secret.',
-      });
-    }
+  private requireInternalSecret(headers: HeaderBag): void {
+    assertCatalogInternalSecret(headers, this.config.infra.internalServiceSecret);
   }
 
   // ==========================================================================
@@ -112,6 +72,7 @@ export class BrandLinesController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<BrandLinesService['listAdminBrands']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.brandLines.listAdminBrands({
       q: extractOptionalString(query.q),
@@ -129,6 +90,7 @@ export class BrandLinesController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<BrandLinesService['createBrand']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const raw =
       body && typeof body === 'object' ? { ...(body as Record<string, unknown>) } : {};
@@ -158,6 +120,7 @@ export class BrandLinesController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<BrandLinesService['updateBrand']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateBrandInputSchema.safeParse(body);
     if (!parsed.success) {
@@ -172,66 +135,6 @@ export class BrandLinesController {
   }
 
   // ==========================================================================
-  // Admin Copyrights (BanQuyen) Endpoints
-  // ==========================================================================
-
-  @Get('v1/admin/copyrights')
-  async listAdminCopyrights(
-    @Query() query: Record<string, unknown>,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<BrandLinesService['listAdminCopyrights']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const data = await this.brandLines.listAdminCopyrights({
-      brandId: extractOptionalString(query.brandId),
-      status: extractOptionalString(query.status),
-      q: extractOptionalString(query.q),
-      page: parseOptionalInt(query.page) ?? 1,
-      pageSize: parseOptionalInt(query.pageSize ?? query.limit) ?? 50,
-    });
-    return createApiResponse(data, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Post('v1/admin/copyrights')
-  @HttpCode(HttpStatus.CREATED)
-  async createCopyright(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<Awaited<ReturnType<BrandLinesService['createCopyright']>>>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const parsed = CreateBrandCopyrightInputSchema.safeParse(body);
-    if (!parsed.success) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Dữ liệu tạo bản quyền không hợp lệ.',
-        details: { issues: parsed.error.issues },
-      });
-    }
-    const created = await this.brandLines.createCopyright(parsed.data);
-    return createApiResponse(created, { correlationId, service: SERVICE_NAME });
-  }
-
-  @Patch('v1/admin/copyrights/:id')
-  async updateCopyright(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<Awaited<ReturnType<BrandLinesService['updateCopyright']>>>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const parsed = UpdateBrandCopyrightInputSchema.safeParse(body);
-    if (!parsed.success) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Dữ liệu cập nhật bản quyền không hợp lệ.',
-        details: { issues: parsed.error.issues },
-      });
-    }
-    const updated = await this.brandLines.updateCopyright(id, parsed.data);
-    return createApiResponse(updated, { correlationId, service: SERVICE_NAME });
-  }
-
-  // ==========================================================================
   // Admin Product Lines Endpoints
   // ==========================================================================
 
@@ -242,6 +145,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['listAdminProductLines']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.brandLines.listAdminProductLines({
       brandId: extractOptionalString(query.brandId),
@@ -262,6 +166,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['getAdminProductLine']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.brandLines.getAdminProductLine(id);
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
@@ -275,6 +180,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['createProductLine']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const raw =
       body && typeof body === 'object' ? { ...(body as Record<string, unknown>) } : {};
@@ -306,6 +212,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['updateProductLine']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateBrandProductLineInputSchema.safeParse(body);
     if (!parsed.success) {
@@ -328,6 +235,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['assignProductsToLine']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = AssignProductsBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -352,7 +260,7 @@ export class BrandLinesController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<BrandLinesService['getProductLineReadinessBase']>>>
   > {
-    this.verifyInternalSecretIfProvided(headers);
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.brandLines.getProductLineReadinessBase(id);
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });

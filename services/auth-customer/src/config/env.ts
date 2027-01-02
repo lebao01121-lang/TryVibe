@@ -1,5 +1,15 @@
 import * as path from 'node:path';
-import { findRepoRoot, loadRootEnv as loadWorkspaceRootEnv } from '@atelier/db-client';
+import {
+  DEFAULT_LOCAL_CORS_ORIGINS,
+  findRepoRoot,
+  loadRootEnv as loadWorkspaceRootEnv,
+  parseCorsOrigins,
+  parseIsolatedDatabaseTarget as parseSharedDatabaseTarget,
+  parseServicePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
+
+export { isProductionRuntime };
 
 export const SERVICE_NAME = '@atelier/auth-customer';
 export const BOUNDED_CONTEXT = 'auth-customer';
@@ -10,20 +20,20 @@ export const EXPECTED_DATABASE_NAME = 'auth_db';
 export const DEFAULT_AUTH_DATABASE_URL =
   'postgresql://svc_auth:Atelier_Auth2026!@127.0.0.1:5432/auth_db?schema=public';
 export const DEFAULT_REDIS_URL = 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
-export const DEFAULT_SMTP_FROM = 'TryVibe Atelier <noreply@tryvibe.local>';
+export const DEFAULT_SMTP_FROM = 'TryVibe Fashion Store <lebao01121@gmail.com>';
 export const DEFAULT_MFA_ENCRYPTION_KEY = 'atelier_local_dev_mfa_encryption_key_2026';
 export const DEFAULT_INTERNAL_SERVICE_SECRET = 'Atelier_Internal_Svc_2026!';
 export const DEFAULT_TRUST_PROXY_CIDRS = ['127.0.0.1/32', '::1/128'] as const;
 
+export const DEFAULT_MOBILE_ORIGINS = [
+  'capacitor://localhost',
+  'ionic://localhost',
+  'http://localhost',
+] as const;
+
 export const DEFAULT_ALLOWED_ORIGINS = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:4000',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'http://127.0.0.1:4000',
-  'https://localhost',
-  'https://admin.localhost',
+  ...DEFAULT_LOCAL_CORS_ORIGINS,
+  ...DEFAULT_MOBILE_ORIGINS,
 ] as const;
 
 export interface AuthCustomerConfig {
@@ -31,6 +41,7 @@ export interface AuthCustomerConfig {
   boundedContext: string;
   port: number;
   nodeEnv: string;
+  appEnv?: string;
   repoRoot: string;
   database: {
     envVar: string;
@@ -55,6 +66,7 @@ export interface AuthCustomerConfig {
   };
   jwt: {
     keyDir: string;
+    privateKeyFile?: string;
     accessTtlSeconds: number;
     refreshTtlSeconds: number;
     issuer: string;
@@ -79,10 +91,8 @@ export interface AuthCustomerConfig {
       enabled: boolean;
     };
     adminExceptionEmails: string[];
-    partnerExceptionEmails: string[];
     storefrontRedirectBase: string;
     adminRedirectBase: string;
-    partnerRedirectBase: string;
   };
   infra: {
     redisConfigured: boolean;
@@ -90,6 +100,7 @@ export interface AuthCustomerConfig {
   };
   upstreams?: {
     orderRmaServiceUrl: string;
+    paymentPromoServiceUrl?: string;
   };
   crm?: {
     rfmRecomputeIntervalMs: number;
@@ -106,17 +117,6 @@ export function loadRootEnv(): void {
   loadWorkspaceRootEnv(__dirname);
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
-}
-
 function parseOptionalBoolean(raw: string | undefined, fallback: boolean): boolean {
   if (!raw || raw.trim() === '') {
     return fallback;
@@ -131,43 +131,15 @@ function parseOptionalBoolean(raw: string | undefined, fallback: boolean): boole
   return fallback;
 }
 
-function parseIsolatedDatabaseTarget(rawUrl: string | undefined): AuthCustomerConfig['database'] {
-  const effectiveUrl = rawUrl?.trim() || DEFAULT_AUTH_DATABASE_URL;
-  const configured = Boolean(rawUrl?.trim());
-  try {
-    const parsed = new URL(effectiveUrl);
-    const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: effectiveUrl,
-      configured,
-      targetDatabase: dbName,
-      host: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-    };
-  } catch {
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: DEFAULT_AUTH_DATABASE_URL,
-      configured: false,
-      targetDatabase: EXPECTED_DATABASE_NAME,
-      host: '127.0.0.1',
-      port: 5432,
-    };
-  }
-}
-
-function parseAllowedOrigins(raw: string | undefined): string[] {
-  const merged = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
-  if (raw) {
-    for (const part of raw.split(',')) {
-      const normalized = part.trim().replace(/\/+$/, '');
-      if (normalized) {
-        merged.add(normalized);
-      }
-    }
-  }
-  return [...merged];
+function parseAllowedOrigins(
+  raw: string | undefined,
+  nodeEnv: string = 'development',
+  appEnv?: string,
+): string[] {
+  const isProd = isProductionRuntime(nodeEnv, appEnv ?? '');
+  return parseCorsOrigins(raw, isProd ? [] : DEFAULT_ALLOWED_ORIGINS, {
+    mergeDefaults: !isProd,
+  }).filter((origin) => origin !== '*');
 }
 
 function parseEmailList(raw: string | undefined, fallback: readonly string[]): string[] {
@@ -197,12 +169,13 @@ function parseTrustProxyCidrs(raw: string | undefined): string[] {
 
 function assertProductionSecretsFailClosed(params: {
   nodeEnv: string;
+  appEnv?: string;
   rawMfaEncryptionKey: string | undefined;
   rawInternalServiceSecret: string | undefined;
   rawAuthDatabaseUrl: string | undefined;
   rawRedisUrl: string | undefined;
 }): void {
-  if (params.nodeEnv.trim().toLowerCase() !== 'production') {
+  if (!isProductionRuntime(params.nodeEnv, params.appEnv ?? '')) {
     return;
   }
 
@@ -260,9 +233,11 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
   const env = envOverride ?? process.env;
   const repoRoot = findRepoRoot(__dirname);
   const nodeEnv = env.NODE_ENV ?? 'development';
+  const appEnv = (env.APP_ENV ?? '').trim();
 
   assertProductionSecretsFailClosed({
     nodeEnv,
+    appEnv,
     rawMfaEncryptionKey: env.MFA_ENCRYPTION_KEY,
     rawInternalServiceSecret: env.INTERNAL_SERVICE_SECRET,
     rawAuthDatabaseUrl: env.AUTH_DATABASE_URL,
@@ -273,7 +248,7 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
   const redisPassword = env.REDIS_PASSWORD?.trim() || undefined;
 
   const smtpHost = env.SMTP_HOST?.trim() || '127.0.0.1';
-  const smtpPort = parsePort(env.SMTP_PORT, 1025);
+  const smtpPort = parseServicePort(env.SMTP_PORT, 1025, SERVICE_NAME);
   const smtpSecure = parseOptionalBoolean(env.SMTP_SECURE, smtpPort === 465);
   const smtpUser = env.SMTP_USER?.trim() || undefined;
   const smtpPass = env.SMTP_PASS?.trim() || undefined;
@@ -292,7 +267,6 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
     'http://localhost:4000/api/v1/auth/oauth/github/callback';
 
   const adminExceptionEmails = parseEmailList(env.OAUTH_ADMIN_EXCEPTION_EMAILS, []);
-  const partnerExceptionEmails: string[] = [];
   const storefrontRedirectBase = (
     env.OAUTH_STOREFRONT_REDIRECT_BASE?.trim() ||
     env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
@@ -303,15 +277,20 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
     env.NEXT_PUBLIC_ADMIN_PORTAL_URL?.trim() ||
     'http://localhost:3001'
   ).replace(/\/+$/, '');
-  const partnerRedirectBase = storefrontRedirectBase;
 
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(env.AUTH_CUSTOMER_PORT ?? env.PORT, DEFAULT_PORT),
+    port: parseServicePort(env.AUTH_CUSTOMER_PORT ?? env.PORT, DEFAULT_PORT, SERVICE_NAME),
     nodeEnv,
+    appEnv,
     repoRoot,
-    database: parseIsolatedDatabaseTarget(env.AUTH_DATABASE_URL),
+    database: parseSharedDatabaseTarget(
+      env.AUTH_DATABASE_URL,
+      DEFAULT_AUTH_DATABASE_URL,
+      EXPECTED_DATABASE_NAME,
+      DATABASE_ENV_VAR,
+    ),
     redis: {
       url: redisUrl,
       ...(redisPassword ? { password: redisPassword } : {}),
@@ -327,6 +306,9 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
     },
     jwt: {
       keyDir: path.join(repoRoot, '.secrets', 'jwt'),
+      ...(env.JWT_PRIVATE_KEY_FILE?.trim()
+        ? { privateKeyFile: env.JWT_PRIVATE_KEY_FILE.trim() }
+        : {}),
       accessTtlSeconds: 15 * 60,
       refreshTtlSeconds: 7 * 24 * 60 * 60,
       issuer: 'atelier-auth-customer',
@@ -338,7 +320,7 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
         DEFAULT_MFA_ENCRYPTION_KEY,
       internalServiceSecret:
         env.INTERNAL_SERVICE_SECRET?.trim() || DEFAULT_INTERNAL_SERVICE_SECRET,
-      allowedOrigins: parseAllowedOrigins(env.CORS_ALLOWED_ORIGINS),
+      allowedOrigins: parseAllowedOrigins(env.CORS_ALLOWED_ORIGINS, nodeEnv, appEnv),
       trustedProxyCidrs: parseTrustProxyCidrs(env.TRUST_PROXY_CIDRS),
     },
     oauth: {
@@ -355,10 +337,8 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
         enabled: Boolean(githubClientId && githubClientSecret),
       },
       adminExceptionEmails,
-      partnerExceptionEmails,
       storefrontRedirectBase,
       adminRedirectBase,
-      partnerRedirectBase,
     },
     infra: {
       redisConfigured: Boolean(env.REDIS_URL?.trim()),
@@ -367,6 +347,9 @@ export function loadAuthCustomerConfig(envOverride?: NodeJS.ProcessEnv): AuthCus
     upstreams: {
       orderRmaServiceUrl: (
         env.ORDER_RMA_SERVICE_URL?.trim() || 'http://127.0.0.1:4006'
+      ).replace(/\/+$/, ''),
+      paymentPromoServiceUrl: (
+        env.PAYMENT_PROMO_SERVICE_URL?.trim() || 'http://127.0.0.1:4007'
       ).replace(/\/+$/, ''),
     },
     crm: {

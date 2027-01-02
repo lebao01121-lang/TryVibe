@@ -9,14 +9,11 @@ import {
   BiStrBandKey,
   BiSupplierProfitabilityResponseDtoSchema,
   NhapAiV2SupplierOptionSchema,
-  PartnerForecastCalendarResponseSchema,
   WarehouseType,
 } from '@atelier/contracts';
 import { createIsolatedPgClient, type AtelierDbClient } from '@atelier/db-client';
-import type { Request } from 'express';
 import type { InventoryConfig } from '../config/env';
 import type { InventoryDatabaseService } from '../infra/database.service';
-import { BiInventoryHealthController } from './bi-inventory-health.controller';
 import { BiInventoryHealthService } from './bi-inventory-health.service';
 
 const WH_CENTRAL_ID = '95000000-0000-4000-8000-000000000001';
@@ -43,11 +40,10 @@ const AP_A_ID = '95999999-9999-4999-8999-999999999901';
 
 const AS_OF_ISO = '2026-12-01T00:00:00.000Z';
 
-describe('Stage 9B DoD #1 — Inventory 6 Fashion KPIs, 4×3 Heatmap, Supplier Profitability, NHAP_AI v2 ERP Feed & Partner Forecast Isolation (Real PGlite)', () => {
+describe('Stage 9B DoD #1 — Inventory 6 Fashion KPIs, 4×3 Heatmap, Supplier Profitability & NHAP_AI v2 ERP Feed (Real PGlite)', () => {
   let db: AtelierDbClient;
   let tempDir: string;
   let biService: BiInventoryHealthService;
-  let biController: BiInventoryHealthController;
 
   beforeAll(async () => {
     const tempBase =
@@ -78,7 +74,7 @@ describe('Stage 9B DoD #1 — Inventory 6 Fashion KPIs, 4×3 Heatmap, Supplier P
     await db.query(
       `INSERT INTO suppliers (id, code, name, contact_email, lead_time_days, payment_terms_days, defect_rate_pct, status, is_active, kyc_status, payment_term_code, otif_target_pct, sla_tier)
        VALUES
-         ($1, 'SUP-A-SILK', 'Xưởng Lụa Bảo Lộc A', 'sup-a@atelier.local', 9, 30, 1.5, 'ACTIVE', TRUE, 'VERIFIED', 'NET_30', 96, 'A'),
+         ($1, 'SUP-A-SILK', 'Xưởng Dệt Kim Kỹ Thuật Nam A', 'sup-a@atelier.local', 9, 30, 1.5, 'ACTIVE', TRUE, 'VERIFIED', 'NET_30', 96, 'A'),
          ($2, 'SUP-B-LINEN', 'Xưởng Linen Hà Nội B', 'sup-b@atelier.local', 7, 30, 2.0, 'ACTIVE', TRUE, 'VERIFIED', 'NET_30', 94, 'B')`,
       [SUP_A_ID, SUP_B_ID],
     );
@@ -253,7 +249,6 @@ describe('Stage 9B DoD #1 — Inventory 6 Fashion KPIs, 4×3 Heatmap, Supplier P
     };
 
     biService = new BiInventoryHealthService(dbService, config);
-    biController = new BiInventoryHealthController(config, biService);
   }, 90_000);
 
   afterAll(async () => {
@@ -428,47 +423,5 @@ describe('Stage 9B DoD #1 — Inventory 6 Fashion KPIs, 4×3 Heatmap, Supplier P
     expect(fastFeed.suppliers[0]!.priceTiers).toHaveLength(3);
     expect(fastFeed.suppliers[0]!.priceTiers![0]!.unitCostVnd).toBe(500_000);
     expect(fastFeed.suppliers[0]!.priceTiers![2]!.unitCostVnd).toBe(440_000);
-  }, 90_000);
-
-  it('enforces strict tenant isolation and zero cost/retail/margin leakage on Partner Forecast Calendar', async () => {
-    const calendarA = await biService.getPartnerForecastCalendar(SUP_A_ID);
-    // Strict allowlist schema check (throws if ANY unapproved key exists!)
-    expect(PartnerForecastCalendarResponseSchema.safeParse(calendarA).success).toBe(true);
-    expect(calendarA.supplierId).toBe(SUP_A_ID);
-    expect(calendarA.horizonDays).toEqual([30, 60, 90]);
-    expect(calendarA.items.map((i) => i.skuId).sort()).toEqual([SKU_DEAD_ID, SKU_FAST_ID].sort());
-    // Strictly ZERO SKUs belonging to Supplier B
-    expect(calendarA.items.some((i) => i.skuId === SKU_SUP_B_ID)).toBe(false);
-    expect(calendarA.totalProjected30dUnits).toBeGreaterThan(0);
-    expect(calendarA.totalProjected60dUnits).toBeGreaterThanOrEqual(calendarA.totalProjected30dUnits);
-    expect(calendarA.totalProjected90dUnits).toBeGreaterThanOrEqual(calendarA.totalProjected60dUnits);
-
-    // Zero cost/retail/margin strings anywhere in serialized payload
-    const serialized = JSON.stringify(calendarA);
-    for (const forbiddenKey of [
-      'retailPrice',
-      'salePrice',
-      'weightedAvgCost',
-      'unitCost',
-      'gmroi',
-      'marginPct',
-      'grossProfit',
-      'cogs',
-      'apBalanceDue',
-    ]) {
-      expect(serialized).not.toContain(forbiddenKey);
-    }
-
-    // Controller rejects cross-tenant x-supplier-id header mismatch with 403 Forbidden
-    const forgedReq = {
-      headers: {
-        'x-internal-secret': 'test-internal-secret',
-        'x-supplier-id': SUP_B_ID,
-      },
-    } as unknown as Request;
-
-    await expect(
-      biController.getPartnerForecastCalendar(SUP_A_ID, undefined, forgedReq),
-    ).rejects.toMatchObject({ status: 403 });
   }, 90_000);
 });

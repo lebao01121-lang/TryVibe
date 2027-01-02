@@ -91,6 +91,31 @@ const SIZE_DISPLAY_ORDER: readonly string[] = [
   'L',
   'XL',
   'XXL',
+  '28',
+  '29',
+  '30',
+  '31',
+  '32',
+  '33',
+  '34',
+  '35',
+  '36',
+  '38',
+  '39',
+  '40',
+  '41',
+  '42',
+  '43',
+  '44',
+  '45',
+  '38-39',
+  '40-41',
+  '42-43',
+  '44-45',
+  '8ML',
+  '50ML',
+  'COMBO_3',
+  'COMBO_5',
   'FREESIZE',
 ];
 
@@ -105,7 +130,7 @@ function sanitizeRealStoredUrl(candidate: unknown): string | null {
   const lower = trimmed.toLowerCase();
   const isValidMinioSeedUrl =
     (lower.startsWith('http://') || lower.startsWith('https://')) &&
-    lower.includes('/atelier-public/seed/');
+    (lower.includes('/atelier-public/seed/') || lower.includes('/atelier-public/campaigns/'));
   if (
     lower.includes('/seasons/season-') ||
     lower.includes('/seasons-vitrine/') ||

@@ -285,28 +285,24 @@ export async function bootstrapAuthSystem(
     };
   }
 
-  // 2. Check if owner email already exists in `users` (without SUPER_ADMIN role)
+  // 2. No SUPER_ADMIN exists yet — NEVER auto-promote a pre-existing unprivileged account
+  //    matching `ownerEmail` (prevents pre-claim registration takeover on restart).
+  //    Require explicit first-run claim (`POST /v1/auth/first-run-claim`) or explicit
+  //    `ADMIN_BOOTSTRAP_PASSWORD` creating a brand-new owner account.
   const existingByEmailRes = await db.query<{ id: string; email: string }>(
     'SELECT id, email FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
     [ownerEmail],
   );
-
   if (existingByEmailRes.rows.length > 0) {
-    const existingUser = existingByEmailRes.rows[0]!;
-    if (superAdminRoleId) {
-      await db.query(
-        `INSERT INTO user_roles (user_id, role_id)
-         VALUES ($1, $2)
-         ON CONFLICT (user_id, role_id) DO NOTHING`,
-        [existingUser.id, superAdminRoleId],
-      );
-    }
-    await ensureZeroBalanceUserAuxiliaryRecords(db, existingUser.id, existingUser.email);
+    logger.warn(
+      { superAdminEmail: ownerEmail },
+      'Refusing to auto-promote pre-existing unprivileged account matching owner bootstrap email to SUPER_ADMIN. Use first-run-claim with an unclaimed email or remove the conflicting customer account.',
+    );
     return {
       rolesCount,
       permissionsCount,
-      superAdminEmail: existingUser.email,
-      superAdminExists: true,
+      superAdminEmail: ownerEmail,
+      superAdminExists: false,
       createdSuperAdmin: false,
       passwordMissingWarning: false,
     };
@@ -343,12 +339,13 @@ export async function bootstrapAuthSystem(
   const desiredUserId = deterministicUuid(`user:${ownerEmail}`);
   const passwordHash = hashPassword(bootstrapPassword);
 
-  await db.query(
+  const insertedRes = await db.query<{ id: string }>(
     `INSERT INTO users (
        id, email, phone, password_hash, full_name, status,
        mfa_enabled, permission_version, loyalty_tier, cod_trust_score, supplier_id
      ) VALUES ($1, $2, NULL, $3, $4, $5, FALSE, 1, $6, 100, NULL)
-     ON CONFLICT (email) DO NOTHING`,
+     ON CONFLICT (email) DO NOTHING
+     RETURNING id`,
     [
       desiredUserId,
       ownerEmail,
@@ -359,11 +356,23 @@ export async function bootstrapAuthSystem(
     ],
   );
 
-  const reloaded = await db.query<{ id: string }>(
-    'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
-    [ownerEmail],
-  );
-  const actualUserId = reloaded.rows[0]?.id ?? desiredUserId;
+  // Guard against a concurrent pre-registration race: grant SUPER_ADMIN ONLY to the newly inserted row
+  if (insertedRes.rows.length === 0) {
+    logger.warn(
+      { superAdminEmail: ownerEmail },
+      'Owner bootstrap insert skipped due to existing email conflict; refusing to grant SUPER_ADMIN to pre-existing account.',
+    );
+    return {
+      rolesCount,
+      permissionsCount,
+      superAdminEmail: ownerEmail,
+      superAdminExists: false,
+      createdSuperAdmin: false,
+      passwordMissingWarning: false,
+    };
+  }
+
+  const actualUserId = insertedRes.rows[0]!.id;
 
   if (superAdminRoleId) {
     await db.query(
@@ -384,4 +393,70 @@ export async function bootstrapAuthSystem(
     createdSuperAdmin: true,
     passwordMissingWarning: false,
   };
+}
+
+export interface PrunedSupplierUserRecord {
+  id: string;
+  email: string;
+  permissionVersion: number;
+}
+
+/**
+ * Idempotently removes redundant `SUPPLIER` links from `user_roles` ONLY on `ACTIVE` accounts
+ * that ALSO hold at least one valid active login role (`SUPER_ADMIN`, `CATALOG_AI_OPERATOR`,
+ * `WAREHOUSE_MANAGER`, `ORDER_STAFF`, `CUSTOMER`), bumping `permission_version`.
+ * Pure `[Role.SUPPLIER]`-only accounts are intentionally preserved so they remain blocked from login.
+ */
+export async function pruneRedundantSupplierLinksFromMixedAccounts(
+  db: Pick<AtelierDbClient, 'query'>,
+  redis?: { setUserPermissionVersion(userId: string, version: number): Promise<void> },
+): Promise<PrunedSupplierUserRecord[]> {
+  const res = await db.query<{
+    id: string;
+    email: string;
+    permission_version: number | string;
+  }>(
+    `WITH deleted_links AS (
+       DELETE FROM user_roles ur
+       USING roles r_sup, users u
+       WHERE ur.role_id = r_sup.id
+         AND r_sup.code = 'SUPPLIER'
+         AND ur.user_id = u.id
+         AND u.status = 'ACTIVE'
+         AND EXISTS (
+           SELECT 1
+           FROM user_roles ur_valid
+           INNER JOIN roles r_valid ON r_valid.id = ur_valid.role_id
+           WHERE ur_valid.user_id = u.id
+             AND r_valid.code IN (
+               'SUPER_ADMIN',
+               'CATALOG_AI_OPERATOR',
+               'WAREHOUSE_MANAGER',
+               'ORDER_STAFF',
+               'CUSTOMER'
+             )
+         )
+       RETURNING ur.user_id
+     )
+     UPDATE users u
+     SET permission_version = u.permission_version + 1,
+         updated_at = NOW()
+     FROM (SELECT DISTINCT user_id FROM deleted_links) d
+     WHERE u.id = d.user_id
+     RETURNING u.id, u.email, u.permission_version`,
+  );
+
+  const cleaned: PrunedSupplierUserRecord[] = res.rows.map((row) => ({
+    id: row.id,
+    email: row.email,
+    permissionVersion: Number(row.permission_version),
+  }));
+
+  if (redis) {
+    for (const user of cleaned) {
+      await redis.setUserPermissionVersion(user.id, user.permissionVersion);
+    }
+  }
+
+  return cleaned;
 }

@@ -5,14 +5,14 @@ import {
   type LoyaltyTier as LoyaltyTierType,
 } from '@atelier/contracts';
 import type { AtelierDbClient } from '@atelier/db-client';
-import { hashPassword } from '../crypto/password';
+import { hashPassword } from '../../src/crypto/password';
 import {
   SUPER_ADMIN_EMAIL,
   deterministicReferralCode,
   deterministicUuid,
   getDailyTryOnLimitForTier,
-} from './auth-helpers';
-import { syncRbacRolesAndPermissions } from './bootstrap';
+} from '../../src/db/auth-helpers';
+import { syncRbacRolesAndPermissions } from '../../src/db/bootstrap';
 
 export {
   SUPER_ADMIN_EMAIL,
@@ -23,7 +23,7 @@ export {
 
 /**
  * TEST-ONLY FIXTURE MODULE.
- * Production runtime MUST use `bootstrapAuthSystem()` from `./bootstrap`.
+ * Production runtime MUST use `bootstrapAuthSystem()` from `../../src/db/bootstrap`.
  */
 export const SEED_PASSWORD_PLAIN = 'Atelier@2026!';
 export const LEGACY_SUPER_ADMIN_EMAIL = 'admin@atelier.local';
@@ -62,7 +62,7 @@ const SEED_USERS: readonly SeedUserSpec[] = [
   },
   {
     email: PARTNER_EMAIL,
-    fullName: 'Atelier Silk Partner (Đối Tác B2B)',
+    fullName: 'TryVibe Men Cotton Partner (Đối Tác B2B)',
     phone: '0901000005',
     role: Role.SUPPLIER,
     loyaltyTier: LoyaltyTier.SILVER,
@@ -76,12 +76,15 @@ export function getDefaultSpendForTier(tier: LoyaltyTierType): {
 } {
   switch (tier) {
     case LoyaltyTier.DIAMOND:
-      return { lifetimeSpendVnd: 45_000_000, initialPoints: 1200 };
+      return { lifetimeSpendVnd: 25_000_000, initialPoints: 1200 };
+    case LoyaltyTier.PLATINUM:
+      return { lifetimeSpendVnd: 12_000_000, initialPoints: 800 };
     case LoyaltyTier.GOLD:
-      return { lifetimeSpendVnd: 18_500_000, initialPoints: 500 };
+      return { lifetimeSpendVnd: 6_500_000, initialPoints: 500 };
     case LoyaltyTier.SILVER:
-      return { lifetimeSpendVnd: 7_200_000, initialPoints: 200 };
-    case LoyaltyTier.BRONZE:
+      return { lifetimeSpendVnd: 2_200_000, initialPoints: 200 };
+    case LoyaltyTier.SLEEPING:
+    case LoyaltyTier.MEMBER:
     default:
       return { lifetimeSpendVnd: 0, initialPoints: 0 };
   }

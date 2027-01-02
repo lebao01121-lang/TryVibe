@@ -19,12 +19,17 @@ import {
   seedAuthDatabase,
   SEED_PASSWORD_PLAIN,
   SUPER_ADMIN_EMAIL,
-} from '../src/db/seed';
+} from './fixtures/seed';
 import type { DatabaseService } from '../src/infra/database.service';
 import type { MailService } from '../src/infra/mail.service';
 import type { AuthRedisService } from '../src/infra/redis.service';
 import { AuditService } from '../src/services/audit.service';
-import { AuthService, CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME } from '../src/services/auth.service';
+import {
+  AuthService,
+  CSRF_COOKIE_NAME,
+  isAllowedNonProdRemoteAuthOrigin,
+  REFRESH_COOKIE_NAME,
+} from '../src/services/auth.service';
 import {
   OAUTH_STATE_COOKIE_NAME,
   OAuthService,
@@ -150,18 +155,24 @@ interface CapturedCookie {
   options: Record<string, unknown>;
 }
 
-function createMockRes(): { res: Response; cookies: CapturedCookie[] } {
+function createMockRes(): {
+  res: Response;
+  cookies: CapturedCookie[];
+  clearedCookies: CapturedCookie[];
+} {
   const cookies: CapturedCookie[] = [];
+  const clearedCookies: CapturedCookie[] = [];
   const res = {
     cookie(name: string, value: string, options: Record<string, unknown> = {}) {
       cookies.push({ name, value, options });
       return res;
     },
-    clearCookie() {
+    clearCookie(name: string, options: Record<string, unknown> = {}) {
+      clearedCookies.push({ name, value: '', options });
       return res;
     },
   } as unknown as Response;
-  return { res, cookies };
+  return { res, cookies, clearedCookies };
 }
 
 async function expectApiError(
@@ -221,10 +232,8 @@ async function run(): Promise<void> {
           enabled: false,
         },
         adminExceptionEmails: [SUPER_ADMIN_EMAIL.toLowerCase()],
-        partnerExceptionEmails: [],
         storefrontRedirectBase: 'http://localhost:3000',
         adminRedirectBase: 'http://localhost:3001',
-        partnerRedirectBase: 'http://localhost:3000',
       },
     };
 
@@ -298,13 +307,13 @@ async function run(): Promise<void> {
     assert.equal(sanitizeOAuthReturnTo('https://evil.com', OAuthPortal.STOREFRONT), '/tai-khoan');
     assert.equal(sanitizeOAuthReturnTo('/gio-hang', OAuthPortal.STOREFRONT), '/gio-hang');
 
-    // Start Google OAuth (verifies PKCE S256 + HttpOnly browser-bound state cookie)
+    // Start Google OAuth without origin (backward compatibility: uses configured callbackUrl)
     const oauthStartMock = createMockRes();
     const googleStart = await oauthService.startOAuth({
       providerRaw: 'google',
       portalRaw: 'storefront',
       returnToRaw: '/tai-khoan',
-      req: createMockReq(),
+      req: createMockReq({ headers: { 'user-agent': 'oauth-policy-test/1.0' } }),
       res: oauthStartMock.res,
     });
     const googleUrl = new URL(googleStart.redirectUrl);
@@ -555,7 +564,8 @@ async function run(): Promise<void> {
     console.log('PASS [4] Existing & newly registered LOCAL accounts blocked from Google/GitHub (409 OAUTH_LOCAL_ACCOUNT_CONFLICT)');
 
     // -------------------------------------------------------------------------
-    // TEST 5: Admin Exception (lebao01121@gmail.com) allowed via Google with SUPER_ADMIN + mfaVerified=true
+    // TEST 5: Admin Exception (lebao01121@gmail.com) + Internal ADMIN_PORTAL_ROLES Staff via Google
+    // Mandatory 2FA enforced across ALL environments (SUPER_ADMIN / WAREHOUSE_MANAGER -> mfaRequired=true, mfaVerified=false)
     // -------------------------------------------------------------------------
     const adminOAuthResult = await oauthService.resolveOAuthProfileLogin({
       provider: OAuthProvider.GOOGLE,
@@ -570,13 +580,13 @@ async function run(): Promise<void> {
     });
 
     assert.equal(adminOAuthResult.outcome, 'ADMIN_EXCEPTION_LOGIN');
-    assert.equal(adminOAuthResult.loginResponse.mfaRequired, false);
-    assert.equal(adminOAuthResult.loginResponse.user.mfaVerified, true);
+    assert.equal(adminOAuthResult.loginResponse.mfaRequired, true);
+    assert.equal(adminOAuthResult.loginResponse.user.mfaVerified, false);
     assert.ok(adminOAuthResult.loginResponse.user.roles.includes(Role.SUPER_ADMIN));
     assert.equal(adminOAuthResult.loginResponse.user.authProvider, AuthProvider.LOCAL);
 
     const verifiedAdminJwt = jwks.verifyAccessToken(adminOAuthResult.loginResponse.accessToken);
-    assert.equal(verifiedAdminJwt.mfaVerified, true);
+    assert.equal(verifiedAdminJwt.mfaVerified, false);
     assert.ok(verifiedAdminJwt.roles.includes(Role.SUPER_ADMIN));
 
     // Confirm audit log AUTH_OAUTH_ADMIN_EXCEPTION_LOGIN written
@@ -594,7 +604,7 @@ async function run(): Promise<void> {
     assert.ok(adminPwdLogin.user.roles.includes(Role.SUPER_ADMIN));
     assert.equal(adminPwdLogin.user.authProvider, AuthProvider.LOCAL);
 
-    // Confirm GitHub IS ALSO covered by the Admin Exception for lebao01121@gmail.com
+    // Confirm GitHub IS ALSO covered by the Admin Exception for lebao01121@gmail.com (still requiring 2FA!)
     const adminGithubResult = await oauthService.resolveOAuthProfileLogin({
       provider: OAuthProvider.GITHUB,
       providerAccountId: 'gh-admin-lebao',
@@ -607,8 +617,8 @@ async function run(): Promise<void> {
       userAgent: 'policy-test-admin-gh',
     });
     assert.equal(adminGithubResult.outcome, 'ADMIN_EXCEPTION_LOGIN');
-    assert.equal(adminGithubResult.loginResponse.mfaRequired, false);
-    assert.equal(adminGithubResult.loginResponse.user.mfaVerified, true);
+    assert.equal(adminGithubResult.loginResponse.mfaRequired, true);
+    assert.equal(adminGithubResult.loginResponse.user.mfaVerified, false);
     assert.ok(adminGithubResult.loginResponse.user.roles.includes(Role.SUPER_ADMIN));
     assert.equal(adminGithubResult.loginResponse.user.authProvider, AuthProvider.LOCAL);
 
@@ -617,7 +627,7 @@ async function run(): Promise<void> {
     );
     assert.equal(auditResAfterGh.rows.length, 2);
 
-    console.log('PASS [5] Admin Exception (lebao01121@gmail.com) Google & GitHub quick-login keep SUPER_ADMIN + mfaVerified=true + LOCAL password intact');
+    console.log('PASS [5] Admin Exception (lebao01121@gmail.com) Google & GitHub quick-login enforce mandatory 2FA (mfaRequired=true, mfaVerified=false) + keep LOCAL password intact');
 
     // -------------------------------------------------------------------------
     // TEST 6: Non-admin blocked on portal=admin (ZERO rogue account created) + unverified email blocked
@@ -691,7 +701,8 @@ async function run(): Promise<void> {
       exchangeMock.res,
     );
     assert.equal(exchanged.accessToken, adminOAuthResult.loginResponse.accessToken);
-    assert.equal(exchanged.user.mfaVerified, true);
+    assert.equal(exchanged.user.mfaVerified, false);
+    assert.equal(exchanged.mfaRequired, true);
     const refreshCookie = exchangeMock.cookies.find((c) => c.name === REFRESH_COOKIE_NAME);
     const csrfCookie = exchangeMock.cookies.find((c) => c.name === CSRF_COOKIE_NAME);
     assert.ok(refreshCookie && refreshCookie.options.httpOnly === true, 'Expected HttpOnly refresh cookie');
@@ -804,7 +815,299 @@ async function run(): Promise<void> {
     console.log(
       'PASS [8] Architecture v9.0 (2 Portals): SUPPLIER local login + OAuth2 hard-blocked (403); portal=partner disabled for all roles (0 rogue supplier)',
     );
-    console.log('\nALL 9 OAUTH2 POLICY & SECURITY TEST SUITES PASSED 100%!');
+
+    // -------------------------------------------------------------------------
+    // TEST 9: Cross-OS Dynamic Same-Origin Callback, Origin Guard, Raw-IP & Secure Cookie Parity
+    // -------------------------------------------------------------------------
+    const prevNodeEnv = testConfig.nodeEnv;
+    testConfig.nodeEnv = 'development';
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://win-3000.asse.devtunnels.ms', 'development'),
+      true,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://win-3000.asse.devtunnels.ms', 'staging'),
+      false,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('http://192.168.1.50:3000', 'staging'),
+      false,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://win-3000.asse.devtunnels.ms', false),
+      true,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://win-3001.asse.devtunnels.ms', false),
+      true,
+    );
+    assert.equal(isAllowedNonProdRemoteAuthOrigin('http://192.168.1.50:3000', false), true);
+    assert.equal(isAllowedNonProdRemoteAuthOrigin('http://192.168.1.50.nip.io:3000', false), true);
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://192-168-1-50.sslip.io:3001', false),
+      true,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://winbox.tail1a2b.ts.net', false),
+      true,
+    );
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('http://winbox.tail1a2b.ts.net:3001', false),
+      true,
+    );
+    assert.equal(isAllowedNonProdRemoteAuthOrigin('http://atelier-pc.local:3000', false), true);
+
+    for (const badOrigin of [
+      'https://evil.com',
+      'https://win-3000.asse.devtunnels.ms.evil.com',
+      'https://win-4000.asse.devtunnels.ms',
+      'http://192.168.1.1.evil.com:3000',
+      'http://8.8.8.8.nip.io:3000',
+      'http://evil.nip.io:3000',
+      'http://192.168-1.50.nip.io:3000',
+      'http://192.168.1.50.nip.io:4000',
+      'https://user@win-3000.asse.devtunnels.ms',
+      'https://win-3000.asse.devtunnels.ms/path',
+    ]) {
+      assert.equal(
+        isAllowedNonProdRemoteAuthOrigin(badOrigin, false),
+        false,
+        `Expected ${badOrigin} to be rejected in non-prod`,
+      );
+    }
+    // Fail-closed in production
+    assert.equal(
+      isAllowedNonProdRemoteAuthOrigin('https://win-3000.asse.devtunnels.ms', true),
+      false,
+    );
+    assert.equal(isAllowedNonProdRemoteAuthOrigin('http://192.168.1.50.nip.io:3000', true), false);
+
+    // Dynamic callback resolution across localhost:3000, localhost:3001, Dev Tunnel, and nip.io (no Referer/Origin header!)
+    const edgeBareReq = createMockReq({
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0.0.0',
+      },
+    });
+    for (const [portalName, origin, expectedCallback] of [
+      ['storefront', 'http://localhost:3000', 'http://localhost:3000/api/v1/auth/oauth/google/callback'],
+      ['admin', 'http://localhost:3001', 'http://localhost:3001/api/v1/auth/oauth/google/callback'],
+      [
+        'storefront',
+        'https://win-3000.asse.devtunnels.ms',
+        'https://win-3000.asse.devtunnels.ms/api/v1/auth/oauth/google/callback',
+      ],
+      [
+        'storefront',
+        'http://192.168.1.50.nip.io:3000',
+        'http://192.168.1.50.nip.io:3000/api/v1/auth/oauth/google/callback',
+      ],
+    ] as const) {
+      const resCapture = createMockRes();
+      const started = await oauthService.startOAuth({
+        providerRaw: 'google',
+        portalRaw: portalName,
+        returnToRaw: '/tai-khoan',
+        portalOriginRaw: origin,
+        req: edgeBareReq,
+        res: resCapture.res,
+      });
+      const parsedAuth = new URL(started.redirectUrl);
+      assert.equal(parsedAuth.origin, 'https://accounts.google.com');
+      assert.equal(parsedAuth.searchParams.get('redirect_uri'), expectedCallback);
+      const setStateCookie = resCapture.cookies.find((c) => c.name === OAUTH_STATE_COOKIE_NAME);
+      assert.ok(setStateCookie);
+      assert.equal(
+        setStateCookie.options.secure,
+        origin.startsWith('https://'),
+        `Expected secure=${origin.startsWith('https://')} for ${origin}`,
+      );
+    }
+
+    // Hostile portalOrigin attacks are strictly ignored (falls back to default callbackUrl, secure=false)
+    for (const hostileOrigin of [
+      'https://evil.com',
+      'https://win-3000.asse.devtunnels.ms.evil.com',
+      'http://8.8.8.8.nip.io:3000',
+      'https://localhost:3000@evil.com',
+      'http://localhost:3000/evil',
+      'http://localhost:3000?steal=1',
+    ]) {
+      const evilRes = createMockRes();
+      const evilStart = await oauthService.startOAuth({
+        providerRaw: 'google',
+        portalRaw: 'storefront',
+        portalOriginRaw: hostileOrigin,
+        req: edgeBareReq,
+        res: evilRes.res,
+      });
+      const evilUrl = new URL(evilStart.redirectUrl);
+      assert.equal(evilUrl.searchParams.get('redirect_uri'), testConfig.oauth.google.callbackUrl);
+      assert.ok(!evilStart.redirectUrl.includes('evil'));
+      assert.equal(
+        evilRes.cookies.find((c) => c.name === OAUTH_STATE_COOKIE_NAME)?.options.secure,
+        false,
+      );
+    }
+
+    // Raw private LAN IP on Google OAuth immediately returns actionable OAUTH_RAW_IP_ORIGIN_UNSUPPORTED on that origin
+    const rawIpStart = await oauthService.startOAuth({
+      providerRaw: 'google',
+      portalRaw: 'storefront',
+      returnToRaw: '/tai-khoan',
+      portalOriginRaw: 'http://192.168.1.50:3000',
+      req: edgeBareReq,
+    });
+    const rawIpRedirect = new URL(rawIpStart.redirectUrl);
+    assert.equal(rawIpRedirect.origin, 'http://192.168.1.50:3000');
+    assert.equal(rawIpRedirect.pathname, '/dang-nhap');
+    assert.equal(
+      rawIpRedirect.searchParams.get('oauthErrorCode'),
+      'OAUTH_RAW_IP_ORIGIN_UNSUPPORTED',
+    );
+
+    // End-to-end HTTPS Dev Tunnel callback over plain loopback HTTP proxy:
+    // verifies /token receives matching dynamic redirect_uri, clearCookie uses secure=true,
+    // ticket redirect targets Dev Tunnel origin, and exchangeOAuthTicket sets Secure auth cookies!
+    const tunnelOrigin = 'https://win-3000.asse.devtunnels.ms';
+    const tunnelStartRes = createMockRes();
+    const tunnelStarted = await oauthService.startOAuth({
+      providerRaw: 'google',
+      portalRaw: 'storefront',
+      returnToRaw: '/gio-hang',
+      portalOriginRaw: tunnelOrigin,
+      req: edgeBareReq,
+      res: tunnelStartRes.res,
+    });
+    const tunnelState = new URL(tunnelStarted.redirectUrl).searchParams.get('state')!;
+    const tunnelStateCookie = tunnelStartRes.cookies.find(
+      (c) => c.name === OAUTH_STATE_COOKIE_NAME,
+    )!;
+    assert.equal(tunnelStateCookie.options.secure, true);
+
+    const originalFetch = globalThis.fetch;
+    let postedTokenRedirectUri = '';
+    globalThis.fetch = (async (input: string | URL | globalThis.Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('oauth2.googleapis.com/token')) {
+        const bodyParams = new URLSearchParams(String(init?.body ?? ''));
+        postedTokenRedirectUri = bodyParams.get('redirect_uri') ?? '';
+        return new globalThis.Response(JSON.stringify({ access_token: 'tunnel-google-tok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new globalThis.Response(
+        JSON.stringify({
+          sub: 'google-sub-tunnel-win-1',
+          email: 'win-tunnel-customer@example.com',
+          email_verified: true,
+          name: 'Windows Tunnel Customer',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const tunnelCbRes = createMockRes();
+      const cbOut = await oauthService.handleOAuthCallback({
+        providerRaw: 'google',
+        code: 'tunnel-auth-code-123',
+        state: tunnelState,
+        req: createMockReq({
+          headers: { 'user-agent': 'Edg/131.0' },
+          secure: false,
+          cookies: { [OAUTH_STATE_COOKIE_NAME]: tunnelStateCookie.value },
+        }),
+        res: tunnelCbRes.res,
+      });
+      assert.equal(
+        postedTokenRedirectUri,
+        'https://win-3000.asse.devtunnels.ms/api/v1/auth/oauth/google/callback',
+      );
+      const clearedState = tunnelCbRes.clearedCookies.find(
+        (c) => c.name === OAUTH_STATE_COOKIE_NAME,
+      );
+      assert.ok(clearedState);
+      assert.equal(clearedState.options.secure, true, 'clearCookie must match Secure=true');
+
+      const ticketRedirect = new URL(cbOut.redirectUrl);
+      assert.equal(ticketRedirect.origin, tunnelOrigin);
+      assert.equal(ticketRedirect.pathname, '/dang-nhap');
+      assert.equal(ticketRedirect.searchParams.get('returnTo'), '/gio-hang');
+      const tunnelTicket = ticketRedirect.searchParams.get('oauthTicket')!;
+      assert.ok(tunnelTicket);
+
+      const tunnelExchangeRes = createMockRes();
+      await oauthService.exchangeOAuthTicket(
+        tunnelTicket,
+        createMockReq({
+          secure: false,
+          headers: { origin: tunnelOrigin, 'user-agent': 'Edg/131.0' },
+        }),
+        tunnelExchangeRes.res,
+      );
+      assert.equal(
+        tunnelExchangeRes.cookies.find((c) => c.name === REFRESH_COOKIE_NAME)?.options.secure,
+        true,
+      );
+      assert.equal(
+        tunnelExchangeRes.cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.options.secure,
+        true,
+      );
+
+      // Generic fetch exception in callback preserves tunnel portalOrigin on error redirect
+      const errStartRes = createMockRes();
+      const errStarted = await oauthService.startOAuth({
+        providerRaw: 'google',
+        portalRaw: 'storefront',
+        portalOriginRaw: tunnelOrigin,
+        req: edgeBareReq,
+        res: errStartRes.res,
+      });
+      const errState = new URL(errStarted.redirectUrl).searchParams.get('state')!;
+      const errCookie = errStartRes.cookies.find((c) => c.name === OAUTH_STATE_COOKIE_NAME)!;
+      globalThis.fetch = (async () => {
+        throw new Error('simulated network reset');
+      }) as typeof fetch;
+      const errCbOut = await oauthService.handleOAuthCallback({
+        providerRaw: 'google',
+        code: 'code-net-err',
+        state: errState,
+        req: createMockReq({
+          headers: { 'user-agent': 'Edg/131.0' },
+          cookies: { [OAUTH_STATE_COOKIE_NAME]: errCookie.value },
+        }),
+      });
+      assert.equal(new URL(errCbOut.redirectUrl).origin, tunnelOrigin);
+      assert.equal(
+        new URL(errCbOut.redirectUrl).searchParams.get('oauthErrorCode'),
+        ErrorCode.OAUTH_PROVIDER_ERROR,
+      );
+
+      // V-17: Staging runtime strictly rejects Dev Tunnel & LAN portalOrigin
+      testConfig.nodeEnv = 'staging';
+      const stagingRes = createMockRes();
+      const stagingStart = await oauthService.startOAuth({
+        providerRaw: 'google',
+        portalRaw: 'storefront',
+        returnToRaw: '/tai-khoan',
+        portalOriginRaw: tunnelOrigin,
+        req: edgeBareReq,
+        res: stagingRes.res,
+      });
+      assert.equal(
+        new URL(stagingStart.redirectUrl).searchParams.get('redirect_uri'),
+        testConfig.oauth.google.callbackUrl,
+      );
+    } finally {
+      testConfig.nodeEnv = prevNodeEnv;
+      globalThis.fetch = originalFetch;
+    }
+
+    console.log(
+      'PASS [9] Cross-OS dynamic callback, strict portalOrigin allowlist, raw LAN IP guard & Secure cookie parity',
+    );
+    console.log('\nALL 10 OAUTH2 POLICY & SECURITY TEST SUITES PASSED 100%!');
   } finally {
     if (pgClient) {
       await pgClient.close();

@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 import {
   BadRequestException,
   Body,
@@ -19,11 +18,18 @@ import {
 import {
   createApiResponse,
   ErrorCode,
+  parseOptionalBoolean,
+  parseOptionalInt,
+  readSingleHeader,
   UpsertLookbookHotspotsSchema,
   type ApiResponse,
   type EditorialArticle,
 } from '@atelier/contracts';
-import { getOrCreateCorrelationId, type HeaderBag } from '@atelier/observability';
+import {
+  assertValidInternalSecret,
+  getOrCreateCorrelationId,
+  type HeaderBag,
+} from '@atelier/observability';
 import {
   CATALOG_CONFIG_TOKEN,
   SERVICE_NAME,
@@ -35,31 +41,14 @@ import {
   type ListEditorialArticlesResult,
 } from './editorial-articles.service';
 
-function extractHeader(headers: HeaderBag, name: string): string | undefined {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  if (Array.isArray(raw)) return raw[0]?.trim() || undefined;
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-}
-
-function timingSafeSecretEquals(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-function parseOptionalBoolean(val: unknown): boolean | undefined {
-  if (val === undefined || val === null || val === '') return undefined;
-  const s = String(val).trim().toLowerCase();
-  if (s === 'true' || s === '1') return true;
-  if (s === 'false' || s === '0') return false;
-  return undefined;
-}
-
-function parseOptionalInt(val: unknown): number | undefined {
-  if (val === undefined || val === null || val === '') return undefined;
-  const n = Number.parseInt(String(val), 10);
-  return Number.isFinite(n) ? n : undefined;
+export function assertCatalogInternalSecret(headers: HeaderBag, expected: string): void {
+  assertValidInternalSecret(headers, expected, {
+    createError: () =>
+      new ForbiddenException({
+        code: ErrorCode.FORBIDDEN,
+        message: 'Thiếu hoặc sai header x-internal-secret.',
+      }),
+  });
 }
 
 @Controller(['v1/catalog/editorial-articles', 'internal/catalog/editorial-articles'])
@@ -70,14 +59,7 @@ export class EditorialArticlesController {
   ) {}
 
   private requireInternalSecret(headers: HeaderBag): void {
-    const provided = extractHeader(headers, 'x-internal-secret');
-    const expected = this.config.infra.internalServiceSecret;
-    if (!provided || !expected || !timingSafeSecretEquals(provided, expected)) {
-      throw new ForbiddenException({
-        code: ErrorCode.FORBIDDEN,
-        message: 'Thiếu hoặc sai header x-internal-secret.',
-      });
-    }
+    assertCatalogInternalSecret(headers, this.config.infra.internalServiceSecret);
   }
 
   @Get()
@@ -85,12 +67,16 @@ export class EditorialArticlesController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<ListEditorialArticlesResult>> {
+    const publicOnly = parseOptionalBoolean(query.publicOnly ?? query.publishedOnly);
+    if (publicOnly !== true) {
+      this.requireInternalSecret(headers);
+    }
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.editorialService.listArticles({
       status: typeof query.status === 'string' ? query.status : undefined,
       campaignId: typeof query.campaignId === 'string' ? query.campaignId : undefined,
       q: typeof query.q === 'string' ? query.q : undefined,
-      publicOnly: parseOptionalBoolean(query.publicOnly ?? query.publishedOnly),
+      publicOnly,
       page: parseOptionalInt(query.page) ?? 1,
       pageSize: parseOptionalInt(query.pageSize ?? query.limit) ?? 20,
     });
@@ -121,9 +107,13 @@ export class EditorialArticlesController {
     @Query('publicOnly') publicOnlyRaw: string | undefined,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EditorialArticle>> {
+    const publicOnly = parseOptionalBoolean(publicOnlyRaw);
+    if (publicOnly !== true) {
+      this.requireInternalSecret(headers);
+    }
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.editorialService.getArticleBySlugOrId(slugOrId, {
-      publicOnly: parseOptionalBoolean(publicOnlyRaw),
+      publicOnly,
     });
     return createApiResponse(data, {
       correlationId,
@@ -137,8 +127,9 @@ export class EditorialArticlesController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EditorialArticle>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
-    const createdBy = extractHeader(headers, 'x-user-id') ?? null;
+    const createdBy = readSingleHeader(headers, 'x-user-id');
     const data = await this.editorialService.createArticle(body, createdBy);
     return createApiResponse(data, {
       correlationId,
@@ -152,6 +143,7 @@ export class EditorialArticlesController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EditorialArticle>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.editorialService.updateArticle(id, body);
     return createApiResponse(data, {
@@ -175,6 +167,7 @@ export class EditorialArticlesController {
     @Body() rawBody: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<EditorialArticle>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const normalizedBody = Array.isArray(rawBody) ? { hotspots: rawBody } : (rawBody ?? {});
     const parsed = UpsertLookbookHotspotsSchema.safeParse(normalizedBody);
@@ -197,6 +190,7 @@ export class EditorialArticlesController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<{ deleted: true; id: string }>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.editorialService.deleteArticle(id);
     return createApiResponse(data, {

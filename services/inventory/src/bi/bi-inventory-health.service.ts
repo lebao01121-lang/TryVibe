@@ -1,5 +1,4 @@
 import {
-  HttpStatus,
   Inject,
   Injectable,
   Optional,
@@ -11,8 +10,8 @@ import {
   BiAgingColumnKey,
   BiStrBandKey,
   classifyGmroiBand,
-  ErrorCode,
-  PartnerForecastCalendarResponseSchema,
+  isValidUuid,
+  toIso,
   type BiAgingBuckets,
   type BiGmroiBand,
   type BiInventoryHealthResponseDto,
@@ -21,16 +20,12 @@ import {
   type BiSupplierProfitabilityItemDto,
   type BiSupplierProfitabilityResponseDto,
   type NhapAiV2SupplierOption,
-  type PartnerForecastCalendarItem,
-  type PartnerForecastCalendarResponse,
   type SupplierSlaTier,
 } from '@atelier/contracts';
 import { createLogger } from '@atelier/observability';
-import { ApiDomainException } from '../common/api-exception';
 import { INVENTORY_CONFIG_TOKEN, SERVICE_NAME, type InventoryConfig } from '../config/env';
 import { InventoryDatabaseService } from '../infra/database.service';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const Z_SCORE_95 = 1.65;
 
 const AGING_COLUMNS: readonly BiAgingColumnKey[] = [
@@ -185,20 +180,11 @@ function toNum(value: string | number | bigint | null | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function toIsoString(value: Date | string | null | undefined): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
-  }
-  return new Date().toISOString();
-}
-
 function extractSizeFromSkuCode(skuCode: string | null | undefined): string | undefined {
   if (!skuCode) return undefined;
-  const parts = skuCode.trim().toUpperCase().split('-');
+  const parts = skuCode.trim().toUpperCase().split(/[-_]/);
   const last = parts[parts.length - 1];
-  if (last && /^(XXS|XS|S|M|L|XL|XXL|2XL|3XL|OS|FS|FREE|FREESIZE)$/.test(last)) {
+  if (last && /^(XXS|XS|S|M|L|XL|XXL|2XL|3XL|XXXL|OS|FS|FREE|FREESIZE|2[6-9]|3[0-4])$/.test(last)) {
     return last;
   }
   return undefined;
@@ -265,6 +251,7 @@ export class BiInventoryHealthService
   private lastSkuMvMode: 'CONCURRENTLY' | 'STANDARD' = 'CONCURRENTLY';
   private lastSupplierMvMode: 'CONCURRENTLY' | 'STANDARD' = 'CONCURRENTLY';
   private lastRefreshedAt: string | null = null;
+  private lastBackgroundWatermark: string | null = null;
 
   constructor(
     private readonly db: InventoryDatabaseService,
@@ -308,18 +295,36 @@ export class BiInventoryHealthService
     }
   }
 
-  private async runPeriodicRefreshSafe(): Promise<void> {
+  private async computeBackgroundWatermark(): Promise<string> {
+    const res = await this.db.query<{ c: string | number; m: string | null }>(
+      `SELECT COUNT(*)::int AS c, COALESCE(MAX(created_at)::text, '') AS m FROM inventory_ledger`,
+    );
+    const row = res.rows[0];
+    return `${toInt(row?.c)}:${String(row?.m ?? '')}`;
+  }
+
+  public async runPeriodicRefreshSafe(): Promise<{
+    skipped: boolean;
+    watermark: string | null;
+  }> {
     if (this.refreshInFlight || !this.db.isReady()) {
-      return;
+      return { skipped: true, watermark: this.lastBackgroundWatermark };
     }
     this.refreshInFlight = true;
     try {
+      const watermark = await this.computeBackgroundWatermark();
+      if (this.lastBackgroundWatermark !== null && watermark === this.lastBackgroundWatermark) {
+        return { skipped: true, watermark };
+      }
       await this.refreshBiInventoryFacts();
+      this.lastBackgroundWatermark = watermark;
+      return { skipped: false, watermark };
     } catch (error: unknown) {
       this.logger.warn(
         { err: error instanceof Error ? error.message : String(error) },
         'Periodic BI inventory health refresh warning (non-fatal)',
       );
+      return { skipped: true, watermark: this.lastBackgroundWatermark };
     } finally {
       this.refreshInFlight = false;
     }
@@ -404,7 +409,7 @@ export class BiInventoryHealthService
     }
 
     const sanitizedVelocity = velocityList
-      .filter((v) => v && typeof v.skuId === 'string' && UUID_REGEX.test(v.skuId))
+      .filter((v) => v && typeof v.skuId === 'string' && isValidUuid(v.skuId))
       .map((v) => {
         const net30 = Math.max(
           0,
@@ -1198,7 +1203,7 @@ export class BiInventoryHealthService
       const agingValue = makeAgingBuckets(v0, v31, v61, v90);
       const sizeCode = extractSizeFromSkuCode(r.sku_code);
       const endingOnHandQty = Math.max(0, toInt(r.ending_on_hand_qty));
-      const refreshedAt = toIsoString(r.refreshed_at);
+      const refreshedAt = toIso(r.refreshed_at);
       const leadTimeInt = Math.max(1, Math.round(toNum(r.lead_time_days)));
 
       return {
@@ -1471,7 +1476,7 @@ export class BiInventoryHealthService
       const grnCount = Math.max(0, toInt(r.grn_count));
       const rtvCount = Math.max(0, toInt(r.rtv_count));
       const debitNoteTotalVnd = Math.max(0, toInt(r.debit_note_total_vnd));
-      const refreshedAt = toIsoString(r.refreshed_at);
+      const refreshedAt = toIso(r.refreshed_at);
 
       return {
         supplierId: r.supplier_id,
@@ -1739,173 +1744,5 @@ export class BiInventoryHealthService
       truncated: false,
       generatedAt: new Date().toISOString(),
     };
-  }
-
-  /**
-   * STRICT Tenant-Isolated Partner Forecast Demand Calendar.
-   * Validated via `.strict()` `PartnerForecastCalendarResponseSchema` from `@atelier/contracts` —
-   * ZERO retail prices, ZERO WAC, ZERO margins, ZERO internal costs, ZERO other suppliers!
-   */
-  async getPartnerForecastCalendar(
-    supplierId: string,
-    opts?: { refresh?: boolean | string },
-  ): Promise<PartnerForecastCalendarResponse> {
-    const cleanSupplierId = supplierId.trim();
-    if (!UUID_REGEX.test(cleanSupplierId)) {
-      throw new ApiDomainException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'supplierId phải là UUID hợp lệ.',
-      );
-    }
-
-    const supRes = await this.db.query<{ id: string; code: string; name: string }>(
-      'SELECT id::text AS id, code, name FROM suppliers WHERE id = $1::uuid LIMIT 1',
-      [cleanSupplierId],
-    );
-    const supplier = supRes.rows[0];
-    if (!supplier) {
-      throw new ApiDomainException(
-        HttpStatus.NOT_FOUND,
-        ErrorCode.NOT_FOUND,
-        `Không tìm thấy nhà cung cấp "${cleanSupplierId}".`,
-      );
-    }
-
-    const forceRefresh =
-      opts?.refresh === true || opts?.refresh === 'true' || opts?.refresh === '1';
-    await this.ensureFactsHydrated(forceRefresh);
-
-    const rowsRes = await this.db.query<{
-      sku_id: string;
-      sku_code: string;
-      supplier_sku_code: string | null;
-      product_name: string | null;
-      moq: number | string;
-      lead_time_days: number | string;
-      avg_daily_sales: string | number;
-      sigma_daily_demand: string | number;
-      total_available_qty: number | string;
-      total_in_transit_qty: number | string;
-      total_open_po_qty: number | string;
-      total_rop_units: number | string;
-      avg_str_pct: string | number;
-    }>(
-      `WITH po_names AS (
-         SELECT DISTINCT ON (sku_id) sku_id, product_name
-         FROM purchase_order_items
-         WHERE product_name IS NOT NULL AND BTRIM(product_name) <> ''
-       )
-       SELECT
-         ssc.sku_id::text AS sku_id,
-         ssc.sku_code,
-         ssc.supplier_sku_code,
-         pn.product_name,
-         ssc.moq,
-         ssc.lead_time_days,
-         COALESCE(SUM(h.avg_daily_sales), 0)::numeric(12,4) AS avg_daily_sales,
-         COALESCE(SQRT(SUM(POWER(h.sigma_daily_demand, 2))), 0)::numeric(12,4) AS sigma_daily_demand,
-         COALESCE(SUM(h.available_qty), 0)::int AS total_available_qty,
-         COALESCE(SUM(h.in_transit_qty), 0)::int AS total_in_transit_qty,
-         COALESCE(SUM(h.open_po_qty), 0)::int AS total_open_po_qty,
-         COALESCE(SUM(h.rop_units), 0)::int AS total_rop_units,
-         COALESCE(AVG(h.str_pct), 0)::numeric(8,2) AS avg_str_pct
-       FROM supplier_sku_catalog ssc
-       LEFT JOIN mv_bi_sku_inventory_health h ON h.sku_id = ssc.sku_id
-       LEFT JOIN po_names pn ON pn.sku_id = ssc.sku_id
-       WHERE ssc.supplier_id = $1::uuid
-         AND ssc.is_active = TRUE
-       GROUP BY ssc.sku_id, ssc.sku_code, ssc.supplier_sku_code, pn.product_name, ssc.moq, ssc.lead_time_days
-       ORDER BY avg_daily_sales DESC, ssc.sku_code ASC`,
-      [cleanSupplierId],
-    );
-
-    const now = new Date();
-    const nextOrderDate = new Date(now.getTime() + 14 * 86_400_000).toISOString().slice(0, 10);
-
-    const items: PartnerForecastCalendarItem[] = rowsRes.rows.map((r) => {
-      const moq = Math.max(1, toInt(r.moq));
-      const leadTimeDays = Math.max(1, toInt(r.lead_time_days));
-      const avgDaily = Math.max(0, toNum(r.avg_daily_sales));
-      const sigmaDaily = Math.max(0, toNum(r.sigma_daily_demand));
-      const strPct = toNum(r.avg_str_pct);
-
-      const projectedDemand30dUnits =
-        avgDaily > 0 ? Math.max(1, Math.ceil(avgDaily * 30 + 0.5 * sigmaDaily * Math.sqrt(30))) : 0;
-      const projectedDemand60dUnits =
-        avgDaily > 0
-          ? Math.max(
-              projectedDemand30dUnits,
-              Math.ceil(avgDaily * 60 + 0.5 * sigmaDaily * Math.sqrt(60)),
-            )
-          : 0;
-      const projectedDemand90dUnits =
-        avgDaily > 0
-          ? Math.max(
-              projectedDemand60dUnits,
-              Math.ceil(avgDaily * 90 + 0.5 * sigmaDaily * Math.sqrt(90)),
-            )
-          : 0;
-
-      const pipelineStock =
-        toInt(r.total_available_qty) + toInt(r.total_in_transit_qty) + toInt(r.total_open_po_qty);
-      const rawShortfall = Math.max(
-        0,
-        projectedDemand30dUnits + toInt(r.total_rop_units) - pipelineStock,
-      );
-      const recommendedPrepUnits = rawShortfall > 0 ? Math.max(moq, rawShortfall) : 0;
-
-      const demandConfidence: 'HIGH' | 'MEDIUM' | 'LOW' =
-        strPct >= 65 || avgDaily >= 2 ? 'HIGH' : avgDaily > 0 ? 'MEDIUM' : 'LOW';
-
-      const fabricMaterialHint =
-        recommendedPrepUnits > 0
-          ? `Khuyến nghị chuẩn bị nguyên liệu cho ~${recommendedPrepUnits} sản phẩm (MOQ ${moq}, lead time ${leadTimeDays} ngày).`
-          : `Duy trì kế hoạch vải & phụ liệu tiêu chuẩn (MOQ ${moq}, lead time ${leadTimeDays} ngày).`;
-
-      return {
-        skuId: r.sku_id,
-        skuCode: r.sku_code,
-        supplierSkuCode: r.supplier_sku_code ?? null,
-        productName: r.product_name?.trim() || `Sản phẩm ${r.sku_code}`,
-        sizeCode: extractSizeFromSkuCode(r.sku_code) ?? null,
-        colorName: null,
-        categorySlug: null,
-        moq,
-        leadTimeDays,
-        projectedDemand30dUnits,
-        projectedDemand60dUnits,
-        projectedDemand90dUnits,
-        recommendedPrepUnits,
-        demandConfidence,
-        fabricMaterialHint,
-        upcomingCampaignSlugs: [],
-        nextExpectedOrderWindow: recommendedPrepUnits > 0 ? nextOrderDate : null,
-      };
-    });
-
-    const totalProjected30dUnits = items.reduce((acc, i) => acc + i.projectedDemand30dUnits, 0);
-    const totalProjected60dUnits = items.reduce((acc, i) => acc + i.projectedDemand60dUnits, 0);
-    const totalProjected90dUnits = items.reduce((acc, i) => acc + i.projectedDemand90dUnits, 0);
-
-    const payload: PartnerForecastCalendarResponse = {
-      supplierId: supplier.id,
-      supplierCode: supplier.code,
-      supplierName: supplier.name,
-      horizonDays: [30, 60, 90],
-      totalProjected30dUnits,
-      totalProjected60dUnits,
-      totalProjected90dUnits,
-      items,
-      seasonalCampaigns: [],
-      materialPrepSummaryVi:
-        items.length > 0
-          ? `Dự báo 30/60/90 ngày cho ${items.length} SKU thuộc xưởng ${supplier.name}: ${totalProjected30dUnits} / ${totalProjected60dUnits} / ${totalProjected90dUnits} sản phẩm.`
-          : `Chưa có SKU nào đang hoạt động trong danh mục cung ứng của ${supplier.name}.`,
-      generatedAt: now.toISOString(),
-    };
-
-    // Strict allowlist enforcement: guarantees ZERO leaked cost/retail/margin/other-supplier fields!
-    return PartnerForecastCalendarResponseSchema.parse(payload);
   }
 }

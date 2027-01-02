@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { ForbiddenException } from '@nestjs/common';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   EditorialArticleStatus,
@@ -16,8 +17,8 @@ import {
 } from './catalog/social-feeds.formatter';
 import type { CatalogLookbookConfig } from './config/env';
 import type { CatalogDbService } from './db/catalog-db.service';
+import { EditorialArticlesController } from './editorial/editorial-articles.controller';
 import { EditorialArticlesService } from './editorial/editorial-articles.service';
-import { LookbookHotspotsService } from './lookbooks/lookbook-hotspots.service';
 import type { MeilisearchService } from './search/meilisearch.service';
 
 function createTestConfig(): CatalogLookbookConfig {
@@ -65,7 +66,6 @@ function createTestConfig(): CatalogLookbookConfig {
 describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Scheduler & 3 Social Feeds (XML/CSV/JSON)', () => {
   let db: AtelierDbClient;
   let dataDir: string;
-  let hotspotsService: LookbookHotspotsService;
   let editorialService: EditorialArticlesService;
   let catalogService: CatalogService;
 
@@ -95,7 +95,7 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
 
     await db.query(
       `INSERT INTO categories (id, slug, name, description, sort_order, is_active)
-       VALUES ($1, 'ao-so-mi-lua', 'Áo Sơ Mi & Đầm Lụa', 'Lụa Bảo Lộc', 1, TRUE)`,
+       VALUES ($1, 'ao-so-mi-nam', 'Áo Sơ Mi & Quần Tây Nam', 'Cotton Oxford Nam', 1, TRUE)`,
       [catId],
     );
 
@@ -104,9 +104,9 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
          id, category_id, slug, name, description, fabric_composition,
          min_price_vnd, stock_status_summary, status, is_active, is_tryon_enabled
        ) VALUES
-         ($1, $4, 'ao-lua-kem-nga-special', 'Áo Lụa "Kem Ngà" & Cắt May <Thủ Công>', 'Mô tả có dấu phẩy, ngoặc "kép" & ký tự <XML>', '100% Lụa Bảo Lộc',
+         ($1, $4, 'ao-lua-kem-nga-special', 'Áo Sơ Mi "Kem Ngà" & Cắt May <Thủ Công>', 'Mô tả có dấu phẩy, ngoặc "kép" & ký tự <XML>', '100% Cotton Oxford',
           1850000, 'IN_STOCK', 'PUBLISHED', TRUE, TRUE),
-         ($2, $4, 'chan-vay-kem-sua-midi', 'Chân Váy Kem Sữa Midi', 'Váy xếp ly thanh lịch', '100% Linen Hữu Cơ',
+         ($2, $4, 'quan-tay-kem-sua-slim', 'Quần Tây Kem Sữa Slim', 'Quần xếp ly thanh lịch', '100% Linen Hữu Cơ',
           1450000, 'IN_STOCK', 'PUBLISHED', TRUE, TRUE),
          ($3, $4, 'san-pham-nhap-khong-feed', 'Bản Nháp Nội Bộ', 'Không được xuất feed', '100% Cotton',
           990000, 'IN_STOCK', 'DRAFT', TRUE, FALSE)`,
@@ -121,7 +121,7 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
       `INSERT INTO product_variants (id, product_id, color_name, color_family, color_hex, lookbook_main_url)
        VALUES
          ($1, $4, 'Kem Ngà', 'Kem', '#F4EFE6', '/images/products/ao-lua-kem-nga.webp'),
-         ($2, $5, 'Kem Sữa', 'Kem', '#EDE3D1', '/images/products/chan-vay-kem-sua.webp'),
+         ($2, $5, 'Kem Sữa', 'Kem', '#EDE3D1', '/images/products/quan-tay-kem-sua.webp'),
          ($3, $6, 'Đen Nháp', 'Đen', '#111111', '/images/products/draft.webp')`,
       [varSilkId, varLinenId, varDraftId, prodSilkId, prodLinenId, prodDraftId],
     );
@@ -160,9 +160,8 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
     } as unknown as MeilisearchService;
 
     const config = createTestConfig();
-    hotspotsService = new LookbookHotspotsService(mockDbService);
-    editorialService = new EditorialArticlesService(config, mockDbService, hotspotsService);
-    catalogService = new CatalogService(config, mockDbService, mockMeili, hotspotsService);
+    editorialService = new EditorialArticlesService(config, mockDbService);
+    catalogService = new CatalogService(config, mockDbService, mockMeili);
   }, 90_000);
 
   afterAll(async () => {
@@ -178,7 +177,7 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
       {
         slug: 'tap-chi-lua-thu-dong-2026',
         campaignId,
-        title: 'Tạp Chí Lụa Bảo Lộc Thu Đông 2026',
+        title: 'Tạp Chí Phong Cách Nam The CEO Thu Đông 2026',
         summary: 'Khám phá chất liệu lụa 22 momme và cách phối đồ công sở thanh lịch.',
         coverImageUrl: '/images/editorial/lua-thu-dong.webp',
         coverVideoUrl: 'http://localhost:4003/v1/media/public/atelier-public/raw/hero-video/demo.mp4',
@@ -186,7 +185,7 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
           {
             type: EditorialBlockType.HERO_TEXT,
             headingVi: 'Nghệ Thuật Dệt Lụa',
-            bodyVi: 'Tinh hoa thủ công từ cao nguyên Bảo Lộc.',
+            bodyVi: 'Tinh hoa cắt may công sở chuẩn phom nam Việt.',
             productIds: [],
             hotspots: [],
             sortOrder: 0,
@@ -355,5 +354,94 @@ describe('Stage 8 Catalog-Lookbook — Shoppable Editorial CMS, Auto-Expire, Sch
     const serialized = JSON.stringify(tiktok);
     expect(serialized).not.toContain('costPriceVnd');
     expect(serialized).not.toContain('supplierId');
+  });
+
+  it('enforces x-internal-secret on Editorial CRUD, non-public reads, and Editorial Hotspot writes while keeping public GET reads open', async () => {
+    const cfg = createTestConfig();
+    const editorialCtrl = new EditorialArticlesController(cfg, editorialService);
+    const validHeaders = { 'x-internal-secret': cfg.infra.internalServiceSecret };
+    const wrongHeaders = { 'x-internal-secret': 'wrong-secret' };
+
+    const draft = await editorialCtrl.createArticle(
+      {
+        slug: 'bai-nhap-bao-mat-sec-7',
+        title: 'Bài Nháp Bảo Mật #7',
+        status: EditorialArticleStatus.DRAFT,
+      },
+      validHeaders,
+    );
+    const draftId = draft.data!.id;
+
+    // Unauthenticated & wrong-secret calls to all 5 mutating editorial routes + non-public reads -> 403
+    for (const badHeaders of [{}, wrongHeaders]) {
+      await expect(editorialCtrl.listArticles({}, badHeaders)).rejects.toThrow(ForbiddenException);
+      await expect(editorialCtrl.getArticle(draftId, undefined, badHeaders)).rejects.toThrow(
+        ForbiddenException,
+      );
+      await expect(editorialCtrl.getArticle(draftId, 'false', badHeaders)).rejects.toThrow(
+        ForbiddenException,
+      );
+      await expect(
+        editorialCtrl.createArticle({ slug: 'unauth', title: 'Unauth' }, badHeaders),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        editorialCtrl.patchArticle(draftId, { title: 'Hacked' }, badHeaders),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        editorialCtrl.putArticle(draftId, { title: 'Hacked' }, badHeaders),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        editorialCtrl.upsertHotspots(draftId, { hotspots: [] }, badHeaders),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(editorialCtrl.deleteArticle(draftId, badHeaders)).rejects.toThrow(
+        ForbiddenException,
+      );
+    }
+
+    // Public storefront GET reads remain open without x-internal-secret (and exclude drafts)
+    const pubList = await editorialCtrl.listArticles({ publicOnly: 'true' }, {});
+    expect(pubList.success).toBe(true);
+    expect(pubList.data!.items.some((a) => a.id === draftId)).toBe(false);
+
+    const pubDetail = await editorialCtrl.getArticle('cam-nang-bao-quan-lua', 'true', {});
+    expect(pubDetail.data!.slug).toBe('cam-nang-bao-quan-lua');
+
+    // Valid x-internal-secret succeeds for draft read, update, hotspots write & delete
+    const adminRead = await editorialCtrl.getArticle(draftId, undefined, validHeaders);
+    expect(adminRead.data!.id).toBe(draftId);
+
+    const patched = await editorialCtrl.patchArticle(
+      draftId,
+      { title: 'Bài Nháp Đã Cập Nhật' },
+      validHeaders,
+    );
+    expect(patched.data!.title).toBe('Bài Nháp Đã Cập Nhật');
+
+    const hsRes = await editorialCtrl.upsertHotspots(
+      draftId,
+      {
+        hotspots: [
+          {
+            productId: prodSilkId,
+            pinXPct: 50,
+            pinYPct: 50,
+            labelVi: 'Áo Lụa',
+            sortOrder: 0,
+          },
+        ],
+      },
+      validHeaders,
+    );
+    expect(hsRes.data!.hotspots).toHaveLength(1);
+
+    const hsCleared = await editorialCtrl.upsertHotspots(
+      draftId,
+      { hotspots: [] },
+      validHeaders,
+    );
+    expect(hsCleared.data!.hotspots).toHaveLength(0);
+
+    const deleted = await editorialCtrl.deleteArticle(draftId, validHeaders);
+    expect(deleted.data).toEqual({ deleted: true, id: draftId });
   });
 });

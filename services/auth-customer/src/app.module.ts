@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AUTH_CONFIG_TOKEN, loadAuthCustomerConfig } from './config/env';
+import { AgencySettingsController } from './controllers/agency-settings.controller';
 import { AuthController } from './controllers/auth.controller';
 import { CustomerController } from './controllers/customer.controller';
 import { IamController } from './controllers/iam.controller';
@@ -16,6 +17,7 @@ import { LoyaltyService } from './loyalty/loyalty.service';
 import { RfmSegmentationService } from './loyalty/rfm.service';
 import { WishlistService } from './loyalty/wishlist.service';
 import { AuthCustomerController } from './service.controller';
+import { AgencySettingsVaultService } from './services/agency-settings-vault.service';
 import { AuditService } from './services/audit.service';
 import { AuthService } from './services/auth.service';
 import { CustomerService } from './services/customer.service';
@@ -28,6 +30,7 @@ import { OAuthService } from './services/oauth.service';
     AuthController,
     CustomerController,
     IamController,
+    AgencySettingsController,
     InternalAuthController,
     InternalCustomerController,
     CrmGrowthController,
@@ -44,6 +47,7 @@ import { OAuthService } from './services/oauth.service';
     AuditService,
     AuthService,
     OAuthService,
+    AgencySettingsVaultService,
     CustomerService,
     IamService,
     LoyaltyService,

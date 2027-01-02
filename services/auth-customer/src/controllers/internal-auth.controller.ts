@@ -5,8 +5,10 @@ import {
   HttpCode,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Post,
+  Query,
   Req,
 } from '@nestjs/common';
 import type { Request } from 'express';
@@ -17,24 +19,42 @@ import {
   createApiResponse,
   ErrorCode,
   GrantKolVipPerkInputSchema,
+  Role,
   type ApiResponse,
   type GrantKolVipPerkResult,
 } from '@atelier/contracts';
 import {
   ApiDomainException,
+  assertAuthInternalSecret,
   extractClientIp,
   getCorrelationIdFromRequest,
   parseWithZod,
 } from '../common/api-exception';
 import { AUTH_CONFIG_TOKEN, SERVICE_NAME, type AuthCustomerConfig } from '../config/env';
-import { constantTimeEqualString } from '../crypto/jwks.service';
+import {
+  JwksService,
+  type JwksRotationResult,
+} from '../crypto/jwks.service';
 import { AuditService, type AuditLogViewDto } from '../services/audit.service';
+import { MailService } from '../infra/mail.service';
 import { LoyaltyService } from '../loyalty/loyalty.service';
 import {
   CustomerService,
+  type MarketingRecipientDto,
   type TryOnQuotaViewDto,
   type UserCheckoutProfileDto,
 } from '../services/customer.service';
+
+const InternalMarketingRecipientsQuerySchema = z.object({
+  minLoyaltyTier: z
+    .preprocess(
+      (val) => (typeof val === 'string' && val.trim() ? val.trim().toUpperCase() : undefined),
+      z
+        .enum(['ALL', 'SLEEPING', 'MEMBER', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'])
+        .optional(),
+    )
+    .optional(),
+});
 
 const InternalGrantKolVipPerkBodySchema = GrantKolVipPerkInputSchema.partial({
   affiliateId: true,
@@ -70,28 +90,61 @@ const InternalPhase5AuditLogSchema = z.object({
   ipAddress: z.string().nullable().optional(),
 });
 
-@Controller('internal/auth')
+const InternalGuestOrderOtpEmailSchema = z.object({
+  email: z.string().trim().email(),
+  orderCode: z.string().trim().min(4).max(64),
+  otp: z.string().trim().regex(/^\d{6}$/, 'Mã OTP phải gồm đúng 6 chữ số.'),
+  ttlSeconds: z.coerce.number().int().min(30).max(3600).default(300),
+});
+
+const InternalJwksRotateBodySchema = z.object({
+  graceWindowSeconds: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(30 * 24 * 60 * 60)
+    .optional(),
+});
+
+@Controller('internal')
 export class InternalAuthController {
   constructor(
     @Inject(AUTH_CONFIG_TOKEN) private readonly config: AuthCustomerConfig,
     private readonly customerService: CustomerService,
     private readonly auditService: AuditService,
+    private readonly mailService: MailService,
+    @Optional() @Inject(JwksService) private readonly jwksService?: JwksService,
   ) {}
 
   private assertInternalSecret(req: Request): void {
-    const rawHeader = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
-    const expected = this.config.security.internalServiceSecret;
-    if (!candidate || !expected || !constantTimeEqualString(candidate, expected)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
-    }
+    assertAuthInternalSecret(req, this.config.security.internalServiceSecret);
   }
 
-  @Post('tryon-quota/bonus')
+  @Post('jwks/rotate')
+  @HttpCode(HttpStatus.OK)
+  rotateJwks(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): ApiResponse<JwksRotationResult> {
+    this.assertInternalSecret(req);
+    if (!this.jwksService) {
+      throw new ApiDomainException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.DEPENDENCY_UNAVAILABLE,
+        'JwksService chưa sẵn sàng để xoay vòng khóa JWKS.',
+      );
+    }
+    const input = parseWithZod(InternalJwksRotateBodySchema, body ?? {});
+    const correlationId = getCorrelationIdFromRequest(req);
+    const data = this.jwksService.rotateKeyPair(input.graceWindowSeconds);
+
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('auth/tryon-quota/bonus')
   @HttpCode(HttpStatus.OK)
   async grantTryOnQuotaBonus(
     @Body() body: unknown,
@@ -114,7 +167,7 @@ export class InternalAuthController {
     });
   }
 
-  @Get('users/:userId/checkout-profile')
+  @Get('auth/users/:userId/checkout-profile')
   async getUserCheckoutProfile(
     @Param('userId') userId: string,
     @Req() req: Request,
@@ -127,7 +180,7 @@ export class InternalAuthController {
     });
   }
 
-  @Post('audit-logs')
+  @Post('auth/audit-logs')
   @HttpCode(HttpStatus.CREATED)
   async createInternalAuditLog(
     @Body() body: unknown,
@@ -156,6 +209,45 @@ export class InternalAuthController {
       service: SERVICE_NAME,
     });
   }
+
+  @Post('auth/guest-order-otp-email')
+  @HttpCode(HttpStatus.OK)
+  async sendGuestOrderOtpEmail(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<{ sent: boolean; orderCode: string; ttlSeconds: number }>> {
+    this.assertInternalSecret(req);
+    const input = parseWithZod(InternalGuestOrderOtpEmailSchema, body);
+    const correlationId = getCorrelationIdFromRequest(req);
+
+    try {
+      await this.mailService.sendGuestOrderOtpEmail({
+        to: input.email,
+        orderCode: input.orderCode,
+        otp: input.otp,
+        ttlSeconds: input.ttlSeconds,
+      });
+    } catch (error) {
+      throw new ApiDomainException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.DEPENDENCY_UNAVAILABLE,
+        'Không thể gửi email OTP xác thực đơn hàng qua máy chủ SMTP lúc này.',
+        { detail: error instanceof Error ? error.message : String(error) },
+      );
+    }
+
+    return createApiResponse(
+      {
+        sent: true,
+        orderCode: input.orderCode,
+        ttlSeconds: input.ttlSeconds,
+      },
+      {
+        correlationId,
+        service: SERVICE_NAME,
+      },
+    );
+  }
 }
 
 @Controller('internal/customers')
@@ -163,19 +255,70 @@ export class InternalCustomerController {
   constructor(
     @Inject(AUTH_CONFIG_TOKEN) private readonly config: AuthCustomerConfig,
     private readonly loyaltyService: LoyaltyService,
+    @Optional() private readonly customerService?: CustomerService,
   ) {}
 
   private assertInternalSecret(req: Request): void {
-    const rawHeader = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
-    const expected = this.config.security.internalServiceSecret;
-    if (!candidate || !expected || !constantTimeEqualString(candidate, expected)) {
+    assertAuthInternalSecret(req, this.config.security.internalServiceSecret);
+  }
+
+  @Get('marketing-recipients')
+  async listMarketingRecipients(
+    @Query() rawQuery: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<MarketingRecipientDto[]>> {
+    this.assertInternalSecret(req);
+    if (!this.customerService) {
+      throw new ApiDomainException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.DEPENDENCY_UNAVAILABLE,
+        'CustomerService chưa sẵn sàng.',
+      );
+    }
+    const query = parseWithZod(InternalMarketingRecipientsQuerySchema, rawQuery ?? {});
+    const data = await this.customerService.listMarketingRecipients({
+      minLoyaltyTier:
+        query.minLoyaltyTier && query.minLoyaltyTier !== 'ALL'
+          ? query.minLoyaltyTier
+          : undefined,
+    });
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  private assertSuperAdminWithMfaHeaders(req: Request): {
+    actorId: string | null;
+    actorEmail: string | null;
+  } {
+    const rolesRaw = [req.headers['x-actor-roles'], req.headers['x-user-role'], req.headers['x-user-roles']]
+      .flat()
+      .filter((v): v is string => typeof v === 'string')
+      .join(',');
+    const roles = rolesRaw.split(',').map((r) => r.trim().toUpperCase()).filter(Boolean);
+    if (!roles.includes(Role.SUPER_ADMIN)) {
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
+        'Chỉ SUPER_ADMIN đã xác thực 2FA mới được phép cấp đặc quyền KOL DIAMOND.',
       );
     }
+    const mfaRaw = req.headers['x-mfa-verified'];
+    const mfaVal = (Array.isArray(mfaRaw) ? mfaRaw[0] : mfaRaw)?.trim().toLowerCase();
+    if (mfaVal !== 'true') {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Cấp đặc quyền KOL DIAMOND bắt buộc phiên SUPER_ADMIN đã xác thực 2 lớp (2FA).',
+      );
+    }
+    const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
+    const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
+    return {
+      actorId: (Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null,
+      actorEmail: (Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null,
+    };
   }
 
   @Post(':id/kol-vip-perk')
@@ -186,16 +329,11 @@ export class InternalCustomerController {
     @Req() req: Request,
   ): Promise<ApiResponse<GrantKolVipPerkResult>> {
     this.assertInternalSecret(req);
+    const verifiedActor = this.assertSuperAdminWithMfaHeaders(req);
     const input = parseWithZod(InternalGrantKolVipPerkBodySchema, body ?? {});
     const correlationId = getCorrelationIdFromRequest(req);
-    const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
-    const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
-    const actorId =
-      input.actorId ??
-      ((Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null);
-    const actorEmail =
-      input.actorEmail ??
-      ((Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null);
+    const actorId = verifiedActor.actorId ?? input.actorId ?? null;
+    const actorEmail = verifiedActor.actorEmail ?? input.actorEmail ?? null;
 
     const data = await this.loyaltyService.grantKolVipPerk({
       userId: id,

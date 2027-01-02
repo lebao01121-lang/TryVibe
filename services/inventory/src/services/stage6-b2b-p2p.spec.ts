@@ -7,10 +7,7 @@ import {
   InventoryLedgerReason,
   PoRevisionDtoSchema,
   PurchaseOrderCreatedSource,
-  PurchaseOrderStatus,
   ReturnToVendorDtoSchema,
-  RfqQuoteDtoSchema,
-  RfqRequestDtoSchema,
   RtvStatus,
   SupplierDebitNoteDtoSchema,
   SupplierDebitNoteStatus,
@@ -19,7 +16,6 @@ import {
   SupplierKycProfileSchema,
   SupplierPayableStatus,
   SupplierPaymentInstallmentDtoSchema,
-  SupplierShipmentAsnDtoSchema,
   SupplierSkuCatalogItemSchema,
   SupplierSlaSnapshotDtoSchema,
   SupplierStatementDtoSchema,
@@ -33,10 +29,8 @@ import {
   createIsolatedPgClient,
   type AtelierDbClient,
 } from '@atelier/db-client';
-import type { Request } from 'express';
 import type { InventoryConfig } from '../config/env';
-import { PartnerB2bProcurementController } from '../controllers/b2b-procurement.controller';
-import { seedInventoryDatabase } from '../db/seed';
+import { seedInventoryDatabase } from '../../test/fixtures/seed';
 import type { InventoryDatabaseService } from '../infra/database.service';
 import type { InventoryRabbitMqService } from '../infra/rabbitmq.service';
 import type { InventoryRedisService } from '../infra/redis.service';
@@ -63,7 +57,6 @@ interface Stage6Harness {
   procurementService: ProcurementService;
   sourcingService: B2bSourcingService;
   financeService: B2bFinanceService;
-  partnerController: PartnerB2bProcurementController;
 }
 
 describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isolation (Real PGlite — DoD #4 & DoD #5)', () => {
@@ -116,8 +109,8 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
         `INSERT INTO suppliers (
           id, code, name, contact_email, lead_time_days, payment_terms_days, defect_rate_pct,
           status, is_active, legal_name, tax_code, kyc_status, payment_term_code, otif_target_pct, sla_tier
-         ) VALUES ($1, 'SUP-A-SILK', 'Xưởng Lụa Bảo Lộc A', 'sup-a@atelier.local', 5, 30, 0,
-           'ACTIVE', TRUE, 'Cty TNHH Lụa Bảo Lộc A', '5801428910', 'VERIFIED', '30_70', 95, 'A')
+         ) VALUES ($1, 'SUP-A-SILK', 'Xưởng Dệt Kim Kỹ Thuật Nam A', 'sup-a@atelier.local', 5, 30, 0,
+           'ACTIVE', TRUE, 'Cty TNHH Dệt Kim Kỹ Thuật Nam A', '5801428910', 'VERIFIED', '30_70', 95, 'A')
          ON CONFLICT (id) DO NOTHING`,
         [SUP_A_ID],
       );
@@ -192,7 +185,6 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     const procurementService = new ProcurementService(config, dbService, redis, rabbitmq);
     const sourcingService = new B2bSourcingService(dbService);
     const financeService = new B2bFinanceService(dbService);
-    const partnerController = new PartnerB2bProcurementController(sourcingService, financeService);
 
     const harness: Stage6Harness = {
       db,
@@ -202,13 +194,12 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
       procurementService,
       sourcingService,
       financeService,
-      partnerController,
     };
     activeHarnesses.push(harness);
     return harness;
   }
 
-  it('DoD #4: executes complete B2B Procure-to-Pay E2E lifecycle (KYC/MOQ -> RFQ -> Quote -> Award PO -> Counter-Offer -> Approve -> ASN + Packing List PDF -> GRN -> 3-Way Match -> RTV + Debit Note -> 2 AP Installments -> Statement Confirm -> SLA OTIF & defect_rate_pct auto-update)', async () => {
+  it('DoD #4: executes complete Admin Procure-to-Pay E2E lifecycle (KYC/MOQ -> PO + Revision -> GRN -> 3-Way Match -> RTV + Debit Note -> 2 AP Installments -> Monthly Statement -> SLA OTIF & defect_rate_pct auto-update)', async () => {
     const {
       db,
       inventoryService,
@@ -226,12 +217,10 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
         bankAccountHolder: 'CTY TNHH LUA BAO LOC A',
         contractNo: 'HD-S6-2026-001',
       },
-      { isPartnerSelfService: true },
     );
     expect(SupplierKycProfileSchema.safeParse(updatedProfile).success).toBe(true);
     expect(updatedProfile.bankAccountNo).toBe('0561000999888');
-    // Partner self-service cannot override contractNo
-    expect(updatedProfile.contractNo).toBeNull();
+    expect(updatedProfile.contractNo).toBe('HD-S6-2026-001');
 
     const catalogItem = await sourcingService.upsertSupplierCatalogItem(SUP_A_ID, {
       skuId: SKU_SILK,
@@ -262,134 +251,50 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(autoPricedPo.items[0].unitCostVnd).toBe(540_000);
     expect(autoPricedPo.totalAmountVnd).toBe(35 * 540_000);
 
-    // 2. Admin creates & publishes RFQ targeting Supplier A & Supplier B
+    // 2. Admin creates PO -> revises price to 500,000 -> confirms internally
     const futureDate = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
-    const rfq = await sourcingService.createRfq(
+    const po = await procurementService.createPurchaseOrder(
       {
-        title: 'RFQ Tái nhập Áo Lụa Tơ Tằm BST Đông 2026',
+        supplierId: SUP_A_ID,
         warehouseCode: 'CENTRAL_WH',
-        invitedSupplierIds: [SUP_A_ID, SUP_B_ID],
-        targetDeliveryDate: futureDate,
-        quoteDeadlineAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
-        publishImmediately: true,
-        items: [{ skuId: SKU_SILK, requestedQty: 20, targetUnitCostVnd: 520_000 }],
+        expectedDeliveryDate: futureDate,
+        createdSource: PurchaseOrderCreatedSource.USER,
+        items: [{ skuId: SKU_SILK, orderedQty: 20, unitCostVnd: 520_000 }],
       },
-      { actorId: 'wh-mgr-1' },
+      { forceAiDraft: false, actorId: 'wh-mgr-1', correlationId: 'corr-s6-po' },
     );
-    expect(RfqRequestDtoSchema.safeParse(rfq).success).toBe(true);
-    expect(rfq.status).toBe('RFQ_OPEN');
+    const poId = po.id;
+    const poItemId = po.items[0].id;
 
-    // 3. Partner A & Partner B submit competing quotes; Partner A MUST NOT see Partner B's quote
-    const quoteA = await sourcingService.submitPartnerRfqQuote(
-      SUP_A_ID,
-      rfq.id,
-      {
-        leadTimeDays: 4,
-        proposedDeliveryDate: futureDate,
-        note: 'Giao lụa loại 1 Bảo Lộc',
-        items: [{ skuId: SKU_SILK, quotedQty: 20, moq: 10, unitCostVnd: 520_000 }],
-      },
-      { actorId: 'sup-a-user' },
-    );
-    expect(RfqQuoteDtoSchema.safeParse(quoteA).success).toBe(true);
-    expect(quoteA.totalQuotedVnd).toBe(10_400_000);
-
-    const quoteB = await sourcingService.submitPartnerRfqQuote(
-      SUP_B_ID,
-      rfq.id,
-      {
-        leadTimeDays: 6,
-        items: [{ skuId: SKU_SILK, quotedQty: 20, moq: 10, unitCostVnd: 570_000 }],
-      },
-      { actorId: 'sup-b-user' },
-    );
-    expect(quoteB.totalQuotedVnd).toBe(11_400_000);
-
-    const partnerARfqView = await sourcingService.getPartnerRfq(SUP_A_ID, rfq.id);
-    expect(partnerARfqView.quotes).toHaveLength(1);
-    expect(partnerARfqView.quotes[0].supplierId).toBe(SUP_A_ID);
-
-    // 4. Admin awards RFQ to Partner A -> auto-creates PO in CHO_NCC_XAC_NHAN linked via rfq_id
-    const awarded = await sourcingService.awardRfq(
-      rfq.id,
-      { quoteId: quoteA.id, note: 'Chọn xưởng A giá tốt & lead time 4 ngày' },
-      { actorId: 'wh-mgr-1' },
-    );
-    expect(awarded.rfq.status).toBe('RFQ_AWARDED');
-    expect(awarded.purchaseOrder.rfqId).toBe(rfq.id);
-    expect(awarded.purchaseOrder.status).toBe(PurchaseOrderStatus.CHO_NCC_XAC_NHAN);
-    expect(awarded.purchaseOrder.totalAmountVnd).toBe(10_400_000);
-    const poId = awarded.purchaseOrder.id;
-    const poItemId = awarded.purchaseOrder.items[0].id;
-
-    // 5. Partner A submits Counter-Offer (20 units @ 500,000 VND) -> PO moves to NEGOTIATING
-    const counterRes = await sourcingService.submitPartnerPoCounterOffer(
-      SUP_A_ID,
+    const revRes = await sourcingService.adminRevisePurchaseOrder(
       poId,
       {
         proposedDeliveryDate: futureDate,
         reason: 'Chiết khấu trực tiếp 20.000đ/sp khi giao đủ 1 đợt',
         items: [{ poItemId, skuId: SKU_SILK, proposedQty: 20, proposedUnitCostVnd: 500_000 }],
       },
-      { actorId: 'sup-a-user' },
+      { actorId: 'wh-mgr-1' },
     );
-    expect(PoRevisionDtoSchema.safeParse(counterRes.revision).success).toBe(true);
-    expect(counterRes.poStatus).toBe(PurchaseOrderStatus.NEGOTIATING);
-    expect(counterRes.revisionNo).toBe(2);
+    expect(PoRevisionDtoSchema.safeParse(revRes.revision).success).toBe(true);
 
-    // 6. Admin ACCEPTS Counter-Offer -> PO lines updated to 500,000 & status -> NCC_DA_XAC_NHAN
     const decided = await sourcingService.decidePoRevision(
       poId,
-      counterRes.revision.id,
+      revRes.revision.id,
       { decision: 'ACCEPT', note: 'Đồng ý mức giá chiết khấu 500.000đ/sp' },
       { actorId: 'wh-mgr-1' },
     );
-    expect(decided.poStatus).toBe(PurchaseOrderStatus.NCC_DA_XAC_NHAN);
     expect(decided.totalAmountVnd).toBe(10_000_000);
 
-    // 7. Partner A creates & dispatches ASN (batchCode + carton labels) -> PO -> IN_TRANSIT + Packing List PDF
-    const asn = await sourcingService.createPartnerAsn(
-      SUP_A_ID,
-      {
-        poId,
-        carrierName: 'Xe tải Atelier Express',
-        vehicleOrTracking: '49C-889.99',
-        driverPhone: '0909888777',
-        cartonCount: 2,
-        etaDate: futureDate,
-        dispatchImmediately: true,
-        items: [
-          {
-            poItemId,
-            skuId: SKU_SILK,
-            shippedQty: 20,
-            batchCode: 'BATCH-S6-SILK-01',
-            cartonLabelCode: 'CTN-SILK-01',
-          },
-        ],
-      },
-      { actorId: 'sup-a-user' },
+    await procurementService.confirmPurchaseOrderInternal(
+      poId,
+      { confirmedDeliveryDate: futureDate },
+      { actorId: 'wh-mgr-1', correlationId: 'corr-s6-confirm' },
     );
-    expect(SupplierShipmentAsnDtoSchema.safeParse(asn).success).toBe(true);
-    expect(asn.status).toBe('IN_TRANSIT');
 
-    const poAfterAsn = await procurementService.getPurchaseOrderById(poId);
-    expect(poAfterAsn.status).toBe(PurchaseOrderStatus.IN_TRANSIT);
-
-    const { pdfBuffer } = await sourcingService.generateAsnPackingListPdfBuffer(asn.id, SUP_A_ID);
-    const pdfText = pdfBuffer.toString('utf8');
-    expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
-    expect(pdfText.includes('%%EOF')).toBe(true);
-    expect(pdfText.includes(asn.asnNumber)).toBe(true);
-    expect(pdfText.includes('BATCH-S6-SILK-01')).toBe(true);
-
-    // 8. Warehouse creates GRN linked to ASN: received 20 = accepted 18 + rejectedDefect 2 + freight 180,000
-    //    Effective unit cost = 500,000 + (180,000 / 18) = 510,000 VND!
-    //    Payable = 18 * 500,000 = 9,000,000 VND!
+    // 3. Warehouse creates GRN: received 20 = accepted 18 + rejectedDefect 2 + freight 180,000
     const grn = await procurementService.createGoodsReceipt(
       {
         poId,
-        asnId: asn.id,
         warehouseCode: 'CENTRAL_WH',
         freightCostVnd: 180_000,
         importDutyVnd: 0,
@@ -410,17 +315,13 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
       },
       { actorId: 'wh-mgr-1', correlationId: 'corr-s6-grn' },
     );
-    expect(grn.asnId).toBe(asn.id);
     expect(grn.totalAcceptedQty).toBe(18);
     expect(grn.totalRejectedQty).toBe(2);
     expect(grn.payableAmountVnd).toBe(9_000_000);
     expect(grn.payableId).toBeTruthy();
 
-    const asnAfterGrn = await sourcingService.getAsnById(asn.id);
-    expect(asnAfterGrn.status).toBe('RECEIVED');
-
-    // 9. Supplier Invoice & 3-Way Match: first mismatched -> VARIANCE_HOLD, then exact -> MATCHED + AP_APPROVED
-    const badInv = await financeService.submitPartnerInvoice(
+    // 4. Supplier Invoice & 3-Way Match: first mismatched -> VARIANCE_HOLD, then exact -> MATCHED + AP_APPROVED
+    const badInv = await financeService.submitSupplierInvoice(
       SUP_A_ID,
       {
         poId,
@@ -428,11 +329,11 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
         invoiceNumber: 'INV-S6-BAD-001',
         invoiceSymbol: '1C26TAA',
         invoiceDate: futureDate,
-        subtotalVnd: 9_500_000, // +500,000 mismatch!
+        subtotalVnd: 9_500_000,
         vatRatePct: 8,
         lines: [{ poItemId, skuId: SKU_SILK, invoicedQty: 18, unitPriceVnd: 527_778 }],
       },
-      { actorId: 'sup-a-user' },
+      { actorId: 'admin-finance' },
     );
     expect(SupplierInvoiceDtoSchema.safeParse(badInv.invoice).success).toBe(true);
     expect(ThreeWayMatchResultSchema.safeParse(badInv.matchResult).success).toBe(true);
@@ -440,7 +341,7 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(badInv.matchResult.varianceVnd).toBe(500_000);
     expect(badInv.matchResult.payableStatus).toBe(SupplierPayableStatus.VARIANCE_HOLD);
 
-    const goodInv = await financeService.submitPartnerInvoice(
+    const goodInv = await financeService.submitSupplierInvoice(
       SUP_A_ID,
       {
         poId,
@@ -452,7 +353,7 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
         vatRatePct: 8,
         lines: [{ poItemId, skuId: SKU_SILK, invoicedQty: 18, unitPriceVnd: 500_000 }],
       },
-      { actorId: 'sup-a-user' },
+      { actorId: 'admin-finance' },
     );
     expect(goodInv.matchResult.matchStatus).toBe(SupplierInvoiceMatchStatus.MATCHED);
     expect(goodInv.matchResult.matched).toBe(true);
@@ -518,15 +419,6 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(cardAfterRtv.equation?.qtyVariance).toBe(0);
     expect(cardAfterRtv.equation?.valueVarianceVnd).toBe(0);
 
-    // Partner A acknowledges RTV
-    const ackRtv = await financeService.acknowledgePartnerRtv(
-      SUP_A_ID,
-      rtvDraft.id,
-      { note: 'Đã nhận lại 2 áo lỗi và xác nhận cấn trừ Debit Note' },
-      { actorId: 'sup-a-user' },
-    );
-    expect(ackRtv.status).toBe(RtvStatus.SUPPLIER_ACKNOWLEDGED);
-
     // 11. AP Multi-Installment Payments (2 installments: 3,000,000 -> PARTIALLY_PAID, then 5,000,000 -> PAID)
     const pay1 = await financeService.recordPayableInstallment(grn.payableId!, {
       amountVnd: 3_000_000,
@@ -566,14 +458,6 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(stmt.paidTotalVnd).toBe(8_000_000);
     expect(stmt.closingBalanceVnd).toBe(0);
 
-    const confirmedStmt = await financeService.confirmPartnerStatement(
-      SUP_A_ID,
-      stmt.id,
-      { note: 'Số liệu công nợ tháng hoàn toàn khớp' },
-      { actorId: 'sup-a-user' },
-    );
-    expect(confirmedStmt.status).toBe(SupplierStatementStatus.SUPPLIER_CONFIRMED);
-
     // 13. SLA Scorecard recomputation -> updates suppliers.sla_tier & defect_rate_pct
     const scorecard = await financeService.getSupplierSlaScorecard(SUP_A_ID, {
       periodMonth: currentYm,
@@ -610,11 +494,10 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
       },
       { forceAiDraft: false, actorId: 'wh-mgr-1', correlationId: 'corr-trf-po' },
     );
-    await procurementService.confirmPartnerPurchaseOrder(
-      SUP_A_ID,
+    await procurementService.confirmPurchaseOrderInternal(
       po.id,
       { confirmedDeliveryDate: '2026-12-20' },
-      { actorId: 'sup-a', correlationId: 'corr-trf-conf' },
+      { actorId: 'wh-mgr-1', correlationId: 'corr-trf-conf' },
     );
     await procurementService.createGoodsReceipt(
       {
@@ -747,225 +630,6 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(reasons.has(InventoryLedgerReason.TRANSFER_IN)).toBe(true);
   }, 90_000);
 
-  it('DoD #5: enforces strict 403 Forbidden cross-supplier isolation on RFQ/PO/ASN/Invoice/RTV/Statement/Payable and 0 NHAP_AI visibility', async () => {
-    const {
-      procurementService,
-      sourcingService,
-      financeService,
-      partnerController,
-    } = await createStage6Harness();
-
-    const futureDate = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
-
-    // Create Supplier-B-only RFQ
-    const rfqB = await sourcingService.createRfq(
-      {
-        title: 'RFQ Riêng Xưởng B',
-        warehouseCode: 'CENTRAL_WH',
-        invitedSupplierIds: [SUP_B_ID],
-        targetDeliveryDate: futureDate,
-        publishImmediately: true,
-        items: [{ skuId: SKU_LINEN, requestedQty: 15, targetUnitCostVnd: 500_000 }],
-      },
-      { actorId: 'admin-1' },
-    );
-
-    // Create Supplier-B NHAP_AI draft PO AND Supplier-B Confirmed PO -> ASN -> GRN -> Invoice -> RTV -> Statement
-    const draftPoB = await procurementService.createPurchaseOrder(
-      {
-        supplierId: SUP_B_ID,
-        warehouseCode: 'CENTRAL_WH',
-        expectedDeliveryDate: futureDate,
-        createdSource: PurchaseOrderCreatedSource.AI_COPILOT,
-        items: [{ skuId: SKU_LINEN, orderedQty: 10, unitCostVnd: 500_000 }],
-      },
-      { forceAiDraft: true, actorId: 'ai-copilot', correlationId: 'corr-iso-draft' },
-    );
-
-    const poB = await procurementService.createPurchaseOrder(
-      {
-        supplierId: SUP_B_ID,
-        warehouseCode: 'CENTRAL_WH',
-        expectedDeliveryDate: futureDate,
-        createdSource: PurchaseOrderCreatedSource.USER,
-        items: [{ skuId: SKU_LINEN, orderedQty: 10, unitCostVnd: 500_000 }],
-      },
-      { forceAiDraft: false, actorId: 'admin-1', correlationId: 'corr-iso-po' },
-    );
-    await procurementService.confirmPartnerPurchaseOrder(
-      SUP_B_ID,
-      poB.id,
-      { confirmedDeliveryDate: futureDate },
-      { actorId: 'sup-b-user', correlationId: 'corr-iso-conf' },
-    );
-    const asnB = await sourcingService.createPartnerAsn(
-      SUP_B_ID,
-      {
-        poId: poB.id,
-        carrierName: 'Truck B',
-        vehicleOrTracking: '29C-123.45',
-        etaDate: futureDate,
-        dispatchImmediately: false,
-        items: [{ poItemId: poB.items[0].id, skuId: SKU_LINEN, shippedQty: 10, batchCode: 'LOT-B-01' }],
-      },
-      { actorId: 'sup-b-user' },
-    );
-    const grnB = await procurementService.createGoodsReceipt(
-      {
-        poId: poB.id,
-        warehouseCode: 'CENTRAL_WH',
-        freightCostVnd: 0,
-        importDutyVnd: 0,
-        packagingCostVnd: 0,
-        otherLandedCostVnd: 0,
-        items: [
-          {
-            poItemId: poB.items[0].id,
-            skuId: SKU_LINEN,
-            receivedQty: 10,
-            acceptedQty: 9,
-            rejectedDefectQty: 1,
-            batchCode: 'LOT-B-01',
-          },
-        ],
-      },
-      { actorId: 'wh-mgr-1', correlationId: 'corr-iso-grn' },
-    );
-    const invB = await financeService.submitPartnerInvoice(
-      SUP_B_ID,
-      {
-        poId: poB.id,
-        grnId: grnB.id,
-        invoiceNumber: 'INV-SUPB-001',
-        invoiceDate: futureDate,
-        subtotalVnd: 4_500_000,
-      },
-      { actorId: 'sup-b-user' },
-    );
-    const rtvB = await financeService.createRtv(
-      {
-        supplierId: SUP_B_ID,
-        poId: poB.id,
-        grnId: grnB.id,
-        warehouseCode: 'CENTRAL_WH',
-        reason: 'Lỗi vải xưởng B',
-        items: [{ skuId: SKU_LINEN, qty: 1, unitCostVnd: 500_000, defectReasonCode: 'FABRIC_HOLE' }],
-      },
-      { actorId: 'wh-mgr-1' },
-    );
-    await financeService.shipRtv(rtvB.id, { payableId: grnB.payableId! }, { actorId: 'wh-mgr-1' });
-    const stmtB = await financeService.generateMonthlyStatement(
-      { supplierId: SUP_B_ID, periodMonth: new Date().toISOString().slice(0, 7) },
-      { actorId: 'admin-1' },
-    );
-
-    // 1. ZERO NHAP_AI visibility for Supplier B itself!
-    const supBPos = await procurementService.listPartnerPurchaseOrders(SUP_B_ID);
-    expect(supBPos.some((p) => p.status === PurchaseOrderStatus.NHAP_AI)).toBe(false);
-    expect(supBPos.some((p) => p.id === draftPoB.id)).toBe(false);
-    await expect(procurementService.getPartnerPurchaseOrder(SUP_B_ID, draftPoB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.PO_DRAFT_FORBIDDEN_FOR_SUPPLIER,
-    });
-    await expect(
-      sourcingService.submitPartnerPoCounterOffer(SUP_B_ID, draftPoB.id, {
-        reason: 'Trying to touch NHAP_AI',
-        items: [{ skuId: SKU_LINEN, proposedQty: 10, proposedUnitCostVnd: 480_000 }],
-      }),
-    ).rejects.toMatchObject({ status: 403 });
-
-    // 2. Partner A accessing ANY Partner B resource MUST receive 403 Forbidden!
-    expect(await sourcingService.listPartnerRfqs(SUP_A_ID)).toEqual([]);
-    await expect(sourcingService.getPartnerRfq(SUP_A_ID, rfqB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(
-      sourcingService.submitPartnerRfqQuote(SUP_A_ID, rfqB.id, {
-        items: [{ skuId: SKU_LINEN, quotedQty: 15, unitCostVnd: 490_000 }],
-      }),
-    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
-
-    await expect(procurementService.getPartnerPurchaseOrder(SUP_A_ID, poB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(
-      sourcingService.submitPartnerPoCounterOffer(SUP_A_ID, poB.id, {
-        reason: 'Cross-tenant counter offer',
-        items: [{ skuId: SKU_LINEN, proposedQty: 10, proposedUnitCostVnd: 400_000 }],
-      }),
-    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
-    await expect(sourcingService.listPoRevisions(poB.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-
-    await expect(sourcingService.getAsnById(asnB.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(sourcingService.dispatchPartnerAsn(SUP_A_ID, asnB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(sourcingService.generateAsnPackingListPdfBuffer(asnB.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-
-    await expect(financeService.getInvoiceById(invB.invoice.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(
-      financeService.submitPartnerInvoice(SUP_A_ID, {
-        poId: poB.id,
-        invoiceNumber: 'INV-HIJACK-001',
-        invoiceDate: futureDate,
-        subtotalVnd: 4_500_000,
-      }),
-    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
-
-    await expect(financeService.getRtvById(rtvB.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(financeService.acknowledgePartnerRtv(SUP_A_ID, rtvB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-
-    await expect(financeService.getStatementById(stmtB.id, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(financeService.confirmPartnerStatement(SUP_A_ID, stmtB.id)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(
-      financeService.disputePartnerStatement(SUP_A_ID, stmtB.id, { reason: 'Cross-tenant dispute' }),
-    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
-
-    await expect(financeService.listPayableInstallments(grnB.payableId!, SUP_A_ID)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-
-    // 3. Controller-level spoofed query/body supplierId override MUST be blocked with 403!
-    const reqSupA = {
-      headers: { 'x-supplier-id': SUP_A_ID, 'x-user-id': 'sup-a-user' },
-    } as unknown as Request;
-    await expect(partnerController.listPartnerRfqs(SUP_B_ID, reqSupA)).rejects.toMatchObject({
-      status: 403,
-      code: ErrorCode.FORBIDDEN,
-    });
-    await expect(
-      partnerController.updatePartnerProfile({ supplierId: SUP_B_ID, bankName: 'Spoofed' }, reqSupA),
-    ).rejects.toMatchObject({ status: 403, code: ErrorCode.FORBIDDEN });
-  }, 90_000);
-
   it('seeds Stage 6 KYC profiles, MOQ price tiers, sample RFQ & SLA baseline 2x idempotently with 0 errors', async () => {
     const { db } = await createStage6Harness({ skipBaseFixtures: true });
 
@@ -1039,11 +703,10 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
     expect(poAfterRev.rows[0].payment_term_code).toBe('NET_45');
 
     // Confirm PO & GRN exact 5 + 5 = 10 units (5,000,000 VND)
-    await procurementService.confirmPartnerPurchaseOrder(
-      SUP_A_ID,
+    await procurementService.confirmPurchaseOrderInternal(
       po.id,
       { confirmedDeliveryDate: futureDate },
-      { actorId: 'sup-a-1', correlationId: 'corr-audit-conf' },
+      { actorId: 'admin-1', correlationId: 'corr-audit-conf' },
     );
     const poItemsRes = await db.query<{ id: string; sku_id: string }>(
       'SELECT id, sku_id FROM purchase_order_items WHERE po_id = $1',
@@ -1070,7 +733,7 @@ describe('Stage 6 B2B Procure-to-Pay, 2-Step Transfers & Strict Tenant 403 Isola
 
     // INV-6: Invoice offsets +2 on SKU_SILK and -2 on SKU_LINEN (aggregate qty = 10, aggregate VND = 5,000,000!)
     // 3-Way Match MUST detect per-SKU line qty mismatch and hold as VARIANCE_HOLD!
-    const invRes = await financeService.submitPartnerInvoice(
+    const invRes = await financeService.submitSupplierInvoice(
       SUP_A_ID,
       {
         poId: po.id,

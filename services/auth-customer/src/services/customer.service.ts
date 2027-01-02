@@ -2,7 +2,9 @@ import * as crypto from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   AuditActorType,
+  computeYaMeVipDiscountPct,
   ErrorCode,
+  normalizeLoyaltyTier,
   Role,
   UserStatus,
   type AdminCustomerSummaryDto,
@@ -25,10 +27,12 @@ interface BodyProfileRow {
   user_id: string;
   height_cm: number;
   weight_kg: number;
+  chest_cm: number | null;
   bust_cm: number | null;
   waist_cm: number | null;
   hip_cm: number | null;
   shoulder_cm: number | null;
+  foot_length_cm: number | null;
   fit_preference: FitPreference;
   updated_at: Date | string;
 }
@@ -63,14 +67,17 @@ function toIso(value: Date | string): string {
 }
 
 function mapBodyProfile(row: BodyProfileRow): CustomerBodyProfileDto {
+  const chest = row.chest_cm ?? row.bust_cm ?? null;
   return {
     userId: row.user_id,
     heightCm: Number(row.height_cm),
     weightKg: Number(row.weight_kg),
+    chestCm: chest !== null ? Number(chest) : null,
     bustCm: row.bust_cm !== null ? Number(row.bust_cm) : null,
     waistCm: row.waist_cm !== null ? Number(row.waist_cm) : null,
     hipCm: row.hip_cm !== null ? Number(row.hip_cm) : null,
     shoulderCm: row.shoulder_cm !== null ? Number(row.shoulder_cm) : null,
+    footLengthCm: row.foot_length_cm !== null && row.foot_length_cm !== undefined ? Number(row.foot_length_cm) : null,
     fitPreference: row.fit_preference,
     updatedAt: toIso(row.updated_at),
   };
@@ -95,15 +102,36 @@ function mapAddress(row: AddressRow): CustomerAddressDto {
   };
 }
 
+export interface MarketingRecipientDto {
+  userId: string;
+  email: string;
+  phone: string | null;
+  fullName: string;
+  loyaltyTier: LoyaltyTier;
+}
+
 export interface TryOnQuotaViewDto extends TryOnQuotaDto {
   remaining: number;
 }
+
+const MARKETING_TIER_RANK: Record<string, number> = {
+  SLEEPING: 0,
+  MEMBER: 1,
+  BRONZE: 1,
+  SILVER: 2,
+  GOLD: 3,
+  PLATINUM: 4,
+  DIAMOND: 5,
+};
 
 export interface UserCheckoutProfileDto {
   userId: string;
   email: string;
   fullName: string;
   loyaltyTier: LoyaltyTier;
+  vipDiscountPct: number;
+  lifetimeSpendVnd: number;
+  rolling12mSpendVnd: number;
   codTrustScore: number;
   status: string;
   availableLoyaltyPoints?: number;
@@ -164,17 +192,20 @@ export class CustomerService {
     userId: string,
     input: UpdateBodyProfileRequest,
   ): Promise<CustomerBodyProfileDto> {
+    const chestVal = input.chestCm ?? input.bustCm ?? null;
     const res = await this.db.query<BodyProfileRow>(
       `INSERT INTO customer_body_profiles (
-        user_id, height_cm, weight_kg, bust_cm, waist_cm, hip_cm, shoulder_cm, fit_preference, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        user_id, height_cm, weight_kg, chest_cm, bust_cm, waist_cm, hip_cm, shoulder_cm, foot_length_cm, fit_preference, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
       ON CONFLICT (user_id) DO UPDATE
       SET height_cm = EXCLUDED.height_cm,
           weight_kg = EXCLUDED.weight_kg,
+          chest_cm = EXCLUDED.chest_cm,
           bust_cm = EXCLUDED.bust_cm,
           waist_cm = EXCLUDED.waist_cm,
           hip_cm = EXCLUDED.hip_cm,
           shoulder_cm = EXCLUDED.shoulder_cm,
+          foot_length_cm = EXCLUDED.foot_length_cm,
           fit_preference = EXCLUDED.fit_preference,
           updated_at = NOW()
       RETURNING *`,
@@ -182,10 +213,12 @@ export class CustomerService {
         userId,
         input.heightCm,
         input.weightKg,
-        input.bustCm ?? null,
+        chestVal,
+        input.bustCm ?? chestVal,
         input.waistCm ?? null,
         input.hipCm ?? null,
         input.shoulderCm ?? null,
+        input.footLengthCm ?? null,
         input.fitPreference,
       ],
     );
@@ -521,14 +554,18 @@ export class CustomerService {
       id: string;
       email: string;
       full_name: string;
-      loyalty_tier: LoyaltyTier;
+      loyalty_tier: string;
       cod_trust_score: number;
       status: string;
       referral_code: string | null;
       available_points: number | string | null;
+      lifetime_spend_vnd: number | string | null;
+      rolling_12m_spend_vnd: number | string | null;
+      vip_discount_pct: number | string | null;
     }>(
       `SELECT u.id, u.email, u.full_name, u.loyalty_tier, u.cod_trust_score, u.status,
-              u.referral_code, lw.available_points
+              u.referral_code, lw.available_points, lw.lifetime_spend_vnd,
+              lw.rolling_12m_spend_vnd, lw.vip_discount_pct
        FROM users u
        LEFT JOIN loyalty_wallets lw ON lw.user_id = u.id
        WHERE u.id = $1`,
@@ -543,12 +580,18 @@ export class CustomerService {
       );
     }
 
-    const row = res.rows[0];
+    const row = res.rows[0]!;
+    const lifetimeSpendVnd = Math.max(0, Math.round(Number(row.lifetime_spend_vnd ?? 0)));
+    const rolling12mSpendVnd = Math.max(0, Math.round(Number(row.rolling_12m_spend_vnd ?? lifetimeSpendVnd)));
+    const vipDiscountPct = computeYaMeVipDiscountPct(lifetimeSpendVnd);
     return {
       userId: row.id,
       email: row.email,
       fullName: row.full_name,
-      loyaltyTier: row.loyalty_tier,
+      loyaltyTier: normalizeLoyaltyTier(row.loyalty_tier),
+      vipDiscountPct,
+      lifetimeSpendVnd,
+      rolling12mSpendVnd,
       codTrustScore: Number(row.cod_trust_score),
       status: row.status,
       availableLoyaltyPoints: Math.max(0, Number(row.available_points ?? 0)),
@@ -624,19 +667,23 @@ export class CustomerService {
       status: UserStatusValue;
       is_active: boolean | null;
       deleted_at: Date | string | null;
-      loyalty_tier: LoyaltyTier;
+      loyalty_tier: string;
       cod_trust_score: number;
       created_at: Date | string;
       updated_at: Date | string;
       daily_limit: number | null;
       used_today: number | null;
       reset_at: Date | string | null;
+      lifetime_spend_vnd: number | string | null;
+      rolling_12m_spend_vnd: number | string | null;
     }>(
       `SELECT u.id, u.email, u.full_name, u.phone, u.status, u.is_active, u.deleted_at,
               u.loyalty_tier, u.cod_trust_score, u.created_at, u.updated_at,
-              q.daily_limit, q.used_today, q.reset_at
+              q.daily_limit, q.used_today, q.reset_at,
+              lw.lifetime_spend_vnd, lw.rolling_12m_spend_vnd
        FROM users u
        LEFT JOIN tryon_quotas q ON q.user_id = u.id
+       LEFT JOIN loyalty_wallets lw ON lw.user_id = u.id
        ${whereClause}
        ORDER BY u.created_at DESC
        LIMIT ${limitParam}
@@ -646,21 +693,27 @@ export class CustomerService {
 
     const nowMs = Date.now();
     const items: AdminCustomerCrmView[] = rowsRes.rows.map((row) => {
-      const tierLimit = getDailyTryOnLimitForTier(row.loyalty_tier);
+      const normalizedTier = normalizeLoyaltyTier(row.loyalty_tier);
+      const tierLimit = getDailyTryOnLimitForTier(normalizedTier);
       const dailyLimit = Math.max(Number(row.daily_limit ?? tierLimit), tierLimit);
       const expired = row.reset_at ? new Date(row.reset_at).getTime() <= nowMs : true;
       const usedToday = expired ? 0 : Math.max(0, Number(row.used_today ?? 0));
       const remaining = Math.max(0, dailyLimit - usedToday);
       const isActive =
         row.is_active !== false && row.status === UserStatus.ACTIVE && !row.deleted_at;
+      const lifetimeSpendVnd = Math.max(0, Math.round(Number(row.lifetime_spend_vnd ?? 0)));
+      const rolling12mSpendVnd = Math.max(0, Math.round(Number(row.rolling_12m_spend_vnd ?? lifetimeSpendVnd)));
 
       return {
         id: row.id,
         email: row.email,
         fullName: row.full_name,
         phone: row.phone,
-        vipTier: row.loyalty_tier,
-        loyaltyTier: row.loyalty_tier,
+        vipTier: normalizedTier,
+        loyaltyTier: normalizedTier,
+        vipDiscountPct: computeYaMeVipDiscountPct(lifetimeSpendVnd),
+        lifetimeSpendVnd,
+        rolling12mSpendVnd,
         tryOnDailyLimit: dailyLimit,
         tryOnUsedToday: usedToday,
         tryOnQuotaRemaining: remaining,
@@ -687,5 +740,56 @@ export class CustomerService {
         totalPages,
       },
     };
+  }
+
+  async listMarketingRecipients(params?: {
+    minLoyaltyTier?: string;
+  }): Promise<MarketingRecipientDto[]> {
+    const res = await this.db.query<{
+      user_id: string;
+      email: string;
+      phone: string | null;
+      full_name: string;
+      loyalty_tier: string;
+    }>(
+      `SELECT
+         u.id AS user_id,
+         u.email,
+         u.phone,
+         u.full_name,
+         COALESCE(lw.current_tier, u.loyalty_tier, 'MEMBER') AS loyalty_tier
+       FROM users u
+       LEFT JOIN loyalty_wallets lw ON lw.user_id = u.id
+       WHERE u.status = 'ACTIVE'
+         AND COALESCE(u.is_active, TRUE) = TRUE
+         AND u.deleted_at IS NULL
+         AND COALESCE(u.marketing_email_opt_in, TRUE) = TRUE
+       ORDER BY u.created_at ASC, LOWER(u.email) ASC`,
+    );
+
+    const requestedTier = params?.minLoyaltyTier?.trim().toUpperCase();
+    const minRank =
+      requestedTier && requestedTier !== 'ALL'
+        ? MARKETING_TIER_RANK[requestedTier]
+        : undefined;
+
+    const recipients: MarketingRecipientDto[] = [];
+    for (const row of res.rows) {
+      const email = row.email?.trim().toLowerCase();
+      if (!email) continue;
+      const rawTier = (row.loyalty_tier ?? 'MEMBER').trim().toUpperCase();
+      const tierRank = MARKETING_TIER_RANK[rawTier] ?? 1;
+      if (minRank !== undefined && tierRank < minRank) {
+        continue;
+      }
+      recipients.push({
+        userId: row.user_id,
+        email,
+        phone: row.phone?.trim() || null,
+        fullName: row.full_name?.trim() || 'Quý khách',
+        loyaltyTier: rawTier === 'SLEEPING' ? ('SLEEPING' as LoyaltyTier) : normalizeLoyaltyTier(rawTier),
+      });
+    }
+    return recipients;
   }
 }

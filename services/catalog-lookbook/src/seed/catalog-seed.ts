@@ -5,15 +5,26 @@ import {
   BrandType,
   DEFAULT_ATELIER_BRAND_ID,
   DEFAULT_ATELIER_BRAND_SLUG,
-  DEFAULT_EVENING_SATIN_LINE_ID,
-  DEFAULT_EVENING_SATIN_LINE_SLUG,
-  DEFAULT_SILK_LINEN_LINE_ID,
-  DEFAULT_SILK_LINEN_LINE_SLUG,
-  DEFAULT_TAILORED_OFFICE_LINE_ID,
-  DEFAULT_TAILORED_OFFICE_LINE_SLUG,
+  DEFAULT_YAME_NON_BRANDED_LINE_ID,
+  DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+  DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+  DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG,
+  DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+  DEFAULT_YAME_THE_BEGINNER_LINE_SLUG,
+  DEFAULT_YAME_THE_CEO_LINE_ID,
+  DEFAULT_YAME_THE_CEO_LINE_SLUG,
+  DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+  DEFAULT_YAME_THE_NO_STYLE_LINE_SLUG,
+  DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+  DEFAULT_YAME_THE_WEEKEND_LINE_SLUG,
+  DEFAULT_YAME_Y2010_LINE_ID,
+  DEFAULT_YAME_Y2010_LINE_SLUG,
   FitType,
   Gender,
+  GenderAffinity,
+  OutfitSlot,
   ProductStatus,
+  resolveYaMeItemPolicy,
   SizeCode,
   StockStatusSummary,
   StretchLevel,
@@ -51,19 +62,54 @@ function deterministicUuid(seedKey: string): string {
   ].join('-');
 }
 
-const SIZES_STANDARD: readonly SizeCode[] = [
-  SizeCode.XS,
+export const SIZES_MENS_ALPHA: readonly SizeCode[] = [
   SizeCode.S,
   SizeCode.M,
   SizeCode.L,
   SizeCode.XL,
+  SizeCode.XXL,
 ];
+export const SIZES_MENS_WAIST: readonly SizeCode[] = [
+  SizeCode.W29,
+  SizeCode.W30,
+  SizeCode.W31,
+  SizeCode.W32,
+  SizeCode.W33,
+  SizeCode.W34,
+  SizeCode.W36,
+];
+export const SIZES_MENS_SHOES: readonly SizeCode[] = [
+  SizeCode.EU39,
+  SizeCode.EU40,
+  SizeCode.EU41,
+  SizeCode.EU42,
+  SizeCode.EU43,
+  SizeCode.EU44,
+];
+export const SIZES_MENS_SANDALS: readonly SizeCode[] = [
+  SizeCode.SANDAL_40_41,
+  SizeCode.SANDAL_42_43,
+  SizeCode.SANDAL_44_45,
+];
+export const SIZES_PERFUME: readonly SizeCode[] = [SizeCode.VOL_8ML, SizeCode.VOL_50ML];
+export const SIZES_COMBO_SOCKS: readonly SizeCode[] = [SizeCode.COMBO_3, SizeCode.COMBO_5];
+export const SIZES_FREESIZE: readonly SizeCode[] = [SizeCode.FREESIZE];
 
-interface SeedProductDef {
+export type YaMeChartCode =
+  | 'CHART_MENS_TOPS'
+  | 'CHART_MENS_BOTTOMS'
+  | 'CHART_MENS_ALPHA_BOTTOMS'
+  | 'CHART_MENS_SHOES'
+  | 'CHART_MENS_SANDALS'
+  | 'CHART_MENS_ACCESSORIES';
+
+export interface SeedProductDef {
   slug: string;
   skuPrefix?: string;
   categorySlug: string;
-  sizeChartCode: 'CHART_TOPS_BLAZER' | 'CHART_BOTTOMS_SKIRTS' | 'CHART_DRESSES';
+  sizeChartCode: YaMeChartCode;
+  sizes: readonly SizeCode[];
+  lineId: string;
   name: string;
   subtitle: string;
   description: string;
@@ -71,7 +117,6 @@ interface SeedProductDef {
   fitType: FitType;
   stretchLevel: StretchLevel;
   fabricWeight: number;
-  gender: Gender;
   isTryonEnabled: boolean;
   tryonGarmentCategory: TryOnGarmentCategory;
   fitCalibrationNote: string;
@@ -83,7 +128,14 @@ interface SeedProductDef {
   salePriceVnd: number | null;
   costPriceVnd: number;
   weightGrams: number;
-  slotCategory: 'TOP' | 'BOTTOM' | 'ONE_PIECE' | 'OUTERWEAR' | 'ACCESSORY';
+  slotCategory: 'TOP' | 'BOTTOM' | 'OUTERWEAR' | 'FOOTWEAR' | 'ACCESSORY';
+  launchDaysAgo: number;
+  packQty?: number;
+  volumeMl?: number | null;
+  physicalWidthCm?: number | null;
+  skuPriceBySize?: Partial<
+    Record<SizeCode, { basePriceVnd: number; salePriceVnd: number | null; costPriceVnd: number }>
+  >;
   variants: Array<{
     colorName: string;
     colorHex: string;
@@ -92,47 +144,70 @@ interface SeedProductDef {
   }>;
 }
 
-const CATEGORIES_SEED = [
-  {
-    slug: 'ao-blazer',
-    name: 'Áo Blazer',
-    description: 'Blazer dựng phom chuẩn mực, thoáng nhẹ, sẵn size XS–XL.',
-    sortOrder: 1,
-  },
-  {
-    slug: 'ao-so-mi',
-    name: 'Áo Sơ Mi & Áo Kiểu',
-    description: 'Áo lụa tơ tằm Bảo Lộc, organza và dệt kim tinh giản.',
-    sortOrder: 2,
-  },
-  {
-    slug: 'quan-chan-vay',
-    name: 'Quần & Chân Váy',
-    description: 'Quần tây xếp ly đôi, culottes linen và chân váy midi cạp cao.',
-    sortOrder: 3,
-  },
-  {
-    slug: 'dam-du-tiec',
-    name: 'Đầm Dự Tiệc & Đầm Midi',
-    description: 'Thiết kế đầm lụa satin cổ đổ và đầm chiết eo dạ tiệc.',
-    sortOrder: 4,
-  },
-  {
-    slug: 'ao-khoac',
-    name: 'Áo Khoác Cao Cấp',
-    description: 'Trench coat gabardine, tweed dệt nổi tinh xảo và cardigan merino.',
-    sortOrder: 5,
-  },
-  {
-    slug: 'phu-kien',
-    name: 'Phụ Kiện Cao Cấp',
-    description: 'Khăn lụa cổ, ghim cài đồng thau và túi đóng gói TryVibe.',
-    sortOrder: 6,
-  },
-] as const;
+export interface SeedCategoryDef {
+  slug: string;
+  parentSlug: string | null;
+  name: string;
+  description: string;
+  sortOrder: number;
+}
 
-const SIZE_CHARTS_SEED: ReadonlyArray<{
-  code: 'CHART_TOPS_BLAZER' | 'CHART_BOTTOMS_SKIRTS' | 'CHART_DRESSES';
+export const CATEGORIES_SEED: readonly SeedCategoryDef[] = [
+  // 10 Parent Categories
+  { slug: 'ao-thun', parentSlug: null, name: 'Áo Thun & Polo Nam', description: 'Áo thun cổ tròn, Polo & Henley, Tank Top và Áo thun dệt kim nam phom F1–F5.', sortOrder: 1 },
+  { slug: 'ao-so-mi', parentSlug: null, name: 'Áo Sơ Mi Nam', description: 'Áo sơ mi tay dài chống nhăn công sở The CEO và sơ mi tay ngắn cổ Cuban thoáng mát.', sortOrder: 2 },
+  { slug: 'ao-khoac', parentSlug: null, name: 'Áo Khoác Nam', description: 'Áo khoác gió trượt nước, Hoodie/Sweater thun, Khoác Jean/Kaki và Blazer nam.', sortOrder: 3 },
+  { slug: 'quan-jeans', parentSlug: null, name: 'Quần Jeans Nam', description: 'Quần Jeans Slim/Regular, Baggy ống rộng và Jeans công nghệ S.Café co giãn size 29–36.', sortOrder: 4 },
+  { slug: 'quan-dai', parentSlug: null, name: 'Quần Dài & Kaki Nam', description: 'Quần dài lưng thun Jogger và quần Kaki, Chinos & Cargo túi hộp nam.', sortOrder: 5 },
+  { slug: 'quan-tay', parentSlug: null, name: 'Quần Tây Nam', description: 'Quần tây công sở Smart-Fit giữ ly và quần tây ống suông EasyCare size 29–36.', sortOrder: 6 },
+  { slug: 'quan-short', parentSlug: null, name: 'Quần Short Nam', description: 'Quần short lưng thun thể thao AirDry và quần short Kaki & Jeans lưng gài.', sortOrder: 7 },
+  { slug: 'giay-dep', parentSlug: null, name: 'Giày & Dép Nam', description: 'Giày Sneaker, Loafer, Oxford da bò (39–44) và Dép EVA & Đế trấu nam (40-41..44-45).', sortOrder: 8 },
+  { slug: 'nuoc-hoa', parentSlug: null, name: 'Nước Hoa Nam EDP', description: 'Bộ sưu tập Nước Hoa Nam Eau De Parfum No.01–No.10 dung tích 8ml & 50ml.', sortOrder: 9 },
+  { slug: 'phu-kien', parentSlug: null, name: 'Phụ Kiện Nam', description: 'Balo Laptop, Túi đeo, Ví da RFID, Thắt lưng da, Quần lót Boxer, Tất vớ & Nón nam.', sortOrder: 10 },
+
+  // 29 Child Sub-Categories (linked to parent_id)
+  { slug: 'ao-thun-co-tron', parentSlug: 'ao-thun', name: 'Áo Thun Cổ Tròn Nam', description: 'Áo thun cổ tròn Cotton Compact, Coolmax & CloudTouch phom F2–F5.', sortOrder: 11 },
+  { slug: 'ao-polo-henley', parentSlug: 'ao-thun', name: 'Áo Polo & Henley Nam', description: 'Áo Polo bo cổ đứng phom và Henley Waffle lịch sự mặc đi làm & dạo phố.', sortOrder: 12 },
+  { slug: 'ao-tank-top', parentSlug: 'ao-thun', name: 'Áo Tank Top & Ba Lỗ Nam', description: 'Áo Tank Top & ba lỗ thể thao AirDry thoát mồ hôi nhanh phom F1–F2.', sortOrder: 13 },
+  { slug: 'ao-thun-det-kim', parentSlug: 'ao-thun', name: 'Áo Thun Dệt Kim Nam', description: 'Áo thun & Polo dệt kim Knitwear sang trọng, mềm thoáng.', sortOrder: 14 },
+
+  { slug: 'ao-so-mi-tay-ngan', parentSlug: 'ao-so-mi', name: 'Áo Sơ Mi Tay Ngắn & Cổ Cuban', description: 'Sơ mi ngắn tay Linen, Oxford sọc và cổ Cuban phóng khoáng.', sortOrder: 21 },
+  { slug: 'ao-so-mi-tay-dai', parentSlug: 'ao-so-mi', name: 'Áo Sơ Mi Tay Dài Công Sở', description: 'Sơ mi dài tay Bamboo & Oxford EasyCare chống nhăn chuẩn The CEO.', sortOrder: 22 },
+
+  { slug: 'ao-khoac-du', parentSlug: 'ao-khoac', name: 'Áo Khoác Gió & Dù Trượt Nước', description: 'Áo khoác dù 2 lớp trượt mưa nhẹ, cản gió và chống tia UV50+.', sortOrder: 31 },
+  { slug: 'ao-khoac-thun', parentSlug: 'ao-khoac', name: 'Áo Khoác Hoodie & Sweater Thun', description: 'Áo khoác Hoodie French Terry 360gsm và khoác thun chống nắng.', sortOrder: 32 },
+  { slug: 'ao-khoac-jean-kaki', parentSlug: 'ao-khoac', name: 'Áo Khoác Bomber, Jean & Kaki', description: 'Áo khoác Trucker Denim, Kaki Workwear và Canvas Overshirt bền bỉ.', sortOrder: 33 },
+  { slug: 'ao-khoac-blazer', parentSlug: 'ao-khoac', name: 'Áo Khoác Blazer & Cardigan Nam', description: 'Áo Blazer Smart-Casual và Cardigan dệt kim lịch lãm.', sortOrder: 34 },
+
+  { slug: 'quan-jeans-slim-regular', parentSlug: 'quan-jeans', name: 'Quần Jeans Slim & Straight (F2–F3)', description: 'Quần Jeans ống ôm vừa Slim Fit và ống đứng Regular Fit tôn dáng size 29–36.', sortOrder: 41 },
+  { slug: 'quan-jeans-baggy-ong-rong', parentSlug: 'quan-jeans', name: 'Quần Jeans Baggy & Ống Rộng (F4–F5)', description: 'Quần Jeans Loose & Baggy ống suông rộng thoải mái đậm chất Streetwear.', sortOrder: 42 },
+  { slug: 'quan-jeans-cong-nghe', parentSlug: 'quan-jeans', name: 'Quần Jeans Công Nghệ Co Giãn', description: 'Quần Jeans sợi S.Café khử mùi, CloudTouch mềm êm và FlexFit co giãn 4 chiều.', sortOrder: 43 },
+
+  { slug: 'quan-dai-lung-thun-jogger', parentSlug: 'quan-dai', name: 'Quần Dài Lưng Thun & Jogger', description: 'Quần dài lưng thun dây rút và Jogger Tech-Flex năng động.', sortOrder: 51 },
+  { slug: 'quan-dai-kaki-cargo', parentSlug: 'quan-dai', name: 'Quần Dài Kaki, Chinos & Cargo', description: 'Quần Kaki Chinos ống đứng lịch sự và Cargo Ripstop túi hộp bền chắc.', sortOrder: 52 },
+
+  { slug: 'quan-tay-cong-so', parentSlug: 'quan-tay', name: 'Quần Tây Công Sở Smart-Fit', description: 'Quần tây Smart-Fit cạp ẩn co giãn giữ ly sắc nét suốt ngày làm việc.', sortOrder: 61 },
+  { slug: 'quan-tay-ong-suong', parentSlug: 'quan-tay', name: 'Quần Tây Ống Suông & Ống Rộng', description: 'Quần tây ống suông Relaxed và ống rộng F4 hiện đại không lo nhăn.', sortOrder: 62 },
+
+  { slug: 'quan-short-lung-thun', parentSlug: 'quan-short', name: 'Quần Short Lưng Thun & Thể Thao', description: 'Quần short thể thao 7-inch nhanh khô và short thun French Terry thoáng mát.', sortOrder: 71 },
+  { slug: 'quan-short-kaki-jeans', parentSlug: 'quan-short', name: 'Quần Short Kaki & Jeans Lưng Gài', description: 'Quần short Kaki Chinos và Short Jeans Denim chạm gối chỉn chu.', sortOrder: 72 },
+
+  { slug: 'giay-nam', parentSlug: 'giay-dep', name: 'Giày Sneaker & Loafer Nam', description: 'Giày Sneaker tối giản, Penny Loafer và Derby/Oxford da bò thật size 39–44.', sortOrder: 81 },
+  { slug: 'dep-nam', parentSlug: 'giay-dep', name: 'Dép EVA & Đế Trấu Nam', description: 'Dép quai ngang EVA siêu nhẹ và dép đế trấu hai quai khóa size 40-41..44-45.', sortOrder: 82 },
+
+  { slug: 'nuoc-hoa-edp', parentSlug: 'nuoc-hoa', name: 'Nước Hoa Nam Eau De Parfum', description: 'Nước hoa nam EDP hương gỗ, đại dương, hổ phách & cam Bergamot (8ml / 50ml).', sortOrder: 91 },
+
+  { slug: 'balo', parentSlug: 'phu-kien', name: 'Balo Laptop & Du Lịch Nam', description: 'Balo chống sốc Laptop 15.6 inch trượt nước kèm đai gài vali.', sortOrder: 101 },
+  { slug: 'tui-deo', parentSlug: 'phu-kien', name: 'Túi Đeo Chéo & Messenger Nam', description: 'Túi đeo chéo Crossbody, Messenger chống thấm và Tote Canvas nam.', sortOrder: 102 },
+  { slug: 'vi-da', parentSlug: 'phu-kien', name: 'Ví Da & Cardholder RFID Nam', description: 'Ví da bò Ý dáng ngang/đứng và ví nhôm gạt thẻ nhanh chống quét RFID.', sortOrder: 103 },
+  { slug: 'that-lung', parentSlug: 'phu-kien', name: 'Thắt Lưng Da Nam', description: 'Thắt lưng da bò khóa tự động, khóa kim cổ điển và dây nịt vải dù Tactical.', sortOrder: 104 },
+  { slug: 'quan-lot', parentSlug: 'phu-kien', name: 'Quần Lót Boxer Nam', description: 'Combo 3 quần lót Boxer lụa băng IceVibes, sợi tre và Seamless không đường may.', sortOrder: 105 },
+  { slug: 'tat-vo', parentSlug: 'phu-kien', name: 'Tất Vớ Khử Mùi Nam', description: 'Tất vớ Bamboo kháng khuẩn, vớ thể thao đệm xù giảm chấn và vớ ghép đơn Freeship.', sortOrder: 106 },
+  { slug: 'non-nam', parentSlug: 'phu-kien', name: 'Nón Lưỡi Trai & Bucket Nam', description: 'Nón Baseball Cap đục lỗ Laser, Dad Hat Jean Wash và Nón Bucket chống nắng UV.', sortOrder: 107 },
+];
+
+export const SIZE_CHARTS_SEED: ReadonlyArray<{
+  code: YaMeChartCode;
   name: string;
   gender: Gender;
   garmentGroup: string;
@@ -140,911 +215,3155 @@ const SIZE_CHARTS_SEED: ReadonlyArray<{
   rows: SizeMeasurementRow[];
 }> = [
   {
-    code: 'CHART_TOPS_BLAZER',
-    name: 'Bảng Size Áo & Blazer Chuẩn TryVibe',
-    gender: Gender.WOMEN,
-    garmentGroup: 'TOPS_BLAZER',
-    fitNote:
-      'Ưu tiên đo rộng vai và vòng ngực. Với vải lụa/linen không co giãn, chọn tăng 1 cỡ nếu nằm gần ngưỡng trên.',
+    code: 'CHART_MENS_TOPS',
+    name: 'Bảng Size Áo & Áo Khoác Nam YaMe (S–XXL)',
+    gender: Gender.MEN,
+    garmentGroup: 'TOPS_OUTERWEAR_MEN',
+    fitNote: 'Đo rộng vai và vòng ngực nam. Chọn tăng 1 size nếu thích mặc thoáng hoặc layer áo khoác.',
     rows: [
-      { sizeCode: SizeCode.XS, heightMinCm: 150, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 46, bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 36, lengthCm: 62 },
-      { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 163, weightMinKg: 46, weightMaxKg: 52, bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37.5, lengthCm: 64 },
-      { sizeCode: SizeCode.M, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 52, weightMaxKg: 58, bustCm: 88, waistCm: 70, hipCm: 94, shoulderCm: 39, lengthCm: 66 },
-      { sizeCode: SizeCode.L, heightMinCm: 163, heightMaxCm: 172, weightMinKg: 58, weightMaxKg: 65, bustCm: 93, waistCm: 75, hipCm: 99, shoulderCm: 40.5, lengthCm: 68 },
-      { sizeCode: SizeCode.XL, heightMinCm: 166, heightMaxCm: 176, weightMinKg: 65, weightMaxKg: 74, bustCm: 98, waistCm: 80, hipCm: 104, shoulderCm: 42, lengthCm: 70 },
+      { sizeCode: SizeCode.S, heightMinCm: 160, heightMaxCm: 167, weightMinKg: 52, weightMaxKg: 60, bustCm: 90, waistCm: 75, hipCm: 92, shoulderCm: 43, lengthCm: 67 },
+      { sizeCode: SizeCode.M, heightMinCm: 165, heightMaxCm: 172, weightMinKg: 60, weightMaxKg: 68, bustCm: 95, waistCm: 79, hipCm: 96, shoulderCm: 44.5, lengthCm: 69 },
+      { sizeCode: SizeCode.L, heightMinCm: 170, heightMaxCm: 177, weightMinKg: 68, weightMaxKg: 76, bustCm: 100, waistCm: 84, hipCm: 101, shoulderCm: 46, lengthCm: 71 },
+      { sizeCode: SizeCode.XL, heightMinCm: 174, heightMaxCm: 182, weightMinKg: 76, weightMaxKg: 84, bustCm: 105, waistCm: 89, hipCm: 106, shoulderCm: 47.5, lengthCm: 73 },
+      { sizeCode: SizeCode.XXL, heightMinCm: 177, heightMaxCm: 188, weightMinKg: 84, weightMaxKg: 96, bustCm: 111, waistCm: 95, hipCm: 112, shoulderCm: 49, lengthCm: 75 },
     ],
   },
   {
-    code: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Bảng Size Quần Tây & Chân Váy Cạp Cao',
-    gender: Gender.WOMEN,
-    garmentGroup: 'BOTTOMS_SKIRTS',
-    fitNote:
-      'Đo vòng eo trên rốn 2cm và vòng hông đầy nhất. Quần ống suông ưu tiên vừa vòng hông.',
+    code: 'CHART_MENS_BOTTOMS',
+    name: 'Bảng Size Quần Jeans & Quần Tây Nam YaMe (29–36)',
+    gender: Gender.MEN,
+    garmentGroup: 'JEANS_TROUSERS_MEN',
+    fitNote: 'Đo vòng lưng quần nam ngang xương hông (cm). Size 29–36 chuẩn phom nam Việt.',
     rows: [
-      { sizeCode: SizeCode.XS, heightMinCm: 150, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 46, bustCm: null, waistCm: 61, hipCm: 85, shoulderCm: null, lengthCm: 96 },
-      { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 163, weightMinKg: 46, weightMaxKg: 52, bustCm: null, waistCm: 65, hipCm: 89, shoulderCm: null, lengthCm: 98 },
-      { sizeCode: SizeCode.M, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 52, weightMaxKg: 58, bustCm: null, waistCm: 69, hipCm: 93, shoulderCm: null, lengthCm: 100 },
-      { sizeCode: SizeCode.L, heightMinCm: 163, heightMaxCm: 172, weightMinKg: 58, weightMaxKg: 65, bustCm: null, waistCm: 74, hipCm: 98, shoulderCm: null, lengthCm: 102 },
-      { sizeCode: SizeCode.XL, heightMinCm: 166, heightMaxCm: 176, weightMinKg: 65, weightMaxKg: 74, bustCm: null, waistCm: 79, hipCm: 103, shoulderCm: null, lengthCm: 104 },
+      { sizeCode: SizeCode.W29, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 52, weightMaxKg: 58, bustCm: null, waistCm: 74, hipCm: 91, shoulderCm: null, lengthCm: 98 },
+      { sizeCode: SizeCode.W30, heightMinCm: 164, heightMaxCm: 172, weightMinKg: 58, weightMaxKg: 64, bustCm: null, waistCm: 77, hipCm: 94, shoulderCm: null, lengthCm: 99 },
+      { sizeCode: SizeCode.W31, heightMinCm: 167, heightMaxCm: 175, weightMinKg: 64, weightMaxKg: 70, bustCm: null, waistCm: 80, hipCm: 97, shoulderCm: null, lengthCm: 100 },
+      { sizeCode: SizeCode.W32, heightMinCm: 170, heightMaxCm: 178, weightMinKg: 70, weightMaxKg: 76, bustCm: null, waistCm: 83, hipCm: 100, shoulderCm: null, lengthCm: 101 },
+      { sizeCode: SizeCode.W33, heightMinCm: 173, heightMaxCm: 181, weightMinKg: 76, weightMaxKg: 82, bustCm: null, waistCm: 86, hipCm: 103, shoulderCm: null, lengthCm: 102 },
+      { sizeCode: SizeCode.W34, heightMinCm: 175, heightMaxCm: 184, weightMinKg: 82, weightMaxKg: 88, bustCm: null, waistCm: 89, hipCm: 106, shoulderCm: null, lengthCm: 103 },
+      { sizeCode: SizeCode.W36, heightMinCm: 177, heightMaxCm: 188, weightMinKg: 88, weightMaxKg: 98, bustCm: null, waistCm: 94, hipCm: 111, shoulderCm: null, lengthCm: 104 },
     ],
   },
   {
-    code: 'CHART_DRESSES',
-    name: 'Bảng Size Đầm Dự Tiệc & Đầm Midi',
-    gender: Gender.WOMEN,
-    garmentGroup: 'DRESSES',
-    fitNote:
-      'Thiết kế chiết eo chuẩn phom dáng Việt. Đầm lụa satin không co giãn cần khoảng thở tối thiểu 1.5cm tại vòng eo.',
+    code: 'CHART_MENS_ALPHA_BOTTOMS',
+    name: 'Bảng Size Quần Short, Jogger & Cargo Nam (S–XXL)',
+    gender: Gender.MEN,
+    garmentGroup: 'CASUAL_BOTTOMS_MEN',
+    fitNote: 'Lưng thun dây rút co giãn linh hoạt 3–4cm, chọn theo cân nặng và vòng eo.',
     rows: [
-      { sizeCode: SizeCode.XS, heightMinCm: 150, heightMaxCm: 158, weightMinKg: 40, weightMaxKg: 46, bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 35.5, lengthCm: 112 },
-      { sizeCode: SizeCode.S, heightMinCm: 155, heightMaxCm: 163, weightMinKg: 46, weightMaxKg: 52, bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37, lengthCm: 115 },
-      { sizeCode: SizeCode.M, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 52, weightMaxKg: 58, bustCm: 88, waistCm: 70, hipCm: 94, shoulderCm: 38.5, lengthCm: 118 },
-      { sizeCode: SizeCode.L, heightMinCm: 163, heightMaxCm: 172, weightMinKg: 58, weightMaxKg: 65, bustCm: 93, waistCm: 75, hipCm: 99, shoulderCm: 40, lengthCm: 120 },
-      { sizeCode: SizeCode.XL, heightMinCm: 166, heightMaxCm: 176, weightMinKg: 65, weightMaxKg: 74, bustCm: 98, waistCm: 80, hipCm: 104, shoulderCm: 41.5, lengthCm: 122 },
+      { sizeCode: SizeCode.S, heightMinCm: 160, heightMaxCm: 167, weightMinKg: 52, weightMaxKg: 60, bustCm: null, waistCm: 74, hipCm: 92, shoulderCm: null, lengthCm: 46 },
+      { sizeCode: SizeCode.M, heightMinCm: 165, heightMaxCm: 172, weightMinKg: 60, weightMaxKg: 68, bustCm: null, waistCm: 79, hipCm: 96, shoulderCm: null, lengthCm: 48 },
+      { sizeCode: SizeCode.L, heightMinCm: 170, heightMaxCm: 177, weightMinKg: 68, weightMaxKg: 76, bustCm: null, waistCm: 84, hipCm: 101, shoulderCm: null, lengthCm: 50 },
+      { sizeCode: SizeCode.XL, heightMinCm: 174, heightMaxCm: 182, weightMinKg: 76, weightMaxKg: 84, bustCm: null, waistCm: 89, hipCm: 106, shoulderCm: null, lengthCm: 51 },
+      { sizeCode: SizeCode.XXL, heightMinCm: 177, heightMaxCm: 188, weightMinKg: 84, weightMaxKg: 96, bustCm: null, waistCm: 95, hipCm: 112, shoulderCm: null, lengthCm: 52 },
+    ],
+  },
+  {
+    code: 'CHART_MENS_SHOES',
+    name: 'Bảng Size Giày Nam YaMe (EU 39–44)',
+    gender: Gender.MEN,
+    garmentGroup: 'SHOES_MEN',
+    fitNote: 'Đo chiều dài bàn chân từ gót đến đầu ngón chân dài nhất (cm).',
+    rows: [
+      { sizeCode: SizeCode.EU39, heightMinCm: 160, heightMaxCm: 168, weightMinKg: 50, weightMaxKg: 62, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 24.5 },
+      { sizeCode: SizeCode.EU40, heightMinCm: 163, heightMaxCm: 172, weightMinKg: 54, weightMaxKg: 68, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 25.0 },
+      { sizeCode: SizeCode.EU41, heightMinCm: 167, heightMaxCm: 176, weightMinKg: 60, weightMaxKg: 74, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 25.5 },
+      { sizeCode: SizeCode.EU42, heightMinCm: 170, heightMaxCm: 180, weightMinKg: 65, weightMaxKg: 80, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 26.2 },
+      { sizeCode: SizeCode.EU43, heightMinCm: 174, heightMaxCm: 184, weightMinKg: 70, weightMaxKg: 88, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 27.0 },
+      { sizeCode: SizeCode.EU44, heightMinCm: 177, heightMaxCm: 188, weightMinKg: 75, weightMaxKg: 96, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 27.7 },
+    ],
+  },
+  {
+    code: 'CHART_MENS_SANDALS',
+    name: 'Bảng Size Dép Nam Kép YaMe (40-41 .. 44-45)',
+    gender: Gender.MEN,
+    garmentGroup: 'SANDALS_MEN',
+    fitNote: 'Phom dép kép thoải mái theo chiều dài bàn chân nam.',
+    rows: [
+      { sizeCode: SizeCode.SANDAL_40_41, heightMinCm: 162, heightMaxCm: 174, weightMinKg: 54, weightMaxKg: 72, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 25.3 },
+      { sizeCode: SizeCode.SANDAL_42_43, heightMinCm: 170, heightMaxCm: 182, weightMinKg: 65, weightMaxKg: 84, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 26.6 },
+      { sizeCode: SizeCode.SANDAL_44_45, heightMinCm: 176, heightMaxCm: 188, weightMinKg: 75, weightMaxKg: 98, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: 28.0 },
+    ],
+  },
+  {
+    code: 'CHART_MENS_ACCESSORIES',
+    name: 'Bảng Quy Cách Phụ Kiện & Nước Hoa Nam YaMe',
+    gender: Gender.MEN,
+    garmentGroup: 'ACCESSORIES_PERFUME_MEN',
+    fitNote: 'Phụ kiện FREESIZE hoặc đóng gói theo dung tích 8ml/50ml và Combo 3/5 đôi.',
+    rows: [
+      { sizeCode: SizeCode.FREESIZE, heightMinCm: 155, heightMaxCm: 190, weightMinKg: 48, weightMaxKg: 100, bustCm: null, waistCm: null, hipCm: null, shoulderCm: null, lengthCm: null },
     ],
   },
 ];
 
-const PRODUCTS_SEED: readonly SeedProductDef[] = [
+function roundYaMeSale(msrp: number, pctOff: number): number {
+  return Math.round((msrp * (1 - pctOff)) / 1000) * 1000;
+}
+
+export const PRODUCTS_SEED: readonly SeedProductDef[] = [
   {
-    slug: 'ao-blazer-linen-dang-suong',
-    categorySlug: 'ao-blazer',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Blazer Linen Dáng Suông',
-    subtitle: 'Linen Bỉ 240gsm dựng vai mảnh · Lót lụa habotai',
-    description:
-      'Áo blazer dáng suông cổ điển dựng phom chuẩn tỷ lệ vai vóc dáng Việt, sử dụng sợi linen Bỉ thoáng khí kết hợp khuy sừng tự nhiên.',
-    fabricComposition: '100% Linen hữu cơ Bỉ 240gsm · Lót lụa Habotai',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 240,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Phom dáng suông thanh lịch, chuẩn size theo rộng vai.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat', 'du-tiec-toi'],
-    seasonSlugs: ['xuan-tam-xuan', 'thu-hoang-hon', 'atelier-di-san'],
-    silhouette: 'blazer',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 3_250_000,
-    salePriceVnd: 2_890_000,
-    costPriceVnd: 1_120_000,
-    weightGrams: 540,
-    slotCategory: 'OUTERWEAR',
-    variants: [
-      { colorName: 'Cát Ngà', colorHex: '#D8C9B4', accentHex: '#9E7B43', shadeHex: '#8E7D67' },
-      { colorName: 'Cacao Đậm', colorHex: '#3A2A22', accentHex: '#C7A262', shadeHex: '#1C1410' },
-    ],
-  },
-  {
-    slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-    categorySlug: 'ao-so-mi',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
-    subtitle: 'Lụa tơ tằm Bảo Lộc 19 momme · Nẹp giấu khuy ngọc trai',
-    description:
-      'Thiết kế biểu tượng của TryVibe với độ rủ mềm mại từ lụa tơ tằm Bảo Lộc dệt mật độ cao, bề mặt óng nhẹ tự nhiên.',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 19 momme',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 120,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Lụa không co giãn; nếu giữa 2 size khuyến nghị chọn cỡ lớn hơn.',
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co', 'atelier-di-san'],
-    silhouette: 'shirt',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 1_950_000,
-    salePriceVnd: 1_850_000,
-    costPriceVnd: 640_000,
-    weightGrams: 220,
-    slotCategory: 'TOP',
-    variants: [
-      { colorName: 'Trắng Ngà', colorHex: '#EFE7DA', accentHex: '#B08A4A', shadeHex: '#B6A995' },
-      { colorName: 'Champagne Ấm', colorHex: '#DFCAA6', accentHex: '#8D6933', shadeHex: '#A7906B' },
-    ],
-  },
-  {
-    slug: 'dam-du-tiec-lua-satin-co-do',
-    categorySlug: 'dam-du-tiec',
-    sizeChartCode: 'CHART_DRESSES',
-    name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-    subtitle: 'Cắt thiên bias-cut ôm đường cong · Lụa satin 22 momme',
-    description:
-      'Đầm dạ tiệc cắt thiên bias-cut tạo sóng lụa cổ đổ tinh tế, tôn dáng mềm mại dưới ánh đèn tiệc tối.',
-    fabricComposition: '100% Lụa Satin tơ tằm 22 momme',
-    fitType: FitType.SLIM,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 165,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.OVERALL,
-    fitCalibrationNote: 'Phom slim chiết eo; cân nhắc tăng 1 size nếu vòng eo gần ngưỡng trên.',
-    occasionSlugs: ['du-tiec-toi', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['thu-hoang-hon', 'atelier-di-san'],
-    silhouette: 'gown',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 3_850_000,
-    salePriceVnd: 3_490_000,
-    costPriceVnd: 1_260_000,
-    weightGrams: 360,
-    slotCategory: 'ONE_PIECE',
-    variants: [
-      { colorName: 'Đỏ Rượu Vang', colorHex: '#6E262B', accentHex: '#D8B26E', shadeHex: '#3E1216' },
-      { colorName: 'Đen Huyền', colorHex: '#201B19', accentHex: '#C7A262', shadeHex: '#0F0C0B' },
-    ],
-  },
-  {
-    slug: 'quan-tay-ong-suong-xep-ly-doi',
-    categorySlug: 'quan-chan-vay',
-    sizeChartCode: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Quần Tây Ống Suông Xếp Ly Đôi',
-    subtitle: 'Len pha thoáng nhẹ · Cạp cao kéo dài tỷ lệ chân',
-    description:
-      'Quần âu xếp ly đôi cạp cao đứng phom, đường ép ly sắc nét phù hợp phối cùng sơ mi lụa hoặc blazer công sở.',
-    fabricComposition: '68% Wool pha mịn · 30% Viscose · 2% Elastane',
-    fitType: FitType.REGULAR,
+    slug: 'ao-thun-nam-coolmax-co-tron',
+    skuPrefix: 'AOTHNA',
+    categorySlug: 'ao-thun-co-tron',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: 'Áo Thun Cổ Tròn Tay Raglan FlexFit™ 100% Cotton Compact 260gsm - The Weekend 109',
+    subtitle: 'Cotton Compact 260gsm co giãn FlexFit™ · Bền màu không bai dão · Phom Rộng F4',
+    description: 'Áo thun nam cổ tròn tay Raglan dệt 100% Cotton Compact 260gsm dày dặn, mềm mát, giữ phom ổn định qua nhiều lần giặt.',
+    fabricComposition: '100% Cotton Compact FlexFit™ 260gsm',
+    fitType: FitType.F4_LOOSE,
     stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: 230,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    fitCalibrationNote: 'Co giãn nhẹ 2%, chọn chuẩn size theo số đo vòng eo.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
-    silhouette: 'trousers',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 1_890_000,
-    salePriceVnd: null,
-    costPriceVnd: 620_000,
-    weightGrams: 410,
-    slotCategory: 'BOTTOM',
-    variants: [
-      { colorName: 'Xám Than', colorHex: '#3B3D40', accentHex: '#B08A4A', shadeHex: '#202224' },
-      { colorName: 'Be Đá', colorHex: '#C9BEA9', accentHex: '#8E6D3B', shadeHex: '#928772' },
-    ],
-  },
-  {
-    slug: 'chan-vay-xep-ly-midi-cap-cao',
-    categorySlug: 'quan-chan-vay',
-    sizeChartCode: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Chân Váy Xếp Ly Midi Cạp Cao',
-    subtitle: 'Xếp ly nhiệt cố định · Chuyển động bay nhẹ theo bước chân',
-    description:
-      'Chân váy midi cạp cao xử lý xếp ly mềm tỉ mỉ, dễ dàng kết hợp đa dạng từ dạo phố cuối tuần tới phòng trưng bày nghệ thuật.',
-    fabricComposition: '70% Lụa pha · 30% Tencel cao cấp',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: 175,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    fitCalibrationNote: 'Cạp cao ôm eo chuẩn; ưu tiên chọn theo vòng eo trên rốn.',
-    occasionSlugs: ['cuoi-tuan-thu-thai', 'trien-lam-nghe-thuat', 'cong-so-hien-dai'],
-    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co'],
-    silhouette: 'skirt',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 1_750_000,
-    salePriceVnd: 1_590_000,
-    costPriceVnd: 560_000,
-    weightGrams: 340,
-    slotCategory: 'BOTTOM',
-    variants: [
-      { colorName: 'Kem Sữa', colorHex: '#EDE3D1', accentHex: '#B08A4A', shadeHex: '#B6A893' },
-      { colorName: 'Xanh Khói', colorHex: '#617172', accentHex: '#D5B883', shadeHex: '#3F4B4C' },
-    ],
-  },
-  {
-    slug: 'ao-khoac-trench-gabardine-co-dien',
-    categorySlug: 'ao-khoac',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Khoác Trench Gabardine Cổ Điển',
-    subtitle: 'Vải Gabardine trượt nước nhẹ · Đai thắt eo đồng thau',
-    description:
-      'Áo khoác trench hai hàng khuy cổ điển với đường cắt raglan mềm vai, thích hợp khoác ngoài set đồ công sở hoặc du lịch mùa thu.',
-    fabricComposition: '100% Cotton Gabardine dệt khít 285gsm',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: 285,
-    gender: Gender.UNISEX,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Dáng khoác rộng vừa đủ mặc thêm len mỏng bên trong.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
-    silhouette: 'trench',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 4_650_000,
-    salePriceVnd: 4_290_000,
-    costPriceVnd: 1_650_000,
-    weightGrams: 820,
-    slotCategory: 'OUTERWEAR',
-    variants: [
-      { colorName: 'Kaki Cổ Điển', colorHex: '#BDA686', accentHex: '#7A5B2F', shadeHex: '#867054' },
-      { colorName: 'Ô Liu Trầm', colorHex: '#59604D', accentHex: '#C7A262', shadeHex: '#373C2F' },
-    ],
-  },
-  {
-    slug: 'ao-kieu-lua-organza-phoi-no',
-    categorySlug: 'ao-so-mi',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Kiểu Lụa Organza Phối Nơ',
-    subtitle: 'Organza tơ xuyên thấu tinh tế · Kèm áo hai dây lụa bên trong',
-    description:
-      'Thiết kế nữ tính với dải nơ cổ thắt tinh tế trên nền lụa organza nhẹ tênh, lý tưởng cho buổi tiệc chiều và lễ cưới thanh lịch.',
-    fabricComposition: '100% Lụa Organza tơ tằm kèm lớp lót lụa',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 95,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Vai nhẹ có độ bồng tinh tế, giữ nguyên cỡ tiêu chuẩn.',
-    occasionSlugs: ['le-cuoi-thanh-lich', 'du-tiec-toi', 'cong-so-hien-dai'],
-    seasonSlugs: ['xuan-tam-xuan', 'resort-ban-mai', 'thu-hoang-hon', 'atelier-di-san'],
-    silhouette: 'blouse',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 2_150_000,
-    salePriceVnd: null,
-    costPriceVnd: 740_000,
-    weightGrams: 190,
-    slotCategory: 'TOP',
-    variants: [
-      { colorName: 'Hồng Phấn Đất', colorHex: '#DFC5BE', accentHex: '#A27848', shadeHex: '#A88A82' },
-    ],
-  },
-  {
-    slug: 'dam-midi-co-vuong-chiet-eo',
-    categorySlug: 'dam-du-tiec',
-    sizeChartCode: 'CHART_DRESSES',
-    name: 'Đầm Midi Cổ Vuông Chiết Eo',
-    subtitle: 'Phom chữ A cổ điển · Tôn xương quai xanh thanh thoát',
-    description:
-      'Đầm midi cổ vuông chiết eo sắc sảo với chân váy xòe vừa phải, cân bằng sự trang trọng khi đi tiệc và tinh tế nơi công sở.',
-    fabricComposition: '65% Linen cao cấp · 35% Lụa tơ tằm',
-    fitType: FitType.SLIM,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 205,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.OVERALL,
-    fitCalibrationNote: 'Chiết eo sát phom, ưu tiên đúng số đo vòng eo.',
-    occasionSlugs: ['du-tiec-toi', 'le-cuoi-thanh-lich', 'nghi-duong-bien'],
-    seasonSlugs: ['ha-pho-co', 'resort-ban-mai', 'dong-cashmere'],
-    silhouette: 'dress',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 2_950_000,
-    salePriceVnd: 2_690_000,
-    costPriceVnd: 980_000,
-    weightGrams: 420,
-    slotCategory: 'ONE_PIECE',
-    variants: [
-      { colorName: 'Trắng Ngọc', colorHex: '#F3ECE0', accentHex: '#B08A4A', shadeHex: '#BFB4A0' },
-      { colorName: 'Nâu Espresso', colorHex: '#46332A', accentHex: '#D5B26E', shadeHex: '#281C16' },
-    ],
-  },
-  {
-    slug: 'ao-cardigan-len-merino-khuy-sung',
-    categorySlug: 'ao-khoac',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Cardigan Len Merino Khuy Sừng',
-    subtitle: '100% Len Merino Úc siêu mịn 16 gauge · Không xù lông',
-    description:
-      'Cardigan dệt kim tinh xảo từ sợi len Merino tự nhiên giữ ấm nhẹ mà vẫn thoáng khí, điểm nhấn hàng khuy sừng mài bóng tinh tế.',
-    fabricComposition: '100% Len Merino Úc siêu mịn',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.HIGH,
     fabricWeight: 260,
-    gender: Gender.WOMEN,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Len co giãn tốt; chọn đúng size để ôm nhẹ hoặc tăng 1 size để khoác ngoài.',
-    occasionSlugs: ['cuoi-tuan-thu-thai', 'cong-so-hien-dai'],
-    seasonSlugs: ['resort-ban-mai', 'thu-hoang-hon', 'dong-cashmere'],
-    silhouette: 'cardigan',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 2_450_000,
-    salePriceVnd: null,
-    costPriceVnd: 860_000,
-    weightGrams: 350,
-    slotCategory: 'OUTERWEAR',
-    variants: [
-      { colorName: 'Yến Mạch', colorHex: '#DFD4C2', accentHex: '#7D5C32', shadeHex: '#A69882' },
-    ],
-  },
-  {
-    slug: 'quan-culottes-linen-huu-co',
-    categorySlug: 'quan-chan-vay',
-    sizeChartCode: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Quần Culottes Linen Hữu Cơ',
-    subtitle: 'Ống lửng phóng khoáng · Xử lý mềm sinh học stone-washed',
-    description:
-      'Quần culottes linen ống rộng mềm mại, thoáng mát tuyệt đối cho những chuyến nghỉ dưỡng biển và dạo phố mùa hạ.',
-    fabricComposition: '100% Linen hữu cơ stone-washed 210gsm',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 210,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    fitCalibrationNote: 'Dáng rộng thoải mái, phần lưng sau có chun ẩn co giãn nhẹ 2cm.',
-    occasionSlugs: ['nghi-duong-bien', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['ha-pho-co', 'resort-ban-mai'],
-    silhouette: 'culottes',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 1_550_000,
-    salePriceVnd: null,
-    costPriceVnd: 490_000,
-    weightGrams: 320,
-    slotCategory: 'BOTTOM',
-    variants: [
-      { colorName: 'Cát Biển', colorHex: '#D7C7B2', accentHex: '#9A7844', shadeHex: '#9C8B76' },
-    ],
-  },
-  {
-    slug: 'ao-khoac-tweed-det-thu-cong',
-    categorySlug: 'ao-khoac',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Khoác Tweed Dệt Nổi Tinh Xảo',
-    subtitle: 'Tweed sợi lụa pha len · Viền tết nổi ánh vàng đồng',
-    description:
-      'Thiết kế áo khoác tweed cổ tròn lấy cảm hứng từ phong cách Paris thanh lịch, dệt nổi ánh tơ nhẹ cùng hàng cúc kim loại khắc nổi.',
-    fabricComposition: '55% Wool · 25% Lụa tơ · 20% Cotton dệt Tweed',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 340,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Chất vải tweed đứng phom không co giãn; kiểm tra số đo rộng vai.',
-    occasionSlugs: ['du-tiec-toi', 'trien-lam-nghe-thuat', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['dong-cashmere', 'atelier-di-san'],
-    silhouette: 'tweed',
+    fitCalibrationNote: 'Phom F4 rộng thoải mái cơ thể nam Việt, chọn đúng size thường mặc.',
+    occasionSlugs: ['mac-hang-ngay', 'the-thao-van-dong'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
+    silhouette: 'tee',
     supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 4_850_000,
-    salePriceVnd: 4_490_000,
-    costPriceVnd: 1_780_000,
-    weightGrams: 680,
-    slotCategory: 'OUTERWEAR',
+    basePriceVnd: 327_000,
+    salePriceVnd: roundYaMeSale(327_000, 0.2),
+    costPriceVnd: 118_000,
+    weightGrams: 260,
+    slotCategory: 'TOP',
+    launchDaysAgo: 3,
     variants: [
-      { colorName: 'Ngà Ánh Đồng', colorHex: '#E6DCC8', accentHex: '#B08A4A', shadeHex: '#A79982' },
-      { colorName: 'Cacao Đêm', colorHex: '#2C211C', accentHex: '#D8B572', shadeHex: '#150F0D' },
+      { colorName: 'Xám Nhạt', colorHex: '#B8BCC2', accentHex: '#181818', shadeHex: '#8E939B' },
+      { colorName: 'Đen Tuyền', colorHex: '#181818', accentHex: '#E5E5E5', shadeHex: '#0A0A0A' },
     ],
   },
   {
     slug: 'ao-polo-det-kim-bong-ai-cap',
-    categorySlug: 'ao-so-mi',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Polo Dệt Kim Bông Ai Cập',
-    subtitle: 'Cotton Ai Cập sợi dài Giza · Bề mặt mịn mát ít nhăn',
-    description:
-      'Áo polo dệt kim dáng gọn gàng tối giản theo tinh thần Quiet Luxury, dễ phối cùng quần âu hoặc chân váy cho ngày làm việc năng động.',
-    fabricComposition: '100% Bông Ai Cập sợi dài (Giza Cotton)',
-    fitType: FitType.REGULAR,
+    skuPrefix: 'AOPODE',
+    categorySlug: 'ao-polo-henley',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Áo Polo CloudTouch™ Vải Thun Nhung Mềm Mướt Phom Rộng F4 - The No Style 294',
+    subtitle: 'Công nghệ CloudTouch™ mềm mướt · Bo cổ đứng dáng · Phom Rộng F4',
+    description: 'Áo polo nam CloudTouch™ cắt rã tinh tế với bề mặt vải mềm mịn thoáng khí, mặc lịch sự đi làm lẫn dạo phố cuối tuần.',
+    fabricComposition: '95% CloudTouch™ Micro-Cotton · 5% Spandex 230gsm',
+    fitType: FitType.F3_REGULAR,
     stretchLevel: StretchLevel.HIGH,
-    fabricWeight: 195,
-    gender: Gender.UNISEX,
-    isTryonEnabled: false,
-    tryonGarmentCategory: TryOnGarmentCategory.NONE,
-    fitCalibrationNote: 'Dệt kim co giãn thoải mái, chọn đúng cỡ thường mặc.',
-    occasionSlugs: ['cuoi-tuan-thu-thai', 'nghi-duong-bien'],
-    seasonSlugs: ['ha-pho-co', 'resort-ban-mai'],
+    fabricWeight: 230,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Dệt kim co giãn 4 chiều thoải mái, chuẩn size theo cân nặng.',
+    occasionSlugs: ['cong-so-lich-lam', 'mac-hang-ngay'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
     silhouette: 'polo',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 1_450_000,
-    salePriceVnd: null,
-    costPriceVnd: 460_000,
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: roundYaMeSale(397_000, 0.2),
+    costPriceVnd: 145_000,
     weightGrams: 260,
     slotCategory: 'TOP',
+    launchDaysAgo: 2,
     variants: [
-      { colorName: 'Xanh Navy Trầm', colorHex: '#24303C', accentHex: '#B08A4A', shadeHex: '#131A22' },
+      { colorName: 'Xám Đậm', colorHex: '#374151', accentHex: '#E5E7EB', shadeHex: '#1F2937' },
+      { colorName: 'Xanh Dương Nhạt', colorHex: '#93B5D9', accentHex: '#1E293B', shadeHex: '#6488B4' },
     ],
   },
-  // ==========================================================================
-  // Phase 6 Expansion: 8 Additional Vietnamese Couture Designs (#13..#20)
-  // ==========================================================================
   {
-    slug: 'ao-so-mi-lua-to-tam-bao-loc',
-    skuPrefix: 'SMLBL',
-    categorySlug: 'ao-so-mi',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc',
-    subtitle: 'Lụa Bảo Lộc 18 momme cao cấp · Cổ tàu thanh thoát',
-    description:
-      'Áo sơ mi lụa tơ tằm Bảo Lộc nguyên chất với độ rủ mềm mại tự nhiên, nẹp giấu khuy tinh tế phù hợp từ phòng họp tới tiệc chiều.',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 18 momme',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 115,
-    gender: Gender.WOMEN,
+    slug: 'ao-thun-nam-henley-waffle',
+    skuPrefix: 'ATHENW',
+    categorySlug: 'ao-polo-henley',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: 'Áo Thun Dệt Kim Cổ Henley FlexFit™ Vải Linen Rayon Seamless F3 - The Weekend 083',
+    subtitle: 'Dệt kim Linen Rayon Seamless thoáng mát · Nẹp nút cổ điển · Phom Vừa F3',
+    description: 'Áo thun dệt kim cổ trụ Henley sợi Linen Rayon tự nhiên, kết cấu seamless êm da, thoáng khí và ít nhăn.',
+    fabricComposition: '60% Cotton · 40% Polyester Waffle Knit 240gsm',
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Lụa không co giãn, ưu tiên chọn thoải mái ở vòng ngực và vai.',
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai', 'nghi-duong-bien'],
-    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co'],
+    fitCalibrationNote: 'Phom F2 tôn ngực vai; nếu có bụng chọn tăng 1 size.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 527_000,
+    salePriceVnd: 419_000,
+    costPriceVnd: 185_000,
+    weightGrams: 250,
+    slotCategory: 'TOP',
+    launchDaysAgo: 25,
+    variants: [
+      { colorName: 'Be Tự Nhiên', colorHex: '#D8CCB8', accentHex: '#3F3A34', shadeHex: '#B6A58B' },
+    ],
+  },
+  {
+    slug: 'ao-tank-top-nam-the-thao-dry',
+    skuPrefix: 'ATANKD',
+    categorySlug: 'ao-tank-top',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: 'Áo Thun Ba Lỗ Tank Top FlexFit™ Cotton Compact Tôn Dáng V-Shape F2 - Non Branded 051',
+    subtitle: 'Cotton Compact mềm mịn co giãn · Tôn dáng V-Shape · Phom Ôm Vừa F2',
+    description: 'Áo ba lỗ Tank Top nam FlexFit™ Cotton Compact ôm vừa vai ngực, thấm hút mồ hôi nhanh cho tập luyện và mặc lót thoáng mát.',
+    fabricComposition: '95% Cotton Compact FlexFit™ · 5% Spandex 190gsm',
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 190,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Phom F1/F2 ôm gọn cơ vai ngực, co giãn mạnh.',
+    occasionSlugs: ['the-thao-van-dong'],
+    seasonSlugs: ['gu-the-thao'],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 197_000,
+    salePriceVnd: 124_000,
+    costPriceVnd: 68_000,
+    weightGrams: 165,
+    slotCategory: 'TOP',
+    launchDaysAgo: 18,
+    variants: [
+      { colorName: 'Xanh Dương Đậm', colorHex: '#1E3A5F', accentHex: '#9CA3AF', shadeHex: '#102238' },
+    ],
+  },
+  {
+    slug: 'ao-so-mi-nam-oxford-tay-dai',
+    skuPrefix: 'AOSOMI',
+    categorySlug: 'ao-so-mi-tay-dai',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Áo Sơ Mi Tay Dài Công Sở EasyCare™ Đứng Phom Ít Nhăn F3 - Non Branded 060',
+    subtitle: 'Vải mềm đứng phom ít nhăn dễ ủi · Lịch lãm công sở · Phom Vừa F3',
+    description: 'Áo sơ mi nam tay dài công sở xử lý chống nhăn EasyCare™, giữ bề mặt phẳng phiu suốt ngày dài làm việc.',
+    fabricComposition: '70% Cotton Oxford EasyCare™ · 27% Micro-Poly · 3% Spandex 165gsm',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 165,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Phom F3 lịch lãm, chuẩn rộng vai nam.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
     silhouette: 'shirt',
     supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 1_650_000,
-    salePriceVnd: null,
-    costPriceVnd: 540_000,
-    weightGrams: 210,
+    basePriceVnd: 357_000,
+    salePriceVnd: roundYaMeSale(357_000, 0.2),
+    costPriceVnd: 132_000,
+    weightGrams: 245,
     slotCategory: 'TOP',
+    launchDaysAgo: 4,
     variants: [
-      { colorName: 'Ngà Sữa', colorHex: '#F5EFE4', accentHex: '#B08A4A', shadeHex: '#C2B49F' },
-      { colorName: 'Hồng Cánh Sen', colorHex: '#E6D0CC', accentHex: '#9C7535', shadeHex: '#B39892' },
+      { colorName: 'Trắng Sứ', colorHex: '#F7F7F5', accentHex: '#334155', shadeHex: '#D6D6D2' },
+      { colorName: 'Xanh Dương Nhạt Sọc', colorHex: '#CBDCEB', accentHex: '#1E293B', shadeHex: '#94A3B8' },
     ],
   },
   {
-    slug: 'ao-dai-cach-tan-gam-lua',
-    skuPrefix: 'ADCTGL',
-    categorySlug: 'dam-du-tiec',
-    sizeChartCode: 'CHART_DRESSES',
-    name: 'Áo Dài Cách Tân Gấm Lụa',
-    subtitle: 'Gấm lụa dệt nổi họa tiết hoa mai · Phom suông nhẹ hiện đại',
-    description:
-      'Áo dài cách tân chế tác từ gấm lụa tơ tằm dệt nổi ánh vàng champagne, kết hợp đường chiết eo tinh giản tôn nét thanh lịch Việt.',
-    fabricComposition: '70% Lụa tơ tằm · 30% Gấm dệt nổi truyền thống',
-    fitType: FitType.SLIM,
+    slug: 'ao-so-mi-nam-linen-co-cuban',
+    skuPrefix: 'ASMCUB',
+    categorySlug: 'ao-so-mi-tay-ngan',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: 'Áo Sơ Mi Tay Ngắn DurableTex™ Vải Kaki Túi Nắp Phom Rộng F4 - The Weekend 103',
+    subtitle: 'DurableTex™ Kaki mềm đứng phom · Rã thân túi nắp · Phom Rộng F4',
+    description: 'Áo sơ mi nam tay ngắn vải Kaki wash mềm tự nhiên thuộc BST The Weekend, mặc đơn hoặc khoác ngoài áo thun cực chất.',
+    fabricComposition: '100% Cotton Kaki DurableTex™ Wash Mềm 195gsm',
+    fitType: FitType.F4_LOOSE,
     stretchLevel: StretchLevel.NONE,
-    fabricWeight: 215,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.OVERALL,
-    fitCalibrationNote: 'Gấm lụa đứng phom không co giãn; chọn theo vòng ngực và eo chuẩn.',
-    occasionSlugs: ['le-cuoi-thanh-lich', 'du-tiec-toi'],
-    seasonSlugs: ['xuan-tam-xuan', 'atelier-di-san'],
-    silhouette: 'dress',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 3_450_000,
-    salePriceVnd: null,
-    costPriceVnd: 1_180_000,
-    weightGrams: 460,
-    slotCategory: 'ONE_PIECE',
-    variants: [
-      { colorName: 'Vàng Champagne', colorHex: '#E5CFA3', accentHex: '#8A672C', shadeHex: '#AE9568' },
-      { colorName: 'Đỏ Son Trầm', colorHex: '#822F32', accentHex: '#EBCF8F', shadeHex: '#4E171A' },
-    ],
-  },
-  {
-    slug: 'trench-coat-kaki-co-dien',
-    skuPrefix: 'TCKKCD',
-    categorySlug: 'ao-khoac',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Trench Coat Kaki Cổ Điển',
-    subtitle: 'Kaki cotton chải kỹ chống thấm nhẹ · Dựng ve vai chuẩn phom',
-    description:
-      'Chiếc trench coat kaki cổ điển hai hàng khuy với thắt lưng đồng thau và lớp lót lụa mịn, đồng hành bền bỉ qua nhiều mùa thu đông.',
-    fabricComposition: '100% Cotton Kaki chải kỹ 295gsm · Lót lụa tổng hợp cao cấp',
-    fitType: FitType.RELAXED,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 295,
-    gender: Gender.UNISEX,
+    fabricWeight: 195,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Phom khoác rộng vừa đủ layer cùng áo len hoặc blazer bên trong.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
-    silhouette: 'trench',
-    supplierId: SUPPLIER_C_ID,
-    basePriceVnd: 3_890_000,
-    salePriceVnd: null,
-    costPriceVnd: 1_390_000,
-    weightGrams: 840,
-    slotCategory: 'OUTERWEAR',
+    fitCalibrationNote: 'Phom F4 suông rộng thoải mái, không cần tăng size.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 357_000,
+    salePriceVnd: roundYaMeSale(357_000, 0.05),
+    costPriceVnd: 135_000,
+    weightGrams: 245,
+    slotCategory: 'TOP',
+    launchDaysAgo: 20,
     variants: [
-      { colorName: 'Kaki Cát', colorHex: '#C7B293', accentHex: '#8A672C', shadeHex: '#8E795D' },
+      { colorName: 'Be Nhạt', colorHex: '#D6C8B2', accentHex: '#3F3A34', shadeHex: '#A5957D' },
+      { colorName: 'Xám Đậm', colorHex: '#3A3E44', accentHex: '#D4D4D4', shadeHex: '#1F2226' },
     ],
   },
   {
-    slug: 'chan-vay-lua-vat-cheo',
-    skuPrefix: 'CVLVBC',
-    categorySlug: 'quan-chan-vay',
-    sizeChartCode: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Chân Váy Lụa Vát Chéo Bias-Cut',
-    subtitle: 'Cắt thiên 45 độ ôm hông uyển chuyển · Lụa satin 20 momme',
-    description:
-      'Chân váy lụa cắt vát chéo bias-cut cho độ rủ mượt mà theo từng nhịp bước, dễ kết hợp cùng sơ mi lụa hoặc áo len cashmere.',
-    fabricComposition: '100% Lụa Satin tơ tằm 20 momme',
-    fitType: FitType.SLIM,
+    slug: 'ao-so-mi-tay-ngan-oxford-soc-weekend',
+    skuPrefix: 'ASMWKD',
+    categorySlug: 'ao-so-mi-tay-ngan',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: 'Áo Sơ Mi Tay Ngắn AirDry™ Vải Oxford Sọc Phối Đô V Phom Rộng F4 - The Weekend 068',
+    subtitle: 'AirDry™ Oxford thoáng khí nhanh khô · Phối đô V năng động · Phom Rộng F4',
+    description: 'Áo sơ mi nam tay ngắn vải Oxford dệt sọc thanh lịch kết hợp công nghệ AirDry™ thoáng mát cho ngày hè và du lịch.',
+    fabricComposition: '65% Cotton Oxford · 35% AirDry™ Cool-Poly 165gsm',
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 165,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Phom F4 rộng nhẹ thoải mái khi vận động.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: roundYaMeSale(397_000, 0.05),
+    costPriceVnd: 148_000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 16,
+    variants: [
+      { colorName: 'Trắng Sọc Nhạt', colorHex: '#F3F5F7', accentHex: '#334155', shadeHex: '#CBD5E1' },
+    ],
+  },
+  {
+    slug: 'ao-khoac-gio-nam-truot-nuoc',
+    skuPrefix: 'AOKHGI',
+    categorySlug: 'ao-khoac-du',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: 'Áo Khoác Dù 2 Lớp EasyCare™ Nẹp Che Phản Quang Phom Hộp F5 - The Minimalist 032',
+    subtitle: 'Dù 2 lớp trượt nước EasyCare™ · Nhãn phản quang · Phom Hộp Rộng F5',
+    description: 'Áo khoác dù nam 2 lớp đa năng trượt mưa nhẹ, chống nắng và chắn gió với nẹp che khóa kéo tối giản hiện đại.',
+    fabricComposition: '100% Taslan Nylon Water-Repellent · Lót Mesh 160gsm',
+    fitType: FitType.F5_BOXY_BAGGY,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Đủ độ rộng khoác ngoài áo thun hoặc sơ mi.',
+    occasionSlugs: ['mac-hang-ngay', 'the-thao-van-dong'],
+    seasonSlugs: ['gu-cong-nghe', 'gu-the-thao'],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 697_000,
+    salePriceVnd: roundYaMeSale(697_000, 0.2),
+    costPriceVnd: 255_000,
+    weightGrams: 410,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 1,
+    variants: [
+      { colorName: 'Đen Tech', colorHex: '#1A1C1E', accentHex: '#94A3B8', shadeHex: '#0B0C0E' },
+      { colorName: 'Xám Nhạt', colorHex: '#AEB5BE', accentHex: '#0F172A', shadeHex: '#64748B' },
+    ],
+  },
+  {
+    slug: 'ao-khoac-bomber-nam-du-2-lop',
+    skuPrefix: 'AOKHBO',
+    categorySlug: 'ao-khoac-du',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Áo Khoác Dù EasyCare™ Vải Caro Nhăn 3D Thoáng Lưng Phom Hộp F5 - The Weekend 102',
+    subtitle: 'Vải dù Caro nhăn 3D thoáng lưng · Khóa kéo YKK 2 chiều · Phom Hộp F5',
+    description: 'Áo khoác nam bề mặt vải Caro nhăn 3D độc đáo kèm khe thoáng khí sau lưng, cực hợp dạo phố và du lịch.',
+    fabricComposition: '100% Poly-Crinkle 3D 250gsm · Lót lưới thoáng khí',
+    fitType: FitType.F5_BOXY_BAGGY,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 250,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Phom hộp F5 rộng rãi ở thân trên, chuẩn size vai.',
+    occasionSlugs: ['hen-ho-dao-pho', 'mac-hang-ngay'],
+    seasonSlugs: ['gu-cong-nghe'],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 657_000,
+    salePriceVnd: roundYaMeSale(657_000, 0.2),
+    costPriceVnd: 238_000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 5,
+    variants: [
+      { colorName: 'Xanh Dương Đậm', colorHex: '#1F3048', accentHex: '#E5E7EB', shadeHex: '#111C2D' },
+    ],
+  },
+  {
+    slug: 'ao-blazer-linen-dang-suong',
+    skuPrefix: 'AOBLLI',
+    categorySlug: 'ao-khoac-blazer',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Áo Khoác Cổ Bẻ Smart-Casual IceVibes™ Double Face Pique F5 - The Minimalist 030',
+    subtitle: 'Vải Double Face Pique đứng phom · Thoát hơi làm mát · Smart-Casual',
+    description: 'Áo khoác cổ bẻ nam Smart-Casual thuộc dòng The Minimalist / The CEO, dệt hai mặt Double Face đứng dáng lịch lãm.',
+    fabricComposition: '72% IceVibes™ Double-Face Pique · 24% Rayon · 4% Spandex 265gsm',
+    fitType: FitType.F3_REGULAR,
     stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: 155,
-    gender: Gender.WOMEN,
+    fabricWeight: 265,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Dựng vai gọn gàng chuẩn nam Việt; chọn theo số đo rộng vai và cân nặng.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
+    silhouette: 'blazer',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 657_000,
+    salePriceVnd: roundYaMeSale(657_000, 0.05),
+    costPriceVnd: 245_000,
+    weightGrams: 540,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 15,
+    variants: [
+      { colorName: 'Đen Charcoal', colorHex: '#23262A', accentHex: '#CBD5E1', shadeHex: '#111315' },
+      { colorName: 'Xám Nhạt', colorHex: '#B6BDC6', accentHex: '#1E293B', shadeHex: '#7A838F' },
+    ],
+  },
+  {
+    slug: 'ao-khoac-hoodie-nam-french-terry',
+    skuPrefix: 'AOKHHO',
+    categorySlug: 'ao-khoac-thun',
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: 'Áo Khoác Hoodie Zip Nỉ Chân Cua CloudTouch™ Wash Loang F5 - The No Style 247',
+    subtitle: 'Nỉ chân cua CloudTouch™ 360gsm wash độc bản · Mũ 2 lớp · Phom Hộp F5',
+    description: 'Áo khoác Hoodie khóa kéo nỉ chân cua 360gsm xử lý wash loang cá tính, đứng dáng và thoáng mặt trong.',
+    fabricComposition: '100% Cotton French Terry CloudTouch™ 360gsm',
+    fitType: FitType.F5_BOXY_BAGGY,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 360,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Phom F5 Boxy rộng vai trễ, mặc thoải mái năng động.',
+    occasionSlugs: ['hen-ho-dao-pho', 'mac-hang-ngay'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 797_000,
+    salePriceVnd: roundYaMeSale(797_000, 0.05),
+    costPriceVnd: 288_000,
+    weightGrams: 620,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 25,
+    variants: [
+      { colorName: 'Xám Đậm Wash', colorHex: '#4B5058', accentHex: '#18181B', shadeHex: '#2C3036' },
+    ],
+  },
+  {
+    slug: 'quan-jeans-nam-slim-co-gian',
+    skuPrefix: 'QUJENA',
+    categorySlug: 'quan-jeans-slim-regular',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: 'Quần Jeans DurableTex™ Công Nghệ Wash Mềm Co Giãn Phom Ôm Vừa F2 - The Original 070',
+    subtitle: 'Denim DurableTex™ 12oz co giãn linh hoạt · Khóa YKK bền bỉ · Size 29–36',
+    description: 'Quần Jeans nam phom F2 tôn dáng chân, xử lý enzyme wash mềm mịn hạn chế phai màu và thoải mái cả ngày.',
+    fabricComposition: '98% Cotton Denim DurableTex™ 12oz · 2% Elastane',
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 340,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    fitCalibrationNote: 'Cắt thiên bias-cut có độ giãn tự nhiên nhẹ ở phần hông.',
-    occasionSlugs: ['du-tiec-toi', 'cuoi-tuan-thu-thai', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['ha-pho-co', 'resort-ban-mai', 'atelier-di-san'],
-    silhouette: 'skirt',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 1_590_000,
-    salePriceVnd: null,
-    costPriceVnd: 520_000,
-    weightGrams: 270,
+    fitCalibrationNote: 'Chọn đúng size lưng quần 29–36 thường mặc.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497_000,
+    salePriceVnd: roundYaMeSale(497_000, 0.2),
+    costPriceVnd: 182_000,
+    weightGrams: 580,
     slotCategory: 'BOTTOM',
+    launchDaysAgo: 5,
     variants: [
-      { colorName: 'Sâm Panh Ngà', colorHex: '#E9DBBE', accentHex: '#B08A4A', shadeHex: '#B3A280' },
-      { colorName: 'Nâu Cacao', colorHex: '#3D2B22', accentHex: '#EBCF8F', shadeHex: '#1F1510' },
+      { colorName: 'Xanh Jean Đậm', colorHex: '#1E2F4D', accentHex: '#CA8A04', shadeHex: '#101A2C' },
+      { colorName: 'Đen Denim', colorHex: '#222427', accentHex: '#9CA3AF', shadeHex: '#141517' },
     ],
   },
   {
-    slug: 'dam-midi-linen-phoi-dai',
-    skuPrefix: 'DMLNPD',
-    categorySlug: 'dam-du-tiec',
-    sizeChartCode: 'CHART_DRESSES',
-    name: 'Đầm Midi Linen Phối Đai Eo',
-    subtitle: 'Linen hữu cơ Pháp thoáng nhẹ · Kèm đai eo bản mảnh tôn dáng',
-    description:
-      'Đầm midi dáng chữ A may từ linen hữu cơ thoáng khí, điểm nhấn đai thắt eo đồng màu cho vẻ ngoài tinh khôi ngày nắng.',
-    fabricComposition: '100% Linen hữu cơ Pháp 205gsm',
-    fitType: FitType.REGULAR,
+    slug: 'quan-jeans-nam-baggy-selvedge',
+    skuPrefix: 'QJBAGY',
+    categorySlug: 'quan-jeans-baggy-ong-rong',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: 'Quần Jeans DurableTex™ Ống Siêu Rộng Baggy Phom F5 - The Original 071',
+    subtitle: '100% Cotton Denim 13.5oz đứng ống · Che phủ cổ giày · Phom F5 Baggy',
+    description: 'Quần Jeans nam ống rộng thẳng từ đùi xuống gấu thuộc dòng The Original, che khuyết điểm chân và cực hợp phối Sneaker.',
+    fabricComposition: '100% Cotton Heavyweight Denim DurableTex™ 13.5oz',
+    fitType: FitType.F5_BOXY_BAGGY,
     stretchLevel: StretchLevel.NONE,
-    fabricWeight: 205,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.OVERALL,
-    fitCalibrationNote: 'Đai rời điều chỉnh vòng eo linh hoạt trong biên độ 3cm.',
-    occasionSlugs: ['nghi-duong-bien', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['ha-pho-co', 'resort-ban-mai'],
-    silhouette: 'dress',
-    supplierId: SUPPLIER_C_ID,
-    basePriceVnd: 2_290_000,
-    salePriceVnd: null,
-    costPriceVnd: 760_000,
-    weightGrams: 390,
-    slotCategory: 'ONE_PIECE',
-    variants: [
-      { colorName: 'Lanh Tự Nhiên', colorHex: '#DDD1BD', accentHex: '#8A672C', shadeHex: '#A69881' },
-    ],
-  },
-  {
-    slug: 'ao-khoac-tweed-nut-dong',
-    skuPrefix: 'AKTWND',
-    categorySlug: 'ao-khoac',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Khoác Tweed Nút Đồng',
-    subtitle: 'Dệt tweed phối sợi ánh kim · Hàng nút đồng chạm khắc tinh xảo',
-    description:
-      'Áo khoác tweed dáng cropped cổ tròn sắc nét với hàng nút đồng thau đúc riêng của TryVibe, tôn vẻ sang trọng tĩnh lặng.',
-    fabricComposition: '60% Wool · 25% Cotton · 15% Tơ tổng hợp ánh kim',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.NONE,
-    fabricWeight: 330,
-    gender: Gender.WOMEN,
-    isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Dáng áo đứng phom cổ điển, nên đối chiếu số đo rộng vai.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat', 'du-tiec-toi'],
-    seasonSlugs: ['dong-cashmere', 'atelier-di-san'],
-    silhouette: 'tweed',
-    supplierId: SUPPLIER_C_ID,
-    basePriceVnd: 3_150_000,
-    salePriceVnd: null,
-    costPriceVnd: 1_090_000,
-    weightGrams: 640,
-    slotCategory: 'OUTERWEAR',
-    variants: [
-      { colorName: 'Kem Dệt Vàng', colorHex: '#ECE3D3', accentHex: '#B08A4A', shadeHex: '#B5A996' },
-    ],
-  },
-  {
-    slug: 'quan-ong-suong-wool-blend',
-    skuPrefix: 'QOSWBL',
-    categorySlug: 'quan-chan-vay',
-    sizeChartCode: 'CHART_BOTTOMS_SKIRTS',
-    name: 'Quần Ống Suông Wool Blend',
-    subtitle: 'Len pha mềm ít nhăn · Ống suông đứng thẳng kéo dài tỷ lệ',
-    description:
-      'Quần ống suông cạp cao chất liệu wool blend thoáng nhẹ, đường ly ép phẳng tinh tế thích hợp phối cùng blazer và áo len.',
-    fabricComposition: '72% Wool mịn · 26% Viscose · 2% Elastane',
-    fitType: FitType.REGULAR,
-    stretchLevel: StretchLevel.LIGHT,
-    fabricWeight: 245,
-    gender: Gender.WOMEN,
+    fabricWeight: 380,
     isTryonEnabled: true,
     tryonGarmentCategory: TryOnGarmentCategory.LOWER,
-    fitCalibrationNote: 'Co giãn nhẹ 2%, vừa chuẩn theo bảng số đo vòng eo.',
-    occasionSlugs: ['cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
+    fitCalibrationNote: 'Denim 100% cotton không co giãn; nếu giữa 2 size lưng hãy chọn size lớn hơn.',
+    occasionSlugs: ['hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 527_000,
+    salePriceVnd: roundYaMeSale(527_000, 0.05),
+    costPriceVnd: 196_000,
+    weightGrams: 640,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 22,
+    variants: [
+      { colorName: 'Xanh Jean Đậm', colorHex: '#273C5B', accentHex: '#D97706', shadeHex: '#18263A' },
+    ],
+  },
+  {
+    slug: 'quan-jeans-ong-dung-scafe-stayfresh',
+    skuPrefix: 'QJSCAF',
+    categorySlug: 'quan-jeans-cong-nghe',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: 'Quần Jeans StayFresh™ Sợi Cà Phê S.Café Khử Mùi Ống Đứng F3 - The Original 078',
+    subtitle: 'Sợi S.Café khử mùi thoát nhiệt · Ống đứng chuẩn mực · Size 29–36',
+    description: 'Quần Jeans nam ống đứng F3 dệt sợi cà phê S.Café StayFresh™ kháng khuẩn khử mùi và kiểm soát nhiệt độ suốt ngày dài.',
+    fabricComposition: '74% Cotton Denim · 24% S.Café StayFresh™ · 2% Spandex',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 350,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Ống đứng F3 cân đối mọi dáng chân, chuẩn vòng lưng 29–36.',
+    occasionSlugs: ['mac-hang-ngay', 'cong-so-lich-lam'],
+    seasonSlugs: ['gu-cong-nghe', 'gu-don-gian'],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 657_000,
+    salePriceVnd: roundYaMeSale(657_000, 0.2),
+    costPriceVnd: 238_000,
+    weightGrams: 590,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 3,
+    variants: [
+      { colorName: 'Xanh Jean Nhạt', colorHex: '#7A99B8', accentHex: '#D97706', shadeHex: '#4E6B8A' },
+    ],
+  },
+  {
+    slug: 'quan-dai-nam-cargo-ripstop',
+    skuPrefix: 'QUDANA',
+    categorySlug: 'quan-dai-kaki-cargo',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Quần Dài Kaki Túi Hộp Cargo DurableTex™ 300gsm Rập Gối 3D F3 - The Worker 009',
+    subtitle: 'Kaki DurableTex™ 300gsm chịu lực · Rập gối xếp ly 3D · 6 túi tiện dụng',
+    description: 'Quần dài Kaki Cargo nam vải 300gsm dày dặn chống mài mòn với rập gối xếp ly 3D linh hoạt khi vận động.',
+    fabricComposition: '97% Cotton Kaki DurableTex™ 300gsm · 3% Spandex',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 300,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Chuẩn vòng lưng 29–36, ống đứng vừa vặn.',
+    occasionSlugs: ['hen-ho-dao-pho', 'mac-hang-ngay'],
+    seasonSlugs: ['gu-cong-nghe'],
     silhouette: 'trousers',
     supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 1_790_000,
-    salePriceVnd: null,
-    costPriceVnd: 590_000,
-    weightGrams: 430,
+    basePriceVnd: 577_000,
+    salePriceVnd: roundYaMeSale(577_000, 0.05),
+    costPriceVnd: 210_000,
+    weightGrams: 510,
     slotCategory: 'BOTTOM',
+    launchDaysAgo: 19,
     variants: [
-      { colorName: 'Nâu Khói', colorHex: '#52463E', accentHex: '#C7A262', shadeHex: '#2F2620' },
+      { colorName: 'Xám Đậm Worker', colorHex: '#3F4348', accentHex: '#18181B', shadeHex: '#25282C' },
     ],
   },
   {
-    slug: 'ao-len-cashmere-co-lo',
-    skuPrefix: 'ALCSCL',
-    categorySlug: 'ao-so-mi',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Áo Len Cashmere Cổ Lọ',
-    subtitle: 'Cashmere pha len Merino 14 gauge · Siêu nhẹ ấm áp không dặm',
-    description:
-      'Áo len cổ lọ dệt phẳng tinh tế từ sợi cashmere mềm mịn, là lớp nền lý tưởng bên trong trench coat và blazer thu đông.',
-    fabricComposition: '70% Cashmere Nội Mông · 30% Len Merino siêu mịn',
-    fitType: FitType.REGULAR,
+    slug: 'quan-dai-nam-jogger-tech-flex',
+    skuPrefix: 'QDJOGT',
+    categorySlug: 'quan-dai-lung-thun-jogger',
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: 'Quần Dài Lưng Thun AirDry™ Ống Suông Xếp Ly Dọc Phom Rộng F4 - The No Style 279',
+    subtitle: 'Vải dệt xước AirDry™ thoáng da · Xếp ly dọc tôn chiều cao · Phom Rộng F4',
+    description: 'Quần dài lưng thun Easy-Pant nam công nghệ AirDry™ nhẹ mát, co giãn thoải mái cho di chuyển hằng ngày và du lịch.',
+    fabricComposition: '88% Nylon AirDry™ · 12% Spandex 215gsm',
+    fitType: FitType.F4_LOOSE,
     stretchLevel: StretchLevel.HIGH,
-    fabricWeight: 235,
-    gender: Gender.UNISEX,
+    fabricWeight: 215,
     isTryonEnabled: true,
-    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
-    fitCalibrationNote: 'Sợi len co giãn cao ôm nhẹ cơ thể, chọn đúng size tiêu chuẩn.',
-    occasionSlugs: ['cuoi-tuan-thu-thai', 'cong-so-hien-dai', 'trien-lam-nghe-thuat'],
-    seasonSlugs: ['dong-cashmere', 'thu-hoang-hon'],
-    silhouette: 'sweater',
-    supplierId: SUPPLIER_C_ID,
-    basePriceVnd: 2_450_000,
-    salePriceVnd: null,
-    costPriceVnd: 850_000,
-    weightGrams: 310,
-    slotCategory: 'TOP',
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Lưng thun kèm dây rút linh hoạt, chọn S–XXL theo cân nặng.',
+    occasionSlugs: ['the-thao-van-dong', 'mac-hang-ngay'],
+    seasonSlugs: ['gu-the-thao', 'gu-cong-nghe'],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 497_000,
+    salePriceVnd: roundYaMeSale(497_000, 0.05),
+    costPriceVnd: 180_000,
+    weightGrams: 350,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 16,
     variants: [
-      { colorName: 'Kem Cashmere', colorHex: '#EFE6D8', accentHex: '#B08A4A', shadeHex: '#BCB09C' },
-      { colorName: 'Cacao Đậm', colorHex: '#2E221B', accentHex: '#EBCF8F', shadeHex: '#18100C' },
+      { colorName: 'Đen Tuyền', colorHex: '#191A1C', accentHex: '#94A3B8', shadeHex: '#0C0D0E' },
     ],
   },
-  // ==========================================================================
-  // Outfit Studio Expansion: 3 Real Atelier Accessories (#21..#23)
-  // ==========================================================================
   {
-    slug: 'vi-cam-tay-clutch-champagne',
-    skuPrefix: 'VCTCP',
-    categorySlug: 'phu-kien',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Ví Cầm Tay Clutch Champagne',
-    subtitle: 'Clutch dạ tiệc đính kết ánh champagne · Khóa cài đồng thau tinh xảo',
-    description:
-      'Ví cầm tay dáng hộp cổ điển phủ hoa văn ánh champagne tinh xảo cùng khóa cài tròn đính đá nhẹ, hoàn thiện trọn vẹn set đầm dạ tiệc tối.',
-    fabricComposition: 'Lụa satin ánh kim bọc khung đồng thau · Lót nhung mềm',
-    fitType: FitType.REGULAR,
+    slug: 'quan-tay-nam-xep-ly-tailored',
+    skuPrefix: 'QUTANA',
+    categorySlug: 'quan-tay-cong-so',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Quần Tây Công Sở Casual EasyCare™ Vải Twill Co Giãn Chống Nhăn F2 - Non Branded 030',
+    subtitle: 'Twill EasyCare™ chống nhăn · Đứng dáng tôn chân · Size 29–36',
+    description: 'Quần tây nam công sở vải Twill co giãn ít nhăn, giữ phom ống gọn gàng lịch sự suốt ngày làm việc.',
+    fabricComposition: '72% Micro-Polyester Twill · 24% Rayon · 4% Spandex 245gsm',
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 245,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Chuẩn vòng lưng 29–36, co giãn thoải mái khi ngồi.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['gu-don-gian', 'gu-cong-nghe'],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: 319_000,
+    costPriceVnd: 148_000,
+    weightGrams: 410,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 3,
+    variants: [
+      { colorName: 'Đen Công Sở', colorHex: '#1C1E22', accentHex: '#CBD5E1', shadeHex: '#0E0F11' },
+      { colorName: 'Xám Đậm', colorHex: '#3F444C', accentHex: '#E2E8F0', shadeHex: '#23262B' },
+    ],
+  },
+  {
+    slug: 'quan-tay-nam-ong-rong-easycare',
+    skuPrefix: 'QTONGR',
+    categorySlug: 'quan-tay-ong-suong',
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: 'Quần Tây Ống Rộng EasyCare™ Bền Màu Chống Nhăn Phom Rộng F4 - The No Style 244',
+    subtitle: 'EasyCare™ bền màu không lo nhăn · Ống rộng F4 hiện đại · Size 29–36',
+    description: 'Quần tây nam ống rộng F4 mang hơi thở Smart-Streetwear hiện đại, đứng dáng và cực kỳ thoáng chân.',
+    fabricComposition: '76% Polyester EasyCare™ · 20% Viscose · 4% Spandex 255gsm',
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 255,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Phom ống rộng F4 thời thượng, chọn đúng vòng lưng 29–36.',
+    occasionSlugs: ['cong-so-lich-lam', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497_000,
+    salePriceVnd: roundYaMeSale(497_000, 0.2),
+    costPriceVnd: 184_000,
+    weightGrams: 440,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 4,
+    variants: [
+      { colorName: 'Đen Tuyền 99', colorHex: '#17181A', accentHex: '#CBD5E1', shadeHex: '#0A0B0C' },
+    ],
+  },
+  {
+    slug: 'quan-short-nam-kaki-co-gian',
+    skuPrefix: 'QUSHNA',
+    categorySlug: 'quan-short-kaki-jeans',
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: 'Quần Short Lưng Gài DurableTex™ Co Giãn Chạm Gối F2 - Non Branded 063',
+    subtitle: 'Kaki DurableTex™ co giãn · Ống gọn chạm gối · Phom Ôm Vừa F2',
+    description: 'Quần short Kaki lưng gài Non Branded gọn gàng lịch sự, chất vải Cotton Twill bền màu dễ phối áo polo và sơ mi.',
+    fabricComposition: '97% Cotton Twill DurableTex™ · 3% Spandex 245gsm',
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 245,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Ống gọn chạm gối trẻ trung, chuẩn size S–XXL.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['gu-don-gian'],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 427_000,
+    salePriceVnd: roundYaMeSale(427_000, 0.05),
+    costPriceVnd: 155_000,
+    weightGrams: 280,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 21,
+    variants: [
+      { colorName: 'Be Cát', colorHex: '#CBBBA0', accentHex: '#27272A', shadeHex: '#9A8B71' },
+      { colorName: 'Nâu Nhạt', colorHex: '#9E8267', accentHex: '#F5F5F4', shadeHex: '#6E5843' },
+    ],
+  },
+  {
+    slug: 'quan-short-nam-the-thao-quickdry',
+    skuPrefix: 'QSTHQD',
+    categorySlug: 'quan-short-lung-thun',
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: 'Quần Short Thể Thao 7 Inch FlexFit™ Ultra Stretch Đai Vắt Khăn - The Trainer 016',
+    subtitle: 'Ultra Stretch siêu co giãn · Đai vắt khăn phản quang · Phom Rộng F4',
+    description: 'Quần short thể thao nam 7-inch thoát mồ hôi nhanh thuộc dòng The Trainer, tích hợp đai vắt khăn và túi khóa kéo tiện lợi.',
+    fabricComposition: '88% Polyester FlexFit™ Ultra Stretch · 12% Spandex 145gsm',
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 145,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Lưng thun êm co giãn rộng, chọn theo cân nặng.',
+    occasionSlugs: ['the-thao-van-dong'],
+    seasonSlugs: ['gu-the-thao'],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 357_000,
+    salePriceVnd: 259_000,
+    costPriceVnd: 122_000,
+    weightGrams: 175,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 35,
+    variants: [
+      { colorName: 'Đen Phản Quang', colorHex: '#1B1D20', accentHex: '#9CA3AF', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: 'giay-sneaker-nam-da-minimal',
+    skuPrefix: 'GISNNA',
+    categorySlug: 'giay-nam',
+    sizeChartCode: 'CHART_MENS_SHOES',
+    sizes: SIZES_MENS_SHOES,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Giày Slip On Nam Nguyên Bản Tối Giản #Y2010 014 Màu Trắng',
+    subtitle: 'Đế cao su khâu viền bền chắc · Lót PU Foam êm chân · Size 39–44',
+    description: 'Giày Slip-On Sneaker nam tối giản dễ xỏ tháo, phối gọn cùng quần Jeans, Kaki lẫn quần Tây Smart-Casual.',
+    fabricComposition: 'Canvas & Microfiber chống bám bẩn · Đế cao su đúc nguyên khối',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 420,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Chọn đúng size giày EU 39–44 theo chiều dài bàn chân (24.5–27.7 cm).',
+    occasionSlugs: ['mac-hang-ngay', 'cong-so-lich-lam'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-don-gian'],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 527_000,
+    salePriceVnd: 319_000,
+    costPriceVnd: 195_000,
+    weightGrams: 760,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 32,
+    physicalWidthCm: 29,
+    variants: [
+      { colorName: 'Trắng Nguyên Bản', colorHex: '#F4F4F2', accentHex: '#18181B', shadeHex: '#D4D4D0' },
+    ],
+  },
+  {
+    slug: 'giay-loafer-nam-da-bo-penny',
+    skuPrefix: 'GILONA',
+    categorySlug: 'giay-nam',
+    sizeChartCode: 'CHART_MENS_SHOES',
+    sizes: SIZES_MENS_SHOES,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Giày Tây Nam Loafer Real Leather Da Bò Thật 006 Màu Đen',
+    subtitle: '100% Da bò nguyên tấm mềm chân · Đế cao su chống trượt · Size 39–44',
+    description: 'Giày tây Penny Loafer nam da bò thật Real Leather 006 thuộc dòng The CEO, hoàn thiện phong thái công sở chỉn chu.',
+    fabricComposition: '100% Da bò thật Full-Grain · Lót da thoáng khí',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 450,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Bàn chân bè ngang có thể cân nhắc tăng 1 size EU.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 757_000,
+    salePriceVnd: roundYaMeSale(757_000, 0.05),
+    costPriceVnd: 310_000,
+    weightGrams: 820,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 24,
+    physicalWidthCm: 29,
+    variants: [
+      { colorName: 'Đen Da Bò', colorHex: '#1C1B1A', accentHex: '#71717A', shadeHex: '#0A0A09' },
+    ],
+  },
+  {
+    slug: 'dep-nam-eva-nguyen-khoi-sieu-nhe',
+    skuPrefix: 'DENAEV',
+    categorySlug: 'dep-nam',
+    sizeChartCode: 'CHART_MENS_SANDALS',
+    sizes: SIZES_MENS_SANDALS,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: 'Dép Siêu Nhẹ Nam Slide Slipper EVA Nguyên Khối #Y2010 033 Màu Đen',
+    subtitle: 'EVA nguyên khối chống nước 100% · Đế rãnh chống trượt · Size 40-41..44-45',
+    description: 'Dép quai ngang Slide Slipper #Y2010 033 đúc EVA đàn hồi siêu nhẹ, nâng đỡ lòng bàn chân êm ái mỗi ngày.',
+    fabricComposition: '100% Hạt nhựa EVA đàn hồi siêu nhẹ',
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 260,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Size kép 40-41, 42-43, 44-45 dễ mang thoải mái.',
+    occasionSlugs: ['mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 197_000,
+    salePriceVnd: roundYaMeSale(197_000, 0.05),
+    costPriceVnd: 68_000,
+    weightGrams: 340,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 17,
+    physicalWidthCm: 28,
+    variants: [
+      { colorName: 'Đen Nhám', colorHex: '#202124', accentHex: '#9CA3AF', shadeHex: '#101112' },
+    ],
+  },
+  {
+    slug: 'dep-de-trau-nam-two-strap-y2010',
+    skuPrefix: 'DEDETR',
+    categorySlug: 'dep-nam',
+    sizeChartCode: 'CHART_MENS_SANDALS',
+    sizes: SIZES_MENS_SANDALS,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Dép Đế Trấu Nam Two-Strap Slides Quai Khóa Đôi #Y2010 139 Màu Nâu Đậm',
+    subtitle: 'Đế trấu định hình vòm chân · Quai hai khóa kim loại · Size 40-41..44-45',
+    description: 'Dép đế trấu nam hai quai khóa #Y2010 139 ôm sát vòm bàn chân, phối cực ăn ý cùng quần short Kaki và quần Jeans ống rộng.',
+    fabricComposition: 'Quai Microfiber giả da mềm · Đế trấu ép tự nhiên & EVA chống trượt',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 390,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Quai gài điều chỉnh độ ôm mu bàn chân linh hoạt.',
+    occasionSlugs: ['hen-ho-dao-pho', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-don-gian'],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 357_000,
+    salePriceVnd: 224_000,
+    costPriceVnd: 128_000,
+    weightGrams: 520,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 28,
+    physicalWidthCm: 28.5,
+    variants: [
+      { colorName: 'Nâu Đậm Suede', colorHex: '#4A3525', accentHex: '#D6D3D1', shadeHex: '#2B1E15' },
+    ],
+  },
+  {
+    slug: 'nuoc-hoa-nam-edp-no01-woody-vetiver',
+    skuPrefix: 'NHNO01',
+    categorySlug: 'nuoc-hoa-edp',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_PERFUME,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Nước Hoa Nam Tỏa Hương Đại Dương & Xạ Hương EDP - #Y2010 245 No.01',
+    subtitle: 'Eau De Parfum lưu hương 7–9 giờ · Cam Bergamot, Khoáng Biển & Gỗ Xạ Hương',
+    description: 'Nước hoa nam YaMe #Y2010 245 No.01 mang tầng hương đại dương tươi mát kết hợp xạ hương và gỗ tuyết tùng lịch lãm.',
+    fabricComposition: 'Eau De Parfum (18% Tinh dầu Pháp) · Dung tích 8ml / 50ml',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 100,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Bản 8ml bỏ túi tiện lợi (177.000₫ / ưu đãi 88.500₫) và chai 50ml tiêu chuẩn (397.000₫).',
+    occasionSlugs: ['cong-so-lich-lam', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'perfume',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 177_000,
+    salePriceVnd: 89_000,
+    costPriceVnd: 45_000,
+    weightGrams: 180,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 14,
+    volumeMl: 50,
+    skuPriceBySize: {
+      [SizeCode.VOL_8ML]: { basePriceVnd: 177_000, salePriceVnd: 89_000, costPriceVnd: 45_000 },
+      [SizeCode.VOL_50ML]: { basePriceVnd: 397_000, salePriceVnd: roundYaMeSale(397_000, 0.05), costPriceVnd: 145_000 },
+    },
+    variants: [
+      { colorName: 'No.01 Ocean Musk', colorHex: '#1E3A5F', accentHex: '#E2E8F0', shadeHex: '#0F1E33' },
+    ],
+  },
+  {
+    slug: 'nuoc-hoa-nam-edp-no07-citrus-marine',
+    skuPrefix: 'NHNO07',
+    categorySlug: 'nuoc-hoa-edp',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_PERFUME,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: 'Nước Hoa Nam Tỏa Hương Trưởng Thành Hổ Phách EDP - #Y2010 251 No.07',
+    subtitle: 'Hổ Phách, Tiêu Đen & Gỗ Đàn Hương · Lưu hương 8–10 giờ · 8ml & 50ml',
+    description: 'Nước hoa nam YaMe #Y2010 251 No.07 trầm ấm trưởng thành với nốt hổ phách và gỗ đàn hương cuốn hút cho buổi tối và gặp gỡ đối tác.',
+    fabricComposition: 'Eau De Parfum (18% Tinh dầu Pháp) · Dung tích 8ml / 50ml',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 100,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Bản 8ml bỏ túi và chai thủy tinh 50ml vòi xịt sương mịn.',
+    occasionSlugs: ['su-kien-gap-go', 'hen-ho-dao-pho'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'perfume',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 177_000,
+    salePriceVnd: roundYaMeSale(177_000, 0.2),
+    costPriceVnd: 45_000,
+    weightGrams: 180,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 4,
+    volumeMl: 50,
+    skuPriceBySize: {
+      [SizeCode.VOL_8ML]: { basePriceVnd: 177_000, salePriceVnd: roundYaMeSale(177_000, 0.2), costPriceVnd: 45_000 },
+      [SizeCode.VOL_50ML]: { basePriceVnd: 397_000, salePriceVnd: roundYaMeSale(397_000, 0.2), costPriceVnd: 145_000 },
+    },
+    variants: [
+      { colorName: 'No.07 Amber Wood', colorHex: '#3B281E', accentHex: '#FDE68A', shadeHex: '#1C130E' },
+    ],
+  },
+  {
+    slug: 'nuoc-hoa-nam-edp-no04-woody-amber',
+    skuPrefix: 'NHNO04',
+    categorySlug: 'nuoc-hoa-edp',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_PERFUME,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Nước Hoa Nam Tỏa Hương Mãnh Liệt Gỗ Ấm EDP - #Y2010 248 No.04',
+    subtitle: 'Gỗ Tuyết Tùng, Bạch Đậu Khấu & Cỏ Hương Bài · Lưu hương 8–12 giờ',
+    description: 'Nước hoa nam YaMe #Y2010 248 No.04 cá tính mạnh mẽ với tầng hương gỗ ấm cay nồng nam tính.',
+    fabricComposition: 'Eau De Parfum (18% Tinh dầu Pháp) · Dung tích 8ml / 50ml',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 100,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Sản phẩm nước hoa nguyên seal; không áp dụng đổi trả sau khi mở nắp xịt.',
+    occasionSlugs: ['su-kien-gap-go', 'cong-so-lich-lam'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'perfume',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 177_000,
+    salePriceVnd: 89_000,
+    costPriceVnd: 45_000,
+    weightGrams: 180,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 19,
+    volumeMl: 50,
+    skuPriceBySize: {
+      [SizeCode.VOL_8ML]: { basePriceVnd: 177_000, salePriceVnd: 89_000, costPriceVnd: 45_000 },
+      [SizeCode.VOL_50ML]: { basePriceVnd: 397_000, salePriceVnd: roundYaMeSale(397_000, 0.05), costPriceVnd: 145_000 },
+    },
+    variants: [
+      { colorName: 'No.04 Warm Cedar', colorHex: '#27211D', accentHex: '#D4A373', shadeHex: '#14110F' },
+    ],
+  },
+  {
+    slug: 'balo-laptop-nam-chong-tham-156',
+    skuPrefix: 'BALANA',
+    categorySlug: 'balo',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Balo Smart Laptop 15.6" Cao Cấp Cổng Sạc Tích Hợp First Class 002 Màu Đen',
+    subtitle: 'Ngăn chống sốc EVA Laptop 15.6" · Cổng sạc USB tích hợp · Bảo hành 365 ngày',
+    description: 'Balo công sở thông minh First Class 002 chống thấm nước, phom hộp đứng sang trọng kèm đai gài cần kéo vali.',
+    fabricComposition: '100% Ballistic Polyester 900D phủ PU chống thấm · Lót đệm EVA',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 780,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Kích thước 44 × 30 × 15 cm, vừa Laptop 15.6 inch.',
+    occasionSlugs: ['cong-so-lich-lam', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-cong-nghe'],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 897_000,
+    salePriceVnd: roundYaMeSale(897_000, 0.05),
+    costPriceVnd: 340_000,
+    weightGrams: 820,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 20,
+    physicalWidthCm: 30,
+    variants: [
+      { colorName: 'Đen First Class', colorHex: '#18191B', accentHex: '#71717A', shadeHex: '#09090B' },
+    ],
+  },
+  {
+    slug: 'balo-essential-truot-nuoc-y2010',
+    skuPrefix: 'BAESTR',
+    categorySlug: 'balo',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Balo Nam Essential Trượt Nước Đai Gắn Vali #Y2010 005 Màu Xám Đậm',
+    subtitle: 'Siêu nhẹ trượt nước · Đai gắn vali du lịch · Bảo hành khóa kéo 365 ngày',
+    description: 'Balo nam Essential #Y2010 005 gọn nhẹ bền bỉ cho đi học, đi làm và di chuyển cuối tuần với ngăn phụ phân tầng thông minh.',
+    fabricComposition: '100% Polyester Ripstop Trượt Nước 600D',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 480,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Kích thước 42 × 29 × 14 cm, vừa Laptop 14–15.6 inch.',
+    occasionSlugs: ['mac-hang-ngay', 'hen-ho-dao-pho'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: 199_000,
+    costPriceVnd: 138_000,
+    weightGrams: 510,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 30,
+    physicalWidthCm: 29,
+    variants: [
+      { colorName: 'Xám Đậm', colorHex: '#3F444A', accentHex: '#CBD5E1', shadeHex: '#23272B' },
+    ],
+  },
+  {
+    slug: 'tui-deo-cheo-nam-crossbody-cordura',
+    skuPrefix: 'TUDECH',
+    categorySlug: 'tui-deo',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Túi Đeo Chéo Nam Cross Bag Trượt Nước #Y2010 225 Màu Đen',
+    subtitle: 'Vải trượt nước bền bỉ · Kích thước 35×28×17cm rộng rãi · FREESIZE',
+    description: 'Túi đeo chéo nam Cross Bag #Y2010 225 sức chứa lớn đựng vừa iPad/Tablet, sổ tay, ví da và bình nước cá nhân.',
+    fabricComposition: '100% Nylon Cordura 600D trượt nước',
+    fitType: FitType.F3_REGULAR,
     stretchLevel: StretchLevel.NONE,
     fabricWeight: 320,
-    gender: Gender.WOMEN,
     isTryonEnabled: false,
     tryonGarmentCategory: TryOnGarmentCategory.NONE,
-    fitCalibrationNote: 'Kích thước tiêu chuẩn dạ tiệc (20 × 11 × 5 cm), vừa điện thoại và son môi.',
-    occasionSlugs: ['du-tiec-toi', 'le-cuoi-thanh-lich'],
-    seasonSlugs: ['xuan-tam-xuan', 'thu-hoang-hon', 'dong-cashmere', 'atelier-di-san'],
-    silhouette: 'clutch',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 1_290_000,
-    salePriceVnd: null,
-    costPriceVnd: 420_000,
-    weightGrams: 280,
+    fitCalibrationNote: 'Kích thước 35 × 28 × 17 cm, bản dây đeo to êm vai.',
+    occasionSlugs: ['hen-ho-dao-pho', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 297_000,
+    salePriceVnd: 212_000,
+    costPriceVnd: 105_000,
+    weightGrams: 330,
     slotCategory: 'ACCESSORY',
+    launchDaysAgo: 28,
+    physicalWidthCm: 35,
     variants: [
-      { colorName: 'Champagne Ánh Kim', colorHex: '#DFCAA6', accentHex: '#B08A4A', shadeHex: '#9C8560' },
-      { colorName: 'Nâu Espresso', colorHex: '#2A1E17', accentHex: '#EBCF8F', shadeHex: '#150F0B' },
+      { colorName: 'Đen Nhám', colorHex: '#1F2023', accentHex: '#A1A1AA', shadeHex: '#111214' },
     ],
   },
   {
-    slug: 'khan-lua-hoa-tiet-tam-xuan',
-    skuPrefix: 'KLHTX',
-    categorySlug: 'phu-kien',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Khăn Lụa Họa Tiết TryVibe',
-    subtitle: 'Lụa tơ tằm Bảo Lộc 16 momme · Viền cuốn biên tinh tế',
-    description:
-      'Khăn lụa vuông họa tiết vân mây hoa mai đặc trưng của TryVibe, linh hoạt thắt cổ áo sơ mi, buộc quai túi hoặc điểm xuyết mái tóc.',
-    fabricComposition: '100% Lụa tơ tằm Bảo Lộc 16 momme in họa tiết sắc nét',
-    fitType: FitType.REGULAR,
+    slug: 'vi-da-nam-rfid-minimal-bifold',
+    skuPrefix: 'VIDANA',
+    categorySlug: 'vi-da',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Ví Da Nam Dáng Ngang Da Bò Ý Công Nghệ RFID Chống Trộm - Tài Lộc 004 Đen',
+    subtitle: '100% Da bò Ý mềm mịn · Màng chắn sóng RFID bảo vệ thẻ · 8 khe thẻ',
+    description: 'Ví da nam công sở dáng ngang Tài Lộc 004 chế tác từ da bò Ý nguyên tấm, tích hợp lớp chắn RFID chống quét trộm thẻ không chạm.',
+    fabricComposition: '100% Da bò Ý thật · Màng chắn từ tính RFID',
+    fitType: FitType.F3_REGULAR,
     stretchLevel: StretchLevel.NONE,
-    fabricWeight: 95,
-    gender: Gender.WOMEN,
+    fabricWeight: 120,
     isTryonEnabled: false,
     tryonGarmentCategory: TryOnGarmentCategory.NONE,
-    fitCalibrationNote: 'Khăn vuông 70 × 70 cm viền cuốn biên mềm nhẹ, phù hợp mọi dáng cổ.',
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['xuan-tam-xuan', 'ha-pho-co', 'resort-ban-mai'],
-    silhouette: 'scarf',
-    supplierId: SUPPLIER_A_ID,
-    basePriceVnd: 690_000,
-    salePriceVnd: null,
-    costPriceVnd: 220_000,
+    fitCalibrationNote: 'Kích thước gấp gọn 11 × 8.8 × 1.2 cm kèm hộp quà cứng.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'wallet',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: roundYaMeSale(397_000, 0.05),
+    costPriceVnd: 148_000,
+    weightGrams: 140,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 25,
+    physicalWidthCm: 11,
+    variants: [
+      { colorName: 'Đen Da Bò Ý', colorHex: '#1A1A1A', accentHex: '#A1A1AA', shadeHex: '#0A0A0A' },
+    ],
+  },
+  {
+    slug: 'vi-cardholder-nhom-rfid-y2010',
+    skuPrefix: 'VICANH',
+    categorySlug: 'vi-da',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Ví Nam Cardholder Nhôm Gạt Lấy Thẻ Nhanh Chống Quét RFID - #Y2010 179 Đen',
+    subtitle: 'Hộp nhôm hàng không siêu nhẹ · Cần gạt thẻ 1 chạm · Chắn sóng RFID',
+    description: 'Ví thẻ thông minh Cardholder #Y2010 179 gạt mở thẻ xòe bậc thang chỉ với 1 thao tác, siêu gọn không cộm túi quần.',
+    fabricComposition: 'Hợp kim Nhôm Anodized + Da Microfiber · Chống quét RFID',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 85,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Chứa 6–8 thẻ phẳng + ngăn kẹp tiền mặt gọn gàng.',
+    occasionSlugs: ['cong-so-lich-lam', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-cong-nghe'],
+    silhouette: 'wallet',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 227_000,
+    salePriceVnd: roundYaMeSale(227_000, 0.05),
+    costPriceVnd: 84_000,
     weightGrams: 95,
     slotCategory: 'ACCESSORY',
+    launchDaysAgo: 12,
+    physicalWidthCm: 6.5,
     variants: [
-      { colorName: 'Kem Hoa Mai', colorHex: '#EFE5D2', accentHex: '#B08A4A', shadeHex: '#B8A88C' },
-      { colorName: 'Đỏ Son Trầm', colorHex: '#843133', accentHex: '#EBCF8F', shadeHex: '#4E1719' },
+      { colorName: 'Đen Carbon', colorHex: '#18191C', accentHex: '#94A3B8', shadeHex: '#0B0C0E' },
     ],
   },
   {
     slug: 'that-lung-da-khoa-dong',
     skuPrefix: 'TLDKD',
-    categorySlug: 'phu-kien',
-    sizeChartCode: 'CHART_TOPS_BLAZER',
-    name: 'Thắt Lưng Da Khóa Đồng',
-    subtitle: 'Da bê thuộc thảo mộc Ý · Đan sợi tinh tế kèm khóa đồng mài mờ',
-    description:
-      'Thắt lưng da bê nguyên tấm mềm dẻo với kỹ thuật đan sợi tinh tế, tạo điểm nhấn gọn eo cho áo sơ mi lụa, quần tây cạp cao và blazer.',
-    fabricComposition: '100% Da bê thuộc thảo mộc · Khóa hợp kim đồng thau',
-    fitType: FitType.REGULAR,
+    categorySlug: 'that-lung',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: 'Thắt Lưng Nam Da Bò Vân Saffiano Chống Trầy Khóa Bạc - #Y2010 264',
+    subtitle: '100% Da bò vân Saffiano bản 3.4cm · Đầu khóa hợp kim bạc chống gỉ',
+    description: 'Thắt lưng da bò nam #Y2010 264 xử lý vân Saffiano hạn chế trầy xước, dễ cắt chỉnh chiều dài vừa mọi vòng lưng 28–38.',
+    fabricComposition: '100% Da bò thật vân Saffiano · Khóa hợp kim mạ bạc',
+    fitType: FitType.F3_REGULAR,
     stretchLevel: StretchLevel.NONE,
-    fabricWeight: 380,
-    gender: Gender.UNISEX,
+    fabricWeight: 320,
     isTryonEnabled: false,
     tryonGarmentCategory: TryOnGarmentCategory.NONE,
-    fitCalibrationNote: 'Bản rộng 2.8 cm thanh lịch; chọn theo vòng eo tương ứng XS–XL.',
-    occasionSlugs: ['cong-so-hien-dai', 'cuoi-tuan-thu-thai'],
-    seasonSlugs: ['thu-hoang-hon', 'dong-cashmere'],
+    fitCalibrationNote: 'Dài 120 cm × bản 3.4 cm, tháo chốt cắt ngắn tại nhà dễ dàng.',
+    occasionSlugs: ['cong-so-lich-lam', 'su-kien-gap-go'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
     silhouette: 'belt',
-    supplierId: SUPPLIER_B_ID,
-    basePriceVnd: 890_000,
-    salePriceVnd: null,
-    costPriceVnd: 290_000,
-    weightGrams: 185,
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 397_000,
+    salePriceVnd: 299_000,
+    costPriceVnd: 138_000,
+    weightGrams: 220,
     slotCategory: 'ACCESSORY',
+    launchDaysAgo: 28,
+    physicalWidthCm: 3.4,
     variants: [
-      { colorName: 'Cacao Cổ Điển', colorHex: '#3B281E', accentHex: '#C7A262', shadeHex: '#20140E' },
-      { colorName: 'Be Cát', colorHex: '#C9B596', accentHex: '#8A672C', shadeHex: '#937F62' },
+      { colorName: 'Đen Khóa Kim Bạc', colorHex: '#1C1917', accentHex: '#CBD5E1', shadeHex: '#0C0A09' },
+      { colorName: 'Đen Khóa Tự Động', colorHex: '#27272A', accentHex: '#E2E8F0', shadeHex: '#18181B' },
+    ],
+  },
+  {
+    slug: 'non-luoi-trai-nam-cotton-twill',
+    skuPrefix: 'NOLUTR',
+    categorySlug: 'non-nam',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: 'Nón Nam Baseball Cap Vải Dù Siêu Nhẹ Trượt Nước Lỗ Laser - #Y2010 330 Đen',
+    subtitle: 'Vải dù trượt nước siêu nhẹ · Đục lỗ Laser tản nhiệt · Lưỡi phối da',
+    description: 'Nón lưỡi trai nam #Y2010 330 khắc lỗ thoáng khí Laser mát đầu, vành phối da cứng cáp chuẩn tỷ lệ khuôn mặt nam Việt.',
+    fabricComposition: '90% Nylon Trượt Nước · 10% Microfiber Phối Vành',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 110,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Vòng đầu 55–60 cm điều chỉnh khóa sau gáy.',
+    occasionSlugs: ['mac-hang-ngay', 'the-thao-van-dong'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-cong-nghe'],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 247_000,
+    salePriceVnd: roundYaMeSale(247_000, 0.05),
+    costPriceVnd: 88_000,
+    weightGrams: 105,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 14,
+    physicalWidthCm: 20,
+    variants: [
+      { colorName: 'Đen Laser Tech', colorHex: '#202124', accentHex: '#A3A3A3', shadeHex: '#111111' },
+    ],
+  },
+  {
+    slug: 'non-bucket-outdoor-chong-nang-y2010',
+    skuPrefix: 'NOBUOU',
+    categorySlug: 'non-nam',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: 'Nón Nam Bucket Outdoor Chống Nắng Lót Lưới Gấp Gọn - #Y2010 331 Đen',
+    subtitle: 'Vành rộng chống nắng UV · Tà che gáy tháo gọn · Lót lưới thoáng đầu',
+    description: 'Nón Bucket nam dã ngoại #Y2010 331 trọng lượng nhẹ dễ gấp bỏ túi balo, bảo vệ đầu và gáy dưới nắng gắt khi du lịch.',
+    fabricComposition: '100% Taslan Nylon UV-Shield · Lót Mesh thoáng khí',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 115,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Vòng đầu 56–60 cm kèm dây rút chống bay khi đi gió.',
+    occasionSlugs: ['hen-ho-dao-pho', 'the-thao-van-dong'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-the-thao'],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 247_000,
+    salePriceVnd: roundYaMeSale(247_000, 0.05),
+    costPriceVnd: 88_000,
+    weightGrams: 115,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 15,
+    physicalWidthCm: 26,
+    variants: [
+      { colorName: 'Đen Outdoor 99', colorHex: '#1C1D20', accentHex: '#9CA3AF', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: 'tat-nam-khu-mui-bamboo-combo',
+    skuPrefix: 'TANAKH',
+    categorySlug: 'tat-vo',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_COMBO_SOCKS,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: 'Combo Vớ Nam Basic Cổ Trung Khử Mùi Kháng Khuẩn - Non Branded 008 Đen',
+    subtitle: 'Dệt gân ôm cổ chân chống tuột · Kháng khuẩn khử mùi · Combo 3 / 5 đôi',
+    description: 'Set vớ nam cổ trung Non Branded 008 dệt sợi bông tự nhiên pha kháng khuẩn khử mùi chân hiệu quả suốt ngày dài mang giày.',
+    fabricComposition: '78% Combed Cotton & Bamboo · 19% Polyamide · 3% Elastane',
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 95,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Co giãn vừa chân size giày 39–44. Đóng gói Combo 3 đôi hoặc 5 đôi.',
+    occasionSlugs: ['mac-hang-ngay', 'cong-so-lich-lam'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 77_000,
+    salePriceVnd: roundYaMeSale(77_000, 0.05),
+    costPriceVnd: 28_000,
+    weightGrams: 130,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 15,
+    packQty: 3,
+    skuPriceBySize: {
+      [SizeCode.COMBO_3]: { basePriceVnd: 77_000, salePriceVnd: roundYaMeSale(77_000, 0.05), costPriceVnd: 28_000 },
+      [SizeCode.COMBO_5]: { basePriceVnd: 117_000, salePriceVnd: roundYaMeSale(117_000, 0.05), costPriceVnd: 44_000 },
+    },
+    variants: [
+      { colorName: 'Đen Cổ Trung', colorHex: '#202022', accentHex: '#9CA3AF', shadeHex: '#121214' },
+    ],
+  },
+  {
+    slug: 'vo-the-thao-chong-truot-beginner',
+    skuPrefix: 'VOTHTH',
+    categorySlug: 'tat-vo',
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_COMBO_SOCKS,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: 'Combo Vớ Nam Thể Thao Đệm Xù Giảm Chấn Thoáng Khí - Beginner 085 Đen Xanh',
+    subtitle: 'Đế dệt xù giảm chấn · Lưới mu bàn chân thoát hơi · Combo 3 / 5 đôi',
+    description: 'Set vớ thể thao nam Beginner 085 đệm êm gót và mũi bàn chân, chống phồng rộp khi chạy bộ, gym và cầu lông.',
+    fabricComposition: '75% Cool-Cotton · 20% Nylon · 5% Spandex Cushion',
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 115,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Ôm vòm bàn chân chống xoay trượt trong giày 39–44.',
+    occasionSlugs: ['the-thao-van-dong'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-the-thao'],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 97_000,
+    salePriceVnd: 72_000,
+    costPriceVnd: 34_000,
+    weightGrams: 145,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 26,
+    packQty: 3,
+    skuPriceBySize: {
+      [SizeCode.COMBO_3]: { basePriceVnd: 97_000, salePriceVnd: 72_000, costPriceVnd: 34_000 },
+      [SizeCode.COMBO_5]: { basePriceVnd: 147_000, salePriceVnd: 109_000, costPriceVnd: 52_000 },
+    },
+    variants: [
+      { colorName: 'Đen Phối Xanh Dương', colorHex: '#1D283A', accentHex: '#3B82F6', shadeHex: '#0F172A' },
+    ],
+  },
+  {
+    slug: 'quan-lot-nam-boxer-modal-combo-3',
+    skuPrefix: 'QULONA',
+    categorySlug: 'quan-lot',
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: 'Combo 3 Quần Lót Nam Boxer Lụa Băng IceVibes™ Lưới Khí Mát Lạnh - #Y2010 155',
+    subtitle: 'Sợi IceVibes™ mát lạnh tức thì · Cắt ép tàng hình không hằn · Hộp 3 chiếc',
+    description: 'Combo 3 quần lót nam Boxer IceVibes™ #Y2010 155 siêu mỏng nhẹ với hàng ngàn lỗ lưới khí thoát ẩm và bản lưng phẳng êm da.',
+    fabricComposition: '86% Nylon IceVibes™ Lụa Băng · 14% Spandex',
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 145,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Hộp 3 chiếc cùng size S–XXL; sản phẩm vệ sinh cá nhân không áp dụng đổi trả sau khi mở niêm phong.',
+    occasionSlugs: ['mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa'],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 227_000,
+    salePriceVnd: roundYaMeSale(227_000, 0.05),
+    costPriceVnd: 82_000,
+    weightGrams: 210,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 12,
+    packQty: 3,
+    variants: [
+      { colorName: 'Set 3 Màu Xanh Băng', colorHex: '#334E68', accentHex: '#9FB3C8', shadeHex: '#102A43' },
+    ],
+  },
+  {
+    slug: 'combo-3-quan-lot-boxer-the-thao-seamless',
+    skuPrefix: 'CO3QUL',
+    categorySlug: 'quan-lot',
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: 'Combo 3 Quần Lót Nam Boxer Thể Thao Seamless Không Đường May - Beginner 083',
+    subtitle: 'Dệt nguyên khối Seamless 360° · Siêu co giãn chống cọ xát · Hộp 3 chiếc',
+    description: 'Set 3 quần lót Boxer thể thao Beginner 083 dệt không đường may bên sườn, ôm gọn nâng đỡ khi chạy bộ và vận động cả ngày.',
+    fabricComposition: '90% Polyamide Seamless Microfiber · 10% Elastane',
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.HIGH,
+    fabricWeight: 155,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Hộp 3 chiếc size S–XXL; sản phẩm vệ sinh cá nhân không áp dụng đổi trả.',
+    occasionSlugs: ['the-thao-van-dong', 'mac-hang-ngay'],
+    seasonSlugs: ['phu-kien-nuoc-hoa', 'gu-the-thao'],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 277_000,
+    salePriceVnd: 212_000,
+    costPriceVnd: 96_000,
+    weightGrams: 225,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 28,
+    packQty: 3,
+    variants: [
+      { colorName: 'Set 3 Màu Đen · Xám · Xanh', colorHex: '#1F2937', accentHex: '#9CA3AF', shadeHex: '#111827' },
+    ],
+  },
+  {
+    slug: "ao-thun-co-tron-cotton-2c-seventy-seven",
+    skuPrefix: "YMS01",
+    categorySlug: "ao-thun-co-tron",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Thun Cổ Tròn EasyCare™ Vải Waffle Tổ Ong Dày Dặn Ít Nhăn Phối Cổ Line Art Phom Rộng F4 - Seventy Seven 070 Nâu Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F3 REGULAR",
+    description: "Áo Thun Seventy Seven 070: Phom Loose Fit Rộng Rãi & Phong Cách Line Art Năng Động 1. Chất Vải EasyCare™ Ultra Waffle 260gsm: Dày Dặn, Đứng Phom & \"Lười Ủi\" Kiểu dệt tổ ong 3D độc đáo: Ứng dụng kỹ thuật dệt Waffle tạo ra bề mặt xốp với các ô vuông chìm nổi. Cấu trúc này không chỉ mang lại chiều sâu thẩm mỹ cao cấp mà còn giúp áo cực kỳ đầ",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 257000,
+    salePriceVnd: 244000,
+    costPriceVnd: 93000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 2,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "ao-thun-boxy-graphic-no-style",
+    skuPrefix: "YMS02",
+    categorySlug: "ao-thun-co-tron",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Áo Thun Cổ Tròn CloudTouch™ Vải Thun Nhung Giả Da Lộn Mềm Mướt Phối Cắt Rã Phom Rộng F4 - The No Style 293 Nâu Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F5 BOXY_BAGGY",
+    description: "Áo Thun The No Style 293 : Phom Loose Fit Phá Cách & Trải Nghiệm “Chạm Mịn Như Nhung” 1. Chất Vải CloudTouch™ Ultra Jersey 200gsm: Mềm Như Nhung, Đứng Phom Bền Bỉ Trải nghiệm da lộn sang trọng: Bề mặt vải trải qua quy trình mài cào vi điểm (Sueding/Brushed) để đánh bông các sợi sơ, tạo nên lớp lông siêu nhỏ mịn màng đặc trưng. Kỹ thuật nà",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F5_BOXY_BAGGY,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 297000,
+    salePriceVnd: 282000,
+    costPriceVnd: 107000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 3,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "ao-thun-cloudtouch-mem-min-weekend",
+    skuPrefix: "YMS03",
+    categorySlug: "ao-thun-co-tron",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Áo Thun Cổ Tròn Tay Raglan FlexFit™ 100% Cotton Compact 260gsm Phối Màu In Typography Vintage Phom Rộng F4 - The Weekend 109 Xám Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F4 LOOSE",
+    description: "Áo Thun The Weekend 109: Phom Loose Fit Phóng Khoáng & Vibe Đậm Chất Vintage 1. Chất Vải FlexFit™ Cotton Basic Single 260gsm: Dày Dặn, Đanh Mịn & Thoáng Khí Bề mặt đanh mịn, hạn chế xù lông: Dệt từ 100% sợi Cotton Compact cao cấp giúp loại bỏ tối đa các xơ ngắn. Nhờ đó, bề mặt vải Single Jersey đạt độ láng mịn, sắc nét và bền bỉ qua nhiều",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 327000,
+    salePriceVnd: 262000,
+    costPriceVnd: 118000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 4,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "ao-polo-airdry-thoang-khi-seventy-seven",
+    skuPrefix: "YMS04",
+    categorySlug: "ao-polo-henley",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Polo CloudTouch™ Vải Thun Nhung Giả Da Lộn Mềm Mướt Cắt Rã Phom Rộng F4 - The No Style 294 Nâu Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F3 REGULAR",
+    description: "Áo Polo The No Style 294: Phom Loose Fit Phá Cách Cùng Bề Mặt CloudTouch™ Giả Da Lộn 1. Chất Vải CloudTouch™ Ultra Jersey 200gsm: Mềm Như Nhung, Đứng Phom Bền Bỉ Trải nghiệm da lộn sang trọng: Bề mặt vải trải qua quy trình mài cào vi điểm (Sueding/Brushed) để đánh bông các sợi sơ, tạo nên lớp lông mịn màng đặc trưng. Kỹ thuật này loại bỏ ",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'polo',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 377000,
+    costPriceVnd: 143000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 5,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "ao-polo-pique-co-dien-non-branded",
+    skuPrefix: "YMS05",
+    categorySlug: "ao-polo-henley",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Áo Polo CloudTouch™ Vải Thun Nhung Giả Da Lộn Mềm Mướt Cắt Rã Phom Rộng F4 - The No Style 294 Xanh Dương Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F2 SLIM",
+    description: "Áo Polo The No Style 294: Phom Loose Fit Phá Cách Cùng Bề Mặt CloudTouch™ Giả Da Lộn 1. Chất Vải CloudTouch™ Ultra Jersey 200gsm: Mềm Như Nhung, Đứng Phom Bền Bỉ Trải nghiệm da lộn sang trọng: Bề mặt vải trải qua quy trình mài cào vi điểm (Sueding/Brushed) để đánh bông các sợi sơ, tạo nên lớp lông mịn màng đặc trưng. Kỹ thuật này loại bỏ ",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'polo',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 377000,
+    costPriceVnd: 143000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 6,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-tank-top-running-airdry-beginner",
+    skuPrefix: "YMS06",
+    categorySlug: "ao-tank-top",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Áo Thun Ba Lỗ Tank Top Flexfit™ Cotton Compact Mềm Mịn Co Giãn Tôn Dáng V-Shape Phom Ôm Vừa F2 - Non Branded 051 Nâu",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F1 ATHLETIC",
+    description: "Áo Thun Tank Top FlexFit™ Non Branded 051 1. Kỹ thuật Rập V-Shape & Nâng Nách Tạo hình V-Shape: Ngực và lai áo được bóp gọn 3cm để loại bỏ hoàn toàn vải thừa lùng bùng vùng sườn. Điều này tạo hiệu ứng thị giác giúp vai rộng hơn và thắt lưng thon gọn ngay khi mặc. Kỹ thuật Nâng nách 1.6cm: Vòng nách được thu hẹp tối ưu để ôm sát vùng dưới ",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 124000,
+    costPriceVnd: 71000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 7,
+    variants: [
+      { colorName: "Nâu Đậm", colorHex: '#4A3728', accentHex: '#E7E5E4', shadeHex: '#291D15' },
+    ],
+  },
+  {
+    slug: "ao-tank-top-rib-cotton-seventy-seven",
+    skuPrefix: "YMS07",
+    categorySlug: "ao-tank-top",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Thun Ba Lỗ Tank Top Flexfit™ Cotton Compact Mềm Mịn Co Giãn Tôn Dáng V-Shape Phom Ôm Vừa F2 - Non Branded 051 Cam Đậm",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F2 SLIM",
+    description: "Áo Thun Tank Top FlexFit™ Non Branded 051 1. Kỹ thuật Rập V-Shape & Nâng Nách Tạo hình V-Shape: Ngực và lai áo được bóp gọn 3cm để loại bỏ hoàn toàn vải thừa lùng bùng vùng sườn. Điều này tạo hiệu ứng thị giác giúp vai rộng hơn và thắt lưng thon gọn ngay khi mặc. Kỹ thuật Nâng nách 1.6cm: Vòng nách được thu hẹp tối ưu để ôm sát vùng dưới ",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'tee',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 124000,
+    costPriceVnd: 71000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 8,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-thun-det-kim-co-polo-the-ceo",
+    skuPrefix: "YMS08",
+    categorySlug: "ao-thun-det-kim",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Áo Polo Dệt Kim Cổ V FlexFit™ Vải Dệt Tổ Ong Linen Thoáng Mát Seamless Phom Vừa F3 - The Weekend 077 Đen",
+    subtitle: "82% Combed Cotton Knit · Chuẩn phom F2 SLIM",
+    description: "Áo Polo Dệt Kim The Weekend 077: Phom Regular Fit Tôn Dáng Cùng Bề Mặt Waffle 3D 1. Chất Vải FlexFit™ Acrylic Blend: Mát Mẻ, Đứng Phom 3D Thoáng mát & hạn chế ma sát: Sự kết hợp hoàn hảo giữa 28% Rayon (mềm mượt, mát lạnh) và 12% Linen (thoát nhiệt tốt) mang lại cảm giác êm ái tối đa. Cấu trúc dệt tổ ong (Waffle) 3D tạo ra các ô vuông xen",
+    fabricComposition: "82% Combed Cotton Knit · 18% Cool-Viscose 250gsm",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 547000,
+    salePriceVnd: 439000,
+    costPriceVnd: 197000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 9,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-thun-det-kim-ribbed-the-weekend",
+    skuPrefix: "YMS09",
+    categorySlug: "ao-thun-det-kim",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Áo Polo Dệt Kim Cổ V FlexFit™ Vải Dệt Tổ Ong Linen Thoáng Mát Seamless Phom Vừa F3 - The Weekend 077 Be",
+    subtitle: "82% Combed Cotton Knit · Chuẩn phom F3 REGULAR",
+    description: "Áo Polo Dệt Kim The Weekend 077: Phom Regular Fit Tôn Dáng Cùng Bề Mặt Waffle 3D 1. Chất Vải FlexFit™ Acrylic Blend: Mát Mẻ, Đứng Phom 3D Thoáng mát & hạn chế ma sát: Sự kết hợp hoàn hảo giữa 28% Rayon (mềm mượt, mát lạnh) và 12% Linen (thoát nhiệt tốt) mang lại cảm giác êm ái tối đa. Cấu trúc dệt tổ ong (Waffle) 3D tạo ra các ô vuông xen",
+    fabricComposition: "82% Combed Cotton Knit · 18% Cool-Viscose 250gsm",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 547000,
+    salePriceVnd: 439000,
+    costPriceVnd: 197000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 10,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "ao-thun-det-kim-sweater-ngan-tay-seventy-seven",
+    skuPrefix: "YMS10",
+    categorySlug: "ao-thun-det-kim",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Polo Dệt Kim Cổ V FlexFit™ Vải Dệt Tổ Ong Linen Thoáng Mát Seamless Phom Vừa F3 - The Weekend 077 Xám Nhạt",
+    subtitle: "82% Combed Cotton Knit · Chuẩn phom F4 LOOSE",
+    description: "Áo Polo Dệt Kim The Weekend 077: Phom Regular Fit Tôn Dáng Cùng Bề Mặt Waffle 3D 1. Chất Vải FlexFit™ Acrylic Blend: Mát Mẻ, Đứng Phom 3D Thoáng mát & hạn chế ma sát: Sự kết hợp hoàn hảo giữa 28% Rayon (mềm mượt, mát lạnh) và 12% Linen (thoát nhiệt tốt) mang lại cảm giác êm ái tối đa. Cấu trúc dệt tổ ong (Waffle) 3D tạo ra các ô vuông xen",
+    fabricComposition: "82% Combed Cotton Knit · 18% Cool-Viscose 250gsm",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 547000,
+    salePriceVnd: 439000,
+    costPriceVnd: 197000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 11,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "ao-so-mi-tay-ngan-easycare-seventy-seven",
+    skuPrefix: "YMS11",
+    categorySlug: "ao-so-mi-tay-ngan",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Sơ Mi Tay Ngắn DurableTex™ Vải Kaki Rã Thân Cách Điệu Túi Nắp Phom Rộng F4 - The Weekend 103 Xám Đậm",
+    subtitle: "70% Cotton Bamboo EasyCare™ · Chuẩn phom F3 REGULAR",
+    description: "Áo Sơ Mi Tay Ngắn DurableTex™ The Weekend 103 Chuẩn chất Streetwear, cân mọi bản phối! ĐẶC ĐIỂM NỔI BẬT: Chất liệu DurableTex™: Dày dặn, bền màu, chống mài mòn và hạn chế nhăn nhàu tối đa. Phom F4 Loose Fit: Rộng rãi, thoáng mát, cử động linh hoạt và che khuyết điểm cơ thể hiệu quả. Kết cấu chắc chắn: May cuốn 2 kim cố định giúp đường may",
+    fabricComposition: "70% Cotton Bamboo EasyCare™ · 27% Micro-Poly · 3% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 357000,
+    salePriceVnd: 339000,
+    costPriceVnd: 129000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 12,
+    variants: [
+      { colorName: "Xám Charcoal", colorHex: '#4B5563', accentHex: '#F3F4F6', shadeHex: '#272E38' },
+    ],
+  },
+  {
+    slug: "ao-so-mi-tay-ngan-form-rong-no-style",
+    skuPrefix: "YMS12",
+    categorySlug: "ao-so-mi-tay-ngan",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Áo Sơ Mi Tay Ngắn DurableTex™ Vải Kaki Rã Thân Cách Điệu Túi Nắp Phom Rộng F4 - The Weekend 103 Xanh Lá Nhạt",
+    subtitle: "70% Cotton Bamboo EasyCare™ · Chuẩn phom F4 LOOSE",
+    description: "Áo Sơ Mi Tay Ngắn DurableTex™ The Weekend 103 Chuẩn chất Streetwear, cân mọi bản phối! ĐẶC ĐIỂM NỔI BẬT: Chất liệu DurableTex™: Dày dặn, bền màu, chống mài mòn và hạn chế nhăn nhàu tối đa. Phom F4 Loose Fit: Rộng rãi, thoáng mát, cử động linh hoạt và che khuyết điểm cơ thể hiệu quả. Kết cấu chắc chắn: May cuốn 2 kim cố định giúp đường may",
+    fabricComposition: "70% Cotton Bamboo EasyCare™ · 27% Micro-Poly · 3% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 357000,
+    salePriceVnd: 339000,
+    costPriceVnd: 129000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 13,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-so-mi-tay-dai-bamboo-chong-nhan-the-ceo",
+    skuPrefix: "YMS13",
+    categorySlug: "ao-so-mi-tay-dai",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Áo Sơ Mi Tay Ngắn Stayfresh™ Vải Sợi Ngải Cứu Kháng Khuẩn Đứng Phom Mát Lạnh Phom Vừa F3 - The Ceo 024 Xanh Dương Đậm",
+    subtitle: "70% Cotton Bamboo EasyCare™ · Chuẩn phom F2 SLIM",
+    description: "Áo Sơ Mi Tay Ngắn StayFresh™ The CEO 024 1. Công Nghệ Lõi Sợi Sinh Học StayFresh™ Mugwort Sản phẩm tích hợp trực tiếp 39% sợi Rayon chiết xuất Ngải cứu vào cấu trúc vải, không sử dụng lớp phủ bề mặt tạm thời. Kháng khuẩn kép: Ức chế vi khuẩn gây mùi cơ thể và hỗ trợ xua đuổi côn trùng tự nhiên. Cảm giác xúc giác: Bề mặt vải mềm mát, có tí",
+    fabricComposition: "70% Cotton Bamboo EasyCare™ · 27% Micro-Poly · 3% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 347000,
+    salePriceVnd: 224000,
+    costPriceVnd: 125000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 14,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-so-mi-tay-dai-poplin-non-branded",
+    skuPrefix: "YMS14",
+    categorySlug: "ao-so-mi-tay-dai",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Áo Sơ Mi Tay Dài AirDry™ Vải Oxford Sọc Mảnh Vạt Cách Điệu Túi Nắp Phom Rộng F4 - The Weekend 086 Xanh Dương Nhạt",
+    subtitle: "70% Cotton Bamboo EasyCare™ · Chuẩn phom F3 REGULAR",
+    description: "Áo Sơ Mi Tay Dài AirDry™ The Weekend 086 Phom rộng phóng khoáng - Đứng dáng chuẩn gu! ĐẶC ĐIỂM NỔI BẬT: Thoáng khí vượt trội: Chất liệu AirDry™ dệt kiểu đan rổ với hàng ngàn lỗ thoáng siêu nhỏ, định lượng mỏng nhẹ (~130gsm) giúp thoát nhiệt nhanh, mặc êm mát suốt cả ngày. Phom rộng tôn dáng: Thiết kế dáng suông H-Shape kết hợp vạt bầu bo ",
+    fabricComposition: "70% Cotton Bamboo EasyCare™ · 27% Micro-Poly · 3% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 427000,
+    salePriceVnd: 406000,
+    costPriceVnd: 154000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 15,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-so-mi-tay-dai-flannel-khoac-ngoai-no-style",
+    skuPrefix: "YMS15",
+    categorySlug: "ao-so-mi-tay-dai",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Áo Sơ Mi Tay Dài AirDry™ Vải Oxford Sọc Mảnh Vạt Cách Điệu Túi Nắp Phom Rộng F4 - The Weekend 086 Xanh Dương Đậm",
+    subtitle: "70% Cotton Bamboo EasyCare™ · Chuẩn phom F4 LOOSE",
+    description: "Áo Sơ Mi Tay Dài AirDry™ The Weekend 086 Phom rộng phóng khoáng - Đứng dáng chuẩn gu! ĐẶC ĐIỂM NỔI BẬT: Thoáng khí vượt trội: Chất liệu AirDry™ dệt kiểu đan rổ với hàng ngàn lỗ thoáng siêu nhỏ, định lượng mỏng nhẹ (~130gsm) giúp thoát nhiệt nhanh, mặc êm mát suốt cả ngày. Phom rộng tôn dáng: Thiết kế dáng suông H-Shape kết hợp vạt bầu bo ",
+    fabricComposition: "70% Cotton Bamboo EasyCare™ · 27% Micro-Poly · 3% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shirt',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 427000,
+    salePriceVnd: 406000,
+    costPriceVnd: 154000,
+    weightGrams: 230,
+    slotCategory: 'TOP',
+    launchDaysAgo: 16,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-khoac-du-the-thao-sieu-nhe-beginner",
+    skuPrefix: "YMS16",
+    categorySlug: "ao-khoac-du",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Áo Khoác Dù EasyCare™ Vải Caro Nhăn 3D Thoáng Lưng Phom Hộp Rộng F5 - The Weekend 102 Xanh Dương Đậm",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F3 REGULAR",
+    description: "Áo Khoác Dù EasyCare™ The Weekend 102 Khoác lên là chất, chất ngất gu riêng! ĐẶC ĐIỂM NỔI BẬT: Thoáng khí tối đa: Thiết kế khe mở thông gió ngang lưng giúp lưu thông không khí liên tục, hạn chế hầm bí mồ hôi khi di chuyển ngoài trời. Tôn dáng cân đối: Phom hộp (Super Boxy) cắt ngắn ngang hông kết hợp bo thun gấu áo giúp mở rộng bờ vai, ch",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 657000,
+    salePriceVnd: 526000,
+    costPriceVnd: 237000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 17,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-khoac-thun-anti-uv-non-branded",
+    skuPrefix: "YMS17",
+    categorySlug: "ao-khoac-thun",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Áo Khoác Thun Cổ Bẻ IceVibes™ Vải Double Face Pique Thoát Hơi Làm Mát Phom Hộp Rộng F5 - The Minimalist 030 Xám Nhạt",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F3 REGULAR",
+    description: "Áo Khoác Thun IceVibes™ The Minimalist 030 Áo khoác dày mà lại mát? Thử mới tin! ĐẶC ĐIỂM NỔI BẬT: Chất vải IceVibes™ 350gsm dệt 2 mặt: Bề mặt ngoài dệt Pique mắt lưới sang trọng, mặt trong dệt Single mịn màng. Tích hợp Công nghệ High IQ® Cool Comfort thấm hút siêu tốc và làm mát chủ động, giúp áo khô nhanh, không bết dính. Kết cấu may gi",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 657000,
+    salePriceVnd: 624000,
+    costPriceVnd: 237000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 18,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "ao-khoac-sweater-zip-cotton-weekend",
+    skuPrefix: "YMS18",
+    categorySlug: "ao-khoac-thun",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Áo Khoác Thun Cổ Bẻ IceVibes™ Vải Double Face Pique Thoát Hơi Làm Mát Phom Hộp Rộng F5 - The Minimalist 030 Trắng",
+    subtitle: "95% Cotton Compact CloudTouch™ 240gsm · Chuẩn phom F4 LOOSE",
+    description: "Áo Khoác Thun IceVibes™ The Minimalist 030 Áo khoác dày mà lại mát? Thử mới tin! ĐẶC ĐIỂM NỔI BẬT: Chất vải IceVibes™ 350gsm dệt 2 mặt: Bề mặt ngoài dệt Pique mắt lưới sang trọng, mặt trong dệt Single mịn màng. Tích hợp Công nghệ High IQ® Cool Comfort thấm hút siêu tốc và làm mát chủ động, giúp áo khô nhanh, không bết dính. Kết cấu may gi",
+    fabricComposition: "95% Cotton Compact CloudTouch™ 240gsm · 5% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'sweater',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 657000,
+    salePriceVnd: 624000,
+    costPriceVnd: 237000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 19,
+    variants: [
+      { colorName: "Trắng Tự Nhiên", colorHex: '#F5F5F4', accentHex: '#18181B', shadeHex: '#D6D3D1' },
+    ],
+  },
+  {
+    slug: "ao-khoac-jean-trucker-denim-no-style",
+    skuPrefix: "YMS19",
+    categorySlug: "ao-khoac-jean-kaki",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Áo Khoác Raw Jean DurableTex™ Đứng Phom Bền Bỉ Phom Vừa F3 - Non Branded 061 Xanh Jean Đậm",
+    subtitle: "97% Cotton Twill DurableTex™ · Chuẩn phom F4 LOOSE",
+    description: "Áo Khoác Jean DurableTex™ Non Branded 061 Phong trần gai góc, mà lại nhẹ bước như bay? ĐẶC ĐIỂM NỔI BẬT: Rập tay cong tự nhiên: Cấu trúc ống tay hai mảnh lượn cong theo giải phẫu học cánh tay, giúp co duỗi khuỷu tay và cầm lái xe máy êm ái mà không bị giật vạt hay tức nách. Vải DurableTex™ 11,8oz tự phẳng: Chất vải dệt chéo đầm tay, đứng ",
+    fabricComposition: "97% Cotton Twill DurableTex™ · 3% Spandex 265gsm",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 597000,
+    salePriceVnd: 567000,
+    costPriceVnd: 215000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 20,
+    variants: [
+      { colorName: "Xanh Indigo Đậm", colorHex: '#1E3A5F', accentHex: '#E2E8F0', shadeHex: '#0F172A' },
+    ],
+  },
+  {
+    slug: "ao-khoac-kaki-workwear-durabletex-seventy-seven",
+    skuPrefix: "YMS20",
+    categorySlug: "ao-khoac-jean-kaki",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Áo Khoác Vải Dệt Phối Màu Thân Áo Đứng Phom Bền Đẹp Phong Cách Năng Động Phom Vừa F3 - The No Style 286 Đen",
+    subtitle: "97% Cotton Twill DurableTex™ · Chuẩn phom F3 REGULAR",
+    description: "Áo khoác Kaki & Canvas CloudTouch™ The No Style 286 1.Chất vải 100% Cotton đầm tay: Đứng phom tự nhiên, hạn chế nhăn nếp gấp mà vẫn thoáng khí, thấm hút mồ hôi tốt, không lo dặm ngứa hay hầm bí. 2.Cấu trúc 2 lớp tôn dáng: Kỹ thuật may lộn giấu đường may giúp áo đầm dặn, kết hợp bo lai thu gọn hông tạo hiệu ứng vai rộng - ngực nở (dáng chữ",
+    fabricComposition: "97% Cotton Twill DurableTex™ · 3% Spandex 265gsm",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 697000,
+    salePriceVnd: 662000,
+    costPriceVnd: 251000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 21,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-khoac-canvas-overshirt-weekend",
+    skuPrefix: "YMS21",
+    categorySlug: "ao-khoac-jean-kaki",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Áo Khoác Kaki Cổ Bẻ Durabletex™ Dệt Twill Chịu Lực Chống Mài Mòn Thoáng Khí Phom Vừa F3 - The Worker 011 Xám Nhạt",
+    subtitle: "97% Cotton Twill DurableTex™ · Chuẩn phom F4 LOOSE",
+    description: "Áo Khoác Kaki DurableTex™ The Worker 011 Chất liệu DurableTex™ 290gsm: Đanh chắc và Thoáng da Vật liệu 100% Cotton: Loại bỏ hoàn toàn sợi tổng hợp nilon, giúp nhiệt lượng cơ thể lưu thông tự nhiên, không gây cảm giác bết dính hay hầm bí khi mặc cả ngày dài. Kỹ thuật dệt Twill (Vân chéo): Tạo bề mặt đanh chắc, chịu được ma sát cao và hạn c",
+    fabricComposition: "97% Cotton Twill DurableTex™ · 3% Spandex 265gsm",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jacket',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 797000,
+    salePriceVnd: 757000,
+    costPriceVnd: 287000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 22,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "ao-khoac-blazer-smart-suit-the-ceo",
+    skuPrefix: "YMS22",
+    categorySlug: "ao-khoac-blazer",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Áo Khoác Dù 2 Mặt Đảo Chiều CloudTouch™ Chần Bông Giữ Ấm Phom Rộng F4 - The Minimalist 037 Đen",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F2 SLIM",
+    description: "Áo Khoác Dù CloudTouch™ The Minimalist 037 Ấm nhẹ như mây, phẳng phiu hai mặt! ĐẶC ĐIỂM NỔI BẬT: Đảo mặt 2 trong 1 linh hoạt: Sở hữu ngay 2 phong cách (mặt trơn tối giản & mặt chần bông cá tính) trên cùng 1 chiếc áo chuẩn phom, không bị đùn sóng. Chất vải CloudTouch™ mịn mượt: Dệt Fine Twill cho cảm giác mát mịn trên da, chống nhăn, cản g",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'blazer',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 697000,
+    salePriceVnd: 662000,
+    costPriceVnd: 251000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 23,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "ao-khoac-cardigan-det-kim-non-branded",
+    skuPrefix: "YMS23",
+    categorySlug: "ao-khoac-blazer",
+    sizeChartCode: 'CHART_MENS_TOPS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Áo Khoác Dù 2 Mặt Đảo Chiều CloudTouch™ Chần Bông Giữ Ấm Phom Rộng F4 - The Minimalist 037 Xám Nhạt",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F3 REGULAR",
+    description: "Áo Khoác Dù CloudTouch™ The Minimalist 037 Ấm nhẹ như mây, phẳng phiu hai mặt! ĐẶC ĐIỂM NỔI BẬT: Đảo mặt 2 trong 1 linh hoạt: Sở hữu ngay 2 phong cách (mặt trơn tối giản & mặt chần bông cá tính) trên cùng 1 chiếc áo chuẩn phom, không bị đùn sóng. Chất vải CloudTouch™ mịn mượt: Dệt Fine Twill cho cảm giác mát mịn trên da, chống nhăn, cản g",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.UPPER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'blazer',
+    supplierId: SUPPLIER_A_ID,
+    basePriceVnd: 697000,
+    salePriceVnd: 662000,
+    costPriceVnd: 251000,
+    weightGrams: 480,
+    slotCategory: 'OUTERWEAR',
+    launchDaysAgo: 24,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "quan-jeans-regular-original-non-branded",
+    skuPrefix: "YMS24",
+    categorySlug: "quan-jeans-slim-regular",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Quần Jeans StayFresh™ Sợi Cà Phê S.Café Khử Mùi Thoát Nhiệt Ống Đứng Phom Vừa F3 - The Original 078 Xanh Jean Nhạt",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F3 REGULAR",
+    description: "Quần Jeans StayFresh™ The Original 078 Trải nghiệm siêu nhẹ, không còn hầm bí: Tạm biệt những chiếc quần denim dày cộm truyền thống, chất vải cải tiến với trọng lượng 9.7oz mang đến cảm giác mặc nhẹ tênh, thoải mái tương tự như một chiếc quần tây mùa hè. Bạn có thể tự do di chuyển cả ngày mà không hề thấy vướng víu hay nặng nề. Sợi cà phê",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 657000,
+    salePriceVnd: 526000,
+    costPriceVnd: 237000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 25,
+    variants: [
+      { colorName: "Xanh Jean Nhạt", colorHex: '#6B8CAE', accentHex: '#F8FAFC', shadeHex: '#476585' },
+    ],
+  },
+  {
+    slug: "quan-jeans-slim-den-tuyen-the-ceo",
+    skuPrefix: "YMS25",
+    categorySlug: "quan-jeans-slim-regular",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Quần Jeans ColorLock™ Modal Blend Khóa Màu Đen Tuyệt Đối Ống Suông Bụi Bặm Phom Rộng F4 - Tek Black Jean 009 Đen",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F2 SLIM",
+    description: "Quần Jeans Loose Fit ColorLock™ Tek Black Jean 009 Công nghệ colorlock™ khóa đen sâu thẫm: Sắc tố đen được tích hợp từ lõi sợi, giữ màu bền bỉ qua nhiều chu kỳ giặt máy, không bị bạc phếch hay ngả vệt đỏ/xanh dưới nắng gắt. Chất vải modal blend 12.7oz mềm mát: Bề mặt vải dầy dặn đứng phom nhưng tiếp xúc da rất êm ái, thoáng khí nhờ xơ mod",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 697000,
+    salePriceVnd: 662000,
+    costPriceVnd: 251000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 2,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-jeans-loose-ong-suong-no-style",
+    skuPrefix: "YMS26",
+    categorySlug: "quan-jeans-baggy-ong-rong",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Quần Jeans Loose Fit Durabletex™ Vải Denim Co Giãn Êm Ái Ôm Gọn Tôn Dáng Phom Rộng F4 - Multi Color Jean 006 Trắng",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F4 LOOSE",
+    description: "Quần Jeans Loose Fit DurableTex™ Multi Color Jean 006 1. Phom dáng Loose Fit chuẩn mực & Kỹ thuật tôn dáng vượt trội Ống suông phủ gấu tự nhiên: Cấu trúc rập xả rộng từ đùi xuống lai kết hợp độ dài buông nhẹ phủ qua cổ giày, tạo nếp gấp tự nhiên cực kỳ bụi bặm và thời thượng. Định hình vòng ba ấn tượng: Mặt sau tích hợp ben nâng mông kết ",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 472000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 3,
+    variants: [
+      { colorName: "Trắng Tự Nhiên", colorHex: '#F5F5F4', accentHex: '#18181B', shadeHex: '#D6D3D1' },
+    ],
+  },
+  {
+    slug: "quan-jeans-ong-rong-wash-vintage-weekend",
+    skuPrefix: "YMS27",
+    categorySlug: "quan-jeans-baggy-ong-rong",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Quần Jeans Ống Suông Mài Nhẹ Durabletex™ 11.8Oz Vải Mềm Thoáng Mát Đứng Phom Phom Rộng F4 - The Original 064 Xanh Jean Nhạt",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F5 BOXY_BAGGY",
+    description: "Quần Jeans Loose Fit DurableTex™ The Original 064 1. Chất Vải Vân Chéo 11.8oz Dày Dặn & Thoáng Khí Chắc chắn, đứng dáng: Chất vải dệt chéo (Twill) định lượng 11.8oz vừa đủ đầm tay, giữ phom dáng thẳng tắp mà vẫn dễ chịu khi mặc. Hạn chế nhăn nhàu: Cấu trúc gân chéo đan chặt giúp bề mặt vải ít nhăn nhúm sau khi ngồi lâu hoặc giặt máy. Thoá",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F5_BOXY_BAGGY,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 472000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 4,
+    variants: [
+      { colorName: "Xanh Jean Nhạt", colorHex: '#6B8CAE', accentHex: '#F8FAFC', shadeHex: '#476585' },
+    ],
+  },
+  {
+    slug: "quan-jeans-flexfit-co-gian-4c-the-ceo",
+    skuPrefix: "YMS28",
+    categorySlug: "quan-jeans-cong-nghe",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Quần Jeans StayFresh™ Sợi Cà Phê S.Café Khử Mùi Thoát Nhiệt Ống Đứng Phom Vừa F3 - The Original 078 Xanh Jean Đậm",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F2 SLIM",
+    description: "Quần Jeans StayFresh™ The Original 078 Trải nghiệm siêu nhẹ, không còn hầm bí: Tạm biệt những chiếc quần denim dày cộm truyền thống, chất vải cải tiến với trọng lượng 9.7oz mang đến cảm giác mặc nhẹ tênh, thoải mái tương tự như một chiếc quần tây mùa hè. Bạn có thể tự do di chuyển cả ngày mà không hề thấy vướng víu hay nặng nề. Sợi cà phê",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 657000,
+    salePriceVnd: 526000,
+    costPriceVnd: 237000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 5,
+    variants: [
+      { colorName: "Xanh Indigo Đậm", colorHex: '#1E3A5F', accentHex: '#E2E8F0', shadeHex: '#0F172A' },
+    ],
+  },
+  {
+    slug: "quan-jeans-cooltouch-thoang-mat-non-branded",
+    skuPrefix: "YMS29",
+    categorySlug: "quan-jeans-cong-nghe",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Quần Jeans CloudTouch™ Kết Hợp 4 Loại Sợi Êm Ái Dệt Twill Đứng Dáng Phom Vừa F3 - The Original 082 Xanh Jean Nhạt",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F3 REGULAR",
+    description: "Quần Jeans CloudTouch™ The Original 082 Bề mặt vải êm mượt như nhung: Nhờ kỹ thuật dệt chéo vân nhuyễn đan khít kết hợp cùng 9% sợi rayon, mặt vải trở nên phẳng mịn, loại bỏ hoàn toàn sự thô cứng cọ xát vào da như jeans thông thường. Thoáng mát, thoát ẩm tự nhiên: Tỷ lệ 68% sợi cotton tự nhiên hỗ trợ điều hòa nhiệt độ thân nhiệt hiệu quả,",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'jeans',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 597000,
+    salePriceVnd: 567000,
+    costPriceVnd: 215000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 6,
+    variants: [
+      { colorName: "Xanh Jean Nhạt", colorHex: '#6B8CAE', accentHex: '#F8FAFC', shadeHex: '#476585' },
+    ],
+  },
+  {
+    slug: "quan-dai-lung-thun-easy-ankle-weekend",
+    skuPrefix: "YMS30",
+    categorySlug: "quan-dai-lung-thun-jogger",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Quần Dài Jogger Thun Vải Bird Eye Mesh Thoáng Khí Co Giãn Nhiều Túi Tiện Lợi Phom Vừa F3 - Non Branded 007 Nâu Đậm",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F3 REGULAR",
+    description: "ID sản phẩm: Non Branded 007 Quần Jogger Dáng Vừa Bird Eye Mesh thoáng khí, co giãn 2 chiều, nhiều túi tiện lợi, bảng màu đa dạng. 1. Kiểu sản phẩm: Quần dài lưng thun. 2. Ưu điểm: • Thoải mái, dễ chịu: Chất liệu thun mềm mại, co giãn tốt, tạo cảm giác thoải mái khi vận động. • Phong cách trẻ trung: Thiết kế đơn giản, hiện đại, phù hợp vớ",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 124000,
+    costPriceVnd: 71000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 7,
+    variants: [
+      { colorName: "Nâu Đậm", colorHex: '#4A3728', accentHex: '#E7E5E4', shadeHex: '#291D15' },
+    ],
+  },
+  {
+    slug: "quan-jogger-running-flexfit-beginner",
+    skuPrefix: "YMS31",
+    categorySlug: "quan-dai-lung-thun-jogger",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Quần Dài Lưng Thun DurableTex™ Hiệu Ứng Loang Màu Wash Tie-Dye Ống Rộng Phom Siêu Rộng F5 - The No Style 280 Xám Nhạt",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F1 ATHLETIC",
+    description: "Quần Dài Lưng Thun DurableTex™ The No Style 280 Vận động thoải mái, không phình gối: Phom quần cắt rộng rãi, kết hợp nếp gấp (pen) tinh tế ở đầu gối tạo không gian cử động, giúp vải không bị căng dão hay phình to sau thời gian dài ngồi làm việc. Lai quần giữ nếp thẳng đứng: Phần lai được may nẹp bản lớn 2.5cm tạo độ đầm nặng, giúp ống quầ",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 457000,
+    salePriceVnd: 434000,
+    costPriceVnd: 165000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 8,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "quan-dai-kaki-chinos-ong-dung-the-ceo",
+    skuPrefix: "YMS32",
+    categorySlug: "quan-dai-kaki-cargo",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Quần Dài Kaki Basic Ống Đứng Vải Mềm Mịn Ít Nhăn Thoải Mái Cả Ngày Phom Ôm Vừa F2 - Non Branded 055 Nâu",
+    subtitle: "97% Cotton Twill DurableTex™ · Chuẩn phom F2 SLIM",
+    description: "Quần Kaki DurableTex™ Non Branded 055 1. Vải DurableTex™: Chống nhăn tự động & Mềm mịn trên da - Cơ chế tự phẳng: Hạn chế tối đa nếp nhăn ở vùng bụng và khuỷu chân sau khi ngồi lâu hoặc lái xe. Bạn sẽ luôn chỉn chu mà không cần là ủi nhiều. - Cảm giác Soft-touch: Kiểu dệt chéo cải tiến giúp vải dày dặn (280gsm), đứng phom nhưng bề mặt lại",
+    fabricComposition: "97% Cotton Twill DurableTex™ · 3% Spandex 265gsm",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 472000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 9,
+    variants: [
+      { colorName: "Nâu Đậm", colorHex: '#4A3728', accentHex: '#E7E5E4', shadeHex: '#291D15' },
+    ],
+  },
+  {
+    slug: "quan-dai-kaki-durabletex-non-branded",
+    skuPrefix: "YMS33",
+    categorySlug: "quan-dai-kaki-cargo",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Quần Dài Kaki Basic Ống Đứng Vải Mềm Mịn Ít Nhăn Thoải Mái Cả Ngày Phom Ôm Vừa F2 - Non Branded 055 Đen",
+    subtitle: "97% Cotton Twill DurableTex™ · Chuẩn phom F3 REGULAR",
+    description: "Quần Kaki DurableTex™ Non Branded 055 1. Vải DurableTex™: Chống nhăn tự động & Mềm mịn trên da - Cơ chế tự phẳng: Hạn chế tối đa nếp nhăn ở vùng bụng và khuỷu chân sau khi ngồi lâu hoặc lái xe. Bạn sẽ luôn chỉn chu mà không cần là ủi nhiều. - Cảm giác Soft-touch: Kiểu dệt chéo cải tiến giúp vải dày dặn (280gsm), đứng phom nhưng bề mặt lại",
+    fabricComposition: "97% Cotton Twill DurableTex™ · 3% Spandex 265gsm",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 472000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 10,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-tay-smart-fit-cap-an-the-ceo",
+    skuPrefix: "YMS34",
+    categorySlug: "quan-tay-cong-so",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Quần Tây Công Sở Casual Easycare™ Vải Twill Co Giãn Chống Nhăn Đứng Dáng Phom Ôm Vừa F2 - Non Branded 030 Đen",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F2 SLIM",
+    description: "Quần Tây Casual EasyCare™ Non Branded 030 1. Kỹ thuật \"Nắn\" Trục Quần (Modern Straight) Sử dụng kỹ thuật Leg Balance Adjustment, sản phẩm giải quyết triệt để tình trạng thừa vải ở đùi hoặc túm ống thường gặp: Thẳng tắp & Gọn gàng: Giảm đùi 0.4cm và nới gối 0.4cm giúp trục quần thẳng đứng, ống tròn đều, không bị gãy góc. Vùng hông sạch (Cl",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F2_SLIM,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 319000,
+    costPriceVnd: 143000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 11,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-tay-ong-dung-anti-wrinkle-non-branded",
+    skuPrefix: "YMS35",
+    categorySlug: "quan-tay-cong-so",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Quần Tây Casual Easycare™ Vải Rayon Blend Mềm Mại Tự Phục Hồi Nếp Phẳng Lưng Thun Phom Ôm Vừa F2 - Non Iron 001 Đen",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F3 REGULAR",
+    description: "Quần Tây Casual EasyCare™ Non Iron 001 Vật liệu & Công nghệ vải: Khả năng tự phục hồi nếp phẳng Vải EasyCare™ – Hạn chế nhăn: Khả năng tự phục hồi nếp phẳng ngay sau khi vận động hoặc sau khi giặt, giúp bạn tiết kiệm tối đa thời gian ủi là mỗi ngày. Thành phần Rayon Blend (240gsm): Sự kết hợp giữa sợi Polyester đứng form và Rayon mềm mịn ",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 377000,
+    costPriceVnd: 143000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 12,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-tay-ong-suong-relaxed-the-ceo",
+    skuPrefix: "YMS36",
+    categorySlug: "quan-tay-ong-suong",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Quần Tây Công Sở Casual Easycare™ Vải Twill Co Giãn Chống Nhăn Đứng Dáng Phom Ôm Vừa F2 - Non Branded 030 Xám Đậm",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F3 REGULAR",
+    description: "Quần Tây Casual EasyCare™ Non Branded 030 1. Kỹ thuật \"Nắn\" Trục Quần (Modern Straight) Sử dụng kỹ thuật Leg Balance Adjustment, sản phẩm giải quyết triệt để tình trạng thừa vải ở đùi hoặc túm ống thường gặp: Thẳng tắp & Gọn gàng: Giảm đùi 0.4cm và nới gối 0.4cm giúp trục quần thẳng đứng, ống tròn đều, không bị gãy góc. Vùng hông sạch (Cl",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 319000,
+    costPriceVnd: 143000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 13,
+    variants: [
+      { colorName: "Xám Charcoal", colorHex: '#4B5563', accentHex: '#F3F4F6', shadeHex: '#272E38' },
+    ],
+  },
+  {
+    slug: "quan-tay-pleated-ankle-seventy-seven",
+    skuPrefix: "YMS37",
+    categorySlug: "quan-tay-ong-suong",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Quần Tây Ống Rộng Easycare™ Bền Màu Chống Nhăn Tôn Dáng Hiện Đại Phom Rộng F4 - The No Style 244 Đen",
+    subtitle: "74% Micro-Polyester EasyCare™ · Chuẩn phom F4 LOOSE",
+    description: "Quần Tây Loose Fit EasyCare™ The No Style 244 1. Quần tây ống suông giữ phom thẳng, hạn chế nhăn tự nhiên: Vải Twill dày dặn: Chất vải đầm và có độ nặng vừa phải, giúp quần lên dáng thẳng thớm, che khuyết điểm chân hiệu quả. Chất vải nhanh khô, ít nhăn: Tự giữ độ phẳng phiu tự nhiên sau khi giặt, tiết kiệm thời gian là ủi. Lai quần bản rộ",
+    fabricComposition: "74% Micro-Polyester EasyCare™ · 22% Rayon · 4% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'trousers',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 398000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 14,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-short-gym-2-lop-airdry-beginner",
+    skuPrefix: "YMS38",
+    categorySlug: "quan-short-lung-thun",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Quần Short Thể Thao 7 Inch Flexfit™ Ultra Stretch Siêu Co Giãn Mềm Mại Đai Vắt Khăn Phom Rộng F4 - The Trainer 015 Xám Nhạt",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F1 ATHLETIC",
+    description: "ID sản phẩm: The Trainer 015 Quần Short Thể Thao 7 Inch Ultra Stretch siêu co giãn mềm mại, đai vắt khăn tiện ích. 1. Kiểu sản phẩm: Quần Short Thể Thao 7 Inch 2. Ưu điểm: Vận động không giới hạn : Công nghệ Ultra Stretch co giãn đa chiều vượt trội, kết hợp chất liệu vải mềm mại và thấm hút mồ hôi hiệu quả, mang lại sự tự do vận động cùng",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 357000,
+    salePriceVnd: 339000,
+    costPriceVnd: 129000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 15,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "quan-short-thun-french-terry-weekend",
+    skuPrefix: "YMS39",
+    categorySlug: "quan-short-lung-thun",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Quần Short Lưng Thun AirDry™ Ống Rộng Phóng Khoáng Nới Mông Đùi Chạm Gối Phom Rộng F4 - Non Branded 065 Xám",
+    subtitle: "88% Polyester AirDry™ Thoát Ẩm · Chuẩn phom F4 LOOSE",
+    description: "Quần Đùi Lưng Thun AirDry™ Non Branded 065 Welcome Phom ống rộng thoải mái: Rập f4 loose fit mở rộng vùng đùi kết hợp hạ đáy vừa phải, tạo không gian cử động linh hoạt mà không bị ôm sát hay xệ đáy sau thời gian dài sử dụng. Lưng thun ôm êm ái, chống xoắn: Bản lưng lồng thun 5cm may kansai 3 đường móc xích chia đều lực co giãn, ôm vừa vặn",
+    fabricComposition: "88% Polyester AirDry™ Thoát Ẩm · 12% Spandex 4-Way",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 297000,
+    salePriceVnd: 239000,
+    costPriceVnd: 107000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 16,
+    variants: [
+      { colorName: "Xám Charcoal", colorHex: '#4B5563', accentHex: '#F3F4F6', shadeHex: '#272E38' },
+    ],
+  },
+  {
+    slug: "quan-short-jeans-denim-wash-no-style",
+    skuPrefix: "YMS40",
+    categorySlug: "quan-short-kaki-jeans",
+    sizeChartCode: 'CHART_MENS_BOTTOMS',
+    sizes: SIZES_MENS_WAIST,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Quần Short Jeans DurableTex™ Dệt Sọc Gân Nổi Dáng Ống Cong Qua Gối Bụi Bặm Phom Rộng F4 - The Original 079 Xanh Jean Nhạt",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F4 LOOSE",
+    description: "Quần Đùi Jeans DurableTex™ The Original 079 Thoải mái vận động, che dáng tốt: Rập quần tăng độ dài và nới rộng lai, tạo phom ống rộng phủ chớm gối, giúp bạn bước đi linh hoạt mà không bị gò bó đùi. Chi tiết xếp ly thân trước giúp triệt tiêu độ phồng vải, giữ bụng quần luôn phẳng êm. Lai quần buông thẳng: Nẹp lai lớn 1.5cm tạo độ nặng vừa ",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 497000,
+    salePriceVnd: 472000,
+    costPriceVnd: 179000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 17,
+    variants: [
+      { colorName: "Xanh Jean Nhạt", colorHex: '#6B8CAE', accentHex: '#F8FAFC', shadeHex: '#476585' },
+    ],
+  },
+  {
+    slug: "quan-short-kaki-chinos-lung-gai-weekend",
+    skuPrefix: "YMS41",
+    categorySlug: "quan-short-kaki-jeans",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Quần Short Lưng Gài DurableTex™ Sườn Đánh Cong Dáng Phồng Tự Nhiên Dài Qua Gối Phom Rộng F4 - The Weekend 091 Xám Nhạt",
+    subtitle: "98% Cotton Denim DurableTex™ 12.5oz · Chuẩn phom F3 REGULAR",
+    description: "Quần Đùi Lưng Gài DurableTex™ The Weekend 091 Dáng ống cong phóng khoáng: Rập quần mở rộng ở đùi và lượn cong nhẹ dần về lai quần, tạo độ phồng tròn tự nhiên quanh chân giúp đứng ngồi thoải mái mà không bị ôm sát hay vướng víu. Lai quần buông thẳng đứng: Bản lai nẹp 1.5cm tạo độ đầm tay, giữ cho ống quần luôn buông suông phẳng phiu, không",
+    fabricComposition: "98% Cotton Denim DurableTex™ 12.5oz · 2% Spandex",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.LIGHT,
+    fabricWeight: 240,
+    isTryonEnabled: true,
+    tryonGarmentCategory: TryOnGarmentCategory.LOWER,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["hen-ho-dao-pho","mac-hang-ngay"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_B_ID,
+    basePriceVnd: 447000,
+    salePriceVnd: 425000,
+    costPriceVnd: 161000,
+    weightGrams: 420,
+    slotCategory: 'BOTTOM',
+    launchDaysAgo: 18,
+    variants: [
+      { colorName: "Xám Nhạt Melange", colorHex: '#AEB4BC', accentHex: '#18181B', shadeHex: '#7D8590' },
+    ],
+  },
+  {
+    slug: "giay-tay-oxford-derby-da-bo-the-ceo",
+    skuPrefix: "YMS42",
+    categorySlug: "giay-nam",
+    sizeChartCode: 'CHART_MENS_SHOES',
+    sizes: SIZES_MENS_SHOES,
+    lineId: DEFAULT_YAME_THE_CEO_LINE_ID,
+    name: "Giày Slip On Miền Gió Cát 015 Màu Be",
+    subtitle: "Da Bò & Microfiber Cao Cấp · Chuẩn phom F3 REGULAR",
+    description: "Kiểu sản phẩm: Giày lười hoặc giày slipon Ưu điểm: Microfiber có khả năng chống thấm nước và chống mài mòn, giúp giày bền bỉ theo thời gian. Lớp lót mousse và talon mousse kết hợp với lưới mesh mang lại cảm giác thoải mái và hỗ trợ chân tốt. Đế giày được may vào phần thân của giày, giúp tăng cường độ bền cho người sử dụng Chất liệu: Làm t",
+    fabricComposition: "Da Bò & Microfiber Cao Cấp · Đế Cao Su Khâu Viền",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["cong-so-lich-lam","su-kien-gap-go"],
+    seasonSlugs: ["gu-don-gian","gu-cong-nghe"],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 587000,
+    salePriceVnd: 319000,
+    costPriceVnd: 211000,
+    weightGrams: 680,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 19,
+    variants: [
+      { colorName: "Be Cát Nhạt", colorHex: '#C5B49A', accentHex: '#1C1917', shadeHex: '#968367' },
+    ],
+  },
+  {
+    slug: "dep-quai-ngang-cloud-foam-weekend",
+    skuPrefix: "YMS43",
+    categorySlug: "dep-nam",
+    sizeChartCode: 'CHART_MENS_SANDALS',
+    sizes: SIZES_MENS_SANDALS,
+    lineId: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    name: "Dép Quai Ngang Nam Đế TPR/PU Quai Simili Bền Bỉ - #Y2010 041 Đen",
+    subtitle: "EVA Nguyên Khối Đàn Hồi Cao & Quai Microfiber · Chuẩn phom F3 REGULAR",
+    description: "ID sản phẩm: #Y2010 041 Dép Đế Thấp bên bỉ và chắc chắn, quai simily dễ dàng lau chùi và giữ sạch. Loại sản phẩm: Dép quai ngang Màu sắc: Đen Chất liệu: TPR/PU, Quai: Simily Kỹ thuật: Thiết kế quai ngang tối giản, đường may chắc chắn Phong cách: Đ ơn giản, thoải mái Nhân dịp: Hàng ngày Bộ sưu tập: #Y2010",
+    fabricComposition: "EVA Nguyên Khối Đàn Hồi Cao & Quai Microfiber",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'footwear',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 287000,
+    salePriceVnd: 219000,
+    costPriceVnd: 103000,
+    weightGrams: 680,
+    slotCategory: 'FOOTWEAR',
+    launchDaysAgo: 20,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "nuoc-hoa-nam-edp-no09-fresh-bergamot",
+    skuPrefix: "YMS44",
+    categorySlug: "nuoc-hoa-edp",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_PERFUME,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: "Nước Hoa Nam Bỏ Túi Tỏa Hương Mãnh Liệt Gỗ Ấm - #Y2010 248 No.04 Free Color",
+    subtitle: "Eau De Parfum (18% Tinh dầu Pháp) · Chuẩn phom F3 REGULAR",
+    description: "Nước Hoa #Y2010 248 No.04 Dung tích: 8ml Thành phần: Alcohol, Fragrance, Water, Polycitro-nellol, PPG-20 Methyl Glucose Ether, BHT. Hương đặc trưng: *Hương đầu: Nhựa Cistus, Bạch đậu khấu, Ozone, Galbanum. *Hương giữa: Tiêu, Nhục đậu khấu, Hoa linh lan, Hoa hồng. *Hương cuối: Hoắc hương, Xạ hương, Vanilla, Gỗ khô. Phong cách: Mạnh mẽ, bùn",
+    fabricComposition: "Eau De Parfum (18% Tinh dầu Pháp) · Lưu hương 8–10 giờ",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'perfume',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 177000,
+    salePriceVnd: 89000,
+    costPriceVnd: 64000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 21,
+    volumeMl: 50,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "balo-campus-da-nang-chong-tham-seventy-seven",
+    skuPrefix: "YMS45",
+    categorySlug: "balo",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+    name: "Balo Essential Trượt Nước Đai Gắn Vali #Y2010 005 Màu Xám Đậm",
+    subtitle: "100% Polyester Cordura 600D Trượt Nước · Chuẩn phom F3 REGULAR",
+    description: "Balo Essential #Y2010 005 Thông số kỹ thuật Chất liệu: 100% Polyester (PE), 600D PU (chống thấm 2 mặt). Kích thước: 43 x 30 x 12 cm. Dung tích: ~14L. Thiết bị phù hợp: Laptop dưới 15.6 inch. Ưu điểm nổi bật Bề mặt trượt nước chống thấm. Chống va đập tối ưu nhờ ngăn đệm PE Foam. Thoáng khí, tản nhiệt nhanh cho laptop nhờ hệ thống lưới Air ",
+    fabricComposition: "100% Polyester Cordura 600D Trượt Nước · Khoá Kéo YKK",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 397000,
+    salePriceVnd: 199000,
+    costPriceVnd: 143000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 22,
+    variants: [
+      { colorName: "Xám Charcoal", colorHex: '#4B5563', accentHex: '#F3F4F6', shadeHex: '#272E38' },
+    ],
+  },
+  {
+    slug: "tui-messenger-laptop-14-y2010",
+    skuPrefix: "YMS46",
+    categorySlug: "tui-deo",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: "Túi Messenger Siêu Nhẹ Trượt Nước #Y2010 085 Màu Đen",
+    subtitle: "100% Polyester Cordura 600D Trượt Nước · Chuẩn phom F3 REGULAR",
+    description: "ID sản phẩm: #Y2010 085 Túi đeo chéo nhỏ gọn, trượt nước, ngăn bố trí khoa học. Loại sản phẩm: Túi đeo chéo nhỏ gọn Màu sắc: Đen Chất liệu: Sợi nhân tạo 100% Nylon. Bên trong túi: Lót polyester 210D Kích thước : Ngang 22 x Cao 15 x Rộng 5cm Kỹ thuật: Logo ánh kim đơn giản nhưng tạo điểm nhấn Phong cách: Túi này phù hợp với những người thí",
+    fabricComposition: "100% Polyester Cordura 600D Trượt Nước · Khoá Kéo YKK",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 124000,
+    costPriceVnd: 71000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 23,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "tui-tote-canvas-minimal-no-style",
+    skuPrefix: "YMS47",
+    categorySlug: "tui-deo",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    name: "Túi Tote Canvas Big Size Sức Chứa Khủng #Y2010 239 Màu Trắng",
+    subtitle: "100% Polyester Cordura 600D Trượt Nước · Chuẩn phom F4 LOOSE",
+    description: "Túi Tote #Y2010 239 Chất liệu: Vải CanVas, 65% Cotton 35% Polyester Ưu điểm: Vải Canvas bền bỉ Sức chứa \"không đáy\": Thiết kế mở không vách ngăn dễ dàng đựng vừa những đồ vật size lớn, bảng vẽ khổ lớn, shopping, camping. Quai đeo liền khối: Thiết kế bản to liền thân túi giúp phân bổ trọng lượng đều lên vai, mang lại cảm giác êm ái. Điểm n",
+    fabricComposition: "100% Polyester Cordura 600D Trượt Nước · Khoá Kéo YKK",
+    fitType: FitType.F4_LOOSE,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'bag',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 97000,
+    salePriceVnd: 92000,
+    costPriceVnd: 35000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 24,
+    variants: [
+      { colorName: "Trắng Tự Nhiên", colorHex: '#F5F5F4', accentHex: '#18181B', shadeHex: '#D6D3D1' },
+    ],
+  },
+  {
+    slug: "vi-da-dang-dung-da-bo-rfid-y2010",
+    skuPrefix: "YMS48",
+    categorySlug: "vi-da",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: "Ví Nam Dáng Đứng Vải Canvas Mỏng Nhẹ Nhiều Ngăn Tiện Dụng - #Y2010 094 Đen",
+    subtitle: "Da Bò Thật Xử Lý Chống Trầy · Chuẩn phom F3 REGULAR",
+    description: "Ví Canvas #Y2010 094 Chất liệu: Canvas (100% Polyester) Ưu điểm Vải Canvas cải tiến: Chất liệu 100% Polyester dệt khít giúp ví luôn đứng phom cứng cáp, không bị mềm nhũn hay biến dạng khi bỏ túi hằng ngày. Kháng bụi, dễ làm sạch: Vải có đặc tính ít bám bụi. Khi dính bẩn nhẹ, bạn chỉ cần dùng khăn ẩm lau sạch nhanh chóng mà không cần giặt ",
+    fabricComposition: "Da Bò Thật Xử Lý Chống Trầy · Màng Chắn Sóng RFID",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'wallet',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 157000,
+    salePriceVnd: 99000,
+    costPriceVnd: 57000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 25,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "that-lung-da-bo-khoa-tu-dong-y2010",
+    skuPrefix: "YMS49",
+    categorySlug: "that-lung",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: "Dây Nịt Da Bò Khóa Gài Kim #Y2010 014 Màu Đen",
+    subtitle: "Da Bò Thật Xử Lý Chống Trầy · Chuẩn phom F3 REGULAR",
+    description: "ID sản phẩm: #Y2010 014 Dây Nịt Da Thật, Đầu khóa Zinc contract hợp kim không gỉ sét. Loại sản phẩm: Dây nịt nam thời trang Màu sắc: Đen Chất liệu: 100% da bò thật Kích thước : Chiều dài dây : 115cm , bản dây : 3.5cm Kỹ thuật: Đầu khóa được gia công tỉ mỉ, tạo nên bề mặt sáng bóng và trơn tru Phong cách: P hong cách cổ điển, với thiết kế ",
+    fabricComposition: "Da Bò Thật Xử Lý Chống Trầy · Màng Chắn Sóng RFID",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'belt',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 287000,
+    salePriceVnd: 199000,
+    costPriceVnd: 103000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 2,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "that-lung-vai-du-tactical-non-branded",
+    skuPrefix: "YMS50",
+    categorySlug: "that-lung",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Thắt Lưng Nam Tactical Bản Lớn Dây Polyester Khóa Luồn - #Y2010 266 Đen 99",
+    subtitle: "Da Bò Thật Xử Lý Chống Trầy · Chuẩn phom F3 REGULAR",
+    description: "Thắt lưng Tactical #Y2010 266 Chất liệu: Dây: 100% Polyester Khóa: Hợp kim Ưu điểm: Dây dệt chắc chắn, cứng cáp vừa phải, giữ form tốt và không bị quăn mép. Khóa luồn linh hoạt, không giới hạn bởi lỗ đục, dễ dàng điều chỉnh độ ôm theo vòng eo. Ít thấm nước, nhanh khô, hạn chế mùi hôi và chống mài mòn tốt. Kích thước: Dây: Dài 127 × Rộng 3",
+    fabricComposition: "Da Bò Thật Xử Lý Chống Trầy · Màng Chắn Sóng RFID",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'belt',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 99000,
+    costPriceVnd: 71000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 3,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "quan-lot-boxer-soi-tre-khang-khuan-y2010",
+    skuPrefix: "YMS51",
+    categorySlug: "quan-lot",
+    sizeChartCode: 'CHART_MENS_ALPHA_BOTTOMS',
+    sizes: SIZES_MENS_ALPHA,
+    lineId: DEFAULT_YAME_Y2010_LINE_ID,
+    name: "Combo 3 Quần Lót Nam Tam Giác Seamless Không Đường May Mềm Mịn Siêu Co Giãn - #Y2010 082 Combo 3 Free Color",
+    subtitle: "88% Sợi Tre & IceVibes™ Kháng Khuẩn · Chuẩn phom F1 ATHLETIC",
+    description: "ID sản phẩm: #Y2010 082 Quần lót tam giác Seamless, giảm ma sát, co giãn 4 chiều, thoát hơi nhanh, mềm mượt . Combo 3 chiếc tiết kiệm chi phí. 1. Kiểu sản phẩm: Quần lót Hip Brief kiểu dáng tam giác. 2. Ưu điểm: ○ Siêu co giãn: Sản phẩm có khả năng co giãn 4 chiều. ○ Form dáng vừa vặn, ôm sát cơ thể. ○ Khả năng chống ma sát cao: Thích hợp",
+    fabricComposition: "88% Sợi Tre & IceVibes™ Kháng Khuẩn · 12% Elastane Seamless",
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'shorts',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 277000,
+    salePriceVnd: 257000,
+    costPriceVnd: 100000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 4,
+    packQty: 3,
+    variants: [
+      { colorName: "Đen Chuẩn YaMe", colorHex: '#1B1D20', accentHex: '#CBD5E1', shadeHex: '#0D0E10' },
+    ],
+  },
+  {
+    slug: "vo-co-ngan-khang-khuan-ghep-don-non-branded",
+    skuPrefix: "YMS52",
+    categorySlug: "tat-vo",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_NON_BRANDED_LINE_ID,
+    name: "Vớ Basic Cổ Trung Khử Mùi Nhiều Màu NB 008 Màu Trắng",
+    subtitle: "78% Cotton Bamboo Khử Mùi · Chuẩn phom F3 REGULAR",
+    description: "Vớ Basic Cổ Trung NB 008 Ưu điểm Dệt gân siêu thoáng mát: Các rãnh nhỏ giúp thoát khí liên tục, giữ cho chân luôn khô ráo, xóa tan cảm giác hầm bí hay nóng rát suốt ngày dài. Co giãn êm ái, không lo hằn chân: Vớ ôm vừa vặn theo dáng chân, đi lại thoải mái mà không sợ bị tuột gót hay để lại vết lằn đỏ đau chịu. Giặt máy thoải mái, nhanh kh",
+    fabricComposition: "78% Cotton Bamboo Khử Mùi · 19% Polyamide · 3% Elastane",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["mac-hang-ngay","cong-so-lich-lam"],
+    seasonSlugs: ["phu-kien-nuoc-hoa","gu-don-gian"],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 47000,
+    salePriceVnd: 39000,
+    costPriceVnd: 17000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 5,
+    variants: [
+      { colorName: "Trắng Tự Nhiên", colorHex: '#F5F5F4', accentHex: '#18181B', shadeHex: '#D6D3D1' },
+    ],
+  },
+  {
+    slug: "vo-cong-thai-hoc-running-beginner",
+    skuPrefix: "YMS53",
+    categorySlug: "tat-vo",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Combo 3 Vớ Công Thái Học Cổ Ngắn Kháng Khuẩn Đệm Giảm Chấn #Y2010 161 Màu Xám",
+    subtitle: "78% Cotton Bamboo Khử Mùi · Chuẩn phom F1 ATHLETIC",
+    description: "Vớ Công Thái Học Cổ Ngắn #Y2010 161 Combo 3 1. Công nghệ dệt 90° (Ergonomic Design) – Chống tuột, không hằn Thay vì dệt ống thẳng thông thường, sản phẩm ứng dụng kỹ thuật dệt góc vuông 90° (Heel Contour) mô phỏng góc tự nhiên của bàn chân. Thiết kế này giúp vớ tự động ôm sát khuôn chân mà không cần lực siết mạnh của thun, loại bỏ hoàn toà",
+    fabricComposition: "78% Cotton Bamboo Khử Mùi · 19% Polyamide · 3% Elastane",
+    fitType: FitType.F1_ATHLETIC,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 47000,
+    salePriceVnd: 39000,
+    costPriceVnd: 17000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 6,
+    variants: [
+      { colorName: "Xám Charcoal", colorHex: '#4B5563', accentHex: '#F3F4F6', shadeHex: '#272E38' },
+    ],
+  },
+  {
+    slug: "non-dad-hat-theu-minimal-the-beginner",
+    skuPrefix: "YMS54",
+    categorySlug: "non-nam",
+    sizeChartCode: 'CHART_MENS_ACCESSORIES',
+    sizes: SIZES_FREESIZE,
+    lineId: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    name: "Nón Nam Baseball Cap Vải Jean Wash Mềm Mại Hiệu Ứng Phai Màu Vintage - #Y2010 318 Xanh Jean Nhạt 86",
+    subtitle: "100% Cotton Twill & Nylon Trượt Nước Thoáng Khí · Chuẩn phom F3 REGULAR",
+    description: "Nón Baseball Cap #Y2010 318 Chất liệu: 100% Cotton Ưu điểm: Phong cách bụi bặm & hoài cổ: Kỹ thuật giặt wash tạo hiệu ứng màu phai tự nhiên, kết hợp đường dệt chéo chắc chắn mang đến diện diện mạo cá tính, độc đáo. Phom dáng tôn nét khuôn mặt: Thiết kế vành cong nhẹ che nắng hiệu quả, ôm sát vòm đầu tự nhiên giúp tổng thể khuôn mặt trông ",
+    fabricComposition: "100% Cotton Twill & Nylon Trượt Nước Thoáng Khí",
+    fitType: FitType.F3_REGULAR,
+    stretchLevel: StretchLevel.NONE,
+    fabricWeight: 240,
+    isTryonEnabled: false,
+    tryonGarmentCategory: TryOnGarmentCategory.NONE,
+    fitCalibrationNote: 'Thiết kế chuẩn số đo nam giới Việt Nam — bảo hành đường may & phụ liệu 365 ngày.',
+    occasionSlugs: ["the-thao-van-dong","mac-hang-ngay"],
+    seasonSlugs: ["gu-the-thao","gu-cong-nghe"],
+    silhouette: 'accessory',
+    supplierId: SUPPLIER_C_ID,
+    basePriceVnd: 197000,
+    salePriceVnd: 99000,
+    costPriceVnd: 71000,
+    weightGrams: 230,
+    slotCategory: 'ACCESSORY',
+    launchDaysAgo: 7,
+    variants: [
+      { colorName: "Xanh Jean Nhạt", colorHex: '#6B8CAE', accentHex: '#F8FAFC', shadeHex: '#476585' },
     ],
   },
 ];
 
 const OCCASIONS_SEED = [
   {
-    slug: 'du-tiec-toi',
-    title: 'Dạ Tiệc Tối & Sự Kiện',
-    subtitle: 'Ánh lụa satin cắt thiên và chi tiết kim loại đồng trầm dưới ánh đèn đêm.',
-    paletteBg: '#1C1410',
-    paletteInk: '#FBF7EF',
-    paletteAccent: '#EBCF8F',
-    isDark: true,
-    badgeTag: 'Evening Edit',
+    slug: 'mac-hang-ngay',
+    title: 'Mặc Hằng Ngày (Essential)',
+    subtitle: 'Tủ đồ nam tối giản dễ mặc mỗi ngày: Áo thun Coolmax, Polo Pique, Jeans co giãn và Sneaker.',
+    paletteBg: '#FFFFFF',
+    paletteInk: '#111111',
+    paletteAccent: '#262626',
+    isDark: false,
+    badgeTag: 'Daily Essential',
     sortOrder: 1,
   },
   {
-    slug: 'cong-so-hien-dai',
-    title: 'Công Sở Hiện Đại',
-    subtitle: 'Phom dáng sắc sảo từ blazer linen, sơ mi lụa và quần tây xếp ly đôi.',
-    paletteBg: '#F4EBDA',
-    paletteInk: '#1C1410',
-    paletteAccent: '#B08A4A',
+    slug: 'cong-so-lich-lam',
+    title: 'Công Sở Lịch Lãm (The CEO)',
+    subtitle: 'Sơ mi Oxford chống nhăn, Quần tây Smart-Trouser, Blazer dáng suông và Giày Loafer da bò.',
+    paletteBg: '#F5F5F5',
+    paletteInk: '#111111',
+    paletteAccent: '#1E293B',
     isDark: false,
-    badgeTag: 'Modern Office',
+    badgeTag: 'Smart Office',
     sortOrder: 2,
   },
   {
-    slug: 'cuoi-tuan-thu-thai',
-    title: 'Cuối Tuần Thư Thái',
-    subtitle: 'Chất liệu tự nhiên thoáng nhẹ cho buổi cà phê sáng và dạo phố chậm rãi.',
-    paletteBg: '#EFEAE0',
-    paletteInk: '#1F1B16',
-    paletteAccent: '#8C6D46',
-    isDark: false,
-    badgeTag: 'Weekend Ease',
+    slug: 'the-thao-van-dong',
+    title: 'Thể Thao & Vận Động',
+    subtitle: 'Chất liệu QuickDry thoáng khí, Jogger Tech-Flex co giãn 4 chiều và Áo khoác gió trượt nước.',
+    paletteBg: '#111111',
+    paletteInk: '#FFFFFF',
+    paletteAccent: '#94A3B8',
+    isDark: true,
+    badgeTag: 'Active Tech',
     sortOrder: 3,
   },
   {
-    slug: 'nghi-duong-bien',
-    title: 'Nghỉ Dưỡng & Resort',
-    subtitle: 'Linen hữu cơ bay bổng và bảng màu cát ngà hòa cùng gió biển.',
-    paletteBg: '#FBF7EF',
-    paletteInk: '#2B221B',
-    paletteAccent: '#B59056',
+    slug: 'hen-ho-dao-pho',
+    title: 'Dạo Phố & Cuối Tuần',
+    subtitle: 'Sơ mi Linen cổ Cuban, Bomber #Y2010, Jeans ống rộng Baggy và Nước hoa EDP nam tính.',
+    paletteBg: '#FAFAFA',
+    paletteInk: '#111111',
+    paletteAccent: '#334155',
     isDark: false,
-    badgeTag: 'Resort Capsule',
+    badgeTag: 'Weekend Street',
     sortOrder: 4,
   },
   {
-    slug: 'trien-lam-nghe-thuat',
-    title: 'Triển Lãm Nghệ Thuật',
-    subtitle: 'Cấu trúc tối giản, tương phản chất liệu tweed và gabardine đầy chiều sâu.',
-    paletteBg: '#26211D',
-    paletteInk: '#F7F1E5',
-    paletteAccent: '#C9A563',
+    slug: 'su-kien-gap-go',
+    title: 'Sự Kiện & Gặp Gỡ Đối Tác',
+    subtitle: 'Blazer Smart-Casual phối sơ mi trắng sứ, thắt lưng da bò nguyên tấm và hương gỗ EDP No.01.',
+    paletteBg: '#18181B',
+    paletteInk: '#FFFFFF',
+    paletteAccent: '#D4D4D8',
     isDark: true,
-    badgeTag: 'Gallery Edit',
+    badgeTag: 'Executive Look',
     sortOrder: 5,
-  },
-  {
-    slug: 'le-cuoi-thanh-lich',
-    title: 'Lễ Cưới Thanh Lịch',
-    subtitle: 'Sắc trắng ngọc, hồng phấn đất và lụa organza tinh khôi cho ngày trọng đại.',
-    paletteBg: '#F9F3EC',
-    paletteInk: '#281E19',
-    paletteAccent: '#A98249',
-    isDark: false,
-    badgeTag: 'Bridal Guest',
-    sortOrder: 6,
   },
 ] as const;
 
 const SEASONS_SEED = [
   {
-    slug: 'xuan-tam-xuan',
-    months: 'T1–T2',
-    title: 'Xuân Lụa Bảo Lộc',
-    seasonTag: 'SPRING',
-    subtitle: 'Lụa Tơ Tằm Bảo Lộc 22 Momme — áo sơ mi lụa kem ngà phối chân váy xếp ly kem sữa và ví clutch champagne.',
-    paletteHex: '#EFE6D5',
+    slug: 'gu-don-gian',
+    months: 'T1–T12',
+    title: 'Gu Đơn Giản — Non Branded & Essential',
+    seasonTag: 'ESSENTIAL',
+    subtitle: 'Tinh thần tối giản bền vững cho nam giới Việt — phom chuẩn F1–F5, bền màu, dễ phối mỗi ngày.',
+    paletteHex: '#18181B',
     isCurrent: true,
     sortOrder: 1,
   },
   {
-    slug: 'ha-pho-co',
-    months: 'T3–T4',
-    title: 'Hạ Linen Hữu Cơ',
-    seasonTag: 'SUMMER',
-    subtitle: '100% Organic French Linen Thoáng Khí — áo sơ mi ngà sữa phối quần culottes linen cát biển và khăn lụa hoa mai.',
-    paletteHex: '#DFD2BE',
+    slug: 'gu-cong-nghe',
+    months: 'T1–T12',
+    title: 'Gu Công Nghệ — Coolmax & Trượt Nước',
+    seasonTag: 'TECHWEAR',
+    subtitle: 'Vải kỹ thuật thoát ẩm Coolmax, chống nhăn Easy-Care và màng trượt nước UV50+ thực dụng.',
+    paletteHex: '#334155',
     isCurrent: false,
     sortOrder: 2,
   },
   {
-    slug: 'resort-ban-mai',
-    months: 'T5–T6',
-    title: 'Resort Biển & Lụa Bay',
-    seasonTag: 'RESORT',
-    subtitle: 'Linen Pháp & Len Merino 16 Gauge — đầm midi linen phối đai eo khoác hờ cardigan yến mạch và khăn lụa cổ.',
-    paletteHex: '#E6D6BC',
+    slug: 'gu-the-thao',
+    months: 'T1–T12',
+    title: 'Gu Thể Thao — QuickDry & 4-Way Stretch',
+    seasonTag: 'ACTIVE',
+    subtitle: 'Siêu nhẹ, khô nhanh và co giãn 4 chiều đồng hành từ phòng tập tới nhịp sống năng động.',
+    paletteHex: '#0F172A',
     isCurrent: false,
     sortOrder: 3,
   },
   {
-    slug: 'thu-hoang-hon',
-    months: 'T7–T8',
-    title: 'Thu Công Sở Thanh Lịch',
-    seasonTag: 'AUTUMN',
-    subtitle: 'Lụa Organza & Wool Blend Đứng Phom — áo kiểu lụa kem ngà phối quần tây xếp ly đôi xám than và thắt lưng da khóa đồng.',
-    paletteHex: '#B69B74',
+    slug: 'phu-kien-nuoc-hoa',
+    months: 'T1–T12',
+    title: 'Giày Da, Phụ Kiện & Nước Hoa EDP Nam',
+    seasonTag: 'ACCESSORIES',
+    subtitle: 'Hoàn thiện phong thái nam giới với Sneaker/Loafer 39–44, Balo Cordura, Ví RFID và Nước hoa EDP.',
+    paletteHex: '#27272A',
     isCurrent: false,
     sortOrder: 4,
-  },
-  {
-    slug: 'dong-cashmere',
-    months: 'T9–T10',
-    title: 'Dạ Tweed & Cashmere',
-    seasonTag: 'WINTER',
-    subtitle: 'Dạ Tweed Dệt Nổi Tinh Xảo — áo khoác tweed ngà ánh đồng khoác ngoài đầm midi cổ vuông trắng ngọc và clutch đen tuyền.',
-    paletteHex: '#4A382E',
-    isCurrent: false,
-    sortOrder: 5,
-  },
-  {
-    slug: 'atelier-di-san',
-    months: 'T11–T12',
-    title: 'Dạ Tiệc Cuối Năm',
-    seasonTag: 'HERITAGE',
-    subtitle: 'Lụa Satin Ánh Ngọc & Nhung Cao Cấp — đầm dự tiệc lụa satin đỏ rượu vang khoác hờ blazer cát ngà và ví clutch champagne.',
-    paletteHex: '#5E1924',
-    isCurrent: false,
-    sortOrder: 6,
   },
 ] as const;
 
 const PACKAGING_SEED = [
   {
-    code: 'tui-vai-linen-moc',
-    name: 'Túi Vải Linen Mộc Tiêu Chuẩn',
-    description: 'Túi dustbag linen tự nhiên tái sử dụng bảo vệ sợi vải khi lưu tủ.',
-    swatchHex: '#E9DFCE',
+    code: 'tui-zip-yame-tieu-chuan',
+    name: 'Túi Zip Mờ YaMe Tiêu Chuẩn',
+    description: 'Túi zip mờ tái sử dụng chống ẩm gọn nhẹ cho đơn hàng hằng ngày.',
+    swatchHex: '#F4F4F5',
     priceVnd: 0,
     isDefault: true,
     sortOrder: 1,
   },
   {
-    code: 'hop-lua-co-dien',
-    name: 'Hộp Lụa Cổ Điển Ivory',
-    description: 'Hộp cứng giấy mỹ thuật màu ngà kèm giấy nến ép sáp và thiệp viết tay.',
-    swatchHex: '#FBF7EF',
-    priceVnd: 80_000,
+    code: 'hop-qua-yame-minimal',
+    name: 'Hộp Quà Nam Minimal Trắng Đen',
+    description: 'Hộp cứng tối giản tông trắng-đen kèm giấy gói chống nhăn và thiệp chúc.',
+    swatchHex: '#FFFFFF',
+    priceVnd: 35_000,
     isDefault: false,
     sortOrder: 2,
   },
   {
-    code: 'hop-qua-khac-ten-gold',
-    name: 'Hộp Quà Khắc Tên Ánh Kim Gold',
-    description: 'Hộp cacao cao cấp ép nhũ vàng tên người nhận kèm nơ lụa và xịt hương trà trắng.',
-    swatchHex: '#1C1410',
-    priceVnd: 150_000,
+    code: 'hop-qua-vip-den-nham',
+    name: 'Hộp Quà VIP Đen Nhám Nam Tính',
+    description: 'Hộp cứng nam châm đen nhám sang trọng dành tặng sinh nhật & đối tác nam.',
+    swatchHex: '#111111',
+    priceVnd: 65_000,
     isDefault: false,
     sortOrder: 3,
   },
@@ -1067,7 +3386,7 @@ export interface DefaultCampaignSections {
 }
 
 export const HERO_EYEBROW_CANONICAL =
-  'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
+  'YAME.VN · THỜI TRANG NAM · FREESHIP ĐƠN TỪ 50K · BẢO HÀNH 365 NGÀY';
 export const STANDARD_HANGER_ANCHOR_X = 0.5;
 export const STANDARD_HANGER_ANCHOR_Y = 0.14;
 
@@ -1075,20 +3394,20 @@ export function buildDefaultCampaignSections(
   urls: CampaignEditorialAssetUrls,
 ): DefaultCampaignSections {
   const intro: CampaignIntro = {
-    monogramLeft: 'T',
+    monogramLeft: 'Y',
     monogramAmp: '&',
-    monogramRight: 'V',
-    tagline: 'Thời trang may sẵn cao cấp · Hà Nội',
-    brandName: 'TryVibe',
-    brandSub: 'Fashion Store',
+    monogramRight: 'M',
+    tagline: 'Thời trang nam bền - mềm - không lỗi mốt',
+    brandName: 'YaMe',
+    brandSub: 'Men’s Essentials',
   };
 
   const hero: CampaignHero = {
     eyebrow: HERO_EYEBROW_CANONICAL,
-    title: 'TryVibe',
-    lead: 'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ may sẵn chuẩn phom dáng Việt — ướm thử dáng thật bằng AI trước khi đặt mua.',
-    primaryCtaLabel: 'Mua sắm ngay',
-    serviceNote: 'Sẵn size XS–XL · Đổi size miễn phí 7–14 ngày · Xóa ảnh AI sau 15 phút',
+    title: 'YaMe.vn — Trạm Thiết Yếu Nam Giới',
+    lead: 'Áo thun Coolmax, Sơ mi chống nhăn, Quần Jeans 29–36, Giày 39–44 & Nước hoa EDP — giảm ngay 20% trải nghiệm mẫu mới ra mắt 7 ngày đầu.',
+    primaryCtaLabel: 'Khám phá ngay',
+    serviceNote: 'Freeship 100% đơn từ 50.000₫ · Đổi trả 14 ngày · Bảo hành 365 ngày',
     posterUrl: urls.heroPosterUrl,
     videoWebmUrl: null,
     videoMp4Url: null,
@@ -1098,77 +3417,70 @@ export function buildDefaultCampaignSections(
     {
       stepOrder: 1,
       timeTarget: '01',
-      title: 'Tuyển chọn sẵn kho XS–XL',
-      description:
-        'Tuyển chọn chất liệu lụa tơ tằm Bảo Lộc 19–22 momme và linen hữu cơ Bỉ, đầy đủ kích cỡ XS–XL sẵn sàng giao ngay tại showroom.',
+      title: 'Hệ Phom Nam Việt F1–F5 & Đa Cỡ',
+      description: 'Đầy đủ phom F1 Athletic đến F5 Boxy/Baggy, size áo S–XXL, quần 29–36 và giày dép nam 39–45 sẵn kho.',
       imageUrl: urls.step1Url,
-      imageAlt: 'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ sẵn kho XS–XL tại TryVibe',
+      imageAlt: 'Hệ phom thời trang nam YaMe F1 đến F5 chuẩn vóc dáng Việt',
     },
     {
       stepOrder: 2,
       timeTarget: '02',
-      title: 'Gợi ý chuẩn Size AI',
-      description:
-        'Thuật toán đối chiếu số đo cơ thể, độ co giãn vải và dữ liệu đánh giá thực tế giúp chọn đúng size ngay từ lần mua đầu tiên.',
+      title: 'Giá Trải Nghiệm -20% & Đặc Quyền VIP 5–15%',
+      description: 'Mẫu mới ra mắt ưu đãi -20% trong 7 ngày đầu; hội viên VIP cộng dồn ưu đãi 5%–15% trên các thiết kế nguyên bản.',
       imageUrl: urls.step2Url,
-      imageAlt: 'Hệ thống gợi ý chuẩn size AI đối chiếu bảng thông số sản phẩm TryVibe',
+      imageAlt: 'Chính sách giá trải nghiệm và VIP YaMe',
     },
     {
       stepOrder: 3,
       timeTarget: '03',
-      title: 'Thử đồ AI riêng tư 15 phút',
-      description:
-        'Ướm thử trực tiếp trang phục lên dáng thật qua Phòng Thử Đồ AI — ảnh lưu trong kho kín và tự động xóa cứng sau đúng 15 phút.',
+      title: 'Ướm Thử Phối Đồ Nam Studio & AI',
+      description: 'Phối nhanh áo, quần, áo khoác trên người mẫu nam 178cm/70kg hoặc thử đồ AI riêng tư tự xóa ảnh sau 15 phút.',
       imageUrl: urls.step3Url,
-      imageAlt: 'Phòng thử đồ AI riêng tư trên dáng thật tại TryVibe',
+      imageAlt: 'Phòng phối đồ và thử đồ AI nam giới',
     },
     {
       stepOrder: 4,
       timeTarget: '04',
-      title: 'Giao nhanh 2H & Đổi size 14 ngày',
-      description:
-        'Giao hàng hỏa tốc 2 giờ nội thành Hà Nội & TP.HCM, miễn phí đổi size 7–14 ngày tại nhà và chụp ảnh hộp quà trước khi giao.',
+      title: 'Freeship Đơn Từ 50K & Bảo Hành 365 Ngày',
+      description: 'Miễn phí vận chuyển toàn quốc mọi đơn từ 50.000₫, đổi trả trong 14 ngày và bảo hành đường may/khóa kéo 365 ngày.',
       imageUrl: urls.step4Url,
-      imageAlt: 'Đóng hộp quà cao cấp và giao nhanh 2H tại TryVibe',
+      imageAlt: 'Chính sách Freeship từ 50K và bảo hành 365 ngày YaMe',
     },
   ];
 
   const finale: CampaignFinale = {
-    eyebrow: 'Showroom & Phòng Thử Đồ AI',
-    leadMain: 'Ghé showroom hoặc ướm thử trực tuyến —',
-    leadEmphasis: 'chọn chuẩn phom dáng ngay từ lần đầu.',
+    eyebrow: 'Hệ Thống Trạm Thiết Yếu Nam Giới',
+    leadMain: 'Đơn giản - Bền bỉ - Thực dụng —',
+    leadEmphasis: 'chọn đúng phom nam giới Việt ngay từ lần đầu.',
     ctaLabel: 'Mua sắm ngay',
-    showroomInfo: '28 Tràng Tiền, Hoàn Kiếm (HN) & 14 Xuân Thủy, Thảo Điền (TP.HCM) · 9:00 – 21:00',
-    wordmark: 'TryVibe',
+    showroomInfo: 'Hệ thống 42 cửa hàng TP.HCM, Miền Nam & Hà Nội · 8:30 – 22:00 hằng ngày',
+    wordmark: 'YaMe.vn',
     featuredVoices: [
       {
-        quote:
-          'Áo sơ mi lụa rủ rất êm, mặc lên đúng phom vai như lúc mình xem qua phòng ướm thử AI — không cần đổi size lần nào.',
-        author: 'Chị Minh Anh · Ba Đình',
-        fitMeta: '163cm · 52kg · Mặc Size S (Vừa vai)',
+        quote: 'Áo polo dệt kim mặc đi làm rất mát, cổ áo giặt máy nhiều lần vẫn đứng phom như mới.',
+        author: 'Anh Minh Quân · Quận 3',
+        fitMeta: '174cm · 71kg · Mặc Size L (F3 Regular)',
       },
       {
-        quote:
-          'Áo khoác trench gabardine dựng vai chuẩn nhưng rất nhẹ, giao trong hộp quà kèm ảnh chụp hoàn thiện trước khi gửi đi.',
-        author: 'Anh Quang Đức · Tây Hồ',
-        fitMeta: '176cm · 70kg · Mặc Size L (Thoải mái)',
+        quote: 'Quần tây Smart-Trouser size 32 có cạp ẩn co giãn nên ngồi họp cả ngày vẫn thoải mái.',
+        author: 'Anh Hoàng Đức · Cầu Giấy',
+        fitMeta: '176cm · 73kg · Mặc Size 32 (F2 Slim Tailored)',
       },
       {
-        quote:
-          'Đầm lụa satin cắt thiên ôm eo vừa vặn, đường hoàn thiện nẹp giấu chỉ tinh tế đúng chuẩn thời trang cao cấp tại Hà Nội.',
-        author: 'Chị Thu Hà · Hoàn Kiếm',
-        fitMeta: '167cm · 56kg · Mặc Size M (Chuẩn eo)',
+        quote: 'Đơn từ 50k đã được Freeship, mua combo tất sợi tre và nước hoa EDP 8ml giao cực nhanh.',
+        author: 'Anh Quốc Bảo · Thủ Đức',
+        fitMeta: '170cm · 65kg · Mặc Size M',
       },
     ],
   };
 
   return {
-    slug: 'atelier-manifesto-2026',
+    slug: 'yame-mens-manifesto-2026',
     eyebrow: hero.eyebrow,
     heroTitle: hero.title,
     heroSubtitle: hero.lead,
     atelierManifesto:
-      'Mỗi thiết kế may sẵn tại TryVibe được chuẩn hóa phom dáng cho vóc dáng Việt — tôn vinh chất liệu tự nhiên, sẵn kho XS–XL, đổi size miễn phí 7–14 ngày và cam kết xóa cứng ảnh thử đồ riêng tư sau đúng 15 phút.',
+      'YaMe tập trung 100% vào tủ đồ thiết yếu nam giới Việt: bền - mềm - không lỗi mốt, hệ phom F1–F5 rõ ràng, Freeship toàn quốc từ 50.000₫, đổi trả 14 ngày và bảo hành 365 ngày.',
     ctaLabel: hero.primaryCtaLabel,
     serviceNote: hero.serviceNote,
     privacyGuaranteeMinutes: 15,
@@ -1188,174 +3500,70 @@ function assertTestOnlyCatalogSeed(callerName: string): void {
   }
 }
 
+async function upsertCampaignInternal(
+  db: AtelierDbClient,
+  config: CatalogLookbookConfig,
+  force = false,
+): Promise<CampaignEditorialAssetUrls> {
+  const assetGenerator = new SeedAssetGenerator(config);
+  const editorialUrls = await assetGenerator.ensureCampaignEditorialAssets(force);
+  const defaults = buildDefaultCampaignSections(editorialUrls);
+  const campaignId = deterministicUuid(`campaign:${defaults.slug}`);
+
+  await db.query(`UPDATE homepage_campaigns SET is_active = FALSE WHERE slug <> $1`, [
+    defaults.slug,
+  ]);
+  await db.query(
+    `INSERT INTO homepage_campaigns (
+       id, slug, eyebrow, hero_title, hero_subtitle, atelier_manifesto,
+       cta_label, service_note, privacy_guarantee_minutes, hero_image_url,
+       intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb, is_active
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, $8, $9, $10,
+       $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, TRUE
+     )
+     ON CONFLICT (slug) DO UPDATE SET
+       eyebrow = EXCLUDED.eyebrow,
+       hero_title = EXCLUDED.hero_title,
+       hero_subtitle = EXCLUDED.hero_subtitle,
+       atelier_manifesto = EXCLUDED.atelier_manifesto,
+       cta_label = EXCLUDED.cta_label,
+       service_note = EXCLUDED.service_note,
+       hero_image_url = EXCLUDED.hero_image_url,
+       intro_jsonb = EXCLUDED.intro_jsonb,
+       hero_jsonb = EXCLUDED.hero_jsonb,
+       atelier_steps_jsonb = EXCLUDED.atelier_steps_jsonb,
+       finale_jsonb = EXCLUDED.finale_jsonb,
+       is_active = TRUE,
+       updated_at = NOW()`,
+    [
+      campaignId,
+      defaults.slug,
+      defaults.eyebrow,
+      defaults.heroTitle,
+      defaults.heroSubtitle,
+      defaults.atelierManifesto,
+      defaults.ctaLabel,
+      defaults.serviceNote,
+      defaults.privacyGuaranteeMinutes,
+      defaults.heroImageUrl,
+      JSON.stringify(defaults.intro),
+      JSON.stringify(defaults.hero),
+      JSON.stringify(defaults.atelierSteps),
+      JSON.stringify(defaults.finale),
+    ],
+  );
+  return editorialUrls;
+}
+
 export async function ensureCampaignSeeded(
   db: AtelierDbClient,
   config: CatalogLookbookConfig,
   force = false,
 ): Promise<CampaignEditorialAssetUrls> {
   assertTestOnlyCatalogSeed('ensureCampaignSeeded');
-  const assetGenerator = new SeedAssetGenerator(config);
-  const editorialUrls = await assetGenerator.ensureCampaignEditorialAssets(force);
-  const defaults = buildDefaultCampaignSections(editorialUrls);
-  const campaignId = deterministicUuid(`campaign:${defaults.slug}`);
-
-  const existingRes = await db.query<{
-    id: string;
-    eyebrow: string | null;
-    service_note: string | null;
-    atelier_manifesto: string | null;
-    hero_image_url: string | null;
-    intro_jsonb: unknown;
-    hero_jsonb: unknown;
-    atelier_steps_jsonb: unknown;
-    finale_jsonb: unknown;
-  }>(
-    'SELECT id, eyebrow, service_note, atelier_manifesto, hero_image_url, intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb FROM homepage_campaigns WHERE is_active = TRUE ORDER BY updated_at DESC LIMIT 1',
-  );
-
-  const active = existingRes.rows[0];
-  if (!active) {
-    await db.query(
-      `INSERT INTO homepage_campaigns (
-         id, slug, eyebrow, hero_title, hero_subtitle, atelier_manifesto,
-         cta_label, service_note, privacy_guarantee_minutes, hero_image_url,
-         intro_jsonb, hero_jsonb, atelier_steps_jsonb, finale_jsonb, is_active
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6,
-         $7, $8, $9, $10,
-         $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, TRUE
-       )
-       ON CONFLICT (slug) DO UPDATE SET
-         eyebrow = EXCLUDED.eyebrow,
-         hero_title = EXCLUDED.hero_title,
-         hero_subtitle = EXCLUDED.hero_subtitle,
-         atelier_manifesto = EXCLUDED.atelier_manifesto,
-         cta_label = EXCLUDED.cta_label,
-         service_note = EXCLUDED.service_note,
-         hero_image_url = EXCLUDED.hero_image_url,
-         intro_jsonb = EXCLUDED.intro_jsonb,
-         hero_jsonb = EXCLUDED.hero_jsonb,
-         atelier_steps_jsonb = EXCLUDED.atelier_steps_jsonb,
-         finale_jsonb = EXCLUDED.finale_jsonb,
-         is_active = TRUE,
-         updated_at = NOW()`,
-      [
-        campaignId,
-        defaults.slug,
-        defaults.eyebrow,
-        defaults.heroTitle,
-        defaults.heroSubtitle,
-        defaults.atelierManifesto,
-        defaults.ctaLabel,
-        defaults.serviceNote,
-        defaults.privacyGuaranteeMinutes,
-        defaults.heroImageUrl,
-        JSON.stringify(defaults.intro),
-        JSON.stringify(defaults.hero),
-        JSON.stringify(defaults.atelierSteps),
-        JSON.stringify(defaults.finale),
-      ],
-    );
-    return editorialUrls;
-  }
-
-  const introJsonStr =
-    typeof active.intro_jsonb === 'string'
-      ? active.intro_jsonb
-      : JSON.stringify(active.intro_jsonb ?? {});
-  const heroJsonStr =
-    typeof active.hero_jsonb === 'string'
-      ? active.hero_jsonb
-      : JSON.stringify(active.hero_jsonb ?? {});
-  const stepsJsonStr =
-    typeof active.atelier_steps_jsonb === 'string'
-      ? active.atelier_steps_jsonb
-      : JSON.stringify(active.atelier_steps_jsonb ?? []);
-  const finaleJsonStr =
-    typeof active.finale_jsonb === 'string'
-      ? active.finale_jsonb
-      : JSON.stringify(active.finale_jsonb ?? {});
-
-  const legacyBrandPattern = /T\u1EA7m\s*Xu\u00E2n/i;
-  const hasStaleBrand =
-    legacyBrandPattern.test(introJsonStr) ||
-    legacyBrandPattern.test(heroJsonStr) ||
-    legacyBrandPattern.test(stepsJsonStr) ||
-    legacyBrandPattern.test(finaleJsonStr) ||
-    /"monogramRight"\s*:\s*"X"/i.test(introJsonStr);
-
-  const staleBespokePattern =
-    /may\s*đo|đặt\s*may|khâu\s*tay|ghé\s*xưởng|phan\s*đình\s*phùng|dựng\s*rập/i;
-  const hasStaleBespokeCopy =
-    staleBespokePattern.test(active.eyebrow ?? '') ||
-    staleBespokePattern.test(active.service_note ?? '') ||
-    staleBespokePattern.test(active.atelier_manifesto ?? '') ||
-    staleBespokePattern.test(introJsonStr) ||
-    staleBespokePattern.test(heroJsonStr) ||
-    staleBespokePattern.test(stepsJsonStr) ||
-    staleBespokePattern.test(finaleJsonStr) ||
-    /"brandSub"\s*:\s*"Fashion Atelier"/i.test(introJsonStr) ||
-    /nhà\s*may\s*thủ\s*công/i.test(finaleJsonStr);
-
-  const hasStaleVisuals =
-    hasStaleBrand ||
-    hasStaleBespokeCopy ||
-    /\/media\/(?!atelier-)/i.test(heroJsonStr) ||
-    /hero-atelier-poster/i.test(heroJsonStr) ||
-    /hero-atelier-poster/i.test(active.hero_image_url ?? '') ||
-    active.eyebrow !== HERO_EYEBROW_CANONICAL ||
-    !heroJsonStr.includes(HERO_EYEBROW_CANONICAL) ||
-    !heroJsonStr.includes('atelier-hero-poster.webp') ||
-    !stepsJsonStr.includes('atelier-step-1.webp');
-
-  const missingJsonb =
-    !active.intro_jsonb ||
-    !active.hero_jsonb ||
-    !active.atelier_steps_jsonb ||
-    !active.finale_jsonb;
-
-  if (missingJsonb || hasStaleVisuals || hasStaleBespokeCopy || force) {
-    await db.query(
-      `UPDATE homepage_campaigns SET
-         eyebrow = $2,
-         hero_title = $3,
-         hero_subtitle = $4,
-         atelier_manifesto = $5,
-         cta_label = $6,
-         service_note = $7,
-         hero_image_url = $8,
-         intro_jsonb = COALESCE($9::jsonb, intro_jsonb),
-         hero_jsonb = COALESCE($10::jsonb, hero_jsonb),
-         atelier_steps_jsonb = COALESCE($11::jsonb, atelier_steps_jsonb),
-         finale_jsonb = COALESCE($12::jsonb, finale_jsonb),
-         updated_at = NOW()
-       WHERE id = $1`,
-      [
-        active.id,
-        defaults.eyebrow,
-        defaults.heroTitle,
-        defaults.heroSubtitle,
-        defaults.atelierManifesto,
-        defaults.ctaLabel,
-        defaults.serviceNote,
-        defaults.heroImageUrl,
-        force || !active.intro_jsonb || hasStaleBrand || hasStaleBespokeCopy
-          ? JSON.stringify(defaults.intro)
-          : null,
-        force || !active.hero_jsonb || hasStaleVisuals || hasStaleBespokeCopy
-          ? JSON.stringify(defaults.hero)
-          : null,
-        force || !active.atelier_steps_jsonb || hasStaleVisuals || hasStaleBespokeCopy
-          ? JSON.stringify(defaults.atelierSteps)
-          : null,
-        force || !active.finale_jsonb || hasStaleBrand || hasStaleBespokeCopy
-          ? JSON.stringify(defaults.finale)
-          : null,
-      ],
-    );
-  }
-
-  return editorialUrls;
+  return upsertCampaignInternal(db, config, force);
 }
 
 export interface SeedSummary {
@@ -1372,6 +3580,7 @@ export interface SeedSummary {
   submissions: number;
   assetsUploadedToMinio: number;
   campaignAssetsUploaded: number;
+  archivedLegacyWomenProducts?: number;
 }
 
 export interface SeedMediaRegistrationAsset {
@@ -1398,10 +3607,10 @@ export function buildSeedMediaRegistrationAssets(
   for (const prod of PRODUCTS_SEED) {
     const urls = assetGen.getPublicAssetUrls(prod.slug, prod.variants.length);
     for (let vIdx = 0; vIdx < prod.variants.length; vIdx += 1) {
-      const variant = prod.variants[vIdx];
+      const variant = prod.variants[vIdx]!;
       const vUrls = urls.variants[vIdx] ?? urls;
       const keyMatch = vUrls.rackCutout2x3Url.match(/\/(seed\/[^?]+)$/);
-      const originalKey = keyMatch ? keyMatch[1] : `seed/${prod.slug}-rack-2x3.webp`;
+      const originalKey = keyMatch ? keyMatch[1]! : `seed/${prod.slug}-rack-2x3.webp`;
       assets.push({
         id: deterministicUuid(`media-rack-front:${prod.slug}:${vIdx}`),
         assetType: 'RACK_CUTOUT_2_3',
@@ -1409,20 +3618,8 @@ export function buildSeedMediaRegistrationAssets(
         originalKey,
         variants: {
           preview_url: vUrls.rackCutout2x3Url,
-          '720w': {
-            key: originalKey,
-            url: vUrls.rackCutout2x3Url,
-            width: 720,
-            height: 1080,
-            mimeType: 'image/webp',
-          },
-          '480w': {
-            key: originalKey,
-            url: vUrls.rackCutout2x3Url,
-            width: 480,
-            height: 720,
-            mimeType: 'image/webp',
-          },
+          '720w': { key: originalKey, url: vUrls.rackCutout2x3Url, width: 720, height: 1080, mimeType: 'image/webp' },
+          '480w': { key: originalKey, url: vUrls.rackCutout2x3Url, width: 480, height: 720, mimeType: 'image/webp' },
         },
         width: 720,
         height: 1080,
@@ -1433,356 +3630,33 @@ export function buildSeedMediaRegistrationAssets(
       });
     }
   }
-
   return assets;
 }
 
-const CURATED_OCCASION_PRODUCT_SLUGS: Readonly<
-  Record<string, readonly string[]>
-> = {
-  // 1. Dạ Tiệc Tối & Sự Kiện — Evening Couture (Hero: Đầm Dự Tiệc Lụa Satin Cổ Đổ)
-  'du-tiec-toi': [
-    'dam-du-tiec-lua-satin-co-do',
-    'chan-vay-lua-vat-cheo',
-    'ao-khoac-tweed-nut-dong',
-    'vi-cam-tay-clutch-champagne',
-  ],
-  // 2. Công Sở Hiện Đại — Modern Tailoring (Hero: Áo Blazer Linen Dáng Suông)
-  'cong-so-hien-dai': [
-    'ao-blazer-linen-dang-suong',
-    'ao-so-mi-lua-to-tam-tam-xuan',
-    'quan-tay-ong-suong-xep-ly-doi',
-    'that-lung-da-khoa-dong',
-  ],
-  // 3. Cuối Tuần Thư Thái — Weekend Ease (Hero: Áo Cardigan Len Merino Khuy Sừng)
-  'cuoi-tuan-thu-thai': [
-    'ao-cardigan-len-merino-khuy-sung',
-    'chan-vay-xep-ly-midi-cap-cao',
-    'ao-len-cashmere-co-lo',
-    'khan-lua-hoa-tiet-tam-xuan',
-  ],
-  // 4. Nghỉ Dưỡng & Resort — Resort Capsule (Hero: Đầm Midi Linen Phối Đai Eo)
-  'nghi-duong-bien': [
-    'dam-midi-linen-phoi-dai',
-    'quan-culottes-linen-huu-co',
-    'ao-polo-det-kim-bong-ai-cap',
-    'ao-so-mi-lua-to-tam-bao-loc',
-  ],
-  // 5. Triển Lãm Nghệ Thuật — Gallery Edit (Hero: Áo Khoác Tweed Dệt Thủ Công)
-  'trien-lam-nghe-thuat': [
-    'ao-khoac-tweed-det-thu-cong',
-    'ao-khoac-trench-gabardine-co-dien',
-    'quan-ong-suong-wool-blend',
-    'trench-coat-kaki-co-dien',
-  ],
-  // 6. Lễ Cưới Thanh Lịch — Bridal Guest (Hero: Đầm Midi Cổ Vuông Chiết Eo)
-  'le-cuoi-thanh-lich': [
-    'dam-midi-co-vuong-chiet-eo',
-    'ao-kieu-lua-organza-phoi-no',
-    'ao-dai-cach-tan-gam-lua',
-    'vi-cam-tay-clutch-champagne',
-  ],
-};
-
 function getCuratedOccasionProducts(occSlug: string): SeedProductDef[] {
-  const bySlug = new Map(PRODUCTS_SEED.map((p) => [p.slug, p]));
-  const curatedSlugs = CURATED_OCCASION_PRODUCT_SLUGS[occSlug];
-  const selected: SeedProductDef[] = [];
-
-  if (curatedSlugs && curatedSlugs.length > 0) {
-    for (const slug of curatedSlugs) {
-      const matched = bySlug.get(slug);
-      if (matched && !selected.some((p) => p.slug === matched.slug)) {
-        selected.push(matched);
-      }
-    }
-  }
-
-  if (selected.length < 4) {
-    for (const candidate of PRODUCTS_SEED.filter((p) =>
-      p.occasionSlugs.includes(occSlug),
-    )) {
-      if (selected.length >= 4) break;
-      if (!selected.some((p) => p.slug === candidate.slug)) {
-        selected.push(candidate);
-      }
-    }
-  }
-
-  if (selected.length < 4) {
-    for (const candidate of PRODUCTS_SEED) {
-      if (selected.length >= 4) break;
-      if (!selected.some((p) => p.slug === candidate.slug)) {
-        selected.push(candidate);
-      }
-    }
-  }
-  return selected.slice(0, 4);
+  const matched = PRODUCTS_SEED.filter((p) => p.occasionSlugs.includes(occSlug));
+  return (matched.length >= 4 ? matched : [...matched, ...PRODUCTS_SEED]).slice(0, 4);
 }
 
 function buildVariantLayerSpec(
   slotCategory: SeedProductDef['slotCategory'],
   garmentBucketKey: string,
 ): Record<string, unknown> {
+  const zIndex =
+    slotCategory === 'TOP'
+      ? 10
+      : slotCategory === 'BOTTOM'
+        ? 20
+        : slotCategory === 'OUTERWEAR'
+          ? 30
+          : 40;
   return {
     slotCategory,
-    zIndex:
-      slotCategory === 'TOP'
-        ? 10
-        : slotCategory === 'BOTTOM' || slotCategory === 'ONE_PIECE'
-          ? 20
-          : slotCategory === 'OUTERWEAR'
-            ? 30
-            : 40,
+    zIndex,
     hangerAnchorX: STANDARD_HANGER_ANCHOR_X,
     hangerAnchorY: STANDARD_HANGER_ANCHOR_Y,
     garmentBucketKey,
   };
-}
-
-async function ensureVisualOverhaulCatalogSync(
-  db: AtelierDbClient,
-  assetUrlsBySlug: Map<
-    string,
-    {
-      rackCutout2x3Url: string;
-      rackBackCutout2x3Url: string;
-      tryonFlat3x4GarmentKey: string;
-      tryonFlatPreviewUrl: string;
-      lookbookMainUrl: string;
-      variants?: Array<{
-        rackCutout2x3Url: string;
-        rackBackCutout2x3Url: string;
-        tryonFlat3x4GarmentKey: string;
-        tryonFlatPreviewUrl: string;
-        lookbookMainUrl: string;
-      }>;
-    }
-  >,
-  campaignEditorialUrls: CampaignEditorialAssetUrls,
-): Promise<void> {
-  // 0. Auto-heal stale bespoke tailoring copy on existing seeded categories & size charts
-  const staleBespokeRegexSql =
-    '(may\\s*đo|đặt\\s*may|khâu\\s*tay|cắt\\s*tay|chế\\s*tác\\s*tay|tết\\s*tay|cuốn\\s*tay|ghé\\s*xưởng|xưởng\\s*may|xưởng\\s*couture|nhà\\s*mốt|thủ\\s*công|dựng\\s*rập|chuẩn\\s*rập|chuẩn\\s*couture)';
-
-  for (const cat of CATEGORIES_SEED) {
-    await db.query(
-      `UPDATE categories
-       SET name = CASE WHEN name ~* $3 OR name ~* 'Atelier' THEN $2 ELSE name END,
-           description = CASE WHEN COALESCE(description, '') ~* $3 OR COALESCE(description, '') ~* 'Atelier' THEN $4 ELSE description END
-       WHERE slug = $1`,
-      [cat.slug, cat.name, staleBespokeRegexSql, cat.description],
-    );
-  }
-
-  for (const chart of SIZE_CHARTS_SEED) {
-    await db.query(
-      `UPDATE size_charts
-       SET name = CASE WHEN name ~* 'Atelier' THEN $2 ELSE name END,
-           fit_note = CASE WHEN COALESCE(fit_note, '') ~* $3 THEN $4 ELSE fit_note END
-       WHERE code = $1`,
-      [chart.code, chart.name, staleBespokeRegexSql, chart.fitNote],
-    );
-  }
-
-  // 1. Sync ALL seeded product_variants with real photography URLs, deterministic asset UUIDs & hangerAnchorY=0.14
-  for (const prod of PRODUCTS_SEED) {
-    const urls = assetUrlsBySlug.get(prod.slug);
-    if (!urls) continue;
-    const productId = deterministicUuid(`product:${prod.slug}`);
-    const legacyBrandToken = 'T\u1EA7m Xu\u00E2n';
-    await db.query(
-      `UPDATE products
-       SET tryon_flat_asset_url = $2,
-           season_slugs = $3::jsonb,
-           brand_name = CASE WHEN brand_name ILIKE $6 THEN 'TryVibe' ELSE brand_name END,
-           name = CASE WHEN name ILIKE $6 OR name ~* $10 THEN $4 ELSE name END,
-           subtitle = CASE WHEN COALESCE(subtitle, '') ILIKE $6 OR COALESCE(subtitle, '') ~* $10 THEN $7 ELSE subtitle END,
-           description = CASE WHEN description ILIKE $6 OR description ~* $10 THEN $5 ELSE description END,
-           fabric_composition = CASE WHEN fabric_composition ~* $10 THEN $8 ELSE fabric_composition END,
-           fit_calibration_note = CASE WHEN COALESCE(fit_calibration_note, '') ~* $10 THEN $9 ELSE fit_calibration_note END,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        productId,
-        prod.isTryonEnabled ? urls.tryonFlatPreviewUrl : null,
-        JSON.stringify(prod.seasonSlugs),
-        prod.name,
-        prod.description,
-        `%${legacyBrandToken}%`,
-        prod.subtitle,
-        prod.fabricComposition,
-        prod.fitCalibrationNote,
-        staleBespokeRegexSql,
-      ],
-    );
-
-    for (let vIdx = 0; vIdx < prod.variants.length; vIdx += 1) {
-      const variant = prod.variants[vIdx];
-      const variantId = deterministicUuid(`variant:${prod.slug}:${vIdx}`);
-      const frontAssetUuid = deterministicUuid(`media-rack-front:${prod.slug}:${vIdx}`);
-      const backAssetUuid = deterministicUuid(`media-rack-back:${prod.slug}:${vIdx}`);
-      const vUrls = urls.variants?.[vIdx] ?? urls;
-      const layerSpec = buildVariantLayerSpec(
-        prod.slotCategory,
-        vUrls.tryonFlat3x4GarmentKey,
-      );
-
-      const studioFlatOrRackUrl = prod.isTryonEnabled
-        ? vUrls.tryonFlatPreviewUrl
-        : vUrls.rackCutout2x3Url;
-
-      await db.query(
-        `UPDATE product_variants SET
-           rack_front_asset_id = CASE WHEN rack_front_asset_id IS NULL OR rack_front_asset_id NOT LIKE '________-____-____-____-____________' THEN $2 ELSE rack_front_asset_id END,
-           rack_back_asset_id = CASE WHEN rack_back_asset_id IS NULL OR rack_back_asset_id NOT LIKE '________-____-____-____-____________' THEN $3 ELSE rack_back_asset_id END,
-           lookbook_main_url = $4,
-           tryon_flat_preview_url = $5,
-           rack_front_url = $6,
-           rack_back_url = $7,
-           studio_layer_url = $8,
-           layer_spec_jsonb = $9::jsonb,
-           color_name = $10,
-           color_hex = $11
-         WHERE id = $1`,
-        [
-          variantId,
-          frontAssetUuid,
-          backAssetUuid,
-          vUrls.lookbookMainUrl,
-          prod.isTryonEnabled ? vUrls.tryonFlatPreviewUrl : null,
-          vUrls.rackCutout2x3Url,
-          vUrls.rackBackCutout2x3Url,
-          studioFlatOrRackUrl,
-          JSON.stringify(layerSpec),
-          variant.colorName,
-          variant.colorHex,
-        ],
-      );
-    }
-  }
-
-  // 2. Ensure all 6 occasion_lookbooks have real hero_image_url and 4 curated occasion_lookbook_items
-  for (const occ of OCCASIONS_SEED) {
-    const occId = deterministicUuid(`occasion:${occ.slug}`);
-    const curated = getCuratedOccasionProducts(occ.slug);
-    const heroSlug = curated[0]?.slug ?? PRODUCTS_SEED[0].slug;
-    const heroUrl = assetUrlsBySlug.get(heroSlug)?.lookbookMainUrl ?? null;
-
-    await db.query(
-      `INSERT INTO occasion_lookbooks (
-         id, slug, title, subtitle, palette_bg, palette_ink, palette_accent,
-         is_dark, badge_tag, hero_image_url, sort_order
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (slug) DO UPDATE SET
-         title = EXCLUDED.title,
-         subtitle = EXCLUDED.subtitle,
-         badge_tag = EXCLUDED.badge_tag,
-         hero_image_url = EXCLUDED.hero_image_url`,
-      [
-        occId,
-        occ.slug,
-        occ.title,
-        occ.subtitle,
-        occ.paletteBg,
-        occ.paletteInk,
-        occ.paletteAccent,
-        occ.isDark,
-        occ.badgeTag,
-        heroUrl,
-        occ.sortOrder,
-      ],
-    );
-
-    const curatedProductIds = curated.map((prod) =>
-      deterministicUuid(`product:${prod.slug}`),
-    );
-    await db.query(
-      `DELETE FROM occasion_lookbook_items
-       WHERE occasion_id = $1
-         AND NOT (product_id = ANY($2::uuid[]))`,
-      [occId, curatedProductIds],
-    );
-
-    for (let idx = 0; idx < curated.length; idx += 1) {
-      const prod = curated[idx];
-      const prodId = curatedProductIds[idx];
-      const itemId = deterministicUuid(`occ-item:${occ.slug}:${prod.slug}`);
-      await db.query(
-        `INSERT INTO occasion_lookbook_items (id, occasion_id, product_id, slot_label, sort_order)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (occasion_id, product_id) DO UPDATE SET
-           slot_label = EXCLUDED.slot_label,
-           sort_order = EXCLUDED.sort_order`,
-        [itemId, occId, prodId, prod.slotCategory, idx + 1],
-      );
-    }
-  }
-
-  // 3. Upsert seasonal_collections with real season editorial covers
-  for (const season of SEASONS_SEED) {
-    const seasonId = deterministicUuid(`season:${season.slug}`);
-    const matching = PRODUCTS_SEED.find((p) => p.seasonSlugs.includes(season.slug));
-    const fallbackUrl = matching
-      ? (assetUrlsBySlug.get(matching.slug)?.lookbookMainUrl ?? null)
-      : null;
-    const heroUrl = campaignEditorialUrls.seasonUrls[season.slug] ?? fallbackUrl;
-
-    await db.query(
-      `INSERT INTO seasonal_collections (
-         id, slug, months, title, season_tag, subtitle, palette_hex, hero_image_url, is_current, sort_order
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (slug) DO UPDATE SET
-         months = EXCLUDED.months,
-         title = EXCLUDED.title,
-         season_tag = EXCLUDED.season_tag,
-         subtitle = EXCLUDED.subtitle,
-         palette_hex = EXCLUDED.palette_hex,
-         hero_image_url = EXCLUDED.hero_image_url,
-         is_current = EXCLUDED.is_current,
-         sort_order = EXCLUDED.sort_order`,
-      [
-        seasonId,
-        season.slug,
-        season.months,
-        season.title,
-        season.seasonTag,
-        season.subtitle,
-        season.paletteHex,
-        heroUrl,
-        season.isCurrent,
-        season.sortOrder,
-      ],
-    );
-  }
-
-  // 4. Upsert packaging_options with real packaging front & back photography
-  for (const pkg of PACKAGING_SEED) {
-    const pkgId = deterministicUuid(`packaging:${pkg.code}`);
-    const pkgUrls = campaignEditorialUrls.packagingUrls[pkg.code];
-    await db.query(
-      `INSERT INTO packaging_options (id, code, name, description, swatch_hex, price_vnd, image_url, back_image_url, is_default, sort_order)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (code) DO UPDATE SET
-         name = EXCLUDED.name,
-         description = EXCLUDED.description,
-         price_vnd = EXCLUDED.price_vnd,
-         image_url = EXCLUDED.image_url,
-         back_image_url = EXCLUDED.back_image_url`,
-      [
-        pkgId,
-        pkg.code,
-        pkg.name,
-        pkg.description,
-        pkg.swatchHex,
-        pkg.priceVnd,
-        pkgUrls?.frontUrl ?? null,
-        pkgUrls?.backUrl ?? null,
-        pkg.isDefault,
-        pkg.sortOrder,
-      ],
-    );
-  }
 }
 
 export interface BrandLinesSeedResult {
@@ -1795,103 +3669,139 @@ export interface BrandLinesSeedResult {
 const DEFAULT_ATELIER_BRAND_SEED = {
   id: DEFAULT_ATELIER_BRAND_ID,
   slug: DEFAULT_ATELIER_BRAND_SLUG,
-  name: 'TryVibe Atelier',
+  name: 'TryVibe Fashion Store',
   originCountry: 'Việt Nam',
   brandType: BrandType.IN_HOUSE_ATELIER,
   storyVi:
-    'Nhà mốt đương đại tôn vinh tinh thần Quiet Luxury Việt Nam — kết hợp nghệ thuật cắt may chuẩn phom vóc dáng Việt cùng chất liệu lụa tơ tằm Bảo Lộc, linen hữu cơ Bỉ và kỹ thuật hoàn thiện thủ công.',
+    'Thương hiệu thời trang thiết yếu dành riêng cho nam giới Việt Nam — Bền, Mềm, Không lỗi mốt, hệ phom F1–F5 khoa học và bảo hành 365 ngày.',
   isActive: true,
   sortOrder: 1,
 } as const;
 
 export const DEFAULT_BRAND_PRODUCT_LINES_SEED = [
   {
-    id: DEFAULT_SILK_LINEN_LINE_ID,
+    id: DEFAULT_YAME_NON_BRANDED_LINE_ID,
     brandId: DEFAULT_ATELIER_BRAND_ID,
-    code: 'TVA-SILK-LINEN',
-    slug: DEFAULT_SILK_LINEN_LINE_SLUG,
-    nameVi: 'Dòng Lụa Tơ Tằm & Linen Hữu Cơ',
-    taglineVi: 'Nhẹ tựa sương mai · Thoáng mát chuẩn khí hậu Việt',
-    storyVi:
-      'Tuyển chọn sợi lụa tơ tằm Bảo Lộc 19 momme óng nhẹ và linen hữu cơ Bỉ thoáng khí, tôn vinh chuyển động mềm mại thanh thoát từ sáng công sở tới chiều dạo phố.',
-    signatureMaterial: '100% Lụa Tơ Tằm Bảo Lộc 19 Momme & Linen Hữu Cơ Bỉ',
-    lookbookMoodPreset: 'ATELIER_GOLD',
+    code: 'YAME-NON-BRANDED',
+    slug: DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+    nameVi: 'Non Branded · Thiết Yếu',
+    taglineVi: 'Mặc bền · Mặc mềm · Không lỗi mốt mỗi ngày',
+    storyVi: 'Dòng trang phục thiết yếu tối giản tập trung trọn vẹn vào Cotton Compact, Coolmax, sợi tre kháng khuẩn và độ bền đường may 365 ngày.',
+    signatureMaterial: 'Compact Cotton Coolmax & Sợi Tre Bamboo Kháng Khuẩn',
+    lookbookMoodPreset: 'MINIMAL_MONO',
     enable3dRack: true,
     status: BrandProductLineStatus.ACTIVE,
     sortOrder: 1,
-    heroProductSlug: 'ao-so-mi-lua-to-tam-tam-xuan',
+    heroProductSlug: 'ao-thun-nam-coolmax-co-tron',
   },
   {
-    id: DEFAULT_EVENING_SATIN_LINE_ID,
+    id: DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
     brandId: DEFAULT_ATELIER_BRAND_ID,
-    code: 'TVA-EVENING-SATIN',
-    slug: DEFAULT_EVENING_SATIN_LINE_SLUG,
-    nameVi: 'Dòng Dạ Tiệc Lụa Satin & Tweed Thủ Công',
-    taglineVi: 'Ánh satin cắt thiên & tweed dệt nổi ánh đồng',
-    storyVi:
-      'Những thiết kế dạ tiệc và sự kiện buổi tối được cắt thiên bias-cut tinh xảo trên nền lụa satin 22 momme kết hợp áo khoác tweed dệt nổi viền thủ công.',
-    signatureMaterial: 'Lụa Satin Tơ Tằm 22 Momme & Tweed Dệt Nổi Thủ Công',
-    lookbookMoodPreset: 'MIDNIGHT_VELVET',
+    code: 'YAME-SEVENTY-SEVEN',
+    slug: DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG,
+    nameVi: 'Seventy Seven · Năng Động',
+    taglineVi: 'Phom F1–F5 trẻ trung · Thoát ẩm nhanh · Co giãn linh hoạt',
+    storyVi: 'Dòng trang phục nam năng động kết hợp vải kỹ thuật AirDry, Tech-Flex 4 chiều và Denim S.Café cho nhịp sống đô thị.',
+    signatureMaterial: 'AirDry Tech-Flex 4-Way Stretch, Taslan UV50+ & Denim Co Giãn',
+    lookbookMoodPreset: 'URBAN_SLATE',
     enable3dRack: true,
     status: BrandProductLineStatus.ACTIVE,
     sortOrder: 2,
-    heroProductSlug: 'dam-du-tiec-lua-satin-co-do',
+    heroProductSlug: 'ao-khoac-gio-nam-truot-nuoc',
   },
   {
-    id: DEFAULT_TAILORED_OFFICE_LINE_ID,
+    id: DEFAULT_YAME_THE_CEO_LINE_ID,
     brandId: DEFAULT_ATELIER_BRAND_ID,
-    code: 'TVA-TAILORED-HERITAGE',
-    slug: DEFAULT_TAILORED_OFFICE_LINE_SLUG,
-    nameVi: 'Dòng Công Sở Di Sản Chuẩn Phom Việt',
-    taglineVi: 'Dựng phom sắc sảo · Bền bỉ qua nhiều mùa',
-    storyVi:
-      'Tủ đồ công sở di sản với quần tây xếp ly đôi, áo khoác trench gabardine và len merino-cashmere tối giản, giữ trọn sự chỉn chu và tự tại mỗi ngày.',
-    signatureMaterial: 'Wool Blend Mịn, Cotton Gabardine & Len Merino Cashmere',
-    lookbookMoodPreset: 'HERITAGE_STONE',
+    code: 'YAME-THE-CEO',
+    slug: DEFAULT_YAME_THE_CEO_LINE_SLUG,
+    nameVi: 'The CEO · Công Sở Nam',
+    taglineVi: 'Sơ mi chống nhăn sắc nét · Quần tây & Blazer đứng phom',
+    storyVi: 'Tủ đồ công sở nam chuẩn mực với sơ mi Oxford & Bamboo EasyCare, Polo dệt kim, Quần tây Smart-Fit cạp ẩn, Blazer và Giày da bò thật.',
+    signatureMaterial: 'Oxford & Bamboo EasyCare, Cotton Pique, Smart-Trouser & Da Bò Thật',
+    lookbookMoodPreset: 'EXECUTIVE_DARK',
     enable3dRack: true,
     status: BrandProductLineStatus.ACTIVE,
     sortOrder: 3,
-    heroProductSlug: 'ao-khoac-trench-gabardine-co-dien',
+    heroProductSlug: 'ao-so-mi-nam-oxford-tay-dai',
+  },
+  {
+    id: DEFAULT_YAME_THE_NO_STYLE_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'YAME-THE-NO-STYLE',
+    slug: DEFAULT_YAME_THE_NO_STYLE_LINE_SLUG,
+    nameVi: 'The No Style · Phóng Khoáng',
+    taglineVi: 'Phom F4 Loose & F5 Boxy/Baggy tự do không giới hạn',
+    storyVi: 'Dòng Streetwear phóng khoáng với phom rộng F4–F5, áo thun Boxy, Hoodie 360gsm, khoác Trucker Denim và quần Jeans Baggy ống rộng.',
+    signatureMaterial: 'Heavyweight French Terry 360gsm, CloudTouch Suede & Selvedge Denim',
+    lookbookMoodPreset: 'STREET_CONCRETE',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 4,
+    heroProductSlug: 'ao-khoac-hoodie-nam-french-terry',
+  },
+  {
+    id: DEFAULT_YAME_THE_WEEKEND_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'YAME-THE-WEEKEND',
+    slug: DEFAULT_YAME_THE_WEEKEND_LINE_SLUG,
+    nameVi: 'The Weekend · Thư Giãn',
+    taglineVi: 'Mềm nhẹ thoáng mát cho dạo phố, cà phê & du lịch cuối tuần',
+    storyVi: 'Thiết kế thư giãn cuối tuần từ vải Linen Pháp cổ Cuban, Waffle tổ ong, Cotton CloudTouch và quần short Chinos thoải mái.',
+    signatureMaterial: 'French Linen Blend, Waffle Knit & CloudTouch Cotton',
+    lookbookMoodPreset: 'MINIMAL_MONO',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 5,
+    heroProductSlug: 'ao-so-mi-nam-linen-co-cuban',
+  },
+  {
+    id: DEFAULT_YAME_THE_BEGINNER_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'YAME-THE-BEGINNER',
+    slug: DEFAULT_YAME_THE_BEGINNER_LINE_SLUG,
+    nameVi: 'The Beginner · Thể Thao',
+    taglineVi: 'Siêu nhẹ · Siêu co giãn · Khô nhanh cho chạy bộ & tập luyện',
+    storyVi: 'Dòng trang phục thể thao hiệu năng cao với Tank Top AirDry, Quần short 7-inch đai vắt khăn, Jogger FlexFit và Vớ công thái học.',
+    signatureMaterial: 'AirDry Mesh, FlexFit Ultra Stretch & Seamless Microfiber',
+    lookbookMoodPreset: 'URBAN_SLATE',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 6,
+    heroProductSlug: 'ao-tank-top-nam-the-thao-dry',
+  },
+  {
+    id: DEFAULT_YAME_Y2010_LINE_ID,
+    brandId: DEFAULT_ATELIER_BRAND_ID,
+    code: 'YAME-Y2010',
+    slug: DEFAULT_YAME_Y2010_LINE_SLUG,
+    nameVi: '#Y2010 · Phụ Kiện & Nước Hoa',
+    taglineVi: 'Giày dép 39–45 · Nước hoa EDP No.01–10 · Balo, Ví RFID & Phụ kiện',
+    storyVi: 'Hệ sinh thái phụ kiện nam đồng bộ của YaMe: Nước hoa EDP lưu hương 8–12h, Giày dép, Balo trượt nước, Ví chắn sóng RFID và Thắt lưng da bò.',
+    signatureMaterial: 'Eau De Parfum 18%, Cordura 600D, Da Bò Full-Grain & EVA Nguyên Khối',
+    lookbookMoodPreset: 'EXECUTIVE_DARK',
+    enable3dRack: true,
+    status: BrandProductLineStatus.ACTIVE,
+    sortOrder: 7,
+    heroProductSlug: 'nuoc-hoa-nam-edp-no01-woody-vetiver',
   },
 ] as const;
 
-const EVENING_SATIN_SLUGS = [
-  'dam-du-tiec-lua-satin-co-do',
-  'ao-khoac-tweed-det-thu-cong',
-  'chan-vay-lua-vat-cheo',
-  'ao-khoac-tweed-nut-dong',
-  'vi-cam-tay-clutch-champagne',
-];
-
-const SILK_LINEN_SLUGS = [
-  'ao-blazer-linen-dang-suong',
-  'ao-so-mi-lua-to-tam-tam-xuan',
-  'chan-vay-xep-ly-midi-cap-cao',
-  'ao-kieu-lua-organza-phoi-no',
-  'dam-midi-co-vuong-chiet-eo',
-  'quan-culottes-linen-huu-co',
-  'ao-so-mi-lua-to-tam-bao-loc',
-  'ao-dai-cach-tan-gam-lua',
-  'dam-midi-linen-phoi-dai',
-  'khan-lua-hoa-tiet-tam-xuan',
-];
-
-export async function ensureBrandsAndProductLinesSeeded(
+async function upsertBrandsAndProductLinesInternal(
   db: AtelierDbClient,
   options?: {
     heroBannersByLineId?: Record<string, string | null | undefined>;
     brandCoverUrl?: string | null;
   },
 ): Promise<BrandLinesSeedResult> {
-  assertTestOnlyCatalogSeed('ensureBrandsAndProductLinesSeeded');
-  // 1. Idempotently upsert default TryVibe Atelier brand
   await db.query(
     `INSERT INTO brands (
        id, slug, name, cover_image_url, origin_country, brand_type, story_vi, is_active, sort_order
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      ON CONFLICT (id) DO UPDATE SET
-       cover_image_url = COALESCE(brands.cover_image_url, EXCLUDED.cover_image_url),
-       story_vi = COALESCE(NULLIF(BTRIM(brands.story_vi), ''), EXCLUDED.story_vi),
+       slug = EXCLUDED.slug,
+       name = EXCLUDED.name,
+       cover_image_url = COALESCE(EXCLUDED.cover_image_url, brands.cover_image_url),
+       story_vi = EXCLUDED.story_vi,
        updated_at = NOW()`,
     [
       DEFAULT_ATELIER_BRAND_SEED.id,
@@ -1906,7 +3816,6 @@ export async function ensureBrandsAndProductLinesSeeded(
     ],
   );
 
-  // 2. Idempotently upsert 3 core TryVibe Atelier product lines
   for (const line of DEFAULT_BRAND_PRODUCT_LINES_SEED) {
     const heroBanner = options?.heroBannersByLineId?.[line.id] ?? null;
     await db.query(
@@ -1916,8 +3825,15 @@ export async function ensureBrandsAndProductLinesSeeded(
          status, sort_order
        ) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        ON CONFLICT (id) DO UPDATE SET
-         hero_banner_url = COALESCE(brand_product_lines.hero_banner_url, EXCLUDED.hero_banner_url),
-         signature_material = COALESCE(NULLIF(BTRIM(brand_product_lines.signature_material), ''), EXCLUDED.signature_material),
+         code = EXCLUDED.code,
+         slug = EXCLUDED.slug,
+         name_vi = EXCLUDED.name_vi,
+         tagline_vi = EXCLUDED.tagline_vi,
+         story_vi = EXCLUDED.story_vi,
+         signature_material = EXCLUDED.signature_material,
+         hero_banner_url = COALESCE(EXCLUDED.hero_banner_url, brand_product_lines.hero_banner_url),
+         status = 'ACTIVE',
+         sort_order = EXCLUDED.sort_order,
          updated_at = NOW()`,
       [
         line.id,
@@ -1937,137 +3853,170 @@ export async function ensureBrandsAndProductLinesSeeded(
     );
   }
 
-  // 3. Auto-link existing PUBLISHED products idempotently (never overwrites non-NULL manual assignments)
   const brandLinkedRes = await db.query<{ id: string }>(
     `UPDATE products
      SET brand_id = $1::uuid
-     WHERE brand_id IS NULL
-       AND status = 'PUBLISHED'
+     WHERE brand_id IS NULL AND status = 'PUBLISHED'
      RETURNING id`,
     [DEFAULT_ATELIER_BRAND_ID],
   );
 
-  // 3a. Evening Satin & Tweed line
-  const eveningLinkedRes = await db.query<{ id: string }>(
-    `UPDATE products
-     SET product_line_id = $1::uuid,
-         brand_id = COALESCE(brand_id, $2::uuid)
-     WHERE product_line_id IS NULL
-       AND status = 'PUBLISHED'
-       AND (
-         slug = ANY($3::text[])
-         OR LOWER(slug) LIKE '%satin%'
-         OR LOWER(slug) LIKE '%tweed%'
-         OR LOWER(slug) LIKE '%du-tiec%'
-         OR LOWER(fabric_composition) LIKE '%satin%'
-         OR LOWER(fabric_composition) LIKE '%tweed%'
-       )
-     RETURNING id`,
-    [DEFAULT_EVENING_SATIN_LINE_ID, DEFAULT_ATELIER_BRAND_ID, EVENING_SATIN_SLUGS],
-  );
+  let productsLinkedToLines = 0;
+  for (const prod of PRODUCTS_SEED) {
+    const r = await db.query<{ id: string }>(
+      `UPDATE products
+       SET product_line_id = $2::uuid, brand_id = $3::uuid
+       WHERE slug = $1
+       RETURNING id`,
+      [prod.slug, prod.lineId, DEFAULT_ATELIER_BRAND_ID],
+    );
+    productsLinkedToLines += r.rows.length;
+  }
 
-  // 3b. Silk & Organic Linen line (ensures >= 6-8 PUBLISHED VTON products)
-  const silkLinenLinkedRes = await db.query<{ id: string }>(
+  // Fallback for any custom PUBLISHED products without a line: assign based on category/slug
+  const fallbackRes = await db.query<{ id: string }>(
     `UPDATE products
-     SET product_line_id = $1::uuid,
-         brand_id = COALESCE(brand_id, $2::uuid)
-     WHERE product_line_id IS NULL
-       AND status = 'PUBLISHED'
-       AND (
-         slug = ANY($3::text[])
-         OR LOWER(slug) LIKE '%linen%'
-         OR LOWER(slug) LIKE '%lua%'
-         OR LOWER(slug) LIKE '%silk%'
-         OR LOWER(fabric_composition) LIKE '%linen%'
-         OR LOWER(fabric_composition) LIKE '%lụa%'
-         OR LOWER(fabric_composition) LIKE '%lua%'
-         OR LOWER(fabric_composition) LIKE '%tơ tằm%'
-       )
+     SET product_line_id = CASE
+           WHEN LOWER(slug) ~ '(oxford|blazer|quan-tay|loafer|vi-da|that-lung|no01)' THEN $1::uuid
+           WHEN LOWER(slug) ~ '(bomber|hoodie|baggy|cargo|crossbody)' THEN $2::uuid
+           WHEN LOWER(slug) ~ '(khoac-gio|jogger|jeans-nam-slim|tank-top|cuban|no07|balo)' THEN $3::uuid
+           ELSE $4::uuid
+         END,
+         brand_id = COALESCE(brand_id, $5::uuid)
+     WHERE product_line_id IS NULL AND status = 'PUBLISHED'
      RETURNING id`,
-    [DEFAULT_SILK_LINEN_LINE_ID, DEFAULT_ATELIER_BRAND_ID, SILK_LINEN_SLUGS],
+    [
+      DEFAULT_YAME_THE_CEO_LINE_ID,
+      DEFAULT_YAME_Y2010_LINE_ID,
+      DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+      DEFAULT_YAME_NON_BRANDED_LINE_ID,
+      DEFAULT_ATELIER_BRAND_ID,
+    ],
   );
-
-  // 3c. Tailored Heritage Office line for remaining PUBLISHED products
-  const officeLinkedRes = await db.query<{ id: string }>(
-    `UPDATE products
-     SET product_line_id = $1::uuid,
-         brand_id = COALESCE(brand_id, $2::uuid)
-     WHERE product_line_id IS NULL
-       AND status = 'PUBLISHED'
-     RETURNING id`,
-    [DEFAULT_TAILORED_OFFICE_LINE_ID, DEFAULT_ATELIER_BRAND_ID],
-  );
+  productsLinkedToLines += fallbackRes.rows.length;
 
   return {
     brandsSeeded: 1,
     linesSeeded: DEFAULT_BRAND_PRODUCT_LINES_SEED.length,
     productsLinkedToBrand: brandLinkedRes.rows.length,
-    productsLinkedToLines:
-      eveningLinkedRes.rows.length +
-      silkLinenLinkedRes.rows.length +
-      officeLinkedRes.rows.length,
+    productsLinkedToLines,
   };
 }
 
-export async function runCatalogSeed(
+export async function ensureBrandsAndProductLinesSeeded(
+  db: AtelierDbClient,
+  options?: {
+    heroBannersByLineId?: Record<string, string | null | undefined>;
+    brandCoverUrl?: string | null;
+  },
+): Promise<BrandLinesSeedResult> {
+  assertTestOnlyCatalogSeed('ensureBrandsAndProductLinesSeeded');
+  return upsertBrandsAndProductLinesInternal(db, options);
+}
+
+const LEGACY_WOMENS_SLUG_REGEX =
+  '(^dam-|-dam-|chan-vay|ao-dai|ao-kieu|organza|tweed|culottes|vi-cam-tay|clutch|khan-lua|ao-cardigan-len-merino|ao-so-mi-lua-to-tam|quan-tay-ong-suong-xep-ly-doi|quan-ong-suong-wool-blend|ao-blazer-nam-wool-tailored|ao-khoac-trench-gabardine-co-dien|ao-len-cashmere-co-lo|ao-so-mi-nam-poplin-co-dien|trench-coat-kaki-co-dien)';
+
+async function executeYaMeCatalogUpsert(
   db: AtelierDbClient,
   config: CatalogLookbookConfig,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; archiveLegacyWomen?: boolean; archiveNonSeed?: boolean } = {},
 ): Promise<SeedSummary> {
-  assertTestOnlyCatalogSeed('runCatalogSeed');
+  let archivedLegacyWomenProducts = 0;
+  if (options.archiveLegacyWomen) {
+    const archivedRes = await db.query<{ id: string }>(
+      `UPDATE products
+       SET status = 'ARCHIVED',
+           is_active = FALSE,
+           updated_at = NOW()
+       WHERE status <> 'ARCHIVED'
+         AND (
+           $3::boolean
+           OR UPPER(COALESCE(gender, '')) <> 'MEN'
+           OR UPPER(COALESCE(gender_affinity, '')) = 'FEMALE'
+           OR LOWER(slug) ~ $1
+         )
+         AND NOT (slug = ANY($2::text[]))
+       RETURNING id`,
+      [LEGACY_WOMENS_SLUG_REGEX, PRODUCTS_SEED.map((p) => p.slug), Boolean(options.archiveNonSeed)],
+    );
+    archivedLegacyWomenProducts = archivedRes.rows.length;
+
+    // Reassign any archived legacy rows off women's categories and remove legacy women's categories
+    const fallbackCatRow = await db.query<{ id: string }>(
+      `SELECT id FROM categories WHERE slug NOT IN ('ao-blazer', 'quan-chan-vay', 'dam-du-tiec') ORDER BY sort_order ASC LIMIT 1`,
+    );
+    if (fallbackCatRow.rows[0]?.id) {
+      await db.query(
+        `UPDATE products
+         SET category_id = $1::uuid
+         WHERE category_id IN (SELECT id FROM categories WHERE slug IN ('ao-blazer', 'quan-chan-vay', 'dam-du-tiec'))`,
+        [fallbackCatRow.rows[0].id],
+      );
+      await db.query(
+        `DELETE FROM categories WHERE slug IN ('ao-blazer', 'quan-chan-vay', 'dam-du-tiec')`,
+      );
+    }
+    if (options.archiveNonSeed) {
+      await db.query(
+        `UPDATE categories SET is_active = FALSE WHERE NOT (slug = ANY($1::text[]))`,
+        [CATEGORIES_SEED.map((c) => c.slug)],
+      );
+    }
+  }
+
   const existing = await db.query<{ count: string | number }>(
-    'SELECT COUNT(*)::int AS count FROM products',
+    `SELECT COUNT(*)::int AS count FROM products WHERE slug = ANY($1::text[]) AND status = 'PUBLISHED'`,
+    [PRODUCTS_SEED.map((p) => p.slug)],
   );
-  const existingCount = Number(existing.rows[0]?.count ?? 0);
+  const existingMensCount = Number(existing.rows[0]?.count ?? 0);
 
   const assetSpecs: GarmentAssetSpec[] = PRODUCTS_SEED.map((p) => ({
     slug: p.slug,
     title: p.name,
     kind: p.silhouette,
-    primaryHex: p.variants[0].colorHex,
-    accentHex: p.variants[0].accentHex,
-    shadeHex: p.variants[0].shadeHex,
+    primaryHex: p.variants[0]!.colorHex,
+    accentHex: p.variants[0]!.accentHex,
+    shadeHex: p.variants[0]!.shadeHex,
     variantCount: p.variants.length,
   }));
 
   const assetGenerator = new SeedAssetGenerator(config);
   const [assetUrlsBySlug, campaignEditorialUrls] = await Promise.all([
     assetGenerator.ensureProductAssets(assetSpecs, Boolean(options.force)),
-    ensureCampaignSeeded(db, config, Boolean(options.force)),
+    upsertCampaignInternal(db, config, Boolean(options.force)),
   ]);
-  const uploadedCount = Array.from(assetUrlsBySlug.values()).filter(
-    (u) => u.uploadedToMinio,
-  ).length;
+  const uploadedCount = Array.from(assetUrlsBySlug.values()).filter((u) => u.uploadedToMinio).length;
 
-  const lineHeroBanners: Record<string, string | null> = {};
-  for (const line of DEFAULT_BRAND_PRODUCT_LINES_SEED) {
-    lineHeroBanners[line.id] =
-      assetUrlsBySlug.get(line.heroProductSlug)?.lookbookMainUrl ?? null;
-  }
-  const brandCoverUrl =
-    assetUrlsBySlug.get('ao-so-mi-lua-to-tam-tam-xuan')?.lookbookMainUrl ?? null;
+  const campaignsBase = `${config.infra.minioPublicBaseUrl}/${config.infra.minioBucketPublic}/campaigns`;
+  const lineHeroBanners: Record<string, string | null> = {
+    [DEFAULT_YAME_NON_BRANDED_LINE_ID]: `${campaignsBase}/line-non-branded.webp`,
+    [DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID]: `${campaignsBase}/line-seventy-seven.webp`,
+    [DEFAULT_YAME_THE_CEO_LINE_ID]: `${campaignsBase}/line-the-ceo.webp`,
+    [DEFAULT_YAME_THE_NO_STYLE_LINE_ID]: `${campaignsBase}/split-tops.webp`,
+    [DEFAULT_YAME_THE_WEEKEND_LINE_ID]: `${campaignsBase}/season-gu-don-gian.webp`,
+    [DEFAULT_YAME_THE_BEGINNER_LINE_ID]: `${campaignsBase}/season-gu-the-thao.webp`,
+    [DEFAULT_YAME_Y2010_LINE_ID]: `${campaignsBase}/line-y2010.webp`,
+  };
+  const brandCoverUrl = `${campaignsBase}/brand-tryvibe-men-cover.webp`;
 
-  if (existingCount >= PRODUCTS_SEED.length && !options.force) {
-    await ensureVisualOverhaulCatalogSync(
-      db,
-      assetUrlsBySlug,
-      campaignEditorialUrls,
-    );
-    await ensureBrandsAndProductLinesSeeded(db, {
+  if (existingMensCount >= PRODUCTS_SEED.length && !options.force) {
+    await upsertBrandsAndProductLinesInternal(db, {
       heroBannersByLineId: lineHeroBanners,
       brandCoverUrl,
     });
-    const totalSeedVariants = PRODUCTS_SEED.reduce(
-      (sum, prod) => sum + prod.variants.length,
+    const totalSeedVariants = PRODUCTS_SEED.reduce((s, p) => s + p.variants.length, 0);
+    const totalSeedSkus = PRODUCTS_SEED.reduce(
+      (s, p) => s + p.variants.length * p.sizes.length,
       0,
     );
     return {
       skipped: true,
       categories: CATEGORIES_SEED.length,
       sizeCharts: SIZE_CHARTS_SEED.length,
-      products: existingCount,
+      products: existingMensCount,
       variants: totalSeedVariants,
-      skus: totalSeedVariants * SIZES_STANDARD.length,
+      skus: totalSeedSkus,
       tryonEnabledProducts: PRODUCTS_SEED.filter((p) => p.isTryonEnabled).length,
       occasions: OCCASIONS_SEED.length,
       seasons: SEASONS_SEED.length,
@@ -2075,35 +4024,43 @@ export async function runCatalogSeed(
       submissions: 2,
       assetsUploadedToMinio: uploadedCount,
       campaignAssetsUploaded: campaignEditorialUrls.uploadedCount,
+      archivedLegacyWomenProducts,
     };
   }
 
-  // 1. Categories
+  // 1. Categories (Parents first, then Child Sub-Categories linked via parent_id)
   const categoryIds = new Map<string, string>();
   for (const cat of CATEGORIES_SEED) {
     const id = deterministicUuid(`category:${cat.slug}`);
-    categoryIds.set(cat.slug, id);
+    const parentId = cat.parentSlug ? (categoryIds.get(cat.parentSlug) ?? null) : null;
     await db.query(
       `INSERT INTO categories (id, parent_id, slug, name, description, sort_order, is_active)
-       VALUES ($1, NULL, $2, $3, $4, $5, TRUE)
+       VALUES ($1, $2, $3, $4, $5, $6, TRUE)
        ON CONFLICT (slug) DO UPDATE SET
+         parent_id = EXCLUDED.parent_id,
          name = EXCLUDED.name,
          description = EXCLUDED.description,
-         sort_order = EXCLUDED.sort_order`,
-      [id, cat.slug, cat.name, cat.description, cat.sortOrder],
+         sort_order = EXCLUDED.sort_order,
+         is_active = TRUE`,
+      [id, parentId, cat.slug, cat.name, cat.description, cat.sortOrder],
     );
+    const row = await db.query<{ id: string }>('SELECT id FROM categories WHERE slug = $1 LIMIT 1', [
+      cat.slug,
+    ]);
+    categoryIds.set(cat.slug, row.rows[0]?.id ?? id);
   }
 
   // 2. Size charts
   const sizeChartIds = new Map<string, string>();
   for (const chart of SIZE_CHARTS_SEED) {
     const id = deterministicUuid(`size_chart:${chart.code}`);
-    sizeChartIds.set(chart.code, id);
     await db.query(
       `INSERT INTO size_charts (id, code, name, gender, garment_group, fit_note, measurements_jsonb)
        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
        ON CONFLICT (code) DO UPDATE SET
          name = EXCLUDED.name,
+         gender = EXCLUDED.gender,
+         garment_group = EXCLUDED.garment_group,
          fit_note = EXCLUDED.fit_note,
          measurements_jsonb = EXCLUDED.measurements_jsonb`,
       [
@@ -2116,60 +4073,116 @@ export async function runCatalogSeed(
         JSON.stringify(chart.rows),
       ],
     );
+    const row = await db.query<{ id: string }>('SELECT id FROM size_charts WHERE code = $1 LIMIT 1', [
+      chart.code,
+    ]);
+    sizeChartIds.set(chart.code, row.rows[0]?.id ?? id);
   }
 
-  // 3. Products + Variants + SKUs
+  // 3. Brand & lines first so FK references succeed cleanly
+  await upsertBrandsAndProductLinesInternal(db, {
+    heroBannersByLineId: lineHeroBanners,
+    brandCoverUrl,
+  });
+
+  // 4. Products + Variants + SKUs
   const productIds = new Map<string, string>();
   let totalVariants = 0;
   let totalSkus = 0;
+  const nowMs = Date.now();
 
   for (const prod of PRODUCTS_SEED) {
-    const productId = deterministicUuid(`product:${prod.slug}`);
-    productIds.set(prod.slug, productId);
+    const deterministicProdId = deterministicUuid(`product:${prod.slug}`);
     const categoryId = categoryIds.get(prod.categorySlug)!;
     const sizeChartId = sizeChartIds.get(prod.sizeChartCode)!;
     const urls = assetUrlsBySlug.get(prod.slug)!;
-    const minPrice = prod.salePriceVnd ?? prod.basePriceVnd;
+    const launchedAtIso = new Date(nowMs - prod.launchDaysAgo * 86_400_000).toISOString();
+
+    const skuPrices = prod.sizes.map((sz) => {
+      const ov = prod.skuPriceBySize?.[sz];
+      return ov ? (ov.salePriceVnd ?? ov.basePriceVnd) : (prod.salePriceVnd ?? prod.basePriceVnd);
+    });
+    const minPrice = Math.min(...skuPrices);
+    const discountPct =
+      prod.basePriceVnd > 0
+        ? Math.round(((prod.basePriceVnd - minPrice) / prod.basePriceVnd) * 100)
+        : 0;
+    const policy = resolveYaMeItemPolicy(
+      `${prod.categorySlug} ${prod.slug}`,
+      discountPct,
+    );
 
     await db.query(
       `INSERT INTO products (
-         id, category_id, slug, name, subtitle, brand_name, description,
-         fabric_composition, fit_type, stretch_level, fabric_weight, gender,
+         id, category_id, slug, name, subtitle, brand_name, brand_id, product_line_id,
+         description, fabric_composition, fabric_composition_vi, fit_type, fit_code,
+         stretch_level, fabric_weight, gender, gender_affinity, outfit_slot,
          is_tryon_enabled, tryon_garment_category, tryon_flat_asset_url,
-         fit_calibration_note, min_price_vnd, stock_status_summary, status,
-         size_chart_id, occasion_slugs, season_slugs
+         fit_calibration_note, min_price_vnd, stock_status_summary, status, is_active,
+         size_chart_id, occasion_slugs, season_slugs,
+         launched_at, pack_qty, volume_ml, physical_width_cm,
+         warranty_days, warranty_policy, exchange_policy
        ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7,
-         $8, $9, $10, $11, $12,
-         $13, $14, $15,
-         $16, $17, $18, $19,
-         $20, $21::jsonb, $22::jsonb
+         $1, $2, $3, $4, $5, 'TryVibe Fashion Store', $6, $7,
+         $8, $9::text, LEFT($9::text, 240), $10::text, $10::varchar,
+         $11, $12, $13, $14, $15,
+         $16, $17, $18,
+         $19, $20, $21, $22, TRUE,
+         $23, $24::jsonb, $25::jsonb,
+         $26::timestamptz, $27, $28, $29,
+         $30, $31, $32
        )
        ON CONFLICT (slug) DO UPDATE SET
+         category_id = EXCLUDED.category_id,
          name = EXCLUDED.name,
          subtitle = EXCLUDED.subtitle,
+         brand_name = EXCLUDED.brand_name,
+         brand_id = EXCLUDED.brand_id,
+         product_line_id = EXCLUDED.product_line_id,
          description = EXCLUDED.description,
          fabric_composition = EXCLUDED.fabric_composition,
+         fabric_composition_vi = EXCLUDED.fabric_composition_vi,
+         fit_type = EXCLUDED.fit_type,
+         fit_code = EXCLUDED.fit_code,
+         stretch_level = EXCLUDED.stretch_level,
+         fabric_weight = EXCLUDED.fabric_weight,
+         gender = EXCLUDED.gender,
+         gender_affinity = EXCLUDED.gender_affinity,
+         outfit_slot = EXCLUDED.outfit_slot,
          is_tryon_enabled = EXCLUDED.is_tryon_enabled,
+         tryon_garment_category = EXCLUDED.tryon_garment_category,
          tryon_flat_asset_url = EXCLUDED.tryon_flat_asset_url,
          fit_calibration_note = EXCLUDED.fit_calibration_note,
          min_price_vnd = EXCLUDED.min_price_vnd,
+         status = 'PUBLISHED',
+         is_active = TRUE,
+         size_chart_id = EXCLUDED.size_chart_id,
          occasion_slugs = EXCLUDED.occasion_slugs,
          season_slugs = EXCLUDED.season_slugs,
+         launched_at = EXCLUDED.launched_at,
+         pack_qty = EXCLUDED.pack_qty,
+         volume_ml = EXCLUDED.volume_ml,
+         physical_width_cm = EXCLUDED.physical_width_cm,
+         warranty_days = EXCLUDED.warranty_days,
+         warranty_policy = EXCLUDED.warranty_policy,
+         exchange_policy = EXCLUDED.exchange_policy,
          updated_at = NOW()`,
       [
-        productId,
+        deterministicProdId,
         categoryId,
         prod.slug,
         prod.name,
         prod.subtitle,
-        'TryVibe Atelier',
+        DEFAULT_ATELIER_BRAND_ID,
+        prod.lineId,
         prod.description,
         prod.fabricComposition,
         prod.fitType,
         prod.stretchLevel,
         prod.fabricWeight,
-        prod.gender,
+        Gender.MEN,
+        GenderAffinity.MALE,
+        prod.slotCategory as OutfitSlot,
         prod.isTryonEnabled,
         prod.tryonGarmentCategory,
         prod.isTryonEnabled ? urls.tryonFlatPreviewUrl : null,
@@ -2180,28 +4193,42 @@ export async function runCatalogSeed(
         sizeChartId,
         JSON.stringify(prod.occasionSlugs),
         JSON.stringify(prod.seasonSlugs),
+        launchedAtIso,
+        prod.packQty ?? 1,
+        prod.volumeMl ?? null,
+        prod.physicalWidthCm ?? null,
+        policy.warrantyDays,
+        policy.warrantyPolicy,
+        policy.exchangePolicy,
       ],
     );
 
+    const prodRow = await db.query<{ id: string }>(
+      'SELECT id FROM products WHERE slug = $1 LIMIT 1',
+      [prod.slug],
+    );
+    const productId = prodRow.rows[0]?.id ?? deterministicProdId;
+    productIds.set(prod.slug, productId);
+
+    const slugCode =
+      prod.skuPrefix ??
+      prod.slug
+        .split('-')
+        .slice(0, 3)
+        .map((seg) => seg.slice(0, 2).toUpperCase())
+        .join('');
+
+    const activeVariantIds: string[] = [];
     for (let vIdx = 0; vIdx < prod.variants.length; vIdx += 1) {
-      const variant = prod.variants[vIdx];
+      const variant = prod.variants[vIdx]!;
       const variantId = deterministicUuid(`variant:${prod.slug}:${vIdx}`);
+      activeVariantIds.push(variantId);
       const vUrls = urls.variants[vIdx] ?? urls;
       totalVariants += 1;
 
       const layerSpec = buildVariantLayerSpec(
         prod.slotCategory,
         vUrls.tryonFlat3x4GarmentKey,
-      );
-
-      const rackFrontAssetId = deterministicUuid(
-        `media-rack-front:${prod.slug}:${vIdx}`,
-      );
-      const rackBackAssetId = deterministicUuid(
-        `media-rack-back:${prod.slug}:${vIdx}`,
-      );
-      const studioLayerAssetId = deterministicUuid(
-        `media-studio:${prod.slug}:${vIdx}`,
       );
 
       await db.query(
@@ -2217,9 +4244,10 @@ export async function runCatalogSeed(
            $13::jsonb
          )
          ON CONFLICT (id) DO UPDATE SET
+           product_id = EXCLUDED.product_id,
+           color_name = EXCLUDED.color_name,
+           color_hex = EXCLUDED.color_hex,
            lookbook_main_url = EXCLUDED.lookbook_main_url,
-           rack_front_asset_id = EXCLUDED.rack_front_asset_id,
-           rack_back_asset_id = EXCLUDED.rack_back_asset_id,
            tryon_flat_preview_url = EXCLUDED.tryon_flat_preview_url,
            rack_front_url = EXCLUDED.rack_front_url,
            rack_back_url = EXCLUDED.rack_back_url,
@@ -2231,9 +4259,9 @@ export async function runCatalogSeed(
           variant.colorName,
           variant.colorHex,
           vUrls.lookbookMainUrl,
-          rackFrontAssetId,
-          rackBackAssetId,
-          studioLayerAssetId,
+          deterministicUuid(`media-rack-front:${prod.slug}:${vIdx}`),
+          deterministicUuid(`media-rack-back:${prod.slug}:${vIdx}`),
+          deterministicUuid(`media-studio:${prod.slug}:${vIdx}`),
           prod.isTryonEnabled ? vUrls.tryonFlatPreviewUrl : null,
           vUrls.rackCutout2x3Url,
           vUrls.rackBackCutout2x3Url,
@@ -2242,59 +4270,129 @@ export async function runCatalogSeed(
         ],
       );
 
-      const slugCode =
-        prod.skuPrefix ??
-        prod.slug
-          .split('-')
-          .slice(0, 3)
-          .map((seg) => seg.slice(0, 2).toUpperCase())
-          .join('');
+      // Upsert multi-angle product_media gallery rows (primary -lookbook.webp & distinct secondary -rack-back-2x3.webp)
+      const mediaEntries = [
+        {
+          id: deterministicUuid(`product-media:${prod.slug}:${vIdx}:1`),
+          url: vUrls.lookbookMainUrl,
+          sortOrder: vIdx * 10 + 1,
+        },
+        {
+          id: deterministicUuid(`product-media:${prod.slug}:${vIdx}:2`),
+          url: vUrls.rackBackCutout2x3Url,
+          sortOrder: vIdx * 10 + 2,
+        },
+      ];
+      for (const m of mediaEntries) {
+        await db.query(
+          `INSERT INTO product_media (id, product_id, variant_id, media_type, url, sort_order)
+           VALUES ($1, $2, $3, 'LOOKBOOK', $4, $5)
+           ON CONFLICT (id) DO UPDATE SET
+             product_id = EXCLUDED.product_id,
+             variant_id = EXCLUDED.variant_id,
+             url = EXCLUDED.url,
+             sort_order = EXCLUDED.sort_order`,
+          [m.id, productId, variantId, m.url, m.sortOrder],
+        );
+      }
 
-      for (const sizeCode of SIZES_STANDARD) {
+      const isReturnable = policy.exchangePolicy !== 'NON_EXCHANGEABLE_HYGIENE';
+      const activeSkuIds: string[] = [];
+      for (const sizeCode of prod.sizes) {
         const skuId = deterministicUuid(`sku:${prod.slug}:${vIdx}:${sizeCode}`);
         const skuCode = `AT-${slugCode}-C${vIdx + 1}-${sizeCode}`;
+        activeSkuIds.push(skuId);
+        const priceSpec = prod.skuPriceBySize?.[sizeCode] ?? {
+          basePriceVnd: prod.basePriceVnd,
+          salePriceVnd: prod.salePriceVnd,
+          costPriceVnd: prod.costPriceVnd,
+        };
         totalSkus += 1;
+
+        await db.query(
+          `DELETE FROM skus WHERE (id = $1 AND sku_code <> $2) OR (sku_code = $2 AND id <> $1)`,
+          [skuId, skuCode],
+        );
 
         await db.query(
           `INSERT INTO skus (
              id, variant_id, sku_code, size_code, base_price_vnd, sale_price_vnd,
-             cost_price_vnd, supplier_id, weight_grams, in_stock, is_returnable
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE)
-           ON CONFLICT (sku_code) DO NOTHING`,
+             cost_price_vnd, supplier_id, weight_grams, in_stock, is_active, is_returnable
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, TRUE, $10)
+           ON CONFLICT (sku_code) DO UPDATE SET
+             variant_id = EXCLUDED.variant_id,
+             size_code = EXCLUDED.size_code,
+             base_price_vnd = EXCLUDED.base_price_vnd,
+             sale_price_vnd = EXCLUDED.sale_price_vnd,
+             cost_price_vnd = EXCLUDED.cost_price_vnd,
+             supplier_id = EXCLUDED.supplier_id,
+             weight_grams = EXCLUDED.weight_grams,
+             is_active = TRUE,
+             is_returnable = EXCLUDED.is_returnable`,
           [
             skuId,
             variantId,
             skuCode,
             sizeCode,
-            prod.basePriceVnd,
-            prod.salePriceVnd,
-            prod.costPriceVnd,
+            priceSpec.basePriceVnd,
+            priceSpec.salePriceVnd,
+            priceSpec.costPriceVnd,
             prod.supplierId,
             prod.weightGrams,
-            true,
+            isReturnable,
           ],
         );
       }
+
+      // Prune obsolete SKUs on this variant (e.g. repurposed sizes or old collided SKU codes)
+      await db.query(
+        `DELETE FROM skus WHERE variant_id = $1 AND NOT (id = ANY($2::uuid[]))`,
+        [variantId, activeSkuIds],
+      );
     }
+
+    // Prune any leftover fallback variants/SKUs/media on this product (e.g. from pre-seed model-styling bootstrap)
+    await db.query(
+      `DELETE FROM product_media WHERE product_id = $1 AND variant_id IS NOT NULL AND NOT (variant_id = ANY($2::uuid[]))`,
+      [productId, activeVariantIds],
+    );
+    await db.query(
+      `DELETE FROM skus WHERE variant_id IN (SELECT id FROM product_variants WHERE product_id = $1 AND NOT (id = ANY($2::uuid[])))`,
+      [productId, activeVariantIds],
+    );
+    await db.query(
+      `DELETE FROM product_variants WHERE product_id = $1 AND NOT (id = ANY($2::uuid[]))`,
+      [productId, activeVariantIds],
+    );
   }
 
-  // 4. Occasion lookbooks + items (4 curated products per occasion)
+  // 5. Occasion lookbooks
+  if (options.archiveLegacyWomen) {
+    await db.query(
+      `UPDATE occasion_lookbooks SET is_active = FALSE WHERE NOT (slug = ANY($1::text[]))`,
+      [OCCASIONS_SEED.map((o) => o.slug)],
+    );
+  }
   for (const occ of OCCASIONS_SEED) {
     const occId = deterministicUuid(`occasion:${occ.slug}`);
     const matchingProducts = getCuratedOccasionProducts(occ.slug);
-    const heroSlug = matchingProducts[0]?.slug ?? PRODUCTS_SEED[0].slug;
+    const heroSlug = matchingProducts[0]?.slug ?? PRODUCTS_SEED[0]!.slug;
     const heroUrl = assetUrlsBySlug.get(heroSlug)?.lookbookMainUrl ?? null;
 
     await db.query(
       `INSERT INTO occasion_lookbooks (
          id, slug, title, subtitle, palette_bg, palette_ink, palette_accent,
-         is_dark, badge_tag, hero_image_url, sort_order
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         is_dark, badge_tag, hero_image_url, sort_order, is_active
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE)
        ON CONFLICT (slug) DO UPDATE SET
          title = EXCLUDED.title,
          subtitle = EXCLUDED.subtitle,
+         palette_bg = EXCLUDED.palette_bg,
+         palette_ink = EXCLUDED.palette_ink,
+         palette_accent = EXCLUDED.palette_accent,
          badge_tag = EXCLUDED.badge_tag,
-         hero_image_url = EXCLUDED.hero_image_url`,
+         hero_image_url = EXCLUDED.hero_image_url,
+         is_active = TRUE`,
       [
         occId,
         occ.slug,
@@ -2310,20 +4408,24 @@ export async function runCatalogSeed(
       ],
     );
 
+    const occRow = await db.query<{ id: string }>(
+      'SELECT id FROM occasion_lookbooks WHERE slug = $1 LIMIT 1',
+      [occ.slug],
+    );
+    const effectiveOccId = occRow.rows[0]?.id ?? occId;
     const matchedProductIds = matchingProducts
       .map((prod) => productIds.get(prod.slug))
       .filter((id): id is string => Boolean(id));
     if (matchedProductIds.length > 0) {
       await db.query(
         `DELETE FROM occasion_lookbook_items
-         WHERE occasion_id = $1
-           AND NOT (product_id = ANY($2::uuid[]))`,
-        [occId, matchedProductIds],
+         WHERE occasion_id = $1 AND NOT (product_id = ANY($2::uuid[]))`,
+        [effectiveOccId, matchedProductIds],
       );
     }
 
     for (let idx = 0; idx < matchingProducts.length; idx += 1) {
-      const prod = matchingProducts[idx];
+      const prod = matchingProducts[idx]!;
       const itemId = deterministicUuid(`occ-item:${occ.slug}:${prod.slug}`);
       await db.query(
         `INSERT INTO occasion_lookbook_items (id, occasion_id, product_id, slot_label, sort_order)
@@ -2331,12 +4433,18 @@ export async function runCatalogSeed(
          ON CONFLICT (occasion_id, product_id) DO UPDATE SET
            slot_label = EXCLUDED.slot_label,
            sort_order = EXCLUDED.sort_order`,
-        [itemId, occId, productIds.get(prod.slug)!, prod.slotCategory, idx + 1],
+        [itemId, effectiveOccId, productIds.get(prod.slug)!, prod.slotCategory, idx + 1],
       );
     }
   }
 
-  // 5. Seasonal collections
+  // 6. Seasonal collections
+  if (options.archiveLegacyWomen) {
+    await db.query(
+      `UPDATE seasonal_collections SET is_active = FALSE, is_current = FALSE WHERE NOT (slug = ANY($1::text[]))`,
+      [SEASONS_SEED.map((s) => s.slug)],
+    );
+  }
   for (const season of SEASONS_SEED) {
     const seasonId = deterministicUuid(`season:${season.slug}`);
     const matching = PRODUCTS_SEED.find((p) => p.seasonSlugs.includes(season.slug));
@@ -2347,8 +4455,8 @@ export async function runCatalogSeed(
 
     await db.query(
       `INSERT INTO seasonal_collections (
-         id, slug, months, title, season_tag, subtitle, palette_hex, hero_image_url, is_current, sort_order
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         id, slug, months, title, season_tag, subtitle, palette_hex, hero_image_url, is_current, sort_order, is_active
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE)
        ON CONFLICT (slug) DO UPDATE SET
          months = EXCLUDED.months,
          title = EXCLUDED.title,
@@ -2357,7 +4465,8 @@ export async function runCatalogSeed(
          palette_hex = EXCLUDED.palette_hex,
          hero_image_url = EXCLUDED.hero_image_url,
          is_current = EXCLUDED.is_current,
-         sort_order = EXCLUDED.sort_order`,
+         sort_order = EXCLUDED.sort_order,
+         is_active = TRUE`,
       [
         seasonId,
         season.slug,
@@ -2373,7 +4482,7 @@ export async function runCatalogSeed(
     );
   }
 
-  // 6. Packaging options
+  // 7. Packaging options
   for (const pkg of PACKAGING_SEED) {
     const pkgId = deterministicUuid(`packaging:${pkg.code}`);
     const pkgUrls = campaignEditorialUrls.packagingUrls[pkg.code];
@@ -2383,6 +4492,7 @@ export async function runCatalogSeed(
        ON CONFLICT (code) DO UPDATE SET
          name = EXCLUDED.name,
          description = EXCLUDED.description,
+         swatch_hex = EXCLUDED.swatch_hex,
          price_vnd = EXCLUDED.price_vnd,
          image_url = EXCLUDED.image_url,
          back_image_url = EXCLUDED.back_image_url`,
@@ -2401,17 +4511,9 @@ export async function runCatalogSeed(
     );
   }
 
-  // 7. Active homepage campaign already guaranteed by ensureCampaignSeeded above
-
-  // 8. Ensure default TryVibe Atelier brand, 3 core product lines, and idempotent product linkage
-  await ensureBrandsAndProductLinesSeeded(db, {
-    heroBannersByLineId: lineHeroBanners,
-    brandCoverUrl,
-  });
-
-  // 9. Pre-seed 2 Supplier Product Submissions (1 Supplier A, 1 Supplier B)
-  const subAUrl = assetUrlsBySlug.get('ao-so-mi-lua-to-tam-tam-xuan');
-  const subBUrl = assetUrlsBySlug.get('ao-khoac-trench-gabardine-co-dien');
+  // 8. Pre-seed 2 Men's Supplier Product Submissions
+  const subAUrl = assetUrlsBySlug.get('ao-so-mi-nam-oxford-tay-dai');
+  const subBUrl = assetUrlsBySlug.get('ao-khoac-gio-nam-truot-nuoc');
 
   await db.query(
     `INSERT INTO supplier_product_submissions (
@@ -2425,23 +4527,31 @@ export async function runCatalogSeed(
        $9, $10, $11::jsonb, $12::jsonb,
        $13, $14, $15, $16
      )
-     ON CONFLICT (id) DO NOTHING`,
+     ON CONFLICT (id) DO UPDATE SET
+       proposed_name = EXCLUDED.proposed_name,
+       category_slug = EXCLUDED.category_slug,
+       wholesale_price_vnd = EXCLUDED.wholesale_price_vnd,
+       suggested_retail_vnd = EXCLUDED.suggested_retail_vnd,
+       fabric_composition = EXCLUDED.fabric_composition,
+       available_sizes_jsonb = EXCLUDED.available_sizes_jsonb,
+       color_name = EXCLUDED.color_name,
+       color_hex = EXCLUDED.color_hex`,
     [
       SEED_SUBMISSION_A_ID,
       SUPPLIER_A_ID,
-      'Áo Lụa Cổ Thuyền Dệt Tơ Tằm Phiên Bản Giới Hạn',
-      'ao-so-mi',
-      710_000,
-      2_190_000,
-      '100% Lụa tơ tằm Bảo Lộc 22 momme',
-      JSON.stringify(['XS', 'S', 'M', 'L']),
-      'Trắng Sứ',
-      '#F4EFE6',
+      'Áo Polo Nam Sợi Cafe Khử Mùi Công Sở',
+      'ao-thun',
+      98_000,
+      277_000,
+      '60% S.Café Yarn · 35% Cotton · 5% Spandex',
+      JSON.stringify(['S', 'M', 'L', 'XL', 'XXL']),
+      'Đen Espresso',
+      '#1F1D1B',
       JSON.stringify(['seed-flat-supplier-a-01']),
-      JSON.stringify({ S: { bustCm: 84, waistCm: 66 }, M: { bustCm: 88, waistCm: 70 } }),
+      JSON.stringify({ M: { bustCm: 95, shoulderCm: 44.5 }, L: { bustCm: 100, shoulderCm: 46 } }),
       subAUrl?.tryonFlatPreviewUrl ?? null,
       subAUrl?.rackCutout2x3Url ?? null,
-      'Đề xuất lô đầu 60 sản phẩm, giao kho Hà Nội trong 7 ngày.',
+      'Đề xuất lô đầu 120 áo nam, giao kho Hà Nội trong 5 ngày.',
       SubmissionStatus.PENDING_REVIEW,
     ],
   );
@@ -2458,23 +4568,31 @@ export async function runCatalogSeed(
        $9, $10, $11::jsonb, $12::jsonb,
        $13, $14, $15, $16
      )
-     ON CONFLICT (id) DO NOTHING`,
+     ON CONFLICT (id) DO UPDATE SET
+       proposed_name = EXCLUDED.proposed_name,
+       category_slug = EXCLUDED.category_slug,
+       wholesale_price_vnd = EXCLUDED.wholesale_price_vnd,
+       suggested_retail_vnd = EXCLUDED.suggested_retail_vnd,
+       fabric_composition = EXCLUDED.fabric_composition,
+       available_sizes_jsonb = EXCLUDED.available_sizes_jsonb,
+       color_name = EXCLUDED.color_name,
+       color_hex = EXCLUDED.color_hex`,
     [
       SEED_SUBMISSION_B_ID,
       SUPPLIER_B_ID,
-      'Áo Khoác Wool Dáng Dài Hai Hàng Khuy',
+      'Áo Khoác Nam Softshell 3 Lớp Chống Gió Lạnh',
       'ao-khoac',
-      1_480_000,
-      4_350_000,
-      '80% Wool Úc · 20% Cashmere',
-      JSON.stringify(['S', 'M', 'L', 'XL']),
-      'Nâu Hạt Dẻ',
-      '#5C4332',
+      195_000,
+      547_000,
+      '92% Polyester Softshell · 8% Spandex Trượt Nước',
+      JSON.stringify(['M', 'L', 'XL', 'XXL']),
+      'Xám Titan',
+      '#475569',
       JSON.stringify(['seed-flat-supplier-b-02']),
-      JSON.stringify({ M: { bustCm: 92, shoulderCm: 40 }, L: { bustCm: 97, shoulderCm: 41.5 } }),
+      JSON.stringify({ L: { bustCm: 102, shoulderCm: 46.5 }, XL: { bustCm: 107, shoulderCm: 48 } }),
       subBUrl?.tryonFlatPreviewUrl ?? null,
       subBUrl?.rackCutout2x3Url ?? null,
-      'Đề xuất BST Đông Cashmere từ nhà cung cấp đối tác B.',
+      'Đề xuất dòng Gu Công Nghệ nam từ đối tác gia công B.',
       SubmissionStatus.PENDING_REVIEW,
     ],
   );
@@ -2493,5 +4611,33 @@ export async function runCatalogSeed(
     submissions: 2,
     assetsUploadedToMinio: uploadedCount,
     campaignAssetsUploaded: campaignEditorialUrls.uploadedCount,
+    archivedLegacyWomenProducts,
   };
+}
+
+export async function runCatalogSeed(
+  db: AtelierDbClient,
+  config: CatalogLookbookConfig,
+  options: { force?: boolean } = {},
+): Promise<SeedSummary> {
+  assertTestOnlyCatalogSeed('runCatalogSeed');
+  return executeYaMeCatalogUpsert(db, config, {
+    force: options.force,
+    archiveLegacyWomen: true,
+  });
+}
+
+/**
+ * Idempotent live `.local-pgdata` migration (Decision #2):
+ * Archives legacy women's SKUs without `--reset` and upserts the 100% YaMe Men's catalog.
+ */
+export async function migrateYaMeMensCatalogLive(
+  db: AtelierDbClient,
+  config: CatalogLookbookConfig,
+): Promise<SeedSummary> {
+  return executeYaMeCatalogUpsert(db, config, {
+    force: true,
+    archiveLegacyWomen: true,
+    archiveNonSeed: true,
+  });
 }

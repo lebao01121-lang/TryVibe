@@ -12,8 +12,13 @@ export function escapeXml(raw: string): string {
     .replace(/'/g, '&apos;');
 }
 
+const CSV_FORMULA_INJECTION_REGEX = /^(?:[\t\r]|[\s\t\r]*[=+\-@])/;
+
 export function escapeCsvField(raw: unknown): string {
-  const str = String(raw ?? '');
+  let str = String(raw ?? '');
+  if (CSV_FORMULA_INJECTION_REGEX.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -84,9 +89,9 @@ export function formatGoogleShoppingXml(
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">',
     '  <channel>',
-    '    <title>TryVibe Fashion Store — Google Shopping Feed</title>',
+    '    <title>YaMe.vn — Thời Trang Nam Thiết Yếu Google Shopping Feed</title>',
     `    <link>${escapeXml(baseUrl)}</link>`,
-    '    <description>Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ may sẵn cao cấp từ TryVibe Fashion Store.</description>',
+    '    <description>Thời trang nam thiết yếu YaMe.vn: Áo thun Coolmax, Sơ mi chống nhăn, Quần Jeans 29–36, Giày 39–45, Nước hoa EDP & Phụ kiện nam.</description>',
     ...(itemNodes ? [itemNodes] : []),
     '  </channel>',
     '</rss>',

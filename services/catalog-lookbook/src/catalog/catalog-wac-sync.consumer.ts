@@ -4,11 +4,14 @@ import {
   OnApplicationShutdown,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import {
+  asRecord,
   EVENT_NAMES,
   InventoryStockAvailabilityChangedPayloadSchema,
   InventoryWacUpdatedPayloadSchema,
+  isValidUuid,
   RABBITMQ_DLQ_QUEUES,
   RABBITMQ_EXCHANGES,
   StockStatusSummary,
@@ -18,6 +21,7 @@ import {
   consumeEventIdempotently,
   OutboxRelayRunner,
   type AmqpReceivedEvent,
+  type LocalHttpOutboxRelayOptions,
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import {
@@ -26,18 +30,17 @@ import {
   type CatalogLookbookConfig,
 } from '../config/env';
 import { CatalogDbService } from '../db/catalog-db.service';
+import { CatalogService } from './catalog.service';
 
 export const CATALOG_WAC_CONSUMER_GROUP = 'catalog-lookbook.wac-sync' as const;
 export const CATALOG_WAC_QUEUE_NAME = 'catalog-lookbook.wac.sync' as const;
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function unwrapPayload(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  const initial = asRecord(raw);
+  if (!initial) {
     return {};
   }
-  let current = raw as Record<string, unknown>;
+  let current = initial;
   for (let depth = 0; depth < 3; depth += 1) {
     const nested = current.payload;
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
@@ -78,40 +81,79 @@ export class CatalogWacSyncConsumer
     @Inject(CATALOG_CONFIG_TOKEN)
     private readonly config: CatalogLookbookConfig,
     private readonly dbService: CatalogDbService,
+    @Optional()
+    private readonly catalogService?: CatalogService,
   ) {}
+
+  /**
+   * Builds P0-02 Local HTTP Outbox Relay routes so `catalog.variants.created` (and
+   * `catalog.price.dropped`) are delivered cleanly in `LOCAL_DEV_HARNESS` when AMQP :5672 is offline.
+   */
+  public buildLocalHttpRelayOptions(): LocalHttpOutboxRelayOptions {
+    const inventoryUrl = (
+      this.config.infra.inventoryServiceUrl ||
+      process.env.INVENTORY_SERVICE_URL?.trim() ||
+      'http://127.0.0.1:4004'
+    ).replace(/\/+$/, '');
+    const notifyUrl = (
+      this.config.infra.notifyReviewServiceUrl ||
+      process.env.NOTIFY_REVIEW_SERVICE_URL?.trim() ||
+      'http://127.0.0.1:4008'
+    ).replace(/\/+$/, '');
+
+    const routes: Record<string, string> = {};
+    if (inventoryUrl) {
+      routes[EVENT_NAMES.CATALOG_VARIANTS_CREATED] = `${inventoryUrl}/internal/events/outbox`;
+    }
+    if (notifyUrl) {
+      routes[EVENT_NAMES.CATALOG_PRICE_DROPPED] = `${notifyUrl}/internal/events/outbox`;
+    }
+
+    return {
+      enabled: true,
+      routes,
+      internalServiceSecret: this.config.infra.internalServiceSecret,
+      timeoutMs: 5_000,
+    };
+  }
 
   async onModuleInit(): Promise<void> {
     if (this.config.nodeEnv === 'test') {
       return;
     }
 
+    const db = await this.dbService.getClient();
     const amqpUrl = this.config.infra.rabbitmqConfigured
       ? (process.env.RABBITMQ_URL?.trim() || '')
       : '';
-    if (!amqpUrl) {
-      return;
+
+    if (amqpUrl) {
+      this.amqpClient = new AmqpEventBusClient({
+        url: amqpUrl,
+        exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
+        onError: (err, context) => {
+          this.logger.warn({ err, context }, 'Catalog AMQP event bus warning');
+        },
+      });
     }
 
-    const db = await this.dbService.getClient();
-    this.amqpClient = new AmqpEventBusClient({
-      url: amqpUrl,
-      exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
-      onError: (err, context) => {
-        this.logger.warn({ err, context }, 'Catalog AMQP event bus warning');
-      },
-    });
-
+    const localHttpRelay = this.buildLocalHttpRelayOptions();
     this.relayRunner = new OutboxRelayRunner({
       db,
       amqpClient: this.amqpClient,
       exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
       pollIntervalMs: 2000,
       batchSize: 25,
+      localHttpRelay,
       onError: (err, context) => {
         this.logger.warn({ err, context }, 'Catalog OutboxRelayRunner warning');
       },
     });
     this.relayRunner.start();
+
+    if (!this.amqpClient) {
+      return;
+    }
 
     await this.amqpClient
       .subscribe({
@@ -192,7 +234,7 @@ export class CatalogWacSyncConsumer
       async (tx) => {
         let updatedCount = 0;
 
-        if (UUID_REGEX.test(parsed.skuId)) {
+        if (isValidUuid(parsed.skuId)) {
           const res = await tx.query<{ id: string }>(
             `UPDATE skus
              SET cost_price_vnd = $1
@@ -247,7 +289,7 @@ export class CatalogWacSyncConsumer
       async (tx) => {
         let updatedSkuRows: Array<{ id: string; variant_id: string }> = [];
 
-        if (UUID_REGEX.test(parsed.skuId)) {
+        if (isValidUuid(parsed.skuId)) {
           const res = await tx.query<{ id: string; variant_id: string }>(
             `UPDATE skus
              SET in_stock = $1
@@ -269,6 +311,7 @@ export class CatalogWacSyncConsumer
           updatedSkuRows = res.rows;
         }
 
+        let affectedProductId: string | null = null;
         if (updatedSkuRows.length > 0) {
           const variantId = updatedSkuRows[0].variant_id;
           const prodRes = await tx.query<{ product_id: string }>(
@@ -277,6 +320,7 @@ export class CatalogWacSyncConsumer
           );
           const productId = prodRes.rows[0]?.product_id;
           if (productId) {
+            affectedProductId = productId;
             const anyInStockRes = await tx.query<{ any_in_stock: boolean }>(
               `SELECT EXISTS(
                  SELECT 1
@@ -298,14 +342,31 @@ export class CatalogWacSyncConsumer
           }
         }
 
-        return updatedSkuRows.length;
+        return { updatedCount: updatedSkuRows.length, productId: affectedProductId };
       },
     );
+
+    if (
+      outcome.processed &&
+      outcome.result?.productId &&
+      this.catalogService
+    ) {
+      await this.catalogService
+        .handleInventoryChanged({
+          items: [{ productId: outcome.result.productId }],
+        })
+        .catch((err) => {
+          this.logger.warn(
+            { err, productId: outcome.result?.productId },
+            'Best-effort Meilisearch refresh after stock availability event failed',
+          );
+        });
+    }
 
     return {
       processed: outcome.processed,
       duplicate: outcome.duplicate,
-      updatedCount: outcome.result ?? 0,
+      updatedCount: outcome.result?.updatedCount ?? 0,
       skuId: parsed.skuId,
       inStock: parsed.inStock,
     };

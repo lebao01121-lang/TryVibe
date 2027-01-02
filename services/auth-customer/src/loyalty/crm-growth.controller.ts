@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Inject,
+  Optional,
   Param,
   Post,
   Query,
@@ -16,23 +17,29 @@ import { z } from 'zod';
 import {
   AddWishlistItemSchema,
   AdminAdjustLoyaltyPointsSchema,
+  AuditActorType,
   createApiResponse,
   ErrorCode,
   GrantKolVipPerkInputSchema,
+  isMfaRequiredForRoles,
   LoyaltyTxTypeSchema,
   Permission,
   Role,
   type ApiResponse,
   type GrantKolVipPerkResult,
+  type PosVipLookupResultDto,
 } from '@atelier/contracts';
 import {
   ApiDomainException,
+  assertAuthInternalSecret,
+  extractBearerToken,
   extractClientIp,
   getCorrelationIdFromRequest,
+  hasAuthInternalSecret,
   parseWithZod,
 } from '../common/api-exception';
 import { AUTH_CONFIG_TOKEN, SERVICE_NAME, type AuthCustomerConfig } from '../config/env';
-import { constantTimeEqualString } from '../crypto/jwks.service';
+import { AuditService } from '../services/audit.service';
 import { AuthService } from '../services/auth.service';
 import {
   LoyaltyService,
@@ -89,6 +96,7 @@ const RfmMetricItemSchema = z.object({
   userId: z.string().trim().min(1),
   orderCount: z.coerce.number().int().nonnegative(),
   totalSpendVnd: z.coerce.number().nonnegative(),
+  rolling12mSpendVnd: z.coerce.number().nonnegative().optional(),
   lastOrderAt: z.string().nullable().optional(),
   recencyDays: z.coerce.number().int().nonnegative().optional(),
 });
@@ -98,6 +106,8 @@ const RecomputeRfmBodySchema = z
     metrics: z.array(RfmMetricItemSchema).optional(),
     includeAllCustomers: z.boolean().optional(),
     nowIso: z.string().trim().optional(),
+    actorId: z.string().trim().nullable().optional(),
+    actorEmail: z.string().trim().nullable().optional(),
   })
   .optional();
 
@@ -127,30 +137,50 @@ export class CrmGrowthController {
     private readonly loyaltyService: LoyaltyService,
     private readonly rfmService: RfmSegmentationService,
     private readonly wishlistService: WishlistService,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
 
   private hasValidInternalSecret(req: Request): boolean {
-    const rawHeader = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
-    const expected = this.config.security.internalServiceSecret;
-    return Boolean(candidate && expected && constantTimeEqualString(candidate, expected));
+    return hasAuthInternalSecret(req, this.config.security.internalServiceSecret);
   }
 
   private assertInternalSecret(req: Request): void {
-    if (!this.hasValidInternalSecret(req)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
+    assertAuthInternalSecret(req, this.config.security.internalServiceSecret);
+  }
+
+  private assertInternalHeaderMfaIfRequired(req: Request): string[] {
+    const rolesRaw = [
+      req.headers['x-actor-roles'],
+      req.headers['x-user-role'],
+      req.headers['x-user-roles'],
+    ]
+      .flat()
+      .filter((v): v is string => typeof v === 'string')
+      .join(',');
+    const roles = rolesRaw
+      .split(',')
+      .map((r) => r.trim().toUpperCase())
+      .filter(Boolean);
+    if (roles.length > 0 && isMfaRequiredForRoles(roles as Role[])) {
+      const mfaRaw = req.headers['x-mfa-verified'];
+      const mfaVal = (Array.isArray(mfaRaw) ? mfaRaw[0] : mfaRaw)?.trim().toLowerCase();
+      if (mfaVal !== 'true') {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.MFA_REQUIRED,
+          'Thao tác bắt buộc phiên xác thực 2 lớp (2FA).',
+        );
+      }
     }
+    return roles;
   }
 
   private async assertCustomerSelfOrAdmin(req: Request, targetUserId: string): Promise<void> {
-    if (this.hasValidInternalSecret(req)) {
+    if (!extractBearerToken(req) && this.hasValidInternalSecret(req)) {
+      this.assertInternalHeaderMfaIfRequired(req);
       return;
     }
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const isSelf = authUser.sub === targetUserId;
     const isAdmin =
       authUser.roles.includes(Role.SUPER_ADMIN) ||
@@ -166,7 +196,8 @@ export class CrmGrowthController {
   }
 
   private async resolveMeUserId(req: Request): Promise<string> {
-    if (this.hasValidInternalSecret(req)) {
+    if (!extractBearerToken(req) && this.hasValidInternalSecret(req)) {
+      this.assertInternalHeaderMfaIfRequired(req);
       const rawHeader = req.headers['x-user-id'];
       const headerUserId = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
       if (headerUserId) {
@@ -178,10 +209,12 @@ export class CrmGrowthController {
   }
 
   private async assertCrmReadAccess(req: Request): Promise<void> {
-    if (this.hasValidInternalSecret(req)) {
+    if (!extractBearerToken(req) && this.hasValidInternalSecret(req)) {
+      this.assertInternalHeaderMfaIfRequired(req);
       return;
     }
     await this.authService.authenticateRequest(req, {
+      requireMfa: true,
       requiredPermissions: [
         Permission.MARKETING_CAMPAIGN_MANAGE,
         Permission.ORDER_READ,
@@ -192,9 +225,167 @@ export class CrmGrowthController {
     });
   }
 
-  // ============================================================================
-  // 1. Internal Loyalty & RFM Endpoints (x-internal-secret)
-  // ============================================================================
+  private async assertCrmWriteAccess(req: Request): Promise<{
+    actorId: string | null;
+    actorEmail: string | null;
+    roles: string[];
+  }> {
+    const requiredWritePerms: readonly Permission[] = [
+      Permission.MARKETING_CAMPAIGN_MANAGE,
+      Permission.ORDER_MANAGE,
+      Permission.ADMIN_RBAC_MANAGE,
+    ];
+
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (authHeader && typeof this.authService?.authenticateRequest === 'function') {
+      const actor = await this.authService.authenticateRequest(req, {
+        requireMfa: true,
+        requiredPermissions: requiredWritePerms,
+      });
+      return {
+        actorId: actor.sub,
+        actorEmail: actor.email,
+        roles: [...actor.roles],
+      };
+    }
+
+    if (this.hasValidInternalSecret(req)) {
+      const rolesRaw = [
+        req.headers['x-actor-roles'],
+        req.headers['x-user-role'],
+        req.headers['x-user-roles'],
+      ]
+        .flat()
+        .filter((v): v is string => typeof v === 'string')
+        .join(',');
+      const roles = rolesRaw
+        .split(',')
+        .map((r) => r.trim().toUpperCase())
+        .filter(Boolean);
+      const permsRaw = [
+        req.headers['x-actor-permissions'],
+        req.headers['x-user-permissions'],
+      ]
+        .flat()
+        .filter((v): v is string => typeof v === 'string')
+        .join(',');
+      const perms = permsRaw
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+
+      // V-03: Enforce dynamic permissions strictly (never fall back to static ROLE_PERMISSIONS).
+      const allowedByPerm =
+        roles.includes(Role.SUPER_ADMIN) ||
+        requiredWritePerms.some((perm) => perms.includes(perm));
+      if (!allowedByPerm) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.FORBIDDEN,
+          'Bạn không có quyền ghi/cập nhật phân khúc CRM RFM & hạng thành viên VIP.',
+        );
+      }
+
+      if (
+        roles.includes(Role.SUPER_ADMIN) ||
+        roles.includes(Role.WAREHOUSE_MANAGER)
+      ) {
+        const mfaRaw = req.headers['x-mfa-verified'];
+        const mfaVal = (Array.isArray(mfaRaw) ? mfaRaw[0] : mfaRaw)?.trim().toLowerCase();
+        if (mfaVal !== 'true') {
+          throw new ApiDomainException(
+            HttpStatus.FORBIDDEN,
+            ErrorCode.MFA_REQUIRED,
+            'Thao tác cập nhật phân khúc CRM RFM bắt buộc phiên xác thực 2 lớp (2FA).',
+          );
+        }
+      }
+
+      const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
+      const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
+      return {
+        actorId: (Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null,
+        actorEmail: (Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null,
+        roles,
+      };
+    }
+
+    const actor = await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      requiredPermissions: requiredWritePerms,
+    });
+    return {
+      actorId: actor.sub,
+      actorEmail: actor.email,
+      roles: [...actor.roles],
+    };
+  }
+
+  private assertInternalSuperAdminWithMfa(req: Request): {
+    actorId: string | null;
+    actorEmail: string | null;
+  } {
+    const rolesRaw = [req.headers['x-actor-roles'], req.headers['x-user-role'], req.headers['x-user-roles']]
+      .flat()
+      .filter((v): v is string => typeof v === 'string')
+      .join(',');
+    const roles = rolesRaw.split(',').map((r) => r.trim().toUpperCase()).filter(Boolean);
+    if (!roles.includes(Role.SUPER_ADMIN)) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Chỉ SUPER_ADMIN đã xác thực 2FA mới được phép thực hiện thao tác đặc quyền VIP/Loyalty.',
+      );
+    }
+    const mfaRaw = req.headers['x-mfa-verified'];
+    const mfaVal = (Array.isArray(mfaRaw) ? mfaRaw[0] : mfaRaw)?.trim().toLowerCase();
+    if (mfaVal !== 'true') {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Thao tác đặc quyền VIP/Loyalty bắt buộc phiên xác thực 2 lớp (2FA).',
+      );
+    }
+    const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
+    const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
+    return {
+      actorId: (Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null,
+      actorEmail: (Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null,
+    };
+  }
+
+  private async resolvePosLookupStaff(req: Request): Promise<{
+    staffId: string;
+    staffEmail: string | null;
+  }> {
+    if (!extractBearerToken(req) && this.hasValidInternalSecret(req)) {
+      const roles = this.assertInternalHeaderMfaIfRequired(req);
+      const allowed: readonly string[] = [
+        Role.SUPER_ADMIN,
+        Role.ORDER_STAFF,
+        Role.CATALOG_AI_OPERATOR,
+      ];
+      if (!roles.some((r) => allowed.includes(r))) {
+        throw new ApiDomainException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, 'Không đủ quyền tra cứu VIP tại POS.');
+      }
+      const rawId = req.headers['x-user-id'] ?? req.headers['x-actor-id'];
+      const rawEmail = req.headers['x-user-email'] ?? req.headers['x-actor-email'];
+      const staffId = (Array.isArray(rawId) ? rawId[0] : rawId)?.trim() || '';
+      if (!staffId) {
+        throw new ApiDomainException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, 'Thiếu định danh nhân viên POS (x-user-id).');
+      }
+      return {
+        staffId,
+        staffEmail: (Array.isArray(rawEmail) ? rawEmail[0] : rawEmail)?.trim() || null,
+      };
+    }
+    const actor = await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      requiredPermissions: [Permission.ORDER_MANAGE, Permission.ORDER_CREATE_POS],
+    });
+    return { staffId: actor.sub, staffEmail: actor.email };
+  }
 
   @Post('internal/loyalty/earn-or-burn')
   @HttpCode(HttpStatus.OK)
@@ -250,6 +441,7 @@ export class CrmGrowthController {
   ): Promise<ApiResponse<Awaited<ReturnType<RfmSegmentationService['recomputeRfmSegments']>>>> {
     this.assertInternalSecret(req);
     const input = parseWithZod(RecomputeRfmBodySchema, body ?? {});
+    const correlationId = getCorrelationIdFromRequest(req);
     const now =
       input?.nowIso && !Number.isNaN(Date.parse(input.nowIso)) ? new Date(input.nowIso) : undefined;
     const data = await this.rfmService.recomputeRfmSegments({
@@ -257,8 +449,23 @@ export class CrmGrowthController {
       includeAllCustomers: input?.includeAllCustomers,
       now,
     });
+    await this.auditService?.record({
+      actorId: input?.actorId ?? null,
+      actorEmail: input?.actorEmail ?? null,
+      actorType: input?.actorId || input?.actorEmail ? AuditActorType.USER : AuditActorType.SYSTEM,
+      action: 'INTERNAL_CRM_RFM_RECOMPUTED',
+      resourceType: 'customer_rfm_snapshot',
+      resourceId: 'batch',
+      afterJsonb: {
+        processedCount: data.processedCount,
+        computedAt: data.computedAt,
+        segmentCounts: data.segmentCounts,
+      },
+      correlationId,
+      ipAddress: extractClientIp(req),
+    });
     return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
+      correlationId,
       service: SERVICE_NAME,
     });
   }
@@ -271,16 +478,11 @@ export class CrmGrowthController {
     @Req() req: Request,
   ): Promise<ApiResponse<GrantKolVipPerkResult>> {
     this.assertInternalSecret(req);
+    const verifiedActor = this.assertInternalSuperAdminWithMfa(req);
     const input = parseWithZod(VersionedKolVipPerkBodySchema, body ?? {});
     const correlationId = getCorrelationIdFromRequest(req);
-    const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
-    const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
-    const actorId =
-      input.actorId ??
-      ((Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null);
-    const actorEmail =
-      input.actorEmail ??
-      ((Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null);
+    const actorId = verifiedActor.actorId ?? input.actorId ?? null;
+    const actorEmail = verifiedActor.actorEmail ?? input.actorEmail ?? null;
 
     const data = await this.loyaltyService.grantKolVipPerk({
       userId: id,
@@ -476,8 +678,9 @@ export class CrmGrowthController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<Awaited<ReturnType<RfmSegmentationService['recomputeRfmSegments']>>>> {
-    await this.assertCrmReadAccess(req);
+    const verifiedActor = await this.assertCrmWriteAccess(req);
     const input = parseWithZod(RecomputeRfmBodySchema, body ?? {});
+    const correlationId = getCorrelationIdFromRequest(req);
     const now =
       input?.nowIso && !Number.isNaN(Date.parse(input.nowIso)) ? new Date(input.nowIso) : undefined;
     const data = await this.rfmService.recomputeRfmSegments({
@@ -485,8 +688,27 @@ export class CrmGrowthController {
       includeAllCustomers: input?.includeAllCustomers,
       now,
     });
+    await this.auditService?.record({
+      actorId: verifiedActor.actorId ?? input?.actorId ?? null,
+      actorEmail: verifiedActor.actorEmail ?? input?.actorEmail ?? null,
+      actorType: AuditActorType.USER,
+      action: 'ADMIN_CRM_RFM_RECOMPUTED',
+      resourceType: 'customer_rfm_snapshot',
+      resourceId: 'batch',
+      afterJsonb: {
+        processedCount: data.processedCount,
+        computedAt: data.computedAt,
+        segmentCounts: data.segmentCounts,
+        metricsSuppliedCount: Array.isArray(input?.metrics) ? input.metrics.length : 0,
+      },
+      metadata: {
+        actorRoles: verifiedActor.roles,
+      },
+      correlationId,
+      ipAddress: extractClientIp(req),
+    });
     return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
+      correlationId,
       service: SERVICE_NAME,
     });
   }
@@ -508,6 +730,29 @@ export class CrmGrowthController {
     });
   }
 
+  @Get('admin/crm/vip-lookup')
+  async lookupPosVipCustomer(
+    @Query('phone') phone: string | undefined,
+    @Query('vipBarcode') vipBarcode: string | undefined,
+    @Query('barcode') barcodeAlias: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<PosVipLookupResultDto>> {
+    const staff = await this.resolvePosLookupStaff(req);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const data = await this.loyaltyService.lookupVipForPos({
+      phone: phone ?? null,
+      vipBarcode: vipBarcode ?? barcodeAlias ?? null,
+      staffId: staff.staffId,
+      staffEmail: staff.staffEmail,
+      correlationId,
+      ipAddress: extractClientIp(req),
+    });
+    return createApiResponse(data, {
+      correlationId,
+      service: SERVICE_NAME,
+    });
+  }
+
   @Post('admin/crm/customers/:userId/points-adjust')
   @HttpCode(HttpStatus.OK)
   async adminAdjustCustomerPoints(
@@ -519,10 +764,9 @@ export class CrmGrowthController {
     let actorEmail: string | null = null;
 
     if (this.hasValidInternalSecret(req)) {
-      const hdrActorId = req.headers['x-actor-id'] ?? req.headers['x-user-id'];
-      const hdrActorEmail = req.headers['x-actor-email'] ?? req.headers['x-user-email'];
-      actorId = (Array.isArray(hdrActorId) ? hdrActorId[0] : hdrActorId)?.trim() || null;
-      actorEmail = (Array.isArray(hdrActorEmail) ? hdrActorEmail[0] : hdrActorEmail)?.trim() || null;
+      const verified = this.assertInternalSuperAdminWithMfa(req);
+      actorId = verified.actorId;
+      actorEmail = verified.actorEmail;
     } else {
       const actor = await this.authService.authenticateRequest(req, {
         requireMfa: true,

@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import * as net from 'node:net';
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import {
@@ -26,9 +27,15 @@ import {
   extractCookieFromRequest,
   getCorrelationIdFromRequest,
   isHttpsRequest,
+  isTrustedProxyIp,
+  normalizeIpAddress,
   type AuthDomainErrorCode,
 } from '../common/api-exception';
-import { AUTH_CONFIG_TOKEN, type AuthCustomerConfig } from '../config/env';
+import {
+  AUTH_CONFIG_TOKEN,
+  isProductionRuntime,
+  type AuthCustomerConfig,
+} from '../config/env';
 import { constantTimeEqualString, sha256Hex } from '../crypto/jwks.service';
 import { deterministicReferralCode, getDailyTryOnLimitForTier } from '../db/auth-helpers';
 import { DatabaseService } from '../infra/database.service';
@@ -42,13 +49,69 @@ const OAUTH_STATE_TTL_SECONDS = 600;
 const OAUTH_TICKET_TTL_SECONDS = 120;
 const OAUTH_HTTP_TIMEOUT_MS = 12_000;
 
+export type OAuthRedirectErrorCode = AuthDomainErrorCode | 'OAUTH_RAW_IP_ORIGIN_UNSUPPORTED';
+
 interface StoredOAuthState {
   provider: OAuthProviderValue;
   portal: OAuthPortalValue;
   returnTo: string;
+  portalOrigin?: string;
+  callbackUrl?: string;
   codeVerifier: string;
   stateCookieHash: string;
   createdAt: string;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0'
+  );
+}
+
+function pointsToLocalhost(rawUrl: string): boolean {
+  try {
+    return isLoopbackHost(new URL(rawUrl).hostname);
+  } catch {
+    return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(
+      rawUrl.trim(),
+    );
+  }
+}
+
+function isRawNonLoopbackIpOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return Boolean(host && !isLoopbackHost(host) && net.isIP(host) !== 0);
+  } catch {
+    return false;
+  }
+}
+
+function parseStrictPortalOrigin(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\\') || /[\r\n\0]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (
+      parsed.username ||
+      parsed.password ||
+      (parsed.pathname !== '/' && parsed.pathname !== '') ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    const normalizedInput = trimmed.replace(/\/+$/, '');
+    return parsed.origin.toLowerCase() === normalizedInput.toLowerCase() ? parsed.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
@@ -83,11 +146,7 @@ export interface ResolveOAuthProfileInput {
 }
 
 export interface ResolveOAuthProfileResult {
-  outcome:
-    | 'ADMIN_EXCEPTION_LOGIN'
-    | 'PARTNER_EXCEPTION_LOGIN'
-    | 'OAUTH_LOGIN'
-    | 'OAUTH_REGISTER';
+  outcome: 'ADMIN_EXCEPTION_LOGIN' | 'OAUTH_LOGIN' | 'OAUTH_REGISTER';
   sessionId: string;
   refreshToken: string;
   csrfToken: string;
@@ -102,6 +161,38 @@ interface VerifiedOAuthProfile {
   avatarUrl: string | null;
 }
 
+export const MOBILE_OAUTH_CALLBACK_URI = 'tryvibe://auth/callback';
+
+/**
+ * Strict exact-match allowlist for native mobile OAuth2 callback deep link.
+ * Blocks all arbitrary custom schemes (`javascript:`, `data:`, etc.), external hosts,
+ * userinfo/port smuggling, and unexpected paths (anti-Open-Redirect).
+ */
+export function isAllowedMobileOAuthCallbackUri(raw: string | undefined): boolean {
+  if (!raw || typeof raw !== 'string') {
+    return false;
+  }
+  const trimmed = raw.trim();
+  if (trimmed !== MOBILE_OAUTH_CALLBACK_URI) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === 'tryvibe:' &&
+      parsed.hostname === 'auth' &&
+      parsed.pathname === '/callback' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.port === '' &&
+      parsed.search === '' &&
+      parsed.hash === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeOAuthReturnTo(
   raw: string | undefined,
   portal: OAuthPortalValue,
@@ -112,6 +203,9 @@ export function sanitizeOAuthReturnTo(
     return fallback;
   }
   const trimmed = raw.trim();
+  if (portal === OAuthPortal.STOREFRONT && isAllowedMobileOAuthCallbackUri(trimmed)) {
+    return MOBILE_OAUTH_CALLBACK_URI;
+  }
   if (
     !trimmed.startsWith('/') ||
     trimmed.startsWith('//') ||
@@ -150,6 +244,53 @@ export class OAuthService {
     };
   }
 
+  /**
+   * Hot-updates Google/GitHub OAuth2 credentials and Admin exception allowlist in memory (0ms restart).
+   */
+  applyRuntimeOAuthConfig(input: {
+    googleOAuthEnabled: boolean;
+    googleClientId: string;
+    googleClientSecret: string;
+    githubOAuthEnabled: boolean;
+    githubClientId: string;
+    githubClientSecret: string;
+    oauthAdminExceptionEmails: readonly string[];
+  }): void {
+    const googleId = input.googleClientId.trim();
+    const googleSecret = input.googleClientSecret.trim();
+    this.config.oauth.google.clientId = googleId;
+    this.config.oauth.google.clientSecret = googleSecret;
+    this.config.oauth.google.enabled = Boolean(
+      input.googleOAuthEnabled && googleId && googleSecret,
+    );
+
+    const githubId = input.githubClientId.trim();
+    const githubSecret = input.githubClientSecret.trim();
+    this.config.oauth.github.clientId = githubId;
+    this.config.oauth.github.clientSecret = githubSecret;
+    this.config.oauth.github.enabled = Boolean(
+      input.githubOAuthEnabled && githubId && githubSecret,
+    );
+
+    const uniqueAdminEmails = new Set<string>();
+    for (const rawEmail of input.oauthAdminExceptionEmails) {
+      const normalized = rawEmail.trim().toLowerCase();
+      if (normalized) {
+        uniqueAdminEmails.add(normalized);
+      }
+    }
+    this.config.oauth.adminExceptionEmails = [...uniqueAdminEmails];
+
+    this.logger.info(
+      {
+        googleEnabled: this.config.oauth.google.enabled,
+        githubEnabled: this.config.oauth.github.enabled,
+        adminExceptionCount: this.config.oauth.adminExceptionEmails.length,
+      },
+      'Hot-applied runtime OAuth2 configuration (0ms restart)',
+    );
+  }
+
   parseProvider(raw: string | undefined): OAuthProviderValue | null {
     const normalized = (raw ?? '').trim().toUpperCase();
     if (normalized === OAuthProvider.GOOGLE) {
@@ -172,17 +313,105 @@ export class OAuthService {
     return OAuthPortal.STOREFRONT;
   }
 
+  private resolveTrustedInitiatorPortalOrigin(
+    req?: Request,
+    portalOriginRaw?: string,
+  ): string | undefined {
+    const explicitOrigin = parseStrictPortalOrigin(portalOriginRaw);
+    if (explicitOrigin && this.authService.isOriginAllowed(explicitOrigin)) {
+      return explicitOrigin;
+    }
+    if (!req) return undefined;
+    const candidates: string[] = [];
+    const rawOrigin = req.headers.origin;
+    if (typeof rawOrigin === 'string' && rawOrigin.trim()) {
+      const parsedOrigin = parseStrictPortalOrigin(rawOrigin);
+      if (parsedOrigin) candidates.push(parsedOrigin);
+    }
+    const rawReferer = req.headers.referer;
+    if (typeof rawReferer === 'string' && rawReferer.trim()) {
+      try {
+        const refUrl = new URL(rawReferer.trim());
+        if (
+          (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') &&
+          !refUrl.username &&
+          !refUrl.password
+        ) {
+          candidates.push(refUrl.origin);
+        }
+      } catch {
+        // ignore malformed referer
+      }
+    }
+    const rawPeer = req.socket?.remoteAddress || req.ip || '';
+    const trustForwarded =
+      !rawPeer ||
+      isTrustedProxyIp(normalizeIpAddress(rawPeer), this.config.security.trustedProxyCidrs);
+    if (trustForwarded) {
+      const fwdHost = req.headers['x-forwarded-host'];
+      const hostVal = (Array.isArray(fwdHost) ? fwdHost[0] : fwdHost)?.split(',')[0]?.trim();
+      if (hostVal && !/[\s/@\\]/.test(hostVal)) {
+        const fwdProto = req.headers['x-forwarded-proto'];
+        const protoVal = (Array.isArray(fwdProto) ? fwdProto[0] : fwdProto)
+          ?.split(',')[0]
+          ?.trim()
+          .toLowerCase();
+        const proto = protoVal === 'https' ? 'https' : 'http';
+        const parsedFwd = parseStrictPortalOrigin(`${proto}://${hostVal}`);
+        if (parsedFwd) candidates.push(parsedFwd);
+      }
+    }
+    for (const candidate of candidates) {
+      if (this.authService.isOriginAllowed(candidate)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  resolveDynamicOAuthCallbackUrl(
+    provider: OAuthProviderValue,
+    providerCfg: { callbackUrl: string },
+    portalOrigin?: string,
+  ): string {
+    if (!portalOrigin) {
+      return providerCfg.callbackUrl;
+    }
+    const normalizedOrigin = portalOrigin.replace(/\/+$/, '');
+    if (provider === OAuthProvider.GOOGLE && isRawNonLoopbackIpOrigin(normalizedOrigin)) {
+      return providerCfg.callbackUrl;
+    }
+    const isExplicitDev =
+      this.config.nodeEnv.trim().toLowerCase() === 'development' &&
+      !this.isProductionEnv() &&
+      (this.config.appEnv ?? process.env.APP_ENV ?? '').trim().toLowerCase() !== 'staging';
+    if (isExplicitDev || pointsToLocalhost(providerCfg.callbackUrl)) {
+      return `${normalizedOrigin}/api/v1/auth/oauth/${provider.toLowerCase()}/callback`;
+    }
+    return providerCfg.callbackUrl;
+  }
+
   buildPortalErrorRedirectUrl(
     portal: OAuthPortalValue,
-    code: AuthDomainErrorCode,
+    code: OAuthRedirectErrorCode,
     message: string,
+    returnTo?: string,
+    portalOrigin?: string,
   ): string {
+    if (portal === OAuthPortal.STOREFRONT && isAllowedMobileOAuthCallbackUri(returnTo)) {
+      const mobileUrl = new URL(MOBILE_OAUTH_CALLBACK_URI);
+      mobileUrl.searchParams.set('oauthErrorCode', code);
+      mobileUrl.searchParams.set('oauthError', message);
+      return mobileUrl.toString();
+    }
+    const safeOrigin =
+      portalOrigin && this.authService.isOriginAllowed(portalOrigin)
+        ? portalOrigin.replace(/\/+$/, '')
+        : undefined;
     const base =
       portal === OAuthPortal.ADMIN
-        ? `${this.config.oauth.adminRedirectBase}/`
-        : portal === OAuthPortal.PARTNER
-          ? `${this.config.oauth.partnerRedirectBase}/`
-          : `${this.config.oauth.storefrontRedirectBase}/dang-nhap`;
+        ? `${safeOrigin ?? this.config.oauth.adminRedirectBase}/`
+        : `${safeOrigin ?? this.config.oauth.storefrontRedirectBase}/dang-nhap`;
     const url = new URL(base);
     url.searchParams.set('oauthErrorCode', code);
     url.searchParams.set('oauthError', message);
@@ -193,13 +422,21 @@ export class OAuthService {
     portal: OAuthPortalValue,
     ticket: string,
     returnTo?: string,
+    portalOrigin?: string,
   ): string {
+    if (portal === OAuthPortal.STOREFRONT && isAllowedMobileOAuthCallbackUri(returnTo)) {
+      const mobileUrl = new URL(MOBILE_OAUTH_CALLBACK_URI);
+      mobileUrl.searchParams.set('oauthTicket', ticket);
+      return mobileUrl.toString();
+    }
+    const safeOrigin =
+      portalOrigin && this.authService.isOriginAllowed(portalOrigin)
+        ? portalOrigin.replace(/\/+$/, '')
+        : undefined;
     const base =
       portal === OAuthPortal.ADMIN
-        ? `${this.config.oauth.adminRedirectBase}/`
-        : portal === OAuthPortal.PARTNER
-          ? `${this.config.oauth.partnerRedirectBase}/`
-          : `${this.config.oauth.storefrontRedirectBase}/dang-nhap`;
+        ? `${safeOrigin ?? this.config.oauth.adminRedirectBase}/`
+        : `${safeOrigin ?? this.config.oauth.storefrontRedirectBase}/dang-nhap`;
     const url = new URL(base);
     url.searchParams.set('oauthTicket', ticket);
     if (portal === OAuthPortal.STOREFRONT) {
@@ -213,16 +450,23 @@ export class OAuthService {
     providerRaw: string;
     portalRaw?: string;
     returnToRaw?: string;
+    portalOriginRaw?: string;
     req?: Request;
     res?: Response;
   }): Promise<{ redirectUrl: string; stateCookieToken?: string }> {
     const portal = this.parsePortal(params.portalRaw);
+    const portalOrigin = this.resolveTrustedInitiatorPortalOrigin(
+      params.req,
+      params.portalOriginRaw,
+    );
     if (portal === OAuthPortal.PARTNER) {
       return {
         redirectUrl: this.buildPortalErrorRedirectUrl(
           OAuthPortal.STOREFRONT,
           ErrorCode.PARTNER_OAUTH_FORBIDDEN,
           'Partner Portal (:3002) đã ngừng hoạt động theo Kiến trúc 2 Portals. Đăng nhập Đối tác không còn được hỗ trợ.',
+          undefined,
+          portalOrigin,
         ),
       };
     }
@@ -235,6 +479,8 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_PROVIDER_ERROR,
           'Nhà cung cấp đăng nhập nhanh không được hỗ trợ.',
+          returnTo,
+          portalOrigin,
         ),
       };
     }
@@ -244,19 +490,39 @@ export class OAuthService {
 
     if (!providerCfg.enabled) {
       const label = provider === OAuthProvider.GOOGLE ? 'Google' : 'GitHub';
-      const missingEnvHint =
-        provider === OAuthProvider.GOOGLE
-          ? 'GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET'
-          : 'GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET';
+      const friendlyMessage =
+        portal === OAuthPortal.ADMIN
+          ? `Đăng nhập nhanh ${label} chưa được bật. Chủ đại lý có thể bật trong mục Cài đặt & Kết nối Đại lý → Email & Đăng nhập nhanh.`
+          : `Đăng nhập nhanh bằng ${label} hiện chưa được bật trên cửa hàng. Vui lòng đăng nhập bằng Email & Mật khẩu.`;
       return {
         redirectUrl: this.buildPortalErrorRedirectUrl(
           portal,
           ErrorCode.OAUTH_NOT_CONFIGURED,
-          `Đăng nhập nhanh bằng ${label} chưa được cấu hình (vui lòng bổ sung ${missingEnvHint} trong tệp .env).`,
+          friendlyMessage,
+          returnTo,
+          portalOrigin,
         ),
       };
     }
 
+    if (
+      provider === OAuthProvider.GOOGLE &&
+      portalOrigin &&
+      isRawNonLoopbackIpOrigin(portalOrigin) &&
+      pointsToLocalhost(providerCfg.callbackUrl)
+    ) {
+      return {
+        redirectUrl: this.buildPortalErrorRedirectUrl(
+          portal,
+          'OAUTH_RAW_IP_ORIGIN_UNSUPPORTED',
+          'Google OAuth2 không cho phép đăng nhập trực tiếp trên IP nội bộ trần. Hãy mở qua localhost:3000/3001 (VS Code Port Forwarding), link HTTPS Dev Tunnel (*.devtunnels.ms), hoặc <ip>.nip.io.',
+          returnTo,
+          portalOrigin,
+        ),
+      };
+    }
+
+    const callbackUrl = this.resolveDynamicOAuthCallbackUrl(provider, providerCfg, portalOrigin);
     const state = crypto.randomBytes(24).toString('hex');
     const stateCookieToken = crypto.randomBytes(24).toString('hex');
     const { codeVerifier, codeChallenge } = generatePkcePair();
@@ -264,6 +530,8 @@ export class OAuthService {
       provider,
       portal,
       returnTo,
+      ...(portalOrigin ? { portalOrigin } : {}),
+      callbackUrl,
       codeVerifier,
       stateCookieHash: sha256Hex(stateCookieToken),
       createdAt: new Date().toISOString(),
@@ -275,7 +543,9 @@ export class OAuthService {
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
-        secure: this.isCookieSecure(params.req),
+        secure:
+          Boolean(portalOrigin?.toLowerCase().startsWith('https://')) ||
+          this.isCookieSecure(params.req),
         maxAge: OAUTH_STATE_TTL_SECONDS * 1000,
       });
     }
@@ -283,7 +553,7 @@ export class OAuthService {
     if (provider === OAuthProvider.GOOGLE) {
       const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
       authUrl.searchParams.set('client_id', providerCfg.clientId);
-      authUrl.searchParams.set('redirect_uri', providerCfg.callbackUrl);
+      authUrl.searchParams.set('redirect_uri', callbackUrl);
       authUrl.searchParams.set('response_type', 'code');
       authUrl.searchParams.set('scope', 'openid email profile');
       authUrl.searchParams.set('prompt', 'select_account');
@@ -295,7 +565,7 @@ export class OAuthService {
 
     const authUrl = new URL('https://github.com/login/oauth/authorize');
     authUrl.searchParams.set('client_id', providerCfg.clientId);
-    authUrl.searchParams.set('redirect_uri', providerCfg.callbackUrl);
+    authUrl.searchParams.set('redirect_uri', callbackUrl);
     authUrl.searchParams.set('scope', 'read:user user:email');
     authUrl.searchParams.set('state', state);
     authUrl.searchParams.set('code_challenge', codeChallenge);
@@ -320,15 +590,6 @@ export class OAuthService {
         ? params.req.headers['user-agent'].slice(0, 255)
         : null;
 
-    if (params.res) {
-      params.res.clearCookie(OAUTH_STATE_COOKIE_NAME, {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        secure: this.isCookieSecure(params.req),
-      });
-    }
-
     let storedState: StoredOAuthState | null = null;
     if (params.state && params.state.trim().length > 0) {
       const rawState = await this.redis.consumeOAuthState(params.state.trim());
@@ -342,9 +603,21 @@ export class OAuthService {
     }
 
     const portal = storedState?.portal ?? OAuthPortal.STOREFRONT;
+    const portalOrigin = storedState?.portalOrigin;
     const returnTo =
       storedState?.returnTo ??
       (portal === OAuthPortal.ADMIN || portal === OAuthPortal.PARTNER ? '/' : '/tai-khoan');
+
+    if (params.res) {
+      params.res.clearCookie(OAUTH_STATE_COOKIE_NAME, {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/',
+        secure:
+          Boolean(portalOrigin?.toLowerCase().startsWith('https://')) ||
+          this.isCookieSecure(params.req),
+      });
+    }
 
     if (params.error && params.error.trim().length > 0) {
       const normalizedErr = params.error.trim().toLowerCase();
@@ -354,6 +627,8 @@ export class OAuthService {
             portal,
             ErrorCode.OAUTH_CANCELLED,
             'Bạn đã hủy quá trình đăng nhập nhanh.',
+            returnTo,
+            portalOrigin,
           ),
         };
       }
@@ -362,6 +637,8 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_PROVIDER_ERROR,
           'Nhà cung cấp OAuth2 trả về lỗi xác thực. Vui lòng thử lại.',
+          returnTo,
+          portalOrigin,
         ),
       };
     }
@@ -372,6 +649,8 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_PROVIDER_ERROR,
           'Nhà cung cấp đăng nhập nhanh không hợp lệ.',
+          returnTo,
+          portalOrigin,
         ),
       };
     }
@@ -395,6 +674,8 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_STATE_INVALID,
           'Phiên xác thực OAuth2 không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.',
+          returnTo,
+          portalOrigin,
         ),
       };
     }
@@ -408,15 +689,27 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_NOT_CONFIGURED,
           `Đăng nhập nhanh bằng ${label} chưa được cấu hình.`,
+          returnTo,
+          portalOrigin,
         ),
       };
     }
 
+    const callbackUrl = storedState.callbackUrl ?? providerCfg.callbackUrl;
+
     try {
       const profile =
         provider === OAuthProvider.GOOGLE
-          ? await this.exchangeGoogleCodeForProfile(params.code.trim(), storedState.codeVerifier)
-          : await this.exchangeGitHubCodeForProfile(params.code.trim(), storedState.codeVerifier);
+          ? await this.exchangeGoogleCodeForProfile(
+              params.code.trim(),
+              storedState.codeVerifier,
+              callbackUrl,
+            )
+          : await this.exchangeGitHubCodeForProfile(
+              params.code.trim(),
+              storedState.codeVerifier,
+              callbackUrl,
+            );
 
       const resolved = await this.resolveOAuthProfileLogin({
         provider,
@@ -433,12 +726,18 @@ export class OAuthService {
 
       const ticket = await this.createOneTimeTicket(resolved);
       return {
-        redirectUrl: this.buildPortalTicketRedirectUrl(portal, ticket, returnTo),
+        redirectUrl: this.buildPortalTicketRedirectUrl(portal, ticket, returnTo, portalOrigin),
       };
     } catch (error) {
       if (error instanceof ApiDomainException) {
         return {
-          redirectUrl: this.buildPortalErrorRedirectUrl(portal, error.code, error.message),
+          redirectUrl: this.buildPortalErrorRedirectUrl(
+            portal,
+            error.code,
+            error.message,
+            returnTo,
+            portalOrigin,
+          ),
         };
       }
 
@@ -456,6 +755,8 @@ export class OAuthService {
           portal,
           ErrorCode.OAUTH_PROVIDER_ERROR,
           'Không thể xác thực với nhà cung cấp Google/GitHub lúc này. Vui lòng thử lại.',
+          returnTo,
+          portalOrigin,
         ),
       };
     }
@@ -514,6 +815,12 @@ export class OAuthService {
     }
 
     this.authService.applyOAuthCookies(req, res, payload.refreshToken, payload.csrfToken);
+    if (this.authService.isMobileClientRequest(req)) {
+      return {
+        ...payload.loginResponse,
+        refreshToken: payload.refreshToken,
+      };
+    }
     return payload.loginResponse;
   }
 
@@ -554,8 +861,6 @@ export class OAuthService {
       (provider === OAuthProvider.GOOGLE || provider === OAuthProvider.GITHUB) &&
       this.config.oauth.adminExceptionEmails.includes(email);
 
-    const isPartnerOAuthException = false;
-
     // Look up existing user by email first, or by linked (provider, provider_account_id)
     let userRow: UserDbRow | null = null;
     const byEmailRes = await this.db.query<UserDbRow>(
@@ -581,9 +886,9 @@ export class OAuthService {
     // -------------------------------------------------------------------------
     // POLICY A: Admin Exception (explicitly configured via OAUTH_ADMIN_EXCEPTION_EMAILS)
     // Preserves auth_provider='LOCAL' (password + 2FA still work) and ALL roles.
-    // SECURITY: In NODE_ENV === 'production', NEVER auto-mint mfaVerified=true
-    // solely from OAuth login for privileged roles (SUPER_ADMIN / WAREHOUSE_MANAGER)
-    // or MFA-enabled accounts — keep mfaRequired=true, mfaVerified=false.
+    // SECURITY: NEVER auto-mint mfaVerified=true from OAuth login in ANY environment;
+    // roles requiring 2FA (SUPER_ADMIN / WAREHOUSE_MANAGER) or MFA-enabled accounts
+    // MUST complete 2FA verification (mfaVerified=false, mfaRequired=true).
     // -------------------------------------------------------------------------
     if (isAdminOAuthException) {
       if (!userRow) {
@@ -595,9 +900,7 @@ export class OAuthService {
       }
       this.assertUserActiveForOAuth(userRow);
 
-      const isProduction = this.isProductionEnv();
-
-      const { adminUserSummary, grantMfaVerified, mfaRequired } = await this.db.transaction(
+      const { adminUserSummary, mfaRequired } = await this.db.transaction(
         async (tx) => {
           await this.upsertOAuthAccountLink(tx, {
             userId: userRow.id,
@@ -616,9 +919,18 @@ export class OAuthService {
             );
           }
 
-          const loaded = await this.authService.loadUserSummaryById(userRow.id, tx);
+          const loaded = await this.authService.loadUserSummaryById(userRow.id, tx, false);
           if (!loaded) {
             throw new Error('Failed to load admin exception user summary.');
+          }
+
+          if (!isLoginAllowedForRoles(loaded.roles)) {
+            throw new ApiDomainException(
+              HttpStatus.FORBIDDEN,
+              ErrorCode.FORBIDDEN,
+              'Tài khoản mang vai trò SUPPLIER không được phép đăng nhập theo Kiến trúc 2 Portals.',
+              { roles: loaded.roles },
+            );
           }
 
           if (portal === OAuthPortal.ADMIN && !canAccessPortal(loaded.roles, Portal.ADMIN_PORTAL)) {
@@ -630,12 +942,9 @@ export class OAuthService {
           }
 
           const requiresMfa = isMfaRequiredForRoles(loaded.roles) || Boolean(userRow.mfa_enabled);
-          const allowAutoMfaVerify = !isProduction;
-          const nextMfaRequired = !allowAutoMfaVerify && requiresMfa;
-
           const summary = {
             ...loaded,
-            mfaVerified: allowAutoMfaVerify,
+            mfaVerified: false,
           };
 
           await this.audit.record(
@@ -651,8 +960,8 @@ export class OAuthService {
                 portal,
                 roles: summary.roles,
                 authProviderPreserved: summary.authProvider ?? AuthProvider.LOCAL,
-                mfaVerified: allowAutoMfaVerify,
-                mfaRequired: nextMfaRequired,
+                mfaVerified: false,
+                mfaRequired: requiresMfa,
               },
               correlationId,
               ipAddress,
@@ -662,8 +971,7 @@ export class OAuthService {
 
           return {
             adminUserSummary: summary,
-            grantMfaVerified: allowAutoMfaVerify,
-            mfaRequired: nextMfaRequired,
+            mfaRequired: requiresMfa,
           };
         },
       );
@@ -676,7 +984,7 @@ export class OAuthService {
 
       const sessionPayload = await this.authService.createOAuthSessionPayload({
         user: adminUserSummary,
-        mfaVerified: grantMfaVerified,
+        mfaVerified: false,
         mfaRequired,
         ipAddress,
         userAgent,
@@ -689,128 +997,57 @@ export class OAuthService {
     }
 
     // -------------------------------------------------------------------------
-    // POLICY A2: Partner Exception (explicitly configured via OAUTH_PARTNER_EXCEPTION_EMAILS) on PARTNER Portal
-    // Strictly requires an existing ACTIVE `SUPPLIER` account bound to a real
-    // `supplier_id` (NEVER auto-creates rogue suppliers). Preserves LOCAL password
-    // + 2FA login while granting fast verified B2B Google/GitHub session.
-    // -------------------------------------------------------------------------
-    if (isPartnerOAuthException) {
-      if (!userRow) {
-        throw new ApiDomainException(
-          HttpStatus.FORBIDDEN,
-          ErrorCode.PARTNER_OAUTH_FORBIDDEN,
-          'Không tìm thấy tài khoản Đối tác Cung ứng hợp lệ trong hệ thống.',
-        );
-      }
-      this.assertUserActiveForOAuth(userRow);
-
-      const partnerUserSummary = await this.db.transaction(async (tx) => {
-        await this.upsertOAuthAccountLink(tx, {
-          userId: userRow.id,
-          provider,
-          providerAccountId,
-          email,
-          avatarUrl,
-        });
-
-        if (avatarUrl && !userRow.avatar_url) {
-          await tx.query(
-            `UPDATE users
-             SET avatar_url = $1, updated_at = NOW()
-             WHERE id = $2 AND (avatar_url IS NULL OR avatar_url = '')`,
-            [avatarUrl, userRow.id],
-          );
-        }
-
-        const summary = await this.authService.loadUserSummaryById(userRow.id, tx, true);
-        if (!summary) {
-          throw new Error('Failed to load partner exception user summary.');
-        }
-
-        if (!canAccessPortal(summary.roles, Portal.PARTNER_PORTAL) || !summary.supplierId) {
-          throw new ApiDomainException(
-            HttpStatus.FORBIDDEN,
-            ErrorCode.PARTNER_OAUTH_FORBIDDEN,
-            'Tài khoản này chưa được cấp quyền Đối tác Cung ứng hoặc chưa gắn mã nhà cung cấp.',
-          );
-        }
-
-        await this.audit.record(
-          {
-            actorId: summary.id,
-            actorEmail: summary.email,
-            actorType: AuditActorType.USER,
-            action: 'AUTH_OAUTH_PARTNER_EXCEPTION_LOGIN',
-            resourceType: 'auth_session',
-            resourceId: summary.id,
-            afterJsonb: {
-              provider,
-              portal,
-              roles: summary.roles,
-              supplierId: summary.supplierId,
-              authProviderPreserved: summary.authProvider ?? AuthProvider.LOCAL,
-              mfaVerified: true,
-            },
-            correlationId,
-            ipAddress,
-          },
-          tx,
-        );
-
-        return summary;
-      });
-
-      await this.redis.setUserPermissionVersion(
-        partnerUserSummary.id,
-        partnerUserSummary.permissionVersion,
-      );
-      await this.redis.setUserLocked(partnerUserSummary.id, false);
-
-      const sessionPayload = await this.authService.createOAuthSessionPayload({
-        user: partnerUserSummary,
-        mfaVerified: true,
-        mfaRequired: false,
-        ipAddress,
-        userAgent,
-      });
-
-      return {
-        outcome: 'PARTNER_EXCEPTION_LOGIN',
-        ...sessionPayload,
-      };
-    }
-
-    // -------------------------------------------------------------------------
-    // POLICY B: Existing User Found (NOT Admin Google Exception)
-    // Strict account separation: LOCAL accounts cannot use OAuth quick-login,
-    // and GOOGLE/GITHUB accounts cannot cross over to the other provider.
+    // POLICY B: Existing User Found
+    // - On Admin Portal (:3001) with Google OAuth: ACTIVE internal staff accounts
+    //   holding ADMIN_PORTAL_ROLES with a matching verified email may link Google
+    //   (preserving auth_provider='LOCAL' so password login keeps working) and
+    //   MUST complete 2FA whenever isMfaRequiredForRoles(roles) || mfa_enabled.
+    //   Non-admin accounts on :3001 are rejected with 403 ADMIN_OAUTH_FORBIDDEN.
+    // - On Storefront (:3000) & GitHub: strict LOCAL vs OAuth separation remains.
     // -------------------------------------------------------------------------
     if (userRow) {
       const existingAuthProvider = (userRow.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
+      const existingSummary = await this.authService.buildUserSummary(userRow);
+      const isMatchingEmail = userRow.email.trim().toLowerCase() === email;
+      const hasAdminPortalAccess = canAccessPortal(existingSummary.roles, Portal.ADMIN_PORTAL);
+      const isEligibleInternalAdminGoogleLogin =
+        portal === OAuthPortal.ADMIN &&
+        provider === OAuthProvider.GOOGLE &&
+        isMatchingEmail &&
+        hasAdminPortalAccess;
 
-      if (existingAuthProvider === AuthProvider.LOCAL) {
-        throw new ApiDomainException(
-          HttpStatus.CONFLICT,
-          ErrorCode.OAUTH_LOCAL_ACCOUNT_CONFLICT,
-          'Email này đã được đăng ký tài khoản trên website. Không thể đăng nhập nhanh bằng Google/GitHub — vui lòng đăng nhập bằng Email & Mật khẩu.',
-          { authProvider: AuthProvider.LOCAL, attemptedProvider: provider },
-        );
-      }
+      if (!isEligibleInternalAdminGoogleLogin) {
+        if (portal === OAuthPortal.ADMIN && !hasAdminPortalAccess && provider === OAuthProvider.GOOGLE) {
+          throw new ApiDomainException(
+            HttpStatus.FORBIDDEN,
+            ErrorCode.ADMIN_OAUTH_FORBIDDEN,
+            'Tài khoản này không có quyền quản trị trên TryVibe Admin Portal.',
+          );
+        }
 
-      if (existingAuthProvider !== provider) {
-        const boundLabel = existingAuthProvider === AuthProvider.GOOGLE ? 'Google' : 'GitHub';
-        const attemptedLabel = provider === OAuthProvider.GOOGLE ? 'Google' : 'GitHub';
-        throw new ApiDomainException(
-          HttpStatus.CONFLICT,
-          ErrorCode.OAUTH_PROVIDER_MISMATCH,
-          `Email này đã được tạo qua đăng nhập nhanh ${boundLabel} nên không thể đăng nhập bằng ${attemptedLabel}. Vui lòng tiếp tục đăng nhập bằng ${boundLabel}.`,
-          { authProvider: existingAuthProvider, attemptedProvider: provider },
-        );
+        if (existingAuthProvider === AuthProvider.LOCAL) {
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.OAUTH_LOCAL_ACCOUNT_CONFLICT,
+            'Email này đã được đăng ký tài khoản trên website. Không thể đăng nhập nhanh bằng Google/GitHub — vui lòng đăng nhập bằng Email & Mật khẩu.',
+            { authProvider: AuthProvider.LOCAL, attemptedProvider: provider },
+          );
+        }
+
+        if (existingAuthProvider !== provider) {
+          const boundLabel = existingAuthProvider === AuthProvider.GOOGLE ? 'Google' : 'GitHub';
+          const attemptedLabel = provider === OAuthProvider.GOOGLE ? 'Google' : 'GitHub';
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.OAUTH_PROVIDER_MISMATCH,
+            `Email này đã được tạo qua đăng nhập nhanh ${boundLabel} nên không thể đăng nhập bằng ${attemptedLabel}. Vui lòng tiếp tục đăng nhập bằng ${boundLabel}.`,
+            { authProvider: existingAuthProvider, attemptedProvider: provider },
+          );
+        }
       }
 
       this.assertUserActiveForOAuth(userRow);
 
-      const existingSummary = await this.authService.buildUserSummary(userRow);
       if (!isLoginAllowedForRoles(existingSummary.roles)) {
         throw new ApiDomainException(
           HttpStatus.FORBIDDEN,
@@ -819,10 +1056,7 @@ export class OAuthService {
           { roles: existingSummary.roles },
         );
       }
-      if (
-        portal === OAuthPortal.ADMIN &&
-        !canAccessPortal(existingSummary.roles, Portal.ADMIN_PORTAL)
-      ) {
+      if (portal === OAuthPortal.ADMIN && !hasAdminPortalAccess) {
         throw new ApiDomainException(
           HttpStatus.FORBIDDEN,
           ErrorCode.ADMIN_OAUTH_FORBIDDEN,
@@ -853,6 +1087,7 @@ export class OAuthService {
           throw new Error('Failed to reload OAuth user summary.');
         }
 
+        const requiresMfaInTx = isMfaRequiredForRoles(loaded.roles) || Boolean(userRow.mfa_enabled);
         await this.audit.record(
           {
             actorId: loaded.id,
@@ -865,6 +1100,9 @@ export class OAuthService {
               provider,
               portal,
               roles: loaded.roles,
+              authProviderPreserved: loaded.authProvider ?? existingAuthProvider,
+              mfaVerified: false,
+              mfaRequired: requiresMfaInTx,
             },
             correlationId,
             ipAddress,
@@ -872,7 +1110,10 @@ export class OAuthService {
           tx,
         );
 
-        return loaded;
+        return {
+          ...loaded,
+          mfaVerified: false,
+        };
       });
 
       await this.redis.setUserPermissionVersion(
@@ -1073,7 +1314,10 @@ export class OAuthService {
   }
 
   private isProductionEnv(): boolean {
-    return this.config.nodeEnv.trim().toLowerCase() === 'production';
+    return (
+      isProductionRuntime(this.config.nodeEnv, this.config.appEnv ?? '') ||
+      isProductionRuntime('', process.env.APP_ENV)
+    );
   }
 
   private isCookieSecure(req?: Request): boolean {
@@ -1089,13 +1333,14 @@ export class OAuthService {
   private async exchangeGoogleCodeForProfile(
     code: string,
     codeVerifier?: string,
+    callbackUrl?: string,
   ): Promise<VerifiedOAuthProfile> {
     const cfg = this.config.oauth.google;
     const tokenBody = new URLSearchParams({
       code,
       client_id: cfg.clientId,
       client_secret: cfg.clientSecret,
-      redirect_uri: cfg.callbackUrl,
+      redirect_uri: callbackUrl ?? cfg.callbackUrl,
       grant_type: 'authorization_code',
       ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
     });
@@ -1181,6 +1426,7 @@ export class OAuthService {
   private async exchangeGitHubCodeForProfile(
     code: string,
     codeVerifier?: string,
+    callbackUrl?: string,
   ): Promise<VerifiedOAuthProfile> {
     const cfg = this.config.oauth.github;
     const tokenRes = await this.fetchWithTimeout('https://github.com/login/oauth/access_token', {
@@ -1193,7 +1439,7 @@ export class OAuthService {
         client_id: cfg.clientId,
         client_secret: cfg.clientSecret,
         code,
-        redirect_uri: cfg.callbackUrl,
+        redirect_uri: callbackUrl ?? cfg.callbackUrl,
         ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
     });

@@ -9,33 +9,25 @@ import path from 'node:path';
 import { isTcpReachable } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import sharp from 'sharp';
-import {
-  OCCASION_CUTOUT_SLUGS,
-  type OccasionCutoutSlug,
-} from '../occasions/occasion-cutout';
-import {
-  OCCASION_MACRO_KEYS,
-  type OccasionMacroKey,
-} from '../occasions/occasion-macro';
 import { type CatalogLookbookConfig, SERVICE_NAME } from '../config/env';
 
 export type GarmentSilhouetteKind =
-  | 'blazer'
-  | 'shirt'
-  | 'gown'
-  | 'trousers'
-  | 'skirt'
-  | 'trench'
-  | 'blouse'
-  | 'dress'
-  | 'cardigan'
-  | 'sweater'
-  | 'culottes'
-  | 'tweed'
+  | 'tee'
   | 'polo'
-  | 'clutch'
-  | 'scarf'
-  | 'belt';
+  | 'shirt'
+  | 'jacket'
+  | 'blazer'
+  | 'trench'
+  | 'sweater'
+  | 'jeans'
+  | 'trousers'
+  | 'shorts'
+  | 'footwear'
+  | 'perfume'
+  | 'bag'
+  | 'wallet'
+  | 'belt'
+  | 'accessory';
 
 export interface GarmentAssetSpec {
   slug: string;
@@ -80,8 +72,6 @@ export interface CampaignEditorialAssetUrls {
   step4Url: string;
   seasonUrls: Record<string, string>;
   packagingUrls: Record<string, PackagingEditorialAssetUrls>;
-  occasionMacroUrls: Record<OccasionMacroKey, string>;
-  occasionCutoutUrls: Record<OccasionCutoutSlug, string>;
   uploadedCount: number;
 }
 
@@ -140,21 +130,34 @@ interface RealAssetsManifest {
 }
 
 const SEASON_SLUGS = [
-  'xuan-tam-xuan',
-  'ha-pho-co',
-  'thu-hoang-hon',
-  'dong-cashmere',
-  'resort-ban-mai',
-  'atelier-di-san',
+  'gu-don-gian',
+  'gu-cong-nghe',
+  'gu-the-thao',
+  'phu-kien-nuoc-hoa',
 ] as const;
 
 const PACKAGING_CODES = [
-  'tui-vai-linen-moc',
-  'hop-lua-co-dien',
-  'hop-qua-khac-ten-gold',
+  'tui-zip-yame-tieu-chuan',
+  'hop-qua-yame-minimal',
+  'hop-qua-vip-den-nham',
 ] as const;
 
 const logger = createLogger(`${SERVICE_NAME}:assets`);
+
+function resolveStorefrontPublicDir(): string | null {
+  const candidates = [
+    path.resolve(__dirname, '../../../../apps/storefront/public'),
+    path.resolve(__dirname, '../../../apps/storefront/public'),
+    path.resolve(process.cwd(), 'apps/storefront/public'),
+    path.resolve(process.cwd(), '../../apps/storefront/public'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'products'))) {
+      return dir;
+    }
+  }
+  return null;
+}
 
 function resolveRealAssetsProcessedDir(): string | null {
   const candidates: string[] = [];
@@ -356,14 +359,6 @@ export class SeedAssetGenerator {
     for (const code of PACKAGING_CODES) {
       packagingUrls[code] = this.getPackagingAssetUrls(code);
     }
-    const occasionMacroUrls = {} as Record<OccasionMacroKey, string>;
-    for (const macroKey of OCCASION_MACRO_KEYS) {
-      occasionMacroUrls[macroKey] = `${base}/${pub}/seed/occasion-macro-${macroKey}.webp`;
-    }
-    const occasionCutoutUrls = {} as Record<OccasionCutoutSlug, string>;
-    for (const cutoutSlug of OCCASION_CUTOUT_SLUGS) {
-      occasionCutoutUrls[cutoutSlug] = `${base}/${pub}/seed/occasion-cutout-${cutoutSlug}.webp`;
-    }
     return {
       heroPosterUrl: `${base}/${pub}/seed/atelier-hero-poster.webp`,
       step1Url: `${base}/${pub}/seed/atelier-step-1.webp`,
@@ -372,8 +367,6 @@ export class SeedAssetGenerator {
       step4Url: `${base}/${pub}/seed/atelier-step-4.webp`,
       seasonUrls,
       packagingUrls,
-      occasionMacroUrls,
-      occasionCutoutUrls,
       uploadedCount: 0,
     };
   }
@@ -404,6 +397,7 @@ export class SeedAssetGenerator {
     variantCount = 1,
   ): GeneratedProductAssetUrls {
     const processedDir = resolveRealAssetsProcessedDir();
+    const storefrontPublicDir = resolveStorefrontPublicDir();
     const manifest = loadManifest(processedDir);
     const prodEntry = pickManifestProduct(manifest, slug);
     const primary = this.getVariantAssetUrls(slug, 0, false);
@@ -415,6 +409,7 @@ export class SeedAssetGenerator {
         prodEntry,
         slug,
         vIdx,
+        storefrontPublicDir,
       );
       const distinct = Boolean(
         files.rackFront && files.lookbook && vIdx > 0 && files.isDistinctVariant,
@@ -477,13 +472,44 @@ export class SeedAssetGenerator {
     prodEntry: ManifestProductEntry | null,
     slug: string,
     variantIndex: number,
+    storefrontPublicDir: string | null = resolveStorefrontPublicDir(),
   ): {
     rackFront: string | null;
     rackBack: string | null;
     tryonFlat: string | null;
     lookbook: string | null;
     isDistinctVariant: boolean;
+    usesStorefrontStudioPhotos?: boolean;
   } {
+    if (!processedDir && storefrontPublicDir) {
+      const vSuffix = variantIndex > 0 ? `-v${variantIndex + 1}` : '';
+      const vPrimary = path.join(storefrontPublicDir, 'products', `${slug}${vSuffix}-1.webp`);
+      const vSecondary = path.join(storefrontPublicDir, 'products', `${slug}${vSuffix}-2.webp`);
+      if (fs.existsSync(vPrimary)) {
+        const backOrSecond = fs.existsSync(vSecondary) ? vSecondary : vPrimary;
+        return {
+          rackFront: vPrimary,
+          rackBack: backOrSecond,
+          tryonFlat: vPrimary,
+          lookbook: vPrimary,
+          isDistinctVariant: variantIndex > 0,
+          usesStorefrontStudioPhotos: true,
+        };
+      }
+      const basePrimary = path.join(storefrontPublicDir, 'products', `${slug}-1.webp`);
+      const baseSecondary = path.join(storefrontPublicDir, 'products', `${slug}-2.webp`);
+      if (fs.existsSync(basePrimary)) {
+        const backOrSecond = fs.existsSync(baseSecondary) ? baseSecondary : basePrimary;
+        return {
+          rackFront: basePrimary,
+          rackBack: backOrSecond,
+          tryonFlat: basePrimary,
+          lookbook: basePrimary,
+          isDistinctVariant: false,
+          usesStorefrontStudioPhotos: true,
+        };
+      }
+    }
     const variantEntry = pickManifestVariant(prodEntry, variantIndex);
     const vTag = `v${variantIndex}`;
     const vPrefix = variantIndex > 0 ? `${vTag}-` : '';
@@ -584,11 +610,12 @@ export class SeedAssetGenerator {
   ): Promise<CampaignEditorialAssetUrls> {
     const urls = this.getCampaignEditorialUrls();
     const processedDir = resolveRealAssetsProcessedDir();
+    const storefrontPublicDir = resolveStorefrontPublicDir();
     const manifest = loadManifest(processedDir);
 
-    if (!processedDir) {
+    if (!processedDir && !storefrontPublicDir) {
       logger.warn(
-        'infra/seeds/real-assets-cache/processed not found — run `node scripts/prepare-real-fashion-assets.mjs` before seeding MinIO',
+        'Neither infra/seeds/real-assets-cache/processed nor apps/storefront/public/campaigns found — skipping MinIO upload',
       );
       return urls;
     }
@@ -612,6 +639,50 @@ export class SeedAssetGenerator {
 
     const pubBucket = this.config.infra.minioBucketPublic;
     let uploadedCount = 0;
+
+    if (!processedDir && storefrontPublicDir) {
+      const campaignsDir = path.join(storefrontPublicDir, 'campaigns');
+      if (fs.existsSync(campaignsDir)) {
+        for (const entry of fs.readdirSync(campaignsDir)) {
+          if (!entry.endsWith('.webp')) continue;
+          const full = path.join(campaignsDir, entry);
+          const buf = await readValidatedRealWebp(full, {
+            requireAlpha: false,
+            label: `campaign:${entry}`,
+          });
+          await this.putWebp(pubBucket, `campaigns/${entry}`, buf);
+          uploadedCount += 1;
+        }
+        const heroLeft = path.join(campaignsDir, 'hero-left-mo-ban.webp');
+        if (fs.existsSync(heroLeft)) {
+          const heroBuf = fs.readFileSync(heroLeft);
+          await Promise.all([
+            this.putWebp(pubBucket, 'seed/atelier-hero-poster.webp', heroBuf),
+            this.putWebp(pubBucket, 'seed/hero-atelier-poster.webp', heroBuf),
+          ]);
+        }
+        const stepDonors = [
+          'tile-ao-thun-polo.webp',
+          'promo-mo-ban-20.webp',
+          'hero-right-phoi-do-vip.webp',
+          'tile-nuoc-hoa-giay-phu-kien.webp',
+        ];
+        for (let i = 0; i < stepDonors.length; i += 1) {
+          const stepSrc = path.join(campaignsDir, stepDonors[i]!);
+          if (fs.existsSync(stepSrc)) {
+            await this.putWebp(pubBucket, `seed/atelier-step-${i + 1}.webp`, fs.readFileSync(stepSrc));
+          }
+        }
+        for (const seasonSlug of SEASON_SLUGS) {
+          const sPath = path.join(campaignsDir, `season-${seasonSlug}.webp`);
+          if (fs.existsSync(sPath)) {
+            await this.putWebp(pubBucket, `seed/season-${seasonSlug}.webp`, fs.readFileSync(sPath));
+          }
+        }
+      }
+      urls.uploadedCount = uploadedCount;
+      return urls;
+    }
 
     // 1. Hero poster (always overwrite BOTH canonical atelier-hero-poster.webp and legacy alias hero-atelier-poster.webp)
     const heroFile = resolveCandidateFile(
@@ -751,8 +822,7 @@ export class SeedAssetGenerator {
           this.putWebp(pubBucket, `seed/packaging-${pkgCode}-front.webp`, frontBuf),
           this.putWebp(pubBucket, `seed/packaging-${pkgCode}-back.webp`, backBuf),
         ];
-        if (pkgCode === 'hop-lua-co-dien') {
-          // Backwards-compatible alias for already-seeded order_db shipments pointing to seed/pack-seed01.webp
+        if (pkgCode === 'hop-qua-yame-minimal') {
           packagingUploads.push(this.putWebp(pubBucket, 'seed/pack-seed01.webp', frontBuf));
         }
         await Promise.all(packagingUploads);
@@ -761,80 +831,6 @@ export class SeedAssetGenerator {
         logger.warn(
           { pkgCode, err: error instanceof Error ? error.message : String(error) },
           'Failed to upload real packaging WebP',
-        );
-      }
-    }
-
-    // 5. Seven Occasion macro fabric detail photographs (512x544 WebP)
-    for (const macroKey of OCCASION_MACRO_KEYS) {
-      const macroFile = resolveCandidateFile(
-        processedDir,
-        manifest?.occasionMacros?.[macroKey],
-        `occasion-macro/${macroKey}.webp`,
-      );
-      if (!macroFile) {
-        continue;
-      }
-      try {
-        const macroBuf = await readValidatedRealWebp(macroFile, {
-          requireAlpha: false,
-          label: `occasion-macro-${macroKey}`,
-        });
-        await this.putWebp(
-          pubBucket,
-          `seed/occasion-macro-${macroKey}.webp`,
-          macroBuf,
-        );
-        uploadedCount += 1;
-      } catch (error) {
-        logger.warn(
-          {
-            macroKey,
-            err: error instanceof Error ? error.message : String(error),
-          },
-          'Failed to upload real occasion macro fabric WebP',
-        );
-      }
-    }
-
-    // 6. Curated Occasion frameless alpha cutouts (1080x1440 WebP RGBA)
-    const cutoutDir = path.join(processedDir, 'occasion-cutouts');
-    const cutoutSlugsToUpload = new Set<string>(OCCASION_CUTOUT_SLUGS);
-    if (fs.existsSync(cutoutDir)) {
-      for (const entry of fs.readdirSync(cutoutDir)) {
-        const match = entry.match(/^(.+)-cutout-3x4\.webp$/i);
-        if (match?.[1]) {
-          cutoutSlugsToUpload.add(match[1]);
-        }
-      }
-    }
-    for (const cutoutSlug of cutoutSlugsToUpload) {
-      const cutoutFile = resolveCandidateFile(
-        processedDir,
-        manifest?.occasionCutouts?.[cutoutSlug],
-        `occasion-cutouts/${cutoutSlug}-cutout-3x4.webp`,
-      );
-      if (!cutoutFile) {
-        continue;
-      }
-      try {
-        const cutoutBuf = await readValidatedRealWebp(cutoutFile, {
-          requireAlpha: true,
-          label: `occasion-cutout-${cutoutSlug}`,
-        });
-        await this.putWebp(
-          pubBucket,
-          `seed/occasion-cutout-${cutoutSlug}.webp`,
-          cutoutBuf,
-        );
-        uploadedCount += 1;
-      } catch (error) {
-        logger.warn(
-          {
-            cutoutSlug,
-            err: error instanceof Error ? error.message : String(error),
-          },
-          'Failed to upload occasion frameless cutout WebP',
         );
       }
     }
@@ -848,6 +844,7 @@ export class SeedAssetGenerator {
     _forceRegenerate = true,
   ): Promise<Map<string, GeneratedProductAssetUrls>> {
     const processedDir = resolveRealAssetsProcessedDir();
+    const storefrontPublicDir = resolveStorefrontPublicDir();
     const manifest = loadManifest(processedDir);
     const map = new Map<string, GeneratedProductAssetUrls>();
 
@@ -855,9 +852,9 @@ export class SeedAssetGenerator {
       map.set(spec.slug, this.getPublicAssetUrls(spec.slug, spec.variantCount ?? 1));
     }
 
-    if (!processedDir) {
+    if (!processedDir && !storefrontPublicDir) {
       logger.warn(
-        'infra/seeds/real-assets-cache/processed not found — skipping MinIO upload (deterministic real-asset URLs preserved)',
+        'Neither infra/seeds/real-assets-cache/processed nor apps/storefront/public/products found — skipping MinIO upload',
       );
       return map;
     }
@@ -895,6 +892,7 @@ export class SeedAssetGenerator {
           prodEntry,
           spec.slug,
           vIdx,
+          storefrontPublicDir,
         );
 
         // Skip uploading duplicate keys for secondary variants that reuse primary URLs
@@ -924,18 +922,18 @@ export class SeedAssetGenerator {
         const lookbookKey = `seed/${spec.slug}${suffix}-lookbook.webp`;
 
         try {
-          // Verify sharp hasAlpha === true on EVERY 2:3 cutout and 3:4 try-on cutout before overwriting MinIO
+          const requireCutoutAlpha = !files.usesStorefrontStudioPhotos;
           const [rackBuf, rackBackBuf, flatBuf, lookbookBuf] = await Promise.all([
             readValidatedRealWebp(files.rackFront, {
-              requireAlpha: true,
+              requireAlpha: requireCutoutAlpha,
               label: `${spec.slug}:v${vIdx}:rack-2x3`,
             }),
             readValidatedRealWebp(files.rackBack ?? files.rackFront, {
-              requireAlpha: true,
+              requireAlpha: requireCutoutAlpha,
               label: `${spec.slug}:v${vIdx}:rack-back-2x3`,
             }),
             readValidatedRealWebp(files.tryonFlat ?? files.rackFront, {
-              requireAlpha: true,
+              requireAlpha: requireCutoutAlpha,
               label: `${spec.slug}:v${vIdx}:flat-3x4`,
             }),
             readValidatedRealWebp(files.lookbook, {

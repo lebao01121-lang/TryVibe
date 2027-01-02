@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
   Post,
   Query,
   Req,
@@ -15,14 +16,22 @@ import { z } from 'zod';
 import {
   createApiResponse,
   EmailOtpSendRequestSchema,
+  EmergencyRecoveryResetPasswordRequestSchema,
+  FirstRunClaimOwnerRequestSchema,
   LoginRequestSchema,
   OAuthExchangeRequestSchema,
+  RegenerateRecoveryCodesRequestSchema,
   RegisterRequestSchema,
   TwoFactorMethodSchema,
+  UpdateMyAccountProfileRequestSchema,
   type ApiResponse,
+  type EmergencyRecoveryResetPasswordResponse,
+  type FirstRunClaimOwnerResponse,
+  type FirstRunStatusResponse,
   type LoginResponse,
   type OAuthProvidersStatusResponse,
   type RefreshResponse,
+  type RegenerateRecoveryCodesResponse,
   type TotpSetupResponse,
   type UserSummaryDto,
 } from '@atelier/contracts';
@@ -41,6 +50,7 @@ import { OAuthService } from '../services/oauth.service';
 const FlexibleTwoFactorVerifySchema = z.object({
   method: TwoFactorMethodSchema.optional(),
   code: z.string().trim().min(1).max(32),
+  refreshToken: z.string().trim().min(16).max(512).optional(),
 });
 
 const ForgotPasswordRequestSchema = z.object({
@@ -90,11 +100,89 @@ export class AuthController {
     });
   }
 
+  @Get('first-run-status')
+  async getFirstRunStatus(@Req() req: Request): Promise<ApiResponse<FirstRunStatusResponse>> {
+    const data = await this.authService.getFirstRunStatus();
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('first-run-claim')
+  @HttpCode(HttpStatus.CREATED)
+  async claimFirstRunOwner(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<ApiResponse<FirstRunClaimOwnerResponse>> {
+    const input = parseWithZod(FirstRunClaimOwnerRequestSchema, body);
+    const data = await this.authService.claimFirstRunOwner(input, req, res);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('recovery-reset-password')
+  @HttpCode(HttpStatus.OK)
+  async resetPasswordWithRecoveryCode(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<ApiResponse<EmergencyRecoveryResetPasswordResponse>> {
+    const input = parseWithZod(EmergencyRecoveryResetPasswordRequestSchema, body);
+    const data = await this.authService.resetPasswordWithRecoveryCode(input, req, res);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('me/recovery-codes/regenerate')
+  @HttpCode(HttpStatus.OK)
+  async regenerateMyRecoveryCodes(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<RegenerateRecoveryCodesResponse>> {
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
+    const input = parseWithZod(RegenerateRecoveryCodesRequestSchema, body);
+    const data = await this.authService.regenerateMyRecoveryCodes(
+      authUser.sub,
+      input.currentPassword,
+      req,
+    );
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Patch('me/profile')
+  async updateMyProfile(
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<UserSummaryDto>> {
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
+    const input = parseWithZod(UpdateMyAccountProfileRequestSchema, body);
+    const data = await this.authService.updateMyProfile(
+      authUser.sub,
+      input,
+      req,
+      authUser.mfaVerified,
+    );
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
   @Get('oauth/:provider/start')
   async startOAuth(
     @Param('provider') provider: string,
     @Query('portal') portal: string | undefined,
     @Query('returnTo') returnTo: string | undefined,
+    @Query('portalOrigin') portalOrigin: string | undefined,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
@@ -102,6 +190,7 @@ export class AuthController {
       providerRaw: provider,
       portalRaw: portal,
       returnToRaw: returnTo,
+      portalOriginRaw: portalOrigin,
       req,
       res,
     });
@@ -239,7 +328,10 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<ApiResponse<ChangePasswordResponse>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      allowPreMfaWhenMustChangePassword: true,
+    });
     const input = parseWithZod(ChangePasswordRequestSchema, body);
     const data = await this.authService.changePassword(authUser, input, req, res);
     return createApiResponse(data, {
@@ -279,7 +371,9 @@ export class AuthController {
   @Post('2fa/totp/setup')
   @HttpCode(HttpStatus.OK)
   async setupTotp(@Req() req: Request): Promise<ApiResponse<TotpSetupResponse>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, {
+      allowPendingMfa: true,
+    });
     const data = await this.authService.setupTotp(authUser, {
       mfaVerified: authUser.mfaVerified === true,
     });
@@ -296,9 +390,17 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<ApiResponse<TwoFactorVerifyResponse>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, {
+      allowPendingMfa: true,
+    });
     const input = parseWithZod(FlexibleTwoFactorVerifySchema, body);
-    const data = await this.authService.verifyTotp(authUser, input.code, req, res);
+    const data = await this.authService.verifyTotp(
+      authUser,
+      input.code,
+      req,
+      res,
+      input.refreshToken,
+    );
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -318,7 +420,9 @@ export class AuthController {
       purpose: string;
     }>
   > {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, {
+      allowPendingMfa: true,
+    });
     const input = parseWithZod(EmailOtpSendRequestSchema, body ?? {});
     const data = await this.authService.sendEmailOtp(authUser, input.purpose);
     return createApiResponse(data, {
@@ -334,9 +438,17 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<ApiResponse<TwoFactorVerifyResponse>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, {
+      allowPendingMfa: true,
+    });
     const input = parseWithZod(FlexibleTwoFactorVerifySchema, body);
-    const data = await this.authService.verifyEmailOtp(authUser, input.code, req, res);
+    const data = await this.authService.verifyEmailOtp(
+      authUser,
+      input.code,
+      req,
+      res,
+      input.refreshToken,
+    );
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,

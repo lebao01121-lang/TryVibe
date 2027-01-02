@@ -11,7 +11,7 @@ import {
   type SizeRecommendResponse,
 } from '@atelier/contracts';
 
-export type CanonicalSizeCode = 'XS' | 'S' | 'M' | 'L' | 'XL';
+export type CanonicalSizeCode = 'XS' | 'S' | 'M' | 'L' | 'XL' | 'XXL';
 export type AnatomicalFitZoneName = 'shoulder' | 'chest' | 'waist' | 'hip';
 export type AnatomicalFitStatus = 'TIGHT' | 'SNUG' | 'IDEAL' | 'RELAXED';
 export type AnatomicalFitStatusVi =
@@ -35,6 +35,7 @@ export type AllSizesFitZones = Record<CanonicalSizeCode, AnatomicalFitZone[]>;
 
 export interface EstimatedBodyMeasurements {
   bustCm: number;
+  chestCm: number;
   waistCm: number;
   hipCm: number;
   shoulderCm: number;
@@ -45,6 +46,8 @@ export interface EstimatedBodyMeasurements {
 export interface ExtendedSizeRecommendRequest extends SizeRecommendRequest {
   slug?: string;
   stretchLevel?: ExtendedStretchLevel;
+  chestCm?: number | null;
+  footLengthCm?: number | null;
 }
 
 export interface AnatomicalSizeRecommendResponse extends SizeRecommendResponse {
@@ -63,18 +66,54 @@ interface ScoredRow {
   zones: AnatomicalFitZone[];
 }
 
-const CANONICAL_SIZES: readonly CanonicalSizeCode[] = ['XS', 'S', 'M', 'L', 'XL'];
+const CANONICAL_SIZES: readonly CanonicalSizeCode[] = [
+  'XS',
+  'S',
+  'M',
+  'L',
+  'XL',
+  'XXL',
+];
 
 const FALLBACK_BODY_TARGETS: Record<
   CanonicalSizeCode,
   { bustCm: number; waistCm: number; hipCm: number; shoulderCm: number }
 > = {
-  XS: { bustCm: 80, waistCm: 62, hipCm: 86, shoulderCm: 36 },
-  S: { bustCm: 84, waistCm: 66, hipCm: 90, shoulderCm: 37.5 },
-  M: { bustCm: 88, waistCm: 70, hipCm: 94, shoulderCm: 39 },
-  L: { bustCm: 93, waistCm: 75, hipCm: 99, shoulderCm: 40.5 },
-  XL: { bustCm: 98, waistCm: 80, hipCm: 104, shoulderCm: 42 },
+  XS: { bustCm: 86, waistCm: 72, hipCm: 88, shoulderCm: 41.5 },
+  S: { bustCm: 90, waistCm: 75, hipCm: 92, shoulderCm: 43 },
+  M: { bustCm: 95, waistCm: 79, hipCm: 96, shoulderCm: 44.5 },
+  L: { bustCm: 100, waistCm: 84, hipCm: 101, shoulderCm: 46 },
+  XL: { bustCm: 105, waistCm: 89, hipCm: 106, shoulderCm: 47.5 },
+  XXL: { bustCm: 111, waistCm: 95, hipCm: 112, shoulderCm: 49 },
 };
+
+const EU_SHOE_FOOT_TARGET_CM: Readonly<Record<string, number>> = {
+  '38': 24.0,
+  '39': 24.5,
+  '40': 25.0,
+  '41': 25.5,
+  '42': 26.2,
+  '43': 27.0,
+  '44': 27.7,
+  '45': 28.4,
+  '38-39': 24.3,
+  '40-41': 25.3,
+  '42-43': 26.6,
+  '44-45': 28.0,
+};
+
+function mapSizeCodeToCanonicalZoneKey(sizeCode: string): CanonicalSizeCode {
+  if (CANONICAL_SIZES.includes(sizeCode as CanonicalSizeCode)) {
+    return sizeCode as CanonicalSizeCode;
+  }
+  const n = Number.parseInt(sizeCode, 10);
+  if (n >= 28 && n <= 29) return 'S';
+  if (n >= 30 && n <= 31) return 'M';
+  if (n >= 32 && n <= 33) return 'L';
+  if (n === 34) return 'XL';
+  if (n >= 35 && n <= 36) return 'XXL';
+  return 'M';
+}
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
@@ -142,66 +181,69 @@ function getStretchEaseBonusCm(
   }
 }
 
+const FIT_DESIGN_EASE_CM: Readonly<
+  Record<string, { shoulder: number; waist: number; body: number }>
+> = {
+  [FitType.F1_ATHLETIC]: { shoulder: 0.4, waist: 1.6, body: 2.0 },
+  [FitType.SLIM]: { shoulder: 0.5, waist: 1.8, body: 2.2 },
+  [FitType.F2_SLIM]: { shoulder: 0.8, waist: 2.6, body: 3.2 },
+  [FitType.F3_REGULAR]: { shoulder: 1.2, waist: 3.8, body: 4.4 },
+  [FitType.REGULAR]: { shoulder: 1.2, waist: 3.8, body: 4.4 },
+  [FitType.F4_LOOSE]: { shoulder: 2.0, waist: 6.0, body: 6.4 },
+  [FitType.RELAXED]: { shoulder: 2.0, waist: 6.0, body: 6.4 },
+  [FitType.F5_BOXY_BAGGY]: { shoulder: 3.0, waist: 8.6, body: 9.0 },
+  [FitType.OVERSIZE]: { shoulder: 3.0, waist: 8.6, body: 9.0 },
+};
+
 function getDesignEaseCm(fitType: FitType, zone: AnatomicalFitZoneName): number {
-  if (zone === 'shoulder') {
-    if (fitType === FitType.SLIM) return 0.5;
-    if (fitType === FitType.RELAXED) return 1.8;
-    if (fitType === FitType.OVERSIZE) return 2.8;
-    return 1.1;
-  }
-  if (zone === 'waist') {
-    if (fitType === FitType.SLIM) return 1.8;
-    if (fitType === FitType.RELAXED) return 5.8;
-    if (fitType === FitType.OVERSIZE) return 8.2;
-    return 3.6;
-  }
-  // chest / hip
-  if (fitType === FitType.SLIM) return 2.2;
-  if (fitType === FitType.RELAXED) return 6.2;
-  if (fitType === FitType.OVERSIZE) return 8.6;
-  return 4.2;
+  const ease = FIT_DESIGN_EASE_CM[fitType] ?? FIT_DESIGN_EASE_CM[FitType.F3_REGULAR]!;
+  if (zone === 'shoulder') return ease.shoulder;
+  return zone === 'waist' ? ease.waist : ease.body;
 }
 
 /**
- * Anatomically interpolates missing 3-measurements + shoulder width from (heightCm, weightKg)
- * calibrated against TryVibe Atelier Vietnamese anthropometric standards.
+ * Anatomically interpolates missing Men's chest/waist/hip/shoulder measurements from (heightCm, weightKg)
+ * calibrated against YaMe.vn Vietnamese Men's anthropometric standards (160–188 cm, 50–98 kg).
  */
 export function interpolateAnatomicalMeasurements(input: {
   heightCm: number;
   weightKg: number;
+  chestCm?: number | null;
   bustCm?: number | null;
   waistCm?: number | null;
   hipCm?: number | null;
   shoulderCm?: number | null;
 }): EstimatedBodyMeasurements {
-  const estBust = round1(
-    clamp(51.0 + 0.67 * input.weightKg + 0.06 * (input.heightCm - 162), 70, 130),
+  const estChest = round1(
+    clamp(54.5 + 0.62 * input.weightKg + 0.05 * (input.heightCm - 170), 80, 134),
   );
   const estWaist = round1(
-    clamp(33.5 + 0.67 * input.weightKg - 0.05 * (input.heightCm - 162), 54, 118),
+    clamp(39.0 + 0.63 * input.weightKg - 0.08 * (input.heightCm - 170), 66, 122),
   );
   const estHip = round1(
-    clamp(57.0 + 0.68 * input.weightKg + 0.04 * (input.heightCm - 162), 76, 138),
+    clamp(56.0 + 0.61 * input.weightKg + 0.03 * (input.heightCm - 170), 84, 134),
   );
   const estShoulder = round1(
-    clamp(19.5 + 0.15 * input.weightKg + 0.068 * input.heightCm, 32, 52),
+    clamp(23.5 + 0.14 * input.weightKg + 0.07 * input.heightCm, 38, 54),
   );
 
   const interpolatedFields: Array<'bustCm' | 'waistCm' | 'hipCm' | 'shoulderCm'> = [];
-
-  const hasBust = typeof input.bustCm === 'number' && Number.isFinite(input.bustCm);
+  const rawChest = input.chestCm ?? input.bustCm;
+  const hasChest = typeof rawChest === 'number' && Number.isFinite(rawChest);
   const hasWaist = typeof input.waistCm === 'number' && Number.isFinite(input.waistCm);
   const hasHip = typeof input.hipCm === 'number' && Number.isFinite(input.hipCm);
   const hasShoulder =
     typeof input.shoulderCm === 'number' && Number.isFinite(input.shoulderCm);
 
-  if (!hasBust) interpolatedFields.push('bustCm');
+  if (!hasChest) interpolatedFields.push('bustCm');
   if (!hasWaist) interpolatedFields.push('waistCm');
   if (!hasHip) interpolatedFields.push('hipCm');
   if (!hasShoulder) interpolatedFields.push('shoulderCm');
 
+  const chestVal = hasChest ? round1(rawChest!) : estChest;
   return {
-    bustCm: hasBust ? round1(input.bustCm!) : estBust,
+    bustCm: chestVal,
+    chestCm: chestVal,
     waistCm: hasWaist ? round1(input.waistCm!) : estWaist,
     hipCm: hasHip ? round1(input.hipCm!) : estHip,
     shoulderCm: hasShoulder ? round1(input.shoulderCm!) : estShoulder,
@@ -522,13 +564,46 @@ export function computeHonestSizeRecommendation(params: {
   }
 
   const toleranceCm = getStretchToleranceCm(effectiveStretchLevel);
-  const hasExplicitBust = request.bustCm !== null && request.bustCm !== undefined;
+  const explicitChestVal = request.chestCm ?? request.bustCm;
+  const hasExplicitBust = explicitChestVal !== null && explicitChestVal !== undefined;
   const hasExplicitWaist = request.waistCm !== null && request.waistCm !== undefined;
   const hasExplicitHip = request.hipCm !== null && request.hipCm !== undefined;
   const hasExplicitShoulder =
     request.shoulderCm !== null && request.shoulderCm !== undefined;
+  const hasExplicitFoot =
+    typeof request.footLengthCm === 'number' && Number.isFinite(request.footLengthCm);
+  const isFootwearChart = rows.some((r) => r.sizeCode in EU_SHOE_FOOT_TARGET_CM);
 
   const scored: ScoredRow[] = rows.map((row, index) => {
+    if (isFootwearChart) {
+      const targetFootCm =
+        row.lengthCm ?? EU_SHOE_FOOT_TARGET_CM[row.sizeCode] ?? 26.2;
+      const userFootCm = hasExplicitFoot
+        ? request.footLengthCm!
+        : round1(clamp(14.6 + 0.066 * request.heightCm, 23.8, 28.8));
+      const footEval = evaluateTargetMetric(
+        'footLengthCm',
+        userFootCm,
+        targetFootCm,
+        0.35,
+        hasExplicitFoot ? 3.2 : 1.6,
+      );
+      const heightEval = evaluateRangeMetric(
+        'heightCm',
+        request.heightCm,
+        row.heightMinCm,
+        row.heightMaxCm,
+        5.0,
+      );
+      return {
+        row,
+        index,
+        penalty: footEval.penalty + heightEval.penalty * 0.4,
+        breakdown: [footEval.item, heightEval.item],
+        zones: allSizesFitZones[mapSizeCodeToCanonicalZoneKey(row.sizeCode)],
+      };
+    }
+
     const heightEval = evaluateRangeMetric(
       'heightCm',
       request.heightCm,
@@ -546,7 +621,7 @@ export function computeHonestSizeRecommendation(params: {
 
     const bustEval = evaluateTargetMetric(
       'bustCm',
-      hasExplicitBust ? request.bustCm : estimatedMeasurements.bustCm,
+      hasExplicitBust ? explicitChestVal : estimatedMeasurements.bustCm,
       row.bustCm,
       toleranceCm,
       hasExplicitBust ? 1.5 : 0.35,
@@ -597,11 +672,7 @@ export function computeHonestSizeRecommendation(params: {
       totalPenalty += tightCount * 0.75;
     }
 
-    const canonicalCode = (
-      CANONICAL_SIZES.includes(row.sizeCode as CanonicalSizeCode)
-        ? row.sizeCode
-        : 'M'
-    ) as CanonicalSizeCode;
+    const canonicalCode = mapSizeCodeToCanonicalZoneKey(row.sizeCode);
 
     return {
       row,
@@ -670,6 +741,7 @@ export function computeHonestSizeRecommendation(params: {
       fitNotes.push(crowdAdjustmentReason);
     }
   } else if (
+    !isFootwearChart &&
     effectiveStretchLevel === 'NONE' &&
     tightAnatomicalZones.length > 0 &&
     request.fitPreference !== FitPreference.SLIM &&
@@ -716,10 +788,11 @@ export function computeHonestSizeRecommendation(params: {
   }
 
   const providedMeasurements = [
-    request.bustCm,
+    explicitChestVal,
     request.waistCm,
     request.hipCm,
     request.shoulderCm,
+    request.footLengthCm,
   ].filter((v) => v !== null && v !== undefined).length;
 
   const baseConfidence =
@@ -759,11 +832,7 @@ export function computeHonestSizeRecommendation(params: {
     });
   }
 
-  const recommendedCanonical = (
-    CANONICAL_SIZES.includes(chosen.row.sizeCode as CanonicalSizeCode)
-      ? chosen.row.sizeCode
-      : 'M'
-  ) as CanonicalSizeCode;
+  const recommendedCanonical = mapSizeCodeToCanonicalZoneKey(chosen.row.sizeCode);
 
   return {
     recommendedSize: chosen.row.sizeCode,

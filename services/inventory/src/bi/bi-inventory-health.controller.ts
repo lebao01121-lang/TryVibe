@@ -1,11 +1,9 @@
-import * as crypto from 'node:crypto';
 import {
   Controller,
   Get,
   HttpCode,
   HttpStatus,
   Inject,
-  Param,
   Post,
   Query,
   Req,
@@ -13,11 +11,10 @@ import {
 import type { Request } from 'express';
 import {
   createApiResponse,
-  ErrorCode,
   type ApiResponse,
-  type PartnerForecastCalendarResponse,
 } from '@atelier/contracts';
-import { ApiDomainException, getCorrelationIdFromRequest } from '../common/api-exception';
+import { getCorrelationIdFromRequest } from '../common/api-exception';
+import { assertInternalSecret } from '../common/internal-secret';
 import { INVENTORY_CONFIG_TOKEN, SERVICE_NAME, type InventoryConfig } from '../config/env';
 import {
   BiInventoryHealthService,
@@ -27,15 +24,6 @@ import {
   type NhapAiInputsResponse,
 } from './bi-inventory-health.service';
 
-function timingSafeSecretEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 @Controller('v1/internal')
 export class BiInventoryHealthController {
   constructor(
@@ -44,16 +32,7 @@ export class BiInventoryHealthController {
   ) {}
 
   private assertInternalSecret(req: Request): void {
-    const raw = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
-    const expected = this.config.internalServiceSecret;
-    if (!candidate || !expected || !timingSafeSecretEquals(candidate, expected)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
-    }
+    assertInternalSecret(req, this.config.internalServiceSecret);
   }
 
   @Get('bi/inventory-health')
@@ -130,30 +109,6 @@ export class BiInventoryHealthController {
   async refreshBiFacts(@Req() req: Request): Promise<ApiResponse<BiInventoryRefreshResult>> {
     this.assertInternalSecret(req);
     const data = await this.biService.refreshBiInventoryFacts();
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('partner/:supplierId/forecast-calendar')
-  async getPartnerForecastCalendar(
-    @Param('supplierId') supplierId: string,
-    @Query('refresh') refresh: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PartnerForecastCalendarResponse>> {
-    this.assertInternalSecret(req);
-    // Strict cross-tenant check when BFF forwards x-supplier-id
-    const rawHeaderSup = req.headers['x-supplier-id'];
-    const headerSupplierId = (Array.isArray(rawHeaderSup) ? rawHeaderSup[0] : rawHeaderSup)?.trim();
-    if (headerSupplierId && headerSupplierId !== supplierId.trim()) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Không được phép truy vấn dự báo của nhà cung cấp khác.',
-      );
-    }
-    const data = await this.biService.getPartnerForecastCalendar(supplierId, { refresh });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,

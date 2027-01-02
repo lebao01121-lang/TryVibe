@@ -4,17 +4,21 @@ import {
   type LoyaltyTier as LoyaltyTierType,
 } from '@atelier/contracts';
 
-export const SUPER_ADMIN_EMAIL = 'lebao01121@gmail.com';
+export const SUPER_ADMIN_EMAIL = 'admin@tryvibe.local';
 
-export function getDailyTryOnLimitForTier(tier: LoyaltyTierType): number {
+export function getDailyTryOnLimitForTier(tier: LoyaltyTierType | string): number {
   switch (tier) {
     case LoyaltyTier.DIAMOND:
       return 20;
+    case LoyaltyTier.PLATINUM:
+      return 16;
     case LoyaltyTier.GOLD:
       return 12;
     case LoyaltyTier.SILVER:
       return 8;
-    case LoyaltyTier.BRONZE:
+    case LoyaltyTier.SLEEPING:
+      return 3;
+    case LoyaltyTier.MEMBER:
     default:
       return 5;
   }

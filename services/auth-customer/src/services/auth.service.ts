@@ -1,31 +1,46 @@
 import * as crypto from 'node:crypto';
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import nodemailer from 'nodemailer';
 import {
   ALL_PERMISSIONS,
   ALL_ROLES,
   AuditActorType,
   AuthProvider,
+  BRAND_IDENTITY,
   ErrorCode,
+  HTTP_HEADERS,
   isLoginAllowedForRoles,
   isMfaRequiredForRoles,
+  isMobileClientPlatform,
   LoyaltyTier,
   Role,
   UserStatus,
   type AuthProvider as AuthProviderValue,
+  type EmergencyRecoveryResetPasswordRequest,
+  type EmergencyRecoveryResetPasswordResponse,
+  type FirstRunClaimOwnerRequest,
+  type FirstRunClaimOwnerResponse,
+  type FirstRunStatusResponse,
+  type InternalVerifyStepUpResponse,
   type JwtAccessPayload,
   type LoginRequest,
   type LoginResponse,
   type LoyaltyTier as LoyaltyTierValue,
   type Permission,
+  type PublicAgencyProfileResponse,
   type RefreshResponse,
+  type RegenerateRecoveryCodesResponse,
   type RegisterRequest,
   type TotpSetupResponse,
+  type UpdateAgencySettingsGroupRequest,
+  type UpdateMyAccountProfileRequest,
   type UserStatus as UserStatusValue,
   type UserSummaryDto,
 } from '@atelier/contracts';
-import type { AtelierDbExecutor } from '@atelier/db-client';
+import {
+  resolveReachableStorefrontBaseUrl,
+  type AtelierDbExecutor,
+} from '@atelier/db-client';
 import {
   ApiDomainException,
   extractBearerToken,
@@ -34,7 +49,11 @@ import {
   getCorrelationIdFromRequest,
   isHttpsRequest,
 } from '../common/api-exception';
-import { AUTH_CONFIG_TOKEN, type AuthCustomerConfig } from '../config/env';
+import {
+  AUTH_CONFIG_TOKEN,
+  isProductionRuntime,
+  type AuthCustomerConfig,
+} from '../config/env';
 import {
   constantTimeEqualString,
   generateCsrfToken,
@@ -48,20 +67,71 @@ import {
   buildQrSvgDataUrl,
   decryptTotpSecret,
   encryptTotpSecret,
+  generateEmergencyRecoveryCodes,
   generateNumericOtp,
   generateRecoveryCodes,
   generateTotpSecret,
-  verifyTotpCode,
+  normalizeRecoveryCode,
+  verifyTotpCodeWithStep,
   type StoredRecoveryCode,
 } from '../crypto/totp';
 import { deterministicReferralCode, getDailyTryOnLimitForTier } from '../db/auth-helpers';
+import { syncRbacRolesAndPermissions } from '../db/bootstrap';
 import { DatabaseService } from '../infra/database.service';
-import { MailService } from '../infra/mail.service';
+import { MailService, maskClientIpForSecurityEmail } from '../infra/mail.service';
 import { AuthRedisService } from '../infra/redis.service';
 import { AuditService } from './audit.service';
 
 export const REFRESH_COOKIE_NAME = 'atelier_refresh_token';
 export const CSRF_COOKIE_NAME = 'atelier_csrf_token';
+export const FIRST_RUN_MFA_GRACE_MS = 30 * 60 * 1000;
+
+const DUMMY_LOGIN_PASSWORD_HASH = hashPassword('TryVibe_Timing_Equalizer_Dummy#2026!');
+
+const PRIVATE_IPV4_DOT_PATTERN =
+  '(?:10(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}|192\\.168(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2})';
+const PRIVATE_IPV4_DASH_PATTERN = PRIVATE_IPV4_DOT_PATTERN.replace(/\\\./g, '-');
+
+const DEV_TUNNEL_AUTH_ORIGIN_REGEX =
+  /^https:\/\/[a-z0-9-]+-(?:3000|3001)(?:\.[a-z0-9-]+)*\.devtunnels\.ms$/i;
+const PRIVATE_LAN_AUTH_ORIGIN_REGEX = new RegExp(
+  `^https?:\\/\\/${PRIVATE_IPV4_DOT_PATTERN}:(?:3000|3001)$`,
+  'i',
+);
+const PRIVATE_MAGIC_DNS_AUTH_ORIGIN_REGEX = new RegExp(
+  `^https?:\\/\\/(?:${PRIVATE_IPV4_DOT_PATTERN}|${PRIVATE_IPV4_DASH_PATTERN})\\.(?:nip|sslip)\\.io:(?:3000|3001)$`,
+  'i',
+);
+const TAILSCALE_MAGIC_DNS_AUTH_ORIGIN_REGEX =
+  /^https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net(?::(?:3000|3001))?$/i;
+const MDNS_LOCAL_AUTH_ORIGIN_REGEX = /^https?:\/\/[a-z0-9-]+\.local:(?:3000|3001)$/i;
+
+export function isAllowedNonProdRemoteAuthOrigin(
+  origin: string | undefined,
+  nodeEnvOrIsProduction: string | boolean,
+  appEnv?: string,
+): boolean {
+  if (!origin) return false;
+  if (typeof nodeEnvOrIsProduction === 'boolean') {
+    if (nodeEnvOrIsProduction) return false;
+  } else {
+    const envLower = nodeEnvOrIsProduction.trim().toLowerCase();
+    const appLower = (appEnv ?? '').trim().toLowerCase();
+    // V-17: Only auto-allow remote dev origins (Dev Tunnels, LAN IP, Tailscale) in explicit development.
+    if (envLower !== 'development' || appLower === 'production' || appLower === 'staging') {
+      return false;
+    }
+  }
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized || normalized === '*') return false;
+  return (
+    DEV_TUNNEL_AUTH_ORIGIN_REGEX.test(normalized) ||
+    PRIVATE_LAN_AUTH_ORIGIN_REGEX.test(normalized) ||
+    PRIVATE_MAGIC_DNS_AUTH_ORIGIN_REGEX.test(normalized) ||
+    TAILSCALE_MAGIC_DNS_AUTH_ORIGIN_REGEX.test(normalized) ||
+    MDNS_LOCAL_AUTH_ORIGIN_REGEX.test(normalized)
+  );
+}
 
 const VALID_ROLE_SET = new Set<string>(ALL_ROLES);
 const VALID_PERMISSION_SET = new Set<string>(ALL_PERMISSIONS);
@@ -77,6 +147,8 @@ export interface UserDbRow {
   status: UserStatusValue;
   is_active?: boolean | null;
   deleted_at?: Date | string | null;
+  must_change_password?: boolean | null;
+  password_changed_at?: Date | string | null;
   mfa_enabled: boolean;
   permission_version: number;
   loyalty_tier: LoyaltyTierValue;
@@ -127,6 +199,8 @@ interface TwoFactorRow {
 
 export interface VerifyAuthOptions {
   requireMfa?: boolean;
+  allowPendingMfa?: boolean;
+  allowPreMfaWhenMustChangePassword?: boolean;
   requiredPermissions?: readonly Permission[];
   requireAdminPortalRole?: boolean;
 }
@@ -134,6 +208,7 @@ export interface VerifyAuthOptions {
 export interface TwoFactorVerifyResponse {
   accessToken: string;
   csrfToken: string;
+  refreshToken?: string;
   mfaVerified: boolean;
   user: UserSummaryDto;
 }
@@ -170,6 +245,10 @@ const PASSWORD_RESET_TTL_SECONDS = 600;
 const PASSWORD_RESET_MAX_ATTEMPTS = 5;
 const EMAIL_OTP_TTL_SECONDS = 300;
 const EMAIL_OTP_MAX_ATTEMPTS = 5;
+const EMAIL_OTP_COOLDOWN_SECONDS = 60;
+const TOTP_MAX_FAILED_ATTEMPTS = 5;
+const TOTP_LOCKOUT_TTL_SECONDS = 900;
+const TOTP_REPLAY_TTL_SECONDS = 120;
 const FORGOT_PASSWORD_EMAIL_LIMIT = 5;
 const FORGOT_PASSWORD_IP_LIMIT = 20;
 const FORGOT_PASSWORD_WINDOW_MS = 10 * 60 * 1000;
@@ -181,25 +260,6 @@ function computeRemainingTtlSeconds(createdAtIso: string, maxTtlSeconds: number)
   }
   const elapsedSeconds = Math.floor((Date.now() - createdMs) / 1000);
   return Math.max(1, Math.min(maxTtlSeconds, maxTtlSeconds - elapsedSeconds));
-}
-
-function isLocalSmtpHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase();
-  return (
-    normalized === '127.0.0.1' ||
-    normalized === 'localhost' ||
-    normalized === '::1' ||
-    normalized === 'mailpit'
-  );
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function assertStrongPassword(password: string): void {
@@ -257,10 +317,32 @@ function parseRecoveryCodes(raw: unknown): StoredRecoveryCode[] {
     .map((item) => ({ hash: item.hash, used: item.used }));
 }
 
+export interface AgencyVaultLifecycleBridge {
+  getPublicAgencyProfile(executor?: AtelierDbExecutor): Promise<PublicAgencyProfileResponse>;
+  updateGroup(
+    params: {
+      group: 'legal_einvoice';
+      input: UpdateAgencySettingsGroupRequest;
+      actorId?: string | null;
+      actorEmail?: string | null;
+      correlationId?: string | null;
+      ipAddress?: string | null;
+    },
+    externalTx?: AtelierDbExecutor,
+  ): Promise<unknown>;
+}
+
+const FIRST_RUN_ADVISORY_LOCK_KEY = 78012026;
+const LOGIN_MAX_FAILED_ATTEMPTS = 10;
+const LOGIN_LOCKOUT_TTL_SECONDS = 900;
+const STEPUP_MAX_FAILED_ATTEMPTS = 10;
+const STEPUP_LOCKOUT_TTL_SECONDS = 900;
+
 @Injectable()
 export class AuthService {
   private readonly forgotPasswordWindows = new Map<string, number[]>();
-  private recoveryTransporter: nodemailer.Transporter | null = null;
+  private readonly localScopedAttempts = new Map<string, { count: number; expiresAtMs: number }>();
+  private agencyVault: AgencyVaultLifecycleBridge | null = null;
 
   constructor(
     @Inject(AUTH_CONFIG_TOKEN) private readonly config: AuthCustomerConfig,
@@ -270,6 +352,10 @@ export class AuthService {
     private readonly mail: MailService,
     private readonly audit: AuditService,
   ) {}
+
+  registerAgencyVault(vault: AgencyVaultLifecycleBridge): void {
+    this.agencyVault = vault;
+  }
 
   async loadUserSummaryById(
     userId: string,
@@ -282,6 +368,58 @@ export class AuthService {
       return null;
     }
     return this.buildUserSummary(userRes.rows[0], runner, mfaVerifiedOverride);
+  }
+
+  private formatUserSummary(
+    user: UserDbRow,
+    roles: Role[],
+    permissions: Permission[],
+    mfaVerifiedOverride?: boolean,
+  ): ExtendedUserSummaryDto {
+    const isActive =
+      user.is_active !== false &&
+      user.status === UserStatus.ACTIVE &&
+      !user.deleted_at;
+
+    const rawAuthProvider = (user.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
+    const authProvider: AuthProviderValue =
+      rawAuthProvider === AuthProvider.GOOGLE
+        ? AuthProvider.GOOGLE
+        : rawAuthProvider === AuthProvider.GITHUB
+          ? AuthProvider.GITHUB
+          : AuthProvider.LOCAL;
+
+    return {
+      id: user.id,
+      email: user.email,
+      fullName: user.full_name,
+      phone: user.phone,
+      avatarUrl: user.avatar_url ?? null,
+      authProvider,
+      status: user.status,
+      isActive,
+      deletedAt: user.deleted_at ? toIso(user.deleted_at) : null,
+      roles,
+      permissions,
+      permissionVersion: Number(user.permission_version),
+      mfaEnabled: Boolean(user.mfa_enabled),
+      ...(mfaVerifiedOverride !== undefined ? { mfaVerified: mfaVerifiedOverride } : {}),
+      mustChangePassword: Boolean(user.must_change_password),
+      supplierId: user.supplier_id,
+      loyaltyTier: user.loyalty_tier,
+      vipTier: user.loyalty_tier,
+      codTrustScore: Number(user.cod_trust_score ?? 100),
+      dateOfBirth: user.date_of_birth
+        ? user.date_of_birth instanceof Date
+          ? user.date_of_birth.toISOString().slice(0, 10)
+          : String(user.date_of_birth).slice(0, 10)
+        : null,
+      referralCode: user.referral_code ?? null,
+      marketingEmailOptIn: user.marketing_email_opt_in !== false,
+      marketingZnsOptIn: Boolean(user.marketing_zns_opt_in),
+      createdAt: toIso(user.created_at),
+      updatedAt: toIso(user.updated_at),
+    };
   }
 
   async buildUserSummary(
@@ -316,49 +454,63 @@ export class AuthService {
       .map((p) => p.code)
       .filter((code): code is Permission => VALID_PERMISSION_SET.has(code));
 
-    const isActive =
-      user.is_active !== false &&
-      user.status === UserStatus.ACTIVE &&
-      !user.deleted_at;
+    return this.formatUserSummary(user, roles, permissions, mfaVerifiedOverride);
+  }
 
-    const rawAuthProvider = (user.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
-    const authProvider: AuthProviderValue =
-      rawAuthProvider === AuthProvider.GOOGLE
-        ? AuthProvider.GOOGLE
-        : rawAuthProvider === AuthProvider.GITHUB
-          ? AuthProvider.GITHUB
-          : AuthProvider.LOCAL;
+  async buildUserSummariesBatch(
+    users: readonly UserDbRow[],
+    executor?: AtelierDbExecutor,
+  ): Promise<ExtendedUserSummaryDto[]> {
+    if (users.length === 0) {
+      return [];
+    }
+    const runner = executor ?? this.db;
+    const userIds = users.map((u) => u.id);
+    const placeholders = userIds.map((_, idx) => `$${idx + 1}`).join(', ');
 
-    return {
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      phone: user.phone,
-      avatarUrl: user.avatar_url ?? null,
-      authProvider,
-      status: user.status,
-      isActive,
-      deletedAt: user.deleted_at ? toIso(user.deleted_at) : null,
-      roles,
-      permissions,
-      permissionVersion: Number(user.permission_version),
-      mfaEnabled: Boolean(user.mfa_enabled),
-      ...(mfaVerifiedOverride !== undefined ? { mfaVerified: mfaVerifiedOverride } : {}),
-      supplierId: user.supplier_id,
-      loyaltyTier: user.loyalty_tier,
-      vipTier: user.loyalty_tier,
-      codTrustScore: Number(user.cod_trust_score ?? 100),
-      dateOfBirth: user.date_of_birth
-        ? user.date_of_birth instanceof Date
-          ? user.date_of_birth.toISOString().slice(0, 10)
-          : String(user.date_of_birth).slice(0, 10)
-        : null,
-      referralCode: user.referral_code ?? null,
-      marketingEmailOptIn: user.marketing_email_opt_in !== false,
-      marketingZnsOptIn: Boolean(user.marketing_zns_opt_in),
-      createdAt: toIso(user.created_at),
-      updatedAt: toIso(user.updated_at),
-    };
+    const [rolesRes, permsRes] = await Promise.all([
+      runner.query<{ user_id: string; code: string }>(
+        `SELECT ur.user_id, r.code
+         FROM roles r
+         INNER JOIN user_roles ur ON ur.role_id = r.id
+         WHERE ur.user_id IN (${placeholders})
+         ORDER BY r.code ASC`,
+        userIds,
+      ),
+      runner.query<{ user_id: string; code: string }>(
+        `SELECT DISTINCT ur.user_id, p.code
+         FROM permissions p
+         INNER JOIN role_permissions rp ON rp.permission_id = p.id
+         INNER JOIN user_roles ur ON ur.role_id = rp.role_id
+         WHERE ur.user_id IN (${placeholders})
+         ORDER BY p.code ASC`,
+        userIds,
+      ),
+    ]);
+
+    const rolesByUser = new Map<string, Role[]>();
+    for (const row of rolesRes.rows) {
+      if (!VALID_ROLE_SET.has(row.code)) continue;
+      const list = rolesByUser.get(row.user_id) ?? [];
+      list.push(row.code as Role);
+      rolesByUser.set(row.user_id, list);
+    }
+
+    const permsByUser = new Map<string, Permission[]>();
+    for (const row of permsRes.rows) {
+      if (!VALID_PERMISSION_SET.has(row.code)) continue;
+      const list = permsByUser.get(row.user_id) ?? [];
+      list.push(row.code as Permission);
+      permsByUser.set(row.user_id, list);
+    }
+
+    return users.map((user) =>
+      this.formatUserSummary(
+        user,
+        rolesByUser.get(user.id) ?? [],
+        permsByUser.get(user.id) ?? [],
+      ),
+    );
   }
 
   async authenticateRequest(
@@ -385,7 +537,30 @@ export class AuthService {
       );
     }
 
-    if (await this.redis.isJtiRevoked(payload.jti)) {
+    const isProd =
+      isProductionRuntime(this.config.nodeEnv, this.config.appEnv ?? '') ||
+      isProductionRuntime('', process.env.APP_ENV);
+    let jtiRevoked = false;
+    let userLocked = false;
+    try {
+      jtiRevoked = await this.redis.isJtiRevoked(payload.jti);
+      if (!jtiRevoked) {
+        userLocked = await this.redis.isUserLocked(payload.sub);
+      }
+    } catch (err) {
+      if (err instanceof ApiDomainException) {
+        throw err;
+      }
+      if (isProd) {
+        throw new ApiDomainException(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          ErrorCode.DEPENDENCY_UNAVAILABLE,
+          'Hệ thống kiểm tra phiên đăng nhập (Redis) tạm thời gián đoạn; từ chối truy cập theo cơ chế fail-closed.',
+        );
+      }
+    }
+
+    if (jtiRevoked) {
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
         ErrorCode.UNAUTHORIZED,
@@ -393,7 +568,7 @@ export class AuthService {
       );
     }
 
-    if (await this.redis.isUserLocked(payload.sub)) {
+    if (userLocked) {
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.PERMISSION_REVOKED,
@@ -439,12 +614,30 @@ export class AuthService {
       );
     }
 
-    if (options.requireMfa && isMfaRequiredForRoles(payload.roles) && !payload.mfaVerified) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.MFA_REQUIRED,
-        'Tài khoản yêu cầu xác thực 2 lớp (2FA) trước khi truy cập tài nguyên này.',
-      );
+    const shouldEnforceMfa =
+      options.allowPendingMfa !== true && options.requireMfa !== false;
+    if (shouldEnforceMfa && !payload.mfaVerified) {
+      const mfaUserRes = await this.db.query<{
+        mfa_enabled: boolean;
+        must_change_password?: boolean | null;
+      }>('SELECT mfa_enabled, must_change_password FROM users WHERE id = $1 LIMIT 1', [
+        payload.sub,
+      ]);
+      const mfaRow = mfaUserRes.rows[0];
+      const requiresMfa =
+        payload.mfaRequired === true ||
+        isMfaRequiredForRoles(payload.roles) ||
+        Boolean(mfaRow?.mfa_enabled);
+      const exemptForForcedPasswordRotation =
+        options.allowPreMfaWhenMustChangePassword === true &&
+        Boolean(mfaRow?.must_change_password);
+      if (requiresMfa && !exemptForForcedPasswordRotation) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.MFA_REQUIRED,
+          'Tài khoản yêu cầu xác thực 2 lớp (2FA) trước khi truy cập tài nguyên này.',
+        );
+      }
     }
 
     if (options.requiredPermissions && options.requiredPermissions.length > 0) {
@@ -462,6 +655,75 @@ export class AuthService {
     }
 
     return payload;
+  }
+
+  isMobileClientRequest(req: Request): boolean {
+    const rawPlatform = this.readSingleHeader(req, HTTP_HEADERS.CLIENT_PLATFORM);
+    if (isMobileClientPlatform(rawPlatform)) {
+      return true;
+    }
+    const normalized = rawPlatform?.trim().toLowerCase() ?? '';
+    return normalized === 'ios' || normalized === 'android';
+  }
+
+  private readSingleHeader(req: Request, lowerHeaderName: string): string | undefined {
+    const headers = req.headers ?? {};
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() !== lowerHeaderName) {
+        continue;
+      }
+      if (typeof val === 'string') {
+        return val;
+      }
+      if (Array.isArray(val) && val.length === 1 && typeof val[0] === 'string') {
+        return val[0];
+      }
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private extractBodyRefreshToken(req: Request): string | null {
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    if (typeof bodyObj?.refreshToken === 'string') {
+      const trimmed = bodyObj.refreshToken.trim();
+      if (trimmed.length >= 16) {
+        return trimmed;
+      }
+    }
+    return null;
+  }
+
+  private hasOriginOrRefererHeader(req: Request): boolean {
+    const rawOrigin = this.readSingleHeader(req, 'origin');
+    if (typeof rawOrigin === 'string' && rawOrigin.trim().length > 0) {
+      return true;
+    }
+    const rawReferer = this.readSingleHeader(req, 'referer');
+    if (typeof rawReferer === 'string' && rawReferer.trim().length > 0) {
+      return true;
+    }
+    if (Array.isArray(req.headers?.origin) || Array.isArray(req.headers?.referer)) {
+      return true;
+    }
+    return false;
+  }
+
+  private validateMobileOriginIfPresent(req: Request): void {
+    if (!this.hasOriginOrRefererHeader(req)) {
+      return;
+    }
+    const originHeader = this.extractRequestOrigin(req);
+    if (!originHeader || !this.isOriginAllowed(originHeader)) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.CSRF_INVALID,
+        'Origin không hợp lệ hoặc bị từ chối bởi chính sách bảo vệ CSRF.',
+      );
+    }
   }
 
   validateCsrfAndOrigin(req: Request): string {
@@ -612,16 +874,18 @@ export class AuthService {
     await this.redis.setUserPermissionVersion(userSummary.id, userSummary.permissionVersion);
     await this.redis.setUserLocked(userSummary.id, false);
 
-    const { accessToken, csrfToken } = await this.createFreshSessionAndTokens({
+    const { accessToken, csrfToken, refreshToken } = await this.createFreshSessionAndTokens({
       user: userSummary,
       mfaVerified: false,
       req,
       res,
     });
+    const includeRefreshToken = this.isMobileClientRequest(req);
 
     return {
       accessToken,
       csrfToken,
+      ...(includeRefreshToken ? { refreshToken } : {}),
       mfaRequired: false,
       user: userSummary,
     };
@@ -629,12 +893,35 @@ export class AuthService {
 
   async login(input: LoginRequest, req: Request, res: Response): Promise<LoginResponse> {
     const email = input.email.trim().toLowerCase();
+    const loginAccountHash = sha256Hex(email);
+    const priorLoginFailures = await this.getScopedAttemptsSafe('login', loginAccountHash);
+    if (priorLoginFailures >= LOGIN_MAX_FAILED_ATTEMPTS) {
+      throw this.buildPasswordLockoutException(
+        'Tài khoản tạm thời bị khóa đăng nhập 15 phút do nhập sai mật khẩu quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+        LOGIN_MAX_FAILED_ATTEMPTS,
+        LOGIN_LOCKOUT_TTL_SECONDS,
+      );
+    }
+
     const userRes = await this.db.query<UserDbRow>(
       'SELECT * FROM users WHERE LOWER(email) = LOWER($1)',
       [email],
     );
 
     if (userRes.rows.length === 0) {
+      verifyPassword(input.password, DUMMY_LOGIN_PASSWORD_HASH);
+      const failures = await this.incrementScopedAttemptsSafe(
+        'login',
+        loginAccountHash,
+        LOGIN_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= LOGIN_MAX_FAILED_ATTEMPTS) {
+        throw this.buildPasswordLockoutException(
+          'Tài khoản tạm thời bị khóa đăng nhập 15 phút do nhập sai mật khẩu quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+          LOGIN_MAX_FAILED_ATTEMPTS,
+          LOGIN_LOCKOUT_TTL_SECONDS,
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
         ErrorCode.UNAUTHORIZED,
@@ -645,6 +932,19 @@ export class AuthService {
     const userRow = userRes.rows[0];
     const authProvider = (userRow.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
     if (authProvider !== AuthProvider.LOCAL) {
+      verifyPassword(input.password, DUMMY_LOGIN_PASSWORD_HASH);
+      const failures = await this.incrementScopedAttemptsSafe(
+        'login',
+        loginAccountHash,
+        LOGIN_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= LOGIN_MAX_FAILED_ATTEMPTS) {
+        throw this.buildPasswordLockoutException(
+          'Tài khoản tạm thời bị khóa đăng nhập 15 phút do nhập sai mật khẩu quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+          LOGIN_MAX_FAILED_ATTEMPTS,
+          LOGIN_LOCKOUT_TTL_SECONDS,
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.OAUTH_ONLY_ACCOUNT,
@@ -654,12 +954,26 @@ export class AuthService {
     }
 
     if (!verifyPassword(input.password, userRow.password_hash)) {
+      const failures = await this.incrementScopedAttemptsSafe(
+        'login',
+        loginAccountHash,
+        LOGIN_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= LOGIN_MAX_FAILED_ATTEMPTS) {
+        throw this.buildPasswordLockoutException(
+          'Tài khoản tạm thời bị khóa đăng nhập 15 phút do nhập sai mật khẩu quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+          LOGIN_MAX_FAILED_ATTEMPTS,
+          LOGIN_LOCKOUT_TTL_SECONDS,
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
         ErrorCode.UNAUTHORIZED,
         'Email hoặc mật khẩu không chính xác.',
       );
     }
+
+    await this.resetScopedAttemptsSafe('login', loginAccountHash);
 
     if (userRow.status === UserStatus.LOCKED || userRow.is_active === false || Boolean(userRow.deleted_at)) {
       await this.redis.setUserLocked(userRow.id, true);
@@ -683,10 +997,26 @@ export class AuthService {
     const requiresMfa = isMfaRequiredForRoles(summaryWithoutMfa.roles) || Boolean(userRow.mfa_enabled);
     let mfaVerified = false;
 
-    if (requiresMfa && input.totpCode && input.totpCode.trim().length > 0) {
-      const verified = await this.tryVerifyTotpOrRecovery(userRow.id, input.totpCode.trim());
-      if (verified) {
-        mfaVerified = true;
+    const trimmedTotpCode = input.totpCode?.trim() ?? '';
+    if (trimmedTotpCode.length > 0) {
+      const existingFailures = await this.getTotpFailedAttemptsSafe(userRow.id);
+      if (existingFailures >= TOTP_MAX_FAILED_ATTEMPTS) {
+        throw this.buildTotpLockoutException();
+      }
+      if (requiresMfa) {
+        const verified = await this.tryVerifyTotpOrRecovery(userRow.id, trimmedTotpCode);
+        if (verified) {
+          await this.resetTotpFailedAttemptsSafe(userRow.id);
+          mfaVerified = true;
+        } else {
+          const failures = await this.incrementTotpFailedAttemptsSafe(
+            userRow.id,
+            TOTP_LOCKOUT_TTL_SECONDS,
+          );
+          if (failures >= TOTP_MAX_FAILED_ATTEMPTS) {
+            throw this.buildTotpLockoutException();
+          }
+        }
       }
     }
 
@@ -699,24 +1029,39 @@ export class AuthService {
     await this.redis.setUserPermissionVersion(userSummary.id, userSummary.permissionVersion);
     await this.redis.setUserLocked(userSummary.id, false);
 
-    const { accessToken, csrfToken } = await this.createFreshSessionAndTokens({
+    const { accessToken, csrfToken, refreshToken } = await this.createFreshSessionAndTokens({
       user: userSummary,
       mfaVerified,
+      mfaRequired,
       req,
       res,
     });
+    const includeRefreshToken = this.isMobileClientRequest(req);
 
     return {
       accessToken,
       csrfToken,
+      ...(includeRefreshToken ? { refreshToken } : {}),
       mfaRequired,
       user: userSummary,
     };
   }
 
   async refresh(req: Request, res: Response): Promise<RefreshResponse> {
-    const headerCsrf = this.validateCsrfAndOrigin(req);
-    const rawRefreshToken = this.getCookie(req, REFRESH_COOKIE_NAME);
+    const isMobileClient = this.isMobileClientRequest(req);
+    const bodyRefreshToken = this.extractBodyRefreshToken(req);
+    const isMobileBearerMode = isMobileClient && bodyRefreshToken !== null;
+
+    let headerCsrf: string | null = null;
+    let rawRefreshToken: string | null;
+
+    if (isMobileBearerMode) {
+      this.validateMobileOriginIfPresent(req);
+      rawRefreshToken = bodyRefreshToken;
+    } else {
+      headerCsrf = this.validateCsrfAndOrigin(req);
+      rawRefreshToken = this.getCookie(req, REFRESH_COOKIE_NAME);
+    }
 
     if (!rawRefreshToken) {
       throw new ApiDomainException(
@@ -757,7 +1102,11 @@ export class AuthService {
       );
     }
 
-    if (session.csrf_token && !constantTimeEqualString(session.csrf_token, headerCsrf)) {
+    if (
+      !isMobileBearerMode &&
+      session.csrf_token &&
+      (!headerCsrf || !constantTimeEqualString(session.csrf_token, headerCsrf))
+    ) {
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.CSRF_INVALID,
@@ -790,7 +1139,22 @@ export class AuthService {
       );
     }
 
-    const userSummary = await this.buildUserSummary(userRow, undefined, Boolean(session.mfa_verified));
+    let mfaVerified = Boolean(session.mfa_verified);
+    const provisionalSummary = await this.buildUserSummary(userRow, undefined, mfaVerified);
+    if (
+      mfaVerified &&
+      !userRow.mfa_enabled &&
+      isMfaRequiredForRoles(provisionalSummary.roles)
+    ) {
+      const createdAtMs = userRow.created_at ? new Date(userRow.created_at).getTime() : Number.NaN;
+      if (!Number.isFinite(createdAtMs) || Date.now() - createdAtMs >= FIRST_RUN_MFA_GRACE_MS) {
+        mfaVerified = false;
+      }
+    }
+    const userSummary: UserSummaryDto = {
+      ...provisionalSummary,
+      mfaVerified,
+    };
     if (!isLoginAllowedForRoles(userSummary.roles)) {
       await this.db.query('UPDATE auth_sessions SET revoked = TRUE WHERE token_family_id = $1', [
         session.token_family_id,
@@ -799,10 +1163,13 @@ export class AuthService {
       this.clearAuthCookies(req, res);
       this.assertLoginAllowedForRoles(userSummary.roles);
     }
+    const requiresMfa = isMfaRequiredForRoles(userSummary.roles) || Boolean(userRow.mfa_enabled);
+    const mfaRequired = requiresMfa && !mfaVerified;
     const rotated = await this.rotateSessionAtomic({
       previousSession: session,
       user: userSummary,
-      mfaVerified: Boolean(session.mfa_verified),
+      mfaVerified,
+      mfaRequired,
       req,
       res,
     });
@@ -812,14 +1179,26 @@ export class AuthService {
     return {
       accessToken: rotated.accessToken,
       csrfToken: rotated.csrfToken,
+      ...(isMobileBearerMode ? { refreshToken: rotated.refreshToken } : {}),
+      mfaRequired,
       user: userSummary,
     };
   }
 
   async logout(req: Request, res: Response): Promise<{ loggedOut: boolean }> {
-    this.validateCsrfAndOrigin(req);
+    const isMobileClient = this.isMobileClientRequest(req);
+    const bodyRefreshToken = this.extractBodyRefreshToken(req);
+    const bearer = extractBearerToken(req);
+    const isMobileBearerMode = isMobileClient && (bodyRefreshToken !== null || Boolean(bearer));
 
-    const rawRefreshToken = this.getCookie(req, REFRESH_COOKIE_NAME);
+    if (isMobileBearerMode) {
+      this.validateMobileOriginIfPresent(req);
+    } else {
+      this.validateCsrfAndOrigin(req);
+    }
+
+    const rawRefreshToken =
+      (isMobileClient ? bodyRefreshToken : null) ?? this.getCookie(req, REFRESH_COOKIE_NAME);
     if (rawRefreshToken) {
       const tokenHash = sha256Hex(rawRefreshToken);
       const sessionRes = await this.db.query<AuthSessionRow>(
@@ -845,7 +1224,6 @@ export class AuthService {
       }
     }
 
-    const bearer = extractBearerToken(req);
     if (bearer) {
       try {
         const payload = this.jwks.verifyAccessToken(bearer);
@@ -868,9 +1246,9 @@ export class AuthService {
     const ipAddress = this.getClientIp(req) || '127.0.0.1';
     const correlationId = getCorrelationIdFromRequest(req);
 
-    // Per-IP and per-email sliding-window rate limits
-    this.enforceForgotPasswordRateLimit(`ip:${ipAddress}`, FORGOT_PASSWORD_IP_LIMIT);
-    this.enforceForgotPasswordRateLimit(
+    // Per-IP and per-email sliding-window rate limits (Redis-backed with memory fallback)
+    await this.enforceForgotPasswordRateLimit(`ip:${ipAddress}`, FORGOT_PASSWORD_IP_LIMIT);
+    await this.enforceForgotPasswordRateLimit(
       `email:${sha256Hex(email)}`,
       FORGOT_PASSWORD_EMAIL_LIMIT,
     );
@@ -947,11 +1325,16 @@ export class AuthService {
       this.redis.resetPasswordResetAttempts(emailHash),
     ]);
 
-    const storefrontBase = (
-      process.env.STOREFRONT_URL?.trim() ||
-      process.env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
-      'http://127.0.0.1:3000'
-    ).replace(/\/+$/, '');
+    const storefrontBase =
+      typeof this.mail?.resolveStorefrontBaseUrl === 'function'
+        ? this.mail.resolveStorefrontBaseUrl()
+        : resolveReachableStorefrontBaseUrl({
+            envStorefrontUrl:
+              process.env.PUBLIC_STOREFRONT_URL?.trim() ||
+              process.env.STOREFRONT_URL?.trim() ||
+              process.env.NEXT_PUBLIC_STOREFRONT_URL?.trim() ||
+              this.config.oauth.storefrontRedirectBase,
+          });
     const resetLink = `${storefrontBase}/quen-mat-khau?email=${encodeURIComponent(user.email)}&token=${encodeURIComponent(recoveryToken)}`;
 
     try {
@@ -963,30 +1346,12 @@ export class AuthService {
         ttlMinutes: Math.round(PASSWORD_RESET_TTL_SECONDS / 60),
       });
     } catch (error) {
-      // Fallback to direct recovery transport if shared MailService transport fails unexpectedly
-      try {
-        await this.sendPasswordResetEmail({
-          to: user.email,
-          fullName: user.full_name,
-          otpCode,
-          resetLink,
-          ttlMinutes: Math.round(PASSWORD_RESET_TTL_SECONDS / 60),
-        });
-      } catch (fallbackErr) {
-        throw new ApiDomainException(
-          HttpStatus.SERVICE_UNAVAILABLE,
-          ErrorCode.DEPENDENCY_UNAVAILABLE,
-          'Không thể gửi email khôi phục mật khẩu qua máy chủ SMTP lúc này.',
-          {
-            detail:
-              fallbackErr instanceof Error
-                ? fallbackErr.message
-                : error instanceof Error
-                  ? error.message
-                  : String(error),
-          },
-        );
-      }
+      throw new ApiDomainException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.DEPENDENCY_UNAVAILABLE,
+        'Không thể gửi email khôi phục mật khẩu qua máy chủ SMTP lúc này.',
+        { detail: error instanceof Error ? error.message : String(error) },
+      );
     }
 
     await this.audit.record({
@@ -1175,13 +1540,17 @@ export class AuthService {
         );
       }
 
-      const updatedUser = await tx.query<Pick<UserDbRow, 'id' | 'email' | 'permission_version'>>(
+      const updatedUser = await tx.query<
+        Pick<UserDbRow, 'id' | 'email' | 'full_name' | 'permission_version'>
+      >(
         `UPDATE users
          SET password_hash = $1,
+             must_change_password = FALSE,
+             password_changed_at = NOW(),
              permission_version = permission_version + 1,
              updated_at = NOW()
          WHERE id = $2
-         RETURNING id, email, permission_version`,
+         RETURNING id, email, full_name, permission_version`,
         [newPasswordHash, stored.userId],
       );
       if (updatedUser.rows.length === 0) {
@@ -1229,6 +1598,8 @@ export class AuthService {
 
       return {
         userId: stored.userId,
+        email: updatedUser.rows[0].email,
+        fullName: updatedUser.rows[0].full_name ?? 'Quý khách',
         permissionVersion: newPermVersion,
         sessions: activeSessions.rows,
       };
@@ -1240,6 +1611,14 @@ export class AuthService {
       txResult.sessions,
     );
     this.clearAuthCookies(req, res);
+
+    await this.notifyPasswordChangedNonFatal({
+      userId: txResult.userId,
+      to: txResult.email,
+      fullName: txResult.fullName,
+      ipAddress,
+      flowLabelVi: 'Khôi phục mật khẩu qua Email OTP',
+    });
 
     return {
       reset: true,
@@ -1277,6 +1656,15 @@ export class AuthService {
     }
 
     const userRow = userRes.rows[0];
+    const requiresMfa = isMfaRequiredForRoles(authUser.roles) || Boolean(userRow.mfa_enabled);
+    if (requiresMfa && authUser.mfaVerified !== true && !userRow.must_change_password) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Tài khoản yêu cầu xác thực 2 lớp (2FA) trước khi đổi mật khẩu.',
+      );
+    }
+
     const authProvider = (userRow.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
     if (authProvider !== AuthProvider.LOCAL) {
       throw new ApiDomainException(
@@ -1287,13 +1675,36 @@ export class AuthService {
       );
     }
 
+    const stepUpHash = sha256Hex(authUser.sub);
+    const priorStepUpFailures = await this.getScopedAttemptsSafe('stepup', stepUpHash);
+    if (priorStepUpFailures >= STEPUP_MAX_FAILED_ATTEMPTS) {
+      throw this.buildPasswordLockoutException(
+        'Tài khoản tạm thời bị khóa xác nhận mật khẩu 15 phút do nhập sai quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+        STEPUP_MAX_FAILED_ATTEMPTS,
+        STEPUP_LOCKOUT_TTL_SECONDS,
+      );
+    }
+
     if (!verifyPassword(input.currentPassword, userRow.password_hash)) {
+      const failures = await this.incrementScopedAttemptsSafe(
+        'stepup',
+        stepUpHash,
+        STEPUP_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= STEPUP_MAX_FAILED_ATTEMPTS) {
+        throw this.buildPasswordLockoutException(
+          'Tài khoản tạm thời bị khóa xác nhận mật khẩu 15 phút do nhập sai quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+          STEPUP_MAX_FAILED_ATTEMPTS,
+          STEPUP_LOCKOUT_TTL_SECONDS,
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
         'Mật khẩu hiện tại không chính xác.',
       );
     }
+    await this.resetScopedAttemptsSafe('stepup', stepUpHash);
 
     const newPasswordHash = hashPassword(input.newPassword);
     const correlationId = getCorrelationIdFromRequest(req);
@@ -1303,6 +1714,8 @@ export class AuthService {
       const updatedUser = await tx.query<UserDbRow>(
         `UPDATE users
          SET password_hash = $1,
+             must_change_password = FALSE,
+             password_changed_at = NOW(),
              permission_version = permission_version + 1,
              updated_at = NOW()
          WHERE id = $2
@@ -1362,11 +1775,23 @@ export class AuthService {
       authUser.jti,
     );
 
+    const nextMfaVerified = Boolean(authUser.mfaVerified);
+    const nextRequiresMfa =
+      isMfaRequiredForRoles(txResult.userSummary.roles) || Boolean(userRow.mfa_enabled);
     const { accessToken, csrfToken } = await this.createFreshSessionAndTokens({
       user: txResult.userSummary,
-      mfaVerified: Boolean(authUser.mfaVerified),
+      mfaVerified: nextMfaVerified,
+      mfaRequired: nextRequiresMfa && !nextMfaVerified,
       req,
       res,
+    });
+
+    await this.notifyPasswordChangedNonFatal({
+      userId: txResult.userSummary.id,
+      to: txResult.userSummary.email,
+      fullName: txResult.userSummary.fullName,
+      ipAddress,
+      flowLabelVi: 'Đổi mật khẩu trực tiếp trong Tài khoản',
     });
 
     return {
@@ -1378,7 +1803,48 @@ export class AuthService {
     };
   }
 
-  private enforceForgotPasswordRateLimit(bucketKey: string, limit: number): void {
+  private async notifyPasswordChangedNonFatal(params: {
+    userId: string;
+    to: string;
+    fullName: string;
+    ipAddress?: string | null;
+    flowLabelVi: string;
+  }): Promise<void> {
+    if (typeof this.mail?.sendPasswordChangedConfirmationEmail !== 'function') {
+      return;
+    }
+    try {
+      await this.mail.sendPasswordChangedConfirmationEmail({
+        to: params.to,
+        fullName: params.fullName,
+        changedAtIso: new Date().toISOString(),
+        maskedIp: maskClientIpForSecurityEmail(params.ipAddress),
+        flowLabelVi: params.flowLabelVi,
+      });
+    } catch {
+      // Non-fatal: SMTP failure must never roll back an already-committed password rotation
+    }
+  }
+
+  private async enforceForgotPasswordRateLimit(bucketKey: string, limit: number): Promise<void> {
+    const windowSeconds = Math.max(1, Math.ceil(FORGOT_PASSWORD_WINDOW_MS / 1000));
+    if (typeof this.redis.incrementScopedAttempts === 'function') {
+      const count = await this.redis.incrementScopedAttempts(
+        'forgot_pwd',
+        sha256Hex(bucketKey),
+        windowSeconds,
+      );
+      if (count > limit) {
+        throw new ApiDomainException(
+          HttpStatus.TOO_MANY_REQUESTS,
+          ErrorCode.RATE_LIMITED,
+          `Bạn đã yêu cầu khôi phục mật khẩu quá nhiều lần. Vui lòng thử lại sau ${windowSeconds} giây.`,
+          { retryAfterSeconds: windowSeconds },
+        );
+      }
+      return;
+    }
+
     const now = Date.now();
     const cutoff = now - FORGOT_PASSWORD_WINDOW_MS;
     const existing = this.forgotPasswordWindows.get(bucketKey) ?? [];
@@ -1440,70 +1906,6 @@ export class AuthService {
     ]);
   }
 
-  private getRecoveryMailTransporter(): nodemailer.Transporter {
-    if (!this.recoveryTransporter) {
-      const { host, port, secure, user, pass } = this.config.smtp;
-      const hasAuth = Boolean(user && pass);
-      const useLocalMailpitMode = !hasAuth && isLocalSmtpHost(host);
-      this.recoveryTransporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: useLocalMailpitMode ? false : secure,
-        ...(useLocalMailpitMode ? { ignoreTLS: true } : { requireTLS: !secure }),
-        ...(hasAuth ? { auth: { user, pass } } : {}),
-        connectionTimeout: useLocalMailpitMode ? 5000 : 15000,
-        greetingTimeout: useLocalMailpitMode ? 5000 : 15000,
-        socketTimeout: useLocalMailpitMode ? 8000 : 15000,
-      });
-    }
-    return this.recoveryTransporter;
-  }
-
-  private async sendPasswordResetEmail(params: {
-    to: string;
-    fullName: string;
-    otpCode: string;
-    resetLink: string;
-    ttlMinutes: number;
-  }): Promise<void> {
-    const { to, fullName, otpCode, resetLink, ttlMinutes } = params;
-    const subject = `[TryVibe · Fashion Atelier] Mã khôi phục mật khẩu: ${otpCode}`;
-    const text = [
-      `Xin chào ${fullName},`,
-      '',
-      'Chúng tôi nhận được yêu cầu đặt lại mật khẩu cho tài khoản Fashion Atelier của bạn.',
-      `Mã khôi phục 6 chữ số của bạn là: ${otpCode}`,
-      '',
-      `Hoặc mở trực tiếp liên kết đặt lại mật khẩu: ${resetLink}`,
-      '',
-      `Mã khôi phục có hiệu lực trong ${ttlMinutes} phút và chỉ sử dụng một lần.`,
-      'Nếu bạn không thực hiện yêu cầu này, vui lòng bỏ qua email này.',
-      '',
-      'Trân trọng,',
-      'TryVibe · Fashion Atelier Security Team',
-    ].join('\n');
-
-    const html = [
-      '<div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;padding:28px;border:1px solid #d6c5a7;border-radius:12px;background:#fbf7ef;color:#1c1410">',
-      '<p style="letter-spacing:0.18em;font-size:11px;text-transform:uppercase;color:#8a672c;margin:0 0 10px">TryVibe · Fashion Atelier · Khôi phục mật khẩu</p>',
-      `<h2 style="font-size:22px;font-weight:600;margin:0 0 12px;color:#1c1410">Xin chào ${escapeHtml(fullName)},</h2>`,
-      '<p style="font-size:14px;line-height:1.65;margin:0 0 16px;color:#3d2f27">Sử dụng mã OTP 6 chữ số dưới đây tại trang <strong>/quen-mat-khau</strong> để đặt lại mật khẩu tài khoản của bạn:</p>',
-      `<div style="font-size:34px;font-weight:700;letter-spacing:0.28em;text-align:center;padding:18px 20px;background:#ffffff;border:1px solid #b08a4a;border-radius:10px;color:#1c1410;margin:0 0 18px">${escapeHtml(otpCode)}</div>`,
-      `<p style="text-align:center;margin:0 0 18px"><a href="${escapeHtml(resetLink)}" style="display:inline-block;padding:12px 24px;border-radius:999px;background:#1c1410;color:#ebcf8f;text-decoration:none;font-size:13px;font-weight:600;letter-spacing:0.08em">Mở trang Đặt lại mật khẩu</a></p>`,
-      `<p style="font-size:13px;color:#6b5b4c;line-height:1.55;margin:0">Mã có hiệu lực trong <strong>${ttlMinutes} phút</strong> và chỉ dùng 1 lần. Khi đặt lại mật khẩu thành công, toàn bộ phiên đăng nhập cũ sẽ tự động đăng xuất.</p>`,
-      '</div>',
-    ].join('');
-
-    const transporter = this.getRecoveryMailTransporter();
-    await transporter.sendMail({
-      from: this.config.smtp.from,
-      to,
-      subject,
-      text,
-      html,
-    });
-  }
-
   async getMe(authUser: JwtAccessPayload): Promise<UserSummaryDto> {
     const summary = await this.loadUserSummaryById(authUser.sub, undefined, authUser.mfaVerified);
     if (!summary) {
@@ -1514,6 +1916,747 @@ export class AuthService {
       );
     }
     return summary;
+  }
+
+  /**
+   * Step-Up Password Re-Verification for sensitive agency settings (Banking, Legal/E-Invoice, SMTP/OAuth)
+   * and account email/recovery-code mutations.
+   */
+  async verifyStepUpPassword(
+    userId: string,
+    currentPassword?: string,
+  ): Promise<InternalVerifyStepUpResponse> {
+    if (!currentPassword || currentPassword.trim().length === 0) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.STEP_UP_AUTH_REQUIRED,
+        'Thao tác bảo mật quan trọng yêu cầu nhập lại mật khẩu hiện tại để xác nhận.',
+      );
+    }
+
+    const userRes = await this.db.query<
+      Pick<
+        UserDbRow,
+        'id' | 'password_hash' | 'auth_provider' | 'status' | 'is_active' | 'deleted_at'
+      >
+    >(
+      'SELECT id, password_hash, auth_provider, status, is_active, deleted_at FROM users WHERE id = $1 LIMIT 1',
+      [userId],
+    );
+
+    if (userRes.rows.length === 0) {
+      throw new ApiDomainException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        'Không tìm thấy tài khoản người dùng.',
+      );
+    }
+
+    const userRow = userRes.rows[0]!;
+    if (
+      userRow.status !== UserStatus.ACTIVE ||
+      userRow.is_active === false ||
+      Boolean(userRow.deleted_at)
+    ) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.PERMISSION_REVOKED,
+        'Tài khoản đã bị khóa hoặc ngừng hoạt động.',
+      );
+    }
+
+    const authProvider = (userRow.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
+    if (authProvider !== AuthProvider.LOCAL) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.OAUTH_ONLY_ACCOUNT,
+        'Tài khoản này đăng nhập qua Google/GitHub nên không có mật khẩu nội bộ để xác thực bước cao.',
+      );
+    }
+
+    const stepUpHash = sha256Hex(userId);
+    const priorFailures = await this.getScopedAttemptsSafe('stepup', stepUpHash);
+    if (priorFailures >= STEPUP_MAX_FAILED_ATTEMPTS) {
+      throw this.buildPasswordLockoutException(
+        'Tài khoản tạm thời bị khóa xác nhận mật khẩu 15 phút do nhập sai quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+        STEPUP_MAX_FAILED_ATTEMPTS,
+        STEPUP_LOCKOUT_TTL_SECONDS,
+      );
+    }
+
+    if (!verifyPassword(currentPassword, userRow.password_hash)) {
+      const failures = await this.incrementScopedAttemptsSafe(
+        'stepup',
+        stepUpHash,
+        STEPUP_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= STEPUP_MAX_FAILED_ATTEMPTS) {
+        throw this.buildPasswordLockoutException(
+          'Tài khoản tạm thời bị khóa xác nhận mật khẩu 15 phút do nhập sai quá 10 lần liên tiếp. Vui lòng thử lại sau.',
+          STEPUP_MAX_FAILED_ATTEMPTS,
+          STEPUP_LOCKOUT_TTL_SECONDS,
+        );
+      }
+      throw new ApiDomainException(
+        HttpStatus.UNAUTHORIZED,
+        ErrorCode.STEP_UP_AUTH_REQUIRED,
+        'Mật khẩu xác nhận không chính xác. Vui lòng kiểm tra lại.',
+      );
+    }
+    await this.resetScopedAttemptsSafe('stepup', stepUpHash);
+
+    return {
+      verified: true,
+      userId,
+      verifiedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Checks whether any non-deleted `SUPER_ADMIN` exists in `auth_db`.
+   * Opens the First-Run Owner Claim Gate ONLY when `superAdminCount === 0`.
+   */
+  async getFirstRunStatus(): Promise<FirstRunStatusResponse> {
+    const countRes = await this.db.query<{ cnt: string | number }>(
+      `SELECT COUNT(*)::int AS cnt
+       FROM users u
+       INNER JOIN user_roles ur ON ur.user_id = u.id
+       INNER JOIN roles r ON r.id = ur.role_id
+       WHERE r.code = $1
+         AND u.deleted_at IS NULL`,
+      [Role.SUPER_ADMIN],
+    );
+    const superAdminCount = Number(countRes.rows[0]?.cnt ?? 0);
+    const needsOwnerSetup = superAdminCount === 0;
+
+    let agencyDisplayName: string = BRAND_IDENTITY.fullName;
+    if (this.agencyVault) {
+      try {
+        const profile = await this.agencyVault.getPublicAgencyProfile();
+        if (profile.agencyDisplayName) {
+          agencyDisplayName = profile.agencyDisplayName;
+        }
+      } catch {
+        // Fallback to default brand identity when vault is not yet initialized
+      }
+    }
+
+    return {
+      needsOwnerSetup,
+      ownerClaimed: !needsOwnerSetup,
+      agencyDisplayName,
+    };
+  }
+
+  /**
+   * One-way transactional First-Run Owner Activation:
+   * - Acquires PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`)
+   * - Fails closed with `403 OWNER_ALREADY_CLAIMED` if any non-deleted `SUPER_ADMIN` exists
+   * - Creates `SUPER_ADMIN`, generates 8 `TV-XXXX-XXXX` emergency recovery codes (storing ONLY SHA-256 hashes)
+   * - Persists `agencyDisplayName` & `sellerLegalName` into the `legal_einvoice` AES-256-GCM vault
+   */
+  async claimFirstRunOwner(
+    input: FirstRunClaimOwnerRequest,
+    req: Request,
+    res: Response,
+  ): Promise<FirstRunClaimOwnerResponse> {
+    assertStrongPassword(input.password);
+
+    const email = input.email.trim().toLowerCase();
+    const fullName = input.fullName.trim();
+    const phone = input.phone?.trim() || null;
+    const agencyDisplayName =
+      input.agencyDisplayName?.trim() ||
+      input.agencyLegalName?.trim() ||
+      input.sellerLegalName?.trim() ||
+      BRAND_IDENTITY.fullName;
+    const sellerLegalName =
+      input.sellerLegalName?.trim() ||
+      input.agencyLegalName?.trim() ||
+      input.agencyDisplayName?.trim() ||
+      'CÔNG TY TNHH THỜI TRANG TRYVIBE FASHION STORE';
+
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = this.getClientIp(req);
+
+    // Ensure canonical RBAC roles & permissions exist even on an unbootstrapped clean DB
+    const roleCheck = await this.db.query<{ id: string }>(
+      'SELECT id FROM roles WHERE code = $1 LIMIT 1',
+      [Role.SUPER_ADMIN],
+    );
+    if (roleCheck.rows.length === 0) {
+      await syncRbacRolesAndPermissions(
+        this.db as unknown as Parameters<typeof syncRbacRolesAndPermissions>[0],
+      );
+    }
+
+    const { plaintextCodes, storedCodes } = generateEmergencyRecoveryCodes(8, 'TV');
+    const userId = crypto.randomUUID();
+    const passwordHash = hashPassword(input.password);
+    const referralCode = deterministicReferralCode(`${userId}:${email}`);
+
+    const ownerSummary = await this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1)', [FIRST_RUN_ADVISORY_LOCK_KEY]);
+
+      const superAdminRoleRes = await tx.query<{ id: string }>(
+        'SELECT id FROM roles WHERE code = $1 FOR UPDATE',
+        [Role.SUPER_ADMIN],
+      );
+      if (superAdminRoleRes.rows.length === 0) {
+        throw new Error('SUPER_ADMIN role missing from roles table.');
+      }
+      const superAdminRoleId = superAdminRoleRes.rows[0]!.id;
+
+      const existingOwnerRes = await tx.query<{ id: string }>(
+        `SELECT u.id
+         FROM users u
+         INNER JOIN user_roles ur ON ur.user_id = u.id
+         INNER JOIN roles r ON r.id = ur.role_id
+         WHERE r.code = $1
+           AND u.deleted_at IS NULL
+         LIMIT 1`,
+        [Role.SUPER_ADMIN],
+      );
+      if (existingOwnerRes.rows.length > 0) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.OWNER_ALREADY_CLAIMED,
+          'Tài khoản Chủ đại lý đã được kích hoạt trước đó. Màn hình kích hoạt lần đầu đã khóa vĩnh viễn.',
+        );
+      }
+
+      const conflictEmailRes = await tx.query<{ id: string }>(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+        [email],
+      );
+      if (conflictEmailRes.rows.length > 0) {
+        throw new ApiDomainException(
+          HttpStatus.CONFLICT,
+          ErrorCode.CONFLICT,
+          'Địa chỉ Email này đã tồn tại trong hệ thống.',
+        );
+      }
+
+      if (phone) {
+        const conflictPhoneRes = await tx.query<{ id: string }>(
+          'SELECT id FROM users WHERE phone = $1 LIMIT 1',
+          [phone],
+        );
+        if (conflictPhoneRes.rows.length > 0) {
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            'Số điện thoại này đã được sử dụng trong hệ thống.',
+          );
+        }
+      }
+
+      await tx.query(
+        `INSERT INTO users (
+           id, email, phone, password_hash, full_name, status, is_active, deleted_at,
+           must_change_password, password_changed_at,
+           mfa_enabled, permission_version, loyalty_tier, cod_trust_score, supplier_id,
+           referral_code
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, TRUE, NULL,
+           FALSE, NOW(),
+           FALSE, 1, $7, 100, NULL,
+           $8
+         )`,
+        [
+          userId,
+          email,
+          phone,
+          passwordHash,
+          fullName,
+          UserStatus.ACTIVE,
+          LoyaltyTier.BRONZE,
+          referralCode,
+        ],
+      );
+
+      await tx.query(
+        `INSERT INTO user_roles (user_id, role_id)
+         VALUES ($1, $2)
+         ON CONFLICT (user_id, role_id) DO NOTHING`,
+        [userId, superAdminRoleId],
+      );
+
+      // Persist ONLY SHA-256 hashes of the 8 TV-XXXX-XXXX emergency recovery codes
+      await tx.query(
+        `INSERT INTO two_factor_auth (
+           user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at
+         ) VALUES ($1, 'EMAIL_OTP', NULL, $2::jsonb, NULL)
+         ON CONFLICT (user_id) DO UPDATE
+         SET recovery_codes_jsonb = EXCLUDED.recovery_codes_jsonb`,
+        [userId, JSON.stringify(storedCodes)],
+      );
+
+      await tx.query(
+        `INSERT INTO tryon_quotas (user_id, daily_limit, used_today, reset_at)
+         VALUES ($1, $2, 0, NOW() + INTERVAL '1 day')
+         ON CONFLICT (user_id) DO NOTHING`,
+        [userId, getDailyTryOnLimitForTier(LoyaltyTier.BRONZE)],
+      );
+
+      await tx.query(
+        `INSERT INTO loyalty_wallets (
+           user_id, available_points, pending_points, lifetime_earned_points,
+           lifetime_spent_points, lifetime_spend_vnd, current_tier, tier_updated_at
+         ) VALUES ($1, 0, 0, 0, 0, 0, $2, NOW())
+         ON CONFLICT (user_id) DO NOTHING`,
+        [userId, LoyaltyTier.BRONZE],
+      );
+
+      if (this.agencyVault) {
+        await this.agencyVault.updateGroup(
+          {
+            group: 'legal_einvoice',
+            input: {
+              skipLiveVerify: true,
+              clearSecretFields: [],
+              payload: {
+                agencyDisplayName,
+                sellerLegalName,
+                billingEmail: email,
+                ...(phone ? { hotlinePhone: phone } : {}),
+              },
+            },
+            actorId: userId,
+            actorEmail: email,
+            correlationId,
+            ipAddress,
+          },
+          tx,
+        );
+      }
+
+      const summary = await this.loadUserSummaryById(userId, tx, true);
+      if (!summary) {
+        throw new Error('Failed to load newly activated SUPER_ADMIN owner.');
+      }
+
+      await this.audit.record(
+        {
+          actorId: userId,
+          actorEmail: email,
+          actorType: AuditActorType.USER,
+          action: 'FIRST_RUN_OWNER_CLAIMED',
+          resourceType: 'user',
+          resourceId: userId,
+          afterJsonb: {
+            email,
+            fullName,
+            phone,
+            role: Role.SUPER_ADMIN,
+            agencyDisplayName,
+            sellerLegalName,
+            emergencyRecoveryCodesIssued: plaintextCodes.length,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return summary;
+    });
+
+    await this.redis.setUserPermissionVersion(ownerSummary.id, ownerSummary.permissionVersion);
+    await this.redis.setUserLocked(ownerSummary.id, false);
+
+    const { accessToken, csrfToken, refreshToken } = await this.createFreshSessionAndTokens({
+      user: ownerSummary,
+      mfaVerified: true,
+      req,
+      res,
+    });
+    const includeRefreshToken = this.isMobileClientRequest(req);
+
+    return {
+      session: {
+        accessToken,
+        csrfToken,
+        ...(includeRefreshToken ? { refreshToken } : {}),
+        mfaRequired: false,
+        user: ownerSummary,
+      },
+      emergencyRecoveryCodes: plaintextCodes,
+    };
+  }
+
+  /**
+   * Resets an account password offline/online using a one-time `TV-XXXX-XXXX` Emergency Recovery Code
+   * (without requiring Gmail SMTP to be configured). Consumes the code atomically and revokes all sessions.
+   */
+  async resetPasswordWithRecoveryCode(
+    input: EmergencyRecoveryResetPasswordRequest,
+    req: Request,
+    res?: Response,
+  ): Promise<EmergencyRecoveryResetPasswordResponse> {
+    const email = input.email.trim().toLowerCase();
+    const ipAddress = this.getClientIp(req) || '127.0.0.1';
+    const correlationId = getCorrelationIdFromRequest(req);
+
+    await this.enforceForgotPasswordRateLimit(`rec_ip:${ipAddress}`, FORGOT_PASSWORD_IP_LIMIT);
+    await this.enforceForgotPasswordRateLimit(
+      `rec_email:${sha256Hex(email)}`,
+      FORGOT_PASSWORD_EMAIL_LIMIT,
+    );
+
+    assertStrongPassword(input.newPassword);
+
+    const normalizedCandidate = normalizeRecoveryCode(input.recoveryCode);
+    const candidateHashNormalized = sha256Hex(normalizedCandidate);
+    const candidateHashRawUpper = sha256Hex(input.recoveryCode.trim().toUpperCase());
+    const newPasswordHash = hashPassword(input.newPassword);
+
+    const txResult = await this.db.transaction(async (tx) => {
+      const userRes = await tx.query<UserDbRow>(
+        'SELECT * FROM users WHERE LOWER(email) = LOWER($1) FOR UPDATE',
+        [email],
+      );
+      if (userRes.rows.length === 0) {
+        throw new ApiDomainException(
+          HttpStatus.UNAUTHORIZED,
+          ErrorCode.RECOVERY_CODE_INVALID,
+          'Email hoặc Mã khôi phục khẩn cấp không chính xác, hoặc mã này đã được sử dụng.',
+        );
+      }
+
+      const userRow = userRes.rows[0]!;
+      if (
+        userRow.status !== UserStatus.ACTIVE ||
+        userRow.is_active === false ||
+        Boolean(userRow.deleted_at)
+      ) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.PERMISSION_REVOKED,
+          'Tài khoản đã bị khóa hoặc vô hiệu hóa.',
+        );
+      }
+
+      const authProvider = (userRow.auth_provider ?? AuthProvider.LOCAL).toUpperCase();
+      if (authProvider !== AuthProvider.LOCAL) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.OAUTH_ONLY_ACCOUNT,
+          'Tài khoản đăng nhập qua Google/GitHub không sử dụng mật khẩu nội bộ.',
+        );
+      }
+
+      const tfaRes = await tx.query<TwoFactorRow>(
+        'SELECT * FROM two_factor_auth WHERE user_id = $1 FOR UPDATE',
+        [userRow.id],
+      );
+      if (tfaRes.rows.length === 0) {
+        throw new ApiDomainException(
+          HttpStatus.UNAUTHORIZED,
+          ErrorCode.RECOVERY_CODE_INVALID,
+          'Email hoặc Mã khôi phục khẩn cấp không chính xác, hoặc mã này đã được sử dụng.',
+        );
+      }
+
+      const recoveryCodes = parseRecoveryCodes(tfaRes.rows[0]!.recovery_codes_jsonb);
+      const matchedIdx = recoveryCodes.findIndex(
+        (entry) =>
+          !entry.used &&
+          (constantTimeEqualString(entry.hash, candidateHashNormalized) ||
+            constantTimeEqualString(entry.hash, candidateHashRawUpper)),
+      );
+
+      if (matchedIdx === -1) {
+        throw new ApiDomainException(
+          HttpStatus.UNAUTHORIZED,
+          ErrorCode.RECOVERY_CODE_INVALID,
+          'Email hoặc Mã khôi phục khẩn cấp không chính xác, hoặc mã này đã được sử dụng.',
+        );
+      }
+
+      // Single-use consumption
+      recoveryCodes[matchedIdx]!.used = true;
+      const remainingRecoveryCodes = recoveryCodes.filter((entry) => !entry.used).length;
+
+      await tx.query(
+        'UPDATE two_factor_auth SET recovery_codes_jsonb = $1::jsonb WHERE user_id = $2',
+        [JSON.stringify(recoveryCodes), userRow.id],
+      );
+
+      const updatedUserRes = await tx.query<{ permission_version: number }>(
+        `UPDATE users
+         SET password_hash = $1,
+             must_change_password = FALSE,
+             password_changed_at = NOW(),
+             permission_version = permission_version + 1,
+             updated_at = NOW()
+         WHERE id = $2
+         RETURNING permission_version`,
+        [newPasswordHash, userRow.id],
+      );
+
+      const revokedSessions = await tx.query<{
+        token_family_id: string;
+        last_access_jti: string | null;
+      }>(
+        `UPDATE auth_sessions
+         SET revoked = TRUE
+         WHERE user_id = $1 AND revoked = FALSE
+         RETURNING token_family_id, last_access_jti`,
+        [userRow.id],
+      );
+
+      const nextPermissionVersion = Number(
+        updatedUserRes.rows[0]?.permission_version ?? Number(userRow.permission_version) + 1,
+      );
+
+      await this.audit.record(
+        {
+          actorId: userRow.id,
+          actorEmail: userRow.email,
+          actorType: AuditActorType.USER,
+          action: 'PASSWORD_RESET_BY_RECOVERY_CODE',
+          resourceType: 'user',
+          resourceId: userRow.id,
+          afterJsonb: {
+            remainingRecoveryCodes,
+            permissionVersion: nextPermissionVersion,
+            revokedSessionsCount: revokedSessions.rows.length,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return {
+        userId: userRow.id,
+        email: userRow.email,
+        fullName: userRow.full_name ?? 'Quý khách',
+        permissionVersion: nextPermissionVersion,
+        sessions: revokedSessions.rows,
+        remainingRecoveryCodes,
+      };
+    });
+
+    await this.revokeAllSessionsInRedis(
+      txResult.userId,
+      txResult.permissionVersion,
+      txResult.sessions,
+    );
+    if (res) {
+      this.clearAuthCookies(req, res);
+    }
+
+    await this.notifyPasswordChangedNonFatal({
+      userId: txResult.userId,
+      to: txResult.email,
+      fullName: txResult.fullName,
+      ipAddress,
+      flowLabelVi: 'Khôi phục mật khẩu bằng Mã khẩn cấp (Recovery Code)',
+    });
+
+    return {
+      reset: true,
+      remainingRecoveryCodes: txResult.remainingRecoveryCodes,
+      message:
+        'Khôi phục mật khẩu bằng Mã khẩn cấp thành công. Toàn bộ phiên đăng nhập cũ đã được đăng xuất; vui lòng đăng nhập bằng mật khẩu mới.',
+    };
+  }
+
+  /**
+   * Regenerates 8 fresh `TV-XXXX-XXXX` Emergency Recovery Codes after Step-Up Password verification,
+   * invalidating any previously issued unused recovery codes while preserving existing TOTP config.
+   */
+  async regenerateMyRecoveryCodes(
+    userId: string,
+    currentPassword: string,
+    req: Request,
+  ): Promise<RegenerateRecoveryCodesResponse> {
+    await this.verifyStepUpPassword(userId, currentPassword);
+
+    const { plaintextCodes, storedCodes } = generateEmergencyRecoveryCodes(8, 'TV');
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = this.getClientIp(req);
+    const generatedAt = new Date().toISOString();
+
+    await this.db.transaction(async (tx) => {
+      const userRes = await tx.query<Pick<UserDbRow, 'id' | 'email'>>(
+        'SELECT id, email FROM users WHERE id = $1 FOR UPDATE',
+        [userId],
+      );
+      if (userRes.rows.length === 0) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy tài khoản người dùng.',
+        );
+      }
+
+      await tx.query(
+        `INSERT INTO two_factor_auth (
+           user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at
+         ) VALUES ($1, 'EMAIL_OTP', NULL, $2::jsonb, NULL)
+         ON CONFLICT (user_id) DO UPDATE
+         SET recovery_codes_jsonb = EXCLUDED.recovery_codes_jsonb`,
+        [userId, JSON.stringify(storedCodes)],
+      );
+
+      await this.audit.record(
+        {
+          actorId: userId,
+          actorEmail: userRes.rows[0]!.email,
+          actorType: AuditActorType.USER,
+          action: 'RECOVERY_CODES_REGENERATED',
+          resourceType: 'two_factor_auth',
+          resourceId: userId,
+          afterJsonb: {
+            issuedCount: plaintextCodes.length,
+            generatedAt,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+    });
+
+    return {
+      emergencyRecoveryCodes: plaintextCodes,
+      generatedAt,
+    };
+  }
+
+  /**
+   * Self-service profile update for any authenticated user (`fullName`, `phone`, `email`).
+   * Changing `email` requires `currentPassword` step-up verification.
+   */
+  async updateMyProfile(
+    userId: string,
+    input: UpdateMyAccountProfileRequest,
+    req: Request,
+    mfaVerifiedOverride?: boolean,
+  ): Promise<ExtendedUserSummaryDto> {
+    const userRes = await this.db.query<UserDbRow>(
+      'SELECT * FROM users WHERE id = $1 LIMIT 1',
+      [userId],
+    );
+    if (userRes.rows.length === 0) {
+      throw new ApiDomainException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        'Không tìm thấy tài khoản người dùng.',
+      );
+    }
+
+    const current = userRes.rows[0]!;
+    const rolesRes = await this.db.query<{ code: string }>(
+      `SELECT r.code
+       FROM roles r
+       INNER JOIN user_roles ur ON ur.role_id = r.id
+       WHERE ur.user_id = $1`,
+      [userId],
+    );
+    const userRoles = rolesRes.rows
+      .map((r) => r.code)
+      .filter((code): code is Role => VALID_ROLE_SET.has(code));
+    const requiresMfa = isMfaRequiredForRoles(userRoles) || Boolean(current.mfa_enabled);
+    if (requiresMfa && mfaVerifiedOverride !== true) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Tài khoản yêu cầu xác thực 2 lớp (2FA) trước khi cập nhật thông tin tài khoản.',
+      );
+    }
+
+    const nextFullName =
+      input.fullName !== undefined ? input.fullName.trim() : current.full_name;
+    const nextPhone =
+      input.phone !== undefined
+        ? input.phone && input.phone.trim().length > 0
+          ? input.phone.trim()
+          : null
+        : current.phone;
+    const nextEmail =
+      input.email !== undefined ? input.email.trim().toLowerCase() : current.email.toLowerCase();
+
+    const emailChanged = nextEmail !== current.email.toLowerCase();
+    if (emailChanged) {
+      await this.verifyStepUpPassword(userId, input.currentPassword);
+
+      const emailConflict = await this.db.query<{ id: string }>(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1',
+        [nextEmail, userId],
+      );
+      if (emailConflict.rows.length > 0) {
+        throw new ApiDomainException(
+          HttpStatus.CONFLICT,
+          ErrorCode.CONFLICT,
+          'Địa chỉ Email mới đã được sử dụng bởi một tài khoản khác.',
+        );
+      }
+    }
+
+    if (nextPhone && nextPhone !== current.phone) {
+      const phoneConflict = await this.db.query<{ id: string }>(
+        'SELECT id FROM users WHERE phone = $1 AND id <> $2 LIMIT 1',
+        [nextPhone, userId],
+      );
+      if (phoneConflict.rows.length > 0) {
+        throw new ApiDomainException(
+          HttpStatus.CONFLICT,
+          ErrorCode.CONFLICT,
+          'Số điện thoại mới đã được sử dụng bởi một tài khoản khác.',
+        );
+      }
+    }
+
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = this.getClientIp(req);
+
+    return this.db.transaction(async (tx) => {
+      await tx.query(
+        `UPDATE users
+         SET full_name = $1,
+             phone = $2,
+             email = $3,
+             updated_at = NOW()
+         WHERE id = $4`,
+        [nextFullName, nextPhone, nextEmail, userId],
+      );
+
+      const updatedSummary = await this.loadUserSummaryById(userId, tx, mfaVerifiedOverride);
+      if (!updatedSummary) {
+        throw new Error('Failed to reload profile after update.');
+      }
+
+      await this.audit.record(
+        {
+          actorId: userId,
+          actorEmail: updatedSummary.email,
+          actorType: AuditActorType.USER,
+          action: 'MY_PROFILE_UPDATED',
+          resourceType: 'user',
+          resourceId: userId,
+          beforeJsonb: {
+            fullName: current.full_name,
+            email: current.email,
+            phone: current.phone,
+          },
+          afterJsonb: {
+            fullName: updatedSummary.fullName,
+            email: updatedSummary.email,
+            phone: updatedSummary.phone,
+            emailChanged,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return updatedSummary;
+    });
   }
 
   async setupTotp(
@@ -1561,7 +2704,7 @@ export class AuthService {
       const secret = generateTotpSecret(20);
       const encryptedSecret = encryptTotpSecret(secret, this.config.security.mfaEncryptionKey);
       const { plaintextCodes, storedCodes } = generateRecoveryCodes(8);
-      const otpauthUri = buildOtpAuthUri(authUser.email, secret, 'Fashion Atelier');
+      const otpauthUri = buildOtpAuthUri(authUser.email, secret, 'TryVibe Fashion Store');
       const qrSvgDataUrl = buildQrSvgDataUrl(otpauthUri, secret);
 
       await tx.query(
@@ -1584,12 +2727,138 @@ export class AuthService {
     });
   }
 
+  private async getTotpFailedAttemptsSafe(userId: string): Promise<number> {
+    return typeof this.redis.getTotpFailedAttempts === 'function'
+      ? this.redis.getTotpFailedAttempts(userId)
+      : 0;
+  }
+
+  private async incrementTotpFailedAttemptsSafe(
+    userId: string,
+    ttlSeconds: number = TOTP_LOCKOUT_TTL_SECONDS,
+  ): Promise<number> {
+    return typeof this.redis.incrementTotpFailedAttempts === 'function'
+      ? this.redis.incrementTotpFailedAttempts(userId, ttlSeconds)
+      : 0;
+  }
+
+  private async resetTotpFailedAttemptsSafe(userId: string): Promise<void> {
+    if (typeof this.redis.resetTotpFailedAttempts === 'function') {
+      await this.redis.resetTotpFailedAttempts(userId);
+    }
+  }
+
+  private async getLastTotpCounterSafe(stepKey: string): Promise<number | null> {
+    return typeof this.redis.getLastTotpCounter === 'function'
+      ? this.redis.getLastTotpCounter(stepKey)
+      : null;
+  }
+
+  private async setLastTotpCounterSafe(
+    stepKey: string,
+    counter: number,
+    ttlSeconds: number = TOTP_REPLAY_TTL_SECONDS,
+  ): Promise<void> {
+    if (typeof this.redis.setLastTotpCounter === 'function') {
+      await this.redis.setLastTotpCounter(stepKey, counter, ttlSeconds);
+    }
+  }
+
+  private async getEmailOtpCooldownRemainingSecondsSafe(userId: string): Promise<number> {
+    return typeof this.redis.getEmailOtpCooldownRemainingSeconds === 'function'
+      ? this.redis.getEmailOtpCooldownRemainingSeconds(userId)
+      : 0;
+  }
+
+  private async setEmailOtpCooldownSafe(
+    userId: string,
+    ttlSeconds: number = EMAIL_OTP_COOLDOWN_SECONDS,
+  ): Promise<void> {
+    if (typeof this.redis.setEmailOtpCooldown === 'function') {
+      await this.redis.setEmailOtpCooldown(userId, ttlSeconds);
+    }
+  }
+
+  private buildPasswordLockoutException(
+    message: string,
+    maxAttempts: number,
+    retryAfterSeconds: number,
+  ): ApiDomainException {
+    return new ApiDomainException(HttpStatus.TOO_MANY_REQUESTS, ErrorCode.RATE_LIMITED, message, {
+      maxAttempts,
+      retryAfterSeconds,
+    });
+  }
+
+  private async getScopedAttemptsSafe(scope: 'login' | 'stepup', keyHash: string): Promise<number> {
+    if (typeof this.redis.getScopedAttempts === 'function') {
+      return this.redis.getScopedAttempts(scope, keyHash);
+    }
+    const localKey = `${scope}:${keyHash}`;
+    const entry = this.localScopedAttempts.get(localKey);
+    if (!entry || entry.expiresAtMs <= Date.now()) {
+      this.localScopedAttempts.delete(localKey);
+      return 0;
+    }
+    return entry.count;
+  }
+
+  private async incrementScopedAttemptsSafe(
+    scope: 'login' | 'stepup',
+    keyHash: string,
+    ttlSeconds: number,
+  ): Promise<number> {
+    if (typeof this.redis.incrementScopedAttempts === 'function') {
+      return this.redis.incrementScopedAttempts(scope, keyHash, ttlSeconds);
+    }
+    const localKey = `${scope}:${keyHash}`;
+    const now = Date.now();
+    const existing = this.localScopedAttempts.get(localKey);
+    const active = existing && existing.expiresAtMs > now ? existing : null;
+    const next = {
+      count: (active?.count ?? 0) + 1,
+      expiresAtMs: active?.expiresAtMs ?? now + ttlSeconds * 1000,
+    };
+    this.localScopedAttempts.set(localKey, next);
+    if (this.localScopedAttempts.size > 2000) {
+      for (const [k, v] of this.localScopedAttempts) {
+        if (v.expiresAtMs <= now) this.localScopedAttempts.delete(k);
+      }
+    }
+    return next.count;
+  }
+
+  private async resetScopedAttemptsSafe(scope: 'login' | 'stepup', keyHash: string): Promise<void> {
+    this.localScopedAttempts.delete(`${scope}:${keyHash}`);
+    if (typeof this.redis.resetScopedAttempts === 'function') {
+      await this.redis.resetScopedAttempts(scope, keyHash);
+    }
+  }
+
+  private buildTotpLockoutException(): ApiDomainException {
+    return new ApiDomainException(
+      HttpStatus.TOO_MANY_REQUESTS,
+      ErrorCode.RATE_LIMITED,
+      'Bạn đã nhập sai mã 2FA quá số lần cho phép (5 lần). Vui lòng thử lại sau 15 phút.',
+      {
+        maxAttempts: TOTP_MAX_FAILED_ATTEMPTS,
+        retryAfterSeconds: TOTP_LOCKOUT_TTL_SECONDS,
+      },
+    );
+  }
+
   async verifyTotp(
     authUser: JwtAccessPayload,
     code: string,
     req: Request,
     res: Response,
+    providedRefreshToken?: string,
   ): Promise<TwoFactorVerifyResponse> {
+    const existingFailures = await this.getTotpFailedAttemptsSafe(authUser.sub);
+    if (existingFailures >= TOTP_MAX_FAILED_ATTEMPTS) {
+      throw this.buildTotpLockoutException();
+    }
+
     const correlationId = getCorrelationIdFromRequest(req);
     const ipAddress = this.getClientIp(req);
 
@@ -1625,14 +2894,23 @@ export class AuthService {
     });
 
     if (!verified) {
+      const failures = await this.incrementTotpFailedAttemptsSafe(
+        authUser.sub,
+        TOTP_LOCKOUT_TTL_SECONDS,
+      );
+      if (failures >= TOTP_MAX_FAILED_ATTEMPTS) {
+        throw this.buildTotpLockoutException();
+      }
       throw new ApiDomainException(
         HttpStatus.UNAUTHORIZED,
         ErrorCode.UNAUTHORIZED,
         'Mã TOTP hoặc mã khôi phục không hợp lệ.',
+        { attemptsRemaining: Math.max(0, TOTP_MAX_FAILED_ATTEMPTS - failures) },
       );
     }
 
-    return this.upgradeSessionToMfaVerified(authUser, req, res);
+    await this.resetTotpFailedAttemptsSafe(authUser.sub);
+    return this.upgradeSessionToMfaVerified(authUser, req, res, providedRefreshToken);
   }
 
   async sendEmailOtp(
@@ -1651,10 +2929,42 @@ export class AuthService {
       );
     }
 
+    const tfaRes = await this.db.query<Pick<TwoFactorRow, 'method' | 'verified_at'>>(
+      'SELECT method, verified_at FROM two_factor_auth WHERE user_id = $1 LIMIT 1',
+      [authUser.sub],
+    );
+    const existingTfa = tfaRes.rows[0];
+    if (
+      existingTfa &&
+      existingTfa.method === 'TOTP' &&
+      Boolean(existingTfa.verified_at) &&
+      authUser.mfaVerified !== true
+    ) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Tài khoản đã kích hoạt xác thực TOTP. Không thể hạ cấp sang Email OTP khi chưa xác thực 2FA.',
+      );
+    }
+
     const user = userRes.rows[0];
+    const cooldownRemaining = await this.getEmailOtpCooldownRemainingSecondsSafe(user.id);
+    if (cooldownRemaining > 0) {
+      throw new ApiDomainException(
+        HttpStatus.TOO_MANY_REQUESTS,
+        ErrorCode.RATE_LIMITED,
+        `Vui lòng chờ ${cooldownRemaining} giây trước khi yêu cầu gửi lại mã OTP Email.`,
+        {
+          retryAfterSeconds: cooldownRemaining,
+          cooldownSeconds: EMAIL_OTP_COOLDOWN_SECONDS,
+        },
+      );
+    }
+
     const otpCode = generateNumericOtp(6);
     const ttlSeconds = EMAIL_OTP_TTL_SECONDS;
 
+    await this.setEmailOtpCooldownSafe(user.id, EMAIL_OTP_COOLDOWN_SECONDS);
     await this.redis.setEmailOtp(user.id, otpCode, ttlSeconds);
 
     try {
@@ -1686,7 +2996,26 @@ export class AuthService {
     code: string,
     req: Request,
     res: Response,
+    providedRefreshToken?: string,
   ): Promise<TwoFactorVerifyResponse> {
+    const preCheckTfa = await this.db.query<Pick<TwoFactorRow, 'method' | 'verified_at'>>(
+      'SELECT method, verified_at FROM two_factor_auth WHERE user_id = $1 LIMIT 1',
+      [authUser.sub],
+    );
+    const preTfaRow = preCheckTfa.rows[0];
+    if (
+      preTfaRow &&
+      preTfaRow.method === 'TOTP' &&
+      Boolean(preTfaRow.verified_at) &&
+      authUser.mfaVerified !== true
+    ) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.MFA_REQUIRED,
+        'Tài khoản đã kích hoạt xác thực TOTP. Không thể hạ cấp sang Email OTP khi chưa xác thực 2FA.',
+      );
+    }
+
     // Atomically increment attempt counter & enforce strict 5-attempt lockout BEFORE returning validation errors
     const attempts = await this.redis.incrementEmailOtpAttempts(
       authUser.sub,
@@ -1737,6 +3066,24 @@ export class AuthService {
     const ipAddress = this.getClientIp(req);
 
     await this.db.transaction(async (tx) => {
+      const lockedTfaRes = await tx.query<Pick<TwoFactorRow, 'method' | 'verified_at'>>(
+        'SELECT method, verified_at FROM two_factor_auth WHERE user_id = $1 FOR UPDATE',
+        [authUser.sub],
+      );
+      const lockedTfa = lockedTfaRes.rows[0];
+      if (
+        lockedTfa &&
+        lockedTfa.method === 'TOTP' &&
+        Boolean(lockedTfa.verified_at) &&
+        authUser.mfaVerified !== true
+      ) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.MFA_REQUIRED,
+          'Tài khoản đã kích hoạt xác thực TOTP. Không thể hạ cấp sang Email OTP khi chưa xác thực 2FA.',
+        );
+      }
+
       await tx.query(
         `INSERT INTO two_factor_auth (user_id, method, totp_secret_encrypted, recovery_codes_jsonb, verified_at)
          VALUES ($1, 'EMAIL_OTP', NULL, '[]'::jsonb, NOW())
@@ -1766,7 +3113,7 @@ export class AuthService {
       );
     });
 
-    return this.upgradeSessionToMfaVerified(authUser, req, res);
+    return this.upgradeSessionToMfaVerified(authUser, req, res, providedRefreshToken);
   }
 
   private async tryVerifyTotpOrRecovery(userId: string, candidateCode: string): Promise<boolean> {
@@ -1795,7 +3142,14 @@ export class AuthService {
           row.totp_secret_encrypted,
           this.config.security.mfaEncryptionKey,
         );
-        if (verifyTotpCode(secret, candidateCode, 1)) {
+        const matchedStep = verifyTotpCodeWithStep(secret, candidateCode, 1);
+        if (matchedStep !== null) {
+          const stepKey = `${userId}:${sha256Hex(secret).slice(0, 12)}`;
+          const lastUsedStep = await this.getLastTotpCounterSafe(stepKey);
+          if (lastUsedStep !== null && matchedStep <= lastUsedStep) {
+            return false;
+          }
+          await this.setLastTotpCounterSafe(stepKey, matchedStep, TOTP_REPLAY_TTL_SECONDS);
           return true;
         }
       } catch {
@@ -1804,9 +3158,13 @@ export class AuthService {
     }
 
     const recoveryCodes = parseRecoveryCodes(row.recovery_codes_jsonb);
-    const candidateHash = sha256Hex(candidateCode.toUpperCase());
+    const normalizedHash = sha256Hex(normalizeRecoveryCode(candidateCode));
+    const rawUpperHash = sha256Hex(candidateCode.trim().toUpperCase());
     const idx = recoveryCodes.findIndex(
-      (entry) => !entry.used && constantTimeEqualString(entry.hash, candidateHash),
+      (entry) =>
+        !entry.used &&
+        (constantTimeEqualString(entry.hash, normalizedHash) ||
+          constantTimeEqualString(entry.hash, rawUpperHash)),
     );
     if (idx !== -1) {
       recoveryCodes[idx].used = true;
@@ -1849,6 +3207,7 @@ export class AuthService {
     authUser: JwtAccessPayload,
     req: Request,
     res: Response,
+    providedRefreshToken?: string,
   ): Promise<TwoFactorVerifyResponse> {
     const userSummary = await this.loadUserSummaryById(authUser.sub, undefined, true);
     if (!userSummary) {
@@ -1859,9 +3218,14 @@ export class AuthService {
       );
     }
 
-    const activeSession = await this.findActiveSessionForUpgrade(authUser, req);
+    const activeSession = await this.findActiveSessionForUpgrade(
+      authUser,
+      req,
+      providedRefreshToken,
+    );
     let accessToken: string;
     let csrfToken: string;
+    let refreshToken: string;
 
     if (activeSession) {
       const rotated = await this.rotateSessionAtomic({
@@ -1873,6 +3237,7 @@ export class AuthService {
       });
       accessToken = rotated.accessToken;
       csrfToken = rotated.csrfToken;
+      refreshToken = rotated.refreshToken;
     } else {
       const created = await this.createFreshSessionAndTokens({
         user: userSummary,
@@ -1882,13 +3247,22 @@ export class AuthService {
       });
       accessToken = created.accessToken;
       csrfToken = created.csrfToken;
+      refreshToken = created.refreshToken;
     }
 
     await this.redis.setUserPermissionVersion(userSummary.id, userSummary.permissionVersion);
+    const cookieRefresh = this.getCookie(req, REFRESH_COOKIE_NAME);
+    const bodyRefresh = providedRefreshToken?.trim() || this.extractBodyRefreshToken(req);
+    const includeRefreshToken =
+      this.isMobileClientRequest(req) && (!cookieRefresh || Boolean(bodyRefresh));
+    if (includeRefreshToken) {
+      this.validateMobileOriginIfPresent(req);
+    }
 
     return {
       accessToken,
       csrfToken,
+      ...(includeRefreshToken ? { refreshToken } : {}),
       mfaVerified: true,
       user: userSummary,
     };
@@ -1897,30 +3271,44 @@ export class AuthService {
   private async findActiveSessionForUpgrade(
     authUser: JwtAccessPayload,
     req: Request,
+    providedRefreshToken?: string,
   ): Promise<AuthSessionRow | null> {
-    const rawRefresh = this.getCookie(req, REFRESH_COOKIE_NAME);
+    const cookieRefresh = this.getCookie(req, REFRESH_COOKIE_NAME);
+    const bodyRefresh = this.isMobileClientRequest(req)
+      ? providedRefreshToken?.trim() || this.extractBodyRefreshToken(req)
+      : null;
+    const rawRefresh = cookieRefresh || bodyRefresh;
     if (rawRefresh) {
       const hash = sha256Hex(rawRefresh);
-      const byCookie = await this.db.query<AuthSessionRow>(
+      const byRefresh = await this.db.query<AuthSessionRow>(
         `SELECT * FROM auth_sessions
          WHERE refresh_token_hash = $1 AND user_id = $2 AND revoked = FALSE AND expires_at > NOW()
          LIMIT 1`,
         [hash, authUser.sub],
       );
-      if (byCookie.rows.length > 0) {
-        return byCookie.rows[0];
+      if (byRefresh.rows.length > 0) {
+        return byRefresh.rows[0];
       }
     }
 
-    const byJti = await this.db.query<AuthSessionRow>(
-      `SELECT * FROM auth_sessions
-       WHERE last_access_jti = $1 AND user_id = $2 AND revoked = FALSE AND expires_at > NOW()
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [authUser.jti, authUser.sub],
-    );
-    if (byJti.rows.length > 0) {
-      return byJti.rows[0];
+    const accessJti = authUser.jti?.trim() || '';
+    if (accessJti) {
+      const byJti = await this.db.query<AuthSessionRow>(
+        `SELECT * FROM auth_sessions
+         WHERE last_access_jti = $1 AND user_id = $2 AND revoked = FALSE AND expires_at > NOW()
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [accessJti, authUser.sub],
+      );
+      if (byJti.rows.length > 0) {
+        return byJti.rows[0];
+      }
+    }
+
+    // Never hijack an unrelated device's session via blind ORDER BY created_at DESC LIMIT 1
+    // when session context (refresh token or access-token JTI) was provided.
+    if (rawRefresh || accessJti) {
+      return null;
     }
 
     const latest = await this.db.query<AuthSessionRow>(
@@ -1947,10 +3335,11 @@ export class AuthService {
   private async createFreshSessionAndTokens(params: {
     user: UserSummaryDto;
     mfaVerified: boolean;
+    mfaRequired?: boolean;
     req: Request;
     res: Response;
-  }): Promise<{ accessToken: string; csrfToken: string }> {
-    const { user, mfaVerified, req, res } = params;
+  }): Promise<{ accessToken: string; csrfToken: string; refreshToken: string }> {
+    const { user, mfaVerified, mfaRequired = false, req, res } = params;
     this.assertLoginAllowedForRoles(user.roles);
     const refreshToken = generateOpaqueToken(48);
     const refreshTokenHash = sha256Hex(refreshToken);
@@ -1964,6 +3353,7 @@ export class AuthService {
       permissions: user.permissions,
       permissionVersion: user.permissionVersion,
       mfaVerified,
+      mfaRequired: Boolean(mfaRequired && !mfaVerified),
       supplierId: user.supplierId,
       loyaltyTier: user.loyaltyTier,
     });
@@ -1993,7 +3383,7 @@ export class AuthService {
     );
 
     this.setAuthCookies(req, res, refreshToken, csrfToken);
-    return { accessToken, csrfToken };
+    return { accessToken, csrfToken, refreshToken };
   }
 
   async createOAuthSessionPayload(params: {
@@ -2023,6 +3413,7 @@ export class AuthService {
       permissions: user.permissions,
       permissionVersion: user.permissionVersion,
       mfaVerified,
+      mfaRequired: Boolean(mfaRequired && !mfaVerified),
       supplierId: user.supplierId,
       loyaltyTier: user.loyaltyTier,
     });
@@ -2074,10 +3465,11 @@ export class AuthService {
     previousSession: AuthSessionRow;
     user: UserSummaryDto;
     mfaVerified: boolean;
+    mfaRequired?: boolean;
     req: Request;
     res: Response;
-  }): Promise<{ accessToken: string; csrfToken: string }> {
-    const { previousSession, user, mfaVerified, req, res } = params;
+  }): Promise<{ accessToken: string; csrfToken: string; refreshToken: string }> {
+    const { previousSession, user, mfaVerified, mfaRequired = false, req, res } = params;
     const newRefreshToken = generateOpaqueToken(48);
     const newRefreshTokenHash = sha256Hex(newRefreshToken);
     const newCsrfToken = generateCsrfToken();
@@ -2089,6 +3481,7 @@ export class AuthService {
       permissions: user.permissions,
       permissionVersion: user.permissionVersion,
       mfaVerified,
+      mfaRequired: Boolean(mfaRequired && !mfaVerified),
       supplierId: user.supplierId,
       loyaltyTier: user.loyaltyTier,
     });
@@ -2138,7 +3531,7 @@ export class AuthService {
     }
 
     this.setAuthCookies(req, res, newRefreshToken, newCsrfToken);
-    return { accessToken, csrfToken: newCsrfToken };
+    return { accessToken, csrfToken: newCsrfToken, refreshToken: newRefreshToken };
   }
 
   private async handleTokenReuseAttack(
@@ -2195,11 +3588,23 @@ export class AuthService {
   }
 
   private isProductionEnv(): boolean {
-    return this.config.nodeEnv.trim().toLowerCase() === 'production';
+    return (
+      isProductionRuntime(this.config.nodeEnv, this.config.appEnv ?? '') ||
+      isProductionRuntime('', process.env.APP_ENV)
+    );
   }
 
   private getClientIp(req: Request): string {
     return extractClientIp(req, this.config.security.trustedProxyCidrs);
+  }
+
+  private hasTrustedHttpsOriginHeader(req: Request): boolean {
+    const rawOrigin = req.headers?.origin;
+    if (typeof rawOrigin !== 'string') {
+      return false;
+    }
+    const normalized = rawOrigin.trim().replace(/\/+$/, '');
+    return normalized.toLowerCase().startsWith('https://') && this.isOriginAllowed(normalized);
   }
 
   private setAuthCookies(
@@ -2209,7 +3614,9 @@ export class AuthService {
     csrfToken: string,
   ): void {
     const secure =
-      this.isProductionEnv() || isHttpsRequest(req, this.config.security.trustedProxyCidrs);
+      this.isProductionEnv() ||
+      isHttpsRequest(req, this.config.security.trustedProxyCidrs) ||
+      this.hasTrustedHttpsOriginHeader(req);
     const maxAgeMs = this.config.jwt.refreshTtlSeconds * 1000;
 
     res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
@@ -2231,7 +3638,9 @@ export class AuthService {
 
   private clearAuthCookies(req: Request, res: Response): void {
     const secure =
-      this.isProductionEnv() || isHttpsRequest(req, this.config.security.trustedProxyCidrs);
+      this.isProductionEnv() ||
+      isHttpsRequest(req, this.config.security.trustedProxyCidrs) ||
+      this.hasTrustedHttpsOriginHeader(req);
     res.clearCookie(REFRESH_COOKIE_NAME, {
       httpOnly: true,
       sameSite: 'lax',
@@ -2268,10 +3677,15 @@ export class AuthService {
     return null;
   }
 
-  private isOriginAllowed(origin: string): boolean {
-    if (this.config.security.allowedOrigins.includes(origin)) {
+  isOriginAllowed(origin: string): boolean {
+    const normalized = origin.trim().replace(/\/+$/, '');
+    if (this.config.security.allowedOrigins.includes(normalized)) {
       return true;
     }
-    return /^https:\/\/([a-z0-9-]+\.)?localhost(:\d+)?$/i.test(origin);
+    return isAllowedNonProdRemoteAuthOrigin(
+      normalized,
+      this.config.nodeEnv,
+      this.config.appEnv ?? process.env.APP_ENV,
+    );
   }
 }

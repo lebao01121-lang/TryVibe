@@ -49,7 +49,7 @@ function buildSampleTT78Xml(params: {
     </TTChung>
     <NDHDon>
       <NBan>
-        <Ten>Cty TNHH Lụa Bảo Lộc A</Ten>
+        <Ten>Cty TNHH Dệt Kim Kỹ Thuật Nam A</Ten>
         <MST>${params.sellerTaxCode}</MST>
         <DChi>Bảo Lộc, Lâm Đồng</DChi>
       </NBan>
@@ -128,8 +128,8 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
       `INSERT INTO suppliers (
         id, code, name, contact_email, lead_time_days, payment_terms_days, defect_rate_pct,
         status, is_active, legal_name, tax_code, kyc_status, payment_term_code, otif_target_pct, sla_tier
-       ) VALUES ($1, 'SUP-S7', 'Xưởng Lụa Bảo Lộc', 'sup@atelier.local', 5, 30, 0,
-         'ACTIVE', TRUE, 'Cty TNHH Lụa Bảo Lộc A', '5801428910', 'VERIFIED', 'NET_30', 95, 'A')`,
+       ) VALUES ($1, 'SUP-S7', 'Xưởng Dệt Kim Kỹ Thuật Nam', 'sup@atelier.local', 5, 30, 0,
+         'ACTIVE', TRUE, 'Cty TNHH Dệt Kim Kỹ Thuật Nam A', '5801428910', 'VERIFIED', 'NET_30', 95, 'A')`,
       [SUP_ID],
     );
     await db.query(
@@ -200,11 +200,10 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
       },
       { forceAiDraft: false, actorId: 'admin-1', correlationId: 's7-po' },
     );
-    await procurementService.confirmPartnerPurchaseOrder(
-      SUP_ID,
+    await procurementService.confirmPurchaseOrderInternal(
       po.id,
       { confirmedDeliveryDate: '2026-12-10' },
-      { actorId: 'sup-1', correlationId: 's7-po-confirm' },
+      { actorId: 'admin-1', correlationId: 's7-po-confirm' },
     );
     const grn = await procurementService.createGoodsReceipt(
       {
@@ -236,7 +235,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
 
     // 1. Malformed taxCode -> 400 Bad Request
     await expect(
-      financeService.submitPartnerInvoice(SUP_ID, {
+      financeService.submitSupplierInvoice(SUP_ID, {
         poId,
         grnId,
         invoiceNumber: 'INV-S7-BAD-MST',
@@ -253,7 +252,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
     });
 
     // 2. Valid MST without XML -> NOT_PROVIDED
-    const noXml = await financeService.submitPartnerInvoice(SUP_ID, {
+    const noXml = await financeService.submitSupplierInvoice(SUP_ID, {
       poId,
       grnId,
       invoiceNumber: 'INV-S7-NO-XML',
@@ -277,7 +276,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
       grandTotalVnd: 5_400_000,
       invoiceNumber: '00000102',
     });
-    const validRes = await financeService.submitPartnerInvoice(SUP_ID, {
+    const validRes = await financeService.submitSupplierInvoice(SUP_ID, {
       poId,
       grnId,
       invoiceNumber: 'INV-S7-XML-VALID',
@@ -306,7 +305,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
       grandTotalVnd: 6_480_000,
       invoiceNumber: '00000103',
     });
-    const mismatchRes = await financeService.submitPartnerInvoice(SUP_ID, {
+    const mismatchRes = await financeService.submitSupplierInvoice(SUP_ID, {
       poId,
       grnId,
       invoiceNumber: 'INV-S7-XML-MISMATCH',
@@ -325,7 +324,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
     );
 
     // 5. Broken TT 78 XML -> INVALID
-    const brokenRes = await financeService.submitPartnerInvoice(SUP_ID, {
+    const brokenRes = await financeService.submitSupplierInvoice(SUP_ID, {
       poId,
       grnId,
       invoiceNumber: 'INV-S7-XML-INVALID',
@@ -347,6 +346,7 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
     const controller = new AdminB2bProcurementController(
       {} as unknown as B2bSourcingService,
       financeService,
+      { internalServiceSecret: 'test-secret' } as unknown as InventoryConfig,
     );
 
     const xmlContent = buildSampleTT78Xml({
@@ -358,7 +358,11 @@ describe('Stage 7 Partner Inbound supplier_invoices MST & TT 78 XML Validation (
     });
 
     const mockReq = {
-      headers: { 'x-user-id': 'admin-accountant-01', 'x-correlation-id': 's7-dod5' },
+      headers: {
+        'x-internal-secret': 'test-secret',
+        'x-user-id': 'admin-accountant-01',
+        'x-correlation-id': 's7-dod5',
+      },
     } as unknown as Request;
 
     // Submit ONLY poId + grnId + xmlContent + lines — NO manual invoiceNumber/taxCode/subtotalVnd/vatAmountVnd!

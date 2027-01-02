@@ -140,7 +140,7 @@ describe('CatalogRagService', () => {
     vi.restoreAllMocks();
   });
 
-  it('initializes PgVectorRagStore onModuleInit, exposes mode & documentCount, queries hybrid RAG, and closes cleanly', async () => {
+  it('stays lazy onModuleInit (zero PGlite open), initializes on first query(), and tears down cleanly onModuleDestroy', async () => {
     const ensureSpy = vi
       .spyOn(PgVectorRagStore.prototype, 'ensureInitialized')
       .mockResolvedValue({} as never);
@@ -181,26 +181,43 @@ describe('CatalogRagService', () => {
     const service = new CatalogRagService(createMockConfig());
     await service.onModuleInit();
 
+    // Must NOT open PGlite or touch rag_vector_db during onModuleInit()
+    expect(ensureSpy).not.toHaveBeenCalled();
+    expect(countSpy).not.toHaveBeenCalled();
+    expect(service.isInitialized()).toBe(false);
+    expect(service.getDocumentCount()).toBe(0);
+
+    // If destroyed before any query, store.close() is not invoked unnecessarily
+    await service.onModuleDestroy();
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // First query() (including concurrent calls) triggers single lazy initialization
+    const [resultA, resultB] = await Promise.all([
+      service.query('phối đồ blazer công sở', 4),
+      service.query('phối đồ blazer công sở', 4),
+    ]);
     expect(ensureSpy).toHaveBeenCalledTimes(1);
     expect(countSpy).toHaveBeenCalledTimes(1);
+    expect(service.isInitialized()).toBe(true);
     expect(service.getMode()).toBe('postgres');
     expect(service.getDocumentCount()).toBe(12);
-
-    const result = await service.query('phối đồ blazer công sở', 4);
     expect(querySpy).toHaveBeenCalledWith('phối đồ blazer công sở', { topK: 4 });
-    expect(result.status).toBe('GROUNDED');
-    expect(result.rrfK).toBe(60);
+    expect(resultA.status).toBe('GROUNDED');
+    expect(resultB.rrfK).toBe(60);
     expect(modeSpy).toHaveBeenCalled();
 
     await service.onModuleDestroy();
     expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(service.isInitialized()).toBe(false);
   });
 
-  it('defers initialization safely when onModuleInit fails and refreshes document count on first query', async () => {
-    vi.spyOn(PgVectorRagStore.prototype, 'ensureInitialized').mockRejectedValue(
-      new Error('db starting up'),
-    );
+  it('resets lazy initPromise on transient initialization failure so a subsequent query() recovers cleanly', async () => {
+    const ensureSpy = vi
+      .spyOn(PgVectorRagStore.prototype, 'ensureInitialized')
+      .mockRejectedValueOnce(new Error('db starting up'))
+      .mockResolvedValue({} as never);
     const countSpy = vi.spyOn(PgVectorRagStore.prototype, 'getDocumentCount').mockResolvedValue(12);
+    const closeSpy = vi.spyOn(PgVectorRagStore.prototype, 'close').mockResolvedValue(undefined);
     vi.spyOn(PgVectorRagStore.prototype, 'getMode').mockReturnValue('pglite');
     vi.spyOn(PgVectorRagStore.prototype, 'queryHybrid').mockResolvedValue({
       status: 'NO_GROUNDED_EVIDENCE',
@@ -214,12 +231,21 @@ describe('CatalogRagService', () => {
 
     const service = new CatalogRagService(createMockConfig());
     await expect(service.onModuleInit()).resolves.toBeUndefined();
+    expect(ensureSpy).not.toHaveBeenCalled();
     expect(service.getDocumentCount()).toBe(0);
     expect(service.getMode()).toBe('pglite');
 
+    await expect(service.query('unknown')).rejects.toThrow('db starting up');
+    expect(service.isInitialized()).toBe(false);
+
     const res = await service.query('unknown');
     expect(res.status).toBe('NO_GROUNDED_EVIDENCE');
+    expect(ensureSpy).toHaveBeenCalledTimes(2);
     expect(countSpy).toHaveBeenCalledTimes(1);
+    expect(service.isInitialized()).toBe(true);
     expect(service.getDocumentCount()).toBe(12);
+
+    await service.onModuleDestroy();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

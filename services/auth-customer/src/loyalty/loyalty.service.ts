@@ -1,37 +1,83 @@
 import * as crypto from 'node:crypto';
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
 import {
   AuditActorType,
+  computeYaMeVipDiscountPct,
   ErrorCode,
   LoyaltyTier,
   LoyaltyTxType,
+  normalizeLoyaltyTier,
+  PosVipLookupResultDtoSchema,
+  resolveYaMeRolling12mTier,
+  VoucherOfferKind,
+  YAME_LOYALTY_TIERS,
   type GrantKolVipPerkResult,
   type LoyaltyTier as LoyaltyTierValue,
   type LoyaltyTxType as LoyaltyTxTypeValue,
+  type PosVipLookupResultDto,
+  type VoucherCodePoolDto,
 } from '@atelier/contracts';
 import type { AtelierDbExecutor } from '@atelier/db-client';
 import { ApiDomainException } from '../common/api-exception';
+import { AUTH_CONFIG_TOKEN, DEFAULT_INTERNAL_SERVICE_SECRET, type AuthCustomerConfig } from '../config/env';
+import { constantTimeEqualString } from '../crypto/jwks.service';
 import { deterministicReferralCode, getDailyTryOnLimitForTier } from '../db/auth-helpers';
 import { DatabaseService } from '../infra/database.service';
+import { AuthRedisService } from '../infra/redis.service';
 import { AuditService } from '../services/audit.service';
 
 export const LOYALTY_POINT_VALUE_VND = 1_000;
 export const LOYALTY_MAX_REDEEM_ORDER_PCT = 0.2;
 export const DEFAULT_REVIEW_BONUS_POINTS = 50;
 export const DEFAULT_REFERRAL_BONUS_POINTS = 100;
+export const VIP_BARCODE_BUCKET_MS = 300_000;
+const POS_VIP_LOOKUP_LIMIT_PER_MIN = 15;
 
 export const LOYALTY_TIER_THRESHOLDS_VND: Record<LoyaltyTierValue, number> = {
-  [LoyaltyTier.BRONZE]: 0,
-  [LoyaltyTier.SILVER]: 5_000_000,
-  [LoyaltyTier.GOLD]: 15_000_000,
-  [LoyaltyTier.DIAMOND]: 40_000_000,
+  SLEEPING: 0,
+  MEMBER: 0,
+  SILVER: 1_000_000,
+  GOLD: 5_000_000,
+  PLATINUM: 10_000_000,
+  DIAMOND: 20_000_000,
 };
 
 export const LOYALTY_TIER_EARN_RATE_PCT: Record<LoyaltyTierValue, number> = {
-  [LoyaltyTier.BRONZE]: 1,
-  [LoyaltyTier.SILVER]: 2,
-  [LoyaltyTier.GOLD]: 3,
-  [LoyaltyTier.DIAMOND]: 5,
+  SLEEPING: 1,
+  MEMBER: 1,
+  SILVER: 2,
+  GOLD: 3,
+  PLATINUM: 4,
+  DIAMOND: 5,
+};
+
+export const signVipBarcode = (userId: string, secret: string, now = Date.now()): string => {
+  const bucket = Math.floor(now / VIP_BARCODE_BUCKET_MS).toString(36).toUpperCase();
+  const prefix = userId.replace(/-/g, '').slice(0, 8).toUpperCase();
+  const mac = crypto.createHmac('sha256', secret).update(`${userId}.${bucket}`).digest('hex').slice(0, 12).toUpperCase();
+  return `YMVIP-${prefix}-${bucket}-${mac}`;
+};
+
+export const verifyVipBarcodeForUser = (barcode: string, userId: string, secret: string, now = Date.now()): boolean => {
+  const clean = barcode.trim().toUpperCase();
+  return (
+    constantTimeEqualString(clean, signVipBarcode(userId, secret, now)) ||
+    constantTimeEqualString(clean, signVipBarcode(userId, secret, now - VIP_BARCODE_BUCKET_MS))
+  );
+};
+
+export const maskPosPhone = (rawPhone: string | null | undefined): string => {
+  const digits = (rawPhone ?? '').replace(/[^0-9]/g, '');
+  if (digits.length < 7) return '***';
+  return `${digits.slice(0, 3)}****${digits.slice(-3)}`;
+};
+
+export const computeVipDiscountProgress = (lifetimeSpendVnd: number) => {
+  const safe = Math.max(0, Math.round(lifetimeSpendVnd));
+  const vipDiscountPct = computeYaMeVipDiscountPct(safe);
+  const nextVipDiscountPct = vipDiscountPct < 15 ? vipDiscountPct + 1 : null;
+  const remainingToNextVipPctVnd = nextVipDiscountPct ? Math.max(0, (vipDiscountPct - 4) * 1_000_000 - safe) : 0;
+  return { vipDiscountPct, nextVipDiscountPct, remainingToNextVipPctVnd };
 };
 
 export type { LoyaltyTxTypeValue };
@@ -43,7 +89,9 @@ interface WalletRow {
   lifetime_earned_points: number | string;
   lifetime_spent_points: number | string;
   lifetime_spend_vnd: number | string;
-  current_tier: LoyaltyTierValue;
+  rolling_12m_spend_vnd?: number | string | null;
+  vip_discount_pct?: number | string | null;
+  current_tier: string;
   tier_updated_at: Date | string;
   birthday_voucher_year: number | string | null;
   created_at: Date | string;
@@ -86,6 +134,10 @@ export interface LoyaltyWalletView {
   lifetimeEarnedPoints: number;
   lifetimeSpentPoints: number;
   lifetimeSpendVnd: number;
+  rolling12mSpendVnd: number;
+  vipDiscountPct: number;
+  nextVipDiscountPct: number | null;
+  remainingToNextVipPctVnd: number;
   currentTier: LoyaltyTierValue;
   tierUpdatedAt: string;
   birthdayVoucherYear: number | null;
@@ -130,6 +182,12 @@ export interface CustomerLoyaltyOverview {
   lifetimePointsEarned: number;
   lifetimePointsRedeemed: number;
   lifetimeSpendVnd: number;
+  rolling12mSpendVnd: number;
+  vipDiscountPct: number;
+  nextVipDiscountPct: number | null;
+  remainingToNextVipPctVnd: number;
+  vipBarcode: string;
+  vipBarcodeExpiresAt: string;
   currentTier: LoyaltyTierValue;
   nextTier: LoyaltyTierValue | null;
   nextTierThresholdVnd: number | null;
@@ -195,31 +253,18 @@ export interface EarnOrBurnLoyaltyResult {
   ledgerEntry: LoyaltyLedgerView;
 }
 
-export function resolveTierForLifetimeSpend(lifetimeSpendVnd: number): LoyaltyTierValue {
-  const safeSpend = Math.max(0, Math.round(lifetimeSpendVnd));
-  if (safeSpend >= LOYALTY_TIER_THRESHOLDS_VND[LoyaltyTier.DIAMOND]) {
-    return LoyaltyTier.DIAMOND;
-  }
-  if (safeSpend >= LOYALTY_TIER_THRESHOLDS_VND[LoyaltyTier.GOLD]) {
-    return LoyaltyTier.GOLD;
-  }
-  if (safeSpend >= LOYALTY_TIER_THRESHOLDS_VND[LoyaltyTier.SILVER]) {
-    return LoyaltyTier.SILVER;
-  }
-  return LoyaltyTier.BRONZE;
+export function resolveTierForLifetimeSpend(rolling12mOrLifetimeSpendVnd: number): LoyaltyTierValue {
+  const safeSpend = Math.max(0, Math.round(rolling12mOrLifetimeSpendVnd));
+  return safeSpend > 0 ? resolveYaMeRolling12mTier(safeSpend) : LoyaltyTier.MEMBER;
 }
 
 export function calculateTierProgress(
-  currentTier: LoyaltyTierValue,
-  lifetimeSpendVnd: number,
+  currentTierRaw: LoyaltyTierValue | string,
+  rolling12mSpendVnd: number,
 ): LoyaltyTierProgressView {
-  const safeSpend = Math.max(0, Math.round(lifetimeSpendVnd));
-  const tierOrder: LoyaltyTierValue[] = [
-    LoyaltyTier.BRONZE,
-    LoyaltyTier.SILVER,
-    LoyaltyTier.GOLD,
-    LoyaltyTier.DIAMOND,
-  ];
+  const currentTier = normalizeLoyaltyTier(currentTierRaw);
+  const safeSpend = Math.max(0, Math.round(rolling12mSpendVnd));
+  const tierOrder: readonly LoyaltyTierValue[] = YAME_LOYALTY_TIERS;
   const idx = tierOrder.indexOf(currentTier);
   const nextTier = idx >= 0 && idx < tierOrder.length - 1 ? tierOrder[idx + 1]! : null;
   const currentThreshold = LOYALTY_TIER_THRESHOLDS_VND[currentTier];
@@ -271,6 +316,12 @@ function mapWallet(row: WalletRow): LoyaltyWalletView {
   const availablePoints = Math.max(0, Math.trunc(Number(row.available_points ?? 0)));
   const lifetimeEarnedPoints = Math.max(0, Math.trunc(Number(row.lifetime_earned_points ?? 0)));
   const lifetimeSpentPoints = Math.max(0, Math.trunc(Number(row.lifetime_spent_points ?? 0)));
+  const lifetimeSpendVnd = Math.max(0, Math.round(Number(row.lifetime_spend_vnd ?? 0)));
+  const rolling12mSpendVnd = Math.max(
+    0,
+    Math.round(Number(row.rolling_12m_spend_vnd ?? lifetimeSpendVnd)),
+  );
+  const vipProg = computeVipDiscountProgress(lifetimeSpendVnd);
   return {
     userId: row.user_id,
     availablePoints,
@@ -280,8 +331,12 @@ function mapWallet(row: WalletRow): LoyaltyWalletView {
     lifetimePointsRedeemed: lifetimeSpentPoints,
     lifetimeEarnedPoints,
     lifetimeSpentPoints,
-    lifetimeSpendVnd: Math.max(0, Math.round(Number(row.lifetime_spend_vnd ?? 0))),
-    currentTier: row.current_tier,
+    lifetimeSpendVnd,
+    rolling12mSpendVnd,
+    vipDiscountPct: vipProg.vipDiscountPct,
+    nextVipDiscountPct: vipProg.nextVipDiscountPct,
+    remainingToNextVipPctVnd: vipProg.remainingToNextVipPctVnd,
+    currentTier: normalizeLoyaltyTier(row.current_tier),
     tierUpdatedAt: toIso(row.tier_updated_at),
     birthdayVoucherYear:
       row.birthday_voucher_year !== null && row.birthday_voucher_year !== undefined
@@ -323,10 +378,18 @@ function generateRandomReferralCode(): string {
 
 @Injectable()
 export class LoyaltyService {
+  private readonly posLookupBuckets = new Map<string, number[]>();
+
   constructor(
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
+    @Optional() @Inject(AUTH_CONFIG_TOKEN) private readonly config?: AuthCustomerConfig,
+    @Optional() private readonly redis?: AuthRedisService,
   ) {}
+
+  private getBarcodeSecret(): string {
+    return this.config?.security.internalServiceSecret ?? DEFAULT_INTERNAL_SERVICE_SECRET;
+  }
 
   async ensureWalletAndReferral(
     userId: string,
@@ -379,12 +442,13 @@ export class LoyaltyService {
       user.referral_code = referralCode;
     }
 
-    const tier = user.loyalty_tier || LoyaltyTier.BRONZE;
+    const tier = normalizeLoyaltyTier(user.loyalty_tier || LoyaltyTier.MEMBER);
     await runner.query(
       `INSERT INTO loyalty_wallets (
          user_id, available_points, pending_points, lifetime_earned_points,
-         lifetime_spent_points, lifetime_spend_vnd, current_tier, tier_updated_at
-       ) VALUES ($1, 0, 0, 0, 0, 0, $2, NOW())
+         lifetime_spent_points, lifetime_spend_vnd, rolling_12m_spend_vnd, vip_discount_pct,
+         current_tier, tier_updated_at
+       ) VALUES ($1, 0, 0, 0, 0, 0, 0, 5, $2, NOW())
        ON CONFLICT (user_id) DO NOTHING`,
       [userId, tier],
     );
@@ -448,7 +512,7 @@ export class LoyaltyService {
 
     const idempotencyKey = this.resolveIdempotencyKey(input, userId);
 
-    return this.db.transaction(async (tx) => {
+    const result = await this.db.transaction(async (tx) => {
       // Idempotency replay check inside tx
       const existingLedger = await tx.query<LedgerRow>(
         'SELECT * FROM loyalty_point_ledger WHERE idempotency_key = $1 LIMIT 1',
@@ -480,13 +544,18 @@ export class LoyaltyService {
       const currentLifetimeEarned = Math.max(0, Math.trunc(Number(wallet.lifetime_earned_points)));
       const currentLifetimeSpent = Math.max(0, Math.trunc(Number(wallet.lifetime_spent_points)));
       const currentLifetimeSpendVnd = Math.max(0, Math.round(Number(wallet.lifetime_spend_vnd)));
-      const previousTier = wallet.current_tier;
+      const currentRolling12mSpendVnd = Math.max(
+        0,
+        Math.round(Number(wallet.rolling_12m_spend_vnd ?? currentLifetimeSpendVnd)),
+      );
+      const previousTier = normalizeLoyaltyTier(wallet.current_tier);
 
       let pointsDelta = 0;
       let nextAvailable = currentAvailable;
       let nextLifetimeEarned = currentLifetimeEarned;
       let nextLifetimeSpent = currentLifetimeSpent;
       let nextLifetimeSpendVnd = currentLifetimeSpendVnd;
+      let nextRolling12mSpendVnd = currentRolling12mSpendVnd;
       let nextTier: LoyaltyTierValue = previousTier;
       let discountVnd = 0;
       let expiresAt: Date | null = null;
@@ -508,7 +577,8 @@ export class LoyaltyService {
           nextAvailable = currentAvailable + earnedPoints;
           nextLifetimeEarned = currentLifetimeEarned + earnedPoints;
           nextLifetimeSpendVnd = currentLifetimeSpendVnd + netPaidVnd;
-          nextTier = resolveTierForLifetimeSpend(nextLifetimeSpendVnd);
+          nextRolling12mSpendVnd = currentRolling12mSpendVnd + netPaidVnd;
+          nextTier = resolveTierForLifetimeSpend(nextRolling12mSpendVnd);
           expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
           note =
             note ??
@@ -672,7 +742,11 @@ export class LoyaltyService {
                 0,
                 currentLifetimeSpendVnd - Math.round(input.refundAmountVnd),
               );
-              nextTier = resolveTierForLifetimeSpend(nextLifetimeSpendVnd);
+              nextRolling12mSpendVnd = Math.max(
+                0,
+                currentRolling12mSpendVnd - Math.round(input.refundAmountVnd),
+              );
+              nextTier = resolveTierForLifetimeSpend(nextRolling12mSpendVnd);
             }
             note =
               note ??
@@ -746,14 +820,17 @@ export class LoyaltyService {
       }
 
       const tierChanged = nextTier !== previousTier;
+      const nextVipDiscountPct = computeYaMeVipDiscountPct(nextLifetimeSpendVnd);
       const updatedWalletRes = await tx.query<WalletRow>(
         `UPDATE loyalty_wallets
          SET available_points = $2,
              lifetime_earned_points = $3,
              lifetime_spent_points = $4,
              lifetime_spend_vnd = $5,
-             current_tier = $6,
-             tier_updated_at = CASE WHEN $7::boolean THEN NOW() ELSE tier_updated_at END,
+             rolling_12m_spend_vnd = $6,
+             vip_discount_pct = $7,
+             current_tier = $8,
+             tier_updated_at = CASE WHEN $9::boolean THEN NOW() ELSE tier_updated_at END,
              updated_at = NOW()
          WHERE user_id = $1
          RETURNING *`,
@@ -763,6 +840,8 @@ export class LoyaltyService {
           nextLifetimeEarned,
           nextLifetimeSpent,
           nextLifetimeSpendVnd,
+          nextRolling12mSpendVnd,
+          nextVipDiscountPct,
           nextTier,
           tierChanged,
         ],
@@ -828,10 +907,12 @@ export class LoyaltyService {
       }
 
       const tierRank: Record<LoyaltyTierValue, number> = {
-        [LoyaltyTier.BRONZE]: 0,
-        [LoyaltyTier.SILVER]: 1,
-        [LoyaltyTier.GOLD]: 2,
-        [LoyaltyTier.DIAMOND]: 3,
+        SLEEPING: 0,
+        MEMBER: 1,
+        SILVER: 2,
+        GOLD: 3,
+        PLATINUM: 4,
+        DIAMOND: 5,
       };
 
       return {
@@ -846,6 +927,15 @@ export class LoyaltyService {
         ledgerEntry: mapLedger(insertedLedger.rows[0]!),
       };
     });
+
+    if (
+      !result.idempotentReplay &&
+      (result.previousTier !== result.currentTier || input.txType === 'ADMIN_ADJUST')
+    ) {
+      await this.redis?.flushUserProfileCache(userId);
+    }
+
+    return result;
   }
 
   private async processEarnReferral(input: EarnOrBurnLoyaltyInput): Promise<EarnOrBurnLoyaltyResult> {
@@ -1086,13 +1176,207 @@ export class LoyaltyService {
         [userId, year],
       );
 
-      const voucherCode = `BDAY-${year}-${userId.slice(0, 6).toUpperCase()}`;
+      let voucherCode = `BDAY-${year}-${userId.slice(0, 6).toUpperCase()}`;
+      const promoUrl = this.config?.upstreams?.paymentPromoServiceUrl?.trim();
+      if (promoUrl && this.config?.nodeEnv !== 'test') {
+        const minted = await this.mintOfferWalletVoucherNonFatal(promoUrl, userId, year, voucherCode);
+        if (minted) voucherCode = minted;
+      }
       return {
         eligible: true,
         claimed: true,
         year,
         voucherCode,
       };
+    });
+  }
+
+  private async mintOfferWalletVoucherNonFatal(
+    promoUrl: string,
+    userId: string,
+    cycleYear: number,
+    preferredCode: string,
+  ): Promise<string | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3_000);
+    try {
+      const resp = await fetch(`${promoUrl}/v1/promotions/internal/offer-wallet/mint`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': this.getBarcodeSecret(),
+        },
+        body: JSON.stringify({
+          userId,
+          offerKind: VoucherOfferKind.BIRTHDAY,
+          cycleYear,
+          preferredCode,
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+      const body = (await resp.json().catch(() => null)) as {
+        data?: { voucher?: { code?: string }; code?: string };
+      } | null;
+      return body?.data?.voucher?.code ?? body?.data?.code ?? null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async fetchUserOfferWalletNonFatal(userId: string): Promise<VoucherCodePoolDto[]> {
+    const promoUrl = this.config?.upstreams?.paymentPromoServiceUrl?.trim();
+    if (!promoUrl || this.config?.nodeEnv === 'test') return [];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_500);
+    try {
+      const resp = await fetch(
+        `${promoUrl}/v1/promotions/internal/offer-wallet/${encodeURIComponent(userId)}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json', 'x-internal-secret': this.getBarcodeSecret() },
+          signal: controller.signal,
+        },
+      );
+      if (!resp.ok) return [];
+      const body = (await resp.json().catch(() => null)) as { data?: VoucherCodePoolDto[] } | null;
+      return Array.isArray(body?.data) ? body.data.filter((v) => v.status === 'AVAILABLE') : [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async lookupVipForPos(params: {
+    phone?: string | null;
+    vipBarcode?: string | null;
+    staffId: string;
+    staffEmail?: string | null;
+    correlationId?: string | null;
+    ipAddress?: string | null;
+    now?: number;
+  }): Promise<PosVipLookupResultDto> {
+    const nowMs = params.now ?? Date.now();
+    const staffKey = params.staffId.trim() || 'anonymous-staff';
+    const windowStart = nowMs - 60_000;
+    const recent = (this.posLookupBuckets.get(staffKey) ?? []).filter((ts) => ts > windowStart);
+    if (recent.length >= POS_VIP_LOOKUP_LIMIT_PER_MIN) {
+      throw new ApiDomainException(
+        HttpStatus.TOO_MANY_REQUESTS,
+        ErrorCode.RATE_LIMITED,
+        'Vượt quá giới hạn tra cứu VIP tại quầy POS (tối đa 15 lượt/phút/nhân viên).',
+      );
+    }
+    recent.push(nowMs);
+    this.posLookupBuckets.set(staffKey, recent);
+
+    const rawBarcode = params.vipBarcode?.trim().toUpperCase() || '';
+    const rawPhoneDigits = (params.phone ?? '').replace(/[^0-9]/g, '');
+    if (!rawBarcode && rawPhoneDigits.length < 8) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Vui lòng nhập đúng số điện thoại hoặc quét mã vạch VIP YMVIP-* hợp lệ.',
+      );
+    }
+
+    let matchedUser: { id: string; full_name: string; phone: string | null; loyalty_tier: string } | null = null;
+    if (rawBarcode) {
+      const m = /^YMVIP-([A-F0-9]{8})-([A-Z0-9]{4,12})-([A-F0-9]{12})$/.exec(rawBarcode);
+      if (!m) {
+        throw new ApiDomainException(
+          HttpStatus.BAD_REQUEST,
+          ErrorCode.VALIDATION_ERROR,
+          'Định dạng mã vạch VIP không hợp lệ.',
+        );
+      }
+      const candidates = await this.db.query<{
+        id: string;
+        full_name: string;
+        phone: string | null;
+        loyalty_tier: string;
+      }>(
+        `SELECT id, full_name, phone, loyalty_tier
+         FROM users
+         WHERE UPPER(LEFT(REPLACE(id::text, '-', ''), 8)) = $1
+           AND COALESCE(is_active, TRUE) = TRUE AND deleted_at IS NULL`,
+        [m[1]],
+      );
+      matchedUser =
+        candidates.rows.find((u) =>
+          verifyVipBarcodeForUser(rawBarcode, u.id, this.getBarcodeSecret(), nowMs),
+        ) ?? null;
+      if (!matchedUser) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Mã vạch VIP đã hết hạn (quá 5–10 phút) hoặc không tồn tại.',
+        );
+      }
+    } else {
+      const alt84 = rawPhoneDigits.startsWith('84')
+        ? `0${rawPhoneDigits.slice(2)}`
+        : rawPhoneDigits.startsWith('0')
+          ? `84${rawPhoneDigits.slice(1)}`
+          : rawPhoneDigits;
+      const found = await this.db.query<{
+        id: string;
+        full_name: string;
+        phone: string | null;
+        loyalty_tier: string;
+      }>(
+        `SELECT id, full_name, phone, loyalty_tier
+         FROM users
+         WHERE phone IS NOT NULL
+           AND REGEXP_REPLACE(phone, '[^0-9]', '', 'g') IN ($1, $2)
+           AND COALESCE(is_active, TRUE) = TRUE AND deleted_at IS NULL
+         LIMIT 1`,
+        [rawPhoneDigits, alt84],
+      );
+      matchedUser = found.rows[0] ?? null;
+      if (!matchedUser) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy thành viên VIP khớp với số điện thoại này.',
+        );
+      }
+    }
+
+    const { wallet } = await this.ensureWalletAndReferral(matchedUser.id);
+    const mapped = mapWallet(wallet);
+    const availableVouchers = await this.fetchUserOfferWalletNonFatal(matchedUser.id);
+    const maskedPhone = maskPosPhone(matchedUser.phone ?? params.phone);
+
+    await this.audit.record({
+      actorId: params.staffId,
+      actorEmail: params.staffEmail ?? null,
+      actorType: AuditActorType.USER,
+      action: 'POS_VIP_CUSTOMER_LOOKUP',
+      resourceType: 'loyalty_wallet',
+      resourceId: matchedUser.id,
+      afterJsonb: {
+        lookupMode: rawBarcode ? 'BARCODE' : 'PHONE',
+        maskedPhone,
+        vipDiscountPct: mapped.vipDiscountPct,
+        currentTier: mapped.currentTier,
+      },
+      correlationId: params.correlationId ?? null,
+      ipAddress: params.ipAddress ?? null,
+    });
+
+    return PosVipLookupResultDtoSchema.parse({
+      userId: matchedUser.id,
+      fullName: matchedUser.full_name,
+      maskedPhone,
+      currentTier: mapped.currentTier,
+      vipDiscountPct: mapped.vipDiscountPct,
+      lifetimeSpendVnd: mapped.lifetimeSpendVnd,
+      rolling12mSpendVnd: mapped.rolling12mSpendVnd,
+      availableVouchers,
     });
   }
 
@@ -1110,16 +1394,20 @@ export class LoyaltyService {
       [userId, limit],
     );
 
+    const nowDate = options.now ?? new Date();
     const mappedWallet = mapWallet(wallet);
     const tierProgress = calculateTierProgress(
       mappedWallet.currentTier,
-      mappedWallet.lifetimeSpendVnd,
+      mappedWallet.rolling12mSpendVnd,
     );
     const birthdayVoucherEligible = this.checkBirthdayVoucherEligibleFromData(
       user.date_of_birth,
       mappedWallet.birthdayVoucherYear,
-      options.now ?? new Date(),
+      nowDate,
     );
+    const nowMs = nowDate.getTime();
+    const vipBarcode = signVipBarcode(user.id, this.getBarcodeSecret(), nowMs);
+    const nextBucketEndMs = (Math.floor(nowMs / VIP_BARCODE_BUCKET_MS) + 1) * VIP_BARCODE_BUCKET_MS;
 
     return {
       userId: user.id,
@@ -1131,6 +1419,12 @@ export class LoyaltyService {
       lifetimePointsEarned: mappedWallet.lifetimePointsEarned,
       lifetimePointsRedeemed: mappedWallet.lifetimePointsRedeemed,
       lifetimeSpendVnd: mappedWallet.lifetimeSpendVnd,
+      rolling12mSpendVnd: mappedWallet.rolling12mSpendVnd,
+      vipDiscountPct: mappedWallet.vipDiscountPct,
+      nextVipDiscountPct: mappedWallet.nextVipDiscountPct,
+      remainingToNextVipPctVnd: mappedWallet.remainingToNextVipPctVnd,
+      vipBarcode,
+      vipBarcodeExpiresAt: new Date(nextBucketEndMs).toISOString(),
       currentTier: mappedWallet.currentTier,
       nextTier: tierProgress.nextTier,
       nextTierThresholdVnd: tierProgress.nextTierThresholdVnd,
@@ -1239,9 +1533,11 @@ export class LoyaltyService {
     const affiliateId = params.affiliateId?.trim() || `kol:${cleanUserId}`;
     const affiliateCode = params.affiliateCode?.trim().toUpperCase() || null;
 
-    return this.db.transaction(async (tx) => {
+    const result = await this.db.transaction(async (tx) => {
       const { user, wallet } = await this.lockWalletForUpdate(tx, cleanUserId);
-      const previousLoyaltyTier = (user.loyalty_tier || wallet.current_tier || LoyaltyTier.BRONZE) as LoyaltyTierValue;
+      const previousLoyaltyTier = normalizeLoyaltyTier(
+        user.loyalty_tier || wallet.current_tier || LoyaltyTier.MEMBER,
+      );
       const currentLoyaltyTier: LoyaltyTierValue = grantDiamond
         ? LoyaltyTier.DIAMOND
         : previousLoyaltyTier;
@@ -1331,5 +1627,8 @@ export class LoyaltyService {
         grantedAt,
       };
     });
+
+    await this.redis?.flushUserProfileCache(cleanUserId);
+    return result;
   }
 }

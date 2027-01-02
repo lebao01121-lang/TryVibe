@@ -147,7 +147,7 @@ function createProcurementState(): ProcurementDbState {
       {
         id: SUP_A_ID,
         code: 'SUP_A',
-        name: 'Xưởng Dệt Lụa Bảo Lộc',
+        name: 'Xưởng Dệt Kim Kỹ Thuật Nam',
         contact_name: 'Nguyễn Minh',
         contact_email: 'supplier-a@atelier.vn',
         contact_phone: '0901112222',
@@ -302,6 +302,19 @@ class InMemoryProcurementDb {
       const rows = state.warehouses.filter((w) => w.is_active).slice(0, 1);
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
+    if (norm.startsWith('SELECT sku_id, available_qty, reserved_qty, committed_qty FROM stock_levels WHERE sku_id = ANY($1::uuid[])')) {
+      const ids = params[0] as string[];
+      const whId = String(params[1]);
+      const rows = state.stockLevels
+        .filter((s) => ids.includes(s.sku_id) && s.warehouse_id === whId)
+        .map((s) => ({
+          sku_id: s.sku_id,
+          available_qty: s.available_qty,
+          reserved_qty: 0,
+          committed_qty: 0,
+        }));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
     if (norm.startsWith('SELECT available_qty, reserved_qty, committed_qty, damaged_qty FROM stock_levels')) {
       const rows = state.stockLevels
         .filter((s) => s.sku_id === params[0] && s.warehouse_id === params[1])
@@ -328,6 +341,18 @@ class InMemoryProcurementDb {
         rowCount: 1,
       };
     }
+    if (norm.startsWith('SELECT sku_id, sku_code, product_id FROM stock_levels WHERE') && norm.includes('ANY($')) {
+      const idMatch = norm.match(/sku_id = ANY\(\$(\d+)::uuid\[\]\)/);
+      const codeMatch = norm.match(/UPPER\(sku_code\) = ANY\(\$(\d+)::text\[\]\)/);
+      const idSet = new Set(idMatch ? (params[Number(idMatch[1]) - 1] as string[]) : []);
+      const codeSet = new Set(
+        codeMatch ? (params[Number(codeMatch[1]) - 1] as string[]).map((c) => c.toUpperCase()) : [],
+      );
+      const rows = state.stockLevels.filter(
+        (s) => idSet.has(s.sku_id) || codeSet.has(s.sku_code.toUpperCase()),
+      );
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
     if (norm.startsWith('SELECT sku_id, sku_code, product_id FROM stock_levels WHERE sku_id = $1')) {
       const rows = state.stockLevels.filter((s) => s.sku_id === params[0]).slice(0, 1);
       return { rows: rows as unknown as T[], rowCount: rows.length };
@@ -345,6 +370,34 @@ class InMemoryProcurementDb {
       }
       const rows = [...map.entries()].map(([sku_id, total_avail]) => ({ sku_id, total_avail }));
       return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('INSERT INTO stock_levels') && norm.includes('FROM unnest(')) {
+      const whId = String(params[0]);
+      const skuIds = params[1] as string[];
+      const prodIds = params[2] as string[];
+      const skuCodes = params[3] as string[];
+      const accQtys = params[4] as number[];
+      const rejQtys = params[5] as number[];
+      for (let i = 0; i < skuIds.length; i += 1) {
+        const skuId = skuIds[i]!;
+        const acc = Number(accQtys[i]);
+        const rej = Number(rejQtys[i]);
+        const row = state.stockLevels.find((s) => s.sku_id === skuId && s.warehouse_id === whId);
+        if (row) {
+          row.available_qty += acc;
+          row.damaged_qty += rej;
+        } else {
+          state.stockLevels.push({
+            sku_id: skuId,
+            warehouse_id: whId,
+            product_id: prodIds[i]!,
+            sku_code: skuCodes[i]!,
+            available_qty: acc,
+            damaged_qty: rej,
+          });
+        }
+      }
+      return { rows: [], rowCount: skuIds.length };
     }
     if (norm.startsWith('INSERT INTO stock_levels')) {
       const skuId = String(params[0]);
@@ -440,26 +493,15 @@ class InMemoryProcurementDb {
       }
       return { rows: [], rowCount: po ? 1 : 0 };
     }
-    if (norm.startsWith('UPDATE purchase_orders SET status = $1, supplier_rejection_reason = $2')) {
-      const po = state.purchaseOrders.find((p) => p.id === params[5] && p.supplier_id === params[6]);
-      if (po) {
-        po.status = params[0] as PurchaseOrderStatus;
-        po.supplier_rejection_reason = String(params[1]);
-        po.proposed_delivery_date = (params[2] as string | null) ?? null;
-        po.supplier_note = String(params[3]);
-        po.rejected_by = String(params[4]);
-        po.rejected_at = now;
-      }
-      return { rows: [], rowCount: po ? 1 : 0 };
-    }
     if (norm.startsWith('UPDATE purchase_orders SET status = $1, confirmed_delivery_date = $2')) {
-      const po = state.purchaseOrders.find((p) => p.id === params[4] && p.supplier_id === params[5]);
+      const po = state.purchaseOrders.find((p) => p.id === params[7]);
       if (po) {
         po.status = params[0] as PurchaseOrderStatus;
         po.confirmed_delivery_date = String(params[1]);
         po.supplier_note = (params[2] as string | null) ?? null;
-        po.confirmed_by = String(params[3]);
+        po.confirmed_by = String(params[6]);
         po.confirmed_at = now;
+        po.updated_at = now;
       }
       return { rows: [], rowCount: po ? 1 : 0 };
     }
@@ -470,6 +512,32 @@ class InMemoryProcurementDb {
     }
 
     // purchase_order_items
+    if (norm.startsWith('INSERT INTO purchase_order_items') && norm.includes('FROM unnest(')) {
+      const poId = String(params[0]);
+      const ids = params[1] as string[];
+      const skuIds = params[2] as string[];
+      const skuCodes = params[3] as string[];
+      const prodIds = params[4] as string[];
+      const prodNames = params[5] as Array<string | null>;
+      const qtys = params[6] as number[];
+      const costs = params[params.length - 1] as number[];
+      for (let i = 0; i < ids.length; i += 1) {
+        state.purchaseOrderItems.push({
+          id: ids[i]!,
+          po_id: poId,
+          sku_id: skuIds[i]!,
+          sku_code: skuCodes[i]!,
+          product_id: prodIds[i]!,
+          product_name: prodNames[i] ?? null,
+          ordered_qty: Number(qtys[i]),
+          received_qty: 0,
+          received_accepted_qty: 0,
+          rejected_defect_qty: 0,
+          unit_cost_vnd: Number(costs[i]),
+        });
+      }
+      return { rows: [], rowCount: ids.length };
+    }
     if (norm.startsWith('INSERT INTO purchase_order_items')) {
       state.purchaseOrderItems.push({
         id: String(params[0]),
@@ -489,6 +557,21 @@ class InMemoryProcurementDb {
     if (norm.startsWith('SELECT * FROM purchase_order_items WHERE po_id = $1')) {
       const rows = state.purchaseOrderItems.filter((it) => it.po_id === params[0]);
       return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('UPDATE purchase_order_items poi SET received_qty') && norm.includes('FROM unnest(')) {
+      const ids = params[0] as string[];
+      const rec = params[1] as number[];
+      const acc = params[2] as number[];
+      const rej = params[3] as number[];
+      for (let i = 0; i < ids.length; i += 1) {
+        const it = state.purchaseOrderItems.find((x) => x.id === ids[i]);
+        if (it) {
+          it.received_qty += Number(rec[i]);
+          it.received_accepted_qty += Number(acc[i]);
+          it.rejected_defect_qty += Number(rej[i]);
+        }
+      }
+      return { rows: [], rowCount: ids.length };
     }
     if (norm.startsWith('UPDATE purchase_order_items SET received_qty')) {
       const it = state.purchaseOrderItems.find((x) => x.id === params[3]);
@@ -512,6 +595,29 @@ class InMemoryProcurementDb {
         created_at: now,
       });
       return { rows: [], rowCount: 1 };
+    }
+    if (norm.startsWith('INSERT INTO goods_receipt_items') && norm.includes('FROM unnest(')) {
+      const grnId = String(params[0]);
+      const ids = params[1] as string[];
+      const poItemIds = params[2] as string[];
+      const skuIds = params[3] as string[];
+      const rec = params[4] as number[];
+      const acc = params[5] as number[];
+      const rej = params[6] as number[];
+      const batches = params[7] as string[];
+      for (let i = 0; i < ids.length; i += 1) {
+        state.goodsReceiptItems.push({
+          id: ids[i]!,
+          grn_id: grnId,
+          po_item_id: poItemIds[i]!,
+          sku_id: skuIds[i]!,
+          received_qty: Number(rec[i]),
+          accepted_qty: Number(acc[i]),
+          rejected_defect_qty: Number(rej[i]),
+          batch_code: batches[i]!,
+        });
+      }
+      return { rows: [], rowCount: ids.length };
     }
     if (norm.startsWith('INSERT INTO goods_receipt_items')) {
       state.goodsReceiptItems.push({
@@ -540,6 +646,11 @@ class InMemoryProcurementDb {
         });
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
+    if (norm.startsWith('SELECT * FROM goods_receipt_items WHERE grn_id = ANY($1::uuid[])')) {
+      const ids = new Set(params[0] as string[]);
+      const rows = state.goodsReceiptItems.filter((it) => ids.has(it.grn_id));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
     if (norm.startsWith('SELECT * FROM goods_receipt_items WHERE grn_id = $1')) {
       const rows = state.goodsReceiptItems.filter((it) => it.grn_id === params[0]);
       return { rows: rows as unknown as T[], rowCount: rows.length };
@@ -562,6 +673,11 @@ class InMemoryProcurementDb {
         created_at: now,
       });
       return { rows: [], rowCount: 1 };
+    }
+    if (norm.startsWith('SELECT grn_id, id, amount_payable_vnd FROM supplier_payables WHERE grn_id = ANY($1::uuid[])')) {
+      const ids = new Set(params[0] as string[]);
+      const rows = state.payables.filter((p) => ids.has(p.grn_id));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (norm.startsWith('SELECT id, amount_payable_vnd FROM supplier_payables WHERE grn_id = $1')) {
       const rows = state.payables.filter((p) => p.grn_id === params[0]).slice(0, 1);
@@ -598,6 +714,21 @@ class InMemoryProcurementDb {
     }
 
     // ledger & outbox
+    if (norm.startsWith('INSERT INTO inventory_ledger') && norm.includes('FROM unnest(')) {
+      const reason = String(params[1] ?? InventoryLedgerReason.GRN_INBOUND);
+      const refId = String(params[2] ?? '');
+      const skuIds = params[5] as string[];
+      const accQtys = params[6] as number[];
+      for (let i = 0; i < skuIds.length; i += 1) {
+        state.ledger.push({
+          sku_id: skuIds[i]!,
+          delta_available: Number(accQtys[i]),
+          reason,
+          reference_id: refId,
+        });
+      }
+      return { rows: [], rowCount: skuIds.length };
+    }
     if (norm.startsWith('INSERT INTO inventory_ledger')) {
       state.ledger.push({
         sku_id: String(params[1]),
@@ -687,7 +818,7 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
     vi.restoreAllMocks();
   });
 
-  it('calculates multi-SKU PO totals accurately, enforces AI NHAP_AI lock, and enforces supplier ownership lock on reject/confirm', async () => {
+  it('calculates multi-SKU PO totals accurately, enforces AI NHAP_AI lock, and transitions internal confirmation to PO_CONFIRMED', async () => {
     const { service } = createProcurementHarness();
 
     // 1. AI Copilot draft PO is strictly locked to NHAP_AI
@@ -714,21 +845,6 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
     expect(aiPo.totalAmountVnd).toBe(18_000_000);
     expect(aiPo.totalOrderedQty).toBe(30);
 
-    // Supplier MUST NOT see or access NHAP_AI draft
-    expect(await service.listPartnerPurchaseOrders(SUP_A_ID)).toEqual([]);
-    expect(await service.listPartnerPurchaseOrders(SUP_A_ID, PurchaseOrderStatus.NHAP_AI)).toEqual([]);
-    await expect(service.getPartnerPurchaseOrder(SUP_A_ID, aiPo.id)).rejects.toMatchObject({
-      code: ErrorCode.PO_DRAFT_FORBIDDEN_FOR_SUPPLIER,
-    });
-    await expect(
-      service.rejectPartnerPurchaseOrder(
-        SUP_A_ID,
-        aiPo.id,
-        { reason: 'Cannot deliver' },
-        { correlationId: 'corr-rej-draft' },
-      ),
-    ).rejects.toMatchObject({ code: ErrorCode.PO_DRAFT_FORBIDDEN_FOR_SUPPLIER });
-
     // Human submits NHAP_AI -> CHO_NCC_XAC_NHAN
     const submitted = await service.submitPurchaseOrder(aiPo.id, {
       actorId: 'wh-mgr-1',
@@ -736,53 +852,13 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
     });
     expect(submitted.status).toBe(PurchaseOrderStatus.CHO_NCC_XAC_NHAN);
 
-    // Supplier ownership lock: SUP_B CANNOT reject or confirm SUP_A's PO!
-    await expect(
-      service.rejectPartnerPurchaseOrder(
-        SUP_B_ID,
-        aiPo.id,
-        { reason: 'Cross-tenant reject attempt' },
-        { correlationId: 'corr-idor' },
-      ),
-    ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
-
-    await expect(
-      service.confirmPartnerPurchaseOrder(
-        SUP_B_ID,
-        aiPo.id,
-        { confirmedDeliveryDate: '2026-12-06' },
-        { correlationId: 'corr-idor-2' },
-      ),
-    ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
-
-    // SUP_A confirms PO cleanly
-    const confirmed = await service.confirmPartnerPurchaseOrder(
-      SUP_A_ID,
+    // Internal procurement confirms PO -> PO_CONFIRMED
+    const confirmed = await service.confirmPurchaseOrderInternal(
       aiPo.id,
       { confirmedDeliveryDate: '2026-12-06', supplierNote: 'Đủ nguyên liệu' },
-      { actorId: 'sup-user-a', correlationId: 'corr-conf' },
+      { actorId: 'wh-mgr-1', correlationId: 'corr-conf' },
     );
-    expect(confirmed.status).toBe(PurchaseOrderStatus.NCC_DA_XAC_NHAN);
-
-    // SUP_A can also reject another PO with proposed delivery date
-    const po2 = await service.createPurchaseOrder(
-      {
-        supplierId: SUP_A_ID,
-        warehouseCode: 'CENTRAL_WH',
-        expectedDeliveryDate: '2026-12-08',
-        createdSource: PurchaseOrderCreatedSource.USER,
-        items: [{ skuId: SKU_1, orderedQty: 5, unitCostVnd: 500_000 }],
-      },
-      { forceAiDraft: false, actorId: 'admin-1', correlationId: 'corr-po-2' },
-    );
-    const rejected = await service.rejectPartnerPurchaseOrder(
-      SUP_A_ID,
-      po2.id,
-      { reason: 'Xưởng quá tải tuần này', proposedDeliveryDate: '2026-12-15' },
-      { actorId: 'sup-user-a', correlationId: 'corr-rej' },
-    );
-    expect(rejected.after.status).toBe(PurchaseOrderStatus.SUPPLIER_REJECTED);
-    expect(rejected.after.proposedDeliveryDate).toBe('2026-12-15');
+    expect(confirmed.status).toBe(PurchaseOrderStatus.PO_CONFIRMED);
   });
 
   it('enforces GRN defect-split formula: updates available vs damaged balances and computes payable strictly on acceptedQty', async () => {
@@ -805,11 +881,22 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
     const item1 = po.items.find((i) => i.skuId === SKU_1)!;
     const item2 = po.items.find((i) => i.skuId === SKU_2)!;
 
-    // B9 hard lock: GRN MUST fail on unconfirmed PO (CHO_NCC_XAC_NHAN)
+    // Phase C: PO_DRAFT / NHAP_AI MUST still block GRN with 409 CONFLICT, while PO_SENT / PO_CONFIRMED allow frictionless GRN!
+    const draftGuardPo = await service.createPurchaseOrder(
+      {
+        supplierId: SUP_A_ID,
+        warehouseCode: 'CENTRAL_WH',
+        expectedDeliveryDate: '2026-12-05',
+        createdSource: PurchaseOrderCreatedSource.AI_COPILOT,
+        items: [{ skuId: SKU_1, skuCode: 'AT-BLZ-M', orderedQty: 5, unitCostVnd: 500_000 }],
+      },
+      { forceAiDraft: true, actorId: 'ai', correlationId: 'corr-draft-guard' },
+    );
+    expect(draftGuardPo.canonicalStatus).toBe('PO_DRAFT');
     await expect(
       service.createGoodsReceipt(
         {
-          poId: po.id,
+          poId: draftGuardPo.id,
           warehouseCode: 'CENTRAL_WH',
           freightCostVnd: 0,
           importDutyVnd: 0,
@@ -817,12 +904,12 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
           otherLandedCostVnd: 0,
           items: [
             {
-              poItemId: item1.id,
+              poItemId: draftGuardPo.items[0]!.id,
               skuId: SKU_1,
               receivedQty: 5,
               acceptedQty: 5,
               rejectedDefectQty: 0,
-              batchCode: 'BATCH-PRECONFIRM',
+              batchCode: 'BATCH-DRAFT-BLOCK',
             },
           ],
         },
@@ -830,12 +917,12 @@ describe('ProcurementService — Multi-SKU PO, Supplier Ownership Lock & GRN Def
       ),
     ).rejects.toMatchObject({ code: ErrorCode.CONFLICT });
 
-    // Supplier confirms PO -> NCC_DA_XAC_NHAN before GRN is allowed
-    await service.confirmPartnerPurchaseOrder(
-      SUP_A_ID,
+    expect(po.canonicalStatus).toBe('PO_SENT');
+    // Confirm PO internally -> PO_CONFIRMED
+    await service.confirmPurchaseOrderInternal(
       po.id,
       { confirmedDeliveryDate: '2026-12-06' },
-      { actorId: 'sup-a', correlationId: 'corr-confirm-grn' },
+      { actorId: 'wh-mgr-1', correlationId: 'corr-confirm-grn' },
     );
 
     // Hard validation: acceptedQty + rejectedDefectQty > receivedQty MUST fail

@@ -4,6 +4,8 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Post,
   Query,
@@ -13,13 +15,22 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import {
   createApiResponse,
+  readSingleHeader,
   type ApiResponse,
 } from '@atelier/contracts';
 import {
   getCorrelationIdFromRequest,
   parseWithZod,
 } from '../common/api-exception';
-import { SERVICE_NAME } from '../config/env';
+import {
+  assertInternalSecret,
+  resolveExpectedInternalSecret,
+} from '../common/internal-secret';
+import {
+  INVENTORY_CONFIG_TOKEN,
+  SERVICE_NAME,
+  type InventoryConfig,
+} from '../config/env';
 import {
   WarehouseTransferService,
   type WarehouseTransferOrderDto,
@@ -80,15 +91,16 @@ const FlexibleReceiveTransferSchema = z
   })
   .optional();
 
-function readHeader(req: Request, key: string): string | null {
-  const raw = req.headers[key.toLowerCase()];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
-}
-
 @Controller('v1/inventory/transfer-orders')
 export class WarehouseTransferController {
-  constructor(private readonly transferService: WarehouseTransferService) {}
+  constructor(
+    private readonly transferService: WarehouseTransferService,
+    @Optional() @Inject(INVENTORY_CONFIG_TOKEN) private readonly config?: InventoryConfig,
+  ) {}
+
+  private assertInternalAuth(req: Request): void {
+    assertInternalSecret(req, resolveExpectedInternalSecret(this.config?.internalServiceSecret));
+  }
 
   @Get()
   async listTransferOrders(
@@ -98,6 +110,7 @@ export class WarehouseTransferController {
     @Query('limit') limit: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.transferService.listTransferOrders({
       status,
       fromWarehouseCode,
@@ -115,6 +128,7 @@ export class WarehouseTransferController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
+    this.assertInternalAuth(req);
     const data = await this.transferService.getTransferOrderById(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -128,8 +142,9 @@ export class WarehouseTransferController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleCreateTransferSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.transferService.createTransferOrder(
       {
         fromWarehouseCode: input.fromWarehouseCode,
@@ -157,7 +172,8 @@ export class WarehouseTransferController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    this.assertInternalAuth(req);
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.transferService.approveTransferOrder(id, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -172,12 +188,13 @@ export class WarehouseTransferController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
+    this.assertInternalAuth(req);
     const parsed =
       body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
         ? parseWithZod(OptionalActionBodySchema, body)
         : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const actorEmail = readHeader(req, 'x-user-email');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
+    const actorEmail = readSingleHeader(req.headers, 'x-user-email');
     const data = await this.transferService.dispatchTransferOrder(id, {
       actorId,
       actorEmail,
@@ -196,12 +213,13 @@ export class WarehouseTransferController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
+    this.assertInternalAuth(req);
     const parsed =
       body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
         ? parseWithZod(FlexibleReceiveTransferSchema, body)
         : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const actorEmail = readHeader(req, 'x-user-email');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
+    const actorEmail = readSingleHeader(req.headers, 'x-user-email');
     const data = await this.transferService.receiveTransferOrder(
       id,
       {
@@ -223,11 +241,12 @@ export class WarehouseTransferController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseTransferOrderDto>> {
+    this.assertInternalAuth(req);
     const parsed =
       body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
         ? parseWithZod(OptionalActionBodySchema, body)
         : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.transferService.cancelTransferOrder(
       id,
       { reason: parsed?.reason ?? parsed?.note },

@@ -4,6 +4,8 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -14,35 +16,39 @@ import {
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import {
-  AwardRfqSchema,
-  ConfirmPurchaseOrderBySupplierDtoSchema,
   createApiResponse,
   ErrorCode,
   GenerateInternalStatementDtoSchema,
   parseSupplierEinvoiceXml,
+  readSingleHeader,
   RecordPayableInstallmentSchema,
-  RejectPurchaseOrderBySupplierDtoSchema,
   SupplierInvoiceDocTypeSchema,
   SupplierKycStatusSchema,
   SupplierSlaTierSchema,
   SupplierTaxTypeSchema,
+  ZaloDocumentFormatQuerySchema,
   type ApiResponse,
-  type GoodsReceiptDTO,
   type PayableVietQrDto,
   type ReturnToVendorDto,
   type SupplierDebitNoteDto,
   type SupplierInvoiceDto,
   type SupplierPaymentInstallmentDto,
-  type SupplierStatementDto,
   type ThreeWayMatchResult,
 } from '@atelier/contracts';
 import {
   ApiDomainException,
   getCorrelationIdFromRequest,
-  getTraceparentFromRequest,
   parseWithZod,
 } from '../common/api-exception';
-import { SERVICE_NAME } from '../config/env';
+import {
+  assertInternalSecret,
+  resolveExpectedInternalSecret,
+} from '../common/internal-secret';
+import {
+  INVENTORY_CONFIG_TOKEN,
+  SERVICE_NAME,
+  type InventoryConfig,
+} from '../config/env';
 import {
   B2bFinanceService,
   type PayableSummaryDto,
@@ -51,63 +57,9 @@ import {
 import {
   B2bSourcingService,
   type PoRevisionDto,
-  type RfqQuoteDto,
-  type RfqRequestDto,
   type SupplierKycProfileDto,
-  type SupplierShipmentAsnDto,
   type SupplierSkuCatalogItemDto,
 } from '../services/b2b-sourcing.service';
-import {
-  ProcurementService,
-  type PurchaseOrderExtendedDto,
-  type SupplierPayableExtendedDto,
-} from '../services/procurement.service';
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function readHeader(req: Request, key: string): string | null {
-  const raw = req.headers[key.toLowerCase()];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
-}
-
-/**
- * STRICT Tenant Isolation helper:
- * Always binds `supplierId` from trusted caller identity header (`x-supplier-id`),
- * and rejects any forged/mismatched `supplierId` override in query or body with `403 Forbidden`.
- */
-function requireStrictPartnerSupplierId(
-  req: Request,
-  body?: unknown,
-  querySupplierId?: string,
-): string {
-  const supplierId = readHeader(req, 'x-supplier-id');
-  if (!supplierId || !UUID_REGEX.test(supplierId)) {
-    throw new ApiDomainException(
-      HttpStatus.FORBIDDEN,
-      ErrorCode.FORBIDDEN,
-      'Thiếu thông tin định danh nhà cung cấp hợp lệ (x-supplier-id).',
-    );
-  }
-  if (querySupplierId && querySupplierId.trim() && querySupplierId.trim() !== supplierId) {
-    throw new ApiDomainException(
-      HttpStatus.FORBIDDEN,
-      ErrorCode.FORBIDDEN,
-      'Không được phép truy vấn chéo dữ liệu của nhà cung cấp khác.',
-    );
-  }
-  if (body && typeof body === 'object' && !Array.isArray(body)) {
-    const bodySup = (body as Record<string, unknown>).supplierId;
-    if (typeof bodySup === 'string' && bodySup.trim() && bodySup.trim() !== supplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Không được phép giả mạo supplierId thuộc nhà cung cấp khác.',
-      );
-    }
-  }
-  return supplierId;
-}
 
 const FlexibleUpdateKycProfileSchema = z.object({
   name: z.string().trim().min(2).max(200).optional(),
@@ -141,6 +93,7 @@ const FlexibleUpsertCatalogSchema = z
     skuId: z.string().trim().min(1).optional(),
     sku: z.string().trim().min(1).optional(),
     skuCode: z.string().trim().min(1).optional(),
+    productId: z.string().trim().uuid().nullable().optional(),
     supplierSkuCode: z.string().trim().max(80).nullable().optional(),
     moq: z.coerce.number().int().positive().default(1),
     baseUnitCostVnd: z.coerce.number().int().nonnegative(),
@@ -164,70 +117,6 @@ const FlexibleUpsertCatalogSchema = z
   .refine((v) => Boolean(v.skuId || v.sku || v.skuCode), {
     message: 'Cần cung cấp skuId hoặc skuCode.',
   });
-
-const FlexibleCreateRfqSchema = z
-  .object({
-    title: z.string().trim().min(2).max(240),
-    warehouseCode: z.string().trim().min(1).max(64).default('CENTRAL_WH'),
-    invitedSupplierIds: z.array(z.string().trim().min(1)).min(1).max(50).optional(),
-    targetSupplierIds: z.array(z.string().trim().min(1)).min(1).max(50).optional(),
-    quoteDeadlineAt: z.string().trim().min(1).nullable().optional(),
-    responseDeadline: z.string().trim().min(1).nullable().optional(),
-    targetDeliveryDate: z.string().trim().min(1).nullable().optional(),
-    expectedDeliveryDate: z.string().trim().min(1).nullable().optional(),
-    paymentTermCode: z.string().trim().max(32).optional(),
-    note: z.string().max(1000).nullable().optional(),
-    notes: z.string().max(1000).nullable().optional(),
-    publishImmediately: z.boolean().optional(),
-    publishNow: z.boolean().optional(),
-    status: z.enum(['DRAFT', 'RFQ_OPEN']).optional(),
-    items: z
-      .array(
-        z
-          .object({
-            skuId: z.string().trim().min(1).optional(),
-            sku: z.string().trim().min(1).optional(),
-            skuCode: z.string().trim().min(1).optional(),
-            productName: z.string().max(255).nullable().optional(),
-            requestedQty: z.coerce.number().int().positive().max(100_000),
-            targetUnitCostVnd: z.coerce.number().int().nonnegative().nullable().optional(),
-            note: z.string().max(400).nullable().optional(),
-            specsNote: z.string().max(400).nullable().optional(),
-          })
-          .refine((it) => Boolean(it.skuId || it.sku || it.skuCode), {
-            message: 'Mỗi dòng RFQ cần có skuId hoặc skuCode.',
-          }),
-      )
-      .min(1)
-      .max(100),
-  })
-  .refine((v) => (v.invitedSupplierIds?.length ?? 0) > 0 || (v.targetSupplierIds?.length ?? 0) > 0, {
-    message: 'Cần chọn ít nhất 1 nhà cung cấp mời báo giá (invitedSupplierIds / targetSupplierIds).',
-  });
-
-const FlexibleSubmitRfqQuoteSchema = z.object({
-  leadTimeDays: z.coerce.number().int().positive().max(180).default(7),
-  proposedDeliveryDate: z.string().trim().max(32).nullable().optional(),
-  validUntil: z.string().trim().max(32).nullable().optional(),
-  paymentTermCode: z.string().trim().max(32).nullable().optional(),
-  note: z.string().max(1000).nullable().optional(),
-  supplierNote: z.string().max(1000).nullable().optional(),
-  items: z
-    .array(
-      z.object({
-        rfqItemId: z.string().trim().min(1).optional(),
-        skuId: z.string().trim().min(1).optional(),
-        skuCode: z.string().trim().min(1).optional(),
-        quotedQty: z.coerce.number().int().positive().max(100_000),
-        moq: z.coerce.number().int().positive().optional(),
-        unitCostVnd: z.coerce.number().int().nonnegative(),
-        leadTimeDays: z.coerce.number().int().positive().max(180).optional(),
-        note: z.string().max(400).nullable().optional(),
-      }),
-    )
-    .min(1)
-    .max(100),
-});
 
 const FlexiblePoRevisionLineSchema = z.object({
   poItemId: z.string().trim().min(1).optional(),
@@ -255,33 +144,6 @@ const FlexiblePoRevisionDecisionSchema = z.object({
   counterPaymentTermCode: z.string().trim().max(32).nullable().optional(),
   counterItems: z.array(FlexiblePoRevisionLineSchema).min(1).max(100).optional(),
   rejectPo: z.boolean().optional(),
-});
-
-const FlexibleCreateAsnSchema = z.object({
-  poId: z.string().trim().min(1),
-  carrierName: z.string().trim().max(120).nullable().optional(),
-  vehicleOrTracking: z.string().trim().max(120).nullable().optional(),
-  driverPhone: z.string().trim().max(32).nullable().optional(),
-  cartonCount: z.coerce.number().int().positive().max(10_000).default(1),
-  etaDate: z.string().trim().max(32).nullable().optional(),
-  note: z.string().max(600).nullable().optional(),
-  notes: z.string().max(600).nullable().optional(),
-  dispatchImmediately: z.boolean().optional(),
-  dispatchNow: z.boolean().optional(),
-  items: z
-    .array(
-      z.object({
-        poItemId: z.string().trim().min(1).optional(),
-        skuId: z.string().trim().min(1).optional(),
-        skuCode: z.string().trim().min(1).optional(),
-        shippedQty: z.coerce.number().int().positive().max(100_000),
-        batchCode: z.string().trim().min(1).max(64),
-        cartonLabelCode: z.string().trim().max(80).nullable().optional(),
-        manufactureDate: z.string().trim().max(32).nullable().optional(),
-      }),
-    )
-    .min(1)
-    .max(200),
 });
 
 const FlexibleSubmitInvoiceSchema = z
@@ -457,33 +319,6 @@ const FlexibleShipRtvSchema = z
   })
   .optional();
 
-const FlexibleGenerateStatementSchema = z
-  .object({
-    supplierId: z.string().trim().min(1),
-    periodMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-    periodYm: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-    note: z.string().max(500).optional(),
-  })
-  .refine((v) => Boolean(v.periodMonth || v.periodYm), {
-    message: 'Cần cung cấp kỳ đối chiếu periodMonth (YYYY-MM).',
-  });
-
-const FlexibleStatementConfirmSchema = z
-  .object({
-    note: z.string().max(1000).optional(),
-  })
-  .optional();
-
-const FlexibleStatementDisputeSchema = z
-  .object({
-    reason: z.string().trim().min(2).max(1000).optional(),
-    disputeReason: z.string().trim().min(2).max(1000).optional(),
-    note: z.string().max(1000).optional(),
-  })
-  .refine((v) => Boolean(v.reason || v.disputeReason), {
-    message: 'Cần nhập lý do khiếu nại biên bản công nợ (reason / disputeReason).',
-  });
-
 // ============================================================================
 // Admin B2B Procure-to-Pay Controller (`/v1/procurement`)
 // ============================================================================
@@ -493,7 +328,12 @@ export class AdminB2bProcurementController {
   constructor(
     private readonly sourcing: B2bSourcingService,
     private readonly finance: B2bFinanceService,
+    @Optional() @Inject(INVENTORY_CONFIG_TOKEN) private readonly config?: InventoryConfig,
   ) {}
+
+  private assertInternalAuth(req: Request): void {
+    assertInternalSecret(req, resolveExpectedInternalSecret(this.config?.internalServiceSecret));
+  }
 
   // --- Supplier KYC Profile, Catalog & SLA ---
 
@@ -502,6 +342,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierKycProfileDto>> {
+    this.assertInternalAuth(req);
     const data = await this.sourcing.getSupplierProfile(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -516,10 +357,9 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierKycProfileDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleUpdateKycProfileSchema, body);
-    const data = await this.sourcing.updateSupplierProfile(id, input, {
-      isPartnerSelfService: false,
-    });
+    const data = await this.sourcing.updateSupplierProfile(id, input);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -531,6 +371,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierSkuCatalogItemDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.sourcing.listSupplierCatalog(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -545,6 +386,7 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierSkuCatalogItemDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleUpsertCatalogSchema, body);
     const data = await this.sourcing.upsertSupplierCatalogItem(id, input);
     return createApiResponse(data, {
@@ -560,6 +402,7 @@ export class AdminB2bProcurementController {
     @Query('periodYm') periodYm: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierSlaScorecardResponseDto>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.getSupplierSlaScorecard(id, {
       periodMonth: periodMonth ?? periodYm,
     });
@@ -576,95 +419,12 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierSlaScorecardResponseDto>> {
+    this.assertInternalAuth(req);
     const periodMonth =
       body && typeof body === 'object' && 'periodMonth' in body && typeof (body as { periodMonth?: unknown }).periodMonth === 'string'
         ? (body as { periodMonth: string }).periodMonth
         : undefined;
     const data = await this.finance.getSupplierSlaScorecard(id, { periodMonth });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- RFQs & Award ---
-
-  @Get('rfqs')
-  async listRfqs(
-    @Query('status') status: string | undefined,
-    @Query('supplierId') supplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto[]>> {
-    const data = await this.sourcing.listRfqs({ status, supplierId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('rfqs/:id')
-  async getRfqById(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto>> {
-    const data = await this.sourcing.getRfqById(id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rfqs')
-  @HttpCode(HttpStatus.CREATED)
-  async createRfq(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto>> {
-    const input = parseWithZod(FlexibleCreateRfqSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.sourcing.createRfq(input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rfqs/:id/publish')
-  @HttpCode(HttpStatus.OK)
-  async publishRfq(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto>> {
-    const data = await this.sourcing.publishRfq(id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rfqs/:id/award')
-  @HttpCode(HttpStatus.OK)
-  async awardRfq(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<Awaited<ReturnType<B2bSourcingService['awardRfq']>>>> {
-    const input = parseWithZod(AwardRfqSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.sourcing.awardRfq(id, input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rfqs/:id/cancel')
-  @HttpCode(HttpStatus.OK)
-  async cancelRfq(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto>> {
-    const data = await this.sourcing.cancelRfq(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -678,6 +438,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<PoRevisionDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.sourcing.listPoRevisions(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -692,8 +453,9 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ revision: PoRevisionDto; poStatus: string; revisionNo: number }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexiblePoCounterOfferSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.sourcing.adminRevisePurchaseOrder(id, input, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -709,53 +471,14 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<Awaited<ReturnType<B2bSourcingService['decidePoRevision']>>>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexiblePoRevisionDecisionSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.sourcing.decidePoRevision(id, rid, input, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
     });
-  }
-
-  // --- ASNs & Packing List PDF ---
-
-  @Get('asns')
-  async listAsns(
-    @Query('poId') poId: string | undefined,
-    @Query('supplierId') supplierId: string | undefined,
-    @Query('status') status: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto[]>> {
-    const data = await this.sourcing.listAsns({ poId, supplierId, status });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('asns/:id')
-  async getAsnById(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto>> {
-    const data = await this.sourcing.getAsnById(id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('asns/:id/packing-list-pdf')
-  async getAsnPackingListPdf(
-    @Param('id') id: string,
-    @Res() res: Response,
-  ): Promise<void> {
-    const { asnNumber, pdfBuffer } = await this.sourcing.generateAsnPackingListPdfBuffer(id);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="packing-list-${asnNumber}.pdf"`);
-    res.setHeader('Content-Length', String(pdfBuffer.length));
-    res.status(HttpStatus.OK).send(pdfBuffer);
   }
 
   // --- Supplier Invoices & 3-Way Match ---
@@ -767,6 +490,7 @@ export class AdminB2bProcurementController {
     @Query('matchStatus') matchStatus: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierInvoiceDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.listInvoices({ supplierId, poId, matchStatus });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -779,6 +503,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierInvoiceDto>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.getInvoiceById(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -793,11 +518,12 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
+    this.assertInternalAuth(req);
     const input =
       body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
         ? parseWithZod(FlexibleMatchInvoiceSchema, body)
         : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.finance.runThreeWayMatch(id, input, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -814,6 +540,7 @@ export class AdminB2bProcurementController {
     @Query('status') status: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<ReturnToVendorDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.listRtvs({ supplierId, grnId, status });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -824,8 +551,10 @@ export class AdminB2bProcurementController {
   @Get('rtvs/:id/slip-pdf')
   async getRtvSlipPdf(
     @Param('id') id: string,
+    @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
+    this.assertInternalAuth(req);
     const { filename, pdfBuffer } = await this.finance.buildRtvSlipPdf(id);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
@@ -839,14 +568,15 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleSubmitInvoiceSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const payload = resolveSupplierInvoiceSubmission(input);
     const resolvedSupplierId = input.supplierId?.trim();
     const targetSupplierId =
       resolvedSupplierId ||
       (await this.finance.resolvePoSupplierId(input.poId));
-    const data = await this.finance.submitPartnerInvoice(
+    const data = await this.finance.submitSupplierInvoice(
       targetSupplierId,
       payload,
       { actorId },
@@ -863,8 +593,9 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(GenerateInternalStatementDtoSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.finance.generateInternalStatement(input, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -872,16 +603,24 @@ export class AdminB2bProcurementController {
     });
   }
 
-  @Get('invoices/:id/statement-pdf')
+  @Get(['invoices/:id/statement-pdf', 'invoices/:id/internal-statement'])
   async getInternalStatementPdf(
     @Param('id') id: string,
+    @Query('format') rawFormat: string | undefined,
+    @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    const { filename, pdfBuffer } = await this.finance.buildInternalStatementPdf(id);
-    res.setHeader('Content-Type', 'application/pdf');
+    this.assertInternalAuth(req);
+    const normalizedFormat = rawFormat?.trim() ? rawFormat.trim().toLowerCase() : undefined;
+    const { format } = parseWithZod(ZaloDocumentFormatQuerySchema, {
+      ...(normalizedFormat ? { format: normalizedFormat } : {}),
+    });
+    const { filename, contentType, buffer } =
+      await this.finance.buildInternalStatementDocument(id, format);
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
     res.setHeader('Cache-Control', 'no-store');
-    res.status(HttpStatus.OK).send(pdfBuffer);
+    res.status(HttpStatus.OK).send(buffer);
   }
 
   @Get('payables/:id/vietqr')
@@ -889,6 +628,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<PayableVietQrDto>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.getPayableVietQr(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -903,22 +643,7 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ installment: SupplierPaymentInstallmentDto; payable: PayableSummaryDto }>> {
-    const input = parseWithZod(RecordPayableInstallmentSchema, body);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.finance.recordPayableInstallment(id, {
-      amountVnd: input.amountVnd,
-      paymentType: input.paymentType,
-      bankReference: input.bankReference,
-      paymentMethod: input.paymentMethod,
-      paidAt: input.paidAt,
-      paymentAdviceUrl: input.paymentAdviceUrl ?? null,
-      note: input.note,
-      actorId,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
+    return this.recordPayableInstallment(id, body, req);
   }
 
   @Get('rtvs/:id')
@@ -926,6 +651,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<ReturnToVendorDto>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.getRtvById(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -939,8 +665,9 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<ReturnToVendorDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleCreateRtvSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.finance.createRtv(
       {
         supplierId: input.supplierId,
@@ -976,7 +703,8 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<ReturnToVendorDto>> {
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    this.assertInternalAuth(req);
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.finance.approveRtv(id, { actorId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -997,12 +725,13 @@ export class AdminB2bProcurementController {
       updatedPayable: PayableSummaryDto | null;
     }>
   > {
+    this.assertInternalAuth(req);
     const input =
       body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
         ? parseWithZod(FlexibleShipRtvSchema, body)
         : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const actorEmail = readHeader(req, 'x-user-email');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
+    const actorEmail = readSingleHeader(req.headers, 'x-user-email');
     const data = await this.finance.shipRtv(id, input, { actorId, actorEmail });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -1016,6 +745,7 @@ export class AdminB2bProcurementController {
     @Query('status') status: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierDebitNoteDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.listDebitNotes({ supplierId, status });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -1030,6 +760,7 @@ export class AdminB2bProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierPaymentInstallmentDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.finance.listPayableInstallments(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -1044,734 +775,23 @@ export class AdminB2bProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ installment: SupplierPaymentInstallmentDto; payable: PayableSummaryDto }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(RecordPayableInstallmentSchema, body);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = input.actorId ?? readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.finance.recordPayableInstallment(id, {
       amountVnd: input.amountVnd,
       paymentType: input.paymentType,
       bankReference: input.bankReference,
+      bankRef: input.bankRef,
       paymentMethod: input.paymentMethod,
       paidAt: input.paidAt,
       paymentAdviceUrl: input.paymentAdviceUrl ?? null,
+      paymentProofUrl: input.paymentProofUrl ?? null,
+      paymentProofImageUrl: input.paymentProofImageUrl ?? null,
+      paymentProofObjectKey: input.paymentProofObjectKey ?? null,
       note: input.note,
       actorId,
     });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('statements')
-  async listStatements(
-    @Query('supplierId') supplierId: string | undefined,
-    @Query('periodMonth') periodMonth: string | undefined,
-    @Query('periodYm') periodYm: string | undefined,
-    @Query('status') status: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto[]>> {
-    const data = await this.finance.listStatements({
-      supplierId,
-      periodMonth: periodMonth ?? periodYm,
-      status,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('statements/:id')
-  async getStatementById(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto>> {
-    const data = await this.finance.getStatementById(id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('statements/generate')
-  @HttpCode(HttpStatus.CREATED)
-  async generateStatement(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto>> {
-    const input = parseWithZod(FlexibleGenerateStatementSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.finance.generateMonthlyStatement(
-      {
-        supplierId: input.supplierId,
-        periodMonth: (input.periodMonth ?? input.periodYm)!,
-        note: input.note,
-      },
-      { actorId },
-    );
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-}
-
-// ============================================================================
-// Partner B2B Controller (STRICT x-supplier-id Isolation -> 403 on Cross-Tenant)
-// Mounted at BOTH `/v1/partner` AND `/v1/procurement/partner`
-// ============================================================================
-
-@Controller(['v1/partner', 'v1/procurement/partner'])
-export class PartnerB2bProcurementController {
-  constructor(
-    private readonly sourcing: B2bSourcingService,
-    private readonly finance: B2bFinanceService,
-  ) {}
-
-  @Get('profile')
-  async getPartnerProfile(
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierKycProfileDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.sourcing.getSupplierProfile(supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Patch('profile')
-  @HttpCode(HttpStatus.OK)
-  async updatePartnerProfile(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierKycProfileDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleUpdateKycProfileSchema, body);
-    const data = await this.sourcing.updateSupplierProfile(supplierId, input, {
-      isPartnerSelfService: true,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('catalog-prices')
-  async listPartnerCatalog(
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierSkuCatalogItemDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.sourcing.listSupplierCatalog(supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('catalog-prices')
-  @HttpCode(HttpStatus.OK)
-  async upsertPartnerCatalog(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierSkuCatalogItemDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleUpsertCatalogSchema, body);
-    const data = await this.sourcing.upsertSupplierCatalogItem(supplierId, input);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- Partner RFQs & Quotes ---
-
-  @Get('rfqs')
-  async listPartnerRfqs(
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.sourcing.listPartnerRfqs(supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('rfqs/:id')
-  async getPartnerRfq(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqRequestDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.sourcing.getPartnerRfq(supplierId, id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rfqs/:id/quotes')
-  @HttpCode(HttpStatus.CREATED)
-  async submitPartnerRfqQuote(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RfqQuoteDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleSubmitRfqQuoteSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.sourcing.submitPartnerRfqQuote(supplierId, id, input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- Partner PO Counter-Offer & Revisions ---
-
-  @Get('purchase-orders/:id/revisions')
-  async listPartnerPoRevisions(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PoRevisionDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.sourcing.listPoRevisions(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('purchase-orders/:id/counter-offer')
-  @HttpCode(HttpStatus.OK)
-  async submitPartnerCounterOffer(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ revision: PoRevisionDto; poStatus: string; revisionNo: number }>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexiblePoCounterOfferSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.sourcing.submitPartnerPoCounterOffer(supplierId, id, input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- Partner ASNs & Packing List PDF ---
-
-  @Get('asns')
-  async listPartnerAsns(
-    @Query('poId') poId: string | undefined,
-    @Query('status') status: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.sourcing.listAsns({ supplierId, poId, status });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('asns/:id')
-  async getPartnerAsn(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.sourcing.getAsnById(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('asns')
-  @HttpCode(HttpStatus.CREATED)
-  async createPartnerAsn(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleCreateAsnSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.sourcing.createPartnerAsn(supplierId, input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('asns/:id/dispatch')
-  @HttpCode(HttpStatus.OK)
-  async dispatchPartnerAsn(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierShipmentAsnDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.sourcing.dispatchPartnerAsn(supplierId, id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('asns/:id/packing-list-pdf')
-  async getPartnerAsnPackingListPdf(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const { asnNumber, pdfBuffer } = await this.sourcing.generateAsnPackingListPdfBuffer(
-      id,
-      supplierId,
-    );
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="packing-list-${asnNumber}.pdf"`);
-    res.setHeader('Content-Length', String(pdfBuffer.length));
-    res.status(HttpStatus.OK).send(pdfBuffer);
-  }
-
-  // --- Partner Supplier VAT Invoices ---
-
-  @Get('invoices')
-  async listPartnerInvoices(
-    @Query('poId') poId: string | undefined,
-    @Query('matchStatus') matchStatus: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierInvoiceDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.finance.listInvoices({ supplierId, poId, matchStatus });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('invoices/:id')
-  async getPartnerInvoice(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierInvoiceDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.finance.getInvoiceById(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('invoices')
-  @HttpCode(HttpStatus.CREATED)
-  async submitPartnerInvoice(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleSubmitInvoiceSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const payload = resolveSupplierInvoiceSubmission(input);
-    const data = await this.finance.submitPartnerInvoice(
-      supplierId,
-      payload,
-      { actorId },
-    );
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- Partner RTVs & Debit Notes ---
-
-  @Get('rtvs')
-  async listPartnerRtvs(
-    @Query('status') status: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<ReturnToVendorDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.finance.listRtvs({ supplierId, status });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('rtvs/:id/slip-pdf')
-  async getRtvSlipPdf(
-    @Param('id') id: string,
-    @Res() res: Response,
-  ): Promise<void> {
-    const { filename, pdfBuffer } = await this.finance.buildRtvSlipPdf(id);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(HttpStatus.OK).send(pdfBuffer);
-  }
-
-  @Post('invoices')
-  @HttpCode(HttpStatus.CREATED)
-  async submitAdminInvoice(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
-    const input = parseWithZod(FlexibleSubmitInvoiceSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const payload = resolveSupplierInvoiceSubmission(input);
-    const resolvedSupplierId = input.supplierId?.trim();
-    const targetSupplierId =
-      resolvedSupplierId ||
-      (await this.finance.resolvePoSupplierId(input.poId));
-    const data = await this.finance.submitPartnerInvoice(
-      targetSupplierId,
-      payload,
-      { actorId },
-    );
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('invoices/internal-statement')
-  @HttpCode(HttpStatus.CREATED)
-  async generateInternalStatement(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ invoice: SupplierInvoiceDto; matchResult: ThreeWayMatchResult }>> {
-    const input = parseWithZod(GenerateInternalStatementDtoSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.finance.generateInternalStatement(input, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('invoices/:id/statement-pdf')
-  async getInternalStatementPdf(
-    @Param('id') id: string,
-    @Res() res: Response,
-  ): Promise<void> {
-    const { filename, pdfBuffer } = await this.finance.buildInternalStatementPdf(id);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(HttpStatus.OK).send(pdfBuffer);
-  }
-
-  @Get('payables/:id/vietqr')
-  async getPayableVietQr(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PayableVietQrDto>> {
-    const data = await this.finance.getPayableVietQr(id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('payables/:id/pay')
-  @HttpCode(HttpStatus.OK)
-  async payPayableWithAdvice(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ installment: SupplierPaymentInstallmentDto; payable: PayableSummaryDto }>> {
-    const input = parseWithZod(RecordPayableInstallmentSchema, body);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const data = await this.finance.recordPayableInstallment(id, {
-      amountVnd: input.amountVnd,
-      paymentType: input.paymentType,
-      bankReference: input.bankReference,
-      paymentMethod: input.paymentMethod,
-      paidAt: input.paidAt,
-      paymentAdviceUrl: input.paymentAdviceUrl ?? null,
-      note: input.note,
-      actorId,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('rtvs/:id')
-  async getPartnerRtv(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<ReturnToVendorDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.finance.getRtvById(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rtvs/:id/acknowledge')
-  @HttpCode(HttpStatus.OK)
-  async acknowledgePartnerRtv(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<ReturnToVendorDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const parsed =
-      body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
-        ? parseWithZod(FlexibleStatementConfirmSchema, body)
-        : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.finance.acknowledgePartnerRtv(supplierId, id, parsed, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('debit-notes')
-  async listPartnerDebitNotes(
-    @Query('status') status: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierDebitNoteDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.finance.listDebitNotes({ supplierId, status });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  // --- Partner Payables Installments, Monthly Statements & SLA Scorecard ---
-
-  @Get('payables/:id/installments')
-  async listPartnerPayableInstallments(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierPaymentInstallmentDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.finance.listPayableInstallments(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('statements')
-  async listPartnerStatements(
-    @Query('periodMonth') periodMonth: string | undefined,
-    @Query('periodYm') periodYm: string | undefined,
-    @Query('status') status: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.finance.listStatements({
-      supplierId,
-      periodMonth: periodMonth ?? periodYm,
-      status,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('statements/:id')
-  async getPartnerStatement(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.finance.getStatementById(id, supplierId);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('statements/:id/confirm')
-  @HttpCode(HttpStatus.OK)
-  async confirmPartnerStatement(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const parsed =
-      body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
-        ? parseWithZod(FlexibleStatementConfirmSchema, body)
-        : undefined;
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.finance.confirmPartnerStatement(supplierId, id, parsed, { actorId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('statements/:id/dispute')
-  @HttpCode(HttpStatus.OK)
-  async disputePartnerStatement(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierStatementDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(FlexibleStatementDisputeSchema, body);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.finance.disputePartnerStatement(
-      supplierId,
-      id,
-      {
-        reason: (input.reason ?? input.disputeReason)!,
-        note: input.note,
-      },
-      { actorId },
-    );
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('sla-scorecard')
-  async getPartnerSlaScorecard(
-    @Query('periodMonth') periodMonth: string | undefined,
-    @Query('periodYm') periodYm: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierSlaScorecardResponseDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.finance.getSupplierSlaScorecard(supplierId, {
-      periodMonth: periodMonth ?? periodYm,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-}
-
-// ============================================================================
-// Partner Core Procurement Alias Controller (`/v1/partner/*` for existing
-// `/v1/procurement/partner/*` PO, GRN & Payables routes — zero collisions!)
-// ============================================================================
-
-@Controller('v1/partner')
-export class PartnerCoreProcurementAliasController {
-  constructor(private readonly procurementService: ProcurementService) {}
-
-  @Get('purchase-orders')
-  async listPartnerPurchaseOrders(
-    @Query('status') status: string | undefined,
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.procurementService.listPartnerPurchaseOrders(supplierId, status);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('purchase-orders/:id')
-  async getPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req);
-    const data = await this.procurementService.getPartnerPurchaseOrder(supplierId, id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('purchase-orders/:id/confirm')
-  @HttpCode(HttpStatus.OK)
-  async confirmPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(ConfirmPurchaseOrderBySupplierDtoSchema, body);
-    const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.procurementService.confirmPartnerPurchaseOrder(supplierId, id, input, {
-      actorId,
-      correlationId,
-    });
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('purchase-orders/:id/reject')
-  @HttpCode(HttpStatus.OK)
-  async rejectPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ before: PurchaseOrderExtendedDto; after: PurchaseOrderExtendedDto }>> {
-    const supplierId = requireStrictPartnerSupplierId(req, body);
-    const input = parseWithZod(RejectPurchaseOrderBySupplierDtoSchema, body);
-    const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-    const data = await this.procurementService.rejectPartnerPurchaseOrder(
-      supplierId,
-      id,
-      {
-        reason: input.reason,
-        proposedDeliveryDate: input.proposedDeliveryDate ?? null,
-      },
-      {
-        actorId,
-        correlationId,
-        traceparent: getTraceparentFromRequest(req),
-      },
-    );
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('goods-receipts')
-  async listPartnerGoodsReceipts(
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<GoodsReceiptDTO[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.procurementService.listGoodsReceipts({ supplierId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('payables')
-  async listPartnerPayables(
-    @Query('supplierId') querySupplierId: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<SupplierPayableExtendedDto[]>> {
-    const supplierId = requireStrictPartnerSupplierId(req, undefined, querySupplierId);
-    const data = await this.procurementService.listPayables({ supplierId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,

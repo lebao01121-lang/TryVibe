@@ -13,7 +13,11 @@ import {
   EditorialArticleStatus,
   EditorialArticleStatusSchema,
   ErrorCode,
+  isValidUuid,
   LookbookCollectionType,
+  slugifyVi,
+  toIso,
+  toIsoNullable,
   UpsertEditorialArticleInputSchema,
   type EditorialArticle,
   type EditorialBlock,
@@ -29,9 +33,7 @@ import {
   type CatalogLookbookConfig,
 } from '../config/env';
 import { CatalogDbService } from '../db/catalog-db.service';
-import { LookbookHotspotsService } from '../lookbooks/lookbook-hotspots.service';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EDITORIAL_SCHEDULER_INTERVAL_MS = 30_000;
 
 interface EditorialArticleRow {
@@ -105,15 +107,6 @@ export interface EditorialScheduledTransitionResult {
   expiredIds: string[];
 }
 
-function toIsoNullable(val: Date | string | null | undefined): string | null {
-  if (!val) return null;
-  return val instanceof Date ? val.toISOString() : String(val);
-}
-
-function toIsoRequired(val: Date | string | null | undefined): string {
-  return toIsoNullable(val) ?? new Date().toISOString();
-}
-
 function parseJsonArray<T>(raw: T[] | string | null | undefined): T[] {
   if (Array.isArray(raw)) return raw;
   if (typeof raw === 'string' && raw.trim().length > 0) {
@@ -128,14 +121,7 @@ function parseJsonArray<T>(raw: T[] | string | null | undefined): T[] {
 }
 
 function slugifyVietnamese(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/gi, 'd')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 140);
+  return slugifyVi(input).slice(0, 140);
 }
 
 function parseOptionalIsoDate(raw: string | null | undefined, fieldName: string): Date | null {
@@ -163,7 +149,6 @@ export class EditorialArticlesService
   constructor(
     @Inject(CATALOG_CONFIG_TOKEN) private readonly config: CatalogLookbookConfig,
     private readonly dbService: CatalogDbService,
-    private readonly hotspotsService: LookbookHotspotsService,
   ) {}
 
   onModuleInit(): void {
@@ -199,9 +184,7 @@ export class EditorialArticlesService
           this.schedulerRunning = false;
         });
     }, intervalMs);
-    if (typeof this.schedulerTimer.unref === 'function') {
-      this.schedulerTimer.unref();
-    }
+    this.schedulerTimer.unref?.();
   }
 
   public stopScheduler(): void {
@@ -273,8 +256,8 @@ export class EditorialArticlesService
       seoDescription: row.seo_description ?? null,
       createdBy: row.created_by ?? null,
       publishedAt: toIsoNullable(row.published_at),
-      createdAt: toIsoRequired(row.created_at),
-      updatedAt: toIsoRequired(row.updated_at),
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at),
     };
   }
 
@@ -289,8 +272,8 @@ export class EditorialArticlesService
     }
 
     const db = await this.dbService.getClient();
-    const uuidRefs = cleanRefs.filter((r) => UUID_REGEX.test(r));
-    const slugRefs = cleanRefs.filter((r) => !UUID_REGEX.test(r));
+    const uuidRefs = cleanRefs.filter((r) => isValidUuid(r));
+    const slugRefs = cleanRefs.filter((r) => !isValidUuid(r));
 
     const prodRes = await db.query<HydratedProductRow>(
       `SELECT
@@ -400,35 +383,162 @@ export class EditorialArticlesService
     return ordered;
   }
 
+  private async loadEditorialHotspots(articleId: string): Promise<LookbookHotspot[]> {
+    const db = await this.dbService.getClient();
+    const res = await db.query<{
+      id: string;
+      product_id: string;
+      sku_id: string | null;
+      pin_x_pct: number | string;
+      pin_y_pct: number | string;
+      label: string | null;
+      label_vi: string | null;
+      slot_label: string | null;
+      sort_order: number | string;
+      product_slug: string;
+      product_name: string;
+      min_price_vnd: number | string;
+      is_tryon_enabled: boolean;
+      image_url: string | null;
+      sale_price_vnd: number | string | null;
+      original_price_vnd: number | string | null;
+      default_sku_id: string | null;
+    }>(
+      `SELECT
+         h.id,
+         h.product_id,
+         h.sku_id,
+         h.pin_x_pct,
+         h.pin_y_pct,
+         h.label,
+         h.label_vi,
+         h.slot_label,
+         h.sort_order,
+         p.slug AS product_slug,
+         p.name AS product_name,
+         p.min_price_vnd,
+         p.is_tryon_enabled,
+         COALESCE(
+           (SELECT v.lookbook_main_url FROM product_variants v WHERE v.id = h.variant_id LIMIT 1),
+           (SELECT v.lookbook_main_url FROM product_variants v WHERE v.product_id = p.id ORDER BY v.id ASC LIMIT 1)
+         ) AS image_url,
+         (
+           SELECT COALESCE(s.sale_price_vnd, s.base_price_vnd)
+           FROM skus s
+           JOIN product_variants v ON v.id = s.variant_id
+           WHERE v.product_id = p.id
+           ORDER BY s.in_stock DESC, COALESCE(s.sale_price_vnd, s.base_price_vnd) ASC
+           LIMIT 1
+         ) AS sale_price_vnd,
+         (
+           SELECT s.base_price_vnd
+           FROM skus s
+           JOIN product_variants v ON v.id = s.variant_id
+           WHERE v.product_id = p.id
+           ORDER BY s.in_stock DESC, COALESCE(s.sale_price_vnd, s.base_price_vnd) ASC
+           LIMIT 1
+         ) AS original_price_vnd,
+         COALESCE(
+           h.sku_id,
+           (
+             SELECT s.id
+             FROM skus s
+             JOIN product_variants v ON v.id = s.variant_id
+             WHERE v.product_id = p.id
+             ORDER BY s.in_stock DESC, CASE s.size_code WHEN 'M' THEN 0 WHEN 'S' THEN 1 ELSE 2 END ASC
+             LIMIT 1
+           )
+         ) AS default_sku_id
+       FROM lookbook_hotspots h
+       JOIN products p ON p.id = h.product_id
+       WHERE h.collection_type = 'EDITORIAL'
+         AND h.collection_id = $1::uuid
+       ORDER BY h.sort_order ASC, h.created_at ASC`,
+      [articleId],
+    );
+
+    if (res.rows.length === 0) {
+      return [];
+    }
+
+    const productIds = Array.from(new Set(res.rows.map((r) => r.product_id)));
+    const skuRes = await db.query<HydratedSkuRow>(
+      `SELECT
+         v.product_id,
+         s.id AS sku_id,
+         s.sku_code,
+         s.size_code,
+         v.color_name,
+         s.base_price_vnd,
+         s.sale_price_vnd,
+         s.in_stock
+       FROM skus s
+       JOIN product_variants v ON v.id = s.variant_id
+       WHERE v.product_id = ANY($1::uuid[])
+         AND COALESCE(s.is_active, TRUE) = TRUE
+       ORDER BY v.id ASC,
+         CASE s.size_code
+           WHEN 'XS' THEN 1 WHEN 'S' THEN 2 WHEN 'M' THEN 3
+           WHEN 'L' THEN 4 WHEN 'XL' THEN 5 WHEN 'XXL' THEN 6 ELSE 7
+         END ASC`,
+      [productIds],
+    );
+
+    const sizesByProduct = new Map<string, LookbookHotspotSizeOption[]>();
+    for (const s of skuRes.rows) {
+      const list = sizesByProduct.get(s.product_id) ?? [];
+      const base = Number(s.base_price_vnd ?? 0);
+      const sale =
+        s.sale_price_vnd !== null && s.sale_price_vnd !== undefined
+          ? Number(s.sale_price_vnd)
+          : base;
+      list.push({
+        skuId: s.sku_id,
+        skuCode: s.sku_code,
+        sizeCode: s.size_code,
+        colorName: s.color_name,
+        salePriceVnd: sale > 0 ? sale : base,
+        inStock: Boolean(s.in_stock),
+      });
+      sizesByProduct.set(s.product_id, list);
+    }
+
+    return res.rows.map((h) => {
+      const resolvedLabel = h.label_vi ?? h.label ?? h.product_name;
+      return {
+        id: h.id,
+        collectionType: LookbookCollectionType.EDITORIAL,
+        collectionId: articleId,
+        articleId,
+        productId: h.product_id,
+        skuId: h.sku_id ?? h.default_sku_id ?? null,
+        pinXPct: Number(h.pin_x_pct),
+        pinYPct: Number(h.pin_y_pct),
+        label: resolvedLabel,
+        labelVi: resolvedLabel,
+        slotLabel: h.slot_label ?? null,
+        sortOrder: Number(h.sort_order ?? 0),
+        productSlug: h.product_slug,
+        productName: h.product_name,
+        minPriceVnd: Number(h.min_price_vnd ?? 0),
+        salePriceVnd:
+          h.sale_price_vnd !== null && h.sale_price_vnd !== undefined
+            ? Number(h.sale_price_vnd)
+            : undefined,
+        originalPriceVnd:
+          h.original_price_vnd !== null && h.original_price_vnd !== undefined
+            ? Number(h.original_price_vnd)
+            : undefined,
+        imageUrl: h.image_url ?? null,
+        isTryonEnabled: Boolean(h.is_tryon_enabled),
+        availableSizes: sizesByProduct.get(h.product_id) ?? [],
+      };
+    });
+  }
+
   private async hydrateArticle(row: EditorialArticleRow): Promise<EditorialArticle> {
     const base = this.mapRowBase(row);
-
-    const hotspotCollection = await this.hotspotsService
-      .getHotspotsByTypeAndId(LookbookCollectionType.EDITORIAL, row.id)
-      .catch(() => null);
-
-    const hotspots: LookbookHotspot[] = (hotspotCollection?.items ?? []).map((h) => ({
-      id: h.id,
-      collectionType: LookbookCollectionType.EDITORIAL,
-      collectionId: row.id,
-      articleId: row.id,
-      productId: h.productId,
-      skuId: h.skuId ?? null,
-      pinXPct: h.pinXPct,
-      pinYPct: h.pinYPct,
-      label: h.label ?? h.productName ?? null,
-      labelVi: h.labelVi ?? h.label ?? h.productName ?? null,
-      slotLabel: h.slotLabel ?? null,
-      sortOrder: h.sortOrder,
-      productSlug: h.productSlug,
-      productName: h.productName,
-      minPriceVnd: h.minPriceVnd,
-      salePriceVnd: h.salePriceVnd,
-      originalPriceVnd: h.originalPriceVnd,
-      imageUrl: h.imageUrl ?? null,
-      isTryonEnabled: h.isTryonEnabled,
-      availableSizes: h.availableSizes,
-    }));
+    const hotspots = await this.loadEditorialHotspots(row.id).catch(() => []);
 
     const blockProductIds = base.blocks.flatMap((b) =>
       Array.isArray(b.productIds) ? b.productIds : [],
@@ -470,7 +580,7 @@ export class EditorialArticlesService
     }
 
     if (query.campaignId && query.campaignId.trim().length > 0) {
-      if (!UUID_REGEX.test(query.campaignId.trim())) {
+      if (!isValidUuid(query.campaignId.trim())) {
         throw new BadRequestException({
           code: ErrorCode.VALIDATION_ERROR,
           message: 'campaignId phải là UUID hợp lệ.',
@@ -527,7 +637,7 @@ export class EditorialArticlesService
   ): Promise<EditorialArticle> {
     const db = await this.dbService.getClient();
     const key = slugOrId.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const extraWhere = opts.publicOnly
       ? `AND status = 'PUBLISHED' AND (publish_at IS NULL OR publish_at <= NOW()) AND (unpublish_at IS NULL OR unpublish_at > NOW())`
       : '';
@@ -575,7 +685,7 @@ export class EditorialArticlesService
     const input = parsed.data;
     const slug = slugifyVietnamese(input.slug) || input.slug.trim().toLowerCase();
     const campaignId = input.campaignId?.trim() || null;
-    if (campaignId && !UUID_REGEX.test(campaignId)) {
+    if (campaignId && !isValidUuid(campaignId)) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
         message: 'campaignId phải là UUID hợp lệ.',
@@ -647,7 +757,7 @@ export class EditorialArticlesService
   ): Promise<EditorialArticle> {
     const db = await this.dbService.getClient();
     const key = idOrSlug.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const existingRes = await db.query<EditorialArticleRow>(
       `SELECT * FROM editorial_articles WHERE ${isUuid ? 'id = $1::uuid' : 'LOWER(slug) = LOWER($1)'} LIMIT 1`,
       [key],
@@ -690,7 +800,7 @@ export class EditorialArticlesService
 
     const nextCampaignId =
       patch.campaignId !== undefined ? (patch.campaignId?.trim() || null) : existing.campaign_id;
-    if (nextCampaignId && !UUID_REGEX.test(nextCampaignId)) {
+    if (nextCampaignId && !isValidUuid(nextCampaignId)) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
         message: 'campaignId phải là UUID hợp lệ.',
@@ -773,7 +883,7 @@ export class EditorialArticlesService
   ): Promise<EditorialArticle> {
     const db = await this.dbService.getClient();
     const key = idOrSlug.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const res = await db.query<{ id: string }>(
       `SELECT id FROM editorial_articles WHERE ${isUuid ? 'id = $1::uuid' : 'LOWER(slug) = LOWER($1)'} LIMIT 1`,
       [key],
@@ -786,22 +896,107 @@ export class EditorialArticlesService
       });
     }
 
-    const normalized: UpsertLookbookHotspotItem[] = hotspots.map((h, idx) => ({
-      productId: h.productId,
-      skuId: h.skuId ?? null,
-      pinXPct: Number(h.pinXPct),
-      pinYPct: Number(h.pinYPct),
-      label: h.label ?? h.labelVi ?? null,
-      labelVi: h.labelVi ?? h.label ?? null,
-      slotLabel: h.slotLabel ?? null,
-      sortOrder: Number.isFinite(Number(h.sortOrder)) ? Math.trunc(Number(h.sortOrder)) : idx,
-    }));
+    const uuidRefs: string[] = [];
+    const slugRefs: string[] = [];
+    for (let idx = 0; idx < hotspots.length; idx += 1) {
+      const h = hotspots[idx]!;
+      const pinX = Number(h.pinXPct);
+      const pinY = Number(h.pinYPct);
+      if (!Number.isFinite(pinX) || pinX < 0 || pinX > 100) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Hotspot #${idx + 1} pinXPct (${h.pinXPct}) phải nằm trong khoảng 0..100.`,
+        });
+      }
+      if (!Number.isFinite(pinY) || pinY < 0 || pinY > 100) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Hotspot #${idx + 1} pinYPct (${h.pinYPct}) phải nằm trong khoảng 0..100.`,
+        });
+      }
+      const prodRef = h.productId.trim();
+      if (isValidUuid(prodRef)) uuidRefs.push(prodRef);
+      else if (prodRef) slugRefs.push(prodRef);
+    }
 
-    await this.hotspotsService.upsertHotspotsByTypeAndId(
-      LookbookCollectionType.EDITORIAL,
-      articleId,
-      normalized,
-    );
+    const productById = new Map<string, { id: string; name: string }>();
+    const productBySlug = new Map<string, { id: string; name: string }>();
+    if (uuidRefs.length > 0 || slugRefs.length > 0) {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (uuidRefs.length > 0) {
+        params.push(Array.from(new Set(uuidRefs)));
+        clauses.push(`id = ANY($${params.length}::uuid[])`);
+      }
+      if (slugRefs.length > 0) {
+        params.push(Array.from(new Set(slugRefs)));
+        clauses.push(`slug = ANY($${params.length}::text[])`);
+      }
+      const prodRes = await db.query<{ id: string; slug: string; name: string }>(
+        `SELECT id, slug, name FROM products WHERE ${clauses.join(' OR ')}`,
+        params,
+      );
+      for (const p of prodRes.rows) {
+        productById.set(p.id, p);
+        productBySlug.set(p.slug, p);
+      }
+    }
+
+    const resolvedRows = hotspots.map((h, idx) => {
+      const prodRef = h.productId.trim();
+      const matched = isValidUuid(prodRef) ? productById.get(prodRef) : productBySlug.get(prodRef);
+      if (!matched) {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Hotspot #${idx + 1} tham chiếu sản phẩm không tồn tại "${h.productId}".`,
+        });
+      }
+      const validSkuId = h.skuId && isValidUuid(h.skuId.trim()) ? h.skuId.trim() : null;
+      const resolvedLabel = h.labelVi?.trim() || h.label?.trim() || matched.name;
+      return {
+        id: randomUUID(),
+        productId: matched.id,
+        skuId: validSkuId,
+        pinXPct: Math.round(Number(h.pinXPct) * 100) / 100,
+        pinYPct: Math.round(Number(h.pinYPct) * 100) / 100,
+        label: resolvedLabel,
+        slotLabel: h.slotLabel?.trim() || null,
+        sortOrder: Number.isFinite(Number(h.sortOrder)) ? Math.trunc(Number(h.sortOrder)) : idx,
+      };
+    });
+
+    await db.transaction(async (tx) => {
+      await tx.query(
+        `DELETE FROM lookbook_hotspots
+         WHERE collection_type = 'EDITORIAL' AND collection_id = $1::uuid`,
+        [articleId],
+      );
+      if (resolvedRows.length > 0) {
+        await tx.query(
+          `INSERT INTO lookbook_hotspots (
+             id, collection_type, collection_id, product_id, sku_id,
+             pin_x_pct, pin_y_pct, label, label_vi, slot_label, slot_key, sort_order, created_at, updated_at
+           )
+           SELECT u.id, 'EDITORIAL', $1::uuid, u.product_id, u.sku_id,
+                  u.pin_x_pct, u.pin_y_pct, u.label, u.label, u.slot_label, u.slot_label, u.sort_order, NOW(), NOW()
+           FROM unnest(
+             $2::uuid[], $3::uuid[], $4::uuid[],
+             $5::numeric[], $6::numeric[], $7::text[], $8::text[], $9::int[]
+           ) AS u(id, product_id, sku_id, pin_x_pct, pin_y_pct, label, slot_label, sort_order)`,
+          [
+            articleId,
+            resolvedRows.map((r) => r.id),
+            resolvedRows.map((r) => r.productId),
+            resolvedRows.map((r) => r.skuId),
+            resolvedRows.map((r) => r.pinXPct),
+            resolvedRows.map((r) => r.pinYPct),
+            resolvedRows.map((r) => r.label),
+            resolvedRows.map((r) => r.slotLabel),
+            resolvedRows.map((r) => r.sortOrder),
+          ],
+        );
+      }
+    });
 
     return this.getArticleBySlugOrId(articleId);
   }
@@ -809,7 +1004,7 @@ export class EditorialArticlesService
   public async deleteArticle(idOrSlug: string): Promise<{ deleted: true; id: string }> {
     const db = await this.dbService.getClient();
     const key = idOrSlug.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const res = await db.query<{ id: string }>(
       `SELECT id FROM editorial_articles WHERE ${isUuid ? 'id = $1::uuid' : 'LOWER(slug) = LOWER($1)'} LIMIT 1`,
       [key],
@@ -838,7 +1033,7 @@ export class EditorialArticlesService
     campaignId: string,
   ): Promise<ExpireEditorialByCampaignResult> {
     const cleanId = campaignId.trim();
-    if (!UUID_REGEX.test(cleanId)) {
+    if (!isValidUuid(cleanId)) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
         message: 'campaignId phải là UUID hợp lệ.',

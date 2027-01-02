@@ -51,7 +51,7 @@ export class CustomerController {
   async getBodyProfile(
     @Req() req: Request,
   ): Promise<ApiResponse<CustomerBodyProfileDto | null>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const data = await this.customerService.getBodyProfile(authUser.sub);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -64,7 +64,7 @@ export class CustomerController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<CustomerBodyProfileDto>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const input = parseWithZod(UpdateBodyProfileRequestSchema, body);
     const data = await this.customerService.upsertBodyProfile(authUser.sub, input);
     return createApiResponse(data, {
@@ -75,7 +75,7 @@ export class CustomerController {
 
   @Get(['customers/me/addresses', 'me/addresses'])
   async listAddresses(@Req() req: Request): Promise<ApiResponse<CustomerAddressDto[]>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const data = await this.customerService.listAddresses(authUser.sub);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -89,7 +89,7 @@ export class CustomerController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<CustomerAddressDto>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const input = parseWithZod(CreateCustomerAddressSchema, body);
     const data = await this.customerService.createAddress(authUser.sub, input);
     return createApiResponse(data, {
@@ -104,7 +104,7 @@ export class CustomerController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<CustomerAddressDto>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const input = parseWithZod(UpdateCustomerAddressSchema, body);
     const data = await this.customerService.updateAddress(authUser.sub, id, input);
     return createApiResponse(data, {
@@ -118,7 +118,7 @@ export class CustomerController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<{ deleted: true; id: string }>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const data = await this.customerService.deleteAddress(authUser.sub, id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -128,7 +128,7 @@ export class CustomerController {
 
   @Get('customers/me/tryon-quota')
   async getTryOnQuota(@Req() req: Request): Promise<ApiResponse<TryOnQuotaViewDto>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const data = await this.customerService.getTryOnQuota(authUser.sub);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -138,19 +138,27 @@ export class CustomerController {
 
   /**
    * Strict IDOR-protected customer profile endpoint:
-   * Only the owner (`req.user.sub === userId`) or `SUPER_ADMIN` may read;
-   * cross-customer requests strictly receive `403 Forbidden`.
+   * Only the owner (`req.user.sub === userId`) or 2FA-verified `SUPER_ADMIN` (`mfaVerified === true`)
+   * may read; pre-2FA `SUPER_ADMIN` and cross-customer requests strictly receive `403 Forbidden`.
    */
   @Get('customers/:userId/profile')
   async getCustomerProfileById(
     @Param('userId') userId: string,
     @Req() req: Request,
   ): Promise<ApiResponse<CustomerFullProfileDto>> {
-    const authUser = await this.authService.authenticateRequest(req);
+    const authUser = await this.authService.authenticateRequest(req, { requireMfa: true });
     const isSelf = authUser.sub === userId;
-    const isSuperAdmin = authUser.roles.includes(Role.SUPER_ADMIN);
+    const isVerifiedSuperAdmin =
+      authUser.roles.includes(Role.SUPER_ADMIN) && authUser.mfaVerified === true;
 
-    if (!isSelf && !isSuperAdmin) {
+    if (!isSelf && !isVerifiedSuperAdmin) {
+      if (authUser.roles.includes(Role.SUPER_ADMIN) && authUser.mfaVerified !== true) {
+        throw new ApiDomainException(
+          HttpStatus.FORBIDDEN,
+          ErrorCode.MFA_REQUIRED,
+          'Yêu cầu xác thực 2 lớp (2FA) trước khi SUPER_ADMIN truy cập hồ sơ của khách hàng khác.',
+        );
+      }
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.FORBIDDEN,

@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 import {
   BadRequestException,
   Body,
@@ -21,10 +20,17 @@ import {
   ErrorCode,
   FitPreference,
   FitTypeSchema,
+  GenderAffinitySchema,
   GenderSchema,
+  OutfitSlotSchema,
+  parseOptionalBoolean,
+  parseOptionalInt,
   ProductFitStatsDtoSchema,
+  ProductStatus,
   ProductStatusSchema,
+  readSingleHeader,
   SizeCodeSchema,
+  SizeMeasurementRowSchema,
   StretchLevelSchema,
   TryOnGarmentCategorySchema,
   UpdateHomepageCampaignSchema,
@@ -35,6 +41,8 @@ import {
 import {
   getOrCreateCorrelationId,
   getOrCreateTraceparent,
+  hasValidInternalSecret,
+  isProductionRuntime,
   type HeaderBag,
 } from '@atelier/observability';
 import { z } from 'zod';
@@ -43,15 +51,73 @@ import {
   SERVICE_NAME,
   type CatalogLookbookConfig,
 } from '../config/env';
-import { CatalogRagService } from '../rag/catalog-rag.service';
+import { assertCatalogInternalSecret } from '../editorial/editorial-articles.controller';
 import { CatalogService } from './catalog.service';
 
-const RagQueryBodySchema = z.object({
-  query: z.string().trim().min(1).max(1000).optional(),
-  question: z.string().trim().min(1).max(1000).optional(),
-  q: z.string().trim().min(1).max(1000).optional(),
-  topK: z.coerce.number().int().min(1).max(12).default(5),
-});
+const SAFE_INTERNAL_ASSET_PATH_RE =
+  /^\/(?:storage|products|models|media|assets|images|seasons|occasions|lookbook|uploads|atelier-public|atelier-garments|studio-looks)\/[^\s<>"{}|\\^`]+$/;
+
+function hasControlOrBackslash(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return true;
+  }
+  return false;
+}
+
+export function isSafeCatalogAssetUrl(raw: string, isProd = isProductionRuntime()): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (hasControlOrBackslash(trimmed) || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) {
+    return false;
+  }
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//') && SAFE_INTERNAL_ASSET_PATH_RE.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === '169.254.169.254' ||
+      host === '0.0.0.0' ||
+      host === '::' ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog'
+    ) {
+      return false;
+    }
+    if (
+      isProd &&
+      (parsed.protocol !== 'https:' ||
+        host === 'localhost' ||
+        host === '::1' ||
+        host === 'host.docker.internal' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(?:1[6-9]|2\d|3[01])\./.test(host))
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const SafeOptionalAssetUrlSchema = z
+  .string()
+  .max(2048)
+  .refine((val) => isSafeCatalogAssetUrl(val), {
+    message:
+      'URL tài nguyên chỉ chấp nhận http(s):// an toàn hoặc đường dẫn nội bộ (/storage/..., /products/..., /models/...).',
+  })
+  .nullable()
+  .optional();
 
 const CreateAdminProductSchema = z.object({
   categoryId: z.string().min(1).optional(),
@@ -62,8 +128,9 @@ const CreateAdminProductSchema = z.object({
   brandName: z.string().max(120).optional(),
   brandId: z.string().nullable().optional(),
   productLineId: z.string().nullable().optional(),
-  description: z.string().trim().min(2).max(4000).default('Thiết kế may sẵn cao cấp tại TryVibe.'),
-  fabricComposition: z.string().trim().min(2).max(300).default('100% Lụa tơ tằm Bảo Lộc'),
+  description: z.string().trim().min(2).max(4000).default('Thiết kế thời trang nam TryVibe chuẩn phom hiện đại.'),
+  fabricComposition: z.string().trim().min(2).max(300).default('65% Compact Cotton · 30% Coolmax · 5% Spandex'),
+  fitCode: z.string().trim().max(32).nullable().optional(),
   fitType: FitTypeSchema.optional(),
   stretchLevel: StretchLevelSchema.optional(),
   fabricWeight: z.union([z.number(), z.string()]).optional(),
@@ -71,28 +138,48 @@ const CreateAdminProductSchema = z.object({
   isTryonEnabled: z.boolean().optional(),
   allowTryon: z.boolean().optional(),
   tryonGarmentCategory: TryOnGarmentCategorySchema.optional(),
-  tryonFlatAssetUrl: z.string().nullable().optional(),
+  tryonFlatAssetUrl: SafeOptionalAssetUrlSchema,
+  lookbookMainUrl: SafeOptionalAssetUrlSchema,
+  rackFrontUrl: SafeOptionalAssetUrlSchema,
+  rackBackUrl: SafeOptionalAssetUrlSchema,
+  model3dUrl: SafeOptionalAssetUrlSchema,
   tryonFlatAspectRatio: z.string().max(16).nullable().optional(),
   licenseId: z.string().max(128).nullable().optional(),
   licenseExpiresAt: z.string().nullable().optional(),
   ngayHetHan: z.string().nullable().optional(),
   fitCalibrationNote: z.string().max(500).nullable().optional(),
   status: ProductStatusSchema.optional(),
-  sizeChartId: z.string().nullable().optional(),
+  sizeChartId: z.string().min(1).nullable().optional(),
+  basePriceVnd: z.number().nonnegative().optional(),
+  salePriceVnd: z.number().nonnegative().nullable().optional(),
+  costPriceVnd: z.number().nonnegative().optional(),
+  packQty: z.number().int().min(1).max(24).nullable().optional(),
+  volumeMl: z.number().int().min(1).max(5000).nullable().optional(),
+  warrantyPolicy: z.string().max(120).nullable().optional(),
+  warrantyDays: z.number().int().min(0).max(3650).nullable().optional(),
+  exchangePolicy: z.string().max(120).nullable().optional(),
   occasionSlugs: z.array(z.string()).optional(),
   seasonSlugs: z.array(z.string()).optional(),
   seoTitle: z.string().max(180).nullable().optional(),
   seoDescription: z.string().max(1000).nullable().optional(),
-  ogImageUrl: z.string().nullable().optional(),
+  ogImageUrl: SafeOptionalAssetUrlSchema,
+  outfitSlot: OutfitSlotSchema.nullable().optional(),
+  genderAffinity: GenderAffinitySchema.nullable().optional(),
+  fabricCloseupUrl: SafeOptionalAssetUrlSchema,
+  fabricCompositionVi: z.string().max(240).nullable().optional(),
+  accessoryCutoutUrl: SafeOptionalAssetUrlSchema,
+  physicalWidthCm: z.coerce.number().positive().max(500).nullable().optional(),
+  sizeMeasurementsOverride: z.array(SizeMeasurementRowSchema).max(24).nullable().optional(),
   variants: z
     .array(
       z.object({
         colorName: z.string().min(1),
         colorFamily: z.string().max(48).nullable().optional(),
         colorHex: z.string().min(4).max(16),
-        lookbookMainUrl: z.string().nullable().optional(),
-        tryonFlatPreviewUrl: z.string().nullable().optional(),
-        rackFrontUrl: z.string().nullable().optional(),
+        lookbookMainUrl: SafeOptionalAssetUrlSchema,
+        tryonFlatPreviewUrl: SafeOptionalAssetUrlSchema,
+        rackFrontUrl: SafeOptionalAssetUrlSchema,
+        rackBackUrl: SafeOptionalAssetUrlSchema,
         skus: z
           .array(
             z.object({
@@ -116,9 +203,9 @@ const CreateAdminProductSchema = z.object({
 const AttachMediaBodySchema = z.object({
   assetId: z.string().min(1).nullable().optional(),
   variantId: z.string().min(1).nullable().optional(),
-  url: z.string().min(1).nullable().optional(),
-  mediaUrl: z.string().min(1).nullable().optional(),
-  publicUrl: z.string().min(1).nullable().optional(),
+  url: SafeOptionalAssetUrlSchema,
+  mediaUrl: SafeOptionalAssetUrlSchema,
+  publicUrl: SafeOptionalAssetUrlSchema,
   slot: z.string().trim().min(1).max(64).optional(),
   role: z.string().trim().min(1).max(64).optional(),
   mediaType: z.string().trim().min(1).max(64).optional(),
@@ -139,6 +226,7 @@ const UpdateAdminProductSchema = z.object({
   productLineId: z.string().nullable().optional(),
   description: z.string().max(4000).optional(),
   fabricComposition: z.string().max(300).optional(),
+  fitCode: z.string().trim().max(32).nullable().optional(),
   fitType: FitTypeSchema.optional(),
   stretchLevel: StretchLevelSchema.optional(),
   fabricWeight: z.union([z.number(), z.string()]).optional(),
@@ -146,7 +234,8 @@ const UpdateAdminProductSchema = z.object({
   isTryonEnabled: z.boolean().optional(),
   allowTryon: z.boolean().optional(),
   tryonGarmentCategory: TryOnGarmentCategorySchema.optional(),
-  tryonFlatAssetUrl: z.string().nullable().optional(),
+  tryonFlatAssetUrl: z.string().max(2048).nullable().optional(),
+  model3dUrl: z.string().nullable().optional(),
   tryonFlatAspectRatio: z.string().max(16).nullable().optional(),
   licenseId: z.string().max(128).nullable().optional(),
   licenseExpiresAt: z.string().nullable().optional(),
@@ -154,16 +243,33 @@ const UpdateAdminProductSchema = z.object({
   fitCalibrationNote: z.string().max(500).nullable().optional(),
   status: ProductStatusSchema.optional(),
   isActive: z.boolean().optional(),
-  sizeChartId: z.string().nullable().optional(),
+  sizeChartId: z.string().min(1).nullable().optional(),
+  basePriceVnd: z.number().nonnegative().optional(),
+  salePriceVnd: z.number().nonnegative().nullable().optional(),
+  costPriceVnd: z.number().nonnegative().optional(),
+  packQty: z.number().int().min(1).max(24).nullable().optional(),
+  volumeMl: z.number().int().min(1).max(5000).nullable().optional(),
+  warrantyPolicy: z.string().max(120).nullable().optional(),
+  warrantyDays: z.number().int().min(0).max(3650).nullable().optional(),
+  exchangePolicy: z.string().max(120).nullable().optional(),
   occasionSlugs: z.array(z.string()).optional(),
   seasonSlugs: z.array(z.string()).optional(),
   seoTitle: z.string().max(180).nullable().optional(),
   seoDescription: z.string().max(1000).nullable().optional(),
-  ogImageUrl: z.string().nullable().optional(),
+  ogImageUrl: z.string().max(2048).nullable().optional(),
+  outfitSlot: OutfitSlotSchema.nullable().optional(),
+  genderAffinity: GenderAffinitySchema.nullable().optional(),
+  fabricCloseupUrl: SafeOptionalAssetUrlSchema,
+  fabricCompositionVi: z.string().max(240).nullable().optional(),
+  accessoryCutoutUrl: SafeOptionalAssetUrlSchema,
+  physicalWidthCm: z.coerce.number().positive().max(500).nullable().optional(),
+  sizeMeasurementsOverride: z.array(SizeMeasurementRowSchema).max(24).nullable().optional(),
   variantId: z.string().nullable().optional(),
-  lookbookMainUrl: z.string().nullable().optional(),
+  lookbookMainUrl: SafeOptionalAssetUrlSchema,
   rackFrontAssetId: z.string().nullable().optional(),
-  rackFrontUrl: z.string().nullable().optional(),
+  rackFrontUrl: SafeOptionalAssetUrlSchema,
+  rackBackAssetId: z.string().nullable().optional(),
+  rackBackUrl: SafeOptionalAssetUrlSchema,
   mediaAttach: AttachMediaBodySchema.nullable().optional(),
 });
 
@@ -178,17 +284,17 @@ const CreateOccasionBodySchema = z.object({
   themeAccent: z.string().trim().min(1).max(32).optional(),
   isDark: z.boolean().optional(),
   badgeTag: z.string().max(80).nullable().optional(),
-  coverImageUrl: z.string().nullable().optional(),
-  heroImageUrl: z.string().nullable().optional(),
-  heroCutoutUrl: z.string().nullable().optional(),
-  macroImageUrl: z.string().nullable().optional(),
+  coverImageUrl: SafeOptionalAssetUrlSchema,
+  heroImageUrl: SafeOptionalAssetUrlSchema,
+  heroCutoutUrl: SafeOptionalAssetUrlSchema,
+  macroImageUrl: SafeOptionalAssetUrlSchema,
   sortOrder: z.coerce.number().int().optional(),
   isActive: z.boolean().optional(),
   spuIds: z.array(z.string().min(1)).optional(),
   productSlugs: z.array(z.string().min(1)).optional(),
   seoTitle: z.string().max(180).nullable().optional(),
   seoDescription: z.string().max(1000).nullable().optional(),
-  ogImageUrl: z.string().nullable().optional(),
+  ogImageUrl: SafeOptionalAssetUrlSchema,
 });
 
 const UpdateOccasionBodySchema = CreateOccasionBodySchema.partial();
@@ -214,8 +320,8 @@ const CreateSeasonBodySchema = z.object({
   paletteHex: z.string().trim().max(32).optional(),
   seasonOrder: z.coerce.number().int().optional(),
   sortOrder: z.coerce.number().int().optional(),
-  heroImageUrl: z.string().nullable().optional(),
-  coverAssetUrl: z.string().nullable().optional(),
+  heroImageUrl: SafeOptionalAssetUrlSchema,
+  coverAssetUrl: SafeOptionalAssetUrlSchema,
   swatches: z.array(SeasonSwatchBodySchema).optional(),
   paletteJsonb: z
     .union([z.array(SeasonSwatchBodySchema), z.record(z.unknown())])
@@ -227,7 +333,7 @@ const CreateSeasonBodySchema = z.object({
   productSlugs: z.array(z.string().min(1)).optional(),
   seoTitle: z.string().max(180).nullable().optional(),
   seoDescription: z.string().max(1000).nullable().optional(),
-  ogImageUrl: z.string().nullable().optional(),
+  ogImageUrl: SafeOptionalAssetUrlSchema,
 });
 
 const UpdateSeasonBodySchema = CreateSeasonBodySchema.partial();
@@ -239,7 +345,7 @@ const CreateCategoryBodySchema = z.object({
   description: z.string().max(1000).nullable().optional(),
   seoTitle: z.string().max(180).nullable().optional(),
   seoDescription: z.string().max(1000).nullable().optional(),
-  ogImageUrl: z.string().nullable().optional(),
+  ogImageUrl: SafeOptionalAssetUrlSchema,
   sortOrder: z.coerce.number().int().optional(),
   isActive: z.boolean().optional(),
 });
@@ -321,9 +427,10 @@ const AddProductVariantBodySchema = z.object({
   inStock: z.boolean().optional(),
   isReturnable: z.boolean().optional(),
   supplierId: z.string().nullable().optional(),
-  lookbookMainUrl: z.string().nullable().optional(),
-  tryonFlatPreviewUrl: z.string().nullable().optional(),
-  rackFrontUrl: z.string().nullable().optional(),
+  lookbookMainUrl: SafeOptionalAssetUrlSchema,
+  tryonFlatPreviewUrl: SafeOptionalAssetUrlSchema,
+  rackFrontUrl: SafeOptionalAssetUrlSchema,
+  rackBackUrl: SafeOptionalAssetUrlSchema,
   skus: z
     .array(
       z.object({
@@ -351,33 +458,10 @@ const UpdateAdminSkuSchema = z.object({
   salePriceVnd: z.number().int().nonnegative().nullable().optional(),
   costPriceVnd: z.number().int().nonnegative().optional(),
   inStock: z.boolean().optional(),
+  isActive: z.boolean().optional(),
+  status: z.enum(['ACTIVE', 'INACTIVE']).optional(),
   weightGrams: z.number().int().nonnegative().optional(),
   isReturnable: z.boolean().optional(),
-});
-
-const PartnerSubmissionBodySchema = z.object({
-  proposedName: z.string().trim().min(2).max(200),
-  proposedCategorySlug: z.string().trim().min(1).max(64).optional(),
-  categorySlug: z.string().trim().min(1).max(64).optional(),
-  fabricComposition: z.string().trim().min(2).max(240),
-  wholesaleCostVnd: z.number().int().nonnegative().optional(),
-  wholesalePriceVnd: z.number().int().nonnegative().optional(),
-  suggestedRetailVnd: z.number().int().nonnegative(),
-  availableSizes: z.array(SizeCodeSchema).min(1).optional(),
-  colorName: z.string().trim().min(1).max(64).optional(),
-  colorHex: z.string().trim().min(4).max(16).optional(),
-  assetIds: z.array(z.string().min(1)).optional(),
-  rawSizeSpec: z.record(z.unknown()).optional(),
-  flatAssetUrl: z.string().nullable().optional(),
-  rackAssetUrl: z.string().nullable().optional(),
-  notes: z.string().max(1000).nullable().optional(),
-});
-
-const ReviewSubmissionBodySchema = z.object({
-  decision: z.enum(['APPROVED', 'REJECTED']).optional(),
-  status: z.enum(['APPROVED', 'REJECTED']).optional(),
-  reviewComment: z.string().max(500).optional(),
-  reviewNote: z.string().max(500).optional(),
 });
 
 const SkuSnapshotBodySchema = z.object({
@@ -426,23 +510,21 @@ const StockReplenishedBodySchema = z.object({
     .optional(),
 });
 
-function parseOptionalBoolean(val: unknown): boolean | undefined {
-  if (val === undefined || val === null || val === '') {
-    return undefined;
-  }
-  const s = String(val).trim().toLowerCase();
-  if (s === 'true' || s === '1') return true;
-  if (s === 'false' || s === '0') return false;
-  return undefined;
-}
+const InventoryChangedAlertSchema = z.object({
+  skuId: z.string().min(1).optional(),
+  skuCode: z.string().min(1).optional(),
+  productId: z.string().min(1).optional(),
+  totalAvailable: z.coerce.number().int().nonnegative().optional(),
+  availableQty: z.coerce.number().int().nonnegative().optional(),
+  inStock: z.boolean().optional(),
+  safetyThreshold: z.coerce.number().int().nonnegative().optional(),
+});
 
-function parseOptionalInt(val: unknown): number | undefined {
-  if (val === undefined || val === null || val === '') {
-    return undefined;
-  }
-  const n = Number.parseInt(String(val), 10);
-  return Number.isFinite(n) ? n : undefined;
-}
+const InventoryChangedBodySchema = z.object({
+  alerts: z.array(InventoryChangedAlertSchema).optional(),
+  items: z.array(InventoryChangedAlertSchema).optional(),
+  changes: z.array(InventoryChangedAlertSchema).optional(),
+});
 
 function extractOptionalString(...values: unknown[]): string | undefined {
   for (const val of values) {
@@ -453,14 +535,6 @@ function extractOptionalString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-function extractHeader(headers: HeaderBag, name: string): string | undefined {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    return raw[0]?.trim() || undefined;
-  }
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-}
-
 const Stage3SizeRecommendBodySchema = z
   .object({
     productId: z.string().trim().min(1).optional(),
@@ -468,10 +542,12 @@ const Stage3SizeRecommendBodySchema = z
     slug: z.string().trim().min(1).optional(),
     heightCm: z.coerce.number().min(120).max(230),
     weightKg: z.coerce.number().min(25).max(200),
+    chestCm: z.coerce.number().min(50).max(180).nullable().optional(),
     bustCm: z.coerce.number().min(50).max(180).nullable().optional(),
     waistCm: z.coerce.number().min(40).max(170).nullable().optional(),
     hipCm: z.coerce.number().min(50).max(190).nullable().optional(),
     shoulderCm: z.coerce.number().min(28).max(70).nullable().optional(),
+    footLengthCm: z.coerce.number().min(20).max(33).nullable().optional(),
     fitPreference: z
       .enum(['SLIM', 'REGULAR', 'RELAXED', 'SNUG', 'TRUE_TO_SIZE'])
       .optional(),
@@ -491,33 +567,20 @@ function mapFitPreferenceInput(
   return FitPreference.REGULAR;
 }
 
-function timingSafeSecretEquals(provided: string, expected: string): boolean {
-  const bufA = Buffer.from(provided, 'utf8');
-  const bufB = Buffer.from(expected, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 @Controller('v1/catalog')
 export class CatalogController {
   constructor(
     @Inject(CATALOG_CONFIG_TOKEN)
     private readonly config: CatalogLookbookConfig,
     @Inject(CatalogService) private readonly catalog: CatalogService,
-    @Inject(CatalogRagService) private readonly rag: CatalogRagService,
   ) {}
 
   private requireInternalSecret(headers: HeaderBag): void {
-    const provided = extractHeader(headers, 'x-internal-secret');
-    const expected = this.config.infra.internalServiceSecret;
-    if (!provided || !expected || !timingSafeSecretEquals(provided, expected)) {
-      throw new ForbiddenException({
-        code: ErrorCode.FORBIDDEN,
-        message: 'Invalid or missing x-internal-secret header',
-      });
-    }
+    assertCatalogInternalSecret(headers, this.config.infra.internalServiceSecret);
+  }
+
+  private hasInternalSecret(headers: HeaderBag): boolean {
+    return hasValidInternalSecret(headers, this.config.infra.internalServiceSecret);
   }
 
   // ==========================================================================
@@ -544,6 +607,7 @@ export class CatalogController {
       productLineSlug: extractOptionalString(
         query.productLineSlug,
         query.lineSlug,
+        query.line,
         query.dong,
       ),
       productLineId: extractOptionalString(query.productLineId),
@@ -566,7 +630,7 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['listOccasions']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.catalog.listOccasions({
-      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+      activeOnly: this.hasInternalSecret(headers) ? parseOptionalBoolean(activeOnlyRaw) : true,
     });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -579,7 +643,7 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getOccasionByIdOrSlug']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.catalog.getOccasionByIdOrSlug(id, {
-      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+      activeOnly: this.hasInternalSecret(headers) ? parseOptionalBoolean(activeOnlyRaw) : true,
     });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -590,6 +654,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['createOccasion']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = CreateOccasionBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -609,6 +674,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['updateOccasion']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateOccasionBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -627,6 +693,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['deleteOccasion']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const deleted = await this.catalog.deleteOccasion(id);
     return createApiResponse(deleted, { correlationId, service: SERVICE_NAME });
@@ -639,7 +706,7 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['listSeasons']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.catalog.listSeasons({
-      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+      activeOnly: this.hasInternalSecret(headers) ? parseOptionalBoolean(activeOnlyRaw) : true,
     });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -652,7 +719,7 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['getSeasonByIdOrSlug']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     const data = await this.catalog.getSeasonByIdOrSlug(id, {
-      activeOnly: parseOptionalBoolean(activeOnlyRaw),
+      activeOnly: this.hasInternalSecret(headers) ? parseOptionalBoolean(activeOnlyRaw) : true,
     });
     return createApiResponse(data, { correlationId, service: SERVICE_NAME });
   }
@@ -663,6 +730,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['createSeason']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = CreateSeasonBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -682,6 +750,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['updateSeason']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateSeasonBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -700,6 +769,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['deleteSeason']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const deleted = await this.catalog.deleteSeason(id);
     return createApiResponse(deleted, { correlationId, service: SERVICE_NAME });
@@ -719,6 +789,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['updateHomepageCampaign']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateHomepageCampaignSchema.safeParse(body);
     if (!parsed.success) {
@@ -757,10 +828,6 @@ export class CatalogController {
           ? rawSize
           : undefined;
 
-    const statusParsed = ProductStatusSchema.safeParse(
-      typeof query.status === 'string' ? query.status.trim().toUpperCase() : undefined,
-    );
-
     const result = await this.catalog.listProducts({
       q: typeof query.q === 'string' ? query.q.trim() : undefined,
       brandId: extractOptionalString(query.brandId),
@@ -769,6 +836,7 @@ export class CatalogController {
       productLineSlug: extractOptionalString(
         query.productLineSlug,
         query.lineSlug,
+        query.line,
         query.dong,
       ),
       categoryId:
@@ -776,6 +844,13 @@ export class CatalogController {
           ? query.categoryId.trim()
           : undefined,
       categorySlug,
+      subCategorySlug: extractOptionalString(
+        query.subCategorySlug,
+        query.subCategory,
+        query.style,
+        query.subType,
+        query.kieu,
+      ),
       size: rawSize,
       inStockSize: rawInStockSize,
       inStock,
@@ -790,14 +865,17 @@ export class CatalogController {
         typeof query.season === 'string' ? query.season.trim() : undefined,
       gender:
         typeof query.gender === 'string' ? query.gender.trim() : undefined,
+      fitType: extractOptionalString(query.fitType, query.fitCode, query.fit),
+      priceBucket: extractOptionalString(query.priceBucket, query.mucGia),
+      saleMode: extractOptionalString(query.saleMode, query.uuDai),
       isTryonEnabled: parseOptionalBoolean(
         query.isTryonEnabled ?? query.tryonEnabled,
       ),
       minPriceVnd: parseOptionalInt(query.minPriceVnd ?? query.minPrice),
       maxPriceVnd: parseOptionalInt(query.maxPriceVnd ?? query.maxPrice),
       sort: typeof query.sort === 'string' ? query.sort.trim() : undefined,
-      status: statusParsed.success ? statusParsed.data : undefined,
-      includeArchived: parseOptionalBoolean(query.includeArchived),
+      status: ProductStatus.PUBLISHED,
+      includeArchived: false,
       page: parseOptionalInt(query.page) ?? 1,
       pageSize: parseOptionalInt(query.limit ?? query.pageSize) ?? 20,
       includeCostFields: false,
@@ -813,6 +891,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['addProductVariant']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = AddProductVariantBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -833,6 +912,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['attachProductMedia']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const parsed = AttachMediaBodySchema.safeParse(body);
@@ -858,6 +938,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['publishAdminProduct']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const published = await this.catalog.publishAdminProduct(id);
     return createApiResponse(published, { correlationId, service: SERVICE_NAME });
@@ -869,6 +950,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['archiveProduct']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.catalog.archiveProduct(id, correlationId, traceparent);
@@ -889,6 +971,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['archiveProduct']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.catalog.archiveProduct(id, correlationId, traceparent);
@@ -902,6 +985,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['listLookbookSessions']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const sessions = await this.catalog.listLookbookSessions(id);
     return createApiResponse(sessions, { correlationId, service: SERVICE_NAME });
@@ -916,6 +1000,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['generateLookbookSession']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = GenerateLookbookBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -925,7 +1010,7 @@ export class CatalogController {
         details: { issues: parsed.error.issues },
       });
     }
-    const createdBy = extractHeader(headers, 'x-user-id');
+    const createdBy = readSingleHeader(headers, 'x-user-id') ?? undefined;
     const traceparent = getOrCreateTraceparent(headers);
     const session = await this.catalog.generateLookbookSession(
       id,
@@ -946,6 +1031,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['attachLookbookSession']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.catalog.attachLookbookSession(
@@ -998,7 +1084,9 @@ export class CatalogController {
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['listCategories']>>>> {
     const correlationId = getOrCreateCorrelationId(headers);
     const categories = await this.catalog.listCategories({
-      includeInactive: parseOptionalBoolean(includeInactiveRaw),
+      includeInactive: this.hasInternalSecret(headers)
+        ? parseOptionalBoolean(includeInactiveRaw)
+        : false,
       parentId: parentId?.trim() || undefined,
     });
     return createApiResponse(categories, { correlationId, service: SERVICE_NAME });
@@ -1010,6 +1098,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['createCategory']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = CreateCategoryBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -1029,6 +1118,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['updateCategory']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateCategoryBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -1047,6 +1137,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['deleteCategory']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const deleted = await this.catalog.deleteCategory(id);
     return createApiResponse(deleted, { correlationId, service: SERVICE_NAME });
@@ -1074,6 +1165,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['createSizeChart']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = CreateSizeChartBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -1093,6 +1185,7 @@ export class CatalogController {
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['updateSizeChart']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateSizeChartBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -1111,6 +1204,7 @@ export class CatalogController {
     @Param('id') id: string,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['deleteSizeChart']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const deleted = await this.catalog.deleteSizeChart(id);
     return createApiResponse(deleted, { correlationId, service: SERVICE_NAME });
@@ -1138,10 +1232,12 @@ export class CatalogController {
       productSlug: parsed.data.productSlug ?? parsed.data.slug,
       heightCm: parsed.data.heightCm,
       weightKg: parsed.data.weightKg,
-      bustCm: parsed.data.bustCm,
+      chestCm: parsed.data.chestCm ?? parsed.data.bustCm,
+      bustCm: parsed.data.bustCm ?? parsed.data.chestCm,
       waistCm: parsed.data.waistCm,
       hipCm: parsed.data.hipCm,
       shoulderCm: parsed.data.shoulderCm,
+      footLengthCm: parsed.data.footLengthCm,
       fitPreference: mapFitPreferenceInput(parsed.data.fitPreference),
       ...(parsed.data.stretchLevel
         ? { stretchLevel: parsed.data.stretchLevel }
@@ -1154,32 +1250,6 @@ export class CatalogController {
     });
   }
 
-  @Post('rag/query')
-  @HttpCode(HttpStatus.OK)
-  async queryRag(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<ApiResponse<Awaited<ReturnType<CatalogRagService['query']>>>> {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const parsed = RagQueryBodySchema.safeParse(body);
-    if (!parsed.success) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Invalid RAG query payload',
-        details: { issues: parsed.error.issues },
-      });
-    }
-    const queryText = parsed.data.query ?? parsed.data.question ?? parsed.data.q;
-    if (!queryText) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Field "query" (or "question") is required',
-      });
-    }
-    const result = await this.rag.query(queryText, parsed.data.topK);
-    return createApiResponse(result, { correlationId, service: SERVICE_NAME });
-  }
-
   // ==========================================================================
   // Admin Endpoints
   // ==========================================================================
@@ -1189,6 +1259,7 @@ export class CatalogController {
     @Query() query: Record<string, unknown>,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Awaited<ReturnType<CatalogService['listProducts']>>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const statusParsed = ProductStatusSchema.safeParse(
       typeof query.status === 'string' ? query.status.toUpperCase() : undefined,
@@ -1201,6 +1272,7 @@ export class CatalogController {
       productLineSlug: extractOptionalString(
         query.productLineSlug,
         query.lineSlug,
+        query.line,
         query.dong,
       ),
       categoryId:
@@ -1229,6 +1301,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['getAdminProductByIdOrSlug']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const product = await this.catalog.getAdminProductByIdOrSlug(id);
     return createApiResponse(product, { correlationId, service: SERVICE_NAME });
@@ -1242,6 +1315,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['createAdminProduct']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = CreateAdminProductSchema.safeParse(body);
     if (!parsed.success) {
@@ -1263,6 +1337,7 @@ export class CatalogController {
   ): Promise<
     ApiResponse<Awaited<ReturnType<CatalogService['updateAdminProduct']>>>
   > {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateAdminProductSchema.safeParse(body);
     if (!parsed.success) {
@@ -1322,12 +1397,35 @@ export class CatalogController {
     return this.deleteProductSoftArchive(id, headers);
   }
 
+  @Get('admin/skus/:id')
+  async getAdminSku(
+    @Param('id') id: string,
+    @Headers() headers: HeaderBag,
+  ): Promise<ApiResponse<Record<string, unknown>>> {
+    this.requireInternalSecret(headers);
+    const correlationId = getOrCreateCorrelationId(headers);
+    const { sku, product } = await this.catalog.getAdminSkuByIdOrCode(id);
+    return createApiResponse(
+      {
+        ...sku,
+        productId: product.id,
+        productSlug: product.slug,
+        slug: product.slug,
+        productMinPriceVnd: product.minPriceVnd,
+        sku,
+        product,
+      },
+      { correlationId, service: SERVICE_NAME },
+    );
+  }
+
   @Patch('admin/skus/:id')
   async updateAdminSku(
     @Param('id') id: string,
     @Body() body: unknown,
     @Headers() headers: HeaderBag,
   ): Promise<ApiResponse<Record<string, unknown>>> {
+    this.requireInternalSecret(headers);
     const correlationId = getOrCreateCorrelationId(headers);
     const parsed = UpdateAdminSkuSchema.safeParse(body);
     if (!parsed.success) {
@@ -1337,137 +1435,20 @@ export class CatalogController {
         details: { issues: parsed.error.issues },
       });
     }
-    const { sku, product } = await this.catalog.updateAdminSku(id, parsed.data);
+    const { sku, beforeSku, product } = await this.catalog.updateAdminSku(id, parsed.data);
     return createApiResponse(
       {
         ...sku,
         productId: product.id,
         productSlug: product.slug,
+        slug: product.slug,
         productMinPriceVnd: product.minPriceVnd,
+        beforeSku,
         sku,
         product,
       },
       { correlationId, service: SERVICE_NAME },
     );
-  }
-
-  @Get('admin/submissions')
-  async listAdminSubmissions(
-    @Query() query: Record<string, unknown>,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<CatalogService['listAdminSubmissions']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const submissions = await this.catalog.listAdminSubmissions({
-      status: typeof query.status === 'string' ? query.status : undefined,
-      supplierId:
-        typeof query.supplierId === 'string' ? query.supplierId : undefined,
-    });
-    return createApiResponse(submissions, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Patch('admin/submissions/:id/review')
-  async reviewAdminSubmission(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<CatalogService['reviewAdminSubmission']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const parsed = ReviewSubmissionBodySchema.safeParse(body);
-    if (!parsed.success) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Invalid submission review payload',
-        details: { issues: parsed.error.issues },
-      });
-    }
-    const reviewerId = extractHeader(headers, 'x-user-id');
-    const updated = await this.catalog.reviewAdminSubmission(
-      id,
-      parsed.data,
-      reviewerId,
-    );
-    return createApiResponse(updated, { correlationId, service: SERVICE_NAME });
-  }
-
-  // ==========================================================================
-  // Partner Endpoints (Strict x-supplier-id Tenant Isolation)
-  // ==========================================================================
-
-  private requireSupplierId(headers: HeaderBag): string {
-    const supplierId = extractHeader(headers, 'x-supplier-id');
-    if (!supplierId) {
-      throw new ForbiddenException({
-        code: ErrorCode.FORBIDDEN,
-        message: 'Missing required x-supplier-id tenant isolation header',
-      });
-    }
-    return supplierId;
-  }
-
-  @Get('partner/submissions')
-  async listPartnerSubmissions(
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<CatalogService['listPartnerSubmissions']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const supplierId = this.requireSupplierId(headers);
-    const submissions = await this.catalog.listPartnerSubmissions(supplierId);
-    return createApiResponse(submissions, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('partner/submissions/:id')
-  async getPartnerSubmission(
-    @Param('id') id: string,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<CatalogService['getPartnerSubmissionById']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const supplierId = this.requireSupplierId(headers);
-    const submission = await this.catalog.getPartnerSubmissionById(
-      supplierId,
-      id,
-    );
-    return createApiResponse(submission, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('partner/submissions')
-  @HttpCode(HttpStatus.CREATED)
-  async createPartnerSubmission(
-    @Body() body: unknown,
-    @Headers() headers: HeaderBag,
-  ): Promise<
-    ApiResponse<Awaited<ReturnType<CatalogService['createPartnerSubmission']>>>
-  > {
-    const correlationId = getOrCreateCorrelationId(headers);
-    const supplierId = this.requireSupplierId(headers);
-    const parsed = PartnerSubmissionBodySchema.safeParse(body);
-    if (!parsed.success) {
-      throw new BadRequestException({
-        code: ErrorCode.VALIDATION_ERROR,
-        message: 'Invalid partner product submission payload',
-        details: { issues: parsed.error.issues },
-      });
-    }
-    const created = await this.catalog.createPartnerSubmission(
-      supplierId,
-      parsed.data,
-    );
-    return createApiResponse(created, { correlationId, service: SERVICE_NAME });
   }
 
   // ==========================================================================
@@ -1579,6 +1560,38 @@ export class CatalogController {
     }
     const traceparent = getOrCreateTraceparent(headers);
     const result = await this.catalog.handleStockReplenished(
+      parsed.data,
+      correlationId,
+      traceparent,
+    );
+    return createApiResponse(result, { correlationId, service: SERVICE_NAME });
+  }
+
+  /**
+   * P1-03: Inter-service inventory availability hook invoked by `services/inventory`
+   * whenever SKU available stock transitions (including dropping to 0 or below safety threshold).
+   * Updates `skus.in_stock`, recomputes `products.stock_status_summary`, and reindexes Meilisearch.
+   */
+  @Post('internal/inventory-changed')
+  @HttpCode(HttpStatus.OK)
+  async inventoryChanged(
+    @Body() body: unknown,
+    @Headers() headers: HeaderBag,
+  ): Promise<
+    ApiResponse<Awaited<ReturnType<CatalogService['handleInventoryChanged']>>>
+  > {
+    const correlationId = getOrCreateCorrelationId(headers);
+    this.requireInternalSecret(headers);
+    const parsed = InventoryChangedBodySchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Invalid inventory-changed payload',
+        details: { issues: parsed.error.issues },
+      });
+    }
+    const traceparent = getOrCreateTraceparent(headers);
+    const result = await this.catalog.handleInventoryChanged(
       parsed.data,
       correlationId,
       traceparent,

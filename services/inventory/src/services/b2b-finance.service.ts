@@ -3,6 +3,7 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   ErrorCode,
   InventoryLedgerReason,
+  isValidUuid,
   normalizeVietnamTaxCode,
   parseTT78Xml,
   PurchaseOrderStatus,
@@ -15,6 +16,7 @@ import {
   SupplierSlaTier,
   SupplierStatementStatus,
   SupplierTaxType,
+  toIso,
   validateTT78Xml,
   validateVietnamTaxCode,
   type GenerateInternalStatementInput,
@@ -38,6 +40,7 @@ import {
   type ThreeWayMatchResult,
   type ThreeWayMatchVarianceLine,
   type TT78ParsedInvoice,
+  type ZaloDocumentFormat,
 } from '@atelier/contracts';
 import type { AtelierDbExecutor } from '@atelier/db-client';
 import { ApiDomainException } from '../common/api-exception';
@@ -46,28 +49,17 @@ import {
   buildVietQrPayload,
   encodeIsoQrSvg,
   generateInternalStatementPdf,
+  generateInternalStatementPng,
   generateRtvSlipPdf,
+  type InternalStatementPdfInput,
 } from './inbound-documents.util';
+import {
+  insertInventoryLedgerRowTx,
+  resolveActiveWarehouseTx,
+  resolveSkuFromStockLevelsTx,
+} from './inventory-accounting.util';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const THREE_WAY_MATCH_TOLERANCE_VND = 1000;
-
-const WAREHOUSE_CODE_ALIASES: Record<string, string> = {
-  WH_HN_CENTRAL: 'CENTRAL_WH',
-  HN_CENTRAL: 'CENTRAL_WH',
-  CENTRAL: 'CENTRAL_WH',
-  CENTRAL_WH: 'CENTRAL_WH',
-  WH_HN: 'HN_ATELIER',
-  HN: 'HN_ATELIER',
-  HN_ATELIER: 'HN_ATELIER',
-  WH_HCM: 'HCM_SHOWROOM',
-  HCM: 'HCM_SHOWROOM',
-  HCM_SHOWROOM: 'HCM_SHOWROOM',
-};
-
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
 
 function generateDocCode(prefix: 'RTV' | 'DN' | 'STMT'): string {
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -128,9 +120,13 @@ export interface RecordInstallmentInput {
   amountVnd: number;
   paymentType?: SupplierPaymentTypeValue;
   bankReference: string;
+  bankRef?: string;
   paymentMethod?: 'BANK_TRANSFER' | 'CASH' | 'OFFSET_DEBIT_NOTE';
   paidAt?: string;
   paymentAdviceUrl?: string | null;
+  paymentProofUrl?: string | null;
+  paymentProofImageUrl?: string | null;
+  paymentProofObjectKey?: string | null;
   note?: string;
   actorId?: string | null;
 }
@@ -317,7 +313,7 @@ export class B2bFinanceService {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (filters?.supplierId && UUID_REGEX.test(filters.supplierId.trim())) {
+    if (filters?.supplierId && isValidUuid(filters.supplierId.trim())) {
       params.push(filters.supplierId.trim());
       conditions.push(`inv.supplier_id = $${params.length}`);
     }
@@ -349,7 +345,7 @@ export class B2bFinanceService {
   async resolvePoSupplierId(poIdOrNumber: string): Promise<string> {
     const trimmed = poIdOrNumber.trim();
     const res = await this.db.query<{ supplier_id: string }>(
-      UUID_REGEX.test(trimmed)
+      isValidUuid(trimmed)
         ? 'SELECT supplier_id FROM purchase_orders WHERE id = $1 LIMIT 1'
         : 'SELECT supplier_id FROM purchase_orders WHERE UPPER(po_number) = UPPER($1) LIMIT 1',
       [trimmed],
@@ -364,7 +360,7 @@ export class B2bFinanceService {
     return res.rows[0].supplier_id;
   }
 
-  async getInvoiceById(id: string, partnerSupplierId?: string): Promise<SupplierInvoiceDto> {
+  async getInvoiceById(id: string): Promise<SupplierInvoiceDto> {
     const row = await this.fetchInvoiceRow(id);
     if (!row) {
       throw new ApiDomainException(
@@ -373,17 +369,10 @@ export class B2bFinanceService {
         `Không tìm thấy hóa đơn nhà cung cấp "${id}".`,
       );
     }
-    if (partnerSupplierId && row.supplier_id !== partnerSupplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Bạn không có quyền xem hóa đơn của nhà cung cấp khác.',
-      );
-    }
     return this.mapInvoiceRow(row);
   }
 
-  async submitPartnerInvoice(
+  async submitSupplierInvoice(
     supplierId: string,
     input: SubmitInvoiceInput,
     opts?: { actorId?: string | null },
@@ -545,7 +534,7 @@ export class B2bFinanceService {
       }>(
         `SELECT id, po_number, supplier_id, status
          FROM purchase_orders
-         WHERE ${UUID_REGEX.test(input.poId.trim()) ? 'id = $1' : 'po_number = $1'}
+         WHERE ${isValidUuid(input.poId.trim()) ? 'id = $1' : 'po_number = $1'}
          LIMIT 1
          FOR UPDATE`,
         [input.poId.trim()],
@@ -577,7 +566,7 @@ export class B2bFinanceService {
       if (input.grnId && input.grnId.trim()) {
         const grnRes = await tx.query<{ id: string; po_id: string }>(
           `SELECT id, po_id FROM goods_receipts
-           WHERE ${UUID_REGEX.test(input.grnId.trim()) ? 'id = $1' : 'grn_number = $1'}
+           WHERE ${isValidUuid(input.grnId.trim()) ? 'id = $1' : 'grn_number = $1'}
            LIMIT 1`,
           [input.grnId.trim()],
         );
@@ -986,7 +975,7 @@ export class B2bFinanceService {
         `SELECT po.id, po.po_number, po.supplier_id, po.status, s.supplier_tax_type, s.tax_code
          FROM purchase_orders po
          INNER JOIN suppliers s ON s.id = po.supplier_id
-         WHERE ${UUID_REGEX.test(poRef) ? 'po.id = $1' : 'UPPER(po.po_number) = UPPER($1)'}
+         WHERE ${isValidUuid(poRef) ? 'po.id = $1' : 'UPPER(po.po_number) = UPPER($1)'}
          LIMIT 1`,
         [poRef],
       );
@@ -1003,7 +992,7 @@ export class B2bFinanceService {
       if (input.grnId && input.grnId.trim()) {
         const grnRef = input.grnId.trim();
         const gRes = await tx.query<{ id: string }>(
-          UUID_REGEX.test(grnRef)
+          isValidUuid(grnRef)
             ? 'SELECT id FROM goods_receipts WHERE id = $1 AND po_id = $2 LIMIT 1'
             : 'SELECT id FROM goods_receipts WHERE UPPER(grn_number) = UPPER($1) AND po_id = $2 LIMIT 1',
           [grnRef, po.id],
@@ -1110,11 +1099,7 @@ export class B2bFinanceService {
     });
   }
 
-  /**
-   * Builds a printable A4 `%PDF-1.4` Bảng Kê Đối Soát Tiền Hàng (`INTERNAL_STATEMENT`)
-   * for sending via Zalo to Household Workshop owners.
-   */
-  async buildInternalStatementPdf(invoiceId: string): Promise<{ filename: string; pdfBuffer: Buffer }> {
+  private async loadInternalStatementInput(invoiceId: string): Promise<InternalStatementPdfInput> {
     const invRow = await this.fetchInvoiceRow(invoiceId);
     if (!invRow) {
       throw new ApiDomainException(
@@ -1160,7 +1145,7 @@ export class B2bFinanceService {
     );
 
     const parsedLines = parseInvoiceLines(invRow.items_jsonb);
-    const pdfBuffer = generateInternalStatementPdf({
+    return {
       statementNumber: invRow.invoice_number,
       poNumber: invRow.po_number,
       grnNumber: invRow.grn_number ?? null,
@@ -1182,12 +1167,45 @@ export class B2bFinanceService {
         unitPriceVnd: l.unitPriceVnd,
         lineSubtotalVnd: l.lineSubtotalVnd ?? l.invoicedQty * l.unitPriceVnd,
       })),
-    });
+    };
+  }
 
+  /**
+   * Builds a printable A4 `%PDF-1.4` Bảng Kê Đối Soát Tiền Hàng (`INTERNAL_STATEMENT`)
+   * for sending via Zalo to Household Workshop owners.
+   */
+  async buildInternalStatementPdf(invoiceId: string): Promise<{ filename: string; pdfBuffer: Buffer }> {
+    const input = await this.loadInternalStatementInput(invoiceId);
+    const pdfBuffer = generateInternalStatementPdf(input);
     return {
-      filename: `${invRow.invoice_number}-bang-ke-doi-soat.pdf`,
+      filename: `${input.statementNumber}-bang-ke-doi-soat.pdf`,
       pdfBuffer,
     };
+  }
+
+  /**
+   * Builds a pure-CPU `960x1280` `%PNG` (`0 MB VRAM`) Bảng Kê Đối Soát Tiền Hàng (`INTERNAL_STATEMENT`)
+   * for inline viewing inside Zalo Mobile & Desktop chats.
+   */
+  async buildInternalStatementPng(invoiceId: string): Promise<{ filename: string; pngBuffer: Buffer }> {
+    const input = await this.loadInternalStatementInput(invoiceId);
+    const pngBuffer = generateInternalStatementPng(input);
+    return {
+      filename: `${input.statementNumber}-bang-ke-doi-soat.png`,
+      pngBuffer,
+    };
+  }
+
+  async buildInternalStatementDocument(
+    invoiceId: string,
+    format: ZaloDocumentFormat = 'pdf',
+  ): Promise<{ filename: string; contentType: string; buffer: Buffer }> {
+    if (format === 'png') {
+      const { filename, pngBuffer } = await this.buildInternalStatementPng(invoiceId);
+      return { filename, contentType: 'image/png', buffer: pngBuffer };
+    }
+    const { filename, pdfBuffer } = await this.buildInternalStatementPdf(invoiceId);
+    return { filename, contentType: 'application/pdf', buffer: pdfBuffer };
   }
 
   /**
@@ -1245,7 +1263,7 @@ export class B2bFinanceService {
    * using formula: `(accepted_qty * po_unit_cost + vat_if_any) - deposit_deducted_vnd - debit_offset_vnd - paid_amount_vnd`.
    */
   async getPayableVietQr(payableId: string): Promise<PayableVietQrDto> {
-    if (!UUID_REGEX.test(payableId.trim())) {
+    if (!isValidUuid(payableId.trim())) {
       throw new ApiDomainException(
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
@@ -1372,7 +1390,7 @@ export class B2bFinanceService {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (filters?.supplierId && UUID_REGEX.test(filters.supplierId.trim())) {
+    if (filters?.supplierId && isValidUuid(filters.supplierId.trim())) {
       params.push(filters.supplierId.trim());
       conditions.push(`r.supplier_id = $${params.length}`);
     }
@@ -1406,20 +1424,13 @@ export class B2bFinanceService {
     return out;
   }
 
-  async getRtvById(idOrNumber: string, partnerSupplierId?: string): Promise<ReturnToVendorDto> {
+  async getRtvById(idOrNumber: string): Promise<ReturnToVendorDto> {
     const row = await this.fetchRtvRow(idOrNumber);
     if (!row) {
       throw new ApiDomainException(
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
         `Không tìm thấy phiếu xuất trả NCC (RTV) "${idOrNumber}".`,
-      );
-    }
-    if (partnerSupplierId && row.supplier_id !== partnerSupplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Bạn không có quyền truy cập phiếu xuất trả (RTV) thuộc nhà cung cấp khác.',
       );
     }
     return this.hydrateRtv(row);
@@ -1439,7 +1450,7 @@ export class B2bFinanceService {
 
     return this.db.transaction(async (tx) => {
       const supRes = await tx.query<{ id: string }>(
-        UUID_REGEX.test(input.supplierId.trim())
+        isValidUuid(input.supplierId.trim())
           ? 'SELECT id FROM suppliers WHERE id = $1 LIMIT 1'
           : 'SELECT id FROM suppliers WHERE UPPER(code) = UPPER($1) LIMIT 1',
         [input.supplierId.trim()],
@@ -1459,7 +1470,7 @@ export class B2bFinanceService {
 
       if (resolvedGrnId) {
         const grnRes = await tx.query<{ id: string; po_id: string }>(
-          UUID_REGEX.test(resolvedGrnId)
+          isValidUuid(resolvedGrnId)
             ? 'SELECT id, po_id FROM goods_receipts WHERE id = $1 LIMIT 1'
             : 'SELECT id, po_id FROM goods_receipts WHERE grn_number = $1 LIMIT 1',
           [resolvedGrnId],
@@ -1730,41 +1741,25 @@ export class B2bFinanceService {
         const currentWac = Math.max(0, Number(valRes.rows[0]?.weighted_avg_cost_vnd ?? unitCostVnd));
         const availAfter = Number(updatedStock.rows[0].available_qty);
 
-        // Append-only OUTBOUND_RTV ledger row (delta_available=0, delta_damaged=-returnQty -> balanced sellable Stock Card!)
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id,
-            actor_id, actor_email, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            0, 0, 0, $4::int, 0,
-            $5::int, $5::int, $5::int,
-            $6::bigint, $7::bigint, $8::bigint, $9,
-            $10, $11, 'RTV', $12,
-            $13, $14, $15, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            item.sku_id,
-            rtv.warehouse_id,
-            -returnQty,
-            availAfter,
-            unitCostVnd,
-            -lineValueVnd,
-            currentWac,
-            item.batch_code ?? rtv.rtv_number,
-            InventoryLedgerReason.OUTBOUND_RTV,
-            item.defect_reason_code ?? rtv.reason_code,
-            rtv.rtv_number,
-            opts?.actorId ?? null,
-            opts?.actorEmail ?? null,
-            `Xuất trả hàng lỗi NCC ${rtv.rtv_number} (-${returnQty} damaged_qty, giá trị ${lineValueVnd.toLocaleString('vi-VN')}₫)`,
-          ],
-        );
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: item.sku_id,
+          warehouseId: rtv.warehouse_id,
+          deltaDamaged: -returnQty,
+          balanceAvailableAfter: availAfter,
+          beforeQty: availAfter,
+          afterQty: availAfter,
+          unitCostVnd,
+          totalValueVnd: -lineValueVnd,
+          wacAfterVnd: currentWac,
+          batchCode: item.batch_code ?? rtv.rtv_number,
+          reason: InventoryLedgerReason.OUTBOUND_RTV,
+          reasonCode: item.defect_reason_code ?? rtv.reason_code,
+          referenceType: 'RTV',
+          referenceId: rtv.rtv_number,
+          actorId: opts?.actorId ?? null,
+          actorEmail: opts?.actorEmail ?? null,
+          note: `Xuất trả hàng lỗi NCC ${rtv.rtv_number} (-${returnQty} damaged_qty, giá trị ${lineValueVnd.toLocaleString('vi-VN')}₫)`,
+        });
       }
 
       await tx.query(
@@ -1782,7 +1777,7 @@ export class B2bFinanceService {
       // Locate target payable to offset with Debit Note
       let targetPayable: PayableDbRow | null = null;
 
-      if (input?.payableId && UUID_REGEX.test(input.payableId.trim())) {
+      if (input?.payableId && isValidUuid(input.payableId.trim())) {
         const res = await tx.query<PayableDbRow>(
           'SELECT * FROM supplier_payables WHERE id = $1 AND supplier_id = $2 LIMIT 1 FOR UPDATE',
           [input.payableId.trim(), rtv.supplier_id],
@@ -1896,64 +1891,13 @@ export class B2bFinanceService {
     });
   }
 
-  async acknowledgePartnerRtv(
-    supplierId: string,
-    idOrNumber: string,
-    input?: { note?: string },
-    opts?: { actorId?: string | null },
-  ): Promise<ReturnToVendorDto> {
-    return this.db.transaction(async (tx) => {
-      const rtv = await this.fetchRtvRow(idOrNumber, tx, true);
-      if (!rtv) {
-        throw new ApiDomainException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, `Không tìm thấy RTV "${idOrNumber}".`);
-      }
-      if (rtv.supplier_id !== supplierId) {
-        throw new ApiDomainException(
-          HttpStatus.FORBIDDEN,
-          ErrorCode.FORBIDDEN,
-          'Bạn không có quyền xác nhận phiếu RTV thuộc nhà cung cấp khác.',
-        );
-      }
-      if (rtv.status === RtvStatus.SUPPLIER_ACKNOWLEDGED) {
-        return this.hydrateRtv(rtv, tx);
-      }
-      if (rtv.status !== RtvStatus.SHIPPED) {
-        throw new ApiDomainException(
-          HttpStatus.CONFLICT,
-          ErrorCode.CONFLICT,
-          `Chỉ có thể xác nhận nhận lại hàng khi RTV ở trạng thái SHIPPED (hiện tại: ${rtv.status}).`,
-        );
-      }
-
-      await tx.query(
-        `UPDATE return_to_vendor_orders
-         SET status = 'SUPPLIER_ACKNOWLEDGED',
-             acknowledged_by = $1,
-             acknowledged_at = NOW(),
-             supplier_ack_note = $2,
-             updated_at = NOW()
-         WHERE id = $3`,
-        [opts?.actorId ?? supplierId, input?.note?.trim() || null, rtv.id],
-      );
-      await tx.query(
-        `UPDATE supplier_debit_notes
-         SET acknowledged_at = NOW(), updated_at = NOW()
-         WHERE rtv_id = $1`,
-        [rtv.id],
-      );
-
-      const reloaded = await this.fetchRtvRow(rtv.id, tx);
-      return this.hydrateRtv(reloaded!, tx);
-    });
-  }
-
   async listDebitNotes(filters?: {
     supplierId?: string;
     status?: string;
   }): Promise<SupplierDebitNoteDto[]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
-    if (filters?.supplierId && UUID_REGEX.test(filters.supplierId.trim())) {
+    if (filters?.supplierId && isValidUuid(filters.supplierId.trim())) {
       params.push(filters.supplierId.trim());
       conditions.push(`dn.supplier_id = $${params.length}`);
     }
@@ -1980,7 +1924,6 @@ export class B2bFinanceService {
 
   async listPayableInstallments(
     payableId: string,
-    partnerSupplierId?: string,
   ): Promise<SupplierPaymentInstallmentDto[]> {
     const pRes = await this.db.query<{ id: string; supplier_id: string }>(
       'SELECT id, supplier_id FROM supplier_payables WHERE id = $1 LIMIT 1',
@@ -1991,13 +1934,6 @@ export class B2bFinanceService {
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
         `Không tìm thấy phiếu công nợ "${payableId}".`,
-      );
-    }
-    if (partnerSupplierId && pRes.rows[0].supplier_id !== partnerSupplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Bạn không có quyền xem lịch sử thanh toán công nợ của nhà cung cấp khác.',
       );
     }
 
@@ -2011,6 +1947,8 @@ export class B2bFinanceService {
       payment_method: 'BANK_TRANSFER' | 'CASH' | 'OFFSET_DEBIT_NOTE';
       bank_reference: string;
       payment_advice_url: string | null;
+      payment_proof_image_url?: string | null;
+      payment_proof_object_key?: string | null;
       paid_at: Date | string;
       paid_by: string | null;
       note: string | null;
@@ -2031,7 +1969,11 @@ export class B2bFinanceService {
       amountVnd: Number(row.amount_vnd),
       paymentMethod: row.payment_method,
       bankReference: row.bank_reference,
+      bankRef: row.bank_reference,
       paymentAdviceUrl: row.payment_advice_url ?? null,
+      paymentProofUrl: row.payment_proof_image_url ?? row.payment_advice_url ?? null,
+      paymentProofImageUrl: row.payment_proof_image_url ?? null,
+      paymentProofObjectKey: row.payment_proof_object_key ?? null,
       paidAt: toIso(row.paid_at),
       paidBy: row.paid_by ?? null,
       note: row.note ?? null,
@@ -2046,7 +1988,7 @@ export class B2bFinanceService {
     installment: SupplierPaymentInstallmentDto;
     payable: PayableSummaryDto;
   }> {
-    if (!UUID_REGEX.test(payableId.trim())) {
+    if (!isValidUuid(payableId.trim())) {
       throw new ApiDomainException(
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
@@ -2130,6 +2072,13 @@ export class B2bFinanceService {
           ? SupplierPaymentType.FINAL_SETTLEMENT
           : SupplierPaymentType.INSTALLMENT);
 
+      const resolvedBankRef = (input.bankReference || input.bankRef || '').trim();
+      const resolvedProofImageUrl =
+        input.paymentProofImageUrl?.trim() || input.paymentProofUrl?.trim() || null;
+      const resolvedProofObjectKey = input.paymentProofObjectKey?.trim() || null;
+      const resolvedAdviceUrl =
+        input.paymentAdviceUrl?.trim() || resolvedProofImageUrl || null;
+
       const instRes = await tx.query<{
         id: string;
         payable_id: string;
@@ -2140,6 +2089,8 @@ export class B2bFinanceService {
         payment_method: 'BANK_TRANSFER' | 'CASH' | 'OFFSET_DEBIT_NOTE';
         bank_reference: string;
         payment_advice_url: string | null;
+        payment_proof_image_url?: string | null;
+        payment_proof_object_key?: string | null;
         paid_at: Date | string;
         paid_by: string | null;
         note: string | null;
@@ -2147,10 +2098,14 @@ export class B2bFinanceService {
       }>(
         `INSERT INTO supplier_payment_installments (
           id, payable_id, supplier_id, installment_no, payment_type, amount_vnd,
-          payment_method, bank_reference, payment_advice_url, paid_at, paid_by, note, created_at
+          payment_method, bank_reference, payment_advice_url,
+          payment_proof_image_url, payment_proof_object_key,
+          paid_at, paid_by, note, created_at
         ) VALUES (
           $1, $2, $3, $4::int, $5, $6::bigint,
-          $7, $8, $9, $10, $11, $12, NOW()
+          $7, $8, $9,
+          $10, $11,
+          $12, $13, $14, NOW()
         )
         RETURNING *`,
         [
@@ -2161,8 +2116,10 @@ export class B2bFinanceService {
           paymentType,
           amountVnd,
           method,
-          input.bankReference.trim(),
-          input.paymentAdviceUrl?.trim() || null,
+          resolvedBankRef,
+          resolvedAdviceUrl,
+          resolvedProofImageUrl,
+          resolvedProofObjectKey,
           paidAtIso,
           input.actorId ?? null,
           input.note?.trim() || null,
@@ -2190,7 +2147,7 @@ export class B2bFinanceService {
           newPaidAmount,
           newBalanceDue,
           nextStatus,
-          input.bankReference.trim(),
+          resolvedBankRef,
           paidAtIso,
           input.actorId ?? null,
           input.note?.trim() || null,
@@ -2211,7 +2168,11 @@ export class B2bFinanceService {
           amountVnd: Number(inst.amount_vnd),
           paymentMethod: inst.payment_method,
           bankReference: inst.bank_reference,
+          bankRef: inst.bank_reference,
           paymentAdviceUrl: inst.payment_advice_url ?? null,
+          paymentProofUrl: inst.payment_proof_image_url ?? inst.payment_advice_url ?? null,
+          paymentProofImageUrl: inst.payment_proof_image_url ?? null,
+          paymentProofObjectKey: inst.payment_proof_object_key ?? null,
           paidAt: toIso(inst.paid_at),
           paidBy: inst.paid_by ?? null,
           note: inst.note ?? null,
@@ -2258,7 +2219,7 @@ export class B2bFinanceService {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (filters?.supplierId && UUID_REGEX.test(filters.supplierId.trim())) {
+    if (filters?.supplierId && isValidUuid(filters.supplierId.trim())) {
       params.push(filters.supplierId.trim());
       conditions.push(`st.supplier_id = $${params.length}`);
     }
@@ -2285,20 +2246,13 @@ export class B2bFinanceService {
     return res.rows.map((r) => this.mapStatementRow(r));
   }
 
-  async getStatementById(idOrNumber: string, partnerSupplierId?: string): Promise<SupplierStatementDto> {
+  async getStatementById(idOrNumber: string): Promise<SupplierStatementDto> {
     const row = await this.fetchStatementRow(idOrNumber);
     if (!row) {
       throw new ApiDomainException(
         HttpStatus.NOT_FOUND,
         ErrorCode.NOT_FOUND,
         `Không tìm thấy biên bản đối chiếu công nợ "${idOrNumber}".`,
-      );
-    }
-    if (partnerSupplierId && row.supplier_id !== partnerSupplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Bạn không có quyền truy cập biên bản công nợ thuộc nhà cung cấp khác.',
       );
     }
     return this.mapStatementRow(row);
@@ -2319,7 +2273,7 @@ export class B2bFinanceService {
 
     return this.db.transaction(async (tx) => {
       const supRes = await tx.query<{ id: string; name: string }>(
-        UUID_REGEX.test(input.supplierId.trim())
+        isValidUuid(input.supplierId.trim())
           ? 'SELECT id, name FROM suppliers WHERE id = $1 LIMIT 1'
           : 'SELECT id, name FROM suppliers WHERE UPPER(code) = UPPER($1) LIMIT 1',
         [input.supplierId.trim()],
@@ -2465,77 +2419,6 @@ export class B2bFinanceService {
     });
   }
 
-  async confirmPartnerStatement(
-    supplierId: string,
-    idOrNumber: string,
-    input?: { note?: string },
-    opts?: { actorId?: string | null },
-  ): Promise<SupplierStatementDto> {
-    return this.db.transaction(async (tx) => {
-      const st = await this.fetchStatementRow(idOrNumber, tx, true);
-      if (!st) {
-        throw new ApiDomainException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, `Không tìm thấy biên bản công nợ "${idOrNumber}".`);
-      }
-      if (st.supplier_id !== supplierId) {
-        throw new ApiDomainException(
-          HttpStatus.FORBIDDEN,
-          ErrorCode.FORBIDDEN,
-          'Bạn không có quyền xác nhận biên bản công nợ của nhà cung cấp khác.',
-        );
-      }
-
-      await tx.query(
-        `UPDATE supplier_statements
-         SET status = 'SUPPLIER_CONFIRMED',
-             supplier_note = COALESCE($1, supplier_note),
-             confirmed_by = $2,
-             confirmed_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $3`,
-        [input?.note?.trim() || null, opts?.actorId ?? supplierId, st.id],
-      );
-
-      const reloaded = await this.fetchStatementRow(st.id, tx);
-      return this.mapStatementRow(reloaded!);
-    });
-  }
-
-  async disputePartnerStatement(
-    supplierId: string,
-    idOrNumber: string,
-    input: { reason: string; note?: string },
-    opts?: { actorId?: string | null },
-  ): Promise<SupplierStatementDto> {
-    return this.db.transaction(async (tx) => {
-      const st = await this.fetchStatementRow(idOrNumber, tx, true);
-      if (!st) {
-        throw new ApiDomainException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, `Không tìm thấy biên bản công nợ "${idOrNumber}".`);
-      }
-      if (st.supplier_id !== supplierId) {
-        throw new ApiDomainException(
-          HttpStatus.FORBIDDEN,
-          ErrorCode.FORBIDDEN,
-          'Bạn không có quyền khiếu nại biên bản công nợ của nhà cung cấp khác.',
-        );
-      }
-
-      await tx.query(
-        `UPDATE supplier_statements
-         SET status = 'DISPUTED',
-             dispute_reason = $1,
-             supplier_note = COALESCE($2, supplier_note),
-             disputed_by = $3,
-             disputed_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $4`,
-        [input.reason.trim(), input.note?.trim() || null, opts?.actorId ?? supplierId, st.id],
-      );
-
-      const reloaded = await this.fetchStatementRow(st.id, tx);
-      return this.mapStatementRow(reloaded!);
-    });
-  }
-
   // ============================================================================
   // 5. Supplier SLA Scorecard (`supplier_sla_snapshots`)
   // ============================================================================
@@ -2554,7 +2437,7 @@ export class B2bFinanceService {
         otif_target_pct: number | string;
         sla_tier: SupplierSlaTierValue;
       }>(
-        UUID_REGEX.test(supplierIdOrCode.trim())
+        isValidUuid(supplierIdOrCode.trim())
           ? 'SELECT id, code, name, lead_time_days, defect_rate_pct, otif_target_pct, sla_tier FROM suppliers WHERE id = $1 LIMIT 1 FOR UPDATE'
           : 'SELECT id, code, name, lead_time_days, defect_rate_pct, otif_target_pct, sla_tier FROM suppliers WHERE UPPER(code) = UPPER($1) LIMIT 1 FOR UPDATE',
         [supplierIdOrCode.trim()],
@@ -2818,7 +2701,7 @@ export class B2bFinanceService {
   ): Promise<InvoiceJoinedRow | null> {
     const runner = executor ?? this.db;
     const trimmed = id.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
+    const isUuid = isValidUuid(trimmed);
     const lockClause = forUpdate ? 'FOR UPDATE OF inv' : '';
     const res = await runner.query<InvoiceJoinedRow>(
       `SELECT inv.*, s.name AS supplier_name, s.supplier_tax_type, po.po_number, gr.grn_number
@@ -2902,7 +2785,7 @@ export class B2bFinanceService {
   ): Promise<RtvJoinedRow | null> {
     const runner = executor ?? this.db;
     const trimmed = idOrNumber.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
+    const isUuid = isValidUuid(trimmed);
     const lockClause = forUpdate ? 'FOR UPDATE OF r' : '';
     const res = await runner.query<RtvJoinedRow>(
       `SELECT r.*, s.name AS supplier_name, po.po_number, gr.grn_number, w.code AS warehouse_code
@@ -3042,7 +2925,7 @@ export class B2bFinanceService {
   ): Promise<StatementJoinedRow | null> {
     const runner = executor ?? this.db;
     const trimmed = idOrNumber.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
+    const isUuid = isValidUuid(trimmed);
     const lockClause = forUpdate ? 'FOR UPDATE OF st' : '';
     const res = await runner.query<StatementJoinedRow>(
       `SELECT st.*, s.name AS supplier_name
@@ -3127,20 +3010,7 @@ export class B2bFinanceService {
     tx: AtelierDbExecutor,
     rawCode?: string,
   ): Promise<{ id: string; code: string }> {
-    const upper = (rawCode?.trim() || 'CENTRAL_WH').toUpperCase();
-    const mapped = WAREHOUSE_CODE_ALIASES[upper] ?? upper;
-    const exact = await tx.query<{ id: string; code: string }>(
-      'SELECT id, code FROM warehouses WHERE UPPER(code) = $1 LIMIT 1',
-      [mapped],
-    );
-    if (exact.rows.length > 0) return exact.rows[0];
-    const fallback = await tx.query<{ id: string; code: string }>(
-      'SELECT id, code FROM warehouses WHERE is_active = TRUE ORDER BY priority ASC LIMIT 1',
-    );
-    if (fallback.rows.length === 0) {
-      throw new ApiDomainException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, 'Không tìm thấy kho hợp lệ.');
-    }
-    return fallback.rows[0];
+    return resolveActiveWarehouseTx(tx, rawCode);
   }
 
   private async resolveSku(
@@ -3148,43 +3018,7 @@ export class B2bFinanceService {
     rawSku: string,
     rawSkuCode?: string,
   ): Promise<{ skuId: string; skuCode: string; productId: string }> {
-    const trimmed = rawSku.trim();
-    if (UUID_REGEX.test(trimmed)) {
-      const byId = await tx.query<{ sku_id: string; sku_code: string | null; product_id: string }>(
-        'SELECT sku_id, sku_code, product_id FROM stock_levels WHERE sku_id = $1 LIMIT 1',
-        [trimmed],
-      );
-      if (byId.rows.length > 0) {
-        return {
-          skuId: byId.rows[0].sku_id,
-          skuCode: rawSkuCode?.trim() || byId.rows[0].sku_code || trimmed.slice(0, 12).toUpperCase(),
-          productId: byId.rows[0].product_id,
-        };
-      }
-      return {
-        skuId: trimmed,
-        skuCode: rawSkuCode?.trim() || trimmed.slice(0, 12).toUpperCase(),
-        productId: trimmed,
-      };
-    }
-
-    const codeLookup = rawSkuCode?.trim() || trimmed;
-    const byCode = await tx.query<{ sku_id: string; sku_code: string | null; product_id: string }>(
-      'SELECT sku_id, sku_code, product_id FROM stock_levels WHERE UPPER(sku_code) = UPPER($1) LIMIT 1',
-      [codeLookup],
-    );
-    if (byCode.rows.length > 0) {
-      return {
-        skuId: byCode.rows[0].sku_id,
-        skuCode: byCode.rows[0].sku_code || codeLookup.toUpperCase(),
-        productId: byCode.rows[0].product_id,
-      };
-    }
-    throw new ApiDomainException(
-      HttpStatus.BAD_REQUEST,
-      ErrorCode.VALIDATION_ERROR,
-      `Không tìm thấy SKU "${rawSku}" trong danh mục tồn kho.`,
-    );
+    return resolveSkuFromStockLevelsTx(tx, rawSku, rawSkuCode);
   }
 }
 

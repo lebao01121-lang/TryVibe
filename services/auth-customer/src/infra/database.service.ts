@@ -10,7 +10,10 @@ import {
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
 import { AUTH_CONFIG_TOKEN, type AuthCustomerConfig } from '../config/env';
-import { bootstrapAuthSystem } from '../db/bootstrap';
+import {
+  bootstrapAuthSystem,
+  pruneRedundantSupplierLinksFromMixedAccounts,
+} from '../db/bootstrap';
 import { AuthRedisService } from './redis.service';
 
 @Injectable()
@@ -36,6 +39,10 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     const bootstrapSummary = await bootstrapAuthSystem(this.client, {
       nodeEnv: this.config.nodeEnv,
     });
+    const prunedSupplierUsers =
+      this.config.nodeEnv !== 'test'
+        ? await pruneRedundantSupplierLinksFromMixedAccounts(this.client, this.redis)
+        : [];
     await this.syncAllUsersPermissionVersionsToRedis();
 
     this.ready = true;
@@ -44,6 +51,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         mode: this.client.mode,
         dbName: this.client.dbName,
         ...(this.client.dataDir ? { dataDir: this.client.dataDir } : {}),
+        ...(prunedSupplierUsers.length > 0
+          ? { prunedMixedSupplierAccounts: prunedSupplierUsers.map((u) => u.email) }
+          : {}),
         ...bootstrapSummary,
       },
       'Isolated auth_db migrated, bootstrapped (RBAC + Owner SUPER_ADMIN), and synced with Redis',

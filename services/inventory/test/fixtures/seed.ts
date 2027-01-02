@@ -44,22 +44,22 @@ export interface SupplierSeedSpec {
 export const SUPPLIERS_SEED: readonly SupplierSeedSpec[] = [
   {
     id: SUPPLIER_A_ID,
-    code: 'SUP-A-SILK',
-    name: 'Atelier Silk Partner A (Lụa Bảo Lộc)',
+    code: 'SUP-A-TECHKNIT',
+    name: 'YaMe Tech-Knit Partner A (Dệt Kim Coolmax & Pique)',
     supplierTaxType: 'VAT_ENTERPRISE',
-    legalName: 'Công ty TNHH Dệt Lụa Tơ Tằm Bảo Lộc Atelier',
+    legalName: 'Công ty TNHH Dệt Kim Kỹ Thuật Nam Việt Partner A',
     taxCode: '5801428910',
     zaloPhone: '0901112233',
     contactName: 'Nguyễn Minh Quân',
     contactEmail: PARTNER_CONTACT_EMAIL,
     contactPhone: '0901112233',
-    address: '88 Trần Phú, TP. Bảo Lộc, Tỉnh Lâm Đồng',
+    address: 'KCN Tân Tạo, Quận Bình Tân, TP. Hồ Chí Minh',
     bankBin: '970436',
     bankName: 'Vietcombank',
-    bankBranch: 'Chi nhánh Lâm Đồng',
+    bankBranch: 'Chi nhánh Nam Sài Gòn',
     bankAccountNo: '0561000889911',
-    bankAccountHolder: 'CONG TY TNHH DET LUA TO TAM BAO LOC ATELIER',
-    contractNo: 'HD-B2B-2026-SILK-01',
+    bankAccountHolder: 'CONG TY TNHH DET KIM KY THUAT NAM VIET PARTNER A',
+    contractNo: 'HD-B2B-2026-KNIT-01',
     contractValidFrom: '2026-01-01',
     contractValidUntil: '2027-12-31',
     paymentTermCode: '30_70',
@@ -71,13 +71,13 @@ export const SUPPLIERS_SEED: readonly SupplierSeedSpec[] = [
   },
   {
     id: SUPPLIER_B_ID,
-    code: 'SUP-B-LINEN',
-    name: 'Xưởng May Gia Công Maison Linen (Hộ KD)',
+    code: 'SUP-B-DENIM',
+    name: 'Xưởng May Denim & Quần Âu Nam Sài Gòn (Hộ KD)',
     supplierTaxType: 'HOUSEHOLD_WORKSHOP',
-    legalName: 'Hộ Kinh Doanh Xưởng May Gia Công Maison Linen',
+    legalName: 'Hộ Kinh Doanh Xưởng May Denim & Quần Âu Nam Sài Gòn',
     taxCode: '0109283746',
     zaloPhone: '0903334455',
-    contactName: 'Trần Thị Thu Lan',
+    contactName: 'Trần Quốc Tuấn',
     contactEmail: PARTNER_CONTACT_EMAIL,
     contactPhone: '0903334455',
     address: 'KCN Quang Minh, Huyện Mê Linh, TP. Hà Nội',
@@ -85,8 +85,8 @@ export const SUPPLIERS_SEED: readonly SupplierSeedSpec[] = [
     bankName: 'Techcombank',
     bankBranch: 'Chi nhánh Hoàn Kiếm',
     bankAccountNo: '19036888990022',
-    bankAccountHolder: 'TRAN THI THU LAN',
-    contractNo: 'HD-B2B-2026-LINEN-02',
+    bankAccountHolder: 'TRAN QUOC TUAN',
+    contractNo: 'HD-B2B-2026-DENIM-02',
     contractValidFrom: '2026-01-01',
     contractValidUntil: '2027-12-31',
     paymentTermCode: 'COD_B2B',
@@ -98,10 +98,10 @@ export const SUPPLIERS_SEED: readonly SupplierSeedSpec[] = [
   },
   {
     id: SUPPLIER_C_ID,
-    code: 'SUP-C-ATELIER',
-    name: 'Atelier Couture Partner C (Tweed & Dệt Kim)',
+    code: 'SUP-C-GEAR',
+    name: 'YaMe Footwear, Leather & Fragrance Partner C',
     supplierTaxType: 'VAT_ENTERPRISE',
-    legalName: 'Công ty TNHH Thời Trang Dệt Kim Couture Sài Gòn',
+    legalName: 'Công ty TNHH Giày Da & Phụ Kiện Nam Đông Nam',
     taxCode: '0316549872',
     zaloPhone: '0907778899',
     contactName: 'Lê Hoàng Khánh',
@@ -112,8 +112,8 @@ export const SUPPLIERS_SEED: readonly SupplierSeedSpec[] = [
     bankName: 'ACB',
     bankBranch: 'Chi nhánh Sài Gòn',
     bankAccountNo: '228866990011',
-    bankAccountHolder: 'CONG TY TNHH THOI TRANG DET KIM COUTURE SAI GON',
-    contractNo: 'HD-B2B-2026-COUTURE-03',
+    bankAccountHolder: 'CONG TY TNHH GIAY DA PHU KIEN NAM DONG NAM',
+    contractNo: 'HD-B2B-2026-GEAR-03',
     contractValidFrom: '2026-01-01',
     contractValidUntil: '2027-12-31',
     paymentTermCode: 'NET_15',
@@ -152,34 +152,139 @@ export function inventoryDeterministicUuid(seedKey: string): string {
   ].join('-');
 }
 
-const SIZES_STANDARD: readonly SizeCode[] = [
-  SizeCode.XS,
+const SIZES_ALPHA: readonly SizeCode[] = [
   SizeCode.S,
   SizeCode.M,
   SizeCode.L,
   SizeCode.XL,
+  SizeCode.XXL,
+];
+const SIZES_WAIST: readonly SizeCode[] = [
+  SizeCode.W29,
+  SizeCode.W30,
+  SizeCode.W31,
+  SizeCode.W32,
+  SizeCode.W33,
+  SizeCode.W34,
+  SizeCode.W36,
+];
+const SIZES_SHOES: readonly SizeCode[] = [
+  SizeCode.EU39,
+  SizeCode.EU40,
+  SizeCode.EU41,
+  SizeCode.EU42,
+  SizeCode.EU43,
+  SizeCode.EU44,
+];
+const SIZES_SANDALS: readonly SizeCode[] = [
+  SizeCode.SANDAL_40_41,
+  SizeCode.SANDAL_42_43,
+  SizeCode.SANDAL_44_45,
 ];
 
 interface CatalogSeedProductRef {
   slug: string;
+  skuPrefix?: string;
+  sizes?: readonly SizeCode[];
   variantCount: number;
   seedCostVnd: number;
   supplierId: string;
 }
 
 const CATALOG_PRODUCTS_REF: readonly CatalogSeedProductRef[] = [
-  { slug: 'ao-blazer-linen-dang-suong', variantCount: 2, seedCostVnd: 1_120_000, supplierId: SUPPLIER_B_ID },
-  { slug: 'ao-so-mi-lua-to-tam-tam-xuan', variantCount: 2, seedCostVnd: 640_000, supplierId: SUPPLIER_A_ID },
-  { slug: 'dam-du-tiec-lua-satin-co-do', variantCount: 2, seedCostVnd: 1_260_000, supplierId: SUPPLIER_A_ID },
-  { slug: 'quan-tay-ong-suong-xep-ly-doi', variantCount: 2, seedCostVnd: 620_000, supplierId: SUPPLIER_B_ID },
-  { slug: 'chan-vay-xep-ly-midi-cap-cao', variantCount: 2, seedCostVnd: 560_000, supplierId: SUPPLIER_B_ID },
-  { slug: 'ao-khoac-trench-gabardine-co-dien', variantCount: 2, seedCostVnd: 1_650_000, supplierId: SUPPLIER_C_ID },
-  { slug: 'ao-kieu-lua-organza-phoi-no', variantCount: 1, seedCostVnd: 740_000, supplierId: SUPPLIER_A_ID },
-  { slug: 'dam-midi-co-vuong-chiet-eo', variantCount: 2, seedCostVnd: 980_000, supplierId: SUPPLIER_A_ID },
-  { slug: 'ao-cardigan-len-merino-khuy-sung', variantCount: 1, seedCostVnd: 860_000, supplierId: SUPPLIER_C_ID },
-  { slug: 'quan-culottes-linen-huu-co', variantCount: 1, seedCostVnd: 490_000, supplierId: SUPPLIER_B_ID },
-  { slug: 'ao-khoac-tweed-det-thu-cong', variantCount: 2, seedCostVnd: 1_780_000, supplierId: SUPPLIER_C_ID },
-  { slug: 'ao-polo-det-kim-bong-ai-cap', variantCount: 1, seedCostVnd: 460_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'ao-thun-nam-coolmax-co-tron', skuPrefix: 'AOTHNA', variantCount: 2, seedCostVnd: 118_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-polo-det-kim-bong-ai-cap', skuPrefix: 'AOPODE', variantCount: 2, seedCostVnd: 145_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-thun-nam-henley-waffle', skuPrefix: 'ATHENW', variantCount: 1, seedCostVnd: 185_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-tank-top-nam-the-thao-dry', skuPrefix: 'ATANKD', variantCount: 1, seedCostVnd: 68_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-so-mi-nam-oxford-tay-dai', skuPrefix: 'AOSOMI', variantCount: 2, seedCostVnd: 132_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-so-mi-nam-linen-co-cuban', skuPrefix: 'ASMCUB', variantCount: 2, seedCostVnd: 135_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'ao-so-mi-tay-ngan-oxford-soc-weekend', skuPrefix: 'ASMWKD', variantCount: 1, seedCostVnd: 148_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'ao-khoac-gio-nam-truot-nuoc', skuPrefix: 'AOKHGI', variantCount: 2, seedCostVnd: 255_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'ao-khoac-bomber-nam-du-2-lop', skuPrefix: 'AOKHBO', variantCount: 1, seedCostVnd: 238_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'ao-blazer-linen-dang-suong', skuPrefix: 'AOBLLI', variantCount: 2, seedCostVnd: 245_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'ao-khoac-hoodie-nam-french-terry', skuPrefix: 'AOKHHO', variantCount: 1, seedCostVnd: 288_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'quan-jeans-nam-slim-co-gian', skuPrefix: 'QUJENA', sizes: SIZES_WAIST, variantCount: 2, seedCostVnd: 182_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-jeans-nam-baggy-selvedge', skuPrefix: 'QJBAGY', sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 196_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-jeans-ong-dung-scafe-stayfresh', skuPrefix: 'QJSCAF', sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 238_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-dai-nam-cargo-ripstop', skuPrefix: 'QUDANA', sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 210_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-dai-nam-jogger-tech-flex', skuPrefix: 'QDJOGT', variantCount: 1, seedCostVnd: 180_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'quan-tay-nam-xep-ly-tailored', skuPrefix: 'QUTANA', sizes: SIZES_WAIST, variantCount: 2, seedCostVnd: 148_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-tay-nam-ong-rong-easycare', skuPrefix: 'QTONGR', sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 184_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-short-nam-kaki-co-gian', skuPrefix: 'QUSHNA', variantCount: 2, seedCostVnd: 155_000, supplierId: SUPPLIER_B_ID },
+  { slug: 'quan-short-nam-the-thao-quickdry', skuPrefix: 'QSTHQD', variantCount: 1, seedCostVnd: 122_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'giay-sneaker-nam-da-minimal', skuPrefix: 'GISNNA', sizes: SIZES_SHOES, variantCount: 1, seedCostVnd: 195_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'giay-loafer-nam-da-bo-penny', skuPrefix: 'GILONA', sizes: SIZES_SHOES, variantCount: 1, seedCostVnd: 310_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'dep-nam-eva-nguyen-khoi-sieu-nhe', skuPrefix: 'DENAEV', sizes: SIZES_SANDALS, variantCount: 1, seedCostVnd: 68_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'dep-de-trau-nam-two-strap-y2010', skuPrefix: 'DEDETR', sizes: SIZES_SANDALS, variantCount: 1, seedCostVnd: 128_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'nuoc-hoa-nam-edp-no01-woody-vetiver', skuPrefix: 'NHNO01', sizes: [SizeCode.VOL_8ML, SizeCode.VOL_50ML], variantCount: 1, seedCostVnd: 92_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'nuoc-hoa-nam-edp-no07-citrus-marine', skuPrefix: 'NHNO07', sizes: [SizeCode.VOL_8ML, SizeCode.VOL_50ML], variantCount: 1, seedCostVnd: 92_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'nuoc-hoa-nam-edp-no04-woody-amber', skuPrefix: 'NHNO04', sizes: [SizeCode.VOL_8ML, SizeCode.VOL_50ML], variantCount: 1, seedCostVnd: 92_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'balo-laptop-nam-chong-tham-156', skuPrefix: 'BALANA', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 340_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'balo-essential-truot-nuoc-y2010', skuPrefix: 'BAESTR', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 138_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'tui-deo-cheo-nam-crossbody-cordura', skuPrefix: 'TUDECH', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 105_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'vi-da-nam-rfid-minimal-bifold', skuPrefix: 'VIDANA', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 148_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'vi-cardholder-nhom-rfid-y2010', skuPrefix: 'VICANH', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 84_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'that-lung-da-khoa-dong', skuPrefix: 'TLDKD', sizes: [SizeCode.FREESIZE], variantCount: 2, seedCostVnd: 138_000, supplierId: SUPPLIER_C_ID },
+  { slug: 'non-luoi-trai-nam-cotton-twill', skuPrefix: 'NOLUTR', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 88_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'non-bucket-outdoor-chong-nang-y2010', skuPrefix: 'NOBUOU', sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 88_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'tat-nam-khu-mui-bamboo-combo', skuPrefix: 'TANAKH', sizes: [SizeCode.COMBO_3, SizeCode.COMBO_5], variantCount: 1, seedCostVnd: 36_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'vo-the-thao-chong-truot-beginner', skuPrefix: 'VOTHTH', sizes: [SizeCode.COMBO_3, SizeCode.COMBO_5], variantCount: 1, seedCostVnd: 42_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'quan-lot-nam-boxer-modal-combo-3', skuPrefix: 'QULONA', variantCount: 1, seedCostVnd: 82_000, supplierId: SUPPLIER_A_ID },
+  { slug: 'combo-3-quan-lot-boxer-the-thao-seamless', skuPrefix: 'CO3QUL', variantCount: 1, seedCostVnd: 96_000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-co-tron-cotton-2c-seventy-seven", skuPrefix: "YMS01", variantCount: 1, seedCostVnd: 93000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-boxy-graphic-no-style", skuPrefix: "YMS02", variantCount: 1, seedCostVnd: 107000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-cloudtouch-mem-min-weekend", skuPrefix: "YMS03", variantCount: 1, seedCostVnd: 118000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-polo-airdry-thoang-khi-seventy-seven", skuPrefix: "YMS04", variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-polo-pique-co-dien-non-branded", skuPrefix: "YMS05", variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-tank-top-running-airdry-beginner", skuPrefix: "YMS06", variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-tank-top-rib-cotton-seventy-seven", skuPrefix: "YMS07", variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-det-kim-co-polo-the-ceo", skuPrefix: "YMS08", variantCount: 1, seedCostVnd: 197000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-det-kim-ribbed-the-weekend", skuPrefix: "YMS09", variantCount: 1, seedCostVnd: 197000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-thun-det-kim-sweater-ngan-tay-seventy-seven", skuPrefix: "YMS10", variantCount: 1, seedCostVnd: 197000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-so-mi-tay-ngan-easycare-seventy-seven", skuPrefix: "YMS11", variantCount: 1, seedCostVnd: 129000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-so-mi-tay-ngan-form-rong-no-style", skuPrefix: "YMS12", variantCount: 1, seedCostVnd: 129000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-so-mi-tay-dai-bamboo-chong-nhan-the-ceo", skuPrefix: "YMS13", variantCount: 1, seedCostVnd: 125000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-so-mi-tay-dai-poplin-non-branded", skuPrefix: "YMS14", variantCount: 1, seedCostVnd: 154000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-so-mi-tay-dai-flannel-khoac-ngoai-no-style", skuPrefix: "YMS15", variantCount: 1, seedCostVnd: 154000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-du-the-thao-sieu-nhe-beginner", skuPrefix: "YMS16", variantCount: 1, seedCostVnd: 237000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-thun-anti-uv-non-branded", skuPrefix: "YMS17", variantCount: 1, seedCostVnd: 237000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-sweater-zip-cotton-weekend", skuPrefix: "YMS18", variantCount: 1, seedCostVnd: 237000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-jean-trucker-denim-no-style", skuPrefix: "YMS19", variantCount: 1, seedCostVnd: 215000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-kaki-workwear-durabletex-seventy-seven", skuPrefix: "YMS20", variantCount: 1, seedCostVnd: 251000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-canvas-overshirt-weekend", skuPrefix: "YMS21", variantCount: 1, seedCostVnd: 287000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-blazer-smart-suit-the-ceo", skuPrefix: "YMS22", variantCount: 1, seedCostVnd: 251000, supplierId: SUPPLIER_A_ID },
+  { slug: "ao-khoac-cardigan-det-kim-non-branded", skuPrefix: "YMS23", variantCount: 1, seedCostVnd: 251000, supplierId: SUPPLIER_A_ID },
+  { slug: "quan-jeans-regular-original-non-branded", skuPrefix: "YMS24", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 237000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jeans-slim-den-tuyen-the-ceo", skuPrefix: "YMS25", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 251000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jeans-loose-ong-suong-no-style", skuPrefix: "YMS26", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jeans-ong-rong-wash-vintage-weekend", skuPrefix: "YMS27", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jeans-flexfit-co-gian-4c-the-ceo", skuPrefix: "YMS28", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 237000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jeans-cooltouch-thoang-mat-non-branded", skuPrefix: "YMS29", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 215000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-dai-lung-thun-easy-ankle-weekend", skuPrefix: "YMS30", variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-jogger-running-flexfit-beginner", skuPrefix: "YMS31", variantCount: 1, seedCostVnd: 165000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-dai-kaki-chinos-ong-dung-the-ceo", skuPrefix: "YMS32", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-dai-kaki-durabletex-non-branded", skuPrefix: "YMS33", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-tay-smart-fit-cap-an-the-ceo", skuPrefix: "YMS34", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-tay-ong-dung-anti-wrinkle-non-branded", skuPrefix: "YMS35", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-tay-ong-suong-relaxed-the-ceo", skuPrefix: "YMS36", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-tay-pleated-ankle-seventy-seven", skuPrefix: "YMS37", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-short-gym-2-lop-airdry-beginner", skuPrefix: "YMS38", variantCount: 1, seedCostVnd: 129000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-short-thun-french-terry-weekend", skuPrefix: "YMS39", variantCount: 1, seedCostVnd: 107000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-short-jeans-denim-wash-no-style", skuPrefix: "YMS40", sizes: SIZES_WAIST, variantCount: 1, seedCostVnd: 179000, supplierId: SUPPLIER_B_ID },
+  { slug: "quan-short-kaki-chinos-lung-gai-weekend", skuPrefix: "YMS41", variantCount: 1, seedCostVnd: 161000, supplierId: SUPPLIER_B_ID },
+  { slug: "giay-tay-oxford-derby-da-bo-the-ceo", skuPrefix: "YMS42", sizes: SIZES_SHOES, variantCount: 1, seedCostVnd: 211000, supplierId: SUPPLIER_C_ID },
+  { slug: "dep-quai-ngang-cloud-foam-weekend", skuPrefix: "YMS43", sizes: SIZES_SANDALS, variantCount: 1, seedCostVnd: 103000, supplierId: SUPPLIER_C_ID },
+  { slug: "nuoc-hoa-nam-edp-no09-fresh-bergamot", skuPrefix: "YMS44", sizes: [SizeCode.VOL_8ML, SizeCode.VOL_50ML], variantCount: 1, seedCostVnd: 64000, supplierId: SUPPLIER_C_ID },
+  { slug: "balo-campus-da-nang-chong-tham-seventy-seven", skuPrefix: "YMS45", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 143000, supplierId: SUPPLIER_C_ID },
+  { slug: "tui-messenger-laptop-14-y2010", skuPrefix: "YMS46", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_C_ID },
+  { slug: "tui-tote-canvas-minimal-no-style", skuPrefix: "YMS47", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 35000, supplierId: SUPPLIER_C_ID },
+  { slug: "vi-da-dang-dung-da-bo-rfid-y2010", skuPrefix: "YMS48", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 57000, supplierId: SUPPLIER_C_ID },
+  { slug: "that-lung-da-bo-khoa-tu-dong-y2010", skuPrefix: "YMS49", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 103000, supplierId: SUPPLIER_C_ID },
+  { slug: "that-lung-vai-du-tactical-non-branded", skuPrefix: "YMS50", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_C_ID },
+  { slug: "quan-lot-boxer-soi-tre-khang-khuan-y2010", skuPrefix: "YMS51", variantCount: 1, seedCostVnd: 100000, supplierId: SUPPLIER_C_ID },
+  { slug: "vo-co-ngan-khang-khuan-ghep-don-non-branded", skuPrefix: "YMS52", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 17000, supplierId: SUPPLIER_C_ID },
+  { slug: "vo-cong-thai-hoc-running-beginner", skuPrefix: "YMS53", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 17000, supplierId: SUPPLIER_C_ID },
+  { slug: "non-dad-hat-theu-minimal-the-beginner", skuPrefix: "YMS54", sizes: [SizeCode.FREESIZE], variantCount: 1, seedCostVnd: 71000, supplierId: SUPPLIER_C_ID },
 ] as const;
 
 export interface WarehouseSeedSpec {
@@ -189,7 +294,16 @@ export interface WarehouseSeedSpec {
   type: WarehouseTypeValue;
   provinceCode: string;
   city: string;
+  provinceCity: string;
+  districtName: string;
   address: string;
+  streetAddress: string;
+  googleMapsUrl: string | null;
+  latitude: number;
+  longitude: number;
+  openingHoursVi: string;
+  hotline: string;
+  isPublicShowroom: boolean;
   supports2hDelivery: boolean;
   priority: number;
 }
@@ -202,7 +316,16 @@ export const WAREHOUSES_SEED: readonly WarehouseSeedSpec[] = [
     type: WarehouseType.SHOWROOM,
     provinceCode: 'HN',
     city: 'Hà Nội',
+    provinceCity: 'Hà Nội',
+    districtName: 'Quận Hoàn Kiếm',
     address: '28 Phố Tràng Tiền, Quận Hoàn Kiếm, Hà Nội',
+    streetAddress: '28 Phố Tràng Tiền, Quận Hoàn Kiếm, Hà Nội',
+    googleMapsUrl: 'https://maps.google.com/?q=21.0245,105.8565',
+    latitude: 21.0245,
+    longitude: 105.8565,
+    openingHoursVi: '09:00 – 21:30 hằng ngày',
+    hotline: '024 3939 6868',
+    isPublicShowroom: true,
     supports2hDelivery: true,
     priority: 1,
   },
@@ -213,7 +336,16 @@ export const WAREHOUSES_SEED: readonly WarehouseSeedSpec[] = [
     type: WarehouseType.SHOWROOM,
     provinceCode: 'HCM',
     city: 'TP. Hồ Chí Minh',
+    provinceCity: 'TP. Hồ Chí Minh',
+    districtName: 'TP. Thủ Đức',
     address: '14 Xuân Thủy, Thảo Điền, TP. Thủ Đức, TP.HCM',
+    streetAddress: '14 Xuân Thủy, Thảo Điền, TP. Thủ Đức, TP.HCM',
+    googleMapsUrl: 'https://maps.google.com/?q=10.8049,106.7347',
+    latitude: 10.8049,
+    longitude: 106.7347,
+    openingHoursVi: '09:00 – 21:30 hằng ngày',
+    hotline: '028 3899 6868',
+    isPublicShowroom: true,
     supports2hDelivery: true,
     priority: 2,
   },
@@ -224,7 +356,16 @@ export const WAREHOUSES_SEED: readonly WarehouseSeedSpec[] = [
     type: WarehouseType.CENTRAL,
     provinceCode: 'HN',
     city: 'Hà Nội',
+    provinceCity: 'Hà Nội',
+    districtName: 'Quận Long Biên',
     address: 'Khu Công Nghiệp Long Biên, Quận Long Biên, Hà Nội',
+    streetAddress: 'Khu Công Nghiệp Long Biên, Quận Long Biên, Hà Nội',
+    googleMapsUrl: null,
+    latitude: 21.0362,
+    longitude: 105.9083,
+    openingHoursVi: '08:00 – 17:30 (Thứ 2 – Thứ 7)',
+    hotline: '024 3939 6800',
+    isPublicShowroom: false,
     supports2hDelivery: false,
     priority: 3,
   },
@@ -247,7 +388,7 @@ export interface SeedSkuSpec {
 
 const LOW_STOCK_KEYS = new Set<string>([
   'ao-blazer-linen-dang-suong:0:XL',
-  'dam-du-tiec-lua-satin-co-do:0:XS',
+  'ao-thun-nam-coolmax-co-tron:0:XXL',
 ]);
 
 /**
@@ -267,14 +408,17 @@ export function buildSeedSkuSpecs(): SeedSkuSpec[] {
 
   for (const prod of CATALOG_PRODUCTS_REF) {
     const productId = catalogDeterministicUuid(`product:${prod.slug}`);
-    const slugCode = prod.slug
-      .split('-')
-      .slice(0, 3)
-      .map((seg) => seg.slice(0, 2).toUpperCase())
-      .join('');
+    const slugCode =
+      prod.skuPrefix ??
+      prod.slug
+        .split('-')
+        .slice(0, 3)
+        .map((seg) => seg.slice(0, 2).toUpperCase())
+        .join('');
+    const sizes = prod.sizes ?? SIZES_ALPHA;
 
     for (let vIdx = 0; vIdx < prod.variantCount; vIdx += 1) {
-      for (const sizeCode of SIZES_STANDARD) {
+      for (const sizeCode of sizes) {
         const skuId = catalogDeterministicUuid(`sku:${prod.slug}:${vIdx}:${sizeCode}`);
         const skuCode = `AT-${slugCode}-C${vIdx + 1}-${sizeCode}`;
         const key = `${prod.slug}:${vIdx}:${sizeCode}`;
@@ -470,7 +614,9 @@ async function seedB2bCatalogRfqSlaIdempotent(
         10, $7::bigint, $8::int, TRUE, TRUE, 'Bảng giá hợp đồng khung B2B 2026',
         NOW(), NOW()
       )
-      ON CONFLICT (supplier_id, sku_id) DO NOTHING
+      ON CONFLICT (supplier_id, sku_id) DO UPDATE SET
+        sku_code = EXCLUDED.sku_code,
+        supplier_sku_code = EXCLUDED.supplier_sku_code
       RETURNING id`,
       [
         catalogId,
@@ -567,8 +713,8 @@ async function seedB2bCatalogRfqSlaIdempotent(
   const centralWhId = centralWhRes.rows[0]?.id;
   if (centralWhId && allSkus.length >= 2) {
     const sampleRfqId = inventoryDeterministicUuid('b2b:rfq:RFQ-2026-SEED01');
-    const silkSku =
-      allSkus.find((s) => s.slug === 'ao-so-mi-lua-to-tam-tam-xuan' && s.sizeCode === SizeCode.M) ??
+    const oxfordSku =
+      allSkus.find((s) => s.slug === 'ao-so-mi-nam-oxford-tay-dai' && s.sizeCode === SizeCode.M) ??
       allSkus[0];
     const blazerSku =
       allSkus.find((s) => s.slug === 'ao-blazer-linen-dang-suong' && s.sizeCode === SizeCode.M) ??
@@ -581,7 +727,7 @@ async function seedB2bCatalogRfqSlaIdempotent(
         response_deadline, expected_delivery_date, payment_term_code, notes,
         created_by, published_at, created_at, updated_at
       ) VALUES (
-        $1, 'RFQ-2026-SEED01', 'Báo giá tái nhập BST Thu-Đông Flagship (Lụa & Linen)',
+        $1, 'RFQ-2026-SEED01', 'Báo giá tái nhập Áo Sơ Mi Oxford & Blazer Nam The CEO',
         $2, 'RFQ_OPEN', $3::jsonb,
         NOW() + INTERVAL '14 days', '2026-12-20', 'NET_30',
         'Yêu cầu báo giá theo bậc số lượng MOQ và cam kết tiến độ giao Kho Trung Tâm.',
@@ -594,8 +740,8 @@ async function seedB2bCatalogRfqSlaIdempotent(
 
     if (rfqInserted.rows.length > 0) {
       const rfqSeedItems = [
-        { sku: silkSku, qty: 40, specs: 'Lụa tơ tằm Bảo Lộc 100%, đóng gói túi chống ẩm từng chiếc' },
-        { sku: blazerSku, qty: 30, specs: 'Linen hữu cơ định lượng 240gsm, chuẩn đường may Atelier' },
+        { sku: oxfordSku, qty: 40, specs: 'Cotton Oxford chống nhăn Easy-Care 165gsm, đóng túi zip từng chiếc' },
+        { sku: blazerSku, qty: 30, specs: 'Tropical Wool-Blend 260gsm dựng vai chuẩn phom F3 Regular' },
       ];
       for (const item of rfqSeedItems) {
         const rfqItemId = inventoryDeterministicUuid(
@@ -752,13 +898,10 @@ async function backfillValuationsAndLotsIdempotent(
   }
 }
 
-export async function seedInventoryDatabase(db: AtelierDbClient): Promise<InventorySeedSummary> {
-  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
-    throw new Error(
-      '[seedInventoryDatabase] Refusing to seed demo inventory fixtures outside test environments (NODE_ENV=test / VITEST).',
-    );
-  }
-
+async function executeInventorySeedInternal(
+  db: AtelierDbClient,
+  options: { force?: boolean } = {},
+): Promise<InventorySeedSummary> {
   const existingSuppliersCheck = await db.query<{ cnt: string | number }>(
     'SELECT COUNT(*)::int AS cnt FROM suppliers',
   );
@@ -777,7 +920,11 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
 
   const allSkus = buildSeedSkuSpecs();
 
-  if (existingWh >= WAREHOUSES_SEED.length && existingDistinctSkus >= allSkus.length) {
+  if (
+    !options.force &&
+    existingWh >= WAREHOUSES_SEED.length &&
+    existingDistinctSkus >= allSkus.length
+  ) {
     // One-time idempotent Phase 5 upgrade for pre-existing Phase 4 DBs:
     // ensure flagship Size M SKUs have safety_threshold = 10 & available_qty = 2.
     if (hadSuppliersBefore === 0) {
@@ -800,6 +947,41 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
       }
     }
 
+    // Idempotently backfill showroom geo metadata for existing seeded warehouses
+    for (const wh of WAREHOUSES_SEED) {
+      await db.query(
+        `UPDATE warehouses
+         SET is_public_showroom = CASE
+               WHEN type = 'SHOWROOM' AND is_public_showroom = FALSE
+                 AND (latitude IS NULL OR longitude IS NULL OR TRIM(province_city) = '' OR TRIM(district_name) = '')
+               THEN $2
+               ELSE is_public_showroom
+             END,
+             province_city = COALESCE(NULLIF(TRIM(province_city), ''), $3),
+             district_name = COALESCE(NULLIF(TRIM(district_name), ''), $4),
+             street_address = COALESCE(NULLIF(TRIM(street_address), ''), $5),
+             google_maps_url = COALESCE(NULLIF(TRIM(google_maps_url), ''), $6),
+             latitude = COALESCE(latitude, $7::double precision),
+             longitude = COALESCE(longitude, $8::double precision),
+             opening_hours_vi = COALESCE(NULLIF(TRIM(opening_hours_vi), ''), $9),
+             hotline = COALESCE(NULLIF(TRIM(hotline), ''), $10),
+             updated_at = NOW()
+         WHERE code = $1`,
+        [
+          wh.code,
+          wh.isPublicShowroom,
+          wh.provinceCity,
+          wh.districtName,
+          wh.streetAddress,
+          wh.googleMapsUrl,
+          wh.latitude,
+          wh.longitude,
+          wh.openingHoursVi,
+          wh.hotline,
+        ],
+      );
+    }
+
     await backfillValuationsAndLotsIdempotent(db, allSkus);
     await seedB2bCatalogRfqSlaIdempotent(db, allSkus);
 
@@ -818,14 +1000,38 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
     await db.query(
       `INSERT INTO warehouses (
         id, code, name, type, province_code, city, address,
-        supports_2h_delivery, priority, is_active, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, NOW())
+        supports_2h_delivery, priority, is_active,
+        is_public_showroom, province_city, district_name, street_address,
+        google_maps_url, latitude, longitude, opening_hours_vi, hotline,
+        created_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7,
+        $8, $9, TRUE,
+        $10, $11, $12, $13,
+        $14, $15::double precision, $16::double precision, $17, $18,
+        NOW()
+      )
       ON CONFLICT (code) DO UPDATE SET
         name = EXCLUDED.name,
         city = EXCLUDED.city,
         address = EXCLUDED.address,
         supports_2h_delivery = EXCLUDED.supports_2h_delivery,
-        priority = EXCLUDED.priority`,
+        priority = EXCLUDED.priority,
+        is_public_showroom = CASE
+          WHEN warehouses.type = 'SHOWROOM' AND warehouses.is_public_showroom = FALSE
+            AND (warehouses.latitude IS NULL OR warehouses.longitude IS NULL OR TRIM(warehouses.province_city) = '' OR TRIM(warehouses.district_name) = '')
+          THEN EXCLUDED.is_public_showroom
+          ELSE warehouses.is_public_showroom
+        END,
+        province_city = COALESCE(NULLIF(TRIM(warehouses.province_city), ''), EXCLUDED.province_city),
+        district_name = COALESCE(NULLIF(TRIM(warehouses.district_name), ''), EXCLUDED.district_name),
+        street_address = COALESCE(NULLIF(TRIM(warehouses.street_address), ''), EXCLUDED.street_address),
+        google_maps_url = COALESCE(NULLIF(TRIM(warehouses.google_maps_url), ''), EXCLUDED.google_maps_url),
+        latitude = COALESCE(warehouses.latitude, EXCLUDED.latitude),
+        longitude = COALESCE(warehouses.longitude, EXCLUDED.longitude),
+        opening_hours_vi = COALESCE(NULLIF(TRIM(warehouses.opening_hours_vi), ''), EXCLUDED.opening_hours_vi),
+        hotline = COALESCE(NULLIF(TRIM(warehouses.hotline), ''), EXCLUDED.hotline),
+        updated_at = NOW()`,
       [
         wh.id,
         wh.code,
@@ -836,6 +1042,15 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
         wh.address,
         wh.supports2hDelivery,
         wh.priority,
+        wh.isPublicShowroom,
+        wh.provinceCity,
+        wh.districtName,
+        wh.streetAddress,
+        wh.googleMapsUrl,
+        wh.latitude,
+        wh.longitude,
+        wh.openingHoursVi,
+        wh.hotline,
       ],
     );
   }
@@ -880,7 +1095,15 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
         ],
       );
 
-      if (inserted.rows.length > 0) {
+      if (inserted.rows.length === 0) {
+        await db.query(
+          `UPDATE stock_levels
+           SET sku_code = $3, product_id = $4
+           WHERE sku_id = $1 AND warehouse_id = $2
+             AND (sku_code IS DISTINCT FROM $3 OR product_id IS DISTINCT FROM $4)`,
+          [sku.skuId, placement.warehouseId, sku.skuCode, sku.productId],
+        );
+      } else {
         stockLevelRows += 1;
         const ledgerId = inventoryDeterministicUuid(
           `ledger:seed:${sku.skuId}:${placement.code}`,
@@ -924,4 +1147,13 @@ export async function seedInventoryDatabase(db: AtelierDbClient): Promise<Invent
     lowStockSkus: LOW_STOCK_KEYS.size + FLAGSHIP_LOW_STOCK_M_KEYS.size,
     outOfStockSkus: OUT_OF_STOCK_KEYS.size,
   };
+}
+
+export async function seedInventoryDatabase(db: AtelierDbClient): Promise<InventorySeedSummary> {
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    throw new Error(
+      '[seedInventoryDatabase] Refusing to seed demo inventory fixtures outside test environments (NODE_ENV=test / VITEST).',
+    );
+  }
+  return executeInventorySeedInternal(db);
 }

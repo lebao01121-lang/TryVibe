@@ -11,7 +11,6 @@ import { createIsolatedPgClient, type AtelierDbClient } from '@atelier/db-client
 import type { CatalogLookbookConfig } from './config/env';
 import type { CatalogDbService } from './db/catalog-db.service';
 import { CatalogService } from './catalog/catalog.service';
-import { LookbookHotspotsService } from './lookbooks/lookbook-hotspots.service';
 import type { MeilisearchService } from './search/meilisearch.service';
 
 function createCatalogTestConfig(): CatalogLookbookConfig {
@@ -56,10 +55,9 @@ function createCatalogTestConfig(): CatalogLookbookConfig {
   };
 }
 
-describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, Hotspots, SEO 2.0, Price-Drop Outbox & Social Feeds (Real PGlite)', () => {
+describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, SEO 2.0, Price-Drop Outbox & Social Feeds (Real PGlite)', () => {
   let db: AtelierDbClient;
   let dataDir: string;
-  let hotspotsService: LookbookHotspotsService;
   let catalogService: CatalogService;
   let searchProductsSpy: ReturnType<typeof vi.fn>;
 
@@ -97,14 +95,14 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     // Seed categories, seasonal collection, occasion lookbook
     await db.query(
       `INSERT INTO categories (id, slug, name, description, sort_order, is_active)
-       VALUES ($1, 'ao-so-mi', 'Áo Sơ Mi', 'Áo sơ mi lụa', 1, TRUE),
-              ($2, 'dam-midi', 'Đầm Midi', 'Đầm dự tiệc & công sở', 2, TRUE)`,
+       VALUES ($1, 'ao-so-mi', 'Áo Sơ Mi Nam', 'Áo sơ mi Oxford', 1, TRUE),
+              ($2, 'quan-tay', 'Quần Tây Nam', 'Quần tây công sở', 2, TRUE)`,
       [catTopId, catDressId],
     );
 
     await db.query(
       `INSERT INTO seasonal_collections (id, slug, code, months, title, season_tag, short_name, material_headline, subtitle, is_current, sort_order)
-       VALUES ($1, 'xuan-tam-xuan', 'xuan-tam-xuan', 'T1–T2', 'Xuân Lụa Bảo Lộc', 'Xuân Lụa', 'Xuân Lụa', 'Lụa Tơ Tằm 22 Momme', 'Lụa Bảo Lộc', TRUE, 1)`,
+       VALUES ($1, 'gu-don-gian', 'gu-don-gian', 'T1–T2', 'Gu Đơn Giản Nam', 'Gu Đơn Giản', 'Gu Đơn Giản', 'Cotton Coolmax 210gsm', 'Non Branded', TRUE, 1)`,
       [seasonId],
     );
 
@@ -121,17 +119,17 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
          min_price_vnd, stock_status_summary, status, is_active,
          occasion_slugs, season_slugs, fit_stats_jsonb, created_at
        ) VALUES
-         ($1, $6, 'ao-so-mi-lua-to-tam-tam-xuan', 'Áo Sơ Mi Lụa Tơ Tằm Xuân', 'Lụa 22 momme', '100% Lụa Bảo Lộc',
+         ($1, $6, 'ao-so-mi-nam-oxford-kem-nga', 'Áo Sơ Mi Nam Oxford Kem Ngà', 'Lụa 22 momme', '100% Cotton Oxford Easy-Care',
           2200000, 'IN_STOCK', 'PUBLISHED', TRUE,
-          '["cong-so"]'::jsonb, '["xuan-tam-xuan"]'::jsonb,
+          '["cong-so"]'::jsonb, '["gu-don-gian"]'::jsonb,
           '{"averageRating":4.9,"totalReviews":42,"runsSmallPct":5,"trueToSizePct":90,"runsLargePct":5}'::jsonb,
           NOW() - INTERVAL '3 days'),
-         ($2, $7, 'chan-vay-xep-ly-midi-cap-cao', 'Chân Váy Xếp Ly Midi Kem Sữa', 'Váy xếp ly thanh lịch', '100% Tencel Lụa',
+         ($2, $7, 'quan-tay-nam-kem-sua', 'Quần Tây Nam Xếp Ly Kem Sữa', 'Quần tây xếp ly thanh lịch', '100% Tencel Lụa',
           1450000, 'IN_STOCK', 'PUBLISHED', TRUE,
-          '["cong-so"]'::jsonb, '["xuan-tam-xuan"]'::jsonb,
+          '["cong-so"]'::jsonb, '["gu-don-gian"]'::jsonb,
           '{"averageRating":4.6,"totalReviews":18,"runsSmallPct":10,"trueToSizePct":85,"runsLargePct":5}'::jsonb,
           NOW() - INTERVAL '1 day'),
-         ($3, $7, 'dam-du-tiec-den-huyen', 'Đầm Dự Tiệc Đen Huyền', 'Satin đen cao cấp', '100% Lụa Satin',
+         ($3, $7, 'ao-blazer-nam-den-huyen', 'Áo Blazer Nam Đen Huyền', 'Satin đen cao cấp', '100% Lụa Satin',
           3800000, 'OUT_OF_STOCK', 'PUBLISHED', TRUE,
           '["da-tiec"]'::jsonb, '["atelier-di-san"]'::jsonb,
           '{"averageRating":4.2,"totalReviews":8,"runsSmallPct":10,"trueToSizePct":80,"runsLargePct":10}'::jsonb,
@@ -227,12 +225,10 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
       searchProducts: searchProductsSpy,
     } as unknown as MeilisearchService;
 
-    hotspotsService = new LookbookHotspotsService(mockDbService);
     catalogService = new CatalogService(
       createCatalogTestConfig(),
       mockDbService,
       mockMeili,
-      hotspotsService,
     );
 
     await catalogService.ensureStage8CatalogBackfill();
@@ -254,8 +250,8 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     expect(kemResult.total).toBe(2);
     const kemSlugs = kemResult.items.map((p) => p.slug).sort();
     expect(kemSlugs).toEqual([
-      'ao-so-mi-lua-to-tam-tam-xuan',
-      'chan-vay-xep-ly-midi-cap-cao',
+      'ao-so-mi-nam-oxford-kem-nga',
+      'quan-tay-nam-kem-sua',
     ]);
     expect(kemResult.items.every((p) => p.variants[0]?.colorFamily === 'Kem')).toBe(true);
 
@@ -278,15 +274,15 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     expect(priceDesc.items.map((p) => p.minPriceVnd)).toEqual([3_800_000, 2_200_000, 1_450_000]);
 
     const byRating = await catalogService.listProducts({ sort: 'rating', pageSize: 10 });
-    expect(byRating.items[0]?.slug).toBe('ao-so-mi-lua-to-tam-tam-xuan');
+    expect(byRating.items[0]?.slug).toBe('ao-so-mi-nam-oxford-kem-nga');
 
     const byBestseller = await catalogService.listProducts({ sort: 'bestseller', pageSize: 10 });
-    expect(byBestseller.items[0]?.slug).toBe('ao-so-mi-lua-to-tam-tam-xuan');
+    expect(byBestseller.items[0]?.slug).toBe('ao-so-mi-nam-oxford-kem-nga');
 
     // 4. Verify inStock filter excludes OUT_OF_STOCK product
     const inStockOnly = await catalogService.listProducts({ inStock: true, pageSize: 10 });
     expect(inStockOnly.total).toBe(2);
-    expect(inStockOnly.items.some((p) => p.slug === 'dam-du-tiec-den-huyen')).toBe(false);
+    expect(inStockOnly.items.some((p) => p.slug === 'ao-blazer-nam-den-huyen')).toBe(false);
 
     // 5. Verify pagination metadata
     const page1 = await catalogService.listProducts({ page: 1, pageSize: 2, sort: 'price_asc' });
@@ -295,70 +291,24 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     expect(page1.totalPages).toBe(2);
     const page2 = await catalogService.listProducts({ page: 2, pageSize: 2, sort: 'price_asc' });
     expect(page2.items).toHaveLength(1);
-    expect(page2.items[0]?.slug).toBe('dam-du-tiec-den-huyen');
+    expect(page2.items[0]?.slug).toBe('ao-blazer-nam-den-huyen');
 
     // 6. Verify Similar Products returns active related items excluding self & DRAFT/ARCHIVED
-    const similar = await catalogService.getSimilarProducts('ao-so-mi-lua-to-tam-tam-xuan', 4);
+    const similar = await catalogService.getSimilarProducts('ao-so-mi-nam-oxford-kem-nga', 4);
     expect(similar.items.length).toBe(2);
-    expect(similar.items[0]?.slug).toBe('chan-vay-xep-ly-midi-cap-cao'); // shares occasion & season
+    expect(similar.items[0]?.slug).toBe('quan-tay-nam-kem-sua'); // shares occasion & season
     expect(similar.items.some((p) => p.status !== ProductStatus.PUBLISHED)).toBe(false);
-  });
-
-  it('seeds default lookbook hotspots, supports GET/PUT hotspots CRUD, and enforces 0..100 pin bounds', async () => {
-    // Default hotspots seeded by ensureStage8CatalogBackfill
-    const seededSeason = await hotspotsService.getHotspotsByIdOrSlug('xuan-tam-xuan');
-    expect(seededSeason.collectionType).toBe('SEASONAL');
-    expect(seededSeason.hotspots.length).toBeGreaterThanOrEqual(2);
-
-    const seededOccasion = await hotspotsService.getHotspotsByTypeAndId('OCCASION', 'cong-so');
-    expect(seededOccasion.hotspots.length).toBeGreaterThanOrEqual(2);
-
-    // PUT replaces hotspots cleanly and hydrates product metadata
-    const updated = await hotspotsService.upsertHotspotsByTypeAndId('SEASONAL', 'xuan-tam-xuan', [
-      {
-        productId: prodKemNgaId,
-        pinXPct: 51.5,
-        pinYPct: 33.25,
-        label: 'Áo Sơ Mi Lụa 22 Momme',
-        slotLabel: 'TOP',
-        sortOrder: 0,
-      },
-      {
-        productId: prodKemSuaId,
-        pinXPct: 55.0,
-        pinYPct: 70.5,
-        label: 'Chân Váy Xếp Ly Kem Sữa',
-        slotLabel: 'BOTTOM',
-        sortOrder: 1,
-      },
-    ]);
-    expect(updated.hotspots).toHaveLength(2);
-    expect(updated.hotspots[0]?.pinXPct).toBe(51.5);
-    expect(updated.hotspots[0]?.productSlug).toBe('ao-so-mi-lua-to-tam-tam-xuan');
-    expect(updated.hotspots[1]?.pinYPct).toBe(70.5);
-
-    // Out-of-bounds pin coordinate MUST throw 400 BadRequestException
-    await expect(
-      hotspotsService.upsertHotspotsByTypeAndId('SEASONAL', 'xuan-tam-xuan', [
-        { productId: prodKemNgaId, pinXPct: 105, pinYPct: 50, sortOrder: 0 },
-      ]),
-    ).rejects.toThrow();
-    await expect(
-      hotspotsService.upsertHotspotsByTypeAndId('SEASONAL', 'xuan-tam-xuan', [
-        { productId: prodKemNgaId, pinXPct: 50, pinYPct: -1, sortOrder: 0 },
-      ]),
-    ).rejects.toThrow();
   });
 
   it('persists SEO 2.0 metadata and emits catalog.price.dropped into outbox_events when SKU sale price drops', async () => {
     const updatedProd = await catalogService.updateAdminProduct(prodKemNgaId, {
-      seoTitle: 'Áo Sơ Mi Lụa Bảo Lộc Cao Cấp | TryVibe Atelier',
-      seoDescription: 'Thiết kế lụa tơ tằm 22 momme thủ công từ Bảo Lộc.',
-      ogImageUrl: '/images/og/ao-so-mi-lua.webp',
+      seoTitle: 'Áo Sơ Mi Nam Oxford Cao Cấp | TryVibe Fashion Store',
+      seoDescription: 'Thiết kế sơ mi Oxford chống nhăn chuẩn phom nam Việt.',
+      ogImageUrl: '/images/og/ao-so-mi-oxford.webp',
     });
-    expect(updatedProd.seoTitle).toBe('Áo Sơ Mi Lụa Bảo Lộc Cao Cấp | TryVibe Atelier');
-    expect(updatedProd.seoDescription).toBe('Thiết kế lụa tơ tằm 22 momme thủ công từ Bảo Lộc.');
-    expect(updatedProd.ogImageUrl).toBe('/images/og/ao-so-mi-lua.webp');
+    expect(updatedProd.seoTitle).toBe('Áo Sơ Mi Nam Oxford Cao Cấp | TryVibe Fashion Store');
+    expect(updatedProd.seoDescription).toBe('Thiết kế sơ mi Oxford chống nhăn chuẩn phom nam Việt.');
+    expect(updatedProd.ogImageUrl).toBe('/images/og/ao-so-mi-oxford.webp');
 
     const updatedCat = await catalogService.updateCategory(catTopId, {
       seoTitle: 'Áo Sơ Mi Lụa Thủ Công | TryVibe',
@@ -395,9 +345,9 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     // Also create a new product via createAdminProduct to verify color_family auto-populated on create
     const created = await catalogService.createAdminProduct({
       categoryId: catDressId,
-      name: 'Đầm Lụa Hồng Phấn',
-      description: 'Đầm lụa hồng pastel nhẹ nhàng',
-      fabricComposition: '100% Lụa tơ tằm',
+      name: 'Áo Sơ Mi Nam Hồng Phấn',
+      description: 'Áo sơ mi nam hồng pastel nhẹ nhàng',
+      fabricComposition: '100% Cotton Poplin',
       status: ProductStatus.PUBLISHED,
       variants: [
         {
@@ -433,7 +383,7 @@ describe('Stage 8 Catalog-Lookbook — B12 Color Family/Facets/Sort/Pagination, 
     // Verify clean social feed fields & zero Layer-5 cost/supplier leakage
     const kemNgaFeedItem = feed.items.find((i) => i.sku === 'AT-KEM-NGA-M');
     expect(kemNgaFeedItem).toBeDefined();
-    expect(kemNgaFeedItem?.canonicalPath).toBe('/san-pham/ao-so-mi-lua-to-tam-tam-xuan');
+    expect(kemNgaFeedItem?.canonicalPath).toBe('/san-pham/ao-so-mi-nam-oxford-kem-nga');
     expect(kemNgaFeedItem?.priceVnd).toBe(2_200_000);
     expect(kemNgaFeedItem?.salePriceVnd).toBe(1_760_000);
     expect(kemNgaFeedItem?.effectivePriceVnd).toBe(1_760_000);

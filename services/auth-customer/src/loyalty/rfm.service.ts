@@ -1,14 +1,23 @@
 import {
   Inject,
   Injectable,
+  Optional,
   type OnApplicationShutdown,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import { RfmSegment, Role, type RfmSegment as RfmSegmentValue } from '@atelier/contracts';
+import {
+  computeYaMeVipDiscountPct,
+  normalizeLoyaltyTier,
+  resolveYaMeRolling12mTier,
+  RfmSegment,
+  Role,
+  type RfmSegment as RfmSegmentValue,
+} from '@atelier/contracts';
 import { createLogger } from '@atelier/observability';
 import { AUTH_CONFIG_TOKEN, SERVICE_NAME, type AuthCustomerConfig } from '../config/env';
 import { DatabaseService } from '../infra/database.service';
+import { AuthRedisService } from '../infra/redis.service';
 
 export type { RfmSegmentValue };
 
@@ -25,6 +34,7 @@ export interface RfmOrderMetricInput {
   userId: string;
   orderCount: number;
   totalSpendVnd: number;
+  rolling12mSpendVnd?: number;
   lastOrderAt?: string | Date | null;
   recencyDays?: number;
 }
@@ -137,6 +147,7 @@ export class RfmSegmentationService
   constructor(
     @Inject(AUTH_CONFIG_TOKEN) private readonly config: AuthCustomerConfig,
     private readonly db: DatabaseService,
+    @Optional() private readonly redis?: AuthRedisService,
   ) {}
 
   onModuleInit(): void {
@@ -294,6 +305,7 @@ export class RfmSegmentationService
       );
 
       const results: CustomerRfmSnapshotView[] = [];
+      const tierChangedUserIds: string[] = [];
 
       await this.db.transaction(async (tx) => {
         for (const u of existingUsersRes.rows) {
@@ -312,6 +324,43 @@ export class RfmSegmentationService
               0,
               Math.floor((now.getTime() - validLastOrder.getTime()) / (24 * 60 * 60 * 1000)),
             );
+          }
+
+          const rolling12mSpendVnd =
+            metric?.rolling12mSpendVnd !== undefined && Number.isFinite(metric.rolling12mSpendVnd)
+              ? Math.max(0, Math.round(metric.rolling12mSpendVnd))
+              : recencyDays <= 365
+                ? monetaryVnd
+                : 0;
+          const resolvedRollingTier =
+            frequencyCount === 0 && monetaryVnd === 0
+              ? normalizeLoyaltyTier(u.loyalty_tier)
+              : resolveYaMeRolling12mTier(rolling12mSpendVnd);
+          const resolvedVipPct = computeYaMeVipDiscountPct(monetaryVnd);
+
+          if (metric !== undefined) {
+            await tx.query(
+              `INSERT INTO loyalty_wallets (
+                 user_id, available_points, pending_points, lifetime_earned_points,
+                 lifetime_spent_points, lifetime_spend_vnd, rolling_12m_spend_vnd,
+                 vip_discount_pct, current_tier, tier_updated_at
+               ) VALUES ($1, 0, 0, 0, 0, $2, $3, $4, $5, NOW())
+               ON CONFLICT (user_id) DO UPDATE
+               SET lifetime_spend_vnd = GREATEST(loyalty_wallets.lifetime_spend_vnd, EXCLUDED.lifetime_spend_vnd),
+                   rolling_12m_spend_vnd = EXCLUDED.rolling_12m_spend_vnd,
+                   vip_discount_pct = GREATEST(loyalty_wallets.vip_discount_pct, EXCLUDED.vip_discount_pct),
+                   current_tier = CASE WHEN loyalty_wallets.current_tier = 'DIAMOND' AND $6 = 0 THEN loyalty_wallets.current_tier ELSE EXCLUDED.current_tier END,
+                   updated_at = NOW()`,
+              [u.id, monetaryVnd, rolling12mSpendVnd, resolvedVipPct, resolvedRollingTier, frequencyCount],
+            );
+            if (frequencyCount > 0 && resolvedRollingTier !== normalizeLoyaltyTier(u.loyalty_tier)) {
+              await tx.query(`UPDATE users SET loyalty_tier = $2, updated_at = NOW() WHERE id = $1`, [
+                u.id,
+                resolvedRollingTier,
+              ]);
+              u.loyalty_tier = resolvedRollingTier;
+              tierChangedUserIds.push(u.id);
+            }
           }
 
           const scores = computeRfmScores({ recencyDays, frequencyCount, monetaryVnd });
@@ -370,6 +419,10 @@ export class RfmSegmentationService
           });
         }
       });
+
+      if (tierChangedUserIds.length > 0 && this.redis) {
+        await Promise.all(tierChangedUserIds.map((id) => this.redis!.flushUserProfileCache(id)));
+      }
 
       return {
         processedCount: results.length,

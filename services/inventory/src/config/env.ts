@@ -1,4 +1,12 @@
-import { findRepoRoot, loadRootEnv as loadWorkspaceRootEnv } from '@atelier/db-client';
+import {
+  DEFAULT_LOCAL_CORS_ORIGINS,
+  findRepoRoot,
+  loadRootEnv as loadWorkspaceRootEnv,
+  parseCorsOrigins,
+  parseIsolatedDatabaseTarget,
+  parsePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
 
 export const SERVICE_NAME = '@atelier/inventory';
 export const BOUNDED_CONTEXT = 'inventory';
@@ -9,16 +17,7 @@ export const EXPECTED_DATABASE_NAME = 'inventory_db';
 export const DEFAULT_INVENTORY_DATABASE_URL =
   'postgresql://svc_inventory:Atelier_Inv2026!@127.0.0.1:5432/inventory_db?schema=public';
 
-export const DEFAULT_ALLOWED_ORIGINS = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:4000',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'http://127.0.0.1:4000',
-  'https://localhost',
-  'https://admin.localhost',
-] as const;
+export const DEFAULT_ALLOWED_ORIGINS = DEFAULT_LOCAL_CORS_ORIGINS;
 
 export interface InventoryConfig {
   serviceName: string;
@@ -66,61 +65,15 @@ export function loadRootEnv(): void {
   loadWorkspaceRootEnv(__dirname);
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
-}
-
-function parseIsolatedDatabaseTarget(rawUrl: string | undefined): InventoryConfig['database'] {
-  const effectiveUrl = rawUrl?.trim() || DEFAULT_INVENTORY_DATABASE_URL;
-  const configured = Boolean(rawUrl?.trim());
-  try {
-    const parsed = new URL(effectiveUrl);
-    const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: effectiveUrl,
-      configured,
-      targetDatabase: dbName,
-      host: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-    };
-  } catch {
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: DEFAULT_INVENTORY_DATABASE_URL,
-      configured: false,
-      targetDatabase: EXPECTED_DATABASE_NAME,
-      host: '127.0.0.1',
-      port: 5432,
-    };
-  }
-}
-
-function parseAllowedOrigins(raw: string | undefined): string[] {
-  const merged = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
-  if (raw) {
-    for (const part of raw.split(',')) {
-      const normalized = part.trim().replace(/\/+$/, '');
-      if (normalized) {
-        merged.add(normalized);
-      }
-    }
-  }
-  return [...merged];
-}
-
 export function loadInventoryConfig(): InventoryConfig {
   loadRootEnv();
   const repoRoot = findRepoRoot(__dirname);
   const nodeEnv = process.env.NODE_ENV ?? 'development';
-  const database = parseIsolatedDatabaseTarget(process.env.INVENTORY_DATABASE_URL);
+  const database = parseIsolatedDatabaseTarget(
+    process.env.INVENTORY_DATABASE_URL,
+    DEFAULT_INVENTORY_DATABASE_URL,
+    { envVar: DATABASE_ENV_VAR, expectedDbName: EXPECTED_DATABASE_NAME },
+  );
   const redisUrl = process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
   const redisPassword = process.env.REDIS_PASSWORD?.trim() || undefined;
   const rabbitmqUrl =
@@ -128,7 +81,7 @@ export function loadInventoryConfig(): InventoryConfig {
   const internalServiceSecret =
     process.env.INTERNAL_SERVICE_SECRET?.trim() || 'Atelier_Internal_Svc_2026!';
 
-  if (nodeEnv.trim().toLowerCase() === 'production') {
+  if (isProductionRuntime(nodeEnv)) {
     const violations: string[] = [];
     if (
       !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
@@ -156,7 +109,7 @@ export function loadInventoryConfig(): InventoryConfig {
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(process.env.INVENTORY_PORT ?? process.env.PORT, DEFAULT_PORT),
+    port: parsePort(process.env.INVENTORY_PORT ?? process.env.PORT, DEFAULT_PORT, SERVICE_NAME),
     nodeEnv,
     repoRoot,
     database,
@@ -182,7 +135,7 @@ export function loadInventoryConfig(): InventoryConfig {
       'http://127.0.0.1:4002',
     orderRmaServiceUrl:
       process.env.ORDER_RMA_SERVICE_URL?.trim() || 'http://127.0.0.1:4006',
-    allowedOrigins: parseAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS),
+    allowedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS),
     expireSweepIntervalMs: 15_000,
     infra: {
       redisConfigured: Boolean(process.env.REDIS_URL?.trim()),

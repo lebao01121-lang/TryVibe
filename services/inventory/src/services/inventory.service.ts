@@ -1,18 +1,28 @@
 import * as crypto from 'node:crypto';
-import { HttpStatus, Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  OnApplicationShutdown,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import {
   createEventEnvelope,
   ErrorCode,
   EVENT_NAMES,
   InventoryLedgerReason,
+  isValidUuid,
   ReservationStatus,
+  toIso,
   WarehouseType,
   type BatchAvailabilityRequest,
   type BatchAvailabilityResponse,
+  type BatchCycleCountRequestDto,
+  type BatchCycleCountResponseDto,
+  type BatchCycleCountResultItemDto,
   type CommitReservationRequest,
   type InsufficientStockDetail,
-  type InventoryCostLotDto,
-  type InventoryLedgerEntryDto,
   type InventoryLedgerReason as InventoryLedgerReasonValue,
   type InventoryValuationsQuery,
   type InventoryValuationsResponseDto,
@@ -20,23 +30,15 @@ import {
   type OutboundShipItemResult,
   type OutboundShipRequest,
   type OutboundShipResponse,
-  type PagePagination,
   type ReleaseReservationRequest,
   type ReservationStatus as ReservationStatusValue,
-  type ReservationType as ReservationTypeValue,
   type ReservedStockLine,
   type ReserveStockRequest,
   type ReserveStockResponse,
-  type RmaRestockRequest,
-  type RmaRestockResponse,
   type SkuAvailabilityDto,
-  type SkuValuationDto,
-  type StockCardMovementDto,
   type StockCardQuery,
   type StockCardResponseDto,
-  type StockLevelAdminDto,
   type StockReservationAdminDto,
-  type WarehouseDto,
   type WarehouseStockBreakdown,
   type WarehouseType as WarehouseTypeValue,
 } from '@atelier/contracts';
@@ -45,324 +47,90 @@ import {
   tryClaimProcessedEvent,
   type AtelierDbExecutor,
 } from '@atelier/db-client';
-import { createChildTraceparent, createLogger } from '@atelier/observability';
+import { createLogger } from '@atelier/observability';
 import { ApiDomainException } from '../common/api-exception';
 import { INVENTORY_CONFIG_TOKEN, SERVICE_NAME, type InventoryConfig } from '../config/env';
 import { InventoryDatabaseService } from '../infra/database.service';
 import { InventoryRabbitMqService } from '../infra/rabbitmq.service';
 import { InventoryRedisService } from '../infra/redis.service';
 import {
-  buildAgingBucketSummaries,
-  classifyAgingBucket,
-  computeAgeDays,
+  compareUuidAsc,
   computeMovingWacInbound,
+  consumeFifoCostLotsTx,
+  extractSizeCodeFromSku,
+  insertCostLotTx,
+  insertInventoryLedgerRowTx,
+  normalizeWarehouseCode,
+  postInternalJsonNonFatal,
+  upsertSkuValuationTx,
 } from './inventory-accounting.util';
+import {
+  buildStockLevelExtendedDto,
+  loadReservationItemsFromDb,
+  mapJoinedStockRow,
+  mapWarehouseRow,
+  queryAdminLedger,
+  queryAdminReservations,
+  queryAdminStockLevels,
+  queryAdminWarehouses,
+  queryInventoryOpsSummary,
+  queryInventoryValuations,
+  queryLowStockSkus,
+  queryStockCard,
+  type CreateWarehouseInput,
+  type ExpireSweepResult,
+  type InventoryAdjustmentInput,
+  type InventoryAdjustmentResult,
+  type InventoryCostLotRow,
+  type InventoryOpsSummaryDto,
+  type LedgerAdminViewDto,
+  type LowStockSkusResponseDto,
+  type PaginatedLedgerResult,
+  type ReservationRow,
+  type RmaRestockInput,
+  type RmaRestockResult,
+  type SkuValuationRow,
+  type StockLevelAdminExtendedDto,
+  type StockLevelJoinedRow,
+  type StockLevelRow,
+  type SyncCatalogSkuItem,
+  type SyncCatalogSkusResult,
+  type TestSetStockInput,
+  type UpdateSafetyThresholdInput,
+  type UpdateSafetyThresholdResult,
+  type UpdateWarehouseInput,
+  type WarehouseAdminViewDto,
+  type WarehouseRow,
+} from './inventory-admin-queries.helper';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function extractSizeCodeFromSku(skuCode: string): string {
-  const match = skuCode.trim().match(/(?:^|[-_])(XS|S|M|L|XL|XXL|FREESIZE)$/i);
-  return match ? match[1].toUpperCase() : 'M';
-}
-
-interface WarehouseRow {
-  id: string;
-  code: string;
-  name: string;
-  type: WarehouseTypeValue;
-  province_code: string;
-  city: string;
-  address: string | null;
-  supports_2h_delivery: boolean;
-  priority: number;
-  is_active: boolean;
-  created_at: Date | string;
-}
-
-interface StockLevelRow {
-  sku_id: string;
-  warehouse_id: string;
-  product_id: string;
-  sku_code: string | null;
-  available_qty: number;
-  reserved_qty: number;
-  committed_qty: number;
-  in_transit_qty?: number;
-  damaged_qty: number;
-  safety_threshold: number;
-  version: number;
-  updated_at: Date | string;
-}
-
-interface StockLevelJoinedRow extends StockLevelRow {
-  warehouse_code: string;
-  warehouse_name: string;
-  warehouse_type: WarehouseTypeValue;
-  warehouse_priority: number;
-}
-
-interface SkuValuationRow {
-  sku_id: string;
-  warehouse_id: string;
-  on_hand_qty: number | string;
-  weighted_avg_cost_vnd: number | string;
-  total_inventory_value_vnd: number | string;
-  last_grn_unit_cost_vnd: number | string | null;
-  first_inbound_at: Date | string | null;
-  last_inbound_at: Date | string | null;
-  updated_at: Date | string;
-}
-
-interface InventoryCostLotRow {
-  lot_id: string;
-  sku_id: string;
-  warehouse_id: string;
-  grn_item_id: string | null;
-  supplier_id: string | null;
-  batch_code: string;
-  received_at: Date | string;
-  initial_qty: number | string;
-  remaining_qty: number | string;
-  landed_unit_cost_vnd: number | string;
-  created_at: Date | string;
-  warehouse_code?: string | null;
-  sku_code?: string | null;
-}
-
-interface ReservationRow {
-  id: string;
-  idempotency_key: string;
-  reservation_type: ReservationTypeValue;
-  reference_id: string;
-  status: ReservationStatusValue;
-  expires_at: Date | string;
-  committed_at: Date | string | null;
-  shipped_at?: Date | string | null;
-  released_at: Date | string | null;
-  created_at: Date | string;
-}
-
-interface ReservationItemJoinedRow {
-  id: string;
-  reservation_id: string;
-  sku_id: string;
-  warehouse_id: string;
-  warehouse_code: string;
-  qty: number;
-}
-
-interface LedgerJoinedRow {
-  id: string;
-  sku_id: string;
-  sku_code: string | null;
-  warehouse_id: string;
-  warehouse_code: string | null;
-  delta_available: number;
-  delta_reserved: number;
-  delta_committed: number;
-  delta_damaged: number;
-  delta_in_transit?: number;
-  balance_available_after: number;
-  before_qty: number | null;
-  after_qty: number | null;
-  unit_cost_vnd?: number | string | null;
-  total_value_vnd?: number | string | null;
-  wac_after_vnd?: number | string | null;
-  batch_code?: string | null;
-  reason: InventoryLedgerReasonValue;
-  reason_code: string | null;
-  reference_type?: string | null;
-  reference_id: string | null;
-  transfer_ref: string | null;
-  actor_id: string | null;
-  actor_email: string | null;
-  note: string | null;
-  created_at: Date | string;
-}
-
-export interface WarehouseAdminViewDto extends WarehouseDto {
-  provinceCode: string;
-  supports2hDelivery: boolean;
-  totalAvailableQty: number;
-  totalReservedQty: number;
-  totalCommittedQty: number;
-}
-
-export interface LedgerAdminViewDto extends InventoryLedgerEntryDto {
-  skuCode?: string;
-  movementType: InventoryLedgerReasonValue;
-  deltaQty: number;
-  deltaDamaged: number;
-  balanceAvailableAfter: number;
-  beforeQty: number | null;
-  afterQty: number | null;
-  reasonCode: string | null;
-  transferRef: string | null;
-  actorEmail: string | null;
-}
-
-export interface PaginatedLedgerResult {
-  items: LedgerAdminViewDto[];
-  pagination: PagePagination;
-}
-
-export interface InventoryAdjustmentInput {
-  sku: string;
-  warehouseCode: string;
-  deltaAvailable?: number;
-  deltaDamaged?: number;
-  reasonCode: string;
-  note?: string;
-  actorId?: string | null;
-  actorEmail?: string | null;
-}
-
-export interface InventoryAdjustmentResult {
-  before: StockLevelAdminExtendedDto;
-  after: StockLevelAdminExtendedDto;
-  ledgerEntry: LedgerAdminViewDto;
-}
-
-export interface InventoryTransferInput {
-  sku: string;
-  fromWarehouseCode: string;
-  toWarehouseCode: string;
-  quantity: number;
-  note?: string;
-  actorId?: string | null;
-  actorEmail?: string | null;
-}
-
-export interface InventoryTransferResult {
-  transferRef: string;
-  referenceCode: string;
-  fromBefore: StockLevelAdminExtendedDto;
-  fromAfter: StockLevelAdminExtendedDto;
-  toBefore: StockLevelAdminExtendedDto;
-  toAfter: StockLevelAdminExtendedDto;
-  ledgerEntries: [LedgerAdminViewDto, LedgerAdminViewDto];
-}
-
-export interface CreateWarehouseInput {
-  code: string;
-  name: string;
-  city: string;
-  address?: string | null;
-  isActive?: boolean;
-  warehouseType?: WarehouseTypeValue;
-  provinceCode?: string;
-  supports2hDelivery?: boolean;
-  priority?: number;
-}
-
-export interface UpdateWarehouseInput {
-  name?: string;
-  city?: string;
-  address?: string | null;
-  isActive?: boolean;
-  warehouseType?: WarehouseTypeValue;
-  provinceCode?: string;
-  supports2hDelivery?: boolean;
-  priority?: number;
-}
-
-export interface UpdateSafetyThresholdInput {
-  sku: string;
-  safetyThreshold: number;
-  warehouseCode?: string;
-}
-
-export interface UpdateSafetyThresholdResult {
-  before: StockLevelAdminExtendedDto | { skuId: string; skuCode?: string; safetyThreshold: number; warehouses: StockLevelAdminExtendedDto[] };
-  after: StockLevelAdminExtendedDto | { skuId: string; skuCode?: string; safetyThreshold: number; warehouses: StockLevelAdminExtendedDto[] };
-  updatedRows: StockLevelAdminExtendedDto[];
-}
-
-export interface ExpireSweepResult {
-  expiredCount: number;
-  expiredReservationIds: string[];
-  expiredReferenceIds: string[];
-  restoredSkus: Array<{ skuId: string; restoredQty: number; newAvailableQty: number }>;
-}
-
-export interface TestSetStockInput {
-  skuId: string;
-  availableQty: number;
-  reservedQty?: number;
-  committedQty?: number;
-  damagedQty?: number;
-  warehouseCode?: string;
-  productId?: string;
-}
-
-export type RmaRestockInput = RmaRestockRequest & {
-  orderItemId?: string | null;
-  lineIndex?: number | null;
-};
-
-export type RmaRestockResult = RmaRestockResponse;
-
-export interface StockLevelAdminExtendedDto extends StockLevelAdminDto {
-  damagedQty: number;
-}
-
-export interface SyncCatalogSkuItem {
-  skuId: string;
-  skuCode?: string;
-  productId: string;
-  sizeCode?: string;
-  defaultQty?: number;
-}
-
-export interface SyncCatalogSkusResult {
-  receivedCount: number;
-  insertedSkuCount: number;
-  skippedExistingCount: number;
-  totalDistinctSkus: number;
-}
-
-export interface InventoryOpsSummaryDto {
-  totalSkus: number;
-  lowStockCount: number;
-  outOfStockCount: number;
-  activeReservationsCount: number;
-  totalAvailableQty: number;
-  totalReservedQty: number;
-  totalCommittedQty: number;
-  totalDamagedQty: number;
-  pendingAiDraftPosCount: number;
-}
+export type {
+  CreateWarehouseInput,
+  ExpireSweepResult,
+  InventoryAdjustmentInput,
+  InventoryAdjustmentResult,
+  InventoryOpsSummaryDto,
+  LedgerAdminViewDto,
+  LowStockSkuItemDto,
+  LowStockSkusResponseDto,
+  PaginatedLedgerResult,
+  RmaRestockInput,
+  RmaRestockResult,
+  StockLevelAdminExtendedDto,
+  SyncCatalogSkuItem,
+  SyncCatalogSkusResult,
+  TestSetStockInput,
+  UpdateSafetyThresholdInput,
+  UpdateSafetyThresholdResult,
+  UpdateWarehouseInput,
+  WarehouseAdminViewDto,
+} from './inventory-admin-queries.helper';
 
 const FLAGSHIP_LOW_STOCK_M_CODES = new Set<string>(['AT-AOBLLI-C1-M', 'AT-AOPODE-C1-M']);
-
-function compareUuidAsc(a: string, b: string): number {
-  const al = a.toLowerCase();
-  const bl = b.toLowerCase();
-  return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
-}
 
 class InsufficientStockAbortError extends Error {
   constructor(readonly insufficientSkus: InsufficientStockDetail[]) {
     super('Insufficient stock during atomic reservation');
   }
-}
-
-const WAREHOUSE_CODE_ALIASES: Record<string, string> = {
-  WH_HN_CENTRAL: 'CENTRAL_WH',
-  HN_CENTRAL: 'CENTRAL_WH',
-  CENTRAL: 'CENTRAL_WH',
-  CENTRAL_WH: 'CENTRAL_WH',
-  WH_HN: 'HN_ATELIER',
-  HN: 'HN_ATELIER',
-  HN_ATELIER: 'HN_ATELIER',
-  WH_HCM: 'HCM_SHOWROOM',
-  HCM: 'HCM_SHOWROOM',
-  HCM_SHOWROOM: 'HCM_SHOWROOM',
-};
-
-function normalizeWarehouseCode(raw: string): string {
-  const upper = raw.trim().toUpperCase();
-  return WAREHOUSE_CODE_ALIASES[upper] ?? upper;
 }
 
 function inferProvinceCode(city: string, code: string): string {
@@ -374,18 +142,14 @@ function inferProvinceCode(city: string, code: string): string {
   return cleaned || 'VN';
 }
 
-function generateInventoryRef(prefix: 'ADJ' | 'TRF'): string {
+function generateInventoryRef(prefix: 'ADJ' | 'CC'): string {
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `${prefix}-${ymd}-${suffix}`;
 }
 
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
 @Injectable()
-export class InventoryService implements OnModuleInit, OnModuleDestroy {
+export class InventoryService implements OnModuleInit, OnModuleDestroy, OnApplicationShutdown {
   private readonly logger = createLogger('@atelier/inventory:service');
   private expireTimer: ReturnType<typeof setInterval> | null = null;
   private expireSweepInFlight = false;
@@ -403,12 +167,18 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn({ err: error }, 'Background reservation expire sweep failed');
       });
     }, this.config.expireSweepIntervalMs);
-    if (typeof this.expireTimer.unref === 'function') {
-      this.expireTimer.unref();
-    }
+    this.expireTimer.unref?.();
+  }
+
+  onApplicationShutdown(): void {
+    this.stopExpireTimer();
   }
 
   onModuleDestroy(): void {
+    this.stopExpireTimer();
+  }
+
+  private stopExpireTimer(): void {
     if (this.expireTimer) {
       clearInterval(this.expireTimer);
       this.expireTimer = null;
@@ -417,7 +187,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
 
   async getBatchAvailability(input: BatchAvailabilityRequest): Promise<BatchAvailabilityResponse> {
     const requestedUnique = [...new Set(input.skuIds.map((id) => id.trim()).filter(Boolean))];
-    const validUuids = requestedUnique.filter((id) => UUID_REGEX.test(id));
+    const validUuids = requestedUnique.filter((id) => isValidUuid(id));
 
     const rowsBySku = new Map<string, StockLevelJoinedRow[]>();
     if (validUuids.length > 0) {
@@ -526,7 +296,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     const mergedMap = new Map<string, number>();
     for (const line of input.items) {
       const skuId = line.skuId.trim();
-      if (!UUID_REGEX.test(skuId)) {
+      if (!isValidUuid(skuId)) {
         throw new ApiDomainException(
           HttpStatus.CONFLICT,
           ErrorCode.INSUFFICIENT_STOCK,
@@ -600,16 +370,35 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         }> = [];
         const shortages: InsufficientStockDetail[] = [];
 
-        for (const item of sortedItems) {
-          const lockedRowsRes = await tx.query<StockLevelRow>(
-            `SELECT * FROM stock_levels
-             WHERE sku_id = $1
-             ORDER BY warehouse_id ASC
-             FOR UPDATE`,
-            [item.skuId],
-          );
+        // Lock all requested SKUs in one deterministic sorted query (sku_id ASC, warehouse_id ASC)
+        const requestedSkuIds = Array.from(new Set(sortedItems.map((i) => i.skuId)));
+        const lockedAllRes =
+          requestedSkuIds.length > 0
+            ? await tx.query<StockLevelRow>(
+                `SELECT * FROM stock_levels
+                 WHERE sku_id = ANY($1::uuid[])
+                 ORDER BY sku_id ASC, warehouse_id ASC
+                 FOR UPDATE`,
+                [requestedSkuIds],
+              )
+            : { rows: [] as StockLevelRow[] };
+        const lockedBySku = new Map<string, StockLevelRow[]>();
+        for (const row of lockedAllRes.rows) {
+          const list = lockedBySku.get(row.sku_id) ?? [];
+          list.push(row);
+          lockedBySku.set(row.sku_id, list);
+        }
 
-          const activeCandidates = lockedRowsRes.rows
+        const plannedSteps: Array<{
+          skuId: string;
+          warehouseId: string;
+          warehouseCode: string;
+          takeQty: number;
+        }> = [];
+        const skuTotalsAfter = new Map<string, { remaining: number; safetyThreshold: number }>();
+
+        for (const item of sortedItems) {
+          const activeCandidates = (lockedBySku.get(item.skuId) ?? [])
             .filter((row) => warehouseById.has(row.warehouse_id))
             .map((row) => ({
               row,
@@ -646,10 +435,9 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           const singleFit = activeCandidates.find(
             (entry) => Number(entry.row.available_qty) >= item.qty,
           );
-          const plan: Array<{ warehouseId: string; warehouseCode: string; takeQty: number }> = [];
-
           if (singleFit) {
-            plan.push({
+            plannedSteps.push({
+              skuId: item.skuId,
               warehouseId: singleFit.warehouse.id,
               warehouseCode: singleFit.warehouse.code,
               takeQty: item.qty,
@@ -660,7 +448,8 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
               const avail = Number(entry.row.available_qty);
               if (avail <= 0 || remaining <= 0) continue;
               const takeQty = Math.min(avail, remaining);
-              plan.push({
+              plannedSteps.push({
+                skuId: item.skuId,
                 warehouseId: entry.warehouse.id,
                 warehouseCode: entry.warehouse.code,
                 takeQty,
@@ -669,61 +458,93 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
             }
           }
 
-          let remainingTotalAfter = totalAvail;
-          const safetyThreshold = Number(activeCandidates[0]?.row.safety_threshold ?? 3);
-
-          for (const step of plan) {
-            const updated = await tx.query<{
-              available_qty: number;
-              reserved_qty: number;
-              version: number;
-            }>(
-              `UPDATE stock_levels
-               SET available_qty = available_qty - $1,
-                   reserved_qty = reserved_qty + $1,
-                   version = version + 1,
-                   updated_at = NOW()
-               WHERE sku_id = $2
-                 AND warehouse_id = $3
-                 AND available_qty >= $1
-               RETURNING available_qty, reserved_qty, version`,
-              [step.takeQty, item.skuId, step.warehouseId],
-            );
-
-            if (updated.rows.length === 0) {
-              shortages.push({
-                skuId: item.skuId,
-                requestedQty: item.qty,
-                availableQty: Math.max(0, totalAvail),
-              });
-              break;
-            }
-
-            const newAvail = Number(updated.rows[0].available_qty);
-            const newResv = Number(updated.rows[0].reserved_qty);
-            remainingTotalAfter -= step.takeQty;
-
-            allocatedLines.push({
-              skuId: item.skuId,
-              qty: step.takeQty,
-              warehouseId: step.warehouseId,
-              warehouseCode: step.warehouseCode,
-              newAvailable: newAvail,
-              newReserved: newResv,
-            });
-          }
-
-          if (remainingTotalAfter <= safetyThreshold) {
-            availabilityAlerts.push({
-              skuId: item.skuId,
-              totalAvailable: Math.max(0, remainingTotalAfter),
-              safetyThreshold,
-            });
-          }
+          skuTotalsAfter.set(item.skuId, {
+            remaining: Math.max(0, totalAvail - item.qty),
+            safetyThreshold: Number(activeCandidates[0]?.row.safety_threshold ?? 3),
+          });
         }
 
         if (shortages.length > 0) {
           throw new InsufficientStockAbortError(shortages);
+        }
+
+        // Batch-deduct available_qty -> reserved_qty across all planned (skuId, warehouseId) rows
+        const aggSteps = new Map<
+          string,
+          { skuId: string; warehouseId: string; warehouseCode: string; takeQty: number }
+        >();
+        for (const step of plannedSteps) {
+          const key = `${step.skuId}:${step.warehouseId}`;
+          const prev = aggSteps.get(key);
+          if (prev) prev.takeQty += step.takeQty;
+          else aggSteps.set(key, { ...step });
+        }
+        const uniqueSteps = Array.from(aggSteps.values()).sort(
+          (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
+        );
+
+        if (uniqueSteps.length > 0) {
+          const updated = await tx.query<{
+            sku_id: string;
+            warehouse_id: string;
+            available_qty: number;
+            reserved_qty: number;
+          }>(
+            `UPDATE stock_levels sl
+             SET available_qty = sl.available_qty - u.qty,
+                 reserved_qty = sl.reserved_qty + u.qty,
+                 version = sl.version + 1,
+                 updated_at = NOW()
+             FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+             WHERE sl.sku_id = u.sku_id
+               AND sl.warehouse_id = u.warehouse_id
+               AND sl.available_qty >= u.qty
+             RETURNING sl.sku_id, sl.warehouse_id, sl.available_qty, sl.reserved_qty`,
+            [
+              uniqueSteps.map((s) => s.skuId),
+              uniqueSteps.map((s) => s.warehouseId),
+              uniqueSteps.map((s) => s.takeQty),
+            ],
+          );
+
+          const updatedMap = new Map(
+            updated.rows.map((r) => [`${r.sku_id}:${r.warehouse_id}`, r]),
+          );
+          if (updated.rows.length !== uniqueSteps.length) {
+            const failedShortages: InsufficientStockDetail[] = [];
+            for (const step of uniqueSteps) {
+              if (!updatedMap.has(`${step.skuId}:${step.warehouseId}`)) {
+                failedShortages.push({
+                  skuId: step.skuId,
+                  requestedQty: step.takeQty,
+                  availableQty: 0,
+                });
+              }
+            }
+            throw new InsufficientStockAbortError(failedShortages);
+          }
+
+          for (const step of uniqueSteps) {
+            const row = updatedMap.get(`${step.skuId}:${step.warehouseId}`)!;
+            allocatedLines.push({
+              skuId: step.skuId,
+              qty: step.takeQty,
+              warehouseId: step.warehouseId,
+              warehouseCode: step.warehouseCode,
+              newAvailable: Number(row.available_qty),
+              newReserved: Number(row.reserved_qty),
+            });
+          }
+        }
+
+        for (const [skuId, info] of skuTotalsAfter.entries()) {
+          if (info.remaining <= info.safetyThreshold) {
+            availabilityAlerts.push({
+              skuId,
+              totalAvailable: info.remaining,
+              safetyThreshold: info.safetyThreshold,
+            });
+          }
         }
 
         const reservationId = crypto.randomUUID();
@@ -744,48 +565,48 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           ],
         );
 
-        const responseItems: ReservedStockLine[] = [];
+        const responseItems: ReservedStockLine[] = allocatedLines.map((line) => ({
+          skuId: line.skuId,
+          qty: line.qty,
+          warehouseId: line.warehouseId,
+          warehouseCode: line.warehouseCode,
+        }));
 
-        for (const line of allocatedLines) {
+        if (allocatedLines.length > 0) {
           await tx.query(
             `INSERT INTO stock_reservation_items (id, reservation_id, sku_id, warehouse_id, qty)
-             VALUES ($1, $2, $3, $4, $5)`,
-            [crypto.randomUUID(), reservationId, line.skuId, line.warehouseId, line.qty],
-          );
-
-          const currentWac = await this.readCurrentWac(tx, line.skuId, line.warehouseId);
-          await tx.query(
-            `INSERT INTO inventory_ledger (
-              id, sku_id, warehouse_id,
-              delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-              balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-              reason, reason_code, reference_type, reference_id, note, created_at
-            ) VALUES (
-              $1, $2, $3,
-              $4, $5, 0, 0, 0,
-              $6, $7, 0, $7,
-              $8, $8, 'RESERVATION', $9, $10, NOW()
-            )`,
+             SELECT u.id, $1::uuid, u.sku_id, u.warehouse_id, u.qty
+             FROM unnest($2::uuid[], $3::uuid[], $4::uuid[], $5::int[]) AS u(id, sku_id, warehouse_id, qty)`,
             [
-              crypto.randomUUID(),
-              line.skuId,
-              line.warehouseId,
-              -line.qty,
-              line.qty,
-              line.newAvailable,
-              currentWac,
-              InventoryLedgerReason.RESERVE,
-              input.referenceId,
-              `Giữ chỗ tồn kho (${input.reservationType}) tại ${line.warehouseCode}`,
+              reservationId,
+              allocatedLines.map(() => crypto.randomUUID()),
+              allocatedLines.map((l) => l.skuId),
+              allocatedLines.map((l) => l.warehouseId),
+              allocatedLines.map((l) => l.qty),
             ],
           );
 
-          responseItems.push({
-            skuId: line.skuId,
-            qty: line.qty,
-            warehouseId: line.warehouseId,
-            warehouseCode: line.warehouseCode,
-          });
+          const wacMap = await this.readCurrentWacMap(tx, allocatedLines);
+          await this.batchInsertLedgerRows(
+            tx,
+            allocatedLines.map((line) => {
+              const currentWac = wacMap.get(`${line.skuId}:${line.warehouseId}`) ?? 0;
+              return {
+                skuId: line.skuId,
+                warehouseId: line.warehouseId,
+                deltaAvailable: -line.qty,
+                deltaReserved: line.qty,
+                balanceAvailableAfter: line.newAvailable,
+                unitCostVnd: currentWac,
+                totalValueVnd: 0,
+                wacAfterVnd: currentWac,
+                reason: InventoryLedgerReason.RESERVE,
+                referenceType: 'RESERVATION',
+                referenceId: input.referenceId,
+                note: `Giữ chỗ tồn kho (${input.reservationType}) tại ${line.warehouseCode}`,
+              };
+            }),
+          );
         }
 
         const outboxEntries: Array<{
@@ -874,6 +695,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       }
 
       if (!txResult.isReplay) {
+        this.rabbitmq.notifyOutboxNewEvent?.();
         void this.publishOutboxEntries(txResult.outboxEntries);
         if (txResult.availabilityAlerts.length > 0) {
           void this.notifyCatalogAvailabilityChanged(txResult.availabilityAlerts, correlationId);
@@ -959,44 +781,74 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
       );
 
-      for (const line of sortedLines) {
-        const updated = await tx.query<{ available_qty: number }>(
-          `UPDATE stock_levels
-           SET reserved_qty = GREATEST(0, reserved_qty - $1),
-               committed_qty = committed_qty + $1,
-               version = version + 1,
-               updated_at = NOW()
-           WHERE sku_id = $2 AND warehouse_id = $3
-           RETURNING available_qty`,
-          [line.qty, line.skuId, line.warehouseId],
+      if (sortedLines.length > 0) {
+        const aggCommit = new Map<string, { skuId: string; warehouseId: string; qty: number }>();
+        for (const line of sortedLines) {
+          const key = `${line.skuId}:${line.warehouseId}`;
+          const prev = aggCommit.get(key);
+          if (prev) prev.qty += line.qty;
+          else aggCommit.set(key, { skuId: line.skuId, warehouseId: line.warehouseId, qty: line.qty });
+        }
+        const commitRows = Array.from(aggCommit.values()).sort(
+          (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
         );
 
-        const availAfter = Number(updated.rows[0]?.available_qty ?? 0);
-        const currentWac = await this.readCurrentWac(tx, line.skuId, line.warehouseId);
+        // Lock target rows in deterministic (sku_id ASC, warehouse_id ASC) order
         await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-            reason, reason_code, reference_type, reference_id, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            0, $4, $5, 0, 0,
-            $6, $7, 0, $7,
-            $8, $8, 'ORDER', $9, $10, NOW()
-          )`,
+          `SELECT sku_id, warehouse_id FROM stock_levels
+           WHERE sku_id = ANY($1::uuid[]) AND warehouse_id = ANY($2::uuid[])
+           ORDER BY sku_id ASC, warehouse_id ASC
+           FOR UPDATE`,
           [
-            crypto.randomUUID(),
-            line.skuId,
-            line.warehouseId,
-            -line.qty,
-            line.qty,
-            availAfter,
-            currentWac,
-            InventoryLedgerReason.COMMIT,
-            reservation.reference_id,
-            `Xác nhận trừ kho chính thức tại ${line.warehouseCode}`,
+            Array.from(new Set(commitRows.map((r) => r.skuId))),
+            Array.from(new Set(commitRows.map((r) => r.warehouseId))),
           ],
+        );
+
+        const updatedRes = await tx.query<{
+          sku_id: string;
+          warehouse_id: string;
+          available_qty: number;
+        }>(
+          `UPDATE stock_levels sl
+           SET reserved_qty = GREATEST(0, sl.reserved_qty - u.qty),
+               committed_qty = sl.committed_qty + u.qty,
+               version = sl.version + 1,
+               updated_at = NOW()
+           FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+           WHERE sl.sku_id = u.sku_id AND sl.warehouse_id = u.warehouse_id
+           RETURNING sl.sku_id, sl.warehouse_id, sl.available_qty`,
+          [
+            commitRows.map((r) => r.skuId),
+            commitRows.map((r) => r.warehouseId),
+            commitRows.map((r) => r.qty),
+          ],
+        );
+        const availAfterMap = new Map(
+          updatedRes.rows.map((r) => [`${r.sku_id}:${r.warehouse_id}`, Number(r.available_qty ?? 0)]),
+        );
+        const wacMap = await this.readCurrentWacMap(tx, sortedLines);
+
+        await this.batchInsertLedgerRows(
+          tx,
+          sortedLines.map((line) => {
+            const key = `${line.skuId}:${line.warehouseId}`;
+            const currentWac = wacMap.get(key) ?? 0;
+            return {
+              skuId: line.skuId,
+              warehouseId: line.warehouseId,
+              deltaReserved: -line.qty,
+              deltaCommitted: line.qty,
+              balanceAvailableAfter: availAfterMap.get(key) ?? 0,
+              unitCostVnd: currentWac,
+              totalValueVnd: 0,
+              wacAfterVnd: currentWac,
+              reason: InventoryLedgerReason.COMMIT,
+              referenceType: 'ORDER',
+              referenceId: reservation.reference_id,
+              note: `Xác nhận trừ kho chính thức tại ${line.warehouseCode}`,
+            };
+          }),
         );
       }
 
@@ -1168,7 +1020,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
                 const bMatch = b.warehouseCode.toUpperCase() === preferredWh ? 0 : 1;
                 if (aMatch !== bMatch) return aMatch - bMatch;
               }
-              return a.warehouseId.localeCompare(b.warehouseId);
+              return compareUuidAsc(a.warehouseId, b.warehouseId);
             });
 
           for (const cand of candidates) {
@@ -1190,110 +1042,45 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
 
         const plannedReleases = rowTrackers
           .filter((t) => t.releaseQty > 0)
-          .sort((a, b) => a.skuId.localeCompare(b.skuId) || a.warehouseId.localeCompare(b.warehouseId));
+          .sort(
+            (a, b) =>
+              compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
+          );
 
-        const restoredMap = new Map<string, number>();
-
-        for (const line of plannedReleases) {
-          const currentWac = await this.readCurrentWac(tx, line.skuId, line.warehouseId);
-
-          if (wasCommitted) {
-            const updated = await tx.query<{ available_qty: number }>(
-              `UPDATE stock_levels
-               SET available_qty = available_qty + $1,
-                   committed_qty = committed_qty - $1,
-                   version = version + 1,
-                   updated_at = NOW()
-               WHERE sku_id = $2 AND warehouse_id = $3 AND committed_qty >= $1
-               RETURNING available_qty`,
-              [line.releaseQty, line.skuId, line.warehouseId],
-            );
-
-            if (updated.rows.length === 0) {
-              throw new ApiDomainException(
-                HttpStatus.CONFLICT,
-                ErrorCode.CONFLICT,
-                `Tồn kho đã cam kết (committed_qty) cho SKU ${line.skuId} tại ${line.warehouseCode} không đủ để giải phóng một phần.`,
-              );
-            }
-
-            const newAvail = Number(updated.rows[0].available_qty);
-            restoredMap.set(line.skuId, (restoredMap.get(line.skuId) ?? 0) + line.releaseQty);
-
-            await tx.query(
-              `INSERT INTO inventory_ledger (
-                id, sku_id, warehouse_id,
-                delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-                balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-                reason, reason_code, reference_type, reference_id, note, created_at
-              ) VALUES (
-                $1, $2, $3,
-                $4, 0, $5, 0, 0,
-                $6, $7, 0, $7,
-                $8, $8, 'ORDER', $9, $10, NOW()
-              )`,
-              [
-                crypto.randomUUID(),
-                line.skuId,
-                line.warehouseId,
-                line.releaseQty,
-                -line.releaseQty,
-                newAvail,
-                currentWac,
+        const restoredMap =
+          plannedReleases.length > 0
+            ? await this.applyStockReleaseLinesTx(tx, {
+                lines: plannedReleases.map((l) => ({
+                  skuId: l.skuId,
+                  warehouseId: l.warehouseId,
+                  warehouseCode: l.warehouseCode,
+                  qty: l.releaseQty,
+                })),
+                wasCommitted,
                 ledgerReason,
-                reservation.reference_id,
-                `Giải phóng một phần tồn kho đã cam kết do hủy dòng hàng (${ledgerReason}) tại ${line.warehouseCode}`,
-              ],
-            );
-          } else {
-            const updated = await tx.query<{ available_qty: number }>(
-              `UPDATE stock_levels
-               SET available_qty = available_qty + $1,
-                   reserved_qty = GREATEST(0, reserved_qty - $1),
-                   version = version + 1,
-                   updated_at = NOW()
-               WHERE sku_id = $2 AND warehouse_id = $3
-               RETURNING available_qty`,
-              [line.releaseQty, line.skuId, line.warehouseId],
-            );
+                referenceId: reservation.reference_id,
+                conflictLabel: 'giải phóng một phần',
+                notePrefixCommitted: 'Giải phóng một phần tồn kho đã cam kết do hủy dòng hàng',
+                notePrefixReserved: 'Giải phóng một phần tồn kho giữ chỗ do hủy dòng hàng',
+              })
+            : new Map<string, number>();
 
-            const newAvail = Number(updated.rows[0]?.available_qty ?? line.releaseQty);
-            restoredMap.set(line.skuId, (restoredMap.get(line.skuId) ?? 0) + line.releaseQty);
-
-            await tx.query(
-              `INSERT INTO inventory_ledger (
-                id, sku_id, warehouse_id,
-                delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-                balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-                reason, reason_code, reference_type, reference_id, note, created_at
-              ) VALUES (
-                $1, $2, $3,
-                $4, $5, 0, 0, 0,
-                $6, $7, 0, $7,
-                $8, $8, 'ORDER', $9, $10, NOW()
-              )`,
-              [
-                crypto.randomUUID(),
-                line.skuId,
-                line.warehouseId,
-                line.releaseQty,
-                -line.releaseQty,
-                newAvail,
-                currentWac,
-                ledgerReason,
-                reservation.reference_id,
-                `Giải phóng một phần tồn kho giữ chỗ do hủy dòng hàng (${ledgerReason}) tại ${line.warehouseCode}`,
-              ],
-            );
-          }
-
-          if (line.remainingQty <= 0) {
-            await tx.query('DELETE FROM stock_reservation_items WHERE id = $1', [line.id]);
-          } else {
-            await tx.query('UPDATE stock_reservation_items SET qty = $2 WHERE id = $1', [
-              line.id,
-              line.remainingQty,
+        if (plannedReleases.length > 0) {
+          const toDeleteIds = plannedReleases.filter((l) => l.remainingQty <= 0).map((l) => l.id);
+          const toUpdateRows = plannedReleases.filter((l) => l.remainingQty > 0);
+          if (toDeleteIds.length > 0) {
+            await tx.query('DELETE FROM stock_reservation_items WHERE id = ANY($1::uuid[])', [
+              toDeleteIds,
             ]);
+          }
+          if (toUpdateRows.length > 0) {
+            await tx.query(
+              `UPDATE stock_reservation_items sri
+               SET qty = u.qty
+               FROM unnest($1::uuid[], $2::int[]) AS u(id, qty)
+               WHERE sri.id = u.id`,
+              [toUpdateRows.map((l) => l.id), toUpdateRows.map((l) => l.remainingQty)],
+            );
           }
         }
 
@@ -1313,7 +1100,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         }
 
         const restoredBySku = [...restoredMap.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
+          .sort(([a], [b]) => compareUuidAsc(a, b))
           .map(([skuId, qty]) => ({ skuId, qty }));
 
         if (restoredBySku.length > 0) {
@@ -1349,102 +1136,18 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       const sortedLines = [...items].sort(
         (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
       );
-      const restoredMap = new Map<string, number>();
-
-      for (const line of sortedLines) {
-        const currentWac = await this.readCurrentWac(tx, line.skuId, line.warehouseId);
-
-        if (wasCommitted) {
-          // B1 fix: pre-ship cancellation releases committed_qty -> available_qty cleanly (zero leak!)
-          const updated = await tx.query<{ available_qty: number }>(
-            `UPDATE stock_levels
-             SET available_qty = available_qty + $1,
-                 committed_qty = committed_qty - $1,
-                 version = version + 1,
-                 updated_at = NOW()
-             WHERE sku_id = $2 AND warehouse_id = $3 AND committed_qty >= $1
-             RETURNING available_qty`,
-            [line.qty, line.skuId, line.warehouseId],
-          );
-
-          if (updated.rows.length === 0) {
-            throw new ApiDomainException(
-              HttpStatus.CONFLICT,
-              ErrorCode.CONFLICT,
-              `Tồn kho đã cam kết (committed_qty) cho SKU ${line.skuId} tại ${line.warehouseCode} không đủ để hoàn trả hủy đơn.`,
-            );
-          }
-
-          const newAvail = Number(updated.rows[0].available_qty);
-          restoredMap.set(line.skuId, (restoredMap.get(line.skuId) ?? 0) + line.qty);
-
-          await tx.query(
-            `INSERT INTO inventory_ledger (
-              id, sku_id, warehouse_id,
-              delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-              balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-              reason, reason_code, reference_type, reference_id, note, created_at
-            ) VALUES (
-              $1, $2, $3,
-              $4, 0, $5, 0, 0,
-              $6, $7, 0, $7,
-              $8, $8, 'ORDER', $9, $10, NOW()
-            )`,
-            [
-              crypto.randomUUID(),
-              line.skuId,
-              line.warehouseId,
-              line.qty,
-              -line.qty,
-              newAvail,
-              currentWac,
+      const restoredMap =
+        sortedLines.length > 0
+          ? await this.applyStockReleaseLinesTx(tx, {
+              lines: sortedLines,
+              wasCommitted,
               ledgerReason,
-              reservation.reference_id,
-              `Hoàn trả tồn kho đã cam kết do hủy đơn trước xuất kho (${ledgerReason}) tại ${line.warehouseCode}`,
-            ],
-          );
-        } else {
-          const updated = await tx.query<{ available_qty: number }>(
-            `UPDATE stock_levels
-             SET available_qty = available_qty + $1,
-                 reserved_qty = GREATEST(0, reserved_qty - $1),
-                 version = version + 1,
-                 updated_at = NOW()
-             WHERE sku_id = $2 AND warehouse_id = $3
-             RETURNING available_qty`,
-            [line.qty, line.skuId, line.warehouseId],
-          );
-
-          const newAvail = Number(updated.rows[0]?.available_qty ?? line.qty);
-          restoredMap.set(line.skuId, (restoredMap.get(line.skuId) ?? 0) + line.qty);
-
-          await tx.query(
-            `INSERT INTO inventory_ledger (
-              id, sku_id, warehouse_id,
-              delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-              balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-              reason, reason_code, reference_type, reference_id, note, created_at
-            ) VALUES (
-              $1, $2, $3,
-              $4, $5, 0, 0, 0,
-              $6, $7, 0, $7,
-              $8, $8, 'ORDER', $9, $10, NOW()
-            )`,
-            [
-              crypto.randomUUID(),
-              line.skuId,
-              line.warehouseId,
-              line.qty,
-              -line.qty,
-              newAvail,
-              currentWac,
-              ledgerReason,
-              reservation.reference_id,
-              `Hoàn trả tồn kho giữ chỗ (${ledgerReason}) tại ${line.warehouseCode}`,
-            ],
-          );
-        }
-      }
+              referenceId: reservation.reference_id,
+              conflictLabel: 'hoàn trả hủy đơn',
+              notePrefixCommitted: 'Hoàn trả tồn kho đã cam kết do hủy đơn trước xuất kho',
+              notePrefixReserved: 'Hoàn trả tồn kho giữ chỗ',
+            })
+          : new Map<string, number>();
 
       const nextStatus: ReservationStatusValue =
         ledgerReason === InventoryLedgerReason.RELEASE_EXPIRED
@@ -1459,7 +1162,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       );
 
       const restoredBySku = [...restoredMap.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => compareUuidAsc(a, b))
         .map(([skuId, qty]) => ({ skuId, qty }));
 
       await insertOutboxEvent(tx, {
@@ -1490,6 +1193,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (!externalTx && !txOutcome.alreadyReleased && txOutcome.restoredBySku.length > 0) {
+      this.rabbitmq.notifyOutboxNewEvent?.();
       const ok = await this.redis.atomicRelease(txOutcome.restoredBySku);
       if (!ok) {
         await this.resyncRedisCountersFromDb(txOutcome.restoredBySku.map((i) => i.skuId));
@@ -1503,6 +1207,112 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     }
 
     return txOutcome.response;
+  }
+
+  private async applyStockReleaseLinesTx(
+    tx: AtelierDbExecutor,
+    params: {
+      lines: ReadonlyArray<{ skuId: string; warehouseId: string; warehouseCode: string; qty: number }>;
+      wasCommitted: boolean;
+      ledgerReason: InventoryLedgerReasonValue;
+      referenceId: string;
+      conflictLabel: string;
+      notePrefixCommitted: string;
+      notePrefixReserved: string;
+    },
+  ): Promise<Map<string, number>> {
+    const restoredMap = new Map<string, number>();
+    const aggRel = new Map<
+      string,
+      { skuId: string; warehouseId: string; warehouseCode: string; qty: number }
+    >();
+    for (const line of params.lines) {
+      const key = `${line.skuId}:${line.warehouseId}`;
+      const prev = aggRel.get(key);
+      if (prev) prev.qty += line.qty;
+      else aggRel.set(key, { ...line });
+    }
+    const relRows = Array.from(aggRel.values()).sort(
+      (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
+    );
+
+    await tx.query(
+      `SELECT sku_id, warehouse_id FROM stock_levels
+       WHERE sku_id = ANY($1::uuid[]) AND warehouse_id = ANY($2::uuid[])
+       ORDER BY sku_id ASC, warehouse_id ASC
+       FOR UPDATE`,
+      [
+        Array.from(new Set(relRows.map((r) => r.skuId))),
+        Array.from(new Set(relRows.map((r) => r.warehouseId))),
+      ],
+    );
+
+    const wacMap = await this.readCurrentWacMap(tx, params.lines);
+    const updatedRes = await tx.query<{
+      sku_id: string;
+      warehouse_id: string;
+      available_qty: number;
+    }>(
+      params.wasCommitted
+        ? `UPDATE stock_levels sl
+           SET available_qty = sl.available_qty + u.qty,
+               committed_qty = sl.committed_qty - u.qty,
+               version = sl.version + 1,
+               updated_at = NOW()
+           FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+           WHERE sl.sku_id = u.sku_id AND sl.warehouse_id = u.warehouse_id AND sl.committed_qty >= u.qty
+           RETURNING sl.sku_id, sl.warehouse_id, sl.available_qty`
+        : `UPDATE stock_levels sl
+           SET available_qty = sl.available_qty + u.qty,
+               reserved_qty = GREATEST(0, sl.reserved_qty - u.qty),
+               version = sl.version + 1,
+               updated_at = NOW()
+           FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+           WHERE sl.sku_id = u.sku_id AND sl.warehouse_id = u.warehouse_id
+           RETURNING sl.sku_id, sl.warehouse_id, sl.available_qty`,
+      [relRows.map((r) => r.skuId), relRows.map((r) => r.warehouseId), relRows.map((r) => r.qty)],
+    );
+    const availMap = new Map(
+      updatedRes.rows.map((r) => [`${r.sku_id}:${r.warehouse_id}`, Number(r.available_qty)]),
+    );
+
+    if (params.wasCommitted && updatedRes.rows.length !== relRows.length) {
+      const failed = relRows.find((r) => !availMap.has(`${r.skuId}:${r.warehouseId}`))!;
+      throw new ApiDomainException(
+        HttpStatus.CONFLICT,
+        ErrorCode.CONFLICT,
+        `Tồn kho đã cam kết (committed_qty) cho SKU ${failed.skuId} tại ${failed.warehouseCode} không đủ để ${params.conflictLabel}.`,
+      );
+    }
+
+    for (const line of params.lines) {
+      restoredMap.set(line.skuId, (restoredMap.get(line.skuId) ?? 0) + line.qty);
+    }
+
+    await this.batchInsertLedgerRows(
+      tx,
+      params.lines.map((line) => {
+        const key = `${line.skuId}:${line.warehouseId}`;
+        const currentWac = wacMap.get(key) ?? 0;
+        return {
+          skuId: line.skuId,
+          warehouseId: line.warehouseId,
+          deltaAvailable: line.qty,
+          deltaReserved: params.wasCommitted ? 0 : -line.qty,
+          deltaCommitted: params.wasCommitted ? -line.qty : 0,
+          balanceAvailableAfter: availMap.get(key) ?? line.qty,
+          unitCostVnd: currentWac,
+          totalValueVnd: 0,
+          wacAfterVnd: currentWac,
+          reason: params.ledgerReason,
+          referenceType: 'ORDER',
+          referenceId: params.referenceId,
+          note: `${params.wasCommitted ? params.notePrefixCommitted : params.notePrefixReserved} (${params.ledgerReason}) tại ${line.warehouseCode}`,
+        };
+      }),
+    );
+
+    return restoredMap;
   }
 
   /**
@@ -1584,7 +1394,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         whId?: string | null,
         whCode?: string | null,
       ): WarehouseRow | null => {
-        if (whId && UUID_REGEX.test(whId.trim())) {
+        if (whId && isValidUuid(whId.trim())) {
           const found = whById.get(whId.trim());
           if (found) return found;
         }
@@ -1599,21 +1409,144 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       const defaultWarehouse = resolveWarehouseOpt(input.warehouseId, input.warehouseCode);
 
       // 3. Sort items strictly by skuId ASC for deadlock-free locking
-      const sortedItems = [...input.items].sort((a, b) => a.skuId.localeCompare(b.skuId));
-      const shippedAtIso = new Date().toISOString();
-      const itemResults: OutboundShipItemResult[] = [];
-      let totalShippedQty = 0;
-      let totalCogsVnd = 0;
-
+      const sortedItems = [...input.items].sort((a, b) =>
+        compareUuidAsc(a.skuId.trim(), b.skuId.trim()),
+      );
       for (const item of sortedItems) {
         const skuId = item.skuId.trim();
-        if (!UUID_REGEX.test(skuId)) {
+        if (!isValidUuid(skuId)) {
           throw new ApiDomainException(
             HttpStatus.BAD_REQUEST,
             ErrorCode.VALIDATION_ERROR,
             `skuId "${skuId}" không phải UUID hợp lệ khi xuất kho OUTBOUND_SHIP.`,
           );
         }
+      }
+
+      // Batch-lock stock_levels, sku_valuations & FIFO cost lots in strict (sku_id ASC, warehouse_id ASC) order
+      const shipSkuIds = Array.from(new Set(sortedItems.map((i) => i.skuId.trim())));
+      const stockByKey = new Map<
+        string,
+        {
+          skuId: string;
+          warehouseId: string;
+          skuCode: string | null;
+          availableQty: number;
+          reservedQty: number;
+          committedQty: number;
+        }
+      >();
+      const stockRowsBySku = new Map<
+        string,
+        Array<{
+          skuId: string;
+          warehouseId: string;
+          skuCode: string | null;
+          availableQty: number;
+          reservedQty: number;
+          committedQty: number;
+        }>
+      >();
+      const valByKey = new Map<
+        string,
+        { onHandQty: number; weightedAvgCostVnd: number; totalInventoryValueVnd: number }
+      >();
+      const lotsByKey = new Map<
+        string,
+        Array<{
+          lotId: string;
+          batchCode: string;
+          supplierId: string | null;
+          remainingQty: number;
+          landedUnitCostVnd: number;
+        }>
+      >();
+
+      if (shipSkuIds.length > 0) {
+        const lockedStockRes = await tx.query<StockLevelRow>(
+          `SELECT * FROM stock_levels
+           WHERE sku_id = ANY($1::uuid[])
+           ORDER BY sku_id ASC, warehouse_id ASC
+           FOR UPDATE`,
+          [shipSkuIds],
+        );
+        for (const r of lockedStockRes.rows) {
+          const state = {
+            skuId: r.sku_id,
+            warehouseId: r.warehouse_id,
+            skuCode: r.sku_code ?? null,
+            availableQty: Number(r.available_qty),
+            reservedQty: Number(r.reserved_qty),
+            committedQty: Number(r.committed_qty),
+          };
+          stockByKey.set(`${r.sku_id}:${r.warehouse_id}`, state);
+          const list = stockRowsBySku.get(r.sku_id) ?? [];
+          list.push(state);
+          stockRowsBySku.set(r.sku_id, list);
+        }
+
+        const lockedValRes = await tx.query<SkuValuationRow>(
+          `SELECT * FROM sku_valuations
+           WHERE sku_id = ANY($1::uuid[])
+           ORDER BY sku_id ASC, warehouse_id ASC
+           FOR UPDATE`,
+          [shipSkuIds],
+        );
+        for (const r of lockedValRes.rows) {
+          valByKey.set(`${r.sku_id}:${r.warehouse_id}`, {
+            onHandQty: Number(r.on_hand_qty),
+            weightedAvgCostVnd: Math.max(0, Number(r.weighted_avg_cost_vnd)),
+            totalInventoryValueVnd: Math.max(0, Number(r.total_inventory_value_vnd)),
+          });
+        }
+
+        const lockedLotsRes = await tx.query<InventoryCostLotRow>(
+          `SELECT * FROM inventory_cost_lots
+           WHERE sku_id = ANY($1::uuid[]) AND remaining_qty > 0
+           ORDER BY sku_id ASC, warehouse_id ASC, received_at ASC, created_at ASC, lot_id ASC
+           FOR UPDATE`,
+          [shipSkuIds],
+        );
+        for (const l of lockedLotsRes.rows) {
+          const key = `${l.sku_id}:${l.warehouse_id}`;
+          const list = lotsByKey.get(key) ?? [];
+          list.push({
+            lotId: l.lot_id,
+            batchCode: l.batch_code,
+            supplierId: l.supplier_id,
+            remainingQty: Number(l.remaining_qty),
+            landedUnitCostVnd: Number(l.landed_unit_cost_vnd),
+          });
+          lotsByKey.set(key, list);
+        }
+      }
+
+      const shippedAtIso = new Date().toISOString();
+      const itemResults: OutboundShipItemResult[] = [];
+      let totalShippedQty = 0;
+      let totalCogsVnd = 0;
+
+      const stockCommittedDecByKey = new Map<
+        string,
+        { skuId: string; warehouseId: string; warehouseCode: string; qty: number }
+      >();
+      const valuationUpsertByKey = new Map<
+        string,
+        { skuId: string; warehouseId: string; onHand: number; wac: number; totalValue: number }
+      >();
+      const lotConsumeById = new Map<string, number>();
+      const fallbackLotsToInsert: Array<{
+        lotId: string;
+        skuId: string;
+        warehouseId: string;
+        batchCode: string;
+        initialQty: number;
+        unitCostVnd: number;
+      }> = [];
+      const outboundLedgerRows: Parameters<InventoryService['batchInsertLedgerRows']>[1] = [];
+
+      for (const item of sortedItems) {
+        const skuId = item.skuId.trim();
 
         // Determine warehouse allocation plan for this item
         const explicitWh = resolveWarehouseOpt(item.warehouseId, item.warehouseCode) ?? defaultWarehouse;
@@ -1639,21 +1572,15 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           }
 
           if (remainingToPlan > 0) {
-            const committedRows = await tx.query<StockLevelRow>(
-              `SELECT * FROM stock_levels
-               WHERE sku_id = $1 AND committed_qty > 0
-               ORDER BY warehouse_id ASC
-               FOR UPDATE`,
-              [skuId],
-            );
-            for (const row of committedRows.rows) {
+            for (const row of stockRowsBySku.get(skuId) ?? []) {
               if (remainingToPlan <= 0) break;
-              const wh = whById.get(row.warehouse_id);
+              if (row.committedQty <= 0) continue;
+              const wh = whById.get(row.warehouseId);
               if (!wh) continue;
               const alreadyPlanned = allocations
                 .filter((a) => a.warehouse.id === wh.id)
                 .reduce((s, a) => s + a.qty, 0);
-              const usable = Math.max(0, Number(row.committed_qty) - alreadyPlanned);
+              const usable = Math.max(0, row.committedQty - alreadyPlanned);
               const take = Math.min(remainingToPlan, usable);
               if (take > 0) {
                 allocations.push({ warehouse: wh, qty: take });
@@ -1672,8 +1599,8 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           }
         }
 
-        // Sort allocations by warehouse_id ASC for deterministic lock order
-        allocations.sort((a, b) => a.warehouse.id.localeCompare(b.warehouse.id));
+        // Sort allocations by warehouse_id ASC for deterministic accounting order
+        allocations.sort((a, b) => compareUuidAsc(a.warehouse.id, b.warehouse.id));
 
         const combinedConsumedLots: OutboundShipConsumedLot[] = [];
         let itemShippedQty = 0;
@@ -1684,16 +1611,10 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         for (const alloc of allocations) {
           const wh = alloc.warehouse;
           const takeQty = alloc.qty;
+          const key = `${skuId}:${wh.id}`;
 
-          // Lock stock_levels row
-          const stockLockRes = await tx.query<StockLevelRow>(
-            `SELECT * FROM stock_levels
-             WHERE sku_id = $1 AND warehouse_id = $2
-             FOR UPDATE`,
-            [skuId, wh.id],
-          );
-          const stockRow = stockLockRes.rows[0] ?? null;
-          const committedBefore = stockRow ? Number(stockRow.committed_qty) : 0;
+          const stockRow = stockByKey.get(key) ?? null;
+          const committedBefore = stockRow ? stockRow.committedQty : 0;
           if (!stockRow || committedBefore < takeQty) {
             throw new ApiDomainException(
               HttpStatus.CONFLICT,
@@ -1703,40 +1624,19 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
             );
           }
 
-          const onHandBefore =
-            Number(stockRow.available_qty) + Number(stockRow.reserved_qty) + committedBefore;
+          const onHandBefore = stockRow.availableQty + stockRow.reservedQty + committedBefore;
+          stockRow.committedQty -= takeQty;
+          const availAfter = stockRow.availableQty;
 
-          // Decrement committed_qty strictly guarded against negative stock
-          const stockDecRes = await tx.query<{ available_qty: number; committed_qty: number }>(
-            `UPDATE stock_levels
-             SET committed_qty = committed_qty - $1,
-                 version = version + 1,
-                 updated_at = NOW()
-             WHERE sku_id = $2 AND warehouse_id = $3 AND committed_qty >= $1
-             RETURNING available_qty, committed_qty`,
-            [takeQty, skuId, wh.id],
-          );
-          if (stockDecRes.rows.length === 0) {
-            throw new ApiDomainException(
-              HttpStatus.CONFLICT,
-              ErrorCode.CONFLICT,
-              `Không thể trừ committed_qty cho SKU ${skuId} tại kho ${wh.code}.`,
-            );
-          }
-          const availAfter = Number(stockDecRes.rows[0].available_qty);
+          const prevDec = stockCommittedDecByKey.get(key);
+          if (prevDec) prevDec.qty += takeQty;
+          else stockCommittedDecByKey.set(key, { skuId, warehouseId: wh.id, warehouseCode: wh.code, qty: takeQty });
 
-          // Lock sku_valuations row (initializing cleanly if legacy stock had no valuation row yet)
-          const valLockRes = await tx.query<SkuValuationRow>(
-            `SELECT * FROM sku_valuations
-             WHERE sku_id = $1 AND warehouse_id = $2
-             FOR UPDATE`,
-            [skuId, wh.id],
-          );
-          const valRow = valLockRes.rows[0] ?? null;
-          const valOnHandBefore = valRow ? Number(valRow.on_hand_qty) : onHandBefore;
-          const unitCostSnapshotVnd = valRow ? Math.max(0, Number(valRow.weighted_avg_cost_vnd)) : 0;
+          const valRow = valByKey.get(key) ?? null;
+          const valOnHandBefore = valRow ? valRow.onHandQty : onHandBefore;
+          const unitCostSnapshotVnd = valRow ? valRow.weightedAvgCostVnd : 0;
           const totalValueBefore = valRow
-            ? Math.max(0, Number(valRow.total_inventory_value_vnd))
+            ? valRow.totalInventoryValueVnd
             : valOnHandBefore * unitCostSnapshotVnd;
 
           const newOnHand = Math.max(0, valOnHandBefore - takeQty);
@@ -1751,67 +1651,51 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           const wacAfterVnd =
             newOnHand > 0 ? Math.round(newTotalValue / newOnHand) : unitCostSnapshotVnd;
 
-          await tx.query(
-            `INSERT INTO sku_valuations (
-              sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-              total_inventory_value_vnd, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NOW())
-            ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-              on_hand_qty = EXCLUDED.on_hand_qty,
-              weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-              total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-              updated_at = NOW()`,
-            [skuId, wh.id, newOnHand, wacAfterVnd, newTotalValue],
-          );
+          valByKey.set(key, {
+            onHandQty: newOnHand,
+            weightedAvgCostVnd: wacAfterVnd,
+            totalInventoryValueVnd: newTotalValue,
+          });
+          valuationUpsertByKey.set(key, {
+            skuId,
+            warehouseId: wh.id,
+            onHand: newOnHand,
+            wac: wacAfterVnd,
+            totalValue: newTotalValue,
+          });
 
-          // Consume oldest FIFO cost lots (ORDER BY received_at ASC FOR UPDATE)
-          const fifoRes = await tx.query<InventoryCostLotRow>(
-            `SELECT * FROM inventory_cost_lots
-             WHERE sku_id = $1 AND warehouse_id = $2 AND remaining_qty > 0
-             ORDER BY received_at ASC, created_at ASC, lot_id ASC
-             FOR UPDATE`,
-            [skuId, wh.id],
-          );
-
+          // Consume oldest FIFO cost lots in memory (already locked ORDER BY received_at ASC FOR UPDATE)
           let remainingToConsume = takeQty;
           const allocConsumedLots: OutboundShipConsumedLot[] = [];
-
-          for (const lot of fifoRes.rows) {
+          for (const lot of lotsByKey.get(key) ?? []) {
             if (remainingToConsume <= 0) break;
-            const lotRemaining = Number(lot.remaining_qty);
-            if (lotRemaining <= 0) continue;
-            const consumeQty = Math.min(remainingToConsume, lotRemaining);
-
-            await tx.query(
-              `UPDATE inventory_cost_lots
-               SET remaining_qty = remaining_qty - $1
-               WHERE lot_id = $2 AND remaining_qty >= $1`,
-              [consumeQty, lot.lot_id],
-            );
-
+            if (lot.remainingQty <= 0) continue;
+            const consumeQty = Math.min(remainingToConsume, lot.remainingQty);
+            lot.remainingQty -= consumeQty;
+            lotConsumeById.set(lot.lotId, (lotConsumeById.get(lot.lotId) ?? 0) + consumeQty);
             allocConsumedLots.push({
-              lotId: lot.lot_id,
-              batchCode: lot.batch_code,
-              supplierId: lot.supplier_id,
+              lotId: lot.lotId,
+              batchCode: lot.batchCode,
+              supplierId: lot.supplierId,
               qty: consumeQty,
-              landedUnitCostVnd: Number(lot.landed_unit_cost_vnd),
+              landedUnitCostVnd: lot.landedUnitCostVnd,
             });
             remainingToConsume -= consumeQty;
           }
 
           // Deterministic fallback lot for seeded/legacy stock lacking a FIFO lot so supplierBatchCode is NEVER NULL
           if (remainingToConsume > 0) {
-            const skuLabel = (stockRow.sku_code ?? skuId.slice(0, 8)).replace(/[^A-Z0-9-]/gi, '').slice(0, 20);
+            const skuLabel = (stockRow.skuCode ?? skuId.slice(0, 8)).replace(/[^A-Z0-9-]/gi, '').slice(0, 20);
             const fallbackBatchCode = `LEGACY-${skuLabel}-${wh.code.slice(0, 8)}`.slice(0, 64);
             const fallbackLotId = crypto.randomUUID();
-            await tx.query(
-              `INSERT INTO inventory_cost_lots (
-                lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-                batch_code, received_at, initial_qty, remaining_qty,
-                landed_unit_cost_vnd, created_at
-              ) VALUES ($1, $2, $3, NULL, NULL, $4, NOW(), $5, 0, $6, NOW())`,
-              [fallbackLotId, skuId, wh.id, fallbackBatchCode, remainingToConsume, unitCostSnapshotVnd],
-            );
+            fallbackLotsToInsert.push({
+              lotId: fallbackLotId,
+              skuId,
+              warehouseId: wh.id,
+              batchCode: fallbackBatchCode,
+              initialQty: remainingToConsume,
+              unitCostVnd: unitCostSnapshotVnd,
+            });
             allocConsumedLots.push({
               lotId: fallbackLotId,
               batchCode: fallbackBatchCode,
@@ -1822,40 +1706,23 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           }
 
           const allocPrimaryBatchCode = allocConsumedLots[0].batchCode;
-
-          // Write balanced append-only OUTBOUND_SHIP row in inventory_ledger inside the SAME tx
-          await tx.query(
-            `INSERT INTO inventory_ledger (
-              id, sku_id, warehouse_id,
-              delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-              balance_available_after, before_qty, after_qty,
-              unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-              reason, reason_code, reference_type, reference_id, actor_id, note, created_at
-            ) VALUES (
-              $1, $2, $3,
-              0, 0, $4, 0, 0,
-              $5, $6, $7,
-              $8, $9, $10, $11,
-              $12, $12, 'SHIPMENT', $13, $14, $15, NOW()
-            )`,
-            [
-              crypto.randomUUID(),
-              skuId,
-              wh.id,
-              -takeQty,
-              availAfter,
-              valOnHandBefore,
-              newOnHand,
-              unitCostSnapshotVnd,
-              -cogsForAlloc,
-              wacAfterVnd,
-              allocPrimaryBatchCode,
-              InventoryLedgerReason.OUTBOUND_SHIP,
-              shipmentId ?? orderId,
-              input.actorId ?? null,
-              `Xuất kho đơn ${orderCode ?? orderId} tại ${wh.code} (-${takeQty} committed, lô ${allocPrimaryBatchCode}, giá vốn WAC ${unitCostSnapshotVnd}đ)`,
-            ],
-          );
+          outboundLedgerRows.push({
+            skuId,
+            warehouseId: wh.id,
+            deltaCommitted: -takeQty,
+            balanceAvailableAfter: availAfter,
+            beforeQty: valOnHandBefore,
+            afterQty: newOnHand,
+            unitCostVnd: unitCostSnapshotVnd,
+            totalValueVnd: -cogsForAlloc,
+            wacAfterVnd,
+            batchCode: allocPrimaryBatchCode,
+            reason: InventoryLedgerReason.OUTBOUND_SHIP,
+            referenceType: 'SHIPMENT',
+            referenceId: shipmentId ?? orderId,
+            actorId: input.actorId ?? null,
+            note: `Xuất kho đơn ${orderCode ?? orderId} tại ${wh.code} (-${takeQty} committed, lô ${allocPrimaryBatchCode}, giá vốn WAC ${unitCostSnapshotVnd}đ)`,
+          });
 
           combinedConsumedLots.push(...allocConsumedLots);
           itemShippedQty += takeQty;
@@ -1885,6 +1752,98 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         totalShippedQty += itemShippedQty;
         totalCogsVnd += itemCogsTotalVnd;
       }
+
+      // Flush batched stock_levels, sku_valuations, inventory_cost_lots, and inventory_ledger writes
+      const stockDecRows = Array.from(stockCommittedDecByKey.values()).sort(
+        (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
+      );
+      if (stockDecRows.length > 0) {
+        const stockDecRes = await tx.query<{ sku_id: string; warehouse_id: string }>(
+          `UPDATE stock_levels sl
+           SET committed_qty = sl.committed_qty - u.qty,
+               version = sl.version + 1,
+               updated_at = NOW()
+           FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+           WHERE sl.sku_id = u.sku_id AND sl.warehouse_id = u.warehouse_id AND sl.committed_qty >= u.qty
+           RETURNING sl.sku_id, sl.warehouse_id`,
+          [
+            stockDecRows.map((r) => r.skuId),
+            stockDecRows.map((r) => r.warehouseId),
+            stockDecRows.map((r) => r.qty),
+          ],
+        );
+        if (stockDecRes.rows.length !== stockDecRows.length) {
+          const okKeys = new Set(stockDecRes.rows.map((r) => `${r.sku_id}:${r.warehouse_id}`));
+          const failed = stockDecRows.find((r) => !okKeys.has(`${r.skuId}:${r.warehouseId}`))!;
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            `Không thể trừ committed_qty cho SKU ${failed.skuId} tại kho ${failed.warehouseCode}.`,
+          );
+        }
+      }
+
+      const valUpsertRows = Array.from(valuationUpsertByKey.values()).sort(
+        (a, b) => compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
+      );
+      if (valUpsertRows.length > 0) {
+        await tx.query(
+          `INSERT INTO sku_valuations (
+            sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
+            total_inventory_value_vnd, updated_at
+          )
+          SELECT u.sku_id, u.warehouse_id, u.on_hand_qty, u.wac, u.total_value, NOW()
+          FROM unnest($1::uuid[], $2::uuid[], $3::int[], $4::bigint[], $5::bigint[])
+            AS u(sku_id, warehouse_id, on_hand_qty, wac, total_value)
+          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
+            on_hand_qty = EXCLUDED.on_hand_qty,
+            weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
+            total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
+            updated_at = NOW()`,
+          [
+            valUpsertRows.map((r) => r.skuId),
+            valUpsertRows.map((r) => r.warehouseId),
+            valUpsertRows.map((r) => r.onHand),
+            valUpsertRows.map((r) => r.wac),
+            valUpsertRows.map((r) => r.totalValue),
+          ],
+        );
+      }
+
+      if (lotConsumeById.size > 0) {
+        const lotEntries = Array.from(lotConsumeById.entries());
+        await tx.query(
+          `UPDATE inventory_cost_lots l
+           SET remaining_qty = l.remaining_qty - u.qty
+           FROM unnest($1::uuid[], $2::int[]) AS u(lot_id, qty)
+           WHERE l.lot_id = u.lot_id AND l.remaining_qty >= u.qty`,
+          [lotEntries.map(([id]) => id), lotEntries.map(([, q]) => q)],
+        );
+      }
+
+      if (fallbackLotsToInsert.length > 0) {
+        await tx.query(
+          `INSERT INTO inventory_cost_lots (
+            lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
+            batch_code, received_at, initial_qty, remaining_qty,
+            landed_unit_cost_vnd, created_at
+          )
+          SELECT u.lot_id, u.sku_id, u.warehouse_id, NULL, NULL,
+                 u.batch_code, NOW(), u.initial_qty, 0, u.unit_cost_vnd, NOW()
+          FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::int[], $6::bigint[])
+            AS u(lot_id, sku_id, warehouse_id, batch_code, initial_qty, unit_cost_vnd)`,
+          [
+            fallbackLotsToInsert.map((l) => l.lotId),
+            fallbackLotsToInsert.map((l) => l.skuId),
+            fallbackLotsToInsert.map((l) => l.warehouseId),
+            fallbackLotsToInsert.map((l) => l.batchCode),
+            fallbackLotsToInsert.map((l) => l.initialQty),
+            fallbackLotsToInsert.map((l) => l.unitCostVnd),
+          ],
+        );
+      }
+
+      await this.batchInsertLedgerRows(tx, outboundLedgerRows);
 
       if (reservation) {
         await tx.query(
@@ -1953,48 +1912,79 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           }
 
           const items = await this.loadReservationItems(candidate.id, tx);
-          const sortedLines = [...items].sort((a, b) =>
-            a.skuId.localeCompare(b.skuId) || a.warehouseId.localeCompare(b.warehouseId),
+          const sortedLines = [...items].sort(
+            (a, b) =>
+              compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
           );
 
-          for (const line of sortedLines) {
-            const updated = await tx.query<{ available_qty: number }>(
-              `UPDATE stock_levels
-               SET available_qty = available_qty + $1,
-                   reserved_qty = GREATEST(0, reserved_qty - $1),
-                   version = version + 1,
-                   updated_at = NOW()
-               WHERE sku_id = $2 AND warehouse_id = $3
-               RETURNING available_qty`,
-              [line.qty, line.skuId, line.warehouseId],
+          if (sortedLines.length > 0) {
+            const aggExp = new Map<string, { skuId: string; warehouseId: string; qty: number }>();
+            for (const line of sortedLines) {
+              const key = `${line.skuId}:${line.warehouseId}`;
+              const prev = aggExp.get(key);
+              if (prev) prev.qty += line.qty;
+              else aggExp.set(key, { skuId: line.skuId, warehouseId: line.warehouseId, qty: line.qty });
+            }
+            const expRows = Array.from(aggExp.values()).sort(
+              (a, b) =>
+                compareUuidAsc(a.skuId, b.skuId) || compareUuidAsc(a.warehouseId, b.warehouseId),
             );
 
-            const newAvail = Number(updated.rows[0]?.available_qty ?? line.qty);
-            const currentWac = await this.readCurrentWac(tx, line.skuId, line.warehouseId);
             await tx.query(
-              `INSERT INTO inventory_ledger (
-                id, sku_id, warehouse_id,
-                delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-                balance_available_after, unit_cost_vnd, total_value_vnd, wac_after_vnd,
-                reason, reason_code, reference_type, reference_id, note, created_at
-              ) VALUES (
-                $1, $2, $3,
-                $4, $5, 0, 0, 0,
-                $6, $7, 0, $7,
-                $8, $8, 'RESERVATION', $9, $10, NOW()
-              )`,
+              `SELECT sku_id, warehouse_id FROM stock_levels
+               WHERE sku_id = ANY($1::uuid[]) AND warehouse_id = ANY($2::uuid[])
+               ORDER BY sku_id ASC, warehouse_id ASC
+               FOR UPDATE`,
               [
-                crypto.randomUUID(),
-                line.skuId,
-                line.warehouseId,
-                line.qty,
-                -line.qty,
-                newAvail,
-                currentWac,
-                InventoryLedgerReason.RELEASE_EXPIRED,
-                candidate.reference_id,
-                `Tự động nhả giữ chỗ quá hạn 15 phút tại ${line.warehouseCode}`,
+                Array.from(new Set(expRows.map((r) => r.skuId))),
+                Array.from(new Set(expRows.map((r) => r.warehouseId))),
               ],
+            );
+
+            const updatedRes = await tx.query<{
+              sku_id: string;
+              warehouse_id: string;
+              available_qty: number;
+            }>(
+              `UPDATE stock_levels sl
+               SET available_qty = sl.available_qty + u.qty,
+                   reserved_qty = GREATEST(0, sl.reserved_qty - u.qty),
+                   version = sl.version + 1,
+                   updated_at = NOW()
+               FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS u(sku_id, warehouse_id, qty)
+               WHERE sl.sku_id = u.sku_id AND sl.warehouse_id = u.warehouse_id
+               RETURNING sl.sku_id, sl.warehouse_id, sl.available_qty`,
+              [
+                expRows.map((r) => r.skuId),
+                expRows.map((r) => r.warehouseId),
+                expRows.map((r) => r.qty),
+              ],
+            );
+            const availMap = new Map(
+              updatedRes.rows.map((r) => [`${r.sku_id}:${r.warehouse_id}`, Number(r.available_qty)]),
+            );
+            const wacMap = await this.readCurrentWacMap(tx, sortedLines);
+
+            await this.batchInsertLedgerRows(
+              tx,
+              sortedLines.map((line) => {
+                const key = `${line.skuId}:${line.warehouseId}`;
+                const currentWac = wacMap.get(key) ?? 0;
+                return {
+                  skuId: line.skuId,
+                  warehouseId: line.warehouseId,
+                  deltaAvailable: line.qty,
+                  deltaReserved: -line.qty,
+                  balanceAvailableAfter: availMap.get(key) ?? line.qty,
+                  unitCostVnd: currentWac,
+                  totalValueVnd: 0,
+                  wacAfterVnd: currentWac,
+                  reason: InventoryLedgerReason.RELEASE_EXPIRED,
+                  referenceType: 'RESERVATION',
+                  referenceId: candidate.reference_id,
+                  note: `Tự động nhả giữ chỗ quá hạn 15 phút tại ${line.warehouseCode}`,
+                };
+              }),
             );
           }
 
@@ -2036,7 +2026,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           }
 
           const releaseBatch = [...skuAgg.entries()]
-            .sort(([a], [b]) => a.localeCompare(b))
+            .sort(([a], [b]) => compareUuidAsc(a, b))
             .map(([skuId, qty]) => ({ skuId, qty }));
           const releasedRedis = await this.redis.atomicRelease(releaseBatch);
           if (!releasedRedis) {
@@ -2054,6 +2044,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       }));
 
       if (restoredSkus.length > 0) {
+        this.rabbitmq.notifyOutboxNewEvent?.();
         const eventPayload = {
           eventId: crypto.randomUUID(),
           eventName: 'inventory.availability.changed',
@@ -2096,7 +2087,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
   }> {
     this.assertNonProductionTestHelper();
 
-    if (!UUID_REGEX.test(input.skuId)) {
+    if (!isValidUuid(input.skuId)) {
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
@@ -2387,88 +2378,52 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       const wacAfter = newOnHandVal > 0 ? Math.round(newTotalVal / newOnHandVal) : currentWac;
 
       if (deltaAvailable !== 0 && (valRow || currentWac > 0 || newOnHandVal > 0)) {
-        await tx.query(
-          `INSERT INTO sku_valuations (
-            sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-            total_inventory_value_vnd, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, NOW())
-          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-            on_hand_qty = EXCLUDED.on_hand_qty,
-            weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-            total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-            updated_at = NOW()`,
-          [skuMeta.skuId, warehouse.id, newOnHandVal, wacAfter, newTotalVal],
-        );
+        await upsertSkuValuationTx(tx, {
+          skuId: skuMeta.skuId,
+          warehouseId: warehouse.id,
+          onHandQty: newOnHandVal,
+          weightedAvgCostVnd: wacAfter,
+          totalInventoryValueVnd: newTotalVal,
+        });
 
         if (deltaAvailable > 0) {
-          await tx.query(
-            `INSERT INTO inventory_cost_lots (
-              lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-              batch_code, received_at, initial_qty, remaining_qty,
-              landed_unit_cost_vnd, created_at
-            ) VALUES ($1, $2, $3, NULL, NULL, $4, NOW(), $5, $5, $6, NOW())`,
-            [crypto.randomUUID(), skuMeta.skuId, warehouse.id, adjRef, deltaAvailable, currentWac],
-          );
+          await insertCostLotTx(tx, {
+            skuId: skuMeta.skuId,
+            warehouseId: warehouse.id,
+            batchCode: adjRef,
+            qty: deltaAvailable,
+            landedUnitCostVnd: currentWac,
+          });
         } else {
-          let toConsume = Math.abs(deltaAvailable);
-          const openLots = await tx.query<InventoryCostLotRow>(
-            `SELECT * FROM inventory_cost_lots
-             WHERE sku_id = $1 AND warehouse_id = $2 AND remaining_qty > 0
-             ORDER BY received_at ASC, created_at ASC, lot_id ASC
-             FOR UPDATE`,
-            [skuMeta.skuId, warehouse.id],
-          );
-          for (const lot of openLots.rows) {
-            if (toConsume <= 0) break;
-            const take = Math.min(toConsume, Number(lot.remaining_qty));
-            if (take > 0) {
-              await tx.query(
-                `UPDATE inventory_cost_lots
-                 SET remaining_qty = remaining_qty - $1
-                 WHERE lot_id = $2 AND remaining_qty >= $1`,
-                [take, lot.lot_id],
-              );
-              toConsume -= take;
-            }
-          }
+          await consumeFifoCostLotsTx(tx, {
+            skuId: skuMeta.skuId,
+            warehouseId: warehouse.id,
+            qty: Math.abs(deltaAvailable),
+          });
         }
       }
 
-      const ledgerInsert = await tx.query<{ created_at: Date | string }>(
-        `INSERT INTO inventory_ledger (
-          id, sku_id, warehouse_id,
-          delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-          balance_available_after, before_qty, after_qty,
-          unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-          reason, reason_code, reference_type, reference_id, actor_id, actor_email, note, created_at
-        ) VALUES (
-          $1, $2, $3,
-          $4, 0, 0, $5, 0,
-          $6, $7, $8,
-          $15, $16, $17, $11,
-          $9, $10, 'ADJUSTMENT', $11, $12, $13, $14, NOW()
-        )
-        RETURNING created_at`,
-        [
-          ledgerId,
-          skuMeta.skuId,
-          warehouse.id,
-          deltaAvailable,
-          deltaDamaged,
-          nextAvailable,
-          prevAvailable,
-          nextAvailable,
-          InventoryLedgerReason.ADJUSTMENT,
-          reasonCode,
-          adjRef,
-          input.actorId ?? null,
-          input.actorEmail ?? null,
-          ledgerNote,
-          currentWac,
-          adjValueDelta,
-          wacAfter,
-        ],
-      );
+      const ledgerInserted = await insertInventoryLedgerRowTx(tx, {
+        id: ledgerId,
+        skuId: skuMeta.skuId,
+        warehouseId: warehouse.id,
+        deltaAvailable,
+        deltaDamaged,
+        balanceAvailableAfter: nextAvailable,
+        beforeQty: prevAvailable,
+        afterQty: nextAvailable,
+        unitCostVnd: currentWac,
+        totalValueVnd: adjValueDelta,
+        wacAfterVnd: wacAfter,
+        batchCode: adjRef,
+        reason: InventoryLedgerReason.ADJUSTMENT,
+        reasonCode,
+        referenceType: 'ADJUSTMENT',
+        referenceId: adjRef,
+        actorId: input.actorId ?? null,
+        actorEmail: input.actorEmail ?? null,
+        note: ledgerNote,
+      });
 
       const ledgerEntry: LedgerAdminViewDto = {
         id: ledgerId,
@@ -2493,7 +2448,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         actorId: input.actorId ?? null,
         actorEmail: input.actorEmail ?? null,
         note: ledgerNote,
-        createdAt: toIso(ledgerInsert.rows[0]?.created_at ?? new Date()),
+        createdAt: ledgerInserted.createdAt,
       };
 
       const totalAvailRes = await tx.query<{ total_avail: number | string }>(
@@ -2531,461 +2486,270 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     return txOutcome.result;
   }
 
-  async createTransfer(input: InventoryTransferInput): Promise<InventoryTransferResult> {
-    const fromCode = normalizeWarehouseCode(input.fromWarehouseCode);
-    const toCode = normalizeWarehouseCode(input.toWarehouseCode);
-    const quantity = Math.trunc(input.quantity);
-
-    if (fromCode === toCode) {
+  /**
+   * Phase C: ACID Batch Warehouse Cycle-Count (`POST /v1/inventory/cycle-count`).
+   * Locks all target `(sku_id, warehouse_id)` rows in deterministic `skuId ASC` order inside
+   * ONE PostgreSQL transaction, computes `delta = countedQty - available_qty`, updates
+   * `available_qty = countedQty` + Moving WAC/FIFO lots, writes `CYCLE_COUNT` ledger entries
+   * sharing `reference_id = CC-...`, resyncs Redis counters, and notifies Catalog on `0 <-> >0` crossings.
+   */
+  async batchCycleCount(
+    input: BatchCycleCountRequestDto,
+    correlationId: string = crypto.randomUUID(),
+  ): Promise<BatchCycleCountResponseDto> {
+    if (!input.items || input.items.length === 0) {
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
-        'Kho xuất (fromWarehouseCode) và kho nhận (toWarehouseCode) không được trùng nhau.',
+        'Phiếu kiểm kê kho hàng loạt cần ít nhất 1 dòng SKU.',
       );
     }
 
-    if (!Number.isInteger(quantity) || quantity <= 0) {
-      throw new ApiDomainException(
-        HttpStatus.BAD_REQUEST,
-        ErrorCode.VALIDATION_ERROR,
-        'Số lượng chuyển kho (quantity) phải lớn hơn 0.',
-      );
-    }
+    const whCode = normalizeWarehouseCode(input.warehouseCode);
+    const batchCode = generateInventoryRef('CC');
+    const countedAt = new Date().toISOString();
+    const customReason = input.reason?.trim() || 'CYCLE_COUNT';
 
     const txOutcome = await this.db.transaction(async (tx) => {
       const whRes = await tx.query<WarehouseRow>(
-        `SELECT * FROM warehouses
-         WHERE UPPER(code) = ANY($1::text[])
-         ORDER BY id ASC`,
-        [[fromCode, toCode]],
+        'SELECT * FROM warehouses WHERE UPPER(code) = $1 LIMIT 1',
+        [whCode],
       );
-      const fromWh = whRes.rows.find((w) => w.code.toUpperCase() === fromCode);
-      const toWh = whRes.rows.find((w) => w.code.toUpperCase() === toCode);
-
-      if (!fromWh) {
+      if (whRes.rows.length === 0) {
         throw new ApiDomainException(
           HttpStatus.NOT_FOUND,
           ErrorCode.NOT_FOUND,
-          `Không tìm thấy kho xuất "${input.fromWarehouseCode}".`,
+          `Không tìm thấy kho "${input.warehouseCode}".`,
         );
       }
-      if (!toWh) {
-        throw new ApiDomainException(
-          HttpStatus.NOT_FOUND,
-          ErrorCode.NOT_FOUND,
-          `Không tìm thấy kho nhận "${input.toWarehouseCode}".`,
-        );
-      }
-      if (!fromWh.is_active) {
+      const warehouse = whRes.rows[0];
+      if (!warehouse.is_active) {
         throw new ApiDomainException(
           HttpStatus.BAD_REQUEST,
           ErrorCode.VALIDATION_ERROR,
-          `Kho xuất "${fromWh.code}" hiện đang tạm ngưng hoạt động.`,
-        );
-      }
-      if (!toWh.is_active) {
-        throw new ApiDomainException(
-          HttpStatus.BAD_REQUEST,
-          ErrorCode.VALIDATION_ERROR,
-          `Kho nhận "${toWh.code}" hiện đang tạm ngưng hoạt động.`,
+          `Kho "${warehouse.code}" hiện đang tạm ngưng hoạt động.`,
         );
       }
 
-      const skuMeta = await this.resolveSkuForMutation(tx, input.sku);
-
-      // Lock both warehouse rows in deterministic warehouse_id ASC order to guarantee zero deadlocks
-      const lockedRes = await tx.query<StockLevelRow>(
-        `SELECT * FROM stock_levels
-         WHERE sku_id = $1 AND warehouse_id = ANY($2::uuid[])
-         ORDER BY warehouse_id ASC
-         FOR UPDATE`,
-        [skuMeta.skuId, [fromWh.id, toWh.id].sort()],
-      );
-
-      const fromRow = lockedRes.rows.find((r) => r.warehouse_id === fromWh.id) ?? null;
-      const toRow = lockedRes.rows.find((r) => r.warehouse_id === toWh.id) ?? null;
-
-      const fromAvailBefore = fromRow ? Number(fromRow.available_qty) : 0;
-      if (!fromRow || fromAvailBefore < quantity) {
-        throw new ApiDomainException(
-          HttpStatus.CONFLICT,
-          ErrorCode.INSUFFICIENT_STOCK,
-          `Tồn kho khả dụng tại ${fromWh.code} (${fromAvailBefore}) không đủ để chuyển ${quantity} sản phẩm.`,
-          {
-            skuId: skuMeta.skuId,
-            fromWarehouseCode: fromWh.code,
-            requestedQty: quantity,
-            availableQty: fromAvailBefore,
-          },
-        );
-      }
-
-      const toAvailBefore = toRow ? Number(toRow.available_qty) : 0;
-      const fromBefore = this.buildStockLevelExtendedDto({
-        skuId: skuMeta.skuId,
-        skuCode: fromRow.sku_code ?? skuMeta.skuCode,
-        productId: fromRow.product_id,
-        warehouse: fromWh,
-        availableQty: fromAvailBefore,
-        reservedQty: Number(fromRow.reserved_qty),
-        committedQty: Number(fromRow.committed_qty),
-        damagedQty: Number(fromRow.damaged_qty ?? 0),
-        safetyThreshold: Number(fromRow.safety_threshold),
-        updatedAt: toIso(fromRow.updated_at),
-      });
-
-      const toBefore = this.buildStockLevelExtendedDto({
-        skuId: skuMeta.skuId,
-        skuCode: toRow?.sku_code ?? fromRow.sku_code ?? skuMeta.skuCode,
-        productId: toRow?.product_id ?? fromRow.product_id,
-        warehouse: toWh,
-        availableQty: toAvailBefore,
-        reservedQty: toRow ? Number(toRow.reserved_qty) : 0,
-        committedQty: toRow ? Number(toRow.committed_qty) : 0,
-        damagedQty: toRow ? Number(toRow.damaged_qty ?? 0) : 0,
-        safetyThreshold: toRow ? Number(toRow.safety_threshold) : Number(fromRow.safety_threshold),
-        updatedAt: toRow ? toIso(toRow.updated_at) : new Date().toISOString(),
-      });
-
-      // Debit source warehouse
-      const debited = await tx.query<StockLevelRow>(
-        `UPDATE stock_levels
-         SET available_qty = available_qty - $1,
-             version = version + 1,
-             updated_at = NOW()
-         WHERE sku_id = $2 AND warehouse_id = $3 AND available_qty >= $1
-         RETURNING *`,
-        [quantity, skuMeta.skuId, fromWh.id],
-      );
-      if (debited.rows.length === 0) {
-        throw new ApiDomainException(
-          HttpStatus.CONFLICT,
-          ErrorCode.INSUFFICIENT_STOCK,
-          `Không thể trừ tồn kho tại ${fromWh.code} do biến động đồng thời.`,
-        );
-      }
-
-      // Credit destination warehouse (upsert if missing)
-      const credited = await tx.query<StockLevelRow>(
-        `INSERT INTO stock_levels (
-          sku_id, warehouse_id, product_id, sku_code,
-          available_qty, reserved_qty, committed_qty, damaged_qty,
-          safety_threshold, version, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, 0, 0, 0, $6, 1, NOW())
-        ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-          available_qty = stock_levels.available_qty + EXCLUDED.available_qty,
-          sku_code = COALESCE(stock_levels.sku_code, EXCLUDED.sku_code),
-          version = stock_levels.version + 1,
-          updated_at = NOW()
-        RETURNING *`,
-        [
-          skuMeta.skuId,
-          toWh.id,
-          fromRow.product_id,
-          fromRow.sku_code ?? skuMeta.skuCode,
-          quantity,
-          Number(fromRow.safety_threshold),
-        ],
-      );
-
-      const fromUpdated = debited.rows[0];
-      const toUpdated = credited.rows[0];
-
-      const fromAfter = this.buildStockLevelExtendedDto({
-        skuId: fromUpdated.sku_id,
-        skuCode: fromUpdated.sku_code ?? skuMeta.skuCode,
-        productId: fromUpdated.product_id,
-        warehouse: fromWh,
-        availableQty: Number(fromUpdated.available_qty),
-        reservedQty: Number(fromUpdated.reserved_qty),
-        committedQty: Number(fromUpdated.committed_qty),
-        damagedQty: Number(fromUpdated.damaged_qty ?? 0),
-        safetyThreshold: Number(fromUpdated.safety_threshold),
-        updatedAt: toIso(fromUpdated.updated_at),
-      });
-
-      const toAfter = this.buildStockLevelExtendedDto({
-        skuId: toUpdated.sku_id,
-        skuCode: toUpdated.sku_code ?? skuMeta.skuCode,
-        productId: toUpdated.product_id,
-        warehouse: toWh,
-        availableQty: Number(toUpdated.available_qty),
-        reservedQty: Number(toUpdated.reserved_qty),
-        committedQty: Number(toUpdated.committed_qty),
-        damagedQty: Number(toUpdated.damaged_qty ?? 0),
-        safetyThreshold: Number(toUpdated.safety_threshold),
-        updatedAt: toIso(toUpdated.updated_at),
-      });
-
-      const transferRef = generateInventoryRef('TRF');
-      const customNote = input.note?.trim();
-      const outNote = customNote
-        ? `Xuất chuyển kho ${fromWh.code} → ${toWh.code} (-${quantity}): ${customNote}`
-        : `Xuất chuyển kho nội bộ ${fromWh.code} → ${toWh.code} (-${quantity})`;
-      const inNote = customNote
-        ? `Nhập chuyển kho ${fromWh.code} → ${toWh.code} (+${quantity}): ${customNote}`
-        : `Nhập chuyển kho nội bộ ${fromWh.code} → ${toWh.code} (+${quantity})`;
-
-      const outId = crypto.randomUUID();
-      const inId = crypto.randomUUID();
-
-      // Synchronize sku_valuations & FIFO cost lots between source & destination warehouses
-      const valsRes = await tx.query<SkuValuationRow>(
-        `SELECT * FROM sku_valuations
-         WHERE sku_id = $1 AND warehouse_id = ANY($2::uuid[])
-         ORDER BY warehouse_id ASC
-         FOR UPDATE`,
-        [skuMeta.skuId, [fromWh.id, toWh.id].sort()],
-      );
-      const fromVal = valsRes.rows.find((v) => v.warehouse_id === fromWh.id) ?? null;
-      const toVal = valsRes.rows.find((v) => v.warehouse_id === toWh.id) ?? null;
-
-      const transferUnitCost = fromVal ? Math.max(0, Number(fromVal.weighted_avg_cost_vnd)) : 0;
-      const transferValueVnd = quantity * transferUnitCost;
-      const fromOnHandBefore = fromVal
-        ? Number(fromVal.on_hand_qty)
-        : fromBefore.availableQty + fromBefore.reservedQty + fromBefore.committedQty;
-      const fromTotalBefore = fromVal
-        ? Number(fromVal.total_inventory_value_vnd)
-        : fromOnHandBefore * transferUnitCost;
-      const fromOnHandAfter = Math.max(0, fromOnHandBefore - quantity);
-      const fromTotalAfter = Math.max(0, fromTotalBefore - transferValueVnd);
-      const fromWacAfter =
-        fromOnHandAfter > 0 ? Math.round(fromTotalAfter / fromOnHandAfter) : transferUnitCost;
-
-      const toOnHandBefore = toVal
-        ? Number(toVal.on_hand_qty)
-        : toBefore.availableQty + toBefore.reservedQty + toBefore.committedQty;
-      const toWacBefore = toVal ? Number(toVal.weighted_avg_cost_vnd) : 0;
-      const toTotalBefore = toVal
-        ? Number(toVal.total_inventory_value_vnd)
-        : toOnHandBefore * toWacBefore;
-      const toWacCalc = computeMovingWacInbound({
-        onHandOld: toOnHandBefore,
-        wacOld: toWacBefore,
-        totalValueOld: toTotalBefore,
-        inboundQty: quantity,
-        effectiveUnitCostVnd: transferUnitCost,
-      });
-
-      if (fromVal || toVal || transferUnitCost > 0) {
-        await tx.query(
-          `INSERT INTO sku_valuations (
-            sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-            total_inventory_value_vnd, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, NOW())
-          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-            on_hand_qty = EXCLUDED.on_hand_qty,
-            weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-            total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-            updated_at = NOW()`,
-          [skuMeta.skuId, fromWh.id, fromOnHandAfter, fromWacAfter, fromTotalAfter],
-        );
-
-        await tx.query(
-          `INSERT INTO sku_valuations (
-            sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-            total_inventory_value_vnd, first_inbound_at, last_inbound_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())
-          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-            on_hand_qty = EXCLUDED.on_hand_qty,
-            weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-            total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-            first_inbound_at = COALESCE(sku_valuations.first_inbound_at, EXCLUDED.first_inbound_at),
-            last_inbound_at = NOW(),
-            updated_at = NOW()`,
-          [
-            skuMeta.skuId,
-            toWh.id,
-            toWacCalc.newOnHandQty,
-            toWacCalc.newWeightedAvgCostVnd,
-            toWacCalc.newTotalValueVnd,
-          ],
-        );
-      }
-
-      // Move FIFO cost lots from source to destination preserving original received_at & batch_code
-      const srcLotsRes = await tx.query<InventoryCostLotRow>(
-        `SELECT * FROM inventory_cost_lots
-         WHERE sku_id = $1 AND warehouse_id = $2 AND remaining_qty > 0
-         ORDER BY received_at ASC, created_at ASC, lot_id ASC
-         FOR UPDATE`,
-        [skuMeta.skuId, fromWh.id],
-      );
-      let remainingTransfer = quantity;
-      let transferredBatchCode: string | null = null;
-      for (const lot of srcLotsRes.rows) {
-        if (remainingTransfer <= 0) break;
-        const moveQty = Math.min(remainingTransfer, Number(lot.remaining_qty));
-        if (moveQty <= 0) continue;
-        await tx.query(
-          `UPDATE inventory_cost_lots
-           SET remaining_qty = remaining_qty - $1
-           WHERE lot_id = $2 AND remaining_qty >= $1`,
-          [moveQty, lot.lot_id],
-        );
-        await tx.query(
-          `INSERT INTO inventory_cost_lots (
-            lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-            batch_code, received_at, initial_qty, remaining_qty,
-            landed_unit_cost_vnd, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, NOW())`,
-          [
-            crypto.randomUUID(),
-            skuMeta.skuId,
-            toWh.id,
-            lot.grn_item_id,
-            lot.supplier_id,
-            lot.batch_code,
-            toIso(lot.received_at),
-            moveQty,
-            Number(lot.landed_unit_cost_vnd),
-          ],
-        );
-        if (!transferredBatchCode) {
-          transferredBatchCode = lot.batch_code;
+      // Deduplicate by resolved SKU ID (last countedQty wins) and sort strictly by skuId ASC for deadlock safety
+      const dedupBySkuId = new Map<
+        string,
+        {
+          skuId: string;
+          skuCode: string | null;
+          productId: string;
+          safetyThreshold: number;
+          countedQty: number;
         }
-        remainingTransfer -= moveQty;
+      >();
+
+      for (const rawItem of input.items) {
+        const countedQty = Math.trunc(rawItem.countedQty);
+        if (!Number.isInteger(countedQty) || countedQty < 0) {
+          throw new ApiDomainException(
+            HttpStatus.BAD_REQUEST,
+            ErrorCode.VALIDATION_ERROR,
+            `Số lượng thực đếm (countedQty) cho SKU "${rawItem.skuId}" phải là số nguyên >= 0.`,
+          );
+        }
+        const skuMeta = await this.resolveSkuForMutation(tx, rawItem.skuCode ?? rawItem.skuId);
+        dedupBySkuId.set(skuMeta.skuId, {
+          skuId: skuMeta.skuId,
+          skuCode: rawItem.skuCode?.trim() || skuMeta.skuCode,
+          productId: skuMeta.productId,
+          safetyThreshold: skuMeta.safetyThreshold,
+          countedQty,
+        });
       }
 
-      const outInsert = await tx.query<{ created_at: Date | string }>(
-        `INSERT INTO inventory_ledger (
-          id, sku_id, warehouse_id,
-          delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-          balance_available_after, before_qty, after_qty,
-          unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-          reason, reason_code, reference_type, reference_id, transfer_ref, actor_id, actor_email, note, created_at
-        ) VALUES (
-          $1, $2, $3,
-          $4, 0, 0, 0, 0,
-          $5, $6, $7,
-          $13, $14, $15, $16,
-          $8, 'INTERNAL_TRANSFER', 'TRANSFER', $9, $9, $10, $11, $12, NOW()
-        )
-        RETURNING created_at`,
-        [
-          outId,
-          skuMeta.skuId,
-          fromWh.id,
-          -quantity,
-          fromAfter.availableQty,
-          fromBefore.availableQty,
-          fromAfter.availableQty,
-          InventoryLedgerReason.TRANSFER_OUT,
-          transferRef,
-          input.actorId ?? null,
-          input.actorEmail ?? null,
-          outNote,
-          transferUnitCost,
-          -transferValueVnd,
-          fromWacAfter,
-          transferredBatchCode ?? transferRef,
-        ],
+      const sortedTargets = Array.from(dedupBySkuId.values()).sort((a, b) =>
+        compareUuidAsc(a.skuId, b.skuId),
       );
 
-      const inInsert = await tx.query<{ created_at: Date | string }>(
-        `INSERT INTO inventory_ledger (
-          id, sku_id, warehouse_id,
-          delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-          balance_available_after, before_qty, after_qty,
-          unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-          reason, reason_code, reference_type, reference_id, transfer_ref, actor_id, actor_email, note, created_at
-        ) VALUES (
-          $1, $2, $3,
-          $4, 0, 0, 0, 0,
-          $5, $6, $7,
-          $13, $14, $15, $16,
-          $8, 'INTERNAL_TRANSFER', 'TRANSFER', $9, $9, $10, $11, $12, NOW()
-        )
-        RETURNING created_at`,
-        [
-          inId,
-          skuMeta.skuId,
-          toWh.id,
-          quantity,
-          toAfter.availableQty,
-          toBefore.availableQty,
-          toAfter.availableQty,
-          InventoryLedgerReason.TRANSFER_IN,
-          transferRef,
-          input.actorId ?? null,
-          input.actorEmail ?? null,
-          inNote,
-          transferUnitCost,
-          transferValueVnd,
-          toWacCalc.newWeightedAvgCostVnd,
-          transferredBatchCode ?? transferRef,
-        ],
-      );
+      let adjustedCount = 0;
+      let unchangedCount = 0;
+      const resultItems: BatchCycleCountResultItemDto[] = [];
+      const changedSkuIds: string[] = [];
+      const availabilityAlerts: Array<{
+        skuId: string;
+        totalAvailable: number;
+        safetyThreshold: number;
+      }> = [];
 
-      const outEntry: LedgerAdminViewDto = {
-        id: outId,
-        skuId: skuMeta.skuId,
-        ...(fromAfter.skuCode ? { skuCode: fromAfter.skuCode } : {}),
-        warehouseId: fromWh.id,
-        warehouseCode: fromWh.code,
-        deltaAvailable: -quantity,
-        deltaReserved: 0,
-        deltaCommitted: 0,
-        deltaDamaged: 0,
-        deltaQty: -quantity,
-        balanceAvailable: fromAfter.availableQty,
-        balanceAvailableAfter: fromAfter.availableQty,
-        beforeQty: fromBefore.availableQty,
-        afterQty: fromAfter.availableQty,
-        reason: InventoryLedgerReason.TRANSFER_OUT,
-        movementType: InventoryLedgerReason.TRANSFER_OUT,
-        reasonCode: 'INTERNAL_TRANSFER',
-        referenceId: transferRef,
-        transferRef,
-        actorId: input.actorId ?? null,
-        actorEmail: input.actorEmail ?? null,
-        note: outNote,
-        createdAt: toIso(outInsert.rows[0]?.created_at ?? new Date()),
-      };
+      for (const target of sortedTargets) {
+        const lockedRes = await tx.query<StockLevelRow>(
+          `SELECT * FROM stock_levels
+           WHERE sku_id = $1 AND warehouse_id = $2
+           FOR UPDATE`,
+          [target.skuId, warehouse.id],
+        );
+        const existing = lockedRes.rows[0] ?? null;
+        const previousQty = existing ? Math.max(0, Number(existing.available_qty)) : 0;
+        const deltaQty = target.countedQty - previousQty;
+        const resolvedSkuCode = existing?.sku_code ?? target.skuCode ?? undefined;
 
-      const inEntry: LedgerAdminViewDto = {
-        id: inId,
-        skuId: skuMeta.skuId,
-        ...(toAfter.skuCode ? { skuCode: toAfter.skuCode } : {}),
-        warehouseId: toWh.id,
-        warehouseCode: toWh.code,
-        deltaAvailable: quantity,
-        deltaReserved: 0,
-        deltaCommitted: 0,
-        deltaDamaged: 0,
-        deltaQty: quantity,
-        balanceAvailable: toAfter.availableQty,
-        balanceAvailableAfter: toAfter.availableQty,
-        beforeQty: toBefore.availableQty,
-        afterQty: toAfter.availableQty,
-        reason: InventoryLedgerReason.TRANSFER_IN,
-        movementType: InventoryLedgerReason.TRANSFER_IN,
-        reasonCode: 'INTERNAL_TRANSFER',
-        referenceId: transferRef,
-        transferRef,
-        actorId: input.actorId ?? null,
-        actorEmail: input.actorEmail ?? null,
-        note: inNote,
-        createdAt: toIso(inInsert.rows[0]?.created_at ?? new Date()),
-      };
+        if (deltaQty === 0) {
+          unchangedCount += 1;
+          resultItems.push({
+            skuId: target.skuId,
+            ...(resolvedSkuCode ? { skuCode: resolvedSkuCode } : {}),
+            previousQty,
+            countedQty: target.countedQty,
+            deltaQty: 0,
+          });
+          continue;
+        }
+
+        adjustedCount += 1;
+        changedSkuIds.push(target.skuId);
+        const prevReserved = existing ? Number(existing.reserved_qty) : 0;
+        const prevCommitted = existing ? Number(existing.committed_qty) : 0;
+        const prevDamaged = existing ? Number(existing.damaged_qty ?? 0) : 0;
+        const threshold = existing ? Number(existing.safety_threshold) : target.safetyThreshold;
+
+        const beforeTotalRes = await tx.query<{ total_avail: number | string }>(
+          'SELECT COALESCE(SUM(available_qty), 0)::int AS total_avail FROM stock_levels WHERE sku_id = $1',
+          [target.skuId],
+        );
+        const beforeTotal = Number(beforeTotalRes.rows[0]?.total_avail ?? previousQty);
+
+        await tx.query<StockLevelRow>(
+          `INSERT INTO stock_levels (
+            sku_id, warehouse_id, product_id, sku_code,
+            available_qty, reserved_qty, committed_qty, damaged_qty,
+            safety_threshold, version, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, 1, NOW())
+          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
+            available_qty = EXCLUDED.available_qty,
+            damaged_qty = EXCLUDED.damaged_qty,
+            sku_code = COALESCE(stock_levels.sku_code, EXCLUDED.sku_code),
+            version = stock_levels.version + 1,
+            updated_at = NOW()
+          RETURNING *`,
+          [
+            target.skuId,
+            warehouse.id,
+            existing?.product_id ?? target.productId,
+            existing?.sku_code ?? target.skuCode,
+            target.countedQty,
+            prevDamaged,
+            threshold,
+          ],
+        );
+
+        const valLockRes = await tx.query<SkuValuationRow>(
+          `SELECT * FROM sku_valuations
+           WHERE sku_id = $1 AND warehouse_id = $2
+           FOR UPDATE`,
+          [target.skuId, warehouse.id],
+        );
+        const valRow = valLockRes.rows[0] ?? null;
+        const currentWac = valRow ? Math.max(0, Number(valRow.weighted_avg_cost_vnd)) : 0;
+        const valOnHandBefore = valRow
+          ? Number(valRow.on_hand_qty)
+          : previousQty + prevReserved + prevCommitted;
+        const totalValBefore = valRow
+          ? Math.max(0, Number(valRow.total_inventory_value_vnd))
+          : valOnHandBefore * currentWac;
+        const valueDelta = deltaQty * currentWac;
+        const newOnHandVal = Math.max(0, valOnHandBefore + deltaQty);
+        const newTotalVal = Math.max(0, totalValBefore + valueDelta);
+        const wacAfter = newOnHandVal > 0 ? Math.round(newTotalVal / newOnHandVal) : currentWac;
+
+        if (valRow || currentWac > 0 || newOnHandVal > 0) {
+          await upsertSkuValuationTx(tx, {
+            skuId: target.skuId,
+            warehouseId: warehouse.id,
+            onHandQty: newOnHandVal,
+            weightedAvgCostVnd: wacAfter,
+            totalInventoryValueVnd: newTotalVal,
+          });
+          if (deltaQty > 0) {
+            await insertCostLotTx(tx, {
+              skuId: target.skuId,
+              warehouseId: warehouse.id,
+              batchCode,
+              qty: deltaQty,
+              landedUnitCostVnd: currentWac,
+            });
+          } else {
+            await consumeFifoCostLotsTx(tx, {
+              skuId: target.skuId,
+              warehouseId: warehouse.id,
+              qty: Math.abs(deltaQty),
+            });
+          }
+        }
+
+        const ledgerNote =
+          input.note?.trim() ||
+          `Kiểm kê kho [${customReason}] tại ${warehouse.code}: thực đếm ${target.countedQty} (trước ${previousQty}, chênh lệch ${deltaQty > 0 ? `+${deltaQty}` : deltaQty})`;
+
+        await insertInventoryLedgerRowTx(tx, {
+          id: crypto.randomUUID(),
+          skuId: target.skuId,
+          warehouseId: warehouse.id,
+          deltaAvailable: deltaQty,
+          balanceAvailableAfter: target.countedQty,
+          beforeQty: previousQty,
+          afterQty: target.countedQty,
+          unitCostVnd: currentWac,
+          totalValueVnd: valueDelta,
+          wacAfterVnd: wacAfter,
+          batchCode,
+          reason: InventoryLedgerReason.ADJUSTMENT,
+          reasonCode: 'CYCLE_COUNT',
+          referenceType: 'CYCLE_COUNT',
+          referenceId: batchCode,
+          actorId: input.actorId ?? null,
+          actorEmail: input.actorEmail ?? null,
+          note: ledgerNote,
+        });
+
+        const afterTotalRes = await tx.query<{ total_avail: number | string }>(
+          'SELECT COALESCE(SUM(available_qty), 0)::int AS total_avail FROM stock_levels WHERE sku_id = $1',
+          [target.skuId],
+        );
+        const afterTotal = Number(afterTotalRes.rows[0]?.total_avail ?? target.countedQty);
+        if ((beforeTotal === 0) !== (afterTotal === 0) || beforeTotal !== afterTotal) {
+          availabilityAlerts.push({
+            skuId: target.skuId,
+            totalAvailable: afterTotal,
+            safetyThreshold: threshold,
+          });
+        }
+
+        resultItems.push({
+          skuId: target.skuId,
+          ...(resolvedSkuCode ? { skuCode: resolvedSkuCode } : {}),
+          previousQty,
+          countedQty: target.countedQty,
+          deltaQty,
+        });
+      }
 
       return {
-        skuId: skuMeta.skuId,
-        result: {
-          transferRef,
-          referenceCode: transferRef,
-          fromBefore,
-          fromAfter,
-          toBefore,
-          toAfter,
-          ledgerEntries: [outEntry, inEntry] as [LedgerAdminViewDto, LedgerAdminViewDto],
-        } satisfies InventoryTransferResult,
+        changedSkuIds,
+        availabilityAlerts,
+        response: {
+          batchCode,
+          warehouseCode: warehouse.code,
+          adjustedCount,
+          unchangedCount,
+          items: resultItems,
+          countedAt,
+        } satisfies BatchCycleCountResponseDto,
       };
     });
 
-    await this.resyncRedisCountersFromDb([txOutcome.skuId]);
-    return txOutcome.result;
+    if (txOutcome.changedSkuIds.length > 0) {
+      await this.resyncRedisCountersFromDb(txOutcome.changedSkuIds);
+    }
+    if (txOutcome.availabilityAlerts.length > 0) {
+      void this.notifyCatalogAvailabilityChanged(txOutcome.availabilityAlerts, correlationId);
+    }
+
+    return txOutcome.response;
   }
 
   async createWarehouse(input: CreateWarehouseInput): Promise<WarehouseAdminViewDto> {
@@ -3048,7 +2812,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     input: UpdateWarehouseInput,
   ): Promise<{ before: WarehouseAdminViewDto; after: WarehouseAdminViewDto }> {
     const trimmed = codeOrId.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
+    const isUuid = isValidUuid(trimmed);
     const normalized = isUuid ? trimmed : normalizeWarehouseCode(trimmed);
 
     const existingRes = await this.db.query<
@@ -3260,39 +3024,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listAdminWarehouses(): Promise<WarehouseAdminViewDto[]> {
-    const res = await this.db.query<
-      WarehouseRow & {
-        total_available: number | string;
-        total_reserved: number | string;
-        total_committed: number | string;
-      }
-    >(
-      `SELECT w.*,
-              COALESCE(SUM(sl.available_qty), 0)::int AS total_available,
-              COALESCE(SUM(sl.reserved_qty), 0)::int AS total_reserved,
-              COALESCE(SUM(sl.committed_qty), 0)::int AS total_committed
-       FROM warehouses w
-       LEFT JOIN stock_levels sl ON sl.warehouse_id = w.id
-       GROUP BY w.id
-       ORDER BY w.priority ASC, w.code ASC`,
-    );
-
-    return res.rows.map((row) => ({
-      id: row.id,
-      code: row.code,
-      name: row.name,
-      warehouseType: row.type,
-      provinceCode: row.province_code,
-      city: row.city || row.province_code,
-      address: row.address,
-      supports2hDelivery: Boolean(row.supports_2h_delivery),
-      isActive: Boolean(row.is_active),
-      priority: Number(row.priority),
-      createdAt: toIso(row.created_at),
-      totalAvailableQty: Number(row.total_available),
-      totalReservedQty: Number(row.total_reserved),
-      totalCommittedQty: Number(row.total_committed),
-    }));
+    return queryAdminWarehouses(this.db);
   }
 
   async listAdminStockLevels(query: {
@@ -3302,68 +3034,16 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     q?: string;
     limit?: number;
   }): Promise<StockLevelAdminExtendedDto[]> {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
+    return queryAdminStockLevels(this.db, query);
+  }
 
-    if (query.warehouseCode && query.warehouseCode.trim()) {
-      params.push(query.warehouseCode.trim().toUpperCase());
-      conditions.push(`UPPER(w.code) = $${params.length}`);
-    }
-
-    if (query.lowStockOnly) {
-      conditions.push('sl.available_qty >= 1 AND sl.available_qty <= sl.safety_threshold');
-    }
-
-    if (query.outOfStockOnly) {
-      conditions.push('sl.available_qty = 0');
-    }
-
-    if (query.q && query.q.trim()) {
-      params.push(`%${query.q.trim()}%`);
-      const p = `$${params.length}`;
-      conditions.push(
-        `(COALESCE(sl.sku_code, '') ILIKE ${p} OR sl.sku_id::text ILIKE ${p} OR sl.product_id::text ILIKE ${p} OR w.code ILIKE ${p} OR w.name ILIKE ${p})`,
-      );
-    }
-
-    const limit = Math.min(Math.max(Number(query.limit ?? 250) || 250, 1), 500);
-    params.push(limit);
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const res = await this.db.query<StockLevelJoinedRow>(
-      `SELECT sl.*,
-              w.code AS warehouse_code,
-              w.name AS warehouse_name,
-              w.type AS warehouse_type,
-              w.priority AS warehouse_priority
-       FROM stock_levels sl
-       INNER JOIN warehouses w ON w.id = sl.warehouse_id
-       ${whereClause}
-       ORDER BY sl.available_qty ASC, w.priority ASC, COALESCE(sl.sku_code, sl.sku_id::text) ASC
-       LIMIT $${params.length}`,
-      params,
-    );
-
-    return res.rows.map((row) => {
-      const avail = Number(row.available_qty);
-      const threshold = Number(row.safety_threshold);
-      return {
-        id: `${row.sku_id}:${row.warehouse_id}`,
-        skuId: row.sku_id,
-        ...(row.sku_code ? { skuCode: row.sku_code } : {}),
-        productId: row.product_id,
-        warehouseId: row.warehouse_id,
-        warehouseCode: row.warehouse_code,
-        warehouseName: row.warehouse_name,
-        availableQty: avail,
-        reservedQty: Number(row.reserved_qty),
-        committedQty: Number(row.committed_qty),
-        damagedQty: Number(row.damaged_qty ?? 0),
-        safetyThreshold: threshold,
-        lowStockWarning: avail >= 1 && avail <= threshold,
-        updatedAt: toIso(row.updated_at),
-      };
-    });
+  async listLowStockSkus(query: {
+    threshold?: number;
+    warehouseCode?: string;
+    limit?: number;
+    includeOutOfStock?: boolean;
+  }): Promise<LowStockSkusResponseDto> {
+    return queryLowStockSkus(this.db, query);
   }
 
   async rmaRestock(
@@ -3372,7 +3052,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     traceparent?: string,
     externalTx?: AtelierDbExecutor,
   ): Promise<RmaRestockResult> {
-    if (!UUID_REGEX.test(input.skuId)) {
+    if (!isValidUuid(input.skuId)) {
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
@@ -3383,7 +3063,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     const txResult = await this.runWithTx(externalTx, async (tx) => {
       // Resolve target warehouse (explicit warehouseId > warehouseCode > HN_ATELIER > highest priority active)
       let wh: WarehouseRow | null = null;
-      if (input.warehouseId && UUID_REGEX.test(input.warehouseId.trim())) {
+      if (input.warehouseId && isValidUuid(input.warehouseId.trim())) {
         const byId = await tx.query<WarehouseRow>(
           'SELECT * FROM warehouses WHERE id = $1 LIMIT 1',
           [input.warehouseId.trim()],
@@ -3531,26 +3211,14 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         wacAfterVnd = wacCalc.newWeightedAvgCostVnd;
         ledgerTotalValueVnd = wacCalc.inboundTotalValueVnd;
 
-        await tx.query(
-          `INSERT INTO sku_valuations (
-            sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-            total_inventory_value_vnd, first_inbound_at, last_inbound_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())
-          ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-            on_hand_qty = EXCLUDED.on_hand_qty,
-            weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-            total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-            first_inbound_at = COALESCE(sku_valuations.first_inbound_at, EXCLUDED.first_inbound_at),
-            last_inbound_at = NOW(),
-            updated_at = NOW()`,
-          [
-            input.skuId,
-            wh.id,
-            wacCalc.newOnHandQty,
-            wacCalc.newWeightedAvgCostVnd,
-            wacCalc.newTotalValueVnd,
-          ],
-        );
+        await upsertSkuValuationTx(tx, {
+          skuId: input.skuId,
+          warehouseId: wh.id,
+          onHandQty: wacCalc.newOnHandQty,
+          weightedAvgCostVnd: wacCalc.newWeightedAvgCostVnd,
+          totalInventoryValueVnd: wacCalc.newTotalValueVnd,
+          touchInboundTimestamps: true,
+        });
 
         // Restore original FIFO lot if it has room (preserving original aging), else create restored lot
         const matchingLotRes = await tx.query<InventoryCostLotRow>(
@@ -3573,56 +3241,35 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
             [input.qty, matchingLot.lot_id],
           );
         } else {
-          await tx.query(
-            `INSERT INTO inventory_cost_lots (
-              lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-              batch_code, received_at, initial_qty, remaining_qty,
-              landed_unit_cost_vnd, created_at
-            ) VALUES ($1, $2, $3, NULL, $4, $5, NOW(), $6, $6, $7, NOW())`,
-            [
-              crypto.randomUUID(),
-              input.skuId,
-              wh.id,
-              matchingLot?.supplier_id ?? null,
-              batchCode,
-              input.qty,
-              unitCostVnd,
-            ],
-          );
+          await insertCostLotTx(tx, {
+            skuId: input.skuId,
+            warehouseId: wh.id,
+            supplierId: matchingLot?.supplier_id ?? null,
+            batchCode,
+            qty: input.qty,
+            landedUnitCostVnd: unitCostVnd,
+          });
         }
 
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id, actor_id, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            $4, 0, 0, 0, 0,
-            $5, $6, $5,
-            $7, $8, $9, $10,
-            $11, $11, 'RMA', $12, $13, $14, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            input.skuId,
-            wh.id,
-            input.qty,
-            newAvail,
-            prevAvailable,
-            unitCostVnd,
-            ledgerTotalValueVnd,
-            wacAfterVnd,
-            batchCode,
-            InventoryLedgerReason.RMA_RESTOCK,
-            referenceId,
-            input.actorId ?? null,
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: input.skuId,
+          warehouseId: wh.id,
+          deltaAvailable: input.qty,
+          balanceAvailableAfter: newAvail,
+          beforeQty: prevAvailable,
+          afterQty: newAvail,
+          unitCostVnd,
+          totalValueVnd: ledgerTotalValueVnd,
+          wacAfterVnd,
+          batchCode,
+          reason: InventoryLedgerReason.RMA_RESTOCK,
+          referenceType: 'RMA',
+          referenceId,
+          actorId: input.actorId ?? null,
+          note:
             input.note ??
-              `Hoàn nhập kho tái bán từ RMA (+${input.qty}) lô ${batchCode} tại ${wh.code} (đơn giá ${unitCostVnd}đ)`,
-          ],
-        );
+            `Hoàn nhập kho tái bán từ RMA (+${input.qty}) lô ${batchCode} tại ${wh.code} (đơn giá ${unitCostVnd}đ)`,
+        });
 
         // Stage 8: Emit inventory.stock.replenished via Transactional Outbox on RMA restock
         if (input.qty > 0 && newAvail > 0) {
@@ -3659,39 +3306,25 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
           });
         }
       } else {
-        // Non-restockable RMA return -> increment damaged_qty & record SHRINKAGE_WRITE_OFF loss
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id, actor_id, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            0, 0, 0, $4, 0,
-            $5, $6, $5,
-            $7, $8, $9, $10,
-            $11, $11, 'RMA_SHRINKAGE', $12, $13, $14, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            input.skuId,
-            wh.id,
-            input.qty,
-            newAvail,
-            prevAvailable,
-            unitCostVnd,
-            ledgerTotalValueVnd,
-            wacAfterVnd,
-            batchCode,
-            InventoryLedgerReason.SHRINKAGE_WRITE_OFF,
-            referenceId,
-            input.actorId ?? null,
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: input.skuId,
+          warehouseId: wh.id,
+          deltaDamaged: input.qty,
+          balanceAvailableAfter: newAvail,
+          beforeQty: prevAvailable,
+          afterQty: newAvail,
+          unitCostVnd,
+          totalValueVnd: ledgerTotalValueVnd,
+          wacAfterVnd,
+          batchCode,
+          reason: InventoryLedgerReason.SHRINKAGE_WRITE_OFF,
+          referenceType: 'RMA_SHRINKAGE',
+          referenceId,
+          actorId: input.actorId ?? null,
+          note:
             input.note ??
-              `Ghi nhận hàng RMA lỗi/hỏng không tái bán (+${input.qty} damaged, tổn thất ${ledgerTotalValueVnd}đ) tại ${wh.code}`,
-          ],
-        );
+            `Ghi nhận hàng RMA lỗi/hỏng không tái bán (+${input.qty} damaged, tổn thất ${ledgerTotalValueVnd}đ) tại ${wh.code}`,
+        });
       }
 
       return {
@@ -3713,18 +3346,14 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (!externalTx && input.restockable && !txResult.idempotentReplay) {
+      this.rabbitmq.notifyOutboxNewEvent?.();
       const synced = await this.resyncRedisCountersFromDb([input.skuId]);
       const totalAvail = synced.get(input.skuId) ?? txResult.availableQty;
       if (this.config.catalogServiceUrl) {
-        void fetch(`${this.config.catalogServiceUrl}/v1/catalog/internal/stock-replenished`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-internal-secret': this.config.internalServiceSecret,
-            'X-Correlation-Id': correlationId,
-            traceparent: createChildTraceparent(traceparent),
-          },
-          body: JSON.stringify({
+        void postInternalJsonNonFatal(
+          `${this.config.catalogServiceUrl}/v1/catalog/internal/stock-replenished`,
+          this.config.internalServiceSecret,
+          {
             skuIds: [input.skuId],
             productIds: [txResult.productId],
             items: [
@@ -3735,22 +3364,17 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
                 availableQty: totalAvail,
               },
             ],
-          }),
-        }).catch(() => undefined);
+          },
+          { correlationId, traceparent },
+        );
       }
 
-      // Stage 8: Non-blocking notify-review Back-in-Stock trigger on RMA restock
       if (this.config.notifyReviewServiceUrl && totalAvail > 0) {
         const sizeCode = extractSizeCodeFromSku(txResult.skuCode);
-        void fetch(`${this.config.notifyReviewServiceUrl}/internal/notify/stock-replenished`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-internal-secret': this.config.internalServiceSecret,
-            'X-Correlation-Id': correlationId,
-            traceparent: createChildTraceparent(traceparent),
-          },
-          body: JSON.stringify({
+        void postInternalJsonNonFatal(
+          `${this.config.notifyReviewServiceUrl}/internal/notify/stock-replenished`,
+          this.config.internalServiceSecret,
+          {
             skuId: input.skuId,
             productId: txResult.productId,
             skuCode: txResult.skuCode,
@@ -3770,8 +3394,9 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
               },
             ],
             replenishedAt: new Date().toISOString(),
-          }),
-        }).catch(() => undefined);
+          },
+          { correlationId, traceparent },
+        );
       }
     }
 
@@ -3822,26 +3447,53 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
       }
 
       const seen = new Set<string>();
+      const validItems: Array<{
+        skuId: string;
+        productId: string;
+        skuCode: string;
+        defaultQty?: number;
+      }> = [];
       for (const item of skus) {
         const skuId = item.skuId.trim();
         const productId = item.productId.trim();
-        if (!UUID_REGEX.test(skuId) || !UUID_REGEX.test(productId) || seen.has(skuId)) {
+        if (!isValidUuid(skuId) || !isValidUuid(productId) || seen.has(skuId)) {
           continue;
         }
         seen.add(skuId);
+        validItems.push({
+          skuId,
+          productId,
+          skuCode: item.skuCode?.trim() || skuId.slice(0, 12).toUpperCase(),
+          defaultQty: item.defaultQty,
+        });
+      }
 
-        const existing = await tx.query<{ cnt: string | number }>(
-          'SELECT COUNT(*)::int AS cnt FROM stock_levels WHERE sku_id = $1',
-          [skuId],
+      const existingSet = new Set<string>();
+      if (validItems.length > 0) {
+        const existingRes = await tx.query<{ sku_id: string }>(
+          'SELECT DISTINCT sku_id FROM stock_levels WHERE sku_id = ANY($1::uuid[])',
+          [validItems.map((i) => i.skuId)],
         );
-        if (Number(existing.rows[0]?.cnt ?? 0) > 0) {
+        for (const r of existingRes.rows) existingSet.add(r.sku_id);
+      }
+
+      const stockRowsToInsert: Array<{
+        skuId: string;
+        warehouseId: string;
+        productId: string;
+        skuCode: string;
+        qty: number;
+        safetyThreshold: number;
+      }> = [];
+      const syncLedgerRows: Parameters<InventoryService['batchInsertLedgerRows']>[1] = [];
+
+      for (const item of validItems) {
+        if (existingSet.has(item.skuId)) {
           skippedExistingCount += 1;
           continue;
         }
 
-        const skuCode = item.skuCode?.trim() || skuId.slice(0, 12).toUpperCase();
-        const isFlagshipLowM = FLAGSHIP_LOW_STOCK_M_CODES.has(skuCode.toUpperCase());
-
+        const isFlagshipLowM = FLAGSHIP_LOW_STOCK_M_CODES.has(item.skuCode.toUpperCase());
         let placements: Array<{ warehouseId: string; code: string; qty: number }>;
         let safetyThreshold: number;
         let totalAvail: number;
@@ -3875,35 +3527,51 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
         }
 
         for (const p of placements) {
-          await tx.query(
-            `INSERT INTO stock_levels (
-              sku_id, warehouse_id, product_id, sku_code,
-              available_qty, reserved_qty, committed_qty, damaged_qty,
-              safety_threshold, version, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, 0, 0, 0, $6, 1, NOW())
-            ON CONFLICT (sku_id, warehouse_id) DO NOTHING`,
-            [skuId, p.warehouseId, productId, skuCode, p.qty, safetyThreshold],
-          );
-
-          await tx.query(
-            `INSERT INTO inventory_ledger (
-              id, sku_id, warehouse_id, delta_available, delta_reserved, delta_committed,
-              balance_available_after, reason, reference_id, note, created_at
-            ) VALUES ($1, $2, $3, $4, 0, 0, $4, $5, $6, $7, NOW())`,
-            [
-              crypto.randomUUID(),
-              skuId,
-              p.warehouseId,
-              p.qty,
-              InventoryLedgerReason.INITIAL_SEED,
-              'SYNC_CATALOG_SKUS',
-              `Đồng bộ tồn kho danh mục ${skuCode} tại ${p.code}`,
-            ],
-          );
+          stockRowsToInsert.push({
+            skuId: item.skuId,
+            warehouseId: p.warehouseId,
+            productId: item.productId,
+            skuCode: item.skuCode,
+            qty: p.qty,
+            safetyThreshold,
+          });
+          syncLedgerRows.push({
+            skuId: item.skuId,
+            warehouseId: p.warehouseId,
+            deltaAvailable: p.qty,
+            balanceAvailableAfter: p.qty,
+            reason: InventoryLedgerReason.INITIAL_SEED,
+            referenceId: 'SYNC_CATALOG_SKUS',
+            note: `Đồng bộ tồn kho danh mục ${item.skuCode} tại ${p.code}`,
+          });
         }
 
         insertedSkuCount += 1;
-        insertedForRedis.push({ skuId, totalAvail });
+        insertedForRedis.push({ skuId: item.skuId, totalAvail });
+      }
+
+      if (stockRowsToInsert.length > 0) {
+        await tx.query(
+          `INSERT INTO stock_levels (
+            sku_id, warehouse_id, product_id, sku_code,
+            available_qty, reserved_qty, committed_qty, damaged_qty,
+            safety_threshold, version, updated_at
+          )
+          SELECT u.sku_id, u.warehouse_id, u.product_id, u.sku_code,
+                 u.qty, 0, 0, 0, u.safety_threshold, 1, NOW()
+          FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::int[], $6::int[])
+            AS u(sku_id, warehouse_id, product_id, sku_code, qty, safety_threshold)
+          ON CONFLICT (sku_id, warehouse_id) DO NOTHING`,
+          [
+            stockRowsToInsert.map((r) => r.skuId),
+            stockRowsToInsert.map((r) => r.warehouseId),
+            stockRowsToInsert.map((r) => r.productId),
+            stockRowsToInsert.map((r) => r.skuCode),
+            stockRowsToInsert.map((r) => r.qty),
+            stockRowsToInsert.map((r) => r.safetyThreshold),
+          ],
+        );
+        await this.batchInsertLedgerRows(tx, syncLedgerRows);
       }
 
       const distinctRes = await tx.query<{ cnt: string | number }>(
@@ -3925,55 +3593,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getOpsSummary(): Promise<InventoryOpsSummaryDto> {
-    const [skuAggRes, activeResRes, aiPoRes] = await Promise.all([
-      this.db.query<{
-        total_skus: string | number;
-        low_stock_count: string | number;
-        out_of_stock_count: string | number;
-        total_available_qty: string | number;
-        total_reserved_qty: string | number;
-        total_committed_qty: string | number;
-        total_damaged_qty: string | number;
-      }>(
-        `WITH sku_totals AS (
-           SELECT sku_id,
-                  SUM(available_qty)::int AS avail,
-                  SUM(reserved_qty)::int AS resv,
-                  SUM(committed_qty)::int AS comm,
-                  SUM(damaged_qty)::int AS dmg,
-                  MAX(safety_threshold)::int AS threshold
-           FROM stock_levels
-           GROUP BY sku_id
-         )
-         SELECT COUNT(*)::int AS total_skus,
-                COUNT(*) FILTER (WHERE avail >= 1 AND avail <= threshold)::int AS low_stock_count,
-                COUNT(*) FILTER (WHERE avail = 0)::int AS out_of_stock_count,
-                COALESCE(SUM(avail), 0)::int AS total_available_qty,
-                COALESCE(SUM(resv), 0)::int AS total_reserved_qty,
-                COALESCE(SUM(comm), 0)::int AS total_committed_qty,
-                COALESCE(SUM(dmg), 0)::int AS total_damaged_qty
-         FROM sku_totals`,
-      ),
-      this.db.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::int AS cnt FROM stock_reservations WHERE status = 'ACTIVE'",
-      ),
-      this.db.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::int AS cnt FROM purchase_orders WHERE status = 'NHAP_AI'",
-      ),
-    ]);
-
-    const agg = skuAggRes.rows[0];
-    return {
-      totalSkus: Number(agg?.total_skus ?? 0),
-      lowStockCount: Number(agg?.low_stock_count ?? 0),
-      outOfStockCount: Number(agg?.out_of_stock_count ?? 0),
-      activeReservationsCount: Number(activeResRes.rows[0]?.cnt ?? 0),
-      totalAvailableQty: Number(agg?.total_available_qty ?? 0),
-      totalReservedQty: Number(agg?.total_reserved_qty ?? 0),
-      totalCommittedQty: Number(agg?.total_committed_qty ?? 0),
-      totalDamagedQty: Number(agg?.total_damaged_qty ?? 0),
-      pendingAiDraftPosCount: Number(aiPoRes.rows[0]?.cnt ?? 0),
-    };
+    return queryInventoryOpsSummary(this.db);
   }
 
   async listAdminReservations(query: {
@@ -3981,50 +3601,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     referenceId?: string;
     limit?: number;
   }): Promise<StockReservationAdminDto[]> {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-
-    if (query.status && query.status.trim()) {
-      params.push(query.status.trim().toUpperCase());
-      conditions.push(`status = $${params.length}`);
-    }
-
-    if (query.referenceId && query.referenceId.trim()) {
-      params.push(`%${query.referenceId.trim()}%`);
-      conditions.push(`reference_id ILIKE $${params.length}`);
-    }
-
-    const limit = Math.min(Math.max(Number(query.limit ?? 100) || 100, 1), 300);
-    params.push(limit);
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const res = await this.db.query<ReservationRow>(
-      `SELECT * FROM stock_reservations
-       ${whereClause}
-       ORDER BY created_at DESC
-       LIMIT $${params.length}`,
-      params,
-    );
-
-    const out: StockReservationAdminDto[] = [];
-    for (const row of res.rows) {
-      const items = await this.loadReservationItems(row.id);
-      out.push({
-        id: row.id,
-        referenceId: row.reference_id,
-        reservationType: row.reservation_type,
-        status: row.status,
-        idempotencyKey: row.idempotency_key,
-        warehouseId: items[0]?.warehouseId ?? null,
-        warehouseCode: items[0]?.warehouseCode ?? null,
-        items,
-        expiresAt: toIso(row.expires_at),
-        committedAt: row.committed_at ? toIso(row.committed_at) : null,
-        releasedAt: row.released_at ? toIso(row.released_at) : null,
-        createdAt: toIso(row.created_at),
-      });
-    }
-    return out;
+    return queryAdminReservations(this.db, query);
   }
 
   async listAdminLedger(query: {
@@ -4037,711 +3614,20 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     page?: number;
     limit?: number;
   }): Promise<PaginatedLedgerResult> {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-
-    const rawSku = (query.sku ?? query.skuId)?.trim();
-    if (rawSku) {
-      if (UUID_REGEX.test(rawSku)) {
-        params.push(rawSku);
-        conditions.push(`l.sku_id = $${params.length}`);
-      } else {
-        params.push(`%${rawSku}%`);
-        conditions.push(
-          `(l.sku_id::text ILIKE $${params.length} OR COALESCE(sl_meta.sku_code, '') ILIKE $${params.length})`,
-        );
-      }
-    }
-
-    if (query.warehouseCode && query.warehouseCode.trim()) {
-      params.push(normalizeWarehouseCode(query.warehouseCode));
-      conditions.push(`UPPER(w.code) = $${params.length}`);
-    }
-
-    const rawMovement = (query.movementType ?? query.reason)?.trim();
-    if (rawMovement) {
-      params.push(rawMovement.toUpperCase());
-      conditions.push(`l.reason = $${params.length}`);
-    }
-
-    if (query.referenceId && query.referenceId.trim()) {
-      params.push(`%${query.referenceId.trim()}%`);
-      conditions.push(
-        `(COALESCE(l.reference_id, '') ILIKE $${params.length} OR COALESCE(l.transfer_ref, '') ILIKE $${params.length})`,
-      );
-    }
-
-    const page = Math.max(1, Number.isFinite(Number(query.page)) && Number(query.page) > 0 ? Math.trunc(Number(query.page)) : 1);
-    const defaultLimit = query.page !== undefined ? 50 : 100;
-    const limit = Math.min(
-      Math.max(
-        Number.isFinite(Number(query.limit)) && Number(query.limit) > 0
-          ? Math.trunc(Number(query.limit))
-          : defaultLimit,
-        1,
-      ),
-      500,
-    );
-    const offset = (page - 1) * limit;
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const countRes = await this.db.query<{ cnt: string | number }>(
-      `SELECT COUNT(*)::int AS cnt
-       FROM inventory_ledger l
-       LEFT JOIN warehouses w ON w.id = l.warehouse_id
-       LEFT JOIN LATERAL (
-         SELECT sl.sku_code
-         FROM stock_levels sl
-         WHERE sl.sku_id = l.sku_id AND sl.sku_code IS NOT NULL
-         LIMIT 1
-       ) sl_meta ON TRUE
-       ${whereClause}`,
-      params,
-    );
-    const total = Number(countRes.rows[0]?.cnt ?? 0);
-    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
-
-    const dataParams = [...params, limit, offset];
-    const limitIdx = dataParams.length - 1;
-    const offsetIdx = dataParams.length;
-
-    const res = await this.db.query<LedgerJoinedRow>(
-      `SELECT l.*, w.code AS warehouse_code, sl_meta.sku_code AS sku_code
-       FROM inventory_ledger l
-       LEFT JOIN warehouses w ON w.id = l.warehouse_id
-       LEFT JOIN LATERAL (
-         SELECT sl.sku_code
-         FROM stock_levels sl
-         WHERE sl.sku_id = l.sku_id AND sl.sku_code IS NOT NULL
-         LIMIT 1
-       ) sl_meta ON TRUE
-       ${whereClause}
-       ORDER BY l.created_at DESC
-       LIMIT $${limitIdx}
-       OFFSET $${offsetIdx}`,
-      dataParams,
-    );
-
-    const items: LedgerAdminViewDto[] = res.rows.map((row) => {
-      const deltaAvail = Number(row.delta_available);
-      const availAfter = Number(row.balance_available_after);
-      const computedBefore =
-        row.before_qty !== null && row.before_qty !== undefined
-          ? Number(row.before_qty)
-          : Math.max(0, availAfter - deltaAvail);
-      const computedAfter =
-        row.after_qty !== null && row.after_qty !== undefined
-          ? Number(row.after_qty)
-          : availAfter;
-
-      return {
-        id: row.id,
-        skuId: row.sku_id,
-        ...(row.sku_code ? { skuCode: row.sku_code } : {}),
-        warehouseId: row.warehouse_id,
-        ...(row.warehouse_code ? { warehouseCode: row.warehouse_code } : {}),
-        deltaAvailable: deltaAvail,
-        deltaReserved: Number(row.delta_reserved),
-        deltaCommitted: Number(row.delta_committed),
-        deltaDamaged: Number(row.delta_damaged ?? 0),
-        deltaInTransit: Number(row.delta_in_transit ?? 0),
-        deltaQty: deltaAvail,
-        balanceAvailable: Math.max(0, availAfter),
-        balanceAvailableAfter: availAfter,
-        beforeQty: computedBefore,
-        afterQty: computedAfter,
-        unitCostVnd: Math.max(0, Number(row.unit_cost_vnd ?? 0)),
-        totalValueVnd: Number(row.total_value_vnd ?? 0),
-        wacAfterVnd: Math.max(0, Number(row.wac_after_vnd ?? 0)),
-        batchCode: row.batch_code ?? null,
-        referenceType: row.reference_type ?? null,
-        reason: row.reason,
-        movementType: row.reason,
-        reasonCode: row.reason_code ?? null,
-        referenceId: row.reference_id,
-        transferRef: row.transfer_ref ?? null,
-        actorId: row.actor_id,
-        actorEmail: row.actor_email ?? null,
-        note: row.note,
-        createdAt: toIso(row.created_at),
-      };
-    });
-
-    return {
-      items,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages,
-      },
-    };
+    return queryAdminLedger(this.db, query);
   }
 
-  /**
-   * Stage 5 Admin Stock Card (`GET /v1/inventory/stock-card/:skuId`):
-   * Returns exact Opening Qty/Value, chronological movements, Closing Qty/Value,
-   * and `balanced: true` verifying the Stock Equation:
-   * `Opening + GRN_INBOUND + RMA_RESTOCK + TRANSFER_IN + ADJ_PLUS - OUTBOUND_SHIP - OUTBOUND_RTV - SHRINKAGE - TRANSFER_OUT - ADJ_MINUS === Closing`.
-   */
   async getStockCard(
     skuIdOrCode: string,
     query: StockCardQuery = {},
   ): Promise<StockCardResponseDto> {
-    const rawSku = skuIdOrCode.trim();
-    let resolvedSkuId: string | null = null;
-    let resolvedSkuCode: string | undefined;
-
-    if (UUID_REGEX.test(rawSku)) {
-      resolvedSkuId = rawSku;
-      const metaRes = await this.db.query<{ sku_code: string | null }>(
-        'SELECT sku_code FROM stock_levels WHERE sku_id = $1 AND sku_code IS NOT NULL LIMIT 1',
-        [rawSku],
-      );
-      if (metaRes.rows[0]?.sku_code) {
-        resolvedSkuCode = metaRes.rows[0].sku_code;
-      }
-    } else {
-      const byCodeRes = await this.db.query<{ sku_id: string; sku_code: string | null }>(
-        'SELECT sku_id, sku_code FROM stock_levels WHERE UPPER(sku_code) = UPPER($1) LIMIT 1',
-        [rawSku],
-      );
-      if (byCodeRes.rows.length > 0) {
-        resolvedSkuId = byCodeRes.rows[0].sku_id;
-        resolvedSkuCode = byCodeRes.rows[0].sku_code ?? rawSku.toUpperCase();
-      }
-    }
-
-    if (!resolvedSkuId) {
-      throw new ApiDomainException(
-        HttpStatus.NOT_FOUND,
-        ErrorCode.NOT_FOUND,
-        `Không tìm thấy SKU "${skuIdOrCode}" trong thẻ kho.`,
-      );
-    }
-
-    // Optional warehouse resolution (accepts warehouseId UUID or warehouseCode)
-    let filterWarehouseId: string | null = null;
-    let filterWarehouseCode: string | null = null;
-    if (query.warehouseId && UUID_REGEX.test(query.warehouseId.trim())) {
-      const whRes = await this.db.query<WarehouseRow>(
-        'SELECT * FROM warehouses WHERE id = $1 LIMIT 1',
-        [query.warehouseId.trim()],
-      );
-      if (whRes.rows.length > 0) {
-        filterWarehouseId = whRes.rows[0].id;
-        filterWarehouseCode = whRes.rows[0].code;
-      }
-    } else if (query.warehouseCode && query.warehouseCode.trim()) {
-      const norm = normalizeWarehouseCode(query.warehouseCode);
-      const whRes = await this.db.query<WarehouseRow>(
-        'SELECT * FROM warehouses WHERE UPPER(code) = $1 LIMIT 1',
-        [norm],
-      );
-      if (whRes.rows.length > 0) {
-        filterWarehouseId = whRes.rows[0].id;
-        filterWarehouseCode = whRes.rows[0].code;
-      }
-    }
-
-    const parseIsoDate = (raw?: string): Date | null => {
-      if (!raw || !raw.trim()) return null;
-      const d = new Date(raw.trim());
-      if (Number.isNaN(d.getTime())) {
-        throw new ApiDomainException(
-          HttpStatus.BAD_REQUEST,
-          ErrorCode.VALIDATION_ERROR,
-          `Định dạng ngày không hợp lệ: "${raw}".`,
-        );
-      }
-      return d;
-    };
-
-    const dateFromObj = parseIsoDate(query.dateFrom);
-    const dateToObj = parseIsoDate(query.dateTo);
-    const dateFromMs = dateFromObj ? dateFromObj.getTime() : null;
-    const dateToMs = dateToObj ? dateToObj.getTime() : null;
-
-    const ledgerParams: unknown[] = [resolvedSkuId];
-    let whLedgerClause = '';
-    if (filterWarehouseId) {
-      ledgerParams.push(filterWarehouseId);
-      whLedgerClause = `AND l.warehouse_id = $${ledgerParams.length}`;
-    }
-
-    const ledgerRes = await this.db.query<LedgerJoinedRow>(
-      `SELECT l.*, w.code AS warehouse_code
-       FROM inventory_ledger l
-       LEFT JOIN warehouses w ON w.id = l.warehouse_id
-       WHERE l.sku_id = $1 ${whLedgerClause}
-       ORDER BY l.created_at ASC, l.id ASC`,
-      ledgerParams,
-    );
-
-    const stockParams: unknown[] = [resolvedSkuId];
-    let whStockClause = '';
-    if (filterWarehouseId) {
-      stockParams.push(filterWarehouseId);
-      whStockClause = `AND warehouse_id = $${stockParams.length}`;
-    }
-
-    const stockAggRes = await this.db.query<{
-      available_qty: number | string;
-      reserved_qty: number | string;
-      committed_qty: number | string;
-      in_transit_qty: number | string;
-      damaged_qty: number | string;
-    }>(
-      `SELECT COALESCE(SUM(available_qty), 0)::int AS available_qty,
-              COALESCE(SUM(reserved_qty), 0)::int AS reserved_qty,
-              COALESCE(SUM(committed_qty), 0)::int AS committed_qty,
-              COALESCE(SUM(in_transit_qty), 0)::int AS in_transit_qty,
-              COALESCE(SUM(damaged_qty), 0)::int AS damaged_qty
-       FROM stock_levels
-       WHERE sku_id = $1 ${whStockClause}`,
-      stockParams,
-    );
-
-    const valAggRes = await this.db.query<{
-      on_hand_qty: number | string;
-      total_inventory_value_vnd: number | string;
-      weighted_avg_cost_vnd: number | string;
-    }>(
-      `SELECT COALESCE(SUM(on_hand_qty), 0)::int AS on_hand_qty,
-              COALESCE(SUM(total_inventory_value_vnd), 0)::bigint AS total_inventory_value_vnd,
-              COALESCE(MAX(weighted_avg_cost_vnd), 0)::bigint AS weighted_avg_cost_vnd
-       FROM sku_valuations
-       WHERE sku_id = $1 ${whStockClause}`,
-      stockParams,
-    );
-
-    const availNow = Number(stockAggRes.rows[0]?.available_qty ?? 0);
-    const resvNow = Number(stockAggRes.rows[0]?.reserved_qty ?? 0);
-    const commNow = Number(stockAggRes.rows[0]?.committed_qty ?? 0);
-    const inTransitNow = Number(stockAggRes.rows[0]?.in_transit_qty ?? 0);
-    const dmgNow = Number(stockAggRes.rows[0]?.damaged_qty ?? 0);
-    const onHandNow = availNow + resvNow + commNow;
-
-    const totalValNow = Number(valAggRes.rows[0]?.total_inventory_value_vnd ?? 0);
-    const wacNow =
-      onHandNow > 0
-        ? Math.round(totalValNow / onHandNow)
-        : Number(valAggRes.rows[0]?.weighted_avg_cost_vnd ?? 0);
-
-    let openingQty = 0;
-    let openingValueVnd = 0;
-    let runningQty = 0;
-    let runningValueVnd = 0;
-
-    let equationOpeningQty = 0;
-    let equationOpeningValueVnd = 0;
-    let grnInboundQty = 0;
-    let rmaRestockQty = 0;
-    let transferInQty = 0;
-    let adjustmentPlusQty = 0;
-    let outboundShipQty = 0;
-    let outboundRtvQty = 0;
-    let shrinkageQty = 0;
-    let transferOutQty = 0;
-    let adjustmentMinusQty = 0;
-
-    const movements: StockCardMovementDto[] = [];
-
-    for (const row of ledgerRes.rows) {
-      const createdAtIso = toIso(row.created_at);
-      const createdMs = new Date(createdAtIso).getTime();
-
-      const dAvail = Number(row.delta_available ?? 0);
-      const dResv = Number(row.delta_reserved ?? 0);
-      const dComm = Number(row.delta_committed ?? 0);
-      const dDmg = Number(row.delta_damaged ?? 0);
-      const dInTransit = Number(row.delta_in_transit ?? 0);
-      const netQtyDelta = dAvail + dResv + dComm;
-
-      const unitCostVnd = Math.max(0, Number(row.unit_cost_vnd ?? 0));
-      const rowTotalValueVnd = Number(row.total_value_vnd ?? 0);
-      const sellableValueDelta = netQtyDelta !== 0 ? rowTotalValueVnd : 0;
-
-      if (dateFromMs !== null && createdMs < dateFromMs) {
-        openingQty += netQtyDelta;
-        openingValueVnd += sellableValueDelta;
-        runningQty = openingQty;
-        runningValueVnd = openingValueVnd;
-        equationOpeningQty = openingQty;
-        equationOpeningValueVnd = openingValueVnd;
-        continue;
-      }
-
-      if (dateToMs !== null && createdMs > dateToMs) {
-        continue;
-      }
-
-      runningQty += netQtyDelta;
-      runningValueVnd += sellableValueDelta;
-
-      switch (row.reason) {
-        case InventoryLedgerReason.INITIAL_SEED:
-          equationOpeningQty += Math.max(0, netQtyDelta);
-          equationOpeningValueVnd += Math.max(0, sellableValueDelta);
-          break;
-        case InventoryLedgerReason.GRN_INBOUND:
-          grnInboundQty += Math.max(0, netQtyDelta);
-          break;
-        case InventoryLedgerReason.RMA_RESTOCK:
-          rmaRestockQty += Math.max(0, netQtyDelta);
-          break;
-        case InventoryLedgerReason.TRANSFER_IN:
-          transferInQty += Math.max(0, netQtyDelta);
-          break;
-        case InventoryLedgerReason.ADJUSTMENT:
-          if (netQtyDelta > 0) adjustmentPlusQty += netQtyDelta;
-          else if (netQtyDelta < 0) adjustmentMinusQty += Math.abs(netQtyDelta);
-          break;
-        case InventoryLedgerReason.OUTBOUND_SHIP:
-          outboundShipQty += Math.abs(Math.min(0, netQtyDelta));
-          break;
-        case InventoryLedgerReason.OUTBOUND_RTV:
-          outboundRtvQty += Math.abs(Math.min(0, netQtyDelta));
-          break;
-        case InventoryLedgerReason.SHRINKAGE_WRITE_OFF:
-          shrinkageQty += Math.abs(Math.min(0, netQtyDelta));
-          break;
-        case InventoryLedgerReason.TRANSFER_OUT:
-        case InventoryLedgerReason.TRANSFER_IN_TRANSIT:
-          transferOutQty += Math.abs(Math.min(0, netQtyDelta));
-          break;
-        default:
-          break;
-      }
-
-      movements.push({
-        id: row.id,
-        skuId: row.sku_id,
-        warehouseId: row.warehouse_id,
-        ...(row.warehouse_code ? { warehouseCode: row.warehouse_code } : {}),
-        deltaAvailable: dAvail,
-        deltaReserved: dResv,
-        deltaCommitted: dComm,
-        deltaDamaged: dDmg,
-        deltaInTransit: dInTransit,
-        netQtyDelta,
-        balanceAvailableAfter: Math.max(0, Number(row.balance_available_after ?? 0)),
-        runningQtyAfter: Math.max(0, runningQty),
-        runningValueAfterVnd: Math.max(0, runningValueVnd),
-        unitCostVnd,
-        totalValueVnd: rowTotalValueVnd,
-        wacAfterVnd: Math.max(0, Number(row.wac_after_vnd ?? 0)),
-        batchCode: row.batch_code ?? null,
-        referenceType: row.reference_type ?? null,
-        referenceId: row.reference_id ?? null,
-        reason: row.reason,
-        reasonCode: row.reason,
-        actorId: row.actor_id ?? null,
-        note: row.note ?? null,
-        createdAt: createdAtIso,
-      });
-    }
-
-    const computedClosingQty =
-      equationOpeningQty +
-      grnInboundQty +
-      rmaRestockQty +
-      transferInQty +
-      adjustmentPlusQty -
-      outboundShipQty -
-      outboundRtvQty -
-      shrinkageQty -
-      transferOutQty -
-      adjustmentMinusQty;
-
-    const actualClosingQty = dateToMs === null ? onHandNow : Math.max(0, runningQty);
-    const actualClosingValueVnd = dateToMs === null ? totalValNow : Math.max(0, runningValueVnd);
-    const qtyVariance = computedClosingQty - actualClosingQty;
-    const valueVarianceVnd = dateToMs === null ? runningValueVnd - actualClosingValueVnd : 0;
-    const balanced = qtyVariance === 0 && valueVarianceVnd === 0;
-
-    return {
-      skuId: resolvedSkuId,
-      ...(resolvedSkuCode ? { skuCode: resolvedSkuCode } : {}),
-      warehouseId: filterWarehouseId,
-      warehouseCode: filterWarehouseCode,
-      dateFrom: dateFromObj ? dateFromObj.toISOString() : null,
-      dateTo: dateToObj ? dateToObj.toISOString() : null,
-      openingQty: Math.max(0, dateFromMs === null ? equationOpeningQty : openingQty),
-      openingValueVnd: Math.max(0, dateFromMs === null ? equationOpeningValueVnd : openingValueVnd),
-      closingQty: Math.max(0, actualClosingQty),
-      closingValueVnd: Math.max(0, actualClosingValueVnd),
-      weightedAvgCostVnd: Math.max(0, wacNow),
-      totalInventoryValueVnd: Math.max(0, totalValNow),
-      balanced,
-      currentStock: {
-        availableQty: availNow,
-        reservedQty: resvNow,
-        committedQty: commNow,
-        inTransitQty: inTransitNow,
-        damagedQty: dmgNow,
-        onHandQty: onHandNow,
-      },
-      equation: {
-        openingQty: Math.max(0, equationOpeningQty),
-        grnInboundQty,
-        rmaRestockQty,
-        transferInQty,
-        adjustmentPlusQty,
-        outboundShipQty,
-        outboundRtvQty,
-        shrinkageQty,
-        transferOutQty,
-        adjustmentMinusQty,
-        computedClosingQty,
-        actualClosingQty,
-        qtyVariance,
-        valueVarianceVnd,
-      },
-      movements,
-    };
+    return queryStockCard(this.db, skuIdOrCode, query);
   }
 
-  /**
-   * Stage 5 Admin Inventory Valuations & FIFO Lot Aging (`GET /v1/inventory/valuations`):
-   * Returns Moving WAC, total value, stock buckets (available/reserved/committed/in_transit/damaged),
-   * active FIFO lots, and aging buckets (`0-30`, `31-60`, `61-90`, `90+` days).
-   */
   async getValuations(
     query: InventoryValuationsQuery = {},
   ): Promise<InventoryValuationsResponseDto> {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-
-    if (query.warehouseId && UUID_REGEX.test(query.warehouseId.trim())) {
-      params.push(query.warehouseId.trim());
-      conditions.push(`sl.warehouse_id = $${params.length}`);
-    } else if (query.warehouseCode && query.warehouseCode.trim()) {
-      params.push(normalizeWarehouseCode(query.warehouseCode));
-      conditions.push(`UPPER(w.code) = $${params.length}`);
-    }
-
-    if (query.skuId && query.skuId.trim()) {
-      const rawSku = query.skuId.trim();
-      if (UUID_REGEX.test(rawSku)) {
-        params.push(rawSku);
-        conditions.push(`sl.sku_id = $${params.length}`);
-      } else {
-        params.push(rawSku.toUpperCase());
-        conditions.push(`UPPER(COALESCE(sl.sku_code, '')) = $${params.length}`);
-      }
-    }
-
-    const searchRaw = (query.search ?? query.q)?.trim();
-    if (searchRaw) {
-      params.push(`%${searchRaw}%`);
-      const p = `$${params.length}`;
-      conditions.push(
-        `(COALESCE(sl.sku_code, '') ILIKE ${p} OR sl.sku_id::text ILIKE ${p} OR w.code ILIKE ${p} OR w.name ILIKE ${p})`,
-      );
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const rowsRes = await this.db.query<{
-      sku_id: string;
-      sku_code: string | null;
-      product_id: string;
-      warehouse_id: string;
-      warehouse_code: string;
-      available_qty: number | string;
-      reserved_qty: number | string;
-      committed_qty: number | string;
-      in_transit_qty: number | string;
-      damaged_qty: number | string;
-      stock_updated_at: Date | string;
-      val_on_hand_qty: number | string | null;
-      weighted_avg_cost_vnd: number | string | null;
-      total_inventory_value_vnd: number | string | null;
-      last_grn_unit_cost_vnd: number | string | null;
-      first_inbound_at: Date | string | null;
-      last_inbound_at: Date | string | null;
-      val_updated_at: Date | string | null;
-    }>(
-      `SELECT sl.sku_id,
-              sl.sku_code,
-              sl.product_id,
-              sl.warehouse_id,
-              w.code AS warehouse_code,
-              sl.available_qty,
-              sl.reserved_qty,
-              sl.committed_qty,
-              sl.in_transit_qty,
-              sl.damaged_qty,
-              sl.updated_at AS stock_updated_at,
-              sv.on_hand_qty AS val_on_hand_qty,
-              sv.weighted_avg_cost_vnd,
-              sv.total_inventory_value_vnd,
-              sv.last_grn_unit_cost_vnd,
-              sv.first_inbound_at,
-              sv.last_inbound_at,
-              sv.updated_at AS val_updated_at
-       FROM stock_levels sl
-       INNER JOIN warehouses w ON w.id = sl.warehouse_id
-       LEFT JOIN sku_valuations sv
-         ON sv.sku_id = sl.sku_id AND sv.warehouse_id = sl.warehouse_id
-       ${whereClause}
-       ORDER BY COALESCE(sv.total_inventory_value_vnd, 0) DESC, COALESCE(sl.sku_code, sl.sku_id::text) ASC, w.code ASC
-       LIMIT 500`,
-      params,
-    );
-
-    const matchedKeys = new Set<string>(
-      rowsRes.rows.map((r) => `${r.sku_id}:${r.warehouse_id}`),
-    );
-    const matchedSkuIds = [...new Set(rowsRes.rows.map((r) => r.sku_id))];
-
-    const lotsByKey = new Map<string, InventoryCostLotDto[]>();
-    const allOpenLots: InventoryCostLotDto[] = [];
-    const nowMs = Date.now();
-
-    if (matchedSkuIds.length > 0) {
-      const lotsRes = await this.db.query<InventoryCostLotRow>(
-        `SELECT l.*,
-                w.code AS warehouse_code,
-                sl.sku_code AS sku_code
-         FROM inventory_cost_lots l
-         INNER JOIN warehouses w ON w.id = l.warehouse_id
-         LEFT JOIN stock_levels sl
-           ON sl.sku_id = l.sku_id AND sl.warehouse_id = l.warehouse_id
-         WHERE l.sku_id = ANY($1::uuid[])
-           AND l.remaining_qty > 0
-         ORDER BY l.received_at ASC, l.created_at ASC, l.lot_id ASC`,
-        [matchedSkuIds],
-      );
-
-      for (const lot of lotsRes.rows) {
-        const key = `${lot.sku_id}:${lot.warehouse_id}`;
-        if (!matchedKeys.has(key)) continue;
-
-        const remainingQty = Number(lot.remaining_qty);
-        const landedUnitCostVnd = Math.max(0, Number(lot.landed_unit_cost_vnd));
-        const remainingValueVnd = remainingQty * landedUnitCostVnd;
-        const ageDays = computeAgeDays(lot.received_at, nowMs);
-        const agingBucket = classifyAgingBucket(ageDays);
-
-        const dto: InventoryCostLotDto = {
-          lotId: lot.lot_id,
-          skuId: lot.sku_id,
-          ...(lot.sku_code ? { skuCode: lot.sku_code } : {}),
-          warehouseId: lot.warehouse_id,
-          ...(lot.warehouse_code ? { warehouseCode: lot.warehouse_code } : {}),
-          grnItemId: lot.grn_item_id ?? null,
-          supplierId: lot.supplier_id ?? null,
-          batchCode: lot.batch_code,
-          receivedAt: toIso(lot.received_at),
-          ageDays,
-          agingBucket,
-          initialQty: Number(lot.initial_qty),
-          remainingQty,
-          landedUnitCostVnd,
-          remainingValueVnd,
-          totalValueVnd: remainingValueVnd,
-          createdAt: toIso(lot.created_at),
-        };
-
-        allOpenLots.push(dto);
-        const bucketList = lotsByKey.get(key) ?? [];
-        bucketList.push(dto);
-        lotsByKey.set(key, bucketList);
-      }
-    }
-
-    const distinctSkus = new Set<string>();
-    let totalOnHandQty = 0;
-    let totalAvailableQty = 0;
-    let totalReservedQty = 0;
-    let totalCommittedQty = 0;
-    let totalInTransitQty = 0;
-    let totalDamagedQty = 0;
-    let totalInventoryValueVnd = 0;
-
-    const items: SkuValuationDto[] = rowsRes.rows.map((row) => {
-      const avail = Number(row.available_qty ?? 0);
-      const resv = Number(row.reserved_qty ?? 0);
-      const comm = Number(row.committed_qty ?? 0);
-      const inTransit = Number(row.in_transit_qty ?? 0);
-      const dmg = Number(row.damaged_qty ?? 0);
-      const onHand = avail + resv + comm;
-      const wac = Math.max(0, Number(row.weighted_avg_cost_vnd ?? 0));
-      const totalVal =
-        row.total_inventory_value_vnd !== null && row.total_inventory_value_vnd !== undefined
-          ? Math.max(0, Number(row.total_inventory_value_vnd))
-          : onHand * wac;
-
-      distinctSkus.add(row.sku_id);
-      totalOnHandQty += onHand;
-      totalAvailableQty += avail;
-      totalReservedQty += resv;
-      totalCommittedQty += comm;
-      totalInTransitQty += inTransit;
-      totalDamagedQty += dmg;
-      totalInventoryValueVnd += totalVal;
-
-      const key = `${row.sku_id}:${row.warehouse_id}`;
-      const lots = lotsByKey.get(key) ?? [];
-      const itemAgingBuckets = buildAgingBucketSummaries(
-        lots.map((l) => ({
-          ageDays: l.ageDays ?? 0,
-          remainingQty: l.remainingQty,
-          remainingValueVnd: l.remainingValueVnd ?? 0,
-        })),
-      );
-
-      return {
-        skuId: row.sku_id,
-        ...(row.sku_code ? { skuCode: row.sku_code } : {}),
-        productId: row.product_id,
-        warehouseId: row.warehouse_id,
-        warehouseCode: row.warehouse_code,
-        onHandQty: onHand,
-        availableQty: avail,
-        reservedQty: resv,
-        committedQty: comm,
-        inTransitQty: inTransit,
-        damagedQty: dmg,
-        weightedAvgCostVnd: wac,
-        totalInventoryValueVnd: totalVal,
-        lastGrnUnitCostVnd:
-          row.last_grn_unit_cost_vnd !== null && row.last_grn_unit_cost_vnd !== undefined
-            ? Number(row.last_grn_unit_cost_vnd)
-            : null,
-        firstInboundAt: row.first_inbound_at ? toIso(row.first_inbound_at) : null,
-        lastInboundAt: row.last_inbound_at ? toIso(row.last_inbound_at) : null,
-        updatedAt: toIso(row.val_updated_at ?? row.stock_updated_at),
-        agingBuckets: itemAgingBuckets,
-        lots,
-      };
-    });
-
-    const overallAgingBuckets = buildAgingBucketSummaries(
-      allOpenLots.map((l) => ({
-        ageDays: l.ageDays ?? 0,
-        remainingQty: l.remainingQty,
-        remainingValueVnd: l.remainingValueVnd ?? 0,
-      })),
-    );
-
-    return {
-      summary: {
-        totalSkus: distinctSkus.size,
-        totalOnHandQty,
-        totalAvailableQty,
-        totalReservedQty,
-        totalCommittedQty,
-        totalInTransitQty,
-        totalDamagedQty,
-        totalInventoryValueVnd,
-      },
-      agingBuckets: overallAgingBuckets,
-      fifoLots: allOpenLots,
-      items,
-      generatedAt: new Date(nowMs).toISOString(),
-    };
+    return queryInventoryValuations(this.db, query);
   }
 
   async resyncSkuRedisCounters(skuIds: string[]): Promise<void> {
@@ -4776,12 +3662,112 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     return Math.max(0, Number(res.rows[0]?.weighted_avg_cost_vnd ?? 0));
   }
 
+  private async readCurrentWacMap(
+    tx: AtelierDbExecutor,
+    pairs: ReadonlyArray<{ skuId: string; warehouseId: string }>,
+  ): Promise<Map<string, number>> {
+    const map = new Map<string, number>();
+    if (pairs.length === 0) return map;
+    const skuIds = Array.from(new Set(pairs.map((p) => p.skuId)));
+    const warehouseIds = Array.from(new Set(pairs.map((p) => p.warehouseId)));
+    const res = await tx.query<{
+      sku_id: string;
+      warehouse_id: string;
+      weighted_avg_cost_vnd: number | string;
+    }>(
+      `SELECT sku_id, warehouse_id, weighted_avg_cost_vnd
+       FROM sku_valuations
+       WHERE sku_id = ANY($1::uuid[]) AND warehouse_id = ANY($2::uuid[])`,
+      [skuIds, warehouseIds],
+    );
+    for (const r of res.rows) {
+      map.set(`${r.sku_id}:${r.warehouse_id}`, Math.max(0, Number(r.weighted_avg_cost_vnd ?? 0)));
+    }
+    return map;
+  }
+
+  private async batchInsertLedgerRows(
+    tx: AtelierDbExecutor,
+    rows: Array<{
+      skuId: string;
+      warehouseId: string;
+      deltaAvailable?: number;
+      deltaReserved?: number;
+      deltaCommitted?: number;
+      deltaDamaged?: number;
+      deltaInTransit?: number;
+      balanceAvailableAfter: number;
+      beforeQty?: number | null;
+      afterQty?: number | null;
+      unitCostVnd?: number;
+      totalValueVnd?: number;
+      wacAfterVnd?: number;
+      batchCode?: string | null;
+      reason: InventoryLedgerReasonValue;
+      referenceType?: string | null;
+      referenceId: string;
+      actorId?: string | null;
+      note: string;
+    }>,
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    await tx.query(
+      `INSERT INTO inventory_ledger (
+        id, sku_id, warehouse_id,
+        delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
+        balance_available_after, before_qty, after_qty,
+        unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
+        reason, reason_code, reference_type, reference_id, actor_id, note, created_at
+      )
+      SELECT u.id, u.sku_id, u.warehouse_id,
+             u.delta_available, u.delta_reserved, u.delta_committed, u.delta_damaged, u.delta_in_transit,
+             u.balance_available_after, u.before_qty, u.after_qty,
+             u.unit_cost_vnd, u.total_value_vnd, u.wac_after_vnd, u.batch_code,
+             u.reason, u.reason, u.reference_type, u.reference_id, u.actor_id, u.note, NOW()
+      FROM unnest(
+        $1::uuid[], $2::uuid[], $3::uuid[],
+        $4::int[], $5::int[], $6::int[], $7::int[], $8::int[],
+        $9::int[], $10::int[], $11::int[],
+        $12::bigint[], $13::bigint[], $14::bigint[], $15::text[],
+        $16::text[], $17::text[], $18::text[], $19::text[], $20::text[]
+      ) AS u(
+        id, sku_id, warehouse_id,
+        delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
+        balance_available_after, before_qty, after_qty,
+        unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
+        reason, reference_type, reference_id, actor_id, note
+      )`,
+      [
+        rows.map(() => crypto.randomUUID()),
+        rows.map((r) => r.skuId),
+        rows.map((r) => r.warehouseId),
+        rows.map((r) => r.deltaAvailable ?? 0),
+        rows.map((r) => r.deltaReserved ?? 0),
+        rows.map((r) => r.deltaCommitted ?? 0),
+        rows.map((r) => r.deltaDamaged ?? 0),
+        rows.map((r) => r.deltaInTransit ?? 0),
+        rows.map((r) => r.balanceAvailableAfter),
+        rows.map((r) => r.beforeQty ?? null),
+        rows.map((r) => r.afterQty ?? null),
+        rows.map((r) => r.unitCostVnd ?? 0),
+        rows.map((r) => r.totalValueVnd ?? 0),
+        rows.map((r) => r.wacAfterVnd ?? 0),
+        rows.map((r) => r.batchCode ?? null),
+        rows.map((r) => r.reason),
+        rows.map((r) => r.referenceType ?? null),
+        rows.map((r) => r.referenceId),
+        rows.map((r) => r.actorId ?? null),
+        rows.map((r) => r.note),
+      ],
+    );
+  }
+
   private async resolveSkuForMutation(
     tx: AtelierDbExecutor,
     rawSku: string,
   ): Promise<{ skuId: string; skuCode: string | null; productId: string; safetyThreshold: number }> {
     const trimmed = rawSku.trim();
-    if (UUID_REGEX.test(trimmed)) {
+    if (isValidUuid(trimmed)) {
       const existing = await tx.query<{
         sku_id: string;
         sku_code: string | null;
@@ -4825,86 +3811,17 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     }
     return {
       skuId: byCode.rows[0].sku_id,
-      skuCode: byCode.rows[0].sku_code ?? trimmed.toUpperCase(),
+      skuCode: byCode.rows[0].sku_code ?? String(trimmed).toUpperCase(),
       productId: byCode.rows[0].product_id,
       safetyThreshold: Number(byCode.rows[0].safety_threshold ?? 3),
     };
   }
 
-  private mapWarehouseRow(
-    row: WarehouseRow,
-    totalAvailableQty: number,
-    totalReservedQty: number,
-    totalCommittedQty: number,
-  ): WarehouseAdminViewDto {
-    return {
-      id: row.id,
-      code: row.code,
-      name: row.name,
-      warehouseType: row.type,
-      provinceCode: row.province_code,
-      city: row.city || row.province_code,
-      address: row.address,
-      supports2hDelivery: Boolean(row.supports_2h_delivery),
-      isActive: Boolean(row.is_active),
-      priority: Number(row.priority),
-      createdAt: toIso(row.created_at),
-      totalAvailableQty,
-      totalReservedQty,
-      totalCommittedQty,
-    };
-  }
+  private mapWarehouseRow = mapWarehouseRow;
 
-  private mapJoinedStockRow(row: StockLevelJoinedRow): StockLevelAdminExtendedDto {
-    const avail = Number(row.available_qty);
-    const threshold = Number(row.safety_threshold);
-    return {
-      id: `${row.sku_id}:${row.warehouse_id}`,
-      skuId: row.sku_id,
-      ...(row.sku_code ? { skuCode: row.sku_code } : {}),
-      productId: row.product_id,
-      warehouseId: row.warehouse_id,
-      warehouseCode: row.warehouse_code,
-      warehouseName: row.warehouse_name,
-      availableQty: avail,
-      reservedQty: Number(row.reserved_qty),
-      committedQty: Number(row.committed_qty),
-      damagedQty: Number(row.damaged_qty ?? 0),
-      safetyThreshold: threshold,
-      lowStockWarning: avail >= 1 && avail <= threshold,
-      updatedAt: toIso(row.updated_at),
-    };
-  }
+  private mapJoinedStockRow = mapJoinedStockRow;
 
-  private buildStockLevelExtendedDto(params: {
-    skuId: string;
-    skuCode: string | null;
-    productId: string;
-    warehouse: WarehouseRow;
-    availableQty: number;
-    reservedQty: number;
-    committedQty: number;
-    damagedQty: number;
-    safetyThreshold: number;
-    updatedAt: string;
-  }): StockLevelAdminExtendedDto {
-    return {
-      id: `${params.skuId}:${params.warehouse.id}`,
-      skuId: params.skuId,
-      ...(params.skuCode ? { skuCode: params.skuCode } : {}),
-      productId: params.productId,
-      warehouseId: params.warehouse.id,
-      warehouseCode: params.warehouse.code,
-      warehouseName: params.warehouse.name,
-      availableQty: params.availableQty,
-      reservedQty: params.reservedQty,
-      committedQty: params.committedQty,
-      damagedQty: params.damagedQty,
-      safetyThreshold: params.safetyThreshold,
-      lowStockWarning: params.availableQty >= 1 && params.availableQty <= params.safetyThreshold,
-      updatedAt: params.updatedAt,
-    };
-  }
+  private buildStockLevelExtendedDto = buildStockLevelExtendedDto;
 
   private assertNonProductionTestHelper(): void {
     if (this.config.nodeEnv === 'production') {
@@ -4944,27 +3861,11 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     reservationId: string,
     executor?: AtelierDbExecutor,
   ): Promise<ReservedStockLine[]> {
-    const runner = executor ?? this.db;
-    const res = await runner.query<ReservationItemJoinedRow>(
-      `SELECT sri.id, sri.reservation_id, sri.sku_id, sri.warehouse_id,
-              w.code AS warehouse_code, sri.qty
-       FROM stock_reservation_items sri
-       INNER JOIN warehouses w ON w.id = sri.warehouse_id
-       WHERE sri.reservation_id = $1
-       ORDER BY sri.sku_id ASC, w.code ASC`,
-      [reservationId],
-    );
-
-    return res.rows.map((row) => ({
-      skuId: row.sku_id,
-      qty: Number(row.qty),
-      warehouseId: row.warehouse_id,
-      warehouseCode: row.warehouse_code,
-    }));
+    return loadReservationItemsFromDb(executor ?? this.db, reservationId);
   }
 
   private async warmSkuCountersIfAbsent(skuIds: string[]): Promise<void> {
-    const valid = skuIds.filter((id) => UUID_REGEX.test(id));
+    const valid = skuIds.filter((id) => isValidUuid(id));
     if (valid.length === 0) {
       return;
     }
@@ -4986,7 +3887,7 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
 
   private async fetchDbAvailableTotals(skuIds: string[]): Promise<Map<string, number>> {
     const totals = new Map<string, number>();
-    const valid = [...new Set(skuIds.filter((id) => UUID_REGEX.test(id)))];
+    const valid = [...new Set(skuIds.filter((id) => isValidUuid(id)))];
     if (valid.length === 0) {
       return totals;
     }
@@ -5037,28 +3938,12 @@ export class InventoryService implements OnModuleInit, OnModuleDestroy {
     alerts: Array<{ skuId: string; totalAvailable: number; safetyThreshold: number }>,
     correlationId: string,
   ): Promise<void> {
-    if (!this.config.catalogServiceUrl || alerts.length === 0) {
-      return;
-    }
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 1500);
-      try {
-        await fetch(`${this.config.catalogServiceUrl}/v1/catalog/internal/inventory-changed`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Correlation-Id': correlationId,
-            'x-internal-secret': this.config.internalServiceSecret,
-          },
-          body: JSON.stringify({ alerts }),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
-    } catch {
-      // Non-blocking best-effort notification
-    }
+    if (!this.config.catalogServiceUrl || alerts.length === 0) return;
+    await postInternalJsonNonFatal(
+      `${this.config.catalogServiceUrl}/v1/catalog/internal/inventory-changed`,
+      this.config.internalServiceSecret,
+      { alerts },
+      { correlationId, timeoutMs: 1500 },
+    );
   }
 }

@@ -1,29 +1,28 @@
 import * as crypto from 'node:crypto';
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
 import {
   ErrorCode,
+  EVENT_NAMES,
   InventoryLedgerReason,
+  isValidUuid,
+  toIso,
 } from '@atelier/contracts';
-import type { AtelierDbExecutor } from '@atelier/db-client';
+import { insertOutboxEvent, type AtelierDbExecutor } from '@atelier/db-client';
 import { ApiDomainException } from '../common/api-exception';
+import { INVENTORY_CONFIG_TOKEN, type InventoryConfig } from '../config/env';
 import { InventoryDatabaseService } from '../infra/database.service';
+import { InventoryRabbitMqService } from '../infra/rabbitmq.service';
 import { InventoryRedisService } from '../infra/redis.service';
-import { computeMovingWacInbound } from './inventory-accounting.util';
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const WAREHOUSE_CODE_ALIASES: Record<string, string> = {
-  WH_HN_CENTRAL: 'CENTRAL_WH',
-  HN_CENTRAL: 'CENTRAL_WH',
-  CENTRAL: 'CENTRAL_WH',
-  CENTRAL_WH: 'CENTRAL_WH',
-  WH_HN: 'HN_ATELIER',
-  HN: 'HN_ATELIER',
-  HN_ATELIER: 'HN_ATELIER',
-  WH_HCM: 'HCM_SHOWROOM',
-  HCM: 'HCM_SHOWROOM',
-  HCM_SHOWROOM: 'HCM_SHOWROOM',
-};
+import {
+  compareUuidAsc,
+  computeMovingWacInbound,
+  consumeFifoCostLotsTx,
+  insertCostLotTx,
+  insertInventoryLedgerRowTx,
+  normalizeWarehouseCode,
+  postInternalJsonNonFatal,
+  upsertSkuValuationTx,
+} from './inventory-accounting.util';
 
 export type WarehouseTransferStatusValue =
   | 'DRAFT'
@@ -59,19 +58,6 @@ interface SkuValuationRow {
   on_hand_qty: number | string;
   weighted_avg_cost_vnd: number | string;
   total_inventory_value_vnd: number | string;
-}
-
-interface InventoryCostLotRow {
-  lot_id: string;
-  sku_id: string;
-  warehouse_id: string;
-  grn_item_id: string | null;
-  supplier_id: string | null;
-  batch_code: string;
-  received_at: Date | string;
-  initial_qty: number | string;
-  remaining_qty: number | string;
-  landed_unit_cost_vnd: number | string;
 }
 
 interface TransferredLotSnapshot {
@@ -202,15 +188,6 @@ export interface ReceiveTransferOrderInput {
   }>;
 }
 
-function normalizeWarehouseCode(raw: string): string {
-  const upper = raw.trim().toUpperCase();
-  return WAREHOUSE_CODE_ALIASES[upper] ?? upper;
-}
-
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
 function generateTransferCode(): string {
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
@@ -237,6 +214,11 @@ export class WarehouseTransferService {
   constructor(
     private readonly db: InventoryDatabaseService,
     private readonly redis: InventoryRedisService,
+    @Optional()
+    @Inject(INVENTORY_CONFIG_TOKEN)
+    private readonly config?: InventoryConfig,
+    @Optional()
+    private readonly rabbitmq?: InventoryRabbitMqService,
   ) {}
 
   async listTransferOrders(filters?: {
@@ -381,7 +363,9 @@ export class WarehouseTransferService {
         ],
       );
 
-      const sortedItems = [...mergedBySkuId.values()].sort((a, b) => a.skuId.localeCompare(b.skuId));
+      const sortedItems = [...mergedBySkuId.values()].sort((a, b) =>
+        compareUuidAsc(a.skuId, b.skuId),
+      );
       for (const item of sortedItems) {
         const valRes = await tx.query<{ weighted_avg_cost_vnd: number | string }>(
           `SELECT weighted_avg_cost_vnd
@@ -503,7 +487,11 @@ export class WarehouseTransferService {
       }
 
       const affectedSkuIds: string[] = [];
-      const sortedWhIds = [order.from_warehouse_id, order.to_warehouse_id].sort();
+      const skuAvailDeltaMap = new Map<
+        string,
+        { skuCode: string; deltaAvail: number; safetyThreshold: number }
+      >();
+      const sortedWhIds = [order.from_warehouse_id, order.to_warehouse_id].sort(compareUuidAsc);
 
       for (const item of itemsRes.rows) {
         const qty = Number(item.requested_qty);
@@ -584,6 +572,12 @@ export class WarehouseTransferService {
           );
         }
         const fromAvailAfter = Number(debited.rows[0].available_qty);
+        const prevMeta = skuAvailDeltaMap.get(item.sku_id);
+        skuAvailDeltaMap.set(item.sku_id, {
+          skuCode: item.sku_code,
+          deltaAvail: (prevMeta?.deltaAvail ?? 0) - qty,
+          safetyThreshold: Math.max(1, Number(fromStock.safety_threshold ?? 5)),
+        });
 
         // Increment destination in_transit_qty (upsert if SKU row absent at destination)
         await tx.query(
@@ -609,51 +603,30 @@ export class WarehouseTransferService {
 
         // Update source sku_valuations
         if (fromVal || srcWac > 0) {
-          await tx.query(
-            `INSERT INTO sku_valuations (
-              sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-              total_inventory_value_vnd, updated_at
-            ) VALUES ($1, $2, $3::int, $4::bigint, $5::bigint, NOW())
-            ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-              on_hand_qty = EXCLUDED.on_hand_qty,
-              weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-              total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-              updated_at = NOW()`,
-            [item.sku_id, order.from_warehouse_id, fromOnHandAfter, fromWacAfter, fromTotalAfter],
-          );
+          await upsertSkuValuationTx(tx, {
+            skuId: item.sku_id,
+            warehouseId: order.from_warehouse_id,
+            onHandQty: fromOnHandAfter,
+            weightedAvgCostVnd: fromWacAfter,
+            totalInventoryValueVnd: fromTotalAfter,
+          });
         }
 
         // Consume FIFO lots from source and store lot snapshots on transfer item for destination receive
-        const srcLotsRes = await tx.query<InventoryCostLotRow>(
-          `SELECT * FROM inventory_cost_lots
-           WHERE sku_id = $1 AND warehouse_id = $2 AND remaining_qty > 0
-           ORDER BY received_at ASC, created_at ASC, lot_id ASC
-           FOR UPDATE`,
-          [item.sku_id, order.from_warehouse_id],
-        );
-        let remainingMove = qty;
-        const movedLots: TransferredLotSnapshot[] = [];
-        for (const lot of srcLotsRes.rows) {
-          if (remainingMove <= 0) break;
-          const take = Math.min(remainingMove, Number(lot.remaining_qty));
-          if (take <= 0) continue;
-          await tx.query(
-            `UPDATE inventory_cost_lots
-             SET remaining_qty = remaining_qty - $1::int
-             WHERE lot_id = $2 AND remaining_qty >= $1::int`,
-            [take, lot.lot_id],
-          );
-          movedLots.push({
-            grnItemId: lot.grn_item_id,
-            supplierId: lot.supplier_id,
-            batchCode: lot.batch_code,
-            receivedAt: toIso(lot.received_at),
-            qty: take,
-            remainingToReceive: take,
-            landedUnitCostVnd: Number(lot.landed_unit_cost_vnd),
-          });
-          remainingMove -= take;
-        }
+        const consumedLots = await consumeFifoCostLotsTx(tx, {
+          skuId: item.sku_id,
+          warehouseId: order.from_warehouse_id,
+          qty,
+        });
+        const movedLots: TransferredLotSnapshot[] = consumedLots.map((lot) => ({
+          grnItemId: lot.grnItemId,
+          supplierId: lot.supplierId,
+          batchCode: lot.batchCode,
+          receivedAt: lot.receivedAt,
+          qty: lot.qty,
+          remainingToReceive: lot.qty,
+          landedUnitCostVnd: lot.landedUnitCostVnd,
+        }));
         const primaryBatchCode = movedLots[0]?.batchCode ?? order.transfer_code;
 
         await tx.query(
@@ -667,75 +640,47 @@ export class WarehouseTransferService {
         );
 
         const noteSuffix = opts?.note?.trim() ? ` — ${opts.note.trim()}` : '';
-        // Source ledger entry: TRANSFER_IN_TRANSIT (-available_qty, preserves source WAC)
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id, transfer_ref,
-            actor_id, actor_email, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            $4::int, 0, 0, 0, 0,
-            $5::int, $6::int, $5::int,
-            $7::bigint, $8::bigint, $9::bigint, $10,
-            $11, 'TRANSFER_DISPATCH', 'WAREHOUSE_TRANSFER', $12, $12,
-            $13, $14, $15, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            item.sku_id,
-            order.from_warehouse_id,
-            -qty,
-            fromAvailAfter,
-            fromAvailBefore,
-            srcWac,
-            -transferValueVnd,
-            fromWacAfter,
-            primaryBatchCode,
-            InventoryLedgerReason.TRANSFER_IN_TRANSIT,
-            order.transfer_code,
-            opts?.actorId ?? null,
-            opts?.actorEmail ?? null,
-            `Xuất chuyển kho 2 bước ${order.transfer_code} (${order.from_warehouse_code} → ${order.to_warehouse_code}, -${qty})${noteSuffix}`,
-          ],
-        );
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: item.sku_id,
+          warehouseId: order.from_warehouse_id,
+          deltaAvailable: -qty,
+          balanceAvailableAfter: fromAvailAfter,
+          beforeQty: fromAvailBefore,
+          afterQty: fromAvailAfter,
+          unitCostVnd: srcWac,
+          totalValueVnd: -transferValueVnd,
+          wacAfterVnd: fromWacAfter,
+          batchCode: primaryBatchCode,
+          reason: InventoryLedgerReason.TRANSFER_IN_TRANSIT,
+          reasonCode: 'TRANSFER_DISPATCH',
+          referenceType: 'WAREHOUSE_TRANSFER',
+          referenceId: order.transfer_code,
+          transferRef: order.transfer_code,
+          actorId: opts?.actorId ?? null,
+          actorEmail: opts?.actorEmail ?? null,
+          note: `Xuất chuyển kho 2 bước ${order.transfer_code} (${order.from_warehouse_code} → ${order.to_warehouse_code}, -${qty})${noteSuffix}`,
+        });
 
-        // Destination in-transit tracking ledger row (delta_available = 0, delta_in_transit = +qty)
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id, transfer_ref,
-            actor_id, actor_email, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            0, 0, 0, 0, $4::int,
-            $5::int, $5::int, $5::int,
-            $6::bigint, 0, $7::bigint, $8,
-            $9, 'TRANSFER_IN_TRANSIT_DEST', 'WAREHOUSE_TRANSFER', $10, $10,
-            $11, $12, $13, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            item.sku_id,
-            order.to_warehouse_id,
-            qty,
-            destAvailBefore,
-            srcWac,
-            destWacOld,
-            primaryBatchCode,
-            InventoryLedgerReason.TRANSFER_IN_TRANSIT,
-            order.transfer_code,
-            opts?.actorId ?? null,
-            opts?.actorEmail ?? null,
-            `Hàng đang luân chuyển đến ${order.to_warehouse_code} theo phiếu ${order.transfer_code} (+${qty} in_transit)${noteSuffix}`,
-          ],
-        );
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: item.sku_id,
+          warehouseId: order.to_warehouse_id,
+          deltaInTransit: qty,
+          balanceAvailableAfter: destAvailBefore,
+          beforeQty: destAvailBefore,
+          afterQty: destAvailBefore,
+          unitCostVnd: srcWac,
+          totalValueVnd: 0,
+          wacAfterVnd: destWacOld,
+          batchCode: primaryBatchCode,
+          reason: InventoryLedgerReason.TRANSFER_IN_TRANSIT,
+          reasonCode: 'TRANSFER_IN_TRANSIT_DEST',
+          referenceType: 'WAREHOUSE_TRANSFER',
+          referenceId: order.transfer_code,
+          transferRef: order.transfer_code,
+          actorId: opts?.actorId ?? null,
+          actorEmail: opts?.actorEmail ?? null,
+          note: `Hàng đang luân chuyển đến ${order.to_warehouse_code} theo phiếu ${order.transfer_code} (+${qty} in_transit)${noteSuffix}`,
+        });
       }
 
       await tx.query(
@@ -748,14 +693,27 @@ export class WarehouseTransferService {
         [opts?.actorId ?? null, order.id],
       );
 
+      const availabilityAlerts = await this.recordTransferAvailabilityChangesTx(tx, {
+        warehouseId: order.from_warehouse_id,
+        warehouseCode: order.from_warehouse_code,
+        transferCode: order.transfer_code,
+        skuMeta: skuAvailDeltaMap,
+      });
+
       const reloaded = await this.fetchTransferOrderRow(order.id, tx);
       return {
         dto: await this.hydrateTransferOrder(reloaded!, tx),
         affectedSkuIds,
+        availabilityAlerts,
       };
     });
 
+    this.rabbitmq?.notifyOutboxNewEvent?.();
     await this.resyncRedisCountersFromDb(outcome.affectedSkuIds);
+    await this.notifyCatalogAvailabilityChanged(
+      outcome.availabilityAlerts,
+      `transfer-dispatch:${outcome.dto.transferCode}`,
+    );
     return outcome.dto;
   }
 
@@ -891,6 +849,10 @@ export class WarehouseTransferService {
       });
 
       const affectedSkuIds: string[] = [];
+      const skuAvailDeltaMap = new Map<
+        string,
+        { skuCode: string; deltaAvail: number; safetyThreshold: number }
+      >();
       for (const entry of resolvedLines) {
         const { item, acceptedQty, damagedQty } = entry;
         const totalLineQty = acceptedQty + damagedQty;
@@ -952,6 +914,14 @@ export class WarehouseTransferService {
           );
         }
         const destAvailAfter = Number(updatedStock.rows[0].available_qty);
+        if (acceptedQty > 0) {
+          const prevMeta = skuAvailDeltaMap.get(item.sku_id);
+          skuAvailDeltaMap.set(item.sku_id, {
+            skuCode: item.sku_code,
+            deltaAvail: (prevMeta?.deltaAvail ?? 0) + acceptedQty,
+            safetyThreshold: Math.max(1, Number(destStock.safety_threshold ?? 5)),
+          });
+        }
 
         const wacCalc = computeMovingWacInbound({
           onHandOld,
@@ -963,26 +933,14 @@ export class WarehouseTransferService {
 
         const lotSnapshots = parseLotSnapshots(item.lot_allocations_jsonb);
         if (acceptedQty > 0) {
-          await tx.query(
-            `INSERT INTO sku_valuations (
-              sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
-              total_inventory_value_vnd, first_inbound_at, last_inbound_at, updated_at
-            ) VALUES ($1, $2, $3::int, $4::bigint, $5::bigint, NOW(), NOW(), NOW())
-            ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
-              on_hand_qty = EXCLUDED.on_hand_qty,
-              weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
-              total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
-              first_inbound_at = COALESCE(sku_valuations.first_inbound_at, EXCLUDED.first_inbound_at),
-              last_inbound_at = NOW(),
-              updated_at = NOW()`,
-            [
-              item.sku_id,
-              order.to_warehouse_id,
-              wacCalc.newOnHandQty,
-              wacCalc.newWeightedAvgCostVnd,
-              wacCalc.newTotalValueVnd,
-            ],
-          );
+          await upsertSkuValuationTx(tx, {
+            skuId: item.sku_id,
+            warehouseId: order.to_warehouse_id,
+            onHandQty: wacCalc.newOnHandQty,
+            weightedAvgCostVnd: wacCalc.newWeightedAvgCostVnd,
+            totalInventoryValueVnd: wacCalc.newTotalValueVnd,
+            touchInboundTimestamps: true,
+          });
 
           // Recreate destination FIFO lots from moved lot snapshots preserving original received_at & batch_code
           let remainingToAllocate = acceptedQty;
@@ -990,44 +948,28 @@ export class WarehouseTransferService {
             if (remainingToAllocate <= 0) break;
             const take = Math.min(remainingToAllocate, snap.remainingToReceive);
             if (take <= 0) continue;
-            await tx.query(
-              `INSERT INTO inventory_cost_lots (
-                lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-                batch_code, received_at, initial_qty, remaining_qty,
-                landed_unit_cost_vnd, created_at
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::int, $8::int, $9::bigint, NOW())`,
-              [
-                crypto.randomUUID(),
-                item.sku_id,
-                order.to_warehouse_id,
-                snap.grnItemId,
-                snap.supplierId,
-                snap.batchCode,
-                snap.receivedAt,
-                take,
-                snap.landedUnitCostVnd,
-              ],
-            );
+            await insertCostLotTx(tx, {
+              skuId: item.sku_id,
+              warehouseId: order.to_warehouse_id,
+              grnItemId: snap.grnItemId,
+              supplierId: snap.supplierId,
+              batchCode: snap.batchCode,
+              receivedAt: snap.receivedAt,
+              qty: take,
+              landedUnitCostVnd: snap.landedUnitCostVnd,
+            });
             snap.remainingToReceive -= take;
             remainingToAllocate -= take;
           }
 
           if (remainingToAllocate > 0) {
-            await tx.query(
-              `INSERT INTO inventory_cost_lots (
-                lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
-                batch_code, received_at, initial_qty, remaining_qty,
-                landed_unit_cost_vnd, created_at
-              ) VALUES ($1, $2, $3, NULL, NULL, $4, NOW(), $5::int, $5::int, $6::bigint, NOW())`,
-              [
-                crypto.randomUUID(),
-                item.sku_id,
-                order.to_warehouse_id,
-                item.batch_code ?? order.transfer_code,
-                remainingToAllocate,
-                unitCostVnd,
-              ],
-            );
+            await insertCostLotTx(tx, {
+              skuId: item.sku_id,
+              warehouseId: order.to_warehouse_id,
+              batchCode: item.batch_code ?? order.transfer_code,
+              qty: remainingToAllocate,
+              landedUnitCostVnd: unitCostVnd,
+            });
           }
         }
 
@@ -1050,42 +992,28 @@ export class WarehouseTransferService {
         );
 
         const noteSuffix = input.note?.trim() ? ` — ${input.note.trim()}` : '';
-        await tx.query(
-          `INSERT INTO inventory_ledger (
-            id, sku_id, warehouse_id,
-            delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
-            balance_available_after, before_qty, after_qty,
-            unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
-            reason, reason_code, reference_type, reference_id, transfer_ref,
-            actor_id, actor_email, note, created_at
-          ) VALUES (
-            $1, $2, $3,
-            $4::int, 0, 0, $5::int, $6::int,
-            $7::int, $8::int, $7::int,
-            $9::bigint, $10::bigint, $11::bigint, $12,
-            $13, 'TRANSFER_RECEIVE', 'WAREHOUSE_TRANSFER', $14, $14,
-            $15, $16, $17, NOW()
-          )`,
-          [
-            crypto.randomUUID(),
-            item.sku_id,
-            order.to_warehouse_id,
-            acceptedQty,
-            damagedQty,
-            -totalLineQty,
-            destAvailAfter,
-            destAvailBefore,
-            unitCostVnd,
-            wacCalc.inboundTotalValueVnd,
-            acceptedQty > 0 ? wacCalc.newWeightedAvgCostVnd : wacOld,
-            item.batch_code ?? order.transfer_code,
-            InventoryLedgerReason.TRANSFER_IN,
-            order.transfer_code,
-            opts?.actorId ?? null,
-            opts?.actorEmail ?? null,
-            `Xác nhận nhận hàng chuyển kho ${order.transfer_code} tại ${order.to_warehouse_code}: đạt ${acceptedQty}, hỏng ${damagedQty}${noteSuffix}`,
-          ],
-        );
+        await insertInventoryLedgerRowTx(tx, {
+          skuId: item.sku_id,
+          warehouseId: order.to_warehouse_id,
+          deltaAvailable: acceptedQty,
+          deltaDamaged: damagedQty,
+          deltaInTransit: -totalLineQty,
+          balanceAvailableAfter: destAvailAfter,
+          beforeQty: destAvailBefore,
+          afterQty: destAvailAfter,
+          unitCostVnd,
+          totalValueVnd: wacCalc.inboundTotalValueVnd,
+          wacAfterVnd: acceptedQty > 0 ? wacCalc.newWeightedAvgCostVnd : wacOld,
+          batchCode: item.batch_code ?? order.transfer_code,
+          reason: InventoryLedgerReason.TRANSFER_IN,
+          reasonCode: 'TRANSFER_RECEIVE',
+          referenceType: 'WAREHOUSE_TRANSFER',
+          referenceId: order.transfer_code,
+          transferRef: order.transfer_code,
+          actorId: opts?.actorId ?? null,
+          actorEmail: opts?.actorEmail ?? null,
+          note: `Xác nhận nhận hàng chuyển kho ${order.transfer_code} tại ${order.to_warehouse_code}: đạt ${acceptedQty}, hỏng ${damagedQty}${noteSuffix}`,
+        });
       }
 
       const updatedItemsRes = await tx.query<TransferItemRow>(
@@ -1111,14 +1039,27 @@ export class WarehouseTransferService {
         [nextStatus, opts?.actorId ?? null, order.id],
       );
 
+      const availabilityAlerts = await this.recordTransferAvailabilityChangesTx(tx, {
+        warehouseId: order.to_warehouse_id,
+        warehouseCode: order.to_warehouse_code,
+        transferCode: order.transfer_code,
+        skuMeta: skuAvailDeltaMap,
+      });
+
       const reloaded = await this.fetchTransferOrderRow(order.id, tx);
       return {
         dto: await this.hydrateTransferOrder(reloaded!, tx),
         affectedSkuIds,
+        availabilityAlerts,
       };
     });
 
+    this.rabbitmq?.notifyOutboxNewEvent?.();
     await this.resyncRedisCountersFromDb(outcome.affectedSkuIds);
+    await this.notifyCatalogAvailabilityChanged(
+      outcome.availabilityAlerts,
+      `transfer-receive:${outcome.dto.transferCode}`,
+    );
     return outcome.dto;
   }
 
@@ -1168,7 +1109,7 @@ export class WarehouseTransferService {
   ): Promise<TransferOrderJoinedRow | null> {
     const runner = executor ?? this.db;
     const trimmed = idOrCode.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
+    const isUuid = isValidUuid(trimmed);
     const lockClause = forUpdate ? 'FOR UPDATE OF wto' : '';
     const res = await runner.query<TransferOrderJoinedRow>(
       `SELECT wto.*,
@@ -1297,7 +1238,7 @@ export class WarehouseTransferService {
     rawSkuCode?: string,
   ): Promise<{ skuId: string; skuCode: string; productId: string }> {
     const trimmed = rawSku.trim();
-    if (UUID_REGEX.test(trimmed)) {
+    if (isValidUuid(trimmed)) {
       const byId = await tx.query<{ sku_id: string; sku_code: string | null; product_id: string }>(
         'SELECT sku_id, sku_code, product_id FROM stock_levels WHERE sku_id = $1 LIMIT 1',
         [trimmed],
@@ -1336,7 +1277,7 @@ export class WarehouseTransferService {
   }
 
   private async resyncRedisCountersFromDb(skuIds: string[]): Promise<void> {
-    const valid = [...new Set(skuIds.filter((id) => UUID_REGEX.test(id)))];
+    const valid = [...new Set(skuIds.filter((id) => isValidUuid(id)))];
     if (valid.length === 0) return;
     const res = await this.db.query<{ sku_id: string; total_avail: number | string }>(
       `SELECT sku_id, COALESCE(SUM(available_qty), 0)::int AS total_avail
@@ -1348,5 +1289,78 @@ export class WarehouseTransferService {
     for (const row of res.rows) {
       await this.redis.setStockAvailable(row.sku_id, Number(row.total_avail));
     }
+  }
+
+  private async recordTransferAvailabilityChangesTx(
+    tx: AtelierDbExecutor,
+    params: {
+      warehouseId: string;
+      warehouseCode: string;
+      transferCode: string;
+      skuMeta: Map<string, { skuCode: string; deltaAvail: number; safetyThreshold: number }>;
+    },
+  ): Promise<Array<{ skuId: string; totalAvailable: number; safetyThreshold: number }>> {
+    const validSkuIds = [...params.skuMeta.keys()].filter((id) => isValidUuid(id));
+    if (validSkuIds.length === 0) return [];
+
+    const totalsRes = await tx.query<{ sku_id: string; total_avail: number | string }>(
+      `SELECT sku_id, COALESCE(SUM(available_qty), 0)::int AS total_avail
+       FROM stock_levels
+       WHERE sku_id = ANY($1::uuid[])
+       GROUP BY sku_id`,
+      [validSkuIds],
+    );
+    const totalMap = new Map(totalsRes.rows.map((r) => [r.sku_id, Number(r.total_avail)]));
+    const alerts: Array<{ skuId: string; totalAvailable: number; safetyThreshold: number }> = [];
+    const nowIso = new Date().toISOString();
+
+    for (const [skuId, meta] of params.skuMeta.entries()) {
+      if (!isValidUuid(skuId) || meta.deltaAvail === 0) continue;
+      const afterTotal = Math.max(0, totalMap.get(skuId) ?? 0);
+      const beforeTotal = Math.max(0, afterTotal - meta.deltaAvail);
+      const safety = Math.max(1, meta.safetyThreshold);
+      alerts.push({ skuId, totalAvailable: afterTotal, safetyThreshold: safety });
+
+      const bucketOf = (qty: number): 'OUT' | 'LOW' | 'IN' =>
+        qty <= 0 ? 'OUT' : qty <= safety ? 'LOW' : 'IN';
+      if (bucketOf(beforeTotal) !== bucketOf(afterTotal)) {
+        await insertOutboxEvent(tx, {
+          aggregateType: 'stock_level',
+          aggregateId: skuId,
+          eventType: EVENT_NAMES.INVENTORY_STOCK_AVAILABILITY_CHANGED,
+          routingKey: EVENT_NAMES.INVENTORY_STOCK_AVAILABILITY_CHANGED,
+          correlationId: `transfer:${params.transferCode}`,
+          traceparent: null,
+          payload: {
+            skuId,
+            skuCode: meta.skuCode,
+            warehouseId: params.warehouseId,
+            warehouseCode: params.warehouseCode,
+            availableQty: afterTotal,
+            previousAvailableQty: beforeTotal,
+            safetyThreshold: safety,
+            inStock: afterTotal > 0,
+            lowStock: afterTotal > 0 && afterTotal <= safety,
+            source: 'WAREHOUSE_TRANSFER',
+            referenceId: params.transferCode,
+            occurredAt: nowIso,
+          },
+        });
+      }
+    }
+    return alerts;
+  }
+
+  private async notifyCatalogAvailabilityChanged(
+    alerts: Array<{ skuId: string; totalAvailable: number; safetyThreshold: number }>,
+    correlationId: string,
+  ): Promise<void> {
+    if (!this.config?.catalogServiceUrl || alerts.length === 0) return;
+    await postInternalJsonNonFatal(
+      `${this.config.catalogServiceUrl}/v1/catalog/internal/inventory-changed`,
+      this.config.internalServiceSecret,
+      { alerts },
+      { correlationId, timeoutMs: 1500 },
+    );
   }
 }

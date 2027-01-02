@@ -7,7 +7,7 @@ import { createIsolatedPgClient, type AtelierDbClient } from '@atelier/db-client
 import { verifyPassword } from '../crypto/password';
 import { SUPER_ADMIN_EMAIL } from './auth-helpers';
 import { bootstrapAuthSystem } from './bootstrap';
-import { seedAuthDatabase } from './seed';
+import { seedAuthDatabase } from '../../test/fixtures/seed';
 
 describe('bootstrapAuthSystem (100% Real Production Bootstrap)', () => {
   let db: AtelierDbClient;
@@ -57,6 +57,57 @@ describe('bootstrapAuthSystem (100% Real Production Bootstrap)', () => {
       'SELECT COUNT(*)::int AS cnt FROM users',
     );
     expect(Number(usersRes.rows[0]?.cnt ?? 0)).toBe(0);
+  });
+
+  it('[SEC-AUTH-05] refuses to auto-promote a pre-registered unprivileged CUSTOMER matching ADMIN_BOOTSTRAP_EMAIL to SUPER_ADMIN on restart', async () => {
+    expect(SUPER_ADMIN_EMAIL).not.toContain('lebao01121');
+
+    const attackerId = crypto.randomUUID();
+    const targetEmail = 'pre-registered-owner@tryvibe.test';
+    await db.query(
+      `INSERT INTO users (
+         id, email, phone, password_hash, full_name, status,
+         mfa_enabled, permission_version, loyalty_tier, cod_trust_score
+       ) VALUES ($1, $2, NULL, 'hash', 'Pre-registered Customer', 'ACTIVE', FALSE, 1, 'BRONZE', 100)`,
+      [attackerId, targetEmail],
+    );
+    const customerRole = await db.query<{ id: string }>(
+      'SELECT id FROM roles WHERE code = $1',
+      [Role.CUSTOMER],
+    );
+    await db.query(
+      'INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [attackerId, customerRole.rows[0]!.id],
+    );
+
+    // Neither empty password nor configured ADMIN_BOOTSTRAP_PASSWORD may auto-promote pre-existing user
+    const devSummary = await bootstrapAuthSystem(db, {
+      email: targetEmail,
+      password: '',
+      nodeEnv: 'development',
+    });
+    expect(devSummary.superAdminExists).toBe(false);
+    expect(devSummary.createdSuperAdmin).toBe(false);
+
+    const withPassSummary = await bootstrapAuthSystem(db, {
+      email: targetEmail,
+      password: 'BootstrapOwnerPass!2026#Strong',
+      nodeEnv: 'development',
+    });
+    expect(withPassSummary.superAdminExists).toBe(false);
+    expect(withPassSummary.createdSuperAdmin).toBe(false);
+
+    const rolesAfter = await db.query<{ code: string }>(
+      `SELECT r.code
+       FROM user_roles ur
+       INNER JOIN roles r ON r.id = ur.role_id
+       WHERE ur.user_id = $1`,
+      [attackerId],
+    );
+    expect(rolesAfter.rows.map((r) => r.code)).toEqual([Role.CUSTOMER]);
+
+    // Clean up pre-registered test row before subsequent clean-slate bootstrap assertion
+    await db.query('DELETE FROM users WHERE id = $1', [attackerId]);
   });
 
   it('idempotently creates ONLY 1 owner SUPER_ADMIN with zero balance, BRONZE tier, NULL phone/supplierId and zero demo partners', async () => {

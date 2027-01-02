@@ -1,6 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
 import {
+  expandYaMeCategoryFilterSlugs,
+  expandYaMeLineSlugAliases,
   normalizeColorFamily,
+  normalizeYaMeFitType,
   type ProductFitStatsDto,
   type ProductSpuDto,
 } from '@atelier/contracts';
@@ -27,6 +30,8 @@ export interface MeiliProductDocument {
   productLineName: string | null;
   categorySlug: string;
   categoryName: string;
+  parentCategorySlug: string | null;
+  categorySlugs: string[];
   fabricComposition: string;
   description: string;
   occasionSlugs: string[];
@@ -38,8 +43,12 @@ export interface MeiliProductDocument {
   colorFamily: string[];
   colorFamilySlugs: string[];
   colorNames: string[];
+  fitType: string;
+  fitCode: string;
+  priceBucket: string;
   gender: string;
   isTryonEnabled: boolean;
+  isNewLaunchTrial: boolean;
   minPriceVnd: number;
   averageRating: number;
   reviewCount: number;
@@ -53,6 +62,7 @@ export interface ProductSearchQuery {
   productLineId?: string;
   productLineSlug?: string;
   categorySlug?: string;
+  subCategorySlug?: string;
   size?: string;
   inStockSize?: string;
   inStock?: boolean;
@@ -61,7 +71,10 @@ export interface ProductSearchQuery {
   occasion?: string;
   season?: string;
   gender?: string;
+  fitType?: string;
+  priceBucket?: string;
   isTryonEnabled?: boolean;
+  isNewLaunchTrial?: boolean;
   minPriceVnd?: number;
   maxPriceVnd?: number;
   status?: string;
@@ -78,13 +91,19 @@ export interface MeiliSearchExecutionResult {
 }
 
 export const VIETNAMESE_CATALOG_SYNONYMS: Record<string, string[]> = {
-  'đầm dự tiệc': ['váy đi tiệc', 'đầm đi tiệc', 'vay di tiec'],
-  'váy đi tiệc': ['đầm dự tiệc', 'đầm đi tiệc'],
-  'áo khoác': ['blazer', 'trench', 'ao khoac'],
-  blazer: ['áo khoác', 'ao khoac'],
-  'quần tây': ['quần âu', 'quan tay', 'quan au'],
+  'áo thun': ['áo phông', 'ao thun', 'ao phong', 't-shirt', 'tee'],
+  'áo phông': ['áo thun', 'ao thun', 'ao phong'],
+  'quần jeans': ['quần bò', 'quan jeans', 'quan bo', 'denim'],
+  'quần bò': ['quần jeans', 'quan jeans', 'denim'],
+  'quần tây': ['quần âu', 'quan tay', 'quan au', 'smart trouser'],
   'quần âu': ['quần tây', 'quan tay'],
-  'áo sơ mi lụa': ['ao so mi lua', 'sơ mi lụa'],
+  'áo khoác': ['blazer', 'bomber', 'hoodie', 'ao khoac', 'khoác gió'],
+  'nước hoa': ['dầu thơm', 'nuoc hoa', 'dau thom', 'edp', 'perfume'],
+  'dầu thơm': ['nước hoa', 'nuoc hoa', 'edp'],
+  'ví da': ['bóp da', 'vi da', 'bop da', 'wallet'],
+  'bóp da': ['ví da', 'vi da', 'wallet'],
+  'quần lót': ['quần sịp', 'boxer', 'quan lot', 'quan sip'],
+  'quần sịp': ['quần lót', 'boxer', 'quan lot'],
 };
 
 function parseHostPort(urlString: string): { host: string; port: number } {
@@ -105,6 +124,14 @@ function parseHostPort(urlString: string): { host: string; port: number } {
 
 function escapeFilterValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function computeMeiliPriceBucket(minPriceVnd: number): string {
+  if (minPriceVnd < 50_000) return 'lt50k';
+  if (minPriceVnd <= 100_000) return '50k_100k';
+  if (minPriceVnd <= 200_000) return '100k_200k';
+  if (minPriceVnd <= 400_000) return '200k_400k';
+  return 'gt400k';
 }
 
 export function toMeiliDocument(
@@ -129,6 +156,16 @@ export function toMeiliDocument(
     }
   }
 
+  const parentCatSlug = product.parentCategorySlug ?? null;
+  const catSlugs = Array.from(
+    new Set([
+      ...(product.categorySlugs ?? []),
+      product.categorySlug,
+      ...(parentCatSlug ? [parentCatSlug] : []),
+    ]),
+  );
+  const fitCode = normalizeYaMeFitType(product.fitType);
+
   return {
     id: product.id,
     slug: product.slug,
@@ -141,6 +178,8 @@ export function toMeiliDocument(
     productLineName: product.productLineName ?? null,
     categorySlug: product.categorySlug,
     categoryName: product.categoryName,
+    parentCategorySlug: parentCatSlug,
+    categorySlugs: catSlugs,
     fabricComposition: product.fabricComposition,
     description: product.description,
     occasionSlugs: product.occasionSlugs,
@@ -152,8 +191,12 @@ export function toMeiliDocument(
     colorFamily: Array.from(colorFamiliesSet),
     colorFamilySlugs: Array.from(colorFamilySlugsSet),
     colorNames: Array.from(colorNamesSet),
+    fitType: product.fitType,
+    fitCode,
+    priceBucket: computeMeiliPriceBucket(product.minPriceVnd),
     gender: product.gender,
     isTryonEnabled: product.isTryonEnabled,
+    isNewLaunchTrial: Boolean(product.isNewLaunchTrial),
     minPriceVnd: product.minPriceVnd,
     averageRating: Number(product.fitStats?.averageRating ?? 0),
     reviewCount: Number(product.fitStats?.totalReviews ?? 0),
@@ -236,6 +279,8 @@ export class MeilisearchService {
           'productLineSlug',
           'productLineName',
           'categorySlug',
+          'parentCategorySlug',
+          'categorySlugs',
           'sizes',
           'inStockSizes',
           'inStock',
@@ -245,8 +290,12 @@ export class MeilisearchService {
           'colorNames',
           'occasionSlugs',
           'seasonSlugs',
+          'fitType',
+          'fitCode',
+          'priceBucket',
           'gender',
           'isTryonEnabled',
+          'isNewLaunchTrial',
           'minPriceVnd',
           'status',
         ],
@@ -322,10 +371,40 @@ export class MeilisearchService {
       filters.push(`productLineId = "${escapeFilterValue(query.productLineId)}"`);
     }
     if (query.productLineSlug) {
-      filters.push(`productLineSlug = "${escapeFilterValue(query.productLineSlug)}"`);
+      const lineAliases = expandYaMeLineSlugAliases(query.productLineSlug);
+      if (lineAliases.length === 1) {
+        filters.push(`productLineSlug = "${escapeFilterValue(lineAliases[0]!)}"`);
+      } else if (lineAliases.length > 1) {
+        filters.push(
+          `(${lineAliases.map((s) => `productLineSlug = "${escapeFilterValue(s)}"`).join(' OR ')})`,
+        );
+      }
     }
     if (query.categorySlug) {
-      filters.push(`categorySlug = "${escapeFilterValue(query.categorySlug)}"`);
+      const catSlugs = expandYaMeCategoryFilterSlugs(query.categorySlug);
+      if (catSlugs.length > 0) {
+        filters.push(
+          `(${catSlugs
+            .map(
+              (s) =>
+                `categorySlugs = "${escapeFilterValue(s)}" OR categorySlug = "${escapeFilterValue(s)}"`,
+            )
+            .join(' OR ')})`,
+        );
+      }
+    }
+    if (query.subCategorySlug) {
+      const subSlugs = expandYaMeCategoryFilterSlugs(query.subCategorySlug);
+      if (subSlugs.length > 0) {
+        filters.push(
+          `(${subSlugs
+            .map(
+              (s) =>
+                `categorySlugs = "${escapeFilterValue(s)}" OR categorySlug = "${escapeFilterValue(s)}"`,
+            )
+            .join(' OR ')})`,
+        );
+      }
     }
     if (query.size) {
       filters.push(`sizes = "${escapeFilterValue(query.size.toUpperCase())}"`);
@@ -359,6 +438,18 @@ export class MeilisearchService {
     }
     if (query.gender) {
       filters.push(`gender = "${escapeFilterValue(query.gender.toUpperCase())}"`);
+    }
+    if (query.fitType) {
+      const canonicalFit = normalizeYaMeFitType(query.fitType);
+      filters.push(
+        `(fitCode = "${escapeFilterValue(canonicalFit)}" OR fitType = "${escapeFilterValue(query.fitType.toUpperCase())}")`,
+      );
+    }
+    if (query.priceBucket) {
+      filters.push(`priceBucket = "${escapeFilterValue(query.priceBucket.toLowerCase())}"`);
+    }
+    if (query.isNewLaunchTrial !== undefined) {
+      filters.push(`isNewLaunchTrial = ${query.isNewLaunchTrial ? 'true' : 'false'}`);
     }
     if (query.isTryonEnabled !== undefined) {
       filters.push(`isTryonEnabled = ${query.isTryonEnabled ? 'true' : 'false'}`);

@@ -1,4 +1,3 @@
-import * as net from 'node:net';
 import {
   ArgumentsHost,
   Catch,
@@ -11,11 +10,19 @@ import { ZodError, type ZodTypeAny, type z } from 'zod';
 import {
   createApiErrorResponse,
   ErrorCode,
+  extractTrustedClientIp,
+  isIpInCidr as isSharedIpInCidr,
+  isIpInTrustedProxies,
+  normalizeIpAddress as normalizeSharedIpAddress,
+  parseTrustProxyCidrs,
   type ErrorCode as ErrorCodeType,
 } from '@atelier/contracts';
 import {
+  assertValidInternalSecret,
   createLogger,
   getOrCreateCorrelationId,
+  hasValidInternalSecret,
+  mapHttpStatusToErrorCode,
   type HeaderBag,
 } from '@atelier/observability';
 import { DEFAULT_TRUST_PROXY_CIDRS, SERVICE_NAME } from '../config/env';
@@ -73,127 +80,39 @@ export function extractBearerToken(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
+export function hasAuthInternalSecret(
+  req: Request,
+  expectedSecret: string | undefined,
+): boolean {
+  return hasValidInternalSecret(req.headers as HeaderBag, expectedSecret);
+}
+
+export function assertAuthInternalSecret(
+  req: Request,
+  expectedSecret: string | undefined,
+): void {
+  assertValidInternalSecret(req.headers as HeaderBag, expectedSecret, {
+    createError: (msg) =>
+      new ApiDomainException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, msg),
+  });
+}
+
 export function normalizeIpAddress(raw: string): string {
-  let cleaned = raw.trim();
-  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
-    cleaned = cleaned.slice(1, -1);
+  const normalized = normalizeSharedIpAddress(raw);
+  if (normalized) {
+    return normalized;
   }
+  const cleaned = raw.trim().replace(/^\[|\]$/g, '');
   const zoneIdx = cleaned.indexOf('%');
-  if (zoneIdx >= 0) {
-    cleaned = cleaned.slice(0, zoneIdx);
-  }
-  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(cleaned)) {
-    return cleaned.slice('::ffff:'.length);
-  }
-  return cleaned;
-}
-
-function parseIpv4ToBigInt(ip: string): bigint | null {
-  if (!net.isIPv4(ip)) {
-    return null;
-  }
-  const parts = ip.split('.');
-  if (parts.length !== 4) {
-    return null;
-  }
-  let value = 0n;
-  for (const part of parts) {
-    const octet = Number.parseInt(part, 10);
-    if (!Number.isInteger(octet) || octet < 0 || octet > 255) {
-      return null;
-    }
-    value = (value << 8n) | BigInt(octet);
-  }
-  return value;
-}
-
-function parseIpv6ToBigInt(ip: string): bigint | null {
-  if (!net.isIPv6(ip)) {
-    return null;
-  }
-  let normalized = ip.toLowerCase();
-  const lastColon = normalized.lastIndexOf(':');
-  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes('.')) {
-    const v4Part = parseIpv4ToBigInt(normalized.slice(lastColon + 1));
-    if (v4Part === null) {
-      return null;
-    }
-    const hi = Number((v4Part >> 16n) & 0xffffn).toString(16);
-    const lo = Number(v4Part & 0xffffn).toString(16);
-    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
-  }
-
-  const halves = normalized.split('::');
-  if (halves.length > 2) {
-    return null;
-  }
-  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
-  const missing = 8 - (left.length + right.length);
-  if ((halves.length === 1 && left.length !== 8) || missing < 0) {
-    return null;
-  }
-  const groups =
-    halves.length === 2 ? [...left, ...Array<string>(missing).fill('0'), ...right] : left;
-  if (groups.length !== 8) {
-    return null;
-  }
-
-  let value = 0n;
-  for (const group of groups) {
-    const parsed = Number.parseInt(group, 16);
-    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffff) {
-      return null;
-    }
-    value = (value << 16n) | BigInt(parsed);
-  }
-  return value;
+  return zoneIdx >= 0 ? cleaned.slice(0, zoneIdx) : cleaned;
 }
 
 export function isIpInCidr(rawIp: string, rawCidr: string): boolean {
-  const ip = normalizeIpAddress(rawIp);
-  const trimmedCidr = rawCidr.trim();
-  if (!ip || !trimmedCidr) {
-    return false;
-  }
-
-  const slashIdx = trimmedCidr.indexOf('/');
-  const cidrBase = normalizeIpAddress(slashIdx >= 0 ? trimmedCidr.slice(0, slashIdx) : trimmedCidr);
-  const ipFamily = net.isIP(ip);
-  const cidrFamily = net.isIP(cidrBase);
-  if (ipFamily === 0 || ipFamily !== cidrFamily) {
-    return false;
-  }
-
-  const totalBits = ipFamily === 4 ? 32 : 128;
-  const prefixLength =
-    slashIdx >= 0 ? Number.parseInt(trimmedCidr.slice(slashIdx + 1).trim(), 10) : totalBits;
-  if (!Number.isInteger(prefixLength) || prefixLength < 0 || prefixLength > totalBits) {
-    return false;
-  }
-  if (prefixLength === 0) {
-    return true;
-  }
-
-  const ipVal = ipFamily === 4 ? parseIpv4ToBigInt(ip) : parseIpv6ToBigInt(ip);
-  const cidrVal = cidrFamily === 4 ? parseIpv4ToBigInt(cidrBase) : parseIpv6ToBigInt(cidrBase);
-  if (ipVal === null || cidrVal === null) {
-    return false;
-  }
-
-  const shift = BigInt(totalBits - prefixLength);
-  return (ipVal >> shift) === (cidrVal >> shift);
+  return isSharedIpInCidr(rawIp, rawCidr);
 }
 
 export function getTrustedProxyCidrsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
-  const raw = env.TRUST_PROXY_CIDRS?.trim();
-  if (!raw) {
-    return [...DEFAULT_TRUST_PROXY_CIDRS];
-  }
-  const parsed = raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  const parsed = parseTrustProxyCidrs(env.TRUST_PROXY_CIDRS);
   return parsed.length > 0 ? parsed : [...DEFAULT_TRUST_PROXY_CIDRS];
 }
 
@@ -201,11 +120,7 @@ export function isTrustedProxyIp(
   rawIp: string,
   trustedCidrs: readonly string[] = getTrustedProxyCidrsFromEnv(),
 ): boolean {
-  const normalized = normalizeIpAddress(rawIp);
-  if (!normalized) {
-    return false;
-  }
-  return trustedCidrs.some((cidr) => isIpInCidr(normalized, cidr));
+  return isIpInTrustedProxies(rawIp, trustedCidrs);
 }
 
 function getPeerIpFromRequest(req: Request): string {
@@ -245,32 +160,7 @@ export function extractClientIp(
   req: Request,
   trustedCidrs: readonly string[] = getTrustedProxyCidrsFromEnv(),
 ): string {
-  const peerIp = getPeerIpFromRequest(req);
-  if (!isTrustedProxyIp(peerIp, trustedCidrs)) {
-    return (peerIp || '127.0.0.1').slice(0, 64);
-  }
-
-  const xff = req.headers['x-forwarded-for'];
-  const rawList = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
-  if (rawList.trim().length > 0) {
-    const hops = rawList
-      .split(',')
-      .map((entry) => normalizeIpAddress(entry))
-      .filter((entry) => entry.length > 0 && net.isIP(entry) !== 0);
-
-    if (hops.length > 0) {
-      // Walk right-to-left skipping trusted proxies to resist client-spoofed left-most XFF entries
-      for (let i = hops.length - 1; i >= 0; i -= 1) {
-        const candidate = hops[i]!;
-        if (!isTrustedProxyIp(candidate, trustedCidrs)) {
-          return candidate.slice(0, 64);
-        }
-      }
-      return hops[0]!.slice(0, 64);
-    }
-  }
-
-  return (peerIp || '127.0.0.1').slice(0, 64);
+  return extractTrustedClientIp(req, trustedCidrs);
 }
 
 export function isHttpsRequest(
@@ -364,18 +254,7 @@ export class AtelierExceptionFilter implements ExceptionFilter {
             ? (rawResponse as { message: string }).message
             : exception.message;
 
-      const mappedCode: ErrorCodeType =
-        status === HttpStatus.UNAUTHORIZED
-          ? ErrorCode.UNAUTHORIZED
-          : status === HttpStatus.FORBIDDEN
-            ? ErrorCode.FORBIDDEN
-            : status === HttpStatus.NOT_FOUND
-              ? ErrorCode.NOT_FOUND
-              : status === HttpStatus.CONFLICT
-                ? ErrorCode.CONFLICT
-                : status === HttpStatus.BAD_REQUEST
-                  ? ErrorCode.VALIDATION_ERROR
-                  : ErrorCode.INTERNAL_ERROR;
+      const mappedCode: ErrorCodeType = mapHttpStatusToErrorCode(status);
 
       res
         .status(status)

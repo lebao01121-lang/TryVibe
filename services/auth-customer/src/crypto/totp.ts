@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { encodeIsoQrMatrix } from '@atelier/contracts';
 import { sha256Hex } from './jwks.service';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -83,6 +84,36 @@ export function generateTotpCode(secretBase32: string, nowMs: number = Date.now(
 }
 
 /**
+ * Verifies a 6-digit RFC 6238 TOTP code with +-window 30-second steps and returns
+ * the matched integer time-step counter (or `null` if invalid) for replay protection.
+ */
+export function verifyTotpCodeWithStep(
+  secretBase32: string,
+  candidateCode: string,
+  windowSteps: number = 1,
+  nowMs: number = Date.now(),
+): number | null {
+  const normalized = candidateCode.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(normalized)) {
+    return null;
+  }
+
+  const currentCounter = Math.floor(nowMs / 1000 / TOTP_STEP_SECONDS);
+  const candidateBuf = Buffer.from(normalized, 'utf8');
+
+  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
+    const stepCounter = currentCounter + offset;
+    const expected = computeHotp(secretBase32, stepCounter);
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (expectedBuf.length === candidateBuf.length && crypto.timingSafeEqual(expectedBuf, candidateBuf)) {
+      return stepCounter;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Verifies a 6-digit RFC 6238 TOTP code with +-window 30-second steps.
  */
 export function verifyTotpCode(
@@ -91,29 +122,13 @@ export function verifyTotpCode(
   windowSteps: number = 1,
   nowMs: number = Date.now(),
 ): boolean {
-  const normalized = candidateCode.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(normalized)) {
-    return false;
-  }
-
-  const currentCounter = Math.floor(nowMs / 1000 / TOTP_STEP_SECONDS);
-  const candidateBuf = Buffer.from(normalized, 'utf8');
-
-  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
-    const expected = computeHotp(secretBase32, currentCounter + offset);
-    const expectedBuf = Buffer.from(expected, 'utf8');
-    if (expectedBuf.length === candidateBuf.length && crypto.timingSafeEqual(expectedBuf, candidateBuf)) {
-      return true;
-    }
-  }
-
-  return false;
+  return verifyTotpCodeWithStep(secretBase32, candidateCode, windowSteps, nowMs) !== null;
 }
 
 export function buildOtpAuthUri(
   email: string,
   secretBase32: string,
-  issuer: string = 'Fashion Atelier',
+  issuer: string = 'TryVibe Fashion Store',
 ): string {
   const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(email)}`;
   const params = new URLSearchParams({
@@ -127,52 +142,23 @@ export function buildOtpAuthUri(
 }
 
 /**
- * Generates a deterministic clean SVG QR-matrix preview data URL for TOTP enrollment UI
- * (zero native/external dependencies).
+ * Generates a scannable ISO/IEC 18004 QR SVG data URL for TOTP enrollment UI
+ * backed by `@atelier/contracts` `encodeIsoQrMatrix` (zero native/external dependencies).
  */
-export function buildQrSvgDataUrl(otpauthUri: string, secretBase32: string): string {
-  const size = 21;
+export function buildQrSvgDataUrl(otpauthUri: string, _secretBase32?: string): string {
+  const matrix = encodeIsoQrMatrix(otpauthUri);
   const cell = 8;
-  const quiet = 2;
-  const totalPx = (size + quiet * 2) * cell;
-  const digest = crypto.createHash('sha256').update(otpauthUri).digest();
-  const digest2 = crypto.createHash('sha256').update(`${secretBase32}:${otpauthUri}`).digest();
-  const bits = Buffer.concat([digest, digest2]);
+  const quiet = 4;
+  const totalPx = (matrix.size + quiet * 2) * cell;
 
-  const isFinder = (r: number, c: number): boolean | null => {
-    const inBox = (br: number, bc: number): boolean | null => {
-      const dr = r - br;
-      const dc = c - bc;
-      if (dr < 0 || dr > 6 || dc < 0 || dc > 6) {
-        return null;
-      }
-      if (dr === 0 || dr === 6 || dc === 0 || dc === 6) {
-        return true;
-      }
-      if (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4) {
-        return true;
-      }
-      return false;
-    };
-    return inBox(0, 0) ?? inBox(0, size - 7) ?? inBox(size - 7, 0);
-  };
-
-  const rects: string[] = [];
-  for (let r = 0; r < size; r += 1) {
-    for (let c = 0; c < size; c += 1) {
-      const finder = isFinder(r, c);
-      let dark = false;
-      if (finder !== null) {
-        dark = finder;
-      } else {
-        const idx = r * size + c;
-        const byte = bits[idx % bits.length];
-        dark = ((byte >>> (idx % 8)) & 1) === 1;
-      }
-      if (dark) {
+  const pathParts: string[] = [];
+  for (let r = 0; r < matrix.size; r += 1) {
+    const row = matrix.modules[r];
+    for (let c = 0; c < matrix.size; c += 1) {
+      if (row?.[c]) {
         const x = (c + quiet) * cell;
         const y = (r + quiet) * cell;
-        rects.push(`<rect x="${x}" y="${y}" width="${cell}" height="${cell}" fill="#171717"/>`);
+        pathParts.push(`M${x},${y}h${cell}v${cell}h-${cell}z`);
       }
     }
   }
@@ -180,7 +166,7 @@ export function buildQrSvgDataUrl(otpauthUri: string, secretBase32: string): str
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalPx} ${totalPx}" width="${totalPx}" height="${totalPx}" role="img" aria-label="Atelier TOTP QR">`,
     `<rect width="${totalPx}" height="${totalPx}" fill="#FFFFFF"/>`,
-    ...rects,
+    `<path d="${pathParts.join('')}" fill="#171717" shape-rendering="crispEdges"/>`,
     '</svg>',
   ].join('');
 
@@ -216,25 +202,62 @@ export function decryptTotpSecret(payload: string, keyMaterial: string): string 
   return decrypted.toString('utf8');
 }
 
-export function generateRecoveryCodes(count: number = 8): {
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function randomReadableCodeSegment(length: number): string {
+  let segment = '';
+  for (let i = 0; i < length; i += 1) {
+    segment += RECOVERY_CODE_ALPHABET[crypto.randomInt(0, RECOVERY_CODE_ALPHABET.length)];
+  }
+  return segment;
+}
+
+/**
+ * Normalizes human-entered recovery codes (e.g. `tv-8f4k-92lm`, `TV 8F4K 92LM`, `TV8F4K92LM`)
+ * into canonical uppercase `TV-XXXX-XXXX` (or `ATEL-XXXX-XXXX`) before SHA-256 hashing.
+ */
+export function normalizeRecoveryCode(raw: string): string {
+  const compact = raw.trim().toUpperCase().replace(/[\s_]+/g, '');
+  const compactAlnum = compact.replace(/-/g, '');
+  if (/^TV[A-Z0-9]{8}$/.test(compactAlnum)) {
+    return `TV-${compactAlnum.slice(2, 6)}-${compactAlnum.slice(6, 10)}`;
+  }
+  if (/^ATEL[A-Z0-9]{8}$/.test(compactAlnum)) {
+    return `ATEL-${compactAlnum.slice(4, 8)}-${compactAlnum.slice(8, 12)}`;
+  }
+  return compact;
+}
+
+export function generateEmergencyRecoveryCodes(
+  count: number = 8,
+  prefix: string = 'TV',
+): {
   plaintextCodes: string[];
   storedCodes: StoredRecoveryCode[];
 } {
   const plaintextCodes: string[] = [];
   const storedCodes: StoredRecoveryCode[] = [];
+  const cleanPrefix = prefix.trim().toUpperCase() || 'TV';
 
   for (let i = 0; i < count; i += 1) {
-    const partA = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const partB = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const code = `ATEL-${partA}-${partB}`;
+    const partA = randomReadableCodeSegment(4);
+    const partB = randomReadableCodeSegment(4);
+    const code = `${cleanPrefix}-${partA}-${partB}`;
     plaintextCodes.push(code);
     storedCodes.push({
-      hash: sha256Hex(code.toUpperCase()),
+      hash: sha256Hex(normalizeRecoveryCode(code)),
       used: false,
     });
   }
 
   return { plaintextCodes, storedCodes };
+}
+
+export function generateRecoveryCodes(count: number = 8): {
+  plaintextCodes: string[];
+  storedCodes: StoredRecoveryCode[];
+} {
+  return generateEmergencyRecoveryCodes(count, 'TV');
 }
 
 export function generateNumericOtp(digits: number = 6): string {

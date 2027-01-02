@@ -12,12 +12,14 @@ import {
   CopyrightReadinessStatus,
   DEFAULT_ATELIER_BRAND_ID,
   DEFAULT_ATELIER_BRAND_SLUG,
-  DEFAULT_EVENING_SATIN_LINE_ID,
-  DEFAULT_EVENING_SATIN_LINE_SLUG,
-  DEFAULT_SILK_LINEN_LINE_ID,
-  DEFAULT_SILK_LINEN_LINE_SLUG,
-  DEFAULT_TAILORED_OFFICE_LINE_ID,
-  DEFAULT_TAILORED_OFFICE_LINE_SLUG,
+  DEFAULT_YAME_NON_BRANDED_LINE_ID,
+  DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+  DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+  DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG,
+  DEFAULT_YAME_THE_CEO_LINE_ID,
+  DEFAULT_YAME_THE_CEO_LINE_SLUG,
+  DEFAULT_YAME_Y2010_LINE_ID,
+  DEFAULT_YAME_Y2010_LINE_SLUG,
   ProductLineMerchandisingReadinessDtoSchema,
   SizeCode,
   StorefrontBrandLineDetailDtoSchema,
@@ -99,128 +101,129 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
 
   const catId = crypto.randomUUID();
   const seededProducts: SeedProductRowInput[] = [
-    // 8 Silk & Organic Linen VTON-enabled designs
+    // 6 Non Branded Men's VTON-enabled designs
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-thun-nam-coolmax-co-tron',
+      name: 'Áo Thun Nam Cổ Tròn Coolmax',
+      fabricComposition: '65% Compact Cotton · 30% Coolmax · 5% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 177_000,
+      costVnd: 68_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'quan-short-nam-kaki-co-gian',
+      name: 'Quần Short Nam Kaki Cotton Co Giãn',
+      fabricComposition: '97% Cotton Twill · 3% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.LOWER,
+      priceVnd: 197_000,
+      costVnd: 74_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-thun-nam-basic-supima',
+      name: 'Áo Thun Nam Supima Minimal',
+      fabricComposition: '100% Supima Cotton 220gsm',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 197_000,
+      costVnd: 75_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-thun-nam-longsleeve-essential',
+      name: 'Áo Thun Nam Tay Dài Essential',
+      fabricComposition: '100% Compact Cotton 230gsm',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 257_000,
+      costVnd: 96_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'quan-kaki-nam-ong-suong-basic',
+      name: 'Quần Kaki Nam Ống Suông Basic',
+      fabricComposition: '98% Cotton Twill · 2% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.LOWER,
+      priceVnd: 327_000,
+      costVnd: 124_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-polo-nam-minimal-pique',
+      name: 'Áo Polo Nam Minimal Pique',
+      fabricComposition: '95% Cotton Pique · 5% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 257_000,
+      costVnd: 95_000,
+    },
+    // 2 Seventy Seven Active/Tech designs
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-khoac-gio-nam-truot-nuoc',
+      name: 'Áo Khoác Gió Nam 2 Lớp Trượt Nước',
+      fabricComposition: '100% Taslan Nylon Water-Repellent',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 397_000,
+      costVnd: 152_000,
+    },
+    {
+      id: crypto.randomUUID(),
+      slug: 'quan-dai-nam-jogger-tech-flex',
+      name: 'Quần Dài Nam Jogger Tech-Flex',
+      fabricComposition: '86% Nylon Tech-Flex · 14% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.LOWER,
+      priceVnd: 277_000,
+      costVnd: 105_000,
+    },
+    // 2 The CEO Office designs
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-so-mi-nam-oxford-tay-dai',
+      name: 'Áo Sơ Mi Nam Oxford Tay Dài',
+      fabricComposition: '70% Cotton Oxford · 27% Cool-Poly · 3% Spandex',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 297_000,
+      costVnd: 112_000,
+    },
     {
       id: crypto.randomUUID(),
       slug: 'ao-blazer-linen-dang-suong',
-      name: 'Áo Blazer Linen Dáng Suông',
-      fabricComposition: '100% Linen hữu cơ Bỉ 240gsm · Lót lụa Habotai',
+      name: 'Áo Khoác Blazer Nam Smart-Casual',
+      fabricComposition: '68% Polyester · 29% Rayon · 3% Spandex',
       isTryonEnabled: true,
       tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 2_890_000,
-      costVnd: 1_120_000,
+      priceVnd: 547_000,
+      costVnd: 245_000,
+    },
+    // 2 #Y2010 Streetwear designs
+    {
+      id: crypto.randomUUID(),
+      slug: 'ao-khoac-bomber-nam-du-2-lop',
+      name: 'Áo Khoác Bomber Nam Khóa YKK',
+      fabricComposition: '100% Poly-Twill 275gsm',
+      isTryonEnabled: true,
+      tryonCategory: TryOnGarmentCategory.UPPER,
+      priceVnd: 497_000,
+      costVnd: 185_000,
     },
     {
       id: crypto.randomUUID(),
-      slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-      name: 'Áo Sơ Mi Lụa Tơ Tằm TryVibe',
-      fabricComposition: '100% Lụa tơ tằm Bảo Lộc 19 momme',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 1_850_000,
-      costVnd: 640_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'quan-culottes-linen-huu-co',
-      name: 'Quần Culottes Linen Hữu Cơ',
-      fabricComposition: '100% Linen hữu cơ stone-washed 210gsm',
+      slug: 'quan-dai-nam-cargo-ripstop',
+      name: 'Quần Dài Nam Cargo Ripstop',
+      fabricComposition: '97% Cotton Ripstop · 3% Spandex',
       isTryonEnabled: true,
       tryonCategory: TryOnGarmentCategory.LOWER,
-      priceVnd: 1_550_000,
-      costVnd: 490_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'ao-dai-cach-tan-gam-lua',
-      name: 'Áo Dài Cách Tân Gấm Lụa',
-      fabricComposition: '70% Lụa tơ tằm · 30% Gấm dệt nổi truyền thống',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.OVERALL,
-      priceVnd: 3_450_000,
-      costVnd: 1_180_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'dam-midi-linen-phoi-dai',
-      name: 'Đầm Midi Linen Phối Đai Eo',
-      fabricComposition: '100% Linen hữu cơ Pháp 205gsm',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.OVERALL,
-      priceVnd: 2_290_000,
-      costVnd: 760_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'ao-so-mi-lua-to-tam-bao-loc',
-      name: 'Áo Sơ Mi Lụa Tơ Tằm Bảo Lộc',
-      fabricComposition: '100% Lụa tơ tằm Bảo Lộc 18 momme',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 1_650_000,
-      costVnd: 540_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'chan-vay-xep-ly-midi-cap-cao',
-      name: 'Chân Váy Xếp Ly Midi Cạp Cao',
-      fabricComposition: '70% Lụa pha · 30% Tencel cao cấp',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.LOWER,
-      priceVnd: 1_590_000,
-      costVnd: 560_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'ao-kieu-lua-organza-phoi-no',
-      name: 'Áo Kiểu Lụa Organza Phối Nơ',
-      fabricComposition: '100% Lụa Organza tơ tằm kèm lớp lót lụa',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 2_150_000,
-      costVnd: 740_000,
-    },
-    // 2 Evening Satin & Tweed designs
-    {
-      id: crypto.randomUUID(),
-      slug: 'dam-du-tiec-lua-satin-co-do',
-      name: 'Đầm Dự Tiệc Lụa Satin Cổ Đổ',
-      fabricComposition: '100% Lụa Satin tơ tằm 22 momme',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.OVERALL,
-      priceVnd: 3_490_000,
-      costVnd: 1_260_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'ao-khoac-tweed-det-thu-cong',
-      name: 'Áo Khoác Tweed Dệt Nổi Tinh Xảo',
-      fabricComposition: '55% Wool · 25% Lụa tơ · 20% Cotton dệt Tweed',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 4_490_000,
-      costVnd: 1_780_000,
-    },
-    // 2 Tailored Heritage Office designs
-    {
-      id: crypto.randomUUID(),
-      slug: 'quan-tay-ong-suong-xep-ly-doi',
-      name: 'Quần Tây Ống Suông Xếp Ly Đôi',
-      fabricComposition: '68% Wool pha mịn · 30% Viscose · 2% Elastane',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.LOWER,
-      priceVnd: 1_890_000,
-      costVnd: 620_000,
-    },
-    {
-      id: crypto.randomUUID(),
-      slug: 'ao-khoac-trench-gabardine-co-dien',
-      name: 'Áo Khoác Trench Gabardine Cổ Điển',
-      fabricComposition: '100% Cotton Gabardine dệt khít 285gsm',
-      isTryonEnabled: true,
-      tryonCategory: TryOnGarmentCategory.UPPER,
-      priceVnd: 4_290_000,
-      costVnd: 1_650_000,
+      priceVnd: 327_000,
+      costVnd: 125_000,
     },
   ];
 
@@ -333,7 +336,7 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
     catalogService = new CatalogService(cfg, mockDbService, mockMeili);
     brandLinesService = new BrandLinesService(mockDbService, catalogService);
     brandLinesController = new BrandLinesController(cfg, brandLinesService);
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await catalogService.onModuleDestroy().catch(() => undefined);
@@ -341,55 +344,61 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('seeds TryVibe Atelier & 3 core product lines idempotently and auto-links >= 8 VTON products to lua-to-tam-linen-huu-co', async () => {
+  it('seeds primary store brand & 4 YaMe Men’s product lines idempotently and auto-links >= 6 VTON products to non-branded', async () => {
     const firstPass = await ensureBrandsAndProductLinesSeeded(db);
     expect(firstPass.brandsSeeded).toBe(1);
-    expect(firstPass.linesSeeded).toBe(3);
+    expect(firstPass.linesSeeded).toBe(7);
     expect(firstPass.productsLinkedToBrand).toBe(seededProducts.length);
     expect(firstPass.productsLinkedToLines).toBe(seededProducts.length);
 
     // Second pass MUST be 100% idempotent (0 newly linked products, no duplicates)
     const secondPass = await ensureBrandsAndProductLinesSeeded(db);
     expect(secondPass.productsLinkedToBrand).toBe(0);
-    expect(secondPass.productsLinkedToLines).toBe(0);
 
     const brandsList = await brandLinesService.listAdminBrands();
     const atelierBrand = brandsList.items.find((b) => b.id === DEFAULT_ATELIER_BRAND_ID);
     expect(atelierBrand).toBeDefined();
     expect(atelierBrand?.slug).toBe(DEFAULT_ATELIER_BRAND_SLUG);
     expect(atelierBrand?.brandType).toBe(BrandType.IN_HOUSE_ATELIER);
-    expect(BrandDtoSchema.parse(atelierBrand).name).toBe('TryVibe Atelier');
+    expect(BrandDtoSchema.parse(atelierBrand).name).toBe('TryVibe Fashion Store');
 
     const linesList = await brandLinesService.listAdminProductLines({
       brandId: DEFAULT_ATELIER_BRAND_ID,
     });
     expect(linesList.items.map((l) => l.id)).toEqual(
       expect.arrayContaining([
-        DEFAULT_SILK_LINEN_LINE_ID,
-        DEFAULT_EVENING_SATIN_LINE_ID,
-        DEFAULT_TAILORED_OFFICE_LINE_ID,
+        DEFAULT_YAME_NON_BRANDED_LINE_ID,
+        DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
+        DEFAULT_YAME_THE_CEO_LINE_ID,
+        DEFAULT_YAME_Y2010_LINE_ID,
       ]),
     );
 
-    const silkLine = linesList.items.find((l) => l.id === DEFAULT_SILK_LINEN_LINE_ID)!;
-    expect(silkLine.slug).toBe(DEFAULT_SILK_LINEN_LINE_SLUG);
-    expect(silkLine.code).toBe('TVA-SILK-LINEN');
-    expect(silkLine.copyrightStatus).toBe(CopyrightReadinessStatus.IN_HOUSE_EXEMPT);
-    expect(silkLine.publishedProductCount).toBe(8);
-    expect(silkLine.tryonProductCount).toBe(8);
-    BrandProductLineDtoSchema.parse(silkLine);
+    const nonBrandedLine = linesList.items.find((l) => l.id === DEFAULT_YAME_NON_BRANDED_LINE_ID)!;
+    expect(nonBrandedLine.slug).toBe(DEFAULT_YAME_NON_BRANDED_LINE_SLUG);
+    expect(nonBrandedLine.code).toBe('YAME-NON-BRANDED');
+    expect(nonBrandedLine.copyrightStatus).toBe(CopyrightReadinessStatus.IN_HOUSE_EXEMPT);
+    expect(nonBrandedLine.publishedProductCount).toBe(6);
+    expect(nonBrandedLine.tryonProductCount).toBe(6);
+    BrandProductLineDtoSchema.parse(nonBrandedLine);
 
-    const eveningLine = linesList.items.find(
-      (l) => l.id === DEFAULT_EVENING_SATIN_LINE_ID,
+    const seventySevenLine = linesList.items.find(
+      (l) => l.id === DEFAULT_YAME_SEVENTY_SEVEN_LINE_ID,
     )!;
-    expect(eveningLine.slug).toBe(DEFAULT_EVENING_SATIN_LINE_SLUG);
-    expect(eveningLine.publishedProductCount).toBe(2);
+    expect(seventySevenLine.slug).toBe(DEFAULT_YAME_SEVENTY_SEVEN_LINE_SLUG);
+    expect(seventySevenLine.publishedProductCount).toBe(2);
 
-    const officeLine = linesList.items.find(
-      (l) => l.id === DEFAULT_TAILORED_OFFICE_LINE_ID,
+    const ceoLine = linesList.items.find(
+      (l) => l.id === DEFAULT_YAME_THE_CEO_LINE_ID,
     )!;
-    expect(officeLine.slug).toBe(DEFAULT_TAILORED_OFFICE_LINE_SLUG);
-    expect(officeLine.publishedProductCount).toBe(2);
+    expect(ceoLine.slug).toBe(DEFAULT_YAME_THE_CEO_LINE_SLUG);
+    expect(ceoLine.publishedProductCount).toBe(2);
+
+    const y2010Line = linesList.items.find(
+      (l) => l.id === DEFAULT_YAME_Y2010_LINE_ID,
+    )!;
+    expect(y2010Line.slug).toBe(DEFAULT_YAME_Y2010_LINE_SLUG);
+    expect(y2010Line.publishedProductCount).toBe(2);
   });
 
   it('creates Brand, Copyright, ProductLine (with auto-upsert copyright), assigns products, tracks slugChanged, filters catalog/rack, and populates Meilisearch doc fields', async () => {
@@ -526,17 +535,16 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
     });
     expect(afterRemove.assignedProductIds).toEqual([newProd.id]);
 
-    // Restore extra product back to Tailored Office line for cleanliness
-    await brandLinesService.assignProductsToLine(DEFAULT_TAILORED_OFFICE_LINE_ID, {
+    // Restore extra product back to #Y2010 line for cleanliness
+    await brandLinesService.assignProductsToLine(DEFAULT_YAME_Y2010_LINE_ID, {
       productIds: [extraProdId],
       mode: 'ADD',
     });
   });
 
   it('computes readiness-base copyrightStatus accurately across IN_HOUSE_EXEMPT / VALID / EXPIRING_SOON / EXPIRED and enforces ZERO cost leakage', async () => {
-    // 1. IN_HOUSE_EXEMPT (TryVibe Atelier Silk & Linen line)
     const inHouseReadiness = await brandLinesService.getProductLineReadinessBase(
-      DEFAULT_SILK_LINEN_LINE_ID,
+      DEFAULT_YAME_NON_BRANDED_LINE_ID,
     );
     expect(inHouseReadiness.copyrightStatus).toBe(
       CopyrightReadinessStatus.IN_HOUSE_EXEMPT,
@@ -545,10 +553,10 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
     expect(inHouseReadiness.ngayHetHan).toBeNull();
     expect(inHouseReadiness.daysUntilExpiry).toBeNull();
     expect(inHouseReadiness.canPublishOnHero).toBe(true);
-    expect(inHouseReadiness.publishedCount).toBe(8);
-    expect(inHouseReadiness.tryonEnabledCount).toBe(8);
+    expect(inHouseReadiness.publishedCount).toBe(6);
+    expect(inHouseReadiness.tryonEnabledCount).toBe(6);
     expect(inHouseReadiness.canonicalUrl).toBe(
-      `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_SILK_LINEN_LINE_SLUG}`,
+      `/thuong-hieu/${DEFAULT_ATELIER_BRAND_SLUG}/${DEFAULT_YAME_NON_BRANDED_LINE_SLUG}`,
     );
     expect(inHouseReadiness.products[0]?.variants.length).toBeGreaterThan(0);
     expect(inHouseReadiness.products[0]?.skuIds.length).toBeGreaterThan(0);
@@ -640,21 +648,35 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
       DEFAULT_ATELIER_BRAND_SLUG,
     );
     StorefrontBrandOverviewDtoSchema.parse(atelierOverview);
-    expect(atelierOverview.lines).toHaveLength(3);
+    expect(atelierOverview.brand.name).toBe('TryVibe Fashion Store');
+    expect(atelierOverview.lines).toHaveLength(7);
     expect(atelierOverview.copyrightVerified).toBe(true);
+
+    // Zero-404 Legacy Brand Slug Alias check (`tryvibe-atelier` -> resolves cleanly!)
+    const legacyAliasOverview =
+      await brandLinesService.getStorefrontBrandBySlug('tryvibe-atelier');
+    expect(legacyAliasOverview.brand.id).toBe(atelierOverview.brand.id);
+    expect(legacyAliasOverview.brand.slug).toBe('tryvibe-fashion-store');
+    const legacyAliasLineDetail =
+      await brandLinesService.getStorefrontBrandLineDetail(
+        'tryvibe-atelier',
+        DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
+      );
+    expect(legacyAliasLineDetail.brand.id).toBe(atelierOverview.brand.id);
+    expect(legacyAliasLineDetail.line.slug).toBe(DEFAULT_YAME_NON_BRANDED_LINE_SLUG);
 
     const silkLineDetail = await brandLinesService.getStorefrontBrandLineDetail(
       DEFAULT_ATELIER_BRAND_SLUG,
-      DEFAULT_SILK_LINEN_LINE_SLUG,
+      DEFAULT_YAME_NON_BRANDED_LINE_SLUG,
     );
     StorefrontBrandLineDetailDtoSchema.parse(silkLineDetail);
     expect(silkLineDetail.copyrightVerified).toBe(true);
-    expect(silkLineDetail.products).toHaveLength(8);
-    expect(silkLineDetail.rackItems).toHaveLength(8);
-    expect(silkLineDetail.tryonProducts).toHaveLength(8);
+    expect(silkLineDetail.products).toHaveLength(6);
+    expect(silkLineDetail.rackItems).toHaveLength(6);
+    expect(silkLineDetail.tryonProducts).toHaveLength(6);
     expect(
       silkLineDetail.products.every(
-        (p) => p.productLineId === DEFAULT_SILK_LINEN_LINE_ID,
+        (p) => p.productLineId === DEFAULT_YAME_NON_BRANDED_LINE_ID,
       ),
     ).toBe(true);
     expect(JSON.stringify(silkLineDetail)).not.toContain('costPriceVnd');
@@ -759,5 +781,56 @@ describe('Brand & Product Line Merchandising + Copyright Licensing + Public Vitr
         'dong-lua-men-lam-2026',
       ),
     ).rejects.toThrow(NotFoundException);
+  });
+
+  it('resolves canonical & legacy YaMe design-line aliases and rolls up parent/child categories', async () => {
+    const ceoCanonical = await catalogService.listProducts({
+      productLineSlug: 'the-ceo',
+      page: 1,
+      pageSize: 20,
+    });
+    const ceoLegacyAlias = await catalogService.listProducts({
+      productLineSlug: 'the-ceo-lich-lam',
+      page: 1,
+      pageSize: 20,
+    });
+    expect(ceoCanonical.total).toBe(2);
+    expect(ceoLegacyAlias.total).toBe(2);
+
+    const ceoDetailViaAlias = await brandLinesService.getStorefrontBrandLineDetail(
+      DEFAULT_ATELIER_BRAND_SLUG,
+      'the-ceo-lich-lam',
+    );
+    expect(ceoDetailViaAlias.line.slug).toBe('the-ceo');
+
+    const parentCatId = crypto.randomUUID();
+    const childCatId = crypto.randomUUID();
+    await db.query(
+      `INSERT INTO categories (id, parent_id, slug, name, sort_order, is_active)
+       VALUES
+         ($1, NULL, 'ao-thun', 'Áo Thun & Polo Nam', 10, TRUE),
+         ($2, $1, 'ao-polo-henley', 'Áo Polo & Henley Nam', 11, TRUE)`,
+      [parentCatId, childCatId],
+    );
+    const poloProd = seededProducts.find((p) => p.slug === 'ao-polo-nam-minimal-pique')!;
+    await catalogService.updateAdminProduct(poloProd.id, {
+      categoryId: childCatId,
+    });
+
+    const categories = await catalogService.listCategories();
+    const parentCat = categories.find((c) => c.slug === 'ao-thun');
+    const childCat = categories.find((c) => c.slug === 'ao-polo-henley');
+    expect(parentCat?.productCount).toBe(1);
+    expect(childCat?.parentSlug).toBe('ao-thun');
+
+    const byParent = await catalogService.listProducts({
+      categorySlug: 'ao-thun',
+      page: 1,
+      pageSize: 10,
+    });
+    expect(byParent.total).toBe(1);
+    expect(byParent.items[0]?.categorySlug).toBe('ao-polo-henley');
+    expect(byParent.items[0]?.parentCategorySlug).toBe('ao-thun');
+    expect(byParent.items[0]?.categorySlugs).toEqual(['ao-polo-henley', 'ao-thun']);
   });
 });

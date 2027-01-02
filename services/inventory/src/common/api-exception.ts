@@ -16,6 +16,7 @@ import {
   createLogger,
   getOrCreateCorrelationId,
   getOrCreateTraceparent,
+  mapHttpStatusToErrorCode,
   type HeaderBag,
 } from '@atelier/observability';
 import { SERVICE_NAME } from '../config/env';
@@ -123,18 +124,7 @@ export class AtelierExceptionFilter implements ExceptionFilter {
             ? (rawResponse as { message: string }).message
             : exception.message;
 
-      const mappedCode: ErrorCodeType =
-        status === HttpStatus.UNAUTHORIZED
-          ? ErrorCode.UNAUTHORIZED
-          : status === HttpStatus.FORBIDDEN
-            ? ErrorCode.FORBIDDEN
-            : status === HttpStatus.NOT_FOUND
-              ? ErrorCode.NOT_FOUND
-              : status === HttpStatus.CONFLICT
-                ? ErrorCode.CONFLICT
-                : status === HttpStatus.BAD_REQUEST
-                  ? ErrorCode.VALIDATION_ERROR
-                  : ErrorCode.INTERNAL_ERROR;
+      const mappedCode: ErrorCodeType = mapHttpStatusToErrorCode(status);
 
       res
         .status(status)

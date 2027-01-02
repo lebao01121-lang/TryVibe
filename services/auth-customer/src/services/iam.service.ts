@@ -5,11 +5,15 @@ import {
   ALL_PERMISSIONS,
   AuditActorType,
   ErrorCode,
+  isLoginAllowedForRoles,
   LoyaltyTier,
   Role,
   UserStatus,
   type AdminCreateUserRequest,
   type AdminReset2FaResultDto,
+  type AdminResetStaffPasswordRequest,
+  type AdminResetStaffPasswordResponse,
+  type AdminUpdateStaffProfileRequest,
   type JwtAccessPayload,
   type Permission,
   type Role as RoleType,
@@ -38,6 +42,57 @@ import {
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_PERMISSION_SET = new Set<string>(ALL_PERMISSIONS);
 
+const TEMP_PASS_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const TEMP_PASS_LOWER = 'abcdefghijkmnopqrstuvwxyz';
+const TEMP_PASS_DIGITS = '23456789';
+const TEMP_PASS_SYMBOLS = '@#%!';
+const TEMP_PASS_ALL = `${TEMP_PASS_UPPER}${TEMP_PASS_LOWER}${TEMP_PASS_DIGITS}`;
+
+/**
+ * Generates an unambiguous, human-readable 12-character strong temporary password
+ * guaranteed to contain uppercase, lowercase, digits, and a symbol (zero `0/O/1/l/I` ambiguity).
+ */
+export function generateReadableTemporaryPassword(length: number = 12): string {
+  const targetLen = Math.max(8, length);
+  const chars: string[] = [
+    TEMP_PASS_UPPER[crypto.randomInt(0, TEMP_PASS_UPPER.length)]!,
+    TEMP_PASS_LOWER[crypto.randomInt(0, TEMP_PASS_LOWER.length)]!,
+    TEMP_PASS_DIGITS[crypto.randomInt(0, TEMP_PASS_DIGITS.length)]!,
+    TEMP_PASS_SYMBOLS[crypto.randomInt(0, TEMP_PASS_SYMBOLS.length)]!,
+  ];
+
+  while (chars.length < targetLen) {
+    chars.push(TEMP_PASS_ALL[crypto.randomInt(0, TEMP_PASS_ALL.length)]!);
+  }
+
+  // Fisher-Yates shuffle via CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i]!;
+    chars[i] = chars[j]!;
+    chars[j] = tmp;
+  }
+
+  return chars.join('');
+}
+
+function assertStrongStaffPassword(password: string): void {
+  if (password.length < 8 || password.length > 128) {
+    throw new ApiDomainException(
+      HttpStatus.BAD_REQUEST,
+      ErrorCode.VALIDATION_ERROR,
+      'Mật khẩu tạm thời phải dài từ 8 đến 128 ký tự.',
+    );
+  }
+  if (!/[a-zA-Z]/.test(password) || !/\d/.test(password)) {
+    throw new ApiDomainException(
+      HttpStatus.BAD_REQUEST,
+      ErrorCode.VALIDATION_ERROR,
+      'Mật khẩu tạm thời phải bao gồm cả chữ cái và chữ số.',
+    );
+  }
+}
+
 export interface RoleDetailDto extends RoleWithPermissionsDto {
   id: string;
   code: RoleType;
@@ -49,6 +104,8 @@ export interface ListUsersQuery {
   q?: string;
   role?: string;
   status?: string;
+  page?: number;
+  limit?: number;
 }
 
 export interface SoftDeleteUserResult {
@@ -104,17 +161,25 @@ export class IamService {
       );
     }
 
+    const rawLimit =
+      query.limit !== undefined && Number.isFinite(query.limit) ? Math.trunc(query.limit) : 200;
+    const limit = Math.min(500, Math.max(1, rawLimit));
+    const rawPage =
+      query.page !== undefined && Number.isFinite(query.page) ? Math.trunc(query.page) : 1;
+    const page = Math.max(1, rawPage);
+    const offset = (page - 1) * limit;
+
+    params.push(limit, offset);
+    const limitPlaceholder = `$${params.length - 1}`;
+    const offsetPlaceholder = `$${params.length}`;
+
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const usersRes = await this.db.query<UserDbRow>(
-      `SELECT u.* FROM users u ${whereClause} ORDER BY u.created_at ASC`,
+      `SELECT u.* FROM users u ${whereClause} ORDER BY u.created_at ASC LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
       params,
     );
 
-    const summaries: ExtendedUserSummaryDto[] = [];
-    for (const row of usersRes.rows) {
-      summaries.push(await this.authService.buildUserSummary(row));
-    }
-    return summaries;
+    return this.authService.buildUserSummariesBatch(usersRes.rows);
   }
 
   async createUser(
@@ -130,14 +195,20 @@ export class IamService {
     const ipAddress = extractClientIp(req);
 
     if (uniqueRoles.includes(Role.SUPPLIER)) {
-      if (!rawSupplierId || !UUID_REGEX.test(rawSupplierId)) {
-        throw new ApiDomainException(
-          HttpStatus.BAD_REQUEST,
-          ErrorCode.VALIDATION_ERROR,
-          'Tài khoản đối tác SUPPLIER bắt buộc phải có supplierId (UUID hợp lệ).',
-        );
-      }
-    } else if (rawSupplierId && !UUID_REGEX.test(rawSupplierId)) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Vai trò Đối tác Cung ứng (SUPPLIER) đã ngừng sử dụng theo Kiến trúc 2 Cổng và không thể gán cho tài khoản.',
+      );
+    }
+    if (uniqueRoles.length === 0 || !isLoginAllowedForRoles(uniqueRoles)) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Tài khoản phải được gán ít nhất một vai trò hợp lệ đang hoạt động.',
+      );
+    }
+    if (rawSupplierId && !UUID_REGEX.test(rawSupplierId)) {
       throw new ApiDomainException(
         HttpStatus.BAD_REQUEST,
         ErrorCode.VALIDATION_ERROR,
@@ -534,6 +605,20 @@ export class IamService {
       }
 
       const uniqueRoles = [...new Set(input.roles)];
+      if (uniqueRoles.includes(Role.SUPPLIER)) {
+        throw new ApiDomainException(
+          HttpStatus.BAD_REQUEST,
+          ErrorCode.VALIDATION_ERROR,
+          'Vai trò Đối tác Cung ứng (SUPPLIER) đã ngừng sử dụng theo Kiến trúc 2 Cổng và không thể gán cho tài khoản.',
+        );
+      }
+      if (uniqueRoles.length === 0 || !isLoginAllowedForRoles(uniqueRoles)) {
+        throw new ApiDomainException(
+          HttpStatus.BAD_REQUEST,
+          ErrorCode.VALIDATION_ERROR,
+          'Tài khoản phải được gán ít nhất một vai trò hợp lệ đang hoạt động.',
+        );
+      }
       const roleRows = await tx.query<{ id: string; code: Role }>(
         'SELECT id, code FROM roles WHERE code = ANY($1::text[])',
         [uniqueRoles],
@@ -854,5 +939,320 @@ export class IamService {
     }
 
     return updatedRole;
+  }
+
+  /**
+   * Issues a one-time temporary handover password for a staff account (`SUPER_ADMIN + 2FA` required):
+   * - Auto-generates a strong 12-char readable temporary password when omitted
+   * - Sets `must_change_password = input.forceChangeOnNextLogin ?? true`
+   * - Revokes all active `auth_sessions` + Redis token families & JTIs immediately
+   * - Records hash-chained `audit_logs` without leaking the plaintext temporary password
+   */
+  async adminResetStaffPassword(
+    actor: JwtAccessPayload,
+    targetUserId: string,
+    input: AdminResetStaffPasswordRequest,
+    req: Request,
+  ): Promise<AdminResetStaffPasswordResponse> {
+    if (!actor.roles.includes(Role.SUPER_ADMIN) || actor.mfaVerified !== true) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Chỉ Chủ đại lý (SUPER_ADMIN) đã xác thực 2FA mới được phép cấp lại mật khẩu nhân viên.',
+      );
+    }
+    if (!UUID_REGEX.test(targetUserId)) {
+      throw new ApiDomainException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        'Không tìm thấy tài khoản nhân viên.',
+      );
+    }
+    if (actor.sub === targetUserId) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Vui lòng sử dụng mục Tài khoản của tôi để tự đổi mật khẩu của chính bạn.',
+      );
+    }
+
+    const customProvided = Boolean(
+      input.temporaryPassword && input.temporaryPassword.trim().length > 0,
+    );
+    const temporaryPassword = customProvided
+      ? input.temporaryPassword!.trim()
+      : generateReadableTemporaryPassword(12);
+    if (customProvided) {
+      assertStrongStaffPassword(temporaryPassword);
+    }
+
+    const mustChangePassword = input.forceChangeOnNextLogin ?? true;
+    const passwordHash = hashPassword(temporaryPassword);
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = extractClientIp(req);
+    const resetAt = new Date().toISOString();
+
+    const txResult = await this.db.transaction(async (tx) => {
+      const beforeSummary = await this.authService.loadUserSummaryById(targetUserId, tx);
+      if (!beforeSummary) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy tài khoản nhân viên cần cấp lại mật khẩu.',
+        );
+      }
+
+      await tx.query(
+        `UPDATE users
+         SET password_hash = $1,
+             auth_provider = 'LOCAL',
+             must_change_password = $2,
+             password_changed_at = NOW(),
+             permission_version = permission_version + 1,
+             updated_at = NOW()
+         WHERE id = $3`,
+        [passwordHash, mustChangePassword, targetUserId],
+      );
+
+      const revokedSessions = await tx.query<{
+        token_family_id: string;
+        last_access_jti: string | null;
+      }>(
+        `UPDATE auth_sessions
+         SET revoked = TRUE
+         WHERE user_id = $1 AND revoked = FALSE
+         RETURNING token_family_id, last_access_jti`,
+        [targetUserId],
+      );
+
+      const afterSummary = await this.authService.loadUserSummaryById(targetUserId, tx, false);
+      if (!afterSummary) {
+        throw new Error('Failed to reload user after admin password reset.');
+      }
+
+      await this.audit.record(
+        {
+          actorId: actor.sub,
+          actorEmail: actor.email,
+          actorType: AuditActorType.USER,
+          action: 'STAFF_PASSWORD_RESET_BY_ADMIN',
+          resourceType: 'user',
+          resourceId: targetUserId,
+          beforeJsonb: {
+            email: beforeSummary.email,
+            mustChangePassword: Boolean(beforeSummary.mustChangePassword),
+            permissionVersion: beforeSummary.permissionVersion,
+          },
+          afterJsonb: {
+            email: afterSummary.email,
+            autoGenerated: !customProvided,
+            mustChangePassword,
+            permissionVersion: afterSummary.permissionVersion,
+            revokedSessionsCount: revokedSessions.rows.length,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return {
+        afterSummary,
+        revokedSessions: revokedSessions.rows,
+      };
+    });
+
+    await this.redis.setUserPermissionVersion(
+      targetUserId,
+      txResult.afterSummary.permissionVersion,
+    );
+    await this.redis.deleteEmailOtp(targetUserId);
+
+    const uniqueFamilies = new Set<string>();
+    const uniqueJtis = new Set<string>();
+    for (const s of txResult.revokedSessions) {
+      if (s.token_family_id) uniqueFamilies.add(s.token_family_id);
+      if (s.last_access_jti) uniqueJtis.add(s.last_access_jti);
+    }
+    await Promise.all([
+      ...[...uniqueFamilies].map((familyId) => this.redis.revokeTokenFamily(familyId)),
+      ...[...uniqueJtis].map((jti) => this.redis.revokeJti(jti, 900)),
+    ]);
+
+    return {
+      userId: targetUserId,
+      temporaryPassword,
+      autoGenerated: !customProvided,
+      mustChangePassword,
+      revokedSessionsCount: txResult.revokedSessions.length,
+      resetAt,
+      user: txResult.afterSummary,
+    };
+  }
+
+  /**
+   * Updates a staff member's contact details (`fullName`, `email`, `phone`) (`SUPER_ADMIN + 2FA` required).
+   */
+  async adminUpdateStaffProfile(
+    actor: JwtAccessPayload,
+    targetUserId: string,
+    input: AdminUpdateStaffProfileRequest,
+    req: Request,
+  ): Promise<ExtendedUserSummaryDto> {
+    if (!actor.roles.includes(Role.SUPER_ADMIN) || actor.mfaVerified !== true) {
+      throw new ApiDomainException(
+        HttpStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+        'Chỉ Chủ đại lý (SUPER_ADMIN) đã xác thực 2FA mới được phép cập nhật thông tin liên hệ nhân viên.',
+      );
+    }
+    if (!UUID_REGEX.test(targetUserId)) {
+      throw new ApiDomainException(
+        HttpStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+        'Không tìm thấy tài khoản nhân viên.',
+      );
+    }
+
+    const correlationId = getCorrelationIdFromRequest(req);
+    const ipAddress = extractClientIp(req);
+
+    const txResult = await this.db.transaction(async (tx) => {
+      const userRes = await tx.query<UserDbRow>(
+        'SELECT * FROM users WHERE id = $1 FOR UPDATE',
+        [targetUserId],
+      );
+      if (userRes.rows.length === 0) {
+        throw new ApiDomainException(
+          HttpStatus.NOT_FOUND,
+          ErrorCode.NOT_FOUND,
+          'Không tìm thấy tài khoản nhân viên cần cập nhật.',
+        );
+      }
+
+      const current = userRes.rows[0]!;
+      const nextFullName =
+        input.fullName !== undefined ? input.fullName.trim() : current.full_name;
+      const nextEmail =
+        input.email !== undefined ? input.email.trim().toLowerCase() : current.email.toLowerCase();
+      const nextPhone =
+        input.phone !== undefined
+          ? input.phone && input.phone.trim().length > 0
+            ? input.phone.trim()
+            : null
+          : current.phone;
+
+      const emailChanged = nextEmail !== current.email.toLowerCase();
+      if (emailChanged) {
+        const emailConflict = await tx.query<{ id: string }>(
+          'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1',
+          [nextEmail, targetUserId],
+        );
+        if (emailConflict.rows.length > 0) {
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            `Địa chỉ Email "${nextEmail}" đã được sử dụng bởi tài khoản khác.`,
+          );
+        }
+      }
+
+      if (nextPhone && nextPhone !== current.phone) {
+        const phoneConflict = await tx.query<{ id: string }>(
+          'SELECT id FROM users WHERE phone = $1 AND id <> $2 LIMIT 1',
+          [nextPhone, targetUserId],
+        );
+        if (phoneConflict.rows.length > 0) {
+          throw new ApiDomainException(
+            HttpStatus.CONFLICT,
+            ErrorCode.CONFLICT,
+            `Số điện thoại "${nextPhone}" đã được sử dụng bởi tài khoản khác.`,
+          );
+        }
+      }
+
+      const shouldBumpSession = emailChanged && actor.sub !== targetUserId;
+      await tx.query(
+        `UPDATE users
+         SET full_name = $1,
+             email = $2,
+             phone = $3,
+             permission_version = CASE WHEN $4 THEN permission_version + 1 ELSE permission_version END,
+             updated_at = NOW()
+         WHERE id = $5`,
+        [nextFullName, nextEmail, nextPhone, shouldBumpSession, targetUserId],
+      );
+
+      let revokedSessions: Array<{ token_family_id: string; last_access_jti: string | null }> = [];
+      if (shouldBumpSession) {
+        const revokedRes = await tx.query<{
+          token_family_id: string;
+          last_access_jti: string | null;
+        }>(
+          `UPDATE auth_sessions
+           SET revoked = TRUE
+           WHERE user_id = $1 AND revoked = FALSE
+           RETURNING token_family_id, last_access_jti`,
+          [targetUserId],
+        );
+        revokedSessions = revokedRes.rows;
+      }
+
+      const afterSummary = await this.authService.loadUserSummaryById(targetUserId, tx);
+      if (!afterSummary) {
+        throw new Error('Failed to reload staff user after profile update.');
+      }
+
+      await this.audit.record(
+        {
+          actorId: actor.sub,
+          actorEmail: actor.email,
+          actorType: AuditActorType.USER,
+          action: 'STAFF_PROFILE_UPDATED_BY_ADMIN',
+          resourceType: 'user',
+          resourceId: targetUserId,
+          beforeJsonb: {
+            fullName: current.full_name,
+            email: current.email,
+            phone: current.phone,
+          },
+          afterJsonb: {
+            fullName: afterSummary.fullName,
+            email: afterSummary.email,
+            phone: afterSummary.phone,
+            emailChanged,
+            revokedSessionsCount: revokedSessions.length,
+          },
+          correlationId,
+          ipAddress,
+        },
+        tx,
+      );
+
+      return {
+        afterSummary,
+        shouldBumpSession,
+        revokedSessions,
+      };
+    });
+
+    if (txResult.shouldBumpSession) {
+      await this.redis.setUserPermissionVersion(
+        targetUserId,
+        txResult.afterSummary.permissionVersion,
+      );
+      const uniqueFamilies = new Set<string>();
+      const uniqueJtis = new Set<string>();
+      for (const s of txResult.revokedSessions) {
+        if (s.token_family_id) uniqueFamilies.add(s.token_family_id);
+        if (s.last_access_jti) uniqueJtis.add(s.last_access_jti);
+      }
+      await Promise.all([
+        ...[...uniqueFamilies].map((familyId) => this.redis.revokeTokenFamily(familyId)),
+        ...[...uniqueJtis].map((jti) => this.redis.revokeJti(jti, 900)),
+      ]);
+    }
+
+    return txResult.afterSummary;
   }
 }

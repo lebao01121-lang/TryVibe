@@ -8,15 +8,21 @@ import {
   Optional,
 } from '@nestjs/common';
 import {
+  BRAND_IDENTITY,
   BrandCopyrightStatus,
   BrandProductLineStatus,
   BrandType,
   CopyrightReadinessStatus,
   ErrorCode,
+  expandYaMeLineSlugAliases,
+  isPrimaryStoreBrandSlug,
+  isValidUuid,
+  slugifyVi,
+  toIso,
+  toIsoNullable,
   type BrandCopyrightDto,
   type BrandDto,
   type BrandProductLineDto,
-  type CreateBrandCopyrightInput,
   type CreateBrandInput,
   type CreateBrandProductLineInput,
   type ProductSpuDto,
@@ -33,10 +39,21 @@ import {
 import { CatalogService } from '../catalog/catalog.service';
 import { CatalogDbService } from '../db/catalog-db.service';
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXPIRING_SOON_DAYS = 14;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function expandBrandSlugAliases(rawSlug: string): string[] {
+  const normalized = rawSlug.trim().toLowerCase();
+  if (isPrimaryStoreBrandSlug(normalized)) {
+    return Array.from(
+      new Set([
+        BRAND_IDENTITY.defaultBrandSlug,
+        ...BRAND_IDENTITY.legacyBrandSlugs,
+      ]),
+    );
+  }
+  return [normalized];
+}
 
 interface BrandRow {
   id: string;
@@ -175,6 +192,7 @@ export interface ReadinessBaseProductItem {
   salePriceVnd: number | null;
   primaryImageUrl: string | null;
   tryonFlatAssetUrl: string | null;
+  model3dUrl: string | null;
   colorSwatches: Array<{
     variantId: string;
     colorName: string;
@@ -221,24 +239,6 @@ export interface StorefrontBrandListItemDto extends BrandDto {
   stats: StorefrontBrandLineStats;
 }
 
-function toIsoString(val: Date | string | null | undefined): string {
-  if (!val) {
-    return new Date().toISOString();
-  }
-  return val instanceof Date ? val.toISOString() : new Date(String(val)).toISOString();
-}
-
-function toNullableIsoString(val: Date | string | null | undefined): string | null {
-  if (val === null || val === undefined || val === '') {
-    return null;
-  }
-  const ms = val instanceof Date ? val.getTime() : Date.parse(String(val));
-  if (Number.isNaN(ms)) {
-    return null;
-  }
-  return new Date(ms).toISOString();
-}
-
 function parseRequiredDateIso(raw: string, fieldName: string): string {
   const ms = Date.parse(raw);
   if (Number.isNaN(ms)) {
@@ -251,15 +251,7 @@ function parseRequiredDateIso(raw: string, fieldName: string): string {
 }
 
 export function slugifyVietnamese(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 120);
+  return slugifyVi(input).slice(0, 120);
 }
 
 export function evaluateLineCopyright(params: {
@@ -272,7 +264,7 @@ export function evaluateLineCopyright(params: {
   now?: Date;
 }): CopyrightEvaluation {
   const nowMs = (params.now ?? new Date()).getTime();
-  const brandLabel = params.brandName?.trim() || 'TryVibe Atelier';
+  const brandLabel = params.brandName?.trim() || BRAND_IDENTITY.fullName;
 
   if (!params.licenseId) {
     if (params.brandType === BrandType.IN_HOUSE_ATELIER) {
@@ -300,7 +292,7 @@ export function evaluateLineCopyright(params: {
     };
   }
 
-  const expiryIso = toNullableIsoString(params.ngayHetHan);
+  const expiryIso = toIsoNullable(params.ngayHetHan);
   const expiryMs = expiryIso ? Date.parse(expiryIso) : Number.NaN;
   const daysUntilExpiry = Number.isFinite(expiryMs)
     ? Math.floor((expiryMs - nowMs) / MS_PER_DAY)
@@ -377,8 +369,8 @@ export class BrandLinesService {
       sortOrder: Number(row.sort_order ?? 0),
       productLineCount: Number(row.product_line_count ?? 0),
       publishedProductCount: Number(row.published_product_count ?? 0),
-      createdAt: toIsoString(row.created_at),
-      updatedAt: toIsoString(row.updated_at),
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at),
     };
   }
 
@@ -390,12 +382,12 @@ export class BrandLinesService {
       titleVi: row.title_vi,
       licensorName: row.licensor_name,
       contractRef: row.contract_ref ?? null,
-      startsAt: toNullableIsoString(row.starts_at),
-      ngayHetHan: toIsoString(row.ngay_het_han),
+      startsAt: toIsoNullable(row.starts_at),
+      ngayHetHan: toIso(row.ngay_het_han),
       status: row.status,
       notes: row.notes ?? null,
-      createdAt: toIsoString(row.created_at),
-      updatedAt: toIsoString(row.updated_at),
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at),
     };
   }
 
@@ -440,8 +432,8 @@ export class BrandLinesService {
       publishedProductCount: Number(row.published_product_count ?? 0),
       inStockProductCount: Number(row.in_stock_product_count ?? 0),
       tryonProductCount: Number(row.tryon_product_count ?? 0),
-      createdAt: toIsoString(row.created_at),
-      updatedAt: toIsoString(row.updated_at),
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at),
     };
 
     return { dto, evaluation };
@@ -518,14 +510,18 @@ export class BrandLinesService {
   ): Promise<BrandProductLineJoinedRow | null> {
     const db = await this.dbService.getClient();
     const trimmed = idOrKey.trim();
-    const isUuid = UUID_REGEX.test(trimmed);
-    const whereClause = isUuid
-      ? 'pl.id = $1::uuid'
-      : 'LOWER(pl.code) = LOWER($1) OR LOWER(pl.slug) = LOWER($1)';
-    const res = await db.query<BrandProductLineJoinedRow>(
-      this.buildLineSelectSql(whereClause),
-      [trimmed],
-    );
+    const isUuid = isValidUuid(trimmed);
+    const res = isUuid
+      ? await db.query<BrandProductLineJoinedRow>(
+          this.buildLineSelectSql('pl.id = $1::uuid'),
+          [trimmed],
+        )
+      : await db.query<BrandProductLineJoinedRow>(
+          this.buildLineSelectSql(
+            'LOWER(pl.code) = LOWER($1) OR LOWER(pl.slug) = ANY($2::text[])',
+          ),
+          [trimmed, expandYaMeLineSlugAliases(trimmed)],
+        );
     return res.rows[0] ?? null;
   }
 
@@ -669,7 +665,7 @@ export class BrandLinesService {
   ): Promise<BrandDto> {
     const db = await this.dbService.getClient();
     const key = idOrSlug.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const existingRes = await db.query<BrandRow>(
       `SELECT * FROM brands WHERE ${isUuid ? 'id = $1::uuid' : 'LOWER(slug) = LOWER($1)'}`,
       [key],
@@ -771,132 +767,8 @@ export class BrandLinesService {
   }
 
   // ==========================================================================
-  // Admin Copyrights (BanQuyen) CRUD
+  // Internal Copyrights (BanQuyen) Update Helper
   // ==========================================================================
-
-  public async listAdminCopyrights(filters?: {
-    brandId?: string;
-    status?: string;
-    q?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<PaginatedResult<BrandCopyrightDto>> {
-    const db = await this.dbService.getClient();
-    const page = Math.max(1, filters?.page ?? 1);
-    const pageSize = Math.min(200, Math.max(1, filters?.pageSize ?? 50));
-
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-
-    if (filters?.brandId?.trim()) {
-      if (!UUID_REGEX.test(filters.brandId.trim())) {
-        return { items: [], total: 0, page: 1, pageSize, totalPages: 1 };
-      }
-      params.push(filters.brandId.trim());
-      clauses.push(`brand_id = $${params.length}::uuid`);
-    }
-    if (filters?.status?.trim()) {
-      params.push(filters.status.trim().toUpperCase());
-      clauses.push(`status = $${params.length}`);
-    }
-    if (filters?.q?.trim()) {
-      params.push(`%${filters.q.trim()}%`);
-      clauses.push(
-        `(code ILIKE $${params.length} OR title_vi ILIKE $${params.length} OR licensor_name ILIKE $${params.length} OR COALESCE(contract_ref, '') ILIKE $${params.length})`,
-      );
-    }
-
-    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const res = await db.query<CopyrightRow>(
-      `SELECT * FROM copyrights ${whereClause} ORDER BY ngay_het_han ASC, created_at DESC`,
-      params,
-    );
-
-    const all = res.rows.map((row) => this.mapCopyrightRow(row));
-    const total = all.length;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const safePage = Math.min(page, totalPages);
-    const offset = (safePage - 1) * pageSize;
-
-    return {
-      items: all.slice(offset, offset + pageSize),
-      total,
-      page: safePage,
-      pageSize,
-      totalPages,
-    };
-  }
-
-  public async createCopyright(
-    input: CreateBrandCopyrightInput,
-  ): Promise<BrandCopyrightDto> {
-    const db = await this.dbService.getClient();
-    const ngayHetHanIso = parseRequiredDateIso(input.ngayHetHan, 'ngayHetHan');
-    const startsAtIso = input.startsAt?.trim()
-      ? parseRequiredDateIso(input.startsAt, 'startsAt')
-      : new Date().toISOString();
-
-    let brandId: string | null = null;
-    if (input.brandId && input.brandId.trim()) {
-      const candidate = input.brandId.trim();
-      if (!UUID_REGEX.test(candidate)) {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: `brandId "${candidate}" không phải UUID hợp lệ.`,
-        });
-      }
-      const brandCheck = await db.query<{ id: string }>(
-        'SELECT id FROM brands WHERE id = $1::uuid',
-        [candidate],
-      );
-      if (brandCheck.rows.length === 0) {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: `Thương hiệu "${candidate}" không tồn tại.`,
-        });
-      }
-      brandId = candidate;
-    }
-
-    const id = randomUUID();
-    const code =
-      input.code?.trim().toUpperCase() ||
-      `BQ-${Date.now().toString(36).toUpperCase()}-${id.slice(0, 4).toUpperCase()}`;
-
-    const dup = await db.query<{ id: string }>(
-      'SELECT id FROM copyrights WHERE UPPER(code) = UPPER($1)',
-      [code],
-    );
-    if (dup.rows.length > 0) {
-      throw new ConflictException({
-        code: ErrorCode.CONFLICT,
-        message: `Mã bản quyền "${code}" đã tồn tại.`,
-      });
-    }
-
-    const res = await db.query<CopyrightRow>(
-      `INSERT INTO copyrights (
-         id, code, brand_id, title_vi, licensor_name, contract_ref,
-         starts_at, ngay_het_han, status, notes
-       ) VALUES ($1, $2, $3::uuid, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9, $10)
-       RETURNING *`,
-      [
-        id,
-        code,
-        brandId,
-        input.titleVi.trim(),
-        input.licensorName.trim(),
-        input.contractRef ?? null,
-        startsAtIso,
-        ngayHetHanIso,
-        input.status ?? BrandCopyrightStatus.ACTIVE,
-        input.notes ?? null,
-      ],
-    );
-
-    await this.afterMutationSync();
-    return this.mapCopyrightRow(res.rows[0]);
-  }
 
   public async updateCopyright(
     idOrCode: string,
@@ -904,7 +776,7 @@ export class BrandLinesService {
   ): Promise<BrandCopyrightDto> {
     const db = await this.dbService.getClient();
     const key = idOrCode.trim();
-    const isUuid = UUID_REGEX.test(key);
+    const isUuid = isValidUuid(key);
     const existingRes = await db.query<CopyrightRow>(
       `SELECT * FROM copyrights WHERE ${isUuid ? 'id = $1::uuid' : 'UPPER(code) = UPPER($1)'}`,
       [key],
@@ -940,7 +812,7 @@ export class BrandLinesService {
         nextBrandId = null;
       } else {
         const candidate = input.brandId.trim();
-        if (!UUID_REGEX.test(candidate)) {
+        if (!isValidUuid(candidate)) {
           throw new BadRequestException({
             code: ErrorCode.VALIDATION_ERROR,
             message: `brandId "${candidate}" không phải UUID hợp lệ.`,
@@ -964,13 +836,13 @@ export class BrandLinesService {
       input.startsAt !== undefined
         ? input.startsAt
           ? parseRequiredDateIso(input.startsAt, 'startsAt')
-          : toIsoString(existing.starts_at)
-        : toIsoString(existing.starts_at);
+          : toIso(existing.starts_at)
+        : toIso(existing.starts_at);
 
     const nextNgayHetHan =
       input.ngayHetHan !== undefined
         ? parseRequiredDateIso(input.ngayHetHan, 'ngayHetHan')
-        : toIsoString(existing.ngay_het_han);
+        : toIso(existing.ngay_het_han);
 
     const res = await db.query<CopyrightRow>(
       `UPDATE copyrights SET
@@ -1027,7 +899,7 @@ export class BrandLinesService {
     const params: unknown[] = [];
 
     if (filters?.brandId?.trim()) {
-      if (!UUID_REGEX.test(filters.brandId.trim())) {
+      if (!isValidUuid(filters.brandId.trim())) {
         return { items: [], total: 0, page: 1, pageSize, totalPages: 1 };
       }
       params.push(filters.brandId.trim());
@@ -1096,7 +968,7 @@ export class BrandLinesService {
   private validateProductIdsArray(productIds: readonly string[]): string[] {
     const unique = Array.from(new Set(productIds.map((id) => id.trim()).filter(Boolean)));
     for (const id of unique) {
-      if (!UUID_REGEX.test(id)) {
+      if (!isValidUuid(id)) {
         throw new BadRequestException({
           code: ErrorCode.VALIDATION_ERROR,
           message: `productId "${id}" không phải UUID hợp lệ.`,
@@ -1112,7 +984,7 @@ export class BrandLinesService {
     const db = await this.dbService.getClient();
 
     const brandKey = input.brandId.trim();
-    if (!UUID_REGEX.test(brandKey)) {
+    if (!isValidUuid(brandKey)) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
         message: `brandId "${brandKey}" không phải UUID hợp lệ.`,
@@ -1178,7 +1050,7 @@ export class BrandLinesService {
 
     await db.transaction(async (tx) => {
       if (resolvedLicenseId) {
-        if (!UUID_REGEX.test(resolvedLicenseId)) {
+        if (!isValidUuid(resolvedLicenseId)) {
           throw new BadRequestException({
             code: ErrorCode.VALIDATION_ERROR,
             message: `licenseId "${resolvedLicenseId}" không phải UUID hợp lệ.`,
@@ -1306,7 +1178,7 @@ export class BrandLinesService {
     let nextBrandName = existing.brand_name;
     if (input.brandId !== undefined && input.brandId.trim()) {
       const candidateBrandId = input.brandId.trim();
-      if (!UUID_REGEX.test(candidateBrandId)) {
+      if (!isValidUuid(candidateBrandId)) {
         throw new BadRequestException({
           code: ErrorCode.VALIDATION_ERROR,
           message: `brandId "${candidateBrandId}" không phải UUID hợp lệ.`,
@@ -1395,7 +1267,7 @@ export class BrandLinesService {
           nextLicenseId = null;
         } else {
           const candidateLic = input.licenseId.trim();
-          if (!UUID_REGEX.test(candidateLic)) {
+          if (!isValidUuid(candidateLic)) {
             throw new BadRequestException({
               code: ErrorCode.VALIDATION_ERROR,
               message: `licenseId "${candidateLic}" không phải UUID hợp lệ.`,
@@ -1734,6 +1606,7 @@ export class BrandLinesService {
       primaryImageUrl,
       tryonFlatAssetUrl:
         product.tryonFlatAssetUrl ?? firstVariant?.tryonFlatPreviewUrl ?? null,
+      model3dUrl: product.model3dUrl ?? null,
       colorSwatches: product.variants.map((v) => ({
         variantId: v.id,
         colorName: v.colorName,
@@ -1968,16 +1841,17 @@ export class BrandLinesService {
     brandSlug: string,
   ): Promise<StorefrontBrandOverviewDto> {
     const db = await this.dbService.getClient();
-    const slug = brandSlug.trim().toLowerCase();
+    const slugAliases = expandBrandSlugAliases(brandSlug);
 
     const brandRes = await db.query<BrandRow>(
       `SELECT b.*,
               (SELECT COUNT(*)::int FROM products p WHERE p.brand_id = b.id AND p.status = 'PUBLISHED' AND COALESCE(p.is_active, TRUE) = TRUE) AS published_product_count
        FROM brands b
-       WHERE LOWER(b.slug) = $1
+       WHERE LOWER(b.slug) = ANY($1::text[])
          AND b.is_active = TRUE
+       ORDER BY CASE WHEN LOWER(b.slug) = $2 THEN 0 ELSE 1 END
        LIMIT 1`,
-      [slug],
+      [slugAliases, BRAND_IDENTITY.defaultBrandSlug],
     );
     const brandRow = brandRes.rows[0];
     if (!brandRow) {
@@ -2017,6 +1891,7 @@ export class BrandLinesService {
       const inStockSkus = p.variants.flatMap((v) => v.skus).filter((s) => s.inStock);
       return {
         ...p,
+        model3dUrl: p.model3dUrl ?? null,
         availableQty: inStockSkus.length,
         inStock: inStockSkus.length > 0,
       };
@@ -2064,11 +1939,13 @@ export class BrandLinesService {
     lineSlug: string,
   ): Promise<StorefrontBrandLineDetailDto> {
     const db = await this.dbService.getClient();
+    const slugAliases = expandBrandSlugAliases(brandSlug);
+    const lineAliases = expandYaMeLineSlugAliases(lineSlug);
     const res = await db.query<BrandProductLineJoinedRow>(
       this.buildLineSelectSql(
-        'LOWER(b.slug) = LOWER($1) AND LOWER(pl.slug) = LOWER($2)',
+        'LOWER(b.slug) = ANY($1::text[]) AND LOWER(pl.slug) = ANY($2::text[])',
       ),
-      [brandSlug.trim(), lineSlug.trim()],
+      [slugAliases, lineAliases],
     );
     const row = res.rows[0];
     if (!row) {
@@ -2121,6 +1998,7 @@ export class BrandLinesService {
       const inStockSkus = p.variants.flatMap((v) => v.skus).filter((s) => s.inStock);
       return {
         ...p,
+        model3dUrl: p.model3dUrl ?? null,
         availableQty: inStockSkus.length,
         inStock: inStockSkus.length > 0,
       };

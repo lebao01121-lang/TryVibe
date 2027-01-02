@@ -27,20 +27,30 @@ import {
   type AuthCustomerConfig,
 } from '../config/env';
 import { AuthController } from '../controllers/auth.controller';
+import { IamController } from '../controllers/iam.controller';
 import { JwksService, sha256Hex } from '../crypto/jwks.service';
 import { hashPassword } from '../crypto/password';
 import { generateTotpCode } from '../crypto/totp';
 import {
   SEED_PASSWORD_PLAIN,
   SUPER_ADMIN_EMAIL,
-} from '../db/seed';
+} from '../../test/fixtures/seed';
 import type { DatabaseService } from '../infra/database.service';
-import type { MailService } from '../infra/mail.service';
-import type { AuthRedisService } from '../infra/redis.service';
+import { MailService } from '../infra/mail.service';
+import {
+  AuthRedisService,
+  MAX_REDIS_FALLBACK_MAP_ENTRIES,
+} from '../infra/redis.service';
+import { CrmGrowthController } from '../loyalty/crm-growth.controller';
+import type { LoyaltyService } from '../loyalty/loyalty.service';
+import type { RfmSegmentationService } from '../loyalty/rfm.service';
+import type { WishlistService } from '../loyalty/wishlist.service';
 import { AuditService } from './audit.service';
 import { AuthService, CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME } from './auth.service';
 import type { CustomerService } from './customer.service';
+import { IamService } from './iam.service';
 import { OAUTH_STATE_COOKIE_NAME, OAuthService } from './oauth.service';
+import type nodemailer from 'nodemailer';
 
 class SecurityTestRedisStub {
   readonly permVersions = new Map<string, number>();
@@ -49,6 +59,9 @@ class SecurityTestRedisStub {
   readonly revokedFamilies = new Set<string>();
   readonly emailOtps = new Map<string, string>();
   readonly emailOtpAttempts = new Map<string, number>();
+  readonly emailOtpCooldowns = new Map<string, number>();
+  readonly totpFailedAttempts = new Map<string, number>();
+  readonly totpLastSteps = new Map<string, number>();
   readonly passwordResetKeys = new Map<string, string>();
   readonly passwordResetAttempts = new Map<string, number>();
   readonly oauthStates = new Map<string, string>();
@@ -102,6 +115,37 @@ class SecurityTestRedisStub {
   }
   async resetEmailOtpAttempts(userId: string): Promise<void> {
     this.emailOtpAttempts.delete(userId);
+  }
+  async setEmailOtpCooldown(userId: string, ttlSeconds: number = 60): Promise<void> {
+    this.emailOtpCooldowns.set(userId, Date.now() + ttlSeconds * 1000);
+  }
+  async getEmailOtpCooldownRemainingSeconds(userId: string): Promise<number> {
+    const expiresAt = this.emailOtpCooldowns.get(userId);
+    if (!expiresAt || expiresAt <= Date.now()) {
+      this.emailOtpCooldowns.delete(userId);
+      return 0;
+    }
+    return Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
+  }
+  async clearEmailOtpCooldown(userId: string): Promise<void> {
+    this.emailOtpCooldowns.delete(userId);
+  }
+  async incrementTotpFailedAttempts(userId: string): Promise<number> {
+    const next = (this.totpFailedAttempts.get(userId) ?? 0) + 1;
+    this.totpFailedAttempts.set(userId, next);
+    return next;
+  }
+  async getTotpFailedAttempts(userId: string): Promise<number> {
+    return this.totpFailedAttempts.get(userId) ?? 0;
+  }
+  async resetTotpFailedAttempts(userId: string): Promise<void> {
+    this.totpFailedAttempts.delete(userId);
+  }
+  async setLastTotpCounter(stepKey: string, counter: number): Promise<void> {
+    this.totpLastSteps.set(stepKey, counter);
+  }
+  async getLastTotpCounter(stepKey: string): Promise<number | null> {
+    return this.totpLastSteps.has(stepKey) ? this.totpLastSteps.get(stepKey)! : null;
   }
   async setPasswordResetKey(k: string, v: string): Promise<void> {
     this.passwordResetKeys.set(k, v);
@@ -614,7 +658,16 @@ describe('Auth-Customer P0–P2 Defensive Security Hardening', () => {
       code: ErrorCode.RATE_LIMITED,
     });
 
-    // Requesting a fresh Email OTP resets attempts and succeeds atomically inside a transaction
+    // Immediate resend within 60s cooldown MUST be blocked with 429 RATE_LIMITED (SEC-AUTH-02)
+    await expect(
+      authService.sendEmailOtp(jwtPayload, 'MFA_LOGIN'),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: ErrorCode.RATE_LIMITED,
+    });
+
+    // After the 60s cooldown expires, requesting a fresh Email OTP resets attempts and succeeds atomically
+    await redisStub.clearEmailOtpCooldown(jwtPayload.sub);
     sentEmailOtps.length = 0;
     await authService.sendEmailOtp(jwtPayload, 'MFA_LOGIN');
     const freshOtp = sentEmailOtps[0]!.otpCode;
@@ -639,7 +692,7 @@ describe('Auth-Customer P0–P2 Defensive Security Hardening', () => {
     const devCfg = loadAuthCustomerConfig({ NODE_ENV: 'development' });
     expect(devCfg.oauth.adminExceptionEmails).toEqual([]);
     expect(devCfg.smtp.from).toBe(DEFAULT_SMTP_FROM);
-    expect(devCfg.smtp.from).toBe('TryVibe Atelier <noreply@tryvibe.local>');
+    expect(devCfg.smtp.from).toBe('TryVibe Fashion Store <lebao01121@gmail.com>');
     expect(devCfg.security.mfaEncryptionKey).toBe(DEFAULT_MFA_ENCRYPTION_KEY);
     expect(devCfg.security.internalServiceSecret).toBe(DEFAULT_INTERNAL_SERVICE_SECRET);
 
@@ -993,5 +1046,683 @@ describe('Auth-Customer P0–P2 Defensive Security Hardening', () => {
     expect(refreshCookie?.options.secure).toBe(true);
     expect(refreshCookie?.options.httpOnly).toBe(true);
     expect(csrfCookie?.options.secure).toBe(true);
+  });
+
+  // =========================================================================
+  // 7. SEC-AUTH-01 — Block Pre-MFA Profile/Email Takeover, Password Change
+  //                  (except must_change_password) & TOTP -> EMAIL_OTP Downgrade
+  // =========================================================================
+  it('[SEC-AUTH-01] blocks pre-MFA updateMyProfile, changePassword (unless must_change_password=true), and TOTP->EMAIL_OTP downgrade with 403 MFA_REQUIRED', async () => {
+    // Password-only login for SUPER_ADMIN (mfa_enabled=true & TOTP verified from test 1)
+    const preMfaLogin = await authService.login(
+      { email: SUPER_ADMIN_EMAIL, password: SEED_PASSWORD_PLAIN },
+      createMockReq(),
+      createMockRes().res,
+    );
+    expect(preMfaLogin.mfaRequired).toBe(true);
+    const preMfaHeaders = { authorization: `Bearer ${preMfaLogin.accessToken}` };
+    const preMfaJwt = jwks.verifyAccessToken(preMfaLogin.accessToken);
+    expect(preMfaJwt.mfaVerified).toBe(false);
+
+    // 1. Pre-MFA SUPER_ADMIN calling PATCH /v1/auth/me/profile (email takeover) -> 403 MFA_REQUIRED
+    await expect(
+      authController.updateMyProfile(
+        { email: 'attacker-takeover@evil.test', currentPassword: SEED_PASSWORD_PLAIN },
+        createMockReq({ headers: preMfaHeaders }),
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // Defense-in-depth direct service call also rejects pre-MFA SUPER_ADMIN
+    await expect(
+      authService.updateMyProfile(
+        preMfaJwt.sub,
+        { email: 'attacker-direct@evil.test', currentPassword: SEED_PASSWORD_PLAIN },
+        createMockReq(),
+        false,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // 2. Pre-MFA SUPER_ADMIN calling POST /v1/auth/change-password -> 403 MFA_REQUIRED
+    await expect(
+      authController.changePassword(
+        { currentPassword: SEED_PASSWORD_PLAIN, newPassword: 'AttackerLockedPass2026!' },
+        createMockReq({ headers: preMfaHeaders }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // 3. Pre-MFA TOTP-enrolled account cannot downgrade to EMAIL_OTP via sendEmailOtp or verifyEmailOtp
+    await expect(
+      authController.sendEmailOtp({}, createMockReq({ headers: preMfaHeaders })),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+    await redisStub.setEmailOtp(preMfaJwt.sub, '654321');
+    await expect(
+      authController.verifyEmailOtp(
+        { code: '654321' },
+        createMockReq({ headers: preMfaHeaders }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // 4. Pre-MFA MFA-enabled CUSTOMER also rejected on profile update & password change
+    const mfaCustEmail = 'mfa-enabled-customer@example.com';
+    const mfaCustReg = await authService.register(
+      { email: mfaCustEmail, password: 'CustomerPass123!', fullName: 'MFA Customer' },
+      createMockReq(),
+      createMockRes().res,
+    );
+    const mfaCustJwt = jwks.verifyAccessToken(mfaCustReg.accessToken);
+    const mfaCustSetup = await authService.setupTotp(mfaCustJwt);
+    await authService.verifyTotp(
+      mfaCustJwt,
+      generateTotpCode(mfaCustSetup.secret),
+      createMockReq(),
+      createMockRes().res,
+    );
+    const mfaCustPreLogin = await authService.login(
+      { email: mfaCustEmail, password: 'CustomerPass123!' },
+      createMockReq(),
+      createMockRes().res,
+    );
+    expect(mfaCustPreLogin.mfaRequired).toBe(true);
+    await expect(
+      authController.updateMyProfile(
+        { email: 'hijacked-customer@evil.test', currentPassword: 'CustomerPass123!' },
+        createMockReq({ headers: { authorization: `Bearer ${mfaCustPreLogin.accessToken}` } }),
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+    await expect(
+      authController.changePassword(
+        { currentPassword: 'CustomerPass123!', newPassword: 'HijackedPass123!' },
+        createMockReq({ headers: { authorization: `Bearer ${mfaCustPreLogin.accessToken}` } }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // 5. Exception: when must_change_password=true, pre-MFA changePassword IS allowed (first-login forced rotation)
+    await pgClient.query('UPDATE users SET must_change_password = TRUE WHERE id = $1', [
+      mfaCustJwt.sub,
+    ]);
+    const forcedRotated = await authController.changePassword(
+      { currentPassword: 'CustomerPass123!', newPassword: 'RotatedCustomerPass456!' },
+      createMockReq({ headers: { authorization: `Bearer ${mfaCustPreLogin.accessToken}` } }),
+      createMockRes().res,
+    );
+    expect(forcedRotated.data?.changed).toBe(true);
+    expect(forcedRotated.data?.user.mustChangePassword).toBe(false);
+    // Still CANNOT mutate email pre-MFA even if must_change_password were true
+    await pgClient.query('UPDATE users SET must_change_password = TRUE WHERE id = $1', [
+      mfaCustJwt.sub,
+    ]);
+    await expect(
+      authController.updateMyProfile(
+        { email: 'still-blocked@evil.test', currentPassword: 'RotatedCustomerPass456!' },
+        createMockReq({
+          headers: { authorization: `Bearer ${forcedRotated.data!.accessToken}` },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+    await pgClient.query('UPDATE users SET must_change_password = FALSE WHERE id = $1', [
+      mfaCustJwt.sub,
+    ]);
+  });
+
+  // =========================================================================
+  // 8. SEC-AUTH-02 — Per-User TOTP Brute-Force Lockout (5/15m -> 429) & Replay Rejection
+  // =========================================================================
+  it('[SEC-AUTH-02] enforces per-user TOTP lockout across rotating IPs (429) and rejects same-step TOTP replay (401)', async () => {
+    const totpUserEmail = 'totp-lockout-replay@example.com';
+    const reg = await authService.register(
+      { email: totpUserEmail, password: 'TotpStrongPass123!', fullName: 'TOTP Guard User' },
+      createMockReq(),
+      createMockRes().res,
+    );
+    const jwtPayload = jwks.verifyAccessToken(reg.accessToken);
+    const setup = await authService.setupTotp(jwtPayload);
+
+    // 1. Valid TOTP succeeds the FIRST time
+    const validCode = generateTotpCode(setup.secret);
+    const firstVerify = await authService.verifyTotp(
+      jwtPayload,
+      validCode,
+      createMockReq({ ip: '198.51.100.1' }),
+      createMockRes().res,
+    );
+    expect(firstVerify.mfaVerified).toBe(true);
+
+    // 2. Replaying the EXACT same valid 6-digit TOTP code within the same 30s window MUST fail with 401!
+    await expect(
+      authService.verifyTotp(
+        jwtPayload,
+        validCode,
+        createMockReq({ ip: '198.51.100.2' }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: ErrorCode.UNAUTHORIZED,
+    });
+
+    // Reset failures to test clean 5-failure lockout from rotating IPs
+    await redisStub.resetTotpFailedAttempts(jwtPayload.sub);
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await expect(
+        authService.verifyTotp(
+          jwtPayload,
+          `00000${attempt}`,
+          createMockReq({
+            ip: `198.51.100.${attempt + 10}`,
+            socket: { remoteAddress: `198.51.100.${attempt + 10}` } as Request['socket'],
+          }),
+          createMockRes().res,
+        ),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: ErrorCode.UNAUTHORIZED,
+      });
+    }
+
+    // 5th consecutive failure triggers 429 lockout
+    await expect(
+      authService.verifyTotp(
+        jwtPayload,
+        '000005',
+        createMockReq({
+          ip: '198.51.100.55',
+          socket: { remoteAddress: '198.51.100.55' } as Request['socket'],
+        }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: ErrorCode.RATE_LIMITED,
+    });
+
+    // 6th attempt from yet another IP MUST STILL be locked out with 429!
+    await expect(
+      authService.verifyTotp(
+        jwtPayload,
+        '000006',
+        createMockReq({
+          ip: '198.51.100.99',
+          socket: { remoteAddress: '198.51.100.99' } as Request['socket'],
+        }),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: ErrorCode.RATE_LIMITED,
+    });
+  });
+
+  it('[SEC-AUTH-04] enforces 5-attempt TOTP lockout in login(totpCode), blocks bypass of verifyTotp lockout, and resets counter on valid login', async () => {
+    const email = 'login-totp-lockout@example.com';
+    const password = 'LoginTotpPass123!';
+    const reg = await authService.register(
+      { email, password, fullName: 'Login TOTP Lockout User' },
+      createMockReq(),
+      createMockRes().res,
+    );
+    const jwtPayload = jwks.verifyAccessToken(reg.accessToken);
+    const setup = await authService.setupTotp(jwtPayload);
+    await authService.verifyTotp(
+      jwtPayload,
+      generateTotpCode(setup.secret),
+      createMockReq(),
+      createMockRes().res,
+    );
+
+    // (a) 4 wrong totpCode attempts via login() increment attempts and keep mfaRequired=true; 5th triggers 429 lockout
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const res = await authService.login(
+        { email, password, totpCode: `10000${attempt}` },
+        createMockReq(),
+        createMockRes().res,
+      );
+      expect(res.mfaRequired).toBe(true);
+      expect(res.user.mfaVerified).toBe(false);
+    }
+    await expect(
+      authService.login(
+        { email, password, totpCode: '100005' },
+        createMockReq(),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: ErrorCode.RATE_LIMITED,
+    });
+    // Subsequent attempt even with valid recovery code remains locked out (429)
+    await expect(
+      authService.login(
+        { email, password, totpCode: setup.recoveryCodes[0]! },
+        createMockReq(),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: ErrorCode.RATE_LIMITED,
+    });
+
+    // (b) Account locked out via verifyTotp CANNOT bypass lockout via login(totpCode)
+    await redisStub.resetTotpFailedAttempts(jwtPayload.sub);
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await expect(
+        authService.verifyTotp(jwtPayload, `20000${attempt}`, createMockReq(), createMockRes().res),
+      ).rejects.toMatchObject({ status: 401, code: ErrorCode.UNAUTHORIZED });
+    }
+    await expect(
+      authService.verifyTotp(jwtPayload, '200005', createMockReq(), createMockRes().res),
+    ).rejects.toMatchObject({ status: 429, code: ErrorCode.RATE_LIMITED });
+    await expect(
+      authService.login(
+        { email, password, totpCode: setup.recoveryCodes[0]! },
+        createMockReq(),
+        createMockRes().res,
+      ),
+    ).rejects.toMatchObject({ status: 429, code: ErrorCode.RATE_LIMITED });
+
+    // (c) Valid recovery code via login() succeeds and resets failed-attempt counter
+    await redisStub.resetTotpFailedAttempts(jwtPayload.sub);
+    await authService.login(
+      { email, password, totpCode: '300001' },
+      createMockReq(),
+      createMockRes().res,
+    );
+    expect(await redisStub.getTotpFailedAttempts(jwtPayload.sub)).toBe(1);
+    const okLogin = await authService.login(
+      { email, password, totpCode: setup.recoveryCodes[0]! },
+      createMockReq(),
+      createMockRes().res,
+    );
+    expect(okLogin.mfaRequired).toBe(false);
+    expect(okLogin.user.mfaVerified).toBe(true);
+    expect(await redisStub.getTotpFailedAttempts(jwtPayload.sub)).toBe(0);
+  });
+
+  it('[SEC-AUTH-06] enforces production fail-closed secrets, CORS, cookies, and OAuth 2FA guard when APP_ENV=production with NODE_ENV=development', async () => {
+    expect(() =>
+      loadAuthCustomerConfig({
+        NODE_ENV: 'development',
+        APP_ENV: 'production',
+      }),
+    ).toThrow(/MFA_ENCRYPTION_KEY/);
+
+    const appEnvProdCfg = loadAuthCustomerConfig({
+      NODE_ENV: 'development',
+      APP_ENV: 'production',
+      MFA_ENCRYPTION_KEY: 'prod-mfa-encryption-key-32-bytes-minimum',
+      INTERNAL_SERVICE_SECRET: 'prod-internal-service-secret-strong',
+      AUTH_DATABASE_URL: 'postgresql://prod_auth:StrongProdDbPass!@db.internal:5432/auth_db',
+      REDIS_URL: 'redis://:StrongProdRedisPass!@redis.internal:6379',
+    });
+    expect(appEnvProdCfg.appEnv).toBe('production');
+    expect(appEnvProdCfg.security.allowedOrigins).toEqual([]);
+
+    const splitBrainConfig: AuthCustomerConfig = {
+      ...devConfig,
+      nodeEnv: 'development',
+      appEnv: 'production',
+      oauth: {
+        ...devConfig.oauth,
+        adminExceptionEmails: [SUPER_ADMIN_EMAIL.toLowerCase()],
+      },
+    };
+    const splitAuthService = new AuthService(
+      splitBrainConfig,
+      dbService,
+      redisStub as unknown as AuthRedisService,
+      jwks,
+      {
+        sendPasswordResetEmail: async () => undefined,
+        sendEmailOtp: async () => undefined,
+      } as unknown as MailService,
+      auditService,
+    );
+    const splitOAuthService = new OAuthService(
+      splitBrainConfig,
+      dbService,
+      redisStub as unknown as AuthRedisService,
+      splitAuthService,
+      auditService,
+    );
+
+    const adminOAuth = await splitOAuthService.resolveOAuthProfileLogin({
+      provider: OAuthProvider.GOOGLE,
+      providerAccountId: 'google-app-env-prod-admin',
+      email: SUPER_ADMIN_EMAIL,
+      emailVerified: true,
+      fullName: 'Split Brain Prod Admin',
+      portal: OAuthPortal.ADMIN,
+    });
+    expect(adminOAuth.loginResponse.mfaRequired).toBe(true);
+    expect(adminOAuth.loginResponse.user.mfaVerified).toBe(false);
+
+    const cookieRes = createMockRes();
+    await splitAuthService.register(
+      {
+        email: 'app-env-prod-cookie@example.com',
+        password: 'SecureCookie123!',
+        fullName: 'AppEnv Prod Cookie User',
+      },
+      createMockReq({ secure: false, headers: { 'x-forwarded-proto': 'http' } }),
+      cookieRes.res,
+    );
+    expect(cookieRes.cookies.find((c) => c.name === REFRESH_COOKIE_NAME)?.options.secure).toBe(
+      true,
+    );
+  });
+
+  // =========================================================================
+  // 9. SEC-AUTH-03 — Require MFA on Direct IAM /v1/customers & CRM Endpoints
+  // =========================================================================
+  it('[SEC-AUTH-03] rejects pre-MFA SUPER_ADMIN on GET /v1/customers and CRM loyalty/RFM endpoints with 403 MFA_REQUIRED', async () => {
+    const preMfaLogin = await authService.login(
+      { email: SUPER_ADMIN_EMAIL, password: SEED_PASSWORD_PLAIN },
+      createMockReq(),
+      createMockRes().res,
+    );
+    const preMfaReq = createMockReq({
+      headers: { authorization: `Bearer ${preMfaLogin.accessToken}` },
+    });
+
+    const iamController = new IamController(
+      devConfig,
+      authService,
+      {} as IamService,
+      auditService,
+      {
+        listCustomersAdmin: vi.fn(async () => ({ items: [], total: 0, page: 1, limit: 20 })),
+      } as unknown as CustomerService,
+    );
+    const crmController = new CrmGrowthController(
+      devConfig,
+      authService,
+      {
+        getCustomerLoyalty: vi.fn(async () => ({ availablePoints: 0 })),
+      } as unknown as LoyaltyService,
+      {
+        listRfmSegments: vi.fn(async () => ({ segments: [] })),
+      } as unknown as RfmSegmentationService,
+      {} as WishlistService,
+    );
+
+    // Direct GET /v1/customers -> 403 MFA_REQUIRED
+    await expect(
+      iamController.listCustomersAdmin(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        preMfaReq,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // Direct GET /v1/customers/:otherId/loyalty -> 403 MFA_REQUIRED
+    await expect(
+      crmController.getCustomerLoyaltyById('other-customer-id', undefined, preMfaReq),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+
+    // Direct GET /v1/admin/crm/rfm-segments -> 403 MFA_REQUIRED
+    await expect(
+      crmController.getAdminRfmSegments(undefined, undefined, preMfaReq),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: ErrorCode.MFA_REQUIRED,
+    });
+  });
+
+  // =========================================================================
+  // 10. P2-05 — MailService Non-Production Fallback to Local Mailpit (127.0.0.1:1025)
+  // =========================================================================
+  it('[P2-05] falls back to local Mailpit (127.0.0.1:1025) when external SMTP fails in non-prod, and fails closed in production', async () => {
+    const deliveredTargets: Array<{ host: string; port: number; to: string }> = [];
+    const seenAuthPasses: string[] = [];
+    const mockFactory = ((opts: { host?: string; port?: number; auth?: { pass?: string } }) => {
+      if (opts.auth?.pass) seenAuthPasses.push(opts.auth.pass);
+      return ({
+        verify: async () => {
+          throw new Error('535-5.7.8 Username and Password not accepted');
+        },
+        sendMail: async (mail: { to?: string }) => {
+          const host = String(opts.host ?? '');
+          const port = Number(opts.port ?? 0);
+          if (host === 'smtp.gmail.com') {
+            throw new Error('ECONNREFUSED smtp.gmail.com:587 (offline dev)');
+          }
+          deliveredTargets.push({ host, port, to: String(mail.to ?? '') });
+          return { messageId: 'mailpit-fallback-ok' };
+        },
+        close: () => undefined,
+      }) as unknown as nodemailer.Transporter;
+    }) as unknown as typeof nodemailer.createTransport;
+
+    // 1. Development env with external Gmail SMTP configured -> falls back cleanly to 127.0.0.1:1025
+    const devMailCfg: AuthCustomerConfig = {
+      ...devConfig,
+      nodeEnv: 'development',
+      smtp: {
+        ...devConfig.smtp,
+        host: '127.0.0.1',
+        port: 1025,
+      },
+    };
+    const devMailService = new MailService(devMailCfg);
+    devMailService.applyRuntimeSmtpConfig(
+      {
+        emailMode: 'LIVE_SMTP',
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: 'dev@tryvibe.vn',
+        smtpPass: 'abcd efgh ijkl mnop',
+      },
+      mockFactory,
+    );
+    expect(seenAuthPasses[0]).toBe('abcdefghijklmnop');
+
+    const badGoogleProbe = await devMailService.verifyAndSendTestEmail({
+      recipientEmail: 'admin@tryvibe.vn',
+      transportFactory: mockFactory,
+    });
+    expect(badGoogleProbe.ok).toBe(false);
+    expect(badGoogleProbe.summaryVi).toContain('535-5.7.8');
+
+    await devMailService.sendEmailOtp({
+      to: 'admin@tryvibe.vn',
+      fullName: 'Dev Admin',
+      otpCode: '123456',
+      purpose: 'MFA_LOGIN',
+    });
+    expect(deliveredTargets).toEqual([
+      { host: '127.0.0.1', port: 1025, to: 'admin@tryvibe.vn' },
+    ]);
+
+    // 2. Production env with external Gmail SMTP failing -> MUST NOT fall back to Mailpit (throws!)
+    const prodMailCfg: AuthCustomerConfig = {
+      ...devConfig,
+      nodeEnv: 'production',
+      smtp: {
+        ...devConfig.smtp,
+        host: '127.0.0.1',
+        port: 1025,
+      },
+    };
+    const prodMailService = new MailService(prodMailCfg);
+    prodMailService.applyRuntimeSmtpConfig(
+      {
+        emailMode: 'LIVE_SMTP',
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: 'prod@tryvibe.vn',
+        smtpPass: 'prod-secret-app-pass',
+      },
+      mockFactory,
+    );
+
+    await expect(
+      prodMailService.sendEmailOtp({
+        to: 'prod-admin@tryvibe.vn',
+        fullName: 'Prod Admin',
+        otpCode: '654321',
+        purpose: 'MFA_LOGIN',
+      }),
+    ).rejects.toThrow(/ECONNREFUSED/);
+  });
+
+  it('[#15-bff-auth] fails closed with 503 DEPENDENCY_UNAVAILABLE on Redis revocation outage in production (NODE_ENV & APP_ENV) while failing open in test/dev', async () => {
+    const customerEmail = `rev-failclosed-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const regReq = createMockReq();
+    const regRes = createMockRes();
+    const reg = await authService.register(
+      {
+        email: customerEmail,
+        password: 'ValidPassword2026!',
+        fullName: 'Revocation FailClosed User',
+      },
+      regReq,
+      regRes.res,
+    );
+
+    const authReq = createMockReq({
+      headers: { authorization: `Bearer ${reg.accessToken}` },
+    });
+
+    const failingRedisStub = {
+      ...redisStub,
+      isJtiRevoked: vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:6379')),
+      isUserLocked: vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:6379')),
+      getUserPermissionVersion: vi.fn().mockResolvedValue(1),
+      setUserPermissionVersion: vi.fn().mockResolvedValue(undefined),
+      setUserLocked: vi.fn().mockResolvedValue(undefined),
+    } as unknown as AuthRedisService;
+
+    // 1. Non-prod (test) fails open cleanly
+    const testAuthSvc = new AuthService(
+      { ...devConfig, nodeEnv: 'test', appEnv: '' },
+      dbService,
+      failingRedisStub,
+      jwks,
+      { sendPasswordResetEmail: async () => undefined, sendEmailOtp: async () => undefined } as unknown as MailService,
+      auditService,
+    );
+    const verifiedInTest = await testAuthSvc.authenticateRequest(authReq);
+    expect(verifiedInTest.email).toBe(customerEmail);
+
+    // 2. Production (NODE_ENV=production & APP_ENV=production) fails closed with 503 DEPENDENCY_UNAVAILABLE
+    for (const prodCfg of [
+      { ...devConfig, nodeEnv: 'production', appEnv: '' },
+      { ...devConfig, nodeEnv: 'development', appEnv: 'production' },
+    ]) {
+      const prodAuthSvc = new AuthService(
+        prodCfg,
+        dbService,
+        failingRedisStub,
+        jwks,
+        { sendPasswordResetEmail: async () => undefined, sendEmailOtp: async () => undefined } as unknown as MailService,
+        auditService,
+      );
+      await expect(prodAuthSvc.authenticateRequest(authReq)).rejects.toMatchObject({
+        status: 503,
+        code: ErrorCode.DEPENDENCY_UNAVAILABLE,
+      });
+
+      // Also verify real AuthRedisService.isJtiRevoked / isUserLocked fail closed when Redis is disconnected
+      const realRedisSvc = new AuthRedisService({
+        ...prodCfg,
+        redis: { url: 'redis://127.0.0.1:1', configured: true },
+      });
+      await expect(realRedisSvc.isJtiRevoked('jti-outage-1')).rejects.toMatchObject({
+        status: 503,
+        code: ErrorCode.DEPENDENCY_UNAVAILABLE,
+      });
+      await expect(realRedisSvc.isUserLocked('user-outage-1')).rejects.toMatchObject({
+        status: 503,
+        code: ErrorCode.DEPENDENCY_UNAVAILABLE,
+      });
+      await realRedisSvc.onModuleDestroy();
+    }
+  });
+
+  it('Phase 2D: IamService.listUsers batches role & permission lookups in <= 3 SQL queries (eliminating 2N+1) with limit/page clamping, and AuthRedisService caps fallback Map entries', async () => {
+    const iamSvc = new IamService(
+      dbService,
+      redisStub as unknown as AuthRedisService,
+      authService,
+      auditService,
+    );
+
+    const querySpy = vi.spyOn(dbService, 'query');
+    const allUsers = await iamSvc.listUsers({ limit: 50, page: 1 });
+    expect(allUsers.length).toBeGreaterThanOrEqual(2);
+    // 1 query for users + 2 parallel batched queries (roles + permissions) = 3 queries total regardless of user count
+    expect(querySpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    const paged1 = await iamSvc.listUsers({ limit: 1, page: 1 });
+    const paged2 = await iamSvc.listUsers({ limit: 1, page: 2 });
+    expect(paged1).toHaveLength(1);
+    expect(paged2).toHaveLength(1);
+    expect(paged1[0]?.id).not.toBe(paged2[0]?.id);
+    querySpy.mockRestore();
+
+    // Verify AuthRedisService bounded in-memory fallback cap & FIFO eviction when Redis is offline
+    const offlineRedis = new AuthRedisService({
+      ...loadAuthCustomerConfig({ NODE_ENV: 'test' }),
+      redis: { url: 'redis://127.0.0.1:1', configured: false },
+    });
+    vi.spyOn(
+      (offlineRedis as unknown as { client: { set: () => Promise<void>; get: () => Promise<string | null>; del: () => Promise<number> } }).client,
+      'set',
+    ).mockRejectedValue(new Error('redis down'));
+    vi.spyOn(
+      (offlineRedis as unknown as { client: { get: () => Promise<string | null> } }).client,
+      'get',
+    ).mockRejectedValue(new Error('redis down'));
+
+    for (let i = 0; i < MAX_REDIS_FALLBACK_MAP_ENTRIES + 25; i += 1) {
+      await offlineRedis.setOAuthTicket(`ticket-${i}`, `{"i":${i}}`, 120);
+    }
+    // Earliest 25 entries evicted; newest entries retained; map size capped strictly at MAX_REDIS_FALLBACK_MAP_ENTRIES
+    expect(await offlineRedis.consumeOAuthTicket('ticket-0')).toBeNull();
+    expect(
+      await offlineRedis.consumeOAuthTicket(`ticket-${MAX_REDIS_FALLBACK_MAP_ENTRIES + 24}`),
+    ).toBe(`{"i":${MAX_REDIS_FALLBACK_MAP_ENTRIES + 24}}`);
+    await offlineRedis.onModuleDestroy();
   });
 });

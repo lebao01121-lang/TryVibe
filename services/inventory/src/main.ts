@@ -50,13 +50,15 @@ async function bootstrap(): Promise<void> {
       'traceparent',
       'Idempotency-Key',
       'X-Guest-Session-Id',
+      'X-Internal-Secret',
+      'X-Internal-Service-Secret',
     ],
     exposedHeaders: ['X-Correlation-Id', 'traceparent'],
   });
 
   app.enableShutdownHooks();
 
-  await app.listen(config.port);
+  await app.listen(config.port, process.env.BIND_HOST || '127.0.0.1');
 
   logger.info(
     {

@@ -1,4 +1,9 @@
-import { loadRootEnv as loadMonorepoRootEnv } from '@atelier/db-client';
+import {
+  loadRootEnv as loadMonorepoRootEnv,
+  parseIsolatedDatabaseTarget,
+  parseServicePort,
+} from '@atelier/db-client';
+import { isProductionRuntime } from '@atelier/observability';
 
 export const SERVICE_NAME = '@atelier/catalog-lookbook';
 export const BOUNDED_CONTEXT = 'catalog-lookbook';
@@ -40,6 +45,7 @@ export interface CatalogLookbookConfig {
     minioBucketGarments: string;
     minioPublicBaseUrl: string;
     mediaServiceUrl: string;
+    inventoryServiceUrl?: string;
     notifyReviewServiceUrl: string;
     aiTryOnServiceUrl: string;
     storefrontUrl: string;
@@ -60,55 +66,19 @@ export function loadRootEnv(): void {
   loadMonorepoRootEnv(__dirname);
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid port value "${raw}" for ${SERVICE_NAME}.`);
-  }
-  return parsed;
-}
-
-function parseIsolatedDatabaseTarget(
-  rawUrl: string | undefined,
-): CatalogLookbookConfig['database'] {
-  const effectiveUrl = rawUrl?.trim() || DEFAULT_CATALOG_DATABASE_URL;
-  const configured = Boolean(rawUrl && rawUrl.trim() !== '');
-  try {
-    const parsed = new URL(effectiveUrl);
-    const dbName = parsed.pathname.replace(/^\//, '') || EXPECTED_DATABASE_NAME;
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: effectiveUrl,
-      configured,
-      targetDatabase: dbName,
-      host: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
-    };
-  } catch {
-    return {
-      envVar: DATABASE_ENV_VAR,
-      url: DEFAULT_CATALOG_DATABASE_URL,
-      configured: false,
-      targetDatabase: EXPECTED_DATABASE_NAME,
-      host: '127.0.0.1',
-      port: 5432,
-    };
-  }
-}
-
 export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
   loadRootEnv();
 
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const isProd = isProductionRuntime(nodeEnv);
   const meilisearchHost = (
     process.env.MEILISEARCH_HOST?.trim() || 'http://127.0.0.1:7700'
   ).replace(/\/+$/, '');
-  const meilisearchMasterKey =
-    process.env.MEILISEARCH_MASTER_KEY?.trim() || 'Atelier_Meili2026!';
+  const rawMeilisearchMasterKey =
+    process.env.MEILISEARCH_MASTER_KEY?.trim() || process.env.MEILI_MASTER_KEY?.trim() || '';
+  const meilisearchMasterKey = rawMeilisearchMasterKey || (isProd ? '' : 'Atelier_Meili2026!');
   const minioEndpoint = process.env.MINIO_ENDPOINT?.trim() || '127.0.0.1';
-  const minioPort = parsePort(process.env.MINIO_PORT, 9000);
+  const minioPort = parseServicePort(process.env.MINIO_PORT, 9000, SERVICE_NAME);
   const minioRootUser = process.env.MINIO_ROOT_USER?.trim() || 'atelier_minio';
   const minioRootPassword =
     process.env.MINIO_ROOT_PASSWORD?.trim() || 'Atelier_Minio2026!';
@@ -123,8 +93,12 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
   const ragUrl =
     process.env.RAG_VECTOR_DATABASE_URL?.trim() || DEFAULT_RAG_DATABASE_URL;
 
-  const nodeEnv = process.env.NODE_ENV ?? 'development';
-  const database = parseIsolatedDatabaseTarget(process.env.CATALOG_DATABASE_URL);
+  const database = parseIsolatedDatabaseTarget(
+    process.env.CATALOG_DATABASE_URL,
+    DEFAULT_CATALOG_DATABASE_URL,
+    EXPECTED_DATABASE_NAME,
+    DATABASE_ENV_VAR,
+  );
   const revalidateSecret =
     process.env.REVALIDATE_SECRET?.trim() || 'Atelier_Isr_Revalidate_2026!';
   const internalServiceSecret =
@@ -132,7 +106,7 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
   const redisUrl =
     process.env.REDIS_URL?.trim() || 'redis://:Atelier_Redis2026!@127.0.0.1:6379';
 
-  if (nodeEnv.trim().toLowerCase() === 'production') {
+  if (isProd) {
     const violations: string[] = [];
     if (
       !process.env.INTERNAL_SERVICE_SECRET?.trim() ||
@@ -149,8 +123,11 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
       violations.push('REVALIDATE_SECRET');
     }
     if (
-      !process.env.MEILISEARCH_MASTER_KEY?.trim() ||
-      meilisearchMasterKey === 'Atelier_Meili2026!'
+      !rawMeilisearchMasterKey ||
+      rawMeilisearchMasterKey.length < 16 ||
+      rawMeilisearchMasterKey === 'Atelier_Meili2026!' ||
+      rawMeilisearchMasterKey === 'Atelier_Meili_Master_2026_Key' ||
+      /^atelier_.*meili.*2026/i.test(rawMeilisearchMasterKey)
     ) {
       violations.push('MEILISEARCH_MASTER_KEY');
     }
@@ -173,9 +150,10 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
   return {
     serviceName: SERVICE_NAME,
     boundedContext: BOUNDED_CONTEXT,
-    port: parsePort(
+    port: parseServicePort(
       process.env.CATALOG_LOOKBOOK_PORT ?? process.env.PORT,
       DEFAULT_PORT,
+      SERVICE_NAME,
     ),
     nodeEnv,
     database,
@@ -197,6 +175,9 @@ export function loadCatalogLookbookConfig(): CatalogLookbookConfig {
       minioPublicBaseUrl,
       mediaServiceUrl: (
         process.env.MEDIA_SERVICE_URL?.trim() || 'http://127.0.0.1:4003'
+      ).replace(/\/+$/, ''),
+      inventoryServiceUrl: (
+        process.env.INVENTORY_SERVICE_URL?.trim() || 'http://127.0.0.1:4004'
       ).replace(/\/+$/, ''),
       notifyReviewServiceUrl: (
         process.env.NOTIFY_REVIEW_SERVICE_URL?.trim() || 'http://127.0.0.1:4008'

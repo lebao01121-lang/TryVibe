@@ -17,26 +17,33 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import {
   AdminCreateUserDtoSchema,
+  AdminResetStaffPasswordRequestSchema,
+  AdminUpdateStaffProfileRequestSchema,
   AuditActorType,
   AuditActorTypeSchema,
   createApiResponse,
   ErrorCode,
+  isMfaRequiredForRoles,
   Permission,
   Role,
   UpdateRolePermissionsSchema,
   UpdateUserRolesSchema,
   UpdateUserStatusSchema,
+  type AdminResetStaffPasswordResponse,
   type ApiResponse,
+  type AuditChainVerifyResultDto,
   type UserSummaryDto,
 } from '@atelier/contracts';
 import {
   ApiDomainException,
+  assertAuthInternalSecret,
+  extractBearerToken,
   extractClientIp,
   getCorrelationIdFromRequest,
+  hasAuthInternalSecret,
   parseWithZod,
 } from '../common/api-exception';
 import { AUTH_CONFIG_TOKEN, SERVICE_NAME, type AuthCustomerConfig } from '../config/env';
-import { constantTimeEqualString } from '../crypto/jwks.service';
 import {
   AuditService,
   type AuditLogViewDto,
@@ -82,20 +89,11 @@ export class IamController {
   ) {}
 
   private hasValidInternalSecret(req: Request): boolean {
-    const rawHeader = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
-    const expected = this.config.security.internalServiceSecret;
-    return Boolean(candidate && expected && constantTimeEqualString(candidate, expected));
+    return hasAuthInternalSecret(req, this.config.security.internalServiceSecret);
   }
 
   private assertInternalSecret(req: Request): void {
-    if (!this.hasValidInternalSecret(req)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
-    }
+    assertAuthInternalSecret(req, this.config.security.internalServiceSecret);
   }
 
   @Get('me/tryon-quota')
@@ -121,15 +119,39 @@ export class IamController {
     @Query('pageSize') pageSize: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<PaginatedAdminCustomersResult>> {
-    if (!this.hasValidInternalSecret(req)) {
+    if (Boolean(extractBearerToken(req)) || !this.hasValidInternalSecret(req)) {
       await this.authService.authenticateRequest(req, {
+        requireMfa: true,
         requiredPermissions: [
           Permission.ORDER_READ,
-          Permission.CATALOG_PRODUCT_READ,
           Permission.ADMIN_AUDIT_READ,
           Permission.ADMIN_RBAC_MANAGE,
         ],
       });
+    } else {
+      const rolesRaw = [
+        req.headers['x-actor-roles'],
+        req.headers['x-user-role'],
+        req.headers['x-user-roles'],
+      ]
+        .flat()
+        .filter((v): v is string => typeof v === 'string')
+        .join(',');
+      const roles = rolesRaw
+        .split(',')
+        .map((r) => r.trim().toUpperCase())
+        .filter(Boolean) as Role[];
+      if (roles.length > 0 && isMfaRequiredForRoles(roles)) {
+        const mfaRaw = req.headers['x-mfa-verified'];
+        const mfaVal = (Array.isArray(mfaRaw) ? mfaRaw[0] : mfaRaw)?.trim().toLowerCase();
+        if (mfaVal !== 'true') {
+          throw new ApiDomainException(
+            HttpStatus.FORBIDDEN,
+            ErrorCode.MFA_REQUIRED,
+            'Truy cập danh sách khách hàng bắt buộc phiên xác thực 2 lớp (2FA).',
+          );
+        }
+      }
     }
 
     let isActive: boolean | undefined;
@@ -162,13 +184,25 @@ export class IamController {
     @Query('q') q: string | undefined,
     @Query('role') role: string | undefined,
     @Query('status') status: string | undefined,
+    @Query('page') page: string | undefined,
+    @Query('limit') limit: string | undefined,
+    @Query('pageSize') pageSize: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<ExtendedUserSummaryDto[]>> {
     await this.authService.authenticateRequest(req, {
       requireMfa: true,
       requiredPermissions: [Permission.ADMIN_RBAC_MANAGE],
     });
-    const data = await this.iamService.listUsers({ search: search ?? q, role, status });
+    const rawLimit = limit ?? pageSize;
+    const parsedPage = page ? Number.parseInt(page, 10) : undefined;
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const data = await this.iamService.listUsers({
+      search: search ?? q,
+      role,
+      status,
+      ...(parsedPage !== undefined && Number.isFinite(parsedPage) ? { page: parsedPage } : {}),
+      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+    });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -227,6 +261,43 @@ export class IamController {
       );
     }
     const data = await this.iamService.resetUserTwoFactor(actor, id, req);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Post('users/:id/reset-password')
+  @HttpCode(HttpStatus.OK)
+  async adminResetStaffPassword(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<AdminResetStaffPasswordResponse>> {
+    const actor = await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      requiredPermissions: [Permission.ADMIN_RBAC_MANAGE],
+    });
+    const input = parseWithZod(AdminResetStaffPasswordRequestSchema, body ?? {});
+    const data = await this.iamService.adminResetStaffPassword(actor, id, input, req);
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Patch('users/:id/profile')
+  async adminUpdateStaffProfile(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: Request,
+  ): Promise<ApiResponse<ExtendedUserSummaryDto>> {
+    const actor = await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      requiredPermissions: [Permission.ADMIN_RBAC_MANAGE],
+    });
+    const input = parseWithZod(AdminUpdateStaffProfileRequestSchema, body ?? {});
+    const data = await this.iamService.adminUpdateStaffProfile(actor, id, input, req);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
       service: SERVICE_NAME,
@@ -370,6 +441,37 @@ export class IamController {
       offset,
       req,
     );
+  }
+
+  @Get('audit-logs/verify-chain')
+  async verifyAuditLogChain(
+    @Query('limit') limitRaw: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<AuditChainVerifyResultDto>> {
+    await this.authService.authenticateRequest(req, {
+      requireMfa: true,
+      requiredPermissions: [Permission.ADMIN_AUDIT_READ, Permission.ADMIN_RBAC_MANAGE],
+    });
+    const parsedLimit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : undefined;
+    const clampedLimit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? Math.min(Math.max(parsedLimit, 1), 10_000)
+        : undefined;
+    const data = await this.auditService.verifyChainIntegrity(
+      clampedLimit !== undefined ? { limit: clampedLimit } : {},
+    );
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('admin/audit-logs/verify-chain')
+  async verifyAdminAuditLogChainAlias(
+    @Query('limit') limitRaw: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<AuditChainVerifyResultDto>> {
+    return this.verifyAuditLogChain(limitRaw, req);
   }
 
   @Post('internal/audit-logs')

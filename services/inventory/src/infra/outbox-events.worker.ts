@@ -22,6 +22,7 @@ import {
   consumeEventIdempotently,
   OutboxRelayRunner,
   type AmqpReceivedEvent,
+  type LocalHttpOutboxRelayOptions,
   type OutboxFlushResult,
 } from '@atelier/db-client';
 import { createLogger } from '@atelier/observability';
@@ -30,6 +31,7 @@ import { INVENTORY_CONFIG_TOKEN, type InventoryConfig } from '../config/env';
 import { unwrapDomainEventPayload } from '../services/inventory-accounting.util';
 import { InventoryService } from '../services/inventory.service';
 import { InventoryDatabaseService } from './database.service';
+import { InventoryRabbitMqService } from './rabbitmq.service';
 
 export const INVENTORY_CONSUMER_GROUP = 'inventory.stage5-consumer' as const;
 export const INVENTORY_EVENTS_QUEUE = 'inventory.stage5.events' as const;
@@ -62,6 +64,7 @@ export class InventoryOutboxEventsWorker
     @Inject(INVENTORY_CONFIG_TOKEN) private readonly config: InventoryConfig,
     private readonly db: InventoryDatabaseService,
     private readonly inventoryService: InventoryService,
+    private readonly rabbitmq?: InventoryRabbitMqService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -84,13 +87,20 @@ export class InventoryOutboxEventsWorker
       exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
       pollIntervalMs: 1500,
       batchSize: 25,
+      localHttpRelay: this.buildLocalHttpRelayOptions(),
       onError: (err, context) => {
         this.logger.warn({ err, context }, 'Inventory OutboxRelayRunner warning');
       },
     });
 
-    if (this.config.rabbitmq.configured) {
+    if (this.config.rabbitmq.configured || this.relayRunner.hasLocalHttpRelay()) {
       this.relayRunner.start();
+      this.rabbitmq?.registerOutboxWakeup(() => {
+        this.relayRunner?.notifyNewEvent();
+      });
+    }
+
+    if (this.config.rabbitmq.configured) {
       await this.amqpClient
         .subscribe({
           queueName: INVENTORY_EVENTS_QUEUE,
@@ -119,6 +129,31 @@ export class InventoryOutboxEventsWorker
     }
   }
 
+  public buildLocalHttpRelayOptions(
+    overrides?: Partial<LocalHttpOutboxRelayOptions>,
+  ): LocalHttpOutboxRelayOptions {
+    const catalogBase = (
+      this.config.catalogServiceUrl?.trim() || 'http://127.0.0.1:4002'
+    ).replace(/\/+$/, '');
+    const notifyBase = (
+      this.config.notifyReviewServiceUrl?.trim() || 'http://127.0.0.1:4008'
+    ).replace(/\/+$/, '');
+    const catalogOutboxUrl = `${catalogBase}/internal/events/outbox`;
+    const notifyOutboxUrl = `${notifyBase}/internal/events/outbox`;
+
+    return {
+      enabled: true,
+      routes: {
+        [EVENT_NAMES.INVENTORY_WAC_UPDATED]: catalogOutboxUrl,
+        [EVENT_NAMES.INVENTORY_STOCK_REPLENISHED]: [catalogOutboxUrl, notifyOutboxUrl],
+        'inventory.stock.*': [catalogOutboxUrl, notifyOutboxUrl],
+        'inventory.availability.*': catalogOutboxUrl,
+      },
+      internalServiceSecret: this.config.internalServiceSecret,
+      ...overrides,
+    };
+  }
+
   async onModuleDestroy(): Promise<void> {
     await this.shutdown();
   }
@@ -132,6 +167,7 @@ export class InventoryOutboxEventsWorker
       return;
     }
     this.shutDown = true;
+    this.rabbitmq?.registerOutboxWakeup(null);
 
     if (this.relayRunner) {
       const runner = this.relayRunner;
@@ -146,7 +182,17 @@ export class InventoryOutboxEventsWorker
     }
   }
 
-  async flushOutboxOnce(): Promise<OutboxFlushResult> {
+  async flushOutboxOnce(
+    localHttpRelayOverrides?: Partial<LocalHttpOutboxRelayOptions>,
+  ): Promise<OutboxFlushResult> {
+    if (localHttpRelayOverrides) {
+      const runner = new OutboxRelayRunner({
+        db: this.db,
+        exchange: RABBITMQ_EXCHANGES.EVENTS_TOPIC,
+        localHttpRelay: this.buildLocalHttpRelayOptions(localHttpRelayOverrides),
+      });
+      return runner.flushOnce();
+    }
     if (!this.relayRunner) {
       return { claimed: 0, published: 0, retried: 0, deadLettered: 0 };
     }

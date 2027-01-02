@@ -350,6 +350,27 @@ class InMemoryInventoryDb {
     }
 
     // SELECT stock_levels simple
+    if (norm.startsWith('SELECT * FROM stock_levels WHERE sku_id = ANY($1::uuid[])')) {
+      const ids = params[0] as string[];
+      const rows = state.stockLevels
+        .filter((r) => ids.includes(r.sku_id))
+        .sort((a, b) => a.sku_id.localeCompare(b.sku_id) || a.warehouse_id.localeCompare(b.warehouse_id));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('SELECT sku_id, warehouse_id FROM stock_levels WHERE sku_id = ANY($1::uuid[])')) {
+      const skuIds = params[0] as string[];
+      const whIds = params[1] as string[];
+      const rows = state.stockLevels
+        .filter((r) => skuIds.includes(r.sku_id) && whIds.includes(r.warehouse_id))
+        .sort((a, b) => a.sku_id.localeCompare(b.sku_id) || a.warehouse_id.localeCompare(b.warehouse_id))
+        .map((r) => ({ sku_id: r.sku_id, warehouse_id: r.warehouse_id }));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (norm.startsWith('SELECT DISTINCT sku_id FROM stock_levels WHERE sku_id = ANY($1::uuid[])')) {
+      const ids = new Set(params[0] as string[]);
+      const distinct = Array.from(new Set(state.stockLevels.filter((r) => ids.has(r.sku_id)).map((r) => r.sku_id)));
+      return { rows: distinct.map((sku_id) => ({ sku_id })) as unknown as T[], rowCount: distinct.length };
+    }
     if (norm.startsWith('SELECT * FROM stock_levels WHERE sku_id = $1 AND warehouse_id = ANY($2::uuid[])')) {
       const skuId = String(params[0]);
       const whIds = params[1] as string[];
@@ -405,6 +426,54 @@ class InMemoryInventoryDb {
         .filter((r) => r.sku_id === params[0])
         .reduce((s, r) => s + r.available_qty, 0);
       return { rows: [{ total_avail }] as unknown as T[], rowCount: 1 };
+    }
+
+    // UPDATE stock_levels (batched unnest)
+    if (norm.startsWith('UPDATE stock_levels sl SET') && norm.includes('FROM unnest(')) {
+      const skuIds = params[0] as string[];
+      const whIds = params[1] as string[];
+      const qtys = params[2] as number[];
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < skuIds.length; i += 1) {
+        const qty = Number(qtys[i]);
+        const row = state.stockLevels.find(
+          (r) => r.sku_id === skuIds[i] && r.warehouse_id === whIds[i],
+        );
+        if (!row) continue;
+        if (norm.includes('available_qty = sl.available_qty - u.qty')) {
+          if (row.available_qty < qty) continue;
+          row.available_qty -= qty;
+          row.reserved_qty += qty;
+          row.version += 1;
+          row.updated_at = now;
+          out.push({
+            sku_id: row.sku_id,
+            warehouse_id: row.warehouse_id,
+            available_qty: row.available_qty,
+            reserved_qty: row.reserved_qty,
+          });
+        } else if (norm.includes('committed_qty = sl.committed_qty + u.qty')) {
+          row.reserved_qty = Math.max(0, row.reserved_qty - qty);
+          row.committed_qty += qty;
+          row.version += 1;
+          row.updated_at = now;
+          out.push({ sku_id: row.sku_id, warehouse_id: row.warehouse_id, available_qty: row.available_qty });
+        } else if (norm.includes('committed_qty = sl.committed_qty - u.qty')) {
+          if (row.committed_qty < qty) continue;
+          row.available_qty += qty;
+          row.committed_qty -= qty;
+          row.version += 1;
+          row.updated_at = now;
+          out.push({ sku_id: row.sku_id, warehouse_id: row.warehouse_id, available_qty: row.available_qty });
+        } else if (norm.includes('available_qty = sl.available_qty + u.qty')) {
+          row.available_qty += qty;
+          row.reserved_qty = Math.max(0, row.reserved_qty - qty);
+          row.version += 1;
+          row.updated_at = now;
+          out.push({ sku_id: row.sku_id, warehouse_id: row.warehouse_id, available_qty: row.available_qty });
+        }
+      }
+      return { rows: out as unknown as T[], rowCount: out.length };
     }
 
     // UPDATE stock_levels
@@ -492,6 +561,35 @@ class InMemoryInventoryDb {
     }
 
     // INSERT INTO stock_levels (testSetStock / createAdjustment / createTransfer / rmaRestock / syncCatalogSkus)
+    if (norm.startsWith('INSERT INTO stock_levels') && norm.includes('FROM unnest(')) {
+      const skuIds = params[0] as string[];
+      const whIds = params[1] as string[];
+      const prodIds = params[2] as string[];
+      const skuCodes = params[3] as Array<string | null>;
+      const qtys = params[4] as number[];
+      const thresholds = params[5] as number[];
+      for (let i = 0; i < skuIds.length; i += 1) {
+        const exists = state.stockLevels.find(
+          (r) => r.sku_id === skuIds[i] && r.warehouse_id === whIds[i],
+        );
+        if (!exists) {
+          state.stockLevels.push({
+            sku_id: skuIds[i]!,
+            warehouse_id: whIds[i]!,
+            product_id: prodIds[i]!,
+            sku_code: skuCodes[i] ?? null,
+            available_qty: Number(qtys[i]),
+            reserved_qty: 0,
+            committed_qty: 0,
+            damaged_qty: 0,
+            safety_threshold: Number(thresholds[i]),
+            version: 1,
+            updated_at: now,
+          });
+        }
+      }
+      return { rows: [], rowCount: skuIds.length };
+    }
     if (norm.startsWith('INSERT INTO stock_levels')) {
       const skuId = String(params[0]);
       const whId = String(params[1]);
@@ -710,6 +808,23 @@ class InMemoryInventoryDb {
     }
 
     // stock_reservation_items
+    if (norm.startsWith('INSERT INTO stock_reservation_items') && norm.includes('FROM unnest(')) {
+      const reservationId = String(params[0]);
+      const ids = params[1] as string[];
+      const skuIds = params[2] as string[];
+      const whIds = params[3] as string[];
+      const qtys = params[4] as number[];
+      for (let i = 0; i < ids.length; i += 1) {
+        state.reservationItems.push({
+          id: ids[i]!,
+          reservation_id: reservationId,
+          sku_id: skuIds[i]!,
+          warehouse_id: whIds[i]!,
+          qty: Number(qtys[i]),
+        });
+      }
+      return { rows: [], rowCount: ids.length };
+    }
     if (norm.startsWith('INSERT INTO stock_reservation_items')) {
       state.reservationItems.push({
         id: String(params[0]),
@@ -731,74 +846,66 @@ class InMemoryInventoryDb {
     }
 
     // inventory_ledger
+    if (norm.startsWith('INSERT INTO inventory_ledger') && norm.includes('FROM unnest(')) {
+      const ids = params[0] as string[];
+      const skuIds = params[1] as string[];
+      const whIds = params[2] as string[];
+      const dAvail = params[3] as number[];
+      const dResv = params[4] as number[];
+      const dComm = params[5] as number[];
+      const dDmg = params[6] as number[];
+      const balAfter = params[8] as number[];
+      const beforeQtys = params[9] as Array<number | null>;
+      const afterQtys = params[10] as Array<number | null>;
+      const reasons = params[15] as InventoryLedgerReason[];
+      const refIds = params[17] as string[];
+      const actorIds = params[18] as Array<string | null>;
+      const notes = params[19] as string[];
+      for (let i = 0; i < ids.length; i += 1) {
+        state.ledger.push({
+          id: ids[i]!,
+          sku_id: skuIds[i]!,
+          warehouse_id: whIds[i]!,
+          delta_available: Number(dAvail[i] ?? 0),
+          delta_reserved: Number(dResv[i] ?? 0),
+          delta_committed: Number(dComm[i] ?? 0),
+          delta_damaged: Number(dDmg[i] ?? 0),
+          balance_available_after: Number(balAfter[i] ?? 0),
+          before_qty: beforeQtys[i] ?? null,
+          after_qty: afterQtys[i] ?? null,
+          reason: reasons[i]!,
+          reason_code: reasons[i]!,
+          reference_id: refIds[i] ?? null,
+          transfer_ref: null,
+          actor_id: actorIds[i] ?? null,
+          actor_email: null,
+          note: notes[i] ?? null,
+          created_at: now,
+        });
+      }
+      return { rows: [], rowCount: ids.length };
+    }
     if (norm.startsWith('INSERT INTO inventory_ledger')) {
-      const hasTransferRef = norm.includes('transfer_ref');
-      const hasReasonCode = norm.includes('reason_code') && norm.includes('actor_email');
-      const entry: MockLedger = hasTransferRef
-        ? {
-            id: String(params[0]),
-            sku_id: String(params[1]),
-            warehouse_id: String(params[2]),
-            delta_available: Number(params[3]),
-            delta_reserved: 0,
-            delta_committed: 0,
-            delta_damaged: 0,
-            balance_available_after: Number(params[4]),
-            before_qty: Number(params[5]),
-            after_qty: Number(params[6]),
-            reason: params[7] as InventoryLedgerReason,
-            reason_code: 'INTERNAL_TRANSFER',
-            reference_id: String(params[8]),
-            transfer_ref: String(params[8]),
-            actor_id: (params[9] as string | null) ?? null,
-            actor_email: (params[10] as string | null) ?? null,
-            note: (params[11] as string | null) ?? null,
-            created_at: now,
-          }
-        : hasReasonCode
-          ? {
-              id: String(params[0]),
-              sku_id: String(params[1]),
-              warehouse_id: String(params[2]),
-              delta_available: Number(params[3]),
-              delta_reserved: 0,
-              delta_committed: 0,
-              delta_damaged: Number(params[4]),
-              balance_available_after: Number(params[5]),
-              before_qty: Number(params[6]),
-              after_qty: Number(params[7]),
-              reason: params[8] as InventoryLedgerReason,
-              reason_code: String(params[9]),
-              reference_id: String(params[10]),
-              transfer_ref: null,
-              actor_id: (params[11] as string | null) ?? null,
-              actor_email: (params[12] as string | null) ?? null,
-              note: (params[13] as string | null) ?? null,
-              created_at: now,
-            }
-          : {
-              id: String(params[0]),
-              sku_id: String(params[1]),
-              warehouse_id: String(params[2]),
-              delta_available: Number(params[3]),
-              delta_reserved: 0,
-              delta_committed: 0,
-              delta_damaged: 0,
-              balance_available_after: Number(params[4] ?? 0),
-              before_qty: null,
-              after_qty: null,
-              reason: (params.find((p) =>
-                Object.values(InventoryLedgerReason).includes(p as InventoryLedgerReason),
-              ) ?? InventoryLedgerReason.ADJUSTMENT) as InventoryLedgerReason,
-              reason_code: null,
-              reference_id: null,
-              transfer_ref: null,
-              actor_id: null,
-              actor_email: null,
-              note: String(params[params.length - 1] ?? ''),
-              created_at: now,
-            };
-      state.ledger.push(entry);
+      state.ledger.push({
+        id: String(params[0]),
+        sku_id: String(params[1]),
+        warehouse_id: String(params[2]),
+        delta_available: Number(params[3] ?? 0),
+        delta_reserved: Number(params[4] ?? 0),
+        delta_committed: Number(params[5] ?? 0),
+        delta_damaged: Number(params[6] ?? 0),
+        balance_available_after: Number(params[8] ?? 0),
+        before_qty: params[9] !== undefined && params[9] !== null ? Number(params[9]) : null,
+        after_qty: params[10] !== undefined && params[10] !== null ? Number(params[10]) : null,
+        reason: params[15] as InventoryLedgerReason,
+        reason_code: (params[16] as string | null) ?? null,
+        reference_id: (params[18] as string | null) ?? null,
+        transfer_ref: (params[19] as string | null) ?? null,
+        actor_id: (params[20] as string | null) ?? null,
+        actor_email: (params[21] as string | null) ?? null,
+        note: (params[22] as string | null) ?? null,
+        created_at: now,
+      });
       return { rows: [{ created_at: now }] as unknown as T[], rowCount: 1 };
     }
     if (norm.startsWith('SELECT COUNT(*)::int AS cnt FROM inventory_ledger')) {
@@ -1188,67 +1295,53 @@ describe('InventoryService — Anti-Oversell, Expiry Reclamation, Adjustment & T
     expect(db.state.ledger.some((l) => l.id === adj.ledgerEntry.id)).toBe(true);
   });
 
-  it('executes atomic inter-warehouse transfer (CENTRAL_WH -> HN_ATELIER) with deadlock-safe lock order and paired ledger rows', async () => {
-    const { service, db } = createHarness();
+  it('executes ACID batch warehouse cycle-count (CC-...) with positive/negative/zero deltas and CYCLE_COUNT ledger audit rows', async () => {
+    const { service, db, redis } = createHarness();
 
-    // Reject same warehouse (even via alias)
+    // Reject unknown warehouse
     await expect(
-      service.createTransfer({
-        sku: SKU_A,
-        fromWarehouseCode: 'WH_HN_CENTRAL',
-        toWarehouseCode: 'CENTRAL_WH',
-        quantity: 2,
+      service.batchCycleCount({
+        warehouseCode: 'UNKNOWN_WH',
+        reason: 'CYCLE_COUNT',
+        items: [{ skuId: SKU_A, countedQty: 8 }],
       }),
-    ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+    ).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
 
-    // Reject non-positive quantity
-    await expect(
-      service.createTransfer({
-        sku: SKU_A,
-        fromWarehouseCode: 'CENTRAL_WH',
-        toWarehouseCode: 'HN_ATELIER',
-        quantity: 0,
-      }),
-    ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+    // CENTRAL_WH starts with SKU_A=10, SKU_B=2 -> count SKU_A=7 (-3), SKU_B=2 (unchanged 0)
+    const cc = await service.batchCycleCount(
+      {
+        warehouseCode: 'CENTRAL_WH',
+        reason: 'MONTHLY_CYCLE_COUNT',
+        note: 'Kiểm kê định kỳ cuối tháng',
+        actorEmail: 'warehouse@atelier.vn',
+        items: [
+          { skuId: SKU_A, countedQty: 7 },
+          { skuId: SKU_B, countedQty: 2 },
+        ],
+      },
+      'corr-cc-1',
+    );
 
-    // Reject insufficient stock
-    await expect(
-      service.createTransfer({
-        sku: SKU_A,
-        fromWarehouseCode: 'HN_ATELIER',
-        toWarehouseCode: 'CENTRAL_WH',
-        quantity: 99,
-      }),
-    ).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_STOCK });
-
-    // Valid transfer CENTRAL_WH (10) -> HN_ATELIER (4), qty 3 => (7) & (7)
-    const trf = await service.createTransfer({
-      sku: SKU_A,
-      fromWarehouseCode: 'CENTRAL_WH',
-      toWarehouseCode: 'HN_ATELIER',
-      quantity: 3,
-      note: 'Bổ sung trưng bày Showroom HN',
-      actorEmail: 'warehouse@atelier.vn',
+    expect(cc.batchCode).toMatch(/^CC-/);
+    expect(cc.warehouseCode).toBe('CENTRAL_WH');
+    expect(cc.adjustedCount).toBe(1);
+    expect(cc.unchangedCount).toBe(1);
+    expect(cc.items.find((i) => i.skuId === SKU_A)).toMatchObject({
+      previousQty: 10,
+      countedQty: 7,
+      deltaQty: -3,
+    });
+    expect(cc.items.find((i) => i.skuId === SKU_B)).toMatchObject({
+      previousQty: 2,
+      countedQty: 2,
+      deltaQty: 0,
     });
 
-    expect(trf.transferRef).toMatch(/^TRF-/);
-    expect(trf.fromBefore.availableQty).toBe(10);
-    expect(trf.fromAfter.availableQty).toBe(7);
-    expect(trf.toBefore.availableQty).toBe(4);
-    expect(trf.toAfter.availableQty).toBe(7);
-
-    const [outEntry, inEntry] = trf.ledgerEntries;
-    expect(outEntry.reason).toBe(InventoryLedgerReason.TRANSFER_OUT);
-    expect(outEntry.deltaAvailable).toBe(-3);
-    expect(inEntry.reason).toBe(InventoryLedgerReason.TRANSFER_IN);
-    expect(inEntry.deltaAvailable).toBe(3);
-    expect(outEntry.transferRef).toBe(trf.transferRef);
-    expect(inEntry.transferRef).toBe(trf.transferRef);
-
-    // Verify deterministic ascending warehouse_id lock query was issued
-    const lockQuery = db.queryLog.find((q) => q.sql.includes('ORDER BY warehouse_id ASC') && q.sql.includes('FOR UPDATE'));
-    expect(lockQuery).toBeDefined();
-    expect(lockQuery?.params[1]).toEqual([WH_CENTRAL_ID, WH_HN_ID].sort());
+    const ccLedger = db.state.ledger.filter((l) => l.reference_id === cc.batchCode);
+    expect(ccLedger).toHaveLength(1);
+    expect(ccLedger[0]?.reason).toBe(InventoryLedgerReason.ADJUSTMENT);
+    expect(ccLedger[0]?.delta_available).toBe(-3);
+    expect(redis.setStockAvailable).toHaveBeenCalled();
   });
 
   it('supports availability queries, warehouses CRUD, safety threshold, RMA restock, catalog sync, ops summary & admin views', async () => {

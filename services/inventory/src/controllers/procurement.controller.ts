@@ -4,6 +4,8 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -15,20 +17,20 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import {
   CancelPurchaseOrderDtoSchema,
-  ConfirmPurchaseOrderBySupplierDtoSchema,
   ConfirmPurchaseOrderInternalDtoSchema,
   createApiResponse,
   CreateGoodsReceiptDtoSchema,
-  CreateSupplierDtoSchema,
   ErrorCode,
+  isValidUuid,
   PurchaseOrderCreatedSource,
   PurchaseOrderCreatedSourceSchema,
   PurchaseOrderStatusSchema,
   QuickDirectGrnDtoSchema,
-  RejectPurchaseOrderBySupplierDtoSchema,
+  readSingleHeader,
   SupplierPaymentTypeSchema,
   SupplierStatusSchema,
   SupplierTaxTypeSchema,
+  ZaloDocumentFormatQuerySchema,
   type ApiResponse,
   type GoodsReceiptDTO,
   type MoqPriceQuoteResponse,
@@ -39,7 +41,15 @@ import {
   getTraceparentFromRequest,
   parseWithZod,
 } from '../common/api-exception';
-import { SERVICE_NAME } from '../config/env';
+import {
+  assertInternalSecret,
+  resolveExpectedInternalSecret,
+} from '../common/internal-secret';
+import {
+  INVENTORY_CONFIG_TOKEN,
+  SERVICE_NAME,
+  type InventoryConfig,
+} from '../config/env';
 import {
   ProcurementService,
   type GoodsReceiptExtendedDto,
@@ -48,14 +58,13 @@ import {
   type SupplierPayableExtendedDto,
 } from '../services/procurement.service';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 const FlexiblePoLineItemSchema = z
   .object({
     skuId: z.string().trim().min(1).optional(),
     sku: z.string().trim().min(1).optional(),
     skuCode: z.string().trim().min(1).optional(),
-    productName: z.string().max(255).optional(),
+    productId: z.string().trim().min(1).max(120).optional(),
+    productName: z.string().trim().max(255).optional(),
     orderedQty: z.coerce.number().int().positive().max(100_000).optional(),
     quantity: z.coerce.number().int().positive().max(100_000).optional(),
     unitCostVnd: z.coerce.number().int().nonnegative().default(0),
@@ -67,7 +76,7 @@ const FlexiblePoLineItemSchema = z
     message: 'Mỗi dòng PO cần có số lượng đặt hàng (quantity / orderedQty) > 0.',
   });
 
-const FlexibleCreatePoSchema = z
+const FlexibleCreatePoBodySchema = z
   .object({
     supplierId: z.string().trim().min(1),
     warehouseCode: z.string().trim().min(1).default('CENTRAL_WH'),
@@ -75,14 +84,17 @@ const FlexibleCreatePoSchema = z
     rationale: z.string().max(600).optional(),
     note: z.string().max(600).optional(),
     notes: z.string().max(600).optional(),
+    depositPaidVnd: z.coerce.number().int().nonnegative().optional(),
     status: PurchaseOrderStatusSchema.optional(),
+    saveAsDraft: z.boolean().optional(),
     createdSource: PurchaseOrderCreatedSourceSchema.default(PurchaseOrderCreatedSource.USER),
     items: z.array(FlexiblePoLineItemSchema).min(1).max(100).optional(),
     // 100% backward compatibility for single-SKU callers
     sku: z.string().trim().min(1).optional(),
     skuId: z.string().trim().min(1).optional(),
     skuCode: z.string().trim().min(1).optional(),
-    productName: z.string().max(255).optional(),
+    productId: z.string().trim().min(1).max(120).optional(),
+    productName: z.string().trim().max(255).optional(),
     quantity: z.coerce.number().int().positive().max(100_000).optional(),
     orderedQty: z.coerce.number().int().positive().max(100_000).optional(),
     unitCostVnd: z.coerce.number().int().nonnegative().optional(),
@@ -96,6 +108,35 @@ const FlexibleCreatePoSchema = z
     },
   );
 
+const OptionalSupplierEmailSchema = z
+  .union([z.string().trim().email(), z.literal('')])
+  .nullable()
+  .optional();
+
+const FlexibleCreateSupplierSchema = z.object({
+  code: z.string().trim().min(2).max(64),
+  name: z.string().trim().min(2).max(200),
+  supplierTaxType: SupplierTaxTypeSchema.default('HOUSEHOLD_WORKSHOP'),
+  legalName: z.string().trim().max(240).nullable().optional(),
+  taxCode: z.string().trim().max(32).nullable().optional(),
+  zaloPhone: z.string().trim().max(32).nullable().optional(),
+  bankBin: z.string().trim().max(16).nullable().optional(),
+  bankName: z.string().trim().max(160).nullable().optional(),
+  bankAccountNo: z.string().trim().max(64).nullable().optional(),
+  bankAccountNumber: z.string().trim().max(64).nullable().optional(),
+  bankAccountHolder: z.string().trim().max(160).nullable().optional(),
+  paymentTermCode: z.string().trim().max(32).optional(),
+  contactName: z.string().trim().max(140).nullable().optional(),
+  contactEmail: OptionalSupplierEmailSchema,
+  email: OptionalSupplierEmailSchema,
+  contactPhone: z.string().trim().max(32).nullable().optional(),
+  address: z.string().trim().max(300).nullable().optional(),
+  leadTimeDays: z.coerce.number().int().positive().max(180).default(7),
+  paymentTermsDays: z.coerce.number().int().nonnegative().max(180).default(30),
+  isActive: z.boolean().default(true),
+  status: SupplierStatusSchema.optional(),
+});
+
 const FlexibleUpdateSupplierSchema = z.object({
   code: z.string().trim().min(2).max(64).optional(),
   name: z.string().trim().min(2).max(200).optional(),
@@ -106,10 +147,12 @@ const FlexibleUpdateSupplierSchema = z.object({
   bankBin: z.string().trim().max(16).nullable().optional(),
   bankName: z.string().trim().max(160).nullable().optional(),
   bankAccountNo: z.string().trim().max(64).nullable().optional(),
+  bankAccountNumber: z.string().trim().max(64).nullable().optional(),
   bankAccountHolder: z.string().trim().max(160).nullable().optional(),
   paymentTermCode: z.string().trim().max(32).optional(),
   contactName: z.string().trim().max(140).nullable().optional(),
-  contactEmail: z.string().trim().email().optional(),
+  contactEmail: OptionalSupplierEmailSchema,
+  email: OptionalSupplierEmailSchema,
   contactPhone: z.string().trim().max(32).nullable().optional(),
   address: z.string().trim().max(300).nullable().optional(),
   leadTimeDays: z.coerce.number().int().positive().max(180).optional(),
@@ -121,15 +164,19 @@ const FlexibleUpdateSupplierSchema = z.object({
 const FlexibleMarkPayablePaidSchema = z
   .object({
     bankReference: z.string().trim().min(2).max(160).optional(),
+    bankRef: z.string().trim().min(2).max(160).optional(),
     paymentReference: z.string().trim().min(2).max(160).optional(),
     paymentType: SupplierPaymentTypeSchema.optional(),
-    paymentAdviceUrl: z.string().max(500).nullable().optional(),
+    paymentAdviceUrl: z.string().max(1024).nullable().optional(),
+    paymentProofUrl: z.string().max(1024).nullable().optional(),
+    paymentProofImageUrl: z.string().max(1024).nullable().optional(),
+    paymentProofObjectKey: z.string().max(512).nullable().optional(),
     paidAt: z.string().trim().optional(),
     note: z.string().max(500).optional(),
     settlementNote: z.string().max(500).optional(),
     actorId: z.string().trim().max(128).optional(),
   })
-  .refine((v) => Boolean(v.bankReference || v.paymentReference), {
+  .refine((v) => Boolean(v.bankReference || v.bankRef || v.paymentReference), {
     message: 'Cần nhập mã giao dịch chuyển khoản (bankReference).',
   });
 
@@ -173,26 +220,15 @@ const FlexibleAiDraftPoSchema = z.object({
     .max(100),
 });
 
-function readHeader(req: Request, key: string): string | null {
-  const raw = req.headers[key.toLowerCase()];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
-}
-
 @Controller('v1/procurement')
 export class ProcurementController {
-  constructor(private readonly procurementService: ProcurementService) {}
+  constructor(
+    private readonly procurementService: ProcurementService,
+    @Optional() @Inject(INVENTORY_CONFIG_TOKEN) private readonly config?: InventoryConfig,
+  ) {}
 
-  private requirePartnerSupplierId(req: Request): string {
-    const supplierId = readHeader(req, 'x-supplier-id');
-    if (!supplierId || !UUID_REGEX.test(supplierId)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu thông tin định danh nhà cung cấp hợp lệ (x-supplier-id).',
-      );
-    }
-    return supplierId;
+  private assertInternalAuth(req: Request): void {
+    assertInternalSecret(req, resolveExpectedInternalSecret(this.config?.internalServiceSecret));
   }
 
   // ============================================================================
@@ -206,6 +242,7 @@ export class ProcurementController {
     @Query('q') q: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierExtendedDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.procurementService.listSuppliers({
       status,
       isActive:
@@ -226,7 +263,8 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierExtendedDto>> {
-    const input = parseWithZod(CreateSupplierDtoSchema, body);
+    this.assertInternalAuth(req);
+    const input = parseWithZod(FlexibleCreateSupplierSchema, body);
     const data = await this.procurementService.createSupplier(input);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -241,6 +279,7 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ before: SupplierExtendedDto; after: SupplierExtendedDto }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleUpdateSupplierSchema, body);
     const data = await this.procurementService.updateSupplier(id, input);
     return createApiResponse(data, {
@@ -257,6 +296,7 @@ export class ProcurementController {
     @Query('qty') qty: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<MoqPriceQuoteResponse>> {
+    this.assertInternalAuth(req);
     const skuRef = (skuId ?? skuCode ?? '').trim();
     if (!skuRef) {
       throw new ApiDomainException(
@@ -280,6 +320,7 @@ export class ProcurementController {
     @Query('createdSource') createdSource: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.procurementService.listPurchaseOrders({
       status,
       supplierId,
@@ -296,6 +337,7 @@ export class ProcurementController {
     @Param('id') id: string,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    this.assertInternalAuth(req);
     const data = await this.procurementService.getPurchaseOrderById(id);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -309,15 +351,17 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
-    const input = parseWithZod(FlexibleCreatePoSchema, body);
+    this.assertInternalAuth(req);
+    const input = parseWithZod(FlexibleCreatePoBodySchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
 
     const normalizedItems =
       input.items && input.items.length > 0
         ? input.items.map((item) => ({
             skuId: (item.skuId ?? item.sku ?? item.skuCode)!,
-            skuCode: item.skuCode ?? (item.sku && !UUID_REGEX.test(item.sku) ? item.sku : undefined),
+            skuCode: item.skuCode ?? (item.sku && !isValidUuid(item.sku) ? item.sku : undefined),
+            productId: item.productId,
             productName: item.productName,
             orderedQty: (item.orderedQty ?? item.quantity)!,
             unitCostVnd: item.unitCostVnd,
@@ -327,7 +371,8 @@ export class ProcurementController {
               skuId: (input.skuId ?? input.sku ?? input.skuCode)!,
               skuCode:
                 input.skuCode ??
-                (input.sku && !UUID_REGEX.test(input.sku) ? input.sku : undefined),
+                (input.sku && !isValidUuid(input.sku) ? input.sku : undefined),
+              productId: input.productId,
               productName: input.productName,
               orderedQty: (input.orderedQty ?? input.quantity)!,
               unitCostVnd: input.unitCostVnd ?? 0,
@@ -341,7 +386,9 @@ export class ProcurementController {
         expectedDeliveryDate: input.expectedDeliveryDate ?? '',
         rationale: input.rationale,
         note: input.note ?? input.notes,
+        depositPaidVnd: input.depositPaidVnd,
         status: input.status,
+        saveAsDraft: input.saveAsDraft,
         createdSource: input.createdSource,
         items: normalizedItems,
       },
@@ -365,9 +412,10 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleAiDraftPoSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
 
     const data = await this.procurementService.createPurchaseOrder(
       {
@@ -400,6 +448,7 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    this.assertInternalAuth(req);
     const correlationId = getCorrelationIdFromRequest(req);
     const bodyApprovedBy =
       body &&
@@ -408,7 +457,7 @@ export class ProcurementController {
       typeof (body as { approvedByUserId?: unknown }).approvedByUserId === 'string'
         ? (body as { approvedByUserId: string }).approvedByUserId
         : null;
-    const actorId = readHeader(req, 'x-user-id') ?? bodyApprovedBy;
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? bodyApprovedBy;
 
     const data = await this.procurementService.submitPurchaseOrder(id, {
       actorId,
@@ -428,6 +477,7 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    this.assertInternalAuth(req);
     const correlationId = getCorrelationIdFromRequest(req);
     const bodyObj =
       body && typeof body === 'object' && !Array.isArray(body)
@@ -435,8 +485,8 @@ export class ProcurementController {
         : {};
     const parsed = ConfirmPurchaseOrderInternalDtoSchema.partial().safeParse(bodyObj);
     const actorId =
-      readHeader(req, 'x-user-id') ??
-      readHeader(req, 'x-actor-id') ??
+      readSingleHeader(req.headers, 'x-user-id') ??
+      readSingleHeader(req.headers, 'x-actor-id') ??
       (typeof bodyObj.actorId === 'string' ? bodyObj.actorId : null);
 
     const data = await this.procurementService.confirmPurchaseOrderInternal(
@@ -483,13 +533,21 @@ export class ProcurementController {
   @Get('purchase-orders/:id/zalo-sheet')
   async getPurchaseOrderZaloSheet(
     @Param('id') id: string,
+    @Query('format') rawFormat: string | undefined,
+    @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    const { filename, pdfBuffer } = await this.procurementService.buildPoZaloSheetPdf(id);
-    res.setHeader('Content-Type', 'application/pdf');
+    this.assertInternalAuth(req);
+    const normalizedFormat = rawFormat?.trim() ? rawFormat.trim().toLowerCase() : undefined;
+    const { format } = parseWithZod(ZaloDocumentFormatQuerySchema, {
+      ...(normalizedFormat ? { format: normalizedFormat } : {}),
+    });
+    const { filename, contentType, buffer } =
+      await this.procurementService.buildPoZaloSheetDocument(id, format);
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
     res.setHeader('Cache-Control', 'no-store');
-    res.status(HttpStatus.OK).send(pdfBuffer);
+    res.status(HttpStatus.OK).send(buffer);
   }
 
   @Post('purchase-orders/:id/mark-sent-zalo')
@@ -499,12 +557,13 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
+    this.assertInternalAuth(req);
     const correlationId = getCorrelationIdFromRequest(req);
     const bodyObj =
       body && typeof body === 'object' && !Array.isArray(body)
         ? (body as Record<string, unknown>)
         : {};
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.procurementService.markPoSentZalo(id, {
       actorId,
       note: typeof bodyObj.note === 'string' ? bodyObj.note : null,
@@ -522,9 +581,10 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ po: PurchaseOrderExtendedDto; revisionId: string; revisionNo: number }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleInternalPoRevisionSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.procurementService.createInternalPoRevision(id, input, { actorId });
     return createApiResponse(data, {
       correlationId,
@@ -544,9 +604,10 @@ export class ProcurementController {
       payable: SupplierPayableExtendedDto;
     }>
   > {
+    this.assertInternalAuth(req);
     const input = parseWithZod(QuickDirectGrnDtoSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
     const data = await this.procurementService.createQuickDirectGrn(input, {
       actorId,
       correlationId,
@@ -565,9 +626,10 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ before: PurchaseOrderExtendedDto; after: PurchaseOrderExtendedDto }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(CancelPurchaseOrderDtoSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = input.actorId ?? readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
 
     const data = await this.procurementService.cancelPurchaseOrder(
       id,
@@ -580,22 +642,13 @@ export class ProcurementController {
     });
   }
 
-  @Post('purchase-orders/:id/reject')
-  @HttpCode(HttpStatus.OK)
-  async rejectPurchaseOrder(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ before: PurchaseOrderExtendedDto; after: PurchaseOrderExtendedDto }>> {
-    return this.handleRejectPurchaseOrder(id, body, req);
-  }
-
   @Get('goods-receipts')
   async listGoodsReceipts(
     @Query('supplierId') supplierId: string | undefined,
     @Query('poId') poId: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<GoodsReceiptDTO[]>> {
+    this.assertInternalAuth(req);
     const data = await this.procurementService.listGoodsReceipts({ supplierId, poId });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -609,9 +662,10 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<GoodsReceiptExtendedDto>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(CreateGoodsReceiptDtoSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
 
     const data = await this.procurementService.createGoodsReceipt(input, {
       actorId,
@@ -631,6 +685,7 @@ export class ProcurementController {
     @Query('status') status: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<SupplierPayableExtendedDto[]>> {
+    this.assertInternalAuth(req);
     const data = await this.procurementService.listPayables({ supplierId, poId, status });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -645,153 +700,26 @@ export class ProcurementController {
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ before: SupplierPayableExtendedDto; after: SupplierPayableExtendedDto }>> {
+    this.assertInternalAuth(req);
     const input = parseWithZod(FlexibleMarkPayablePaidSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
+    const actorId = input.actorId ?? readSingleHeader(req.headers, 'x-user-id') ?? readSingleHeader(req.headers, 'x-actor-id');
 
     const data = await this.procurementService.markPayablePaid(
       id,
       {
-        bankReference: (input.bankReference ?? input.paymentReference)!,
+        bankReference: (input.bankReference ?? input.bankRef ?? input.paymentReference)!,
         paymentType: input.paymentType,
         paymentAdviceUrl: input.paymentAdviceUrl ?? null,
+        paymentProofUrl: input.paymentProofUrl ?? null,
+        paymentProofImageUrl: input.paymentProofImageUrl ?? null,
+        paymentProofObjectKey: input.paymentProofObjectKey ?? null,
         paidAt: input.paidAt,
         note: input.note ?? input.settlementNote,
         actorId,
       },
       { correlationId, traceparent: getTraceparentFromRequest(req) },
     );
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  // ============================================================================
-  // Partner B2B Endpoints (Strict Row-Level supplier_id Isolation)
-  // ============================================================================
-
-  @Get('partner/purchase-orders')
-  async listPartnerPurchaseOrders(
-    @Query('status') status: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto[]>> {
-    const supplierId = this.requirePartnerSupplierId(req);
-    const data = await this.procurementService.listPartnerPurchaseOrders(supplierId, status);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('partner/purchase-orders/:id')
-  async getPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
-    const supplierId = this.requirePartnerSupplierId(req);
-    const data = await this.procurementService.getPartnerPurchaseOrder(supplierId, id);
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('partner/purchase-orders/:id/confirm')
-  @HttpCode(HttpStatus.OK)
-  async confirmPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PurchaseOrderExtendedDto>> {
-    const supplierId = this.requirePartnerSupplierId(req);
-    const input = parseWithZod(ConfirmPurchaseOrderBySupplierDtoSchema, body);
-    const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? supplierId;
-
-    const data = await this.procurementService.confirmPartnerPurchaseOrder(supplierId, id, input, {
-      actorId,
-      correlationId,
-    });
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('partner/purchase-orders/:id/reject')
-  @HttpCode(HttpStatus.OK)
-  async rejectPartnerPurchaseOrder(
-    @Param('id') id: string,
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<{ before: PurchaseOrderExtendedDto; after: PurchaseOrderExtendedDto }>> {
-    return this.handleRejectPurchaseOrder(id, body, req);
-  }
-
-  @Get('partner/goods-receipts')
-  async listPartnerGoodsReceipts(@Req() req: Request): Promise<ApiResponse<GoodsReceiptDTO[]>> {
-    const supplierId = this.requirePartnerSupplierId(req);
-    const data = await this.procurementService.listGoodsReceipts({ supplierId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('partner/payables')
-  async listPartnerPayables(@Req() req: Request): Promise<ApiResponse<SupplierPayableExtendedDto[]>> {
-    const supplierId = this.requirePartnerSupplierId(req);
-    const data = await this.procurementService.listPayables({ supplierId });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  private async handleRejectPurchaseOrder(
-    id: string,
-    body: unknown,
-    req: Request,
-  ): Promise<ApiResponse<{ before: PurchaseOrderExtendedDto; after: PurchaseOrderExtendedDto }>> {
-    const input = parseWithZod(RejectPurchaseOrderBySupplierDtoSchema, body);
-    const headerSupplierId = readHeader(req, 'x-supplier-id');
-    const bodySupplierId = input.supplierId?.trim() || null;
-
-    if (headerSupplierId && bodySupplierId && headerSupplierId !== bodySupplierId) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thông tin định danh nhà cung cấp (supplierId) không khớp với phiên đăng nhập.',
-      );
-    }
-
-    const effectiveSupplierId = headerSupplierId ?? bodySupplierId;
-    if (!effectiveSupplierId || !UUID_REGEX.test(effectiveSupplierId)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu thông tin định danh nhà cung cấp hợp lệ (supplierId / x-supplier-id).',
-      );
-    }
-
-    const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = readHeader(req, 'x-user-id') ?? effectiveSupplierId;
-
-    const data = await this.procurementService.rejectPartnerPurchaseOrder(
-      effectiveSupplierId,
-      id,
-      {
-        reason: input.reason,
-        proposedDeliveryDate: input.proposedDeliveryDate ?? null,
-      },
-      {
-        actorId,
-        correlationId,
-        traceparent: getTraceparentFromRequest(req),
-      },
-    );
-
     return createApiResponse(data, {
       correlationId,
       service: SERVICE_NAME,

@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 import {
   Body,
   Controller,
@@ -15,37 +14,45 @@ import {
 import type { Request } from 'express';
 import { z } from 'zod';
 import {
+  asRecord,
   BatchAvailabilityRequestSchema,
+  BatchCycleCountRequestDtoSchema,
   createApiResponse,
   ErrorCode,
   InventoryLedgerReason,
   InventoryValuationsQuerySchema,
   OutboundShipRequestSchema,
+  parseOptionalBoolean,
+  parseOptionalInt,
+  readSingleHeader,
   ReserveStockRequestSchema,
   RmaRestockRequestSchema,
   StockCardQuerySchema,
   WarehouseTypeSchema,
   type ApiResponse,
   type BatchAvailabilityResponse,
+  type BatchCycleCountResponseDto,
   type InventoryValuationsResponseDto,
   type OutboundShipResponse,
   type ReserveStockResponse,
   type StockCardResponseDto,
   type StockReservationAdminDto,
 } from '@atelier/contracts';
+import { isProductionRuntime } from '@atelier/observability';
 import {
   ApiDomainException,
   getCorrelationIdFromRequest,
   getTraceparentFromRequest,
   parseWithZod,
 } from '../common/api-exception';
+import { assertInternalSecret } from '../common/internal-secret';
 import { INVENTORY_CONFIG_TOKEN, SERVICE_NAME, type InventoryConfig } from '../config/env';
 import {
   InventoryService,
   type ExpireSweepResult,
   type InventoryAdjustmentResult,
   type InventoryOpsSummaryDto,
-  type InventoryTransferResult,
+  type LowStockSkusResponseDto,
   type PaginatedLedgerResult,
   type RmaRestockResult,
   type StockLevelAdminExtendedDto,
@@ -137,21 +144,6 @@ const AdjustmentBodySchema = z
     message: 'Cần cung cấp lý do điều chỉnh (reasonCode).',
   });
 
-const TransferBodySchema = z
-  .object({
-    sku: z.string().trim().min(1).optional(),
-    skuId: z.string().trim().min(1).optional(),
-    fromWarehouseCode: z.string().trim().min(1),
-    toWarehouseCode: z.string().trim().min(1),
-    quantity: z.coerce.number().int().positive(),
-    note: z.string().max(600).optional(),
-    actorId: z.string().trim().max(128).optional(),
-    actorEmail: z.string().trim().max(255).optional(),
-  })
-  .refine((v) => Boolean(v.sku || v.skuId), {
-    message: 'Cần cung cấp sku hoặc skuId.',
-  });
-
 const CreateWarehouseBodySchema = z.object({
   code: z.string().trim().min(2).max(40),
   name: z.string().trim().min(2).max(160),
@@ -192,22 +184,7 @@ const UpdateThresholdBodySchema = z
     { message: 'Cần cung cấp giá trị safetyThreshold.' },
   );
 
-function readHeader(req: Request, key: string): string | null {
-  const raw = req.headers[key.toLowerCase()];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
-}
-
-function timingSafeSecretEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-@Controller('v1/inventory')
+@Controller('v1')
 export class InventoryApiController {
   constructor(
     @Inject(INVENTORY_CONFIG_TOKEN) private readonly config: InventoryConfig,
@@ -215,22 +192,11 @@ export class InventoryApiController {
   ) {}
 
   private assertInternalSecret(req: Request): void {
-    const raw = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
-    const expected = this.config.internalServiceSecret;
-    if (!candidate || !expected || !timingSafeSecretEquals(candidate, expected)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
-    }
+    assertInternalSecret(req, this.config.internalServiceSecret);
   }
 
   private assertNotProductionTestRoute(routeName: string): void {
-    const runtimeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
-    const configEnv = (this.config.nodeEnv ?? '').trim().toLowerCase();
-    if (runtimeEnv === 'production' || configEnv === 'production') {
+    if (isProductionRuntime(this.config.nodeEnv, process.env.NODE_ENV)) {
       throw new ApiDomainException(
         HttpStatus.FORBIDDEN,
         ErrorCode.FORBIDDEN,
@@ -239,7 +205,7 @@ export class InventoryApiController {
     }
   }
 
-  @Post('availability/batch')
+  @Post(['inventory/availability/batch', 'inventory/batch-availability'])
   @HttpCode(HttpStatus.OK)
   async getBatchAvailability(
     @Body() body: unknown,
@@ -253,32 +219,22 @@ export class InventoryApiController {
     });
   }
 
-  @Post('batch-availability')
-  @HttpCode(HttpStatus.OK)
-  async getBatchAvailabilityAlias(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<BatchAvailabilityResponse>> {
-    return this.getBatchAvailability(body, req);
-  }
-
-  @Post('reservations')
+  @Post('inventory/reservations')
   @HttpCode(HttpStatus.CREATED)
   async reserveStock(
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<ReserveStockResponse>> {
+    this.assertInternalSecret(req);
     const correlationId = getCorrelationIdFromRequest(req);
-    const rawHeaderKey = req.headers['idempotency-key'];
-    const headerKey = Array.isArray(rawHeaderKey) ? rawHeaderKey[0] : rawHeaderKey;
-
-    const mergedBody =
-      body && typeof body === 'object' && !Array.isArray(body)
-        ? {
-            ...(headerKey && !('idempotencyKey' in body) ? { idempotencyKey: headerKey } : {}),
-            ...(body as Record<string, unknown>),
-          }
-        : body;
+    const headerKey = readSingleHeader(req.headers, 'idempotency-key');
+    const bodyObj = asRecord(body);
+    const mergedBody = bodyObj
+      ? {
+          ...(headerKey && !('idempotencyKey' in bodyObj) ? { idempotencyKey: headerKey } : {}),
+          ...bodyObj,
+        }
+      : body;
 
     const input = parseWithZod(ReserveStockRequestSchema, mergedBody);
     const data = await this.inventoryService.reserveStock(input, correlationId);
@@ -288,16 +244,18 @@ export class InventoryApiController {
     });
   }
 
-  @Post('reservations/:referenceId/commit')
+  @Post('inventory/reservations/:referenceId/commit')
   @HttpCode(HttpStatus.OK)
   async commitReservation(
     @Param('referenceId') referenceId: string,
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<ReserveStockResponse>> {
+    this.assertInternalSecret(req);
+    const bodyObj = asRecord(body);
     const parsedBody =
-      body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
-        ? parseWithZod(OptionalCommitBodySchema, body)
+      bodyObj && Object.keys(bodyObj).length > 0
+        ? parseWithZod(OptionalCommitBodySchema, bodyObj)
         : undefined;
     const data = await this.inventoryService.commitReservation(referenceId, parsedBody);
     return createApiResponse(data, {
@@ -306,17 +264,19 @@ export class InventoryApiController {
     });
   }
 
-  @Post('reservations/:referenceId/release')
+  @Post('inventory/reservations/:referenceId/release')
   @HttpCode(HttpStatus.OK)
   async releaseReservation(
     @Param('referenceId') referenceId: string,
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<ReserveStockResponse>> {
+    this.assertInternalSecret(req);
     const correlationId = getCorrelationIdFromRequest(req);
+    const bodyObj = asRecord(body);
     const parsedBody =
-      body && typeof body === 'object' && Object.keys(body as Record<string, unknown>).length > 0
-        ? parseWithZod(OptionalReleaseBodySchema, body)
+      bodyObj && Object.keys(bodyObj).length > 0
+        ? parseWithZod(OptionalReleaseBodySchema, bodyObj)
         : undefined;
     const data = await this.inventoryService.releaseReservation(
       referenceId,
@@ -329,7 +289,7 @@ export class InventoryApiController {
     });
   }
 
-  @Post('internal/run-expire')
+  @Post('inventory/internal/run-expire')
   @HttpCode(HttpStatus.OK)
   async runExpireSweep(@Req() req: Request): Promise<ApiResponse<ExpireSweepResult>> {
     this.assertInternalSecret(req);
@@ -341,7 +301,7 @@ export class InventoryApiController {
     });
   }
 
-  @Post('internal/test-set-stock')
+  @Post('inventory/internal/test-set-stock')
   @HttpCode(HttpStatus.OK)
   async testSetStock(
     @Body() body: unknown,
@@ -364,7 +324,7 @@ export class InventoryApiController {
     });
   }
 
-  @Post('internal/test-expire-reservation')
+  @Post('inventory/internal/test-expire-reservation')
   @HttpCode(HttpStatus.OK)
   async testExpireReservation(
     @Body() body: unknown,
@@ -387,7 +347,7 @@ export class InventoryApiController {
     });
   }
 
-  @Post('internal/sync-catalog-skus')
+  @Post('inventory/internal/sync-catalog-skus')
   @HttpCode(HttpStatus.OK)
   async syncCatalogSkus(
     @Body() body: unknown,
@@ -402,8 +362,39 @@ export class InventoryApiController {
     });
   }
 
-  @Get('ops/summary')
+  @Get(['inventory/low-stock', 'inventory/internal/low-stock'])
+  async getLowStock(
+    @Query('threshold') thresholdRaw: string | undefined,
+    @Query('warehouseCode') warehouseCode: string | undefined,
+    @Query('limit') limitRaw: string | undefined,
+    @Query('includeOutOfStock') includeOutOfStockRaw: string | undefined,
+    @Req() req: Request,
+  ): Promise<ApiResponse<LowStockSkusResponseDto>> {
+    this.assertInternalSecret(req);
+    const hasThreshold = thresholdRaw !== undefined && thresholdRaw.trim() !== '';
+    const parsedThreshold = hasThreshold ? parseOptionalInt(thresholdRaw) : undefined;
+    if (hasThreshold && (parsedThreshold === undefined || parsedThreshold < 0)) {
+      throw new ApiDomainException(
+        HttpStatus.BAD_REQUEST,
+        ErrorCode.VALIDATION_ERROR,
+        'Query parameter threshold phải là số nguyên không âm.',
+      );
+    }
+    const data = await this.inventoryService.listLowStockSkus({
+      threshold: parsedThreshold,
+      warehouseCode,
+      limit: parseOptionalInt(limitRaw),
+      includeOutOfStock: parseOptionalBoolean(includeOutOfStockRaw, true),
+    });
+    return createApiResponse(data, {
+      correlationId: getCorrelationIdFromRequest(req),
+      service: SERVICE_NAME,
+    });
+  }
+
+  @Get('inventory/ops/summary')
   async getOpsSummary(@Req() req: Request): Promise<ApiResponse<InventoryOpsSummaryDto>> {
+    this.assertInternalSecret(req);
     const data = await this.inventoryService.getOpsSummary();
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -411,9 +402,9 @@ export class InventoryApiController {
     });
   }
 
-  @Post('internal/outbound-ship')
+  @Post(['inventory/internal/outbound-ship', 'internal/inventory/outbound-ship'])
   @HttpCode(HttpStatus.OK)
-  async outboundShipAlias(
+  async outboundShip(
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<OutboundShipResponse>> {
@@ -428,7 +419,7 @@ export class InventoryApiController {
     });
   }
 
-  @Post('rma-restock')
+  @Post(['inventory/rma-restock', 'internal/inventory/rma-restock'])
   @HttpCode(HttpStatus.OK)
   async rmaRestock(
     @Body() body: unknown,
@@ -445,16 +436,20 @@ export class InventoryApiController {
     });
   }
 
-  @Post('adjustments')
+  @Post('inventory/adjustments')
   @HttpCode(HttpStatus.CREATED)
   async createAdjustment(
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<InventoryAdjustmentResult>> {
+    this.assertInternalSecret(req);
     const input = parseWithZod(AdjustmentBodySchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const actorEmail = input.actorEmail ?? readHeader(req, 'x-user-email');
+    const actorId =
+      input.actorId ??
+      readSingleHeader(req.headers, 'x-user-id') ??
+      readSingleHeader(req.headers, 'x-actor-id');
+    const actorEmail = input.actorEmail ?? readSingleHeader(req.headers, 'x-user-email');
 
     const data = await this.inventoryService.createAdjustment(
       {
@@ -475,34 +470,38 @@ export class InventoryApiController {
     });
   }
 
-  @Post('transfers')
-  @HttpCode(HttpStatus.CREATED)
-  async createTransfer(
+  @Post('inventory/cycle-count')
+  @HttpCode(HttpStatus.OK)
+  async batchCycleCount(
     @Body() body: unknown,
     @Req() req: Request,
-  ): Promise<ApiResponse<InventoryTransferResult>> {
-    const input = parseWithZod(TransferBodySchema, body);
+  ): Promise<ApiResponse<BatchCycleCountResponseDto>> {
+    this.assertInternalSecret(req);
+    const input = parseWithZod(BatchCycleCountRequestDtoSchema, body);
     const correlationId = getCorrelationIdFromRequest(req);
-    const actorId = input.actorId ?? readHeader(req, 'x-user-id') ?? readHeader(req, 'x-actor-id');
-    const actorEmail = input.actorEmail ?? readHeader(req, 'x-user-email');
+    const actorId =
+      input.actorId ??
+      readSingleHeader(req.headers, 'x-user-id') ??
+      readSingleHeader(req.headers, 'x-actor-id');
+    const actorEmail = input.actorEmail ?? readSingleHeader(req.headers, 'x-user-email');
 
-    const data = await this.inventoryService.createTransfer({
-      sku: (input.sku ?? input.skuId)!,
-      fromWarehouseCode: input.fromWarehouseCode,
-      toWarehouseCode: input.toWarehouseCode,
-      quantity: input.quantity,
-      note: input.note,
-      actorId,
-      actorEmail,
-    });
+    const data = await this.inventoryService.batchCycleCount(
+      {
+        ...input,
+        actorId: actorId ?? undefined,
+        actorEmail: actorEmail ?? undefined,
+      },
+      correlationId,
+    );
     return createApiResponse(data, {
       correlationId,
       service: SERVICE_NAME,
     });
   }
 
-  @Get('warehouses')
+  @Get(['inventory/warehouses', 'inventory/admin/warehouses'])
   async listWarehouses(@Req() req: Request): Promise<ApiResponse<WarehouseAdminViewDto[]>> {
+    this.assertInternalSecret(req);
     const data = await this.inventoryService.listAdminWarehouses();
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -510,12 +509,13 @@ export class InventoryApiController {
     });
   }
 
-  @Post('warehouses')
+  @Post('inventory/warehouses')
   @HttpCode(HttpStatus.CREATED)
   async createWarehouse(
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<WarehouseAdminViewDto>> {
+    this.assertInternalSecret(req);
     const input = parseWithZod(CreateWarehouseBodySchema, body);
     const data = await this.inventoryService.createWarehouse({
       code: input.code,
@@ -534,13 +534,14 @@ export class InventoryApiController {
     });
   }
 
-  @Patch('warehouses/:code')
+  @Patch('inventory/warehouses/:code')
   @HttpCode(HttpStatus.OK)
   async updateWarehouse(
     @Param('code') code: string,
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<{ before: WarehouseAdminViewDto; after: WarehouseAdminViewDto }>> {
+    this.assertInternalSecret(req);
     const input = parseWithZod(UpdateWarehouseBodySchema, body);
     const data = await this.inventoryService.updateWarehouse(code, {
       name: input.name,
@@ -558,13 +559,14 @@ export class InventoryApiController {
     });
   }
 
-  @Patch('stock/:sku/threshold')
+  @Patch('inventory/stock/:sku/threshold')
   @HttpCode(HttpStatus.OK)
   async updateSafetyThreshold(
     @Param('sku') sku: string,
     @Body() body: unknown,
     @Req() req: Request,
   ): Promise<ApiResponse<UpdateSafetyThresholdResult>> {
+    this.assertInternalSecret(req);
     const input = parseWithZod(UpdateThresholdBodySchema, body);
     const threshold = (input.safetyThreshold ?? input.lowStockThreshold ?? input.threshold)!;
     const data = await this.inventoryService.updateSafetyThreshold({
@@ -578,7 +580,7 @@ export class InventoryApiController {
     });
   }
 
-  @Get('ledger')
+  @Get(['inventory/ledger', 'inventory/admin/ledger'])
   async listLedger(
     @Query('sku') sku: string | undefined,
     @Query('skuId') skuId: string | undefined,
@@ -590,6 +592,7 @@ export class InventoryApiController {
     @Query('limit') limit: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<PaginatedLedgerResult>> {
+    this.assertInternalSecret(req);
     const data = await this.inventoryService.listAdminLedger({
       sku,
       skuId,
@@ -597,8 +600,8 @@ export class InventoryApiController {
       movementType,
       reason,
       referenceId,
-      page: page ? Number.parseInt(page, 10) : undefined,
-      limit: limit ? Number.parseInt(limit, 10) : undefined,
+      page: parseOptionalInt(page),
+      limit: parseOptionalInt(limit),
     });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -606,16 +609,7 @@ export class InventoryApiController {
     });
   }
 
-  @Get('admin/warehouses')
-  async listAdminWarehouses(@Req() req: Request): Promise<ApiResponse<WarehouseAdminViewDto[]>> {
-    const data = await this.inventoryService.listAdminWarehouses();
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('admin/stock-levels')
+  @Get('inventory/admin/stock-levels')
   async listAdminStockLevels(
     @Query('warehouseCode') warehouseCode: string | undefined,
     @Query('lowStockOnly') lowStockOnly: string | undefined,
@@ -624,12 +618,13 @@ export class InventoryApiController {
     @Query('limit') limit: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<StockLevelAdminExtendedDto[]>> {
+    this.assertInternalSecret(req);
     const data = await this.inventoryService.listAdminStockLevels({
       warehouseCode,
-      lowStockOnly: lowStockOnly === 'true' || lowStockOnly === '1',
-      outOfStockOnly: outOfStockOnly === 'true' || outOfStockOnly === '1',
+      lowStockOnly: parseOptionalBoolean(lowStockOnly, false),
+      outOfStockOnly: parseOptionalBoolean(outOfStockOnly, false),
       q,
-      limit: limit ? Number.parseInt(limit, 10) : undefined,
+      limit: parseOptionalInt(limit),
     });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -637,17 +632,18 @@ export class InventoryApiController {
     });
   }
 
-  @Get('admin/reservations')
+  @Get('inventory/admin/reservations')
   async listAdminReservations(
     @Query('status') status: string | undefined,
     @Query('referenceId') referenceId: string | undefined,
     @Query('limit') limit: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<StockReservationAdminDto[]>> {
+    this.assertInternalSecret(req);
     const data = await this.inventoryService.listAdminReservations({
       status,
       referenceId,
-      limit: limit ? Number.parseInt(limit, 10) : undefined,
+      limit: parseOptionalInt(limit),
     });
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
@@ -655,7 +651,7 @@ export class InventoryApiController {
     });
   }
 
-  @Get('stock-card/:skuId')
+  @Get(['inventory/stock-card/:skuId', 'inventory/admin/stock-card/:skuId'])
   async getStockCard(
     @Param('skuId') skuId: string,
     @Query('warehouseId') warehouseId: string | undefined,
@@ -664,6 +660,7 @@ export class InventoryApiController {
     @Query('dateTo') dateTo: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<StockCardResponseDto>> {
+    this.assertInternalSecret(req);
     const query = parseWithZod(StockCardQuerySchema, {
       ...(warehouseId ? { warehouseId } : {}),
       ...(warehouseCode ? { warehouseCode } : {}),
@@ -677,19 +674,7 @@ export class InventoryApiController {
     });
   }
 
-  @Get('admin/stock-card/:skuId')
-  async getAdminStockCard(
-    @Param('skuId') skuId: string,
-    @Query('warehouseId') warehouseId: string | undefined,
-    @Query('warehouseCode') warehouseCode: string | undefined,
-    @Query('dateFrom') dateFrom: string | undefined,
-    @Query('dateTo') dateTo: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<StockCardResponseDto>> {
-    return this.getStockCard(skuId, warehouseId, warehouseCode, dateFrom, dateTo, req);
-  }
-
-  @Get('valuations')
+  @Get(['inventory/valuations', 'inventory/admin/valuations'])
   async getValuations(
     @Query('warehouseId') warehouseId: string | undefined,
     @Query('warehouseCode') warehouseCode: string | undefined,
@@ -698,6 +683,7 @@ export class InventoryApiController {
     @Query('q') q: string | undefined,
     @Req() req: Request,
   ): Promise<ApiResponse<InventoryValuationsResponseDto>> {
+    this.assertInternalSecret(req);
     const query = parseWithZod(InventoryValuationsQuerySchema, {
       ...(warehouseId ? { warehouseId } : {}),
       ...(warehouseCode ? { warehouseCode } : {}),
@@ -708,101 +694,6 @@ export class InventoryApiController {
     const data = await this.inventoryService.getValuations(query);
     return createApiResponse(data, {
       correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Get('admin/valuations')
-  async getAdminValuations(
-    @Query('warehouseId') warehouseId: string | undefined,
-    @Query('warehouseCode') warehouseCode: string | undefined,
-    @Query('skuId') skuId: string | undefined,
-    @Query('search') search: string | undefined,
-    @Query('q') q: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<InventoryValuationsResponseDto>> {
-    return this.getValuations(warehouseId, warehouseCode, skuId, search, q, req);
-  }
-
-  @Get('admin/ledger')
-  async listAdminLedger(
-    @Query('sku') sku: string | undefined,
-    @Query('skuId') skuId: string | undefined,
-    @Query('warehouseCode') warehouseCode: string | undefined,
-    @Query('movementType') movementType: string | undefined,
-    @Query('reason') reason: string | undefined,
-    @Query('referenceId') referenceId: string | undefined,
-    @Query('page') page: string | undefined,
-    @Query('limit') limit: string | undefined,
-    @Req() req: Request,
-  ): Promise<ApiResponse<PaginatedLedgerResult>> {
-    const data = await this.inventoryService.listAdminLedger({
-      sku,
-      skuId,
-      warehouseCode,
-      movementType,
-      reason,
-      referenceId,
-      page: page ? Number.parseInt(page, 10) : undefined,
-      limit: limit ? Number.parseInt(limit, 10) : undefined,
-    });
-    return createApiResponse(data, {
-      correlationId: getCorrelationIdFromRequest(req),
-      service: SERVICE_NAME,
-    });
-  }
-}
-
-@Controller('v1/internal/inventory')
-export class InventoryInternalController {
-  constructor(
-    @Inject(INVENTORY_CONFIG_TOKEN) private readonly config: InventoryConfig,
-    private readonly inventoryService: InventoryService,
-  ) {}
-
-  private assertInternalSecret(req: Request): void {
-    const raw = req.headers['x-internal-secret'];
-    const candidate = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
-    const expected = this.config.internalServiceSecret;
-    if (!candidate || !expected || !timingSafeSecretEquals(candidate, expected)) {
-      throw new ApiDomainException(
-        HttpStatus.FORBIDDEN,
-        ErrorCode.FORBIDDEN,
-        'Thiếu hoặc sai mã xác thực nội bộ (x-internal-secret).',
-      );
-    }
-  }
-
-  @Post('outbound-ship')
-  @HttpCode(HttpStatus.OK)
-  async outboundShip(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<OutboundShipResponse>> {
-    this.assertInternalSecret(req);
-    const input = parseWithZod(OutboundShipRequestSchema, body);
-    const correlationId = getCorrelationIdFromRequest(req);
-    const traceparent = getTraceparentFromRequest(req);
-    const data = await this.inventoryService.outboundShip(input, { correlationId, traceparent });
-    return createApiResponse(data, {
-      correlationId,
-      service: SERVICE_NAME,
-    });
-  }
-
-  @Post('rma-restock')
-  @HttpCode(HttpStatus.OK)
-  async rmaRestock(
-    @Body() body: unknown,
-    @Req() req: Request,
-  ): Promise<ApiResponse<RmaRestockResult>> {
-    this.assertInternalSecret(req);
-    const input = parseWithZod(RmaRestockRequestSchema, body);
-    const correlationId = getCorrelationIdFromRequest(req);
-    const traceparent = getTraceparentFromRequest(req);
-    const data = await this.inventoryService.rmaRestock(input, correlationId, traceparent);
-    return createApiResponse(data, {
-      correlationId,
       service: SERVICE_NAME,
     });
   }

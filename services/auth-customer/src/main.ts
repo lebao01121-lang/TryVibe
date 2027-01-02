@@ -10,7 +10,8 @@ import {
 } from '@atelier/observability';
 import { AppModule } from './app.module';
 import { AtelierExceptionFilter } from './common/api-exception';
-import { loadAuthCustomerConfig, SERVICE_NAME } from './config/env';
+import { isProductionRuntime, loadAuthCustomerConfig, SERVICE_NAME } from './config/env';
+import { isAllowedNonProdRemoteAuthOrigin } from './services/auth.service';
 
 async function bootstrap(): Promise<void> {
   const config = loadAuthCustomerConfig();
@@ -37,9 +38,10 @@ async function bootstrap(): Promise<void> {
         return;
       }
       const normalized = origin.replace(/\/+$/, '');
+      const isProd = isProductionRuntime(config.nodeEnv, config.appEnv);
       const allowed =
         config.security.allowedOrigins.includes(normalized) ||
-        /^https:\/\/([a-z0-9-]+\.)?localhost(:\d+)?$/i.test(normalized);
+        isAllowedNonProdRemoteAuthOrigin(normalized, isProd);
       callback(null, allowed);
     },
     credentials: true,
@@ -58,7 +60,7 @@ async function bootstrap(): Promise<void> {
 
   app.enableShutdownHooks();
 
-  await app.listen(config.port);
+  await app.listen(config.port, process.env.BIND_HOST || '127.0.0.1');
 
   logger.info(
     {

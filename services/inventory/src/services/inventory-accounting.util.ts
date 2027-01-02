@@ -1,8 +1,48 @@
+import * as crypto from 'node:crypto';
+import { HttpStatus } from '@nestjs/common';
 import {
+  ErrorCode,
   InventoryAgingBucketKey,
+  isValidUuid,
+  toIso,
   type InventoryAgingBucketKey as InventoryAgingBucketKeyValue,
   type InventoryAgingBucketSummary,
+  type InventoryLedgerReason as InventoryLedgerReasonValue,
 } from '@atelier/contracts';
+import type { AtelierDbExecutor } from '@atelier/db-client';
+import { createChildTraceparent } from '@atelier/observability';
+import { ApiDomainException } from '../common/api-exception';
+
+export const WAREHOUSE_CODE_ALIASES: Readonly<Record<string, string>> = {
+  WH_HN_CENTRAL: 'CENTRAL_WH',
+  HN_CENTRAL: 'CENTRAL_WH',
+  CENTRAL: 'CENTRAL_WH',
+  CENTRAL_WH: 'CENTRAL_WH',
+  WH_HN: 'HN_ATELIER',
+  HN: 'HN_ATELIER',
+  HN_ATELIER: 'HN_ATELIER',
+  WH_HCM: 'HCM_SHOWROOM',
+  HCM: 'HCM_SHOWROOM',
+  HCM_SHOWROOM: 'HCM_SHOWROOM',
+};
+
+export function normalizeWarehouseCode(raw: string): string {
+  const upper = raw.trim().toUpperCase();
+  return WAREHOUSE_CODE_ALIASES[upper] ?? upper;
+}
+
+export function extractSizeCodeFromSku(skuCode: string): string {
+  const match = skuCode
+    .trim()
+    .match(/(?:^|[-_])(XXXL|3XL|2XL|XXL|XXS|XS|XL|FREESIZE|FREE|S|M|L|2[6-9]|3[0-4])$/i);
+  return match ? match[1]!.toUpperCase() : 'M';
+}
+
+export function compareUuidAsc(a: string, b: string): number {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
+}
 
 export interface LandedCostLineInput {
   key: string;
@@ -219,4 +259,332 @@ export function unwrapDomainEventPayload(raw: unknown): Record<string, unknown> 
     }
   }
   return current;
+}
+
+export async function resolveActiveWarehouseTx(
+  tx: AtelierDbExecutor,
+  rawCode?: string,
+): Promise<{ id: string; code: string; name: string }> {
+  const mapped = normalizeWarehouseCode(rawCode?.trim() || 'CENTRAL_WH');
+  const exact = await tx.query<{ id: string; code: string; name: string }>(
+    'SELECT id, code, name FROM warehouses WHERE UPPER(code) = $1 LIMIT 1',
+    [mapped],
+  );
+  if (exact.rows.length > 0) return exact.rows[0]!;
+  const fallback = await tx.query<{ id: string; code: string; name: string }>(
+    'SELECT id, code, name FROM warehouses WHERE is_active = TRUE ORDER BY priority ASC LIMIT 1',
+  );
+  if (fallback.rows.length === 0) {
+    throw new ApiDomainException(
+      HttpStatus.NOT_FOUND,
+      ErrorCode.NOT_FOUND,
+      'Không tìm thấy kho hợp lệ trong hệ thống.',
+    );
+  }
+  return fallback.rows[0]!;
+}
+
+export async function resolveSkuFromStockLevelsTx(
+  tx: AtelierDbExecutor,
+  rawSku: string,
+  rawSkuCode?: string,
+): Promise<{ skuId: string; skuCode: string; productId: string }> {
+  const trimmed = rawSku.trim();
+  if (isValidUuid(trimmed)) {
+    const byId = await tx.query<{ sku_id: string; sku_code: string | null; product_id: string }>(
+      'SELECT sku_id, sku_code, product_id FROM stock_levels WHERE sku_id = $1 LIMIT 1',
+      [trimmed],
+    );
+    if (byId.rows.length > 0) {
+      return {
+        skuId: byId.rows[0]!.sku_id,
+        skuCode:
+          rawSkuCode?.trim() || byId.rows[0]!.sku_code || trimmed.slice(0, 12).toUpperCase(),
+        productId: byId.rows[0]!.product_id,
+      };
+    }
+    return {
+      skuId: trimmed,
+      skuCode: rawSkuCode?.trim() || trimmed.slice(0, 12).toUpperCase(),
+      productId: trimmed,
+    };
+  }
+
+  const codeLookup = rawSkuCode?.trim() || trimmed;
+  const byCode = await tx.query<{ sku_id: string; sku_code: string | null; product_id: string }>(
+    'SELECT sku_id, sku_code, product_id FROM stock_levels WHERE UPPER(sku_code) = UPPER($1) LIMIT 1',
+    [codeLookup],
+  );
+  if (byCode.rows.length > 0) {
+    return {
+      skuId: byCode.rows[0]!.sku_id,
+      skuCode: byCode.rows[0]!.sku_code || codeLookup.toUpperCase(),
+      productId: byCode.rows[0]!.product_id,
+    };
+  }
+  throw new ApiDomainException(
+    HttpStatus.BAD_REQUEST,
+    ErrorCode.VALIDATION_ERROR,
+    `Không tìm thấy SKU "${rawSku}" trong danh mục tồn kho.`,
+  );
+}
+
+export async function upsertSkuValuationTx(
+  tx: AtelierDbExecutor,
+  params: {
+    skuId: string;
+    warehouseId: string;
+    onHandQty: number;
+    weightedAvgCostVnd: number;
+    totalInventoryValueVnd: number;
+    touchInboundTimestamps?: boolean;
+  },
+): Promise<void> {
+  if (params.touchInboundTimestamps) {
+    await tx.query(
+      `INSERT INTO sku_valuations (
+        sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
+        total_inventory_value_vnd, first_inbound_at, last_inbound_at, updated_at
+      ) VALUES ($1, $2, $3::int, $4::bigint, $5::bigint, NOW(), NOW(), NOW())
+      ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
+        on_hand_qty = EXCLUDED.on_hand_qty,
+        weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
+        total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
+        first_inbound_at = COALESCE(sku_valuations.first_inbound_at, EXCLUDED.first_inbound_at),
+        last_inbound_at = NOW(),
+        updated_at = NOW()`,
+      [
+        params.skuId,
+        params.warehouseId,
+        params.onHandQty,
+        params.weightedAvgCostVnd,
+        params.totalInventoryValueVnd,
+      ],
+    );
+    return;
+  }
+  await tx.query(
+    `INSERT INTO sku_valuations (
+      sku_id, warehouse_id, on_hand_qty, weighted_avg_cost_vnd,
+      total_inventory_value_vnd, updated_at
+    ) VALUES ($1, $2, $3::int, $4::bigint, $5::bigint, NOW())
+    ON CONFLICT (sku_id, warehouse_id) DO UPDATE SET
+      on_hand_qty = EXCLUDED.on_hand_qty,
+      weighted_avg_cost_vnd = EXCLUDED.weighted_avg_cost_vnd,
+      total_inventory_value_vnd = EXCLUDED.total_inventory_value_vnd,
+      updated_at = NOW()`,
+    [
+      params.skuId,
+      params.warehouseId,
+      params.onHandQty,
+      params.weightedAvgCostVnd,
+      params.totalInventoryValueVnd,
+    ],
+  );
+}
+
+export async function insertCostLotTx(
+  tx: AtelierDbExecutor,
+  params: {
+    lotId?: string;
+    skuId: string;
+    warehouseId: string;
+    grnItemId?: string | null;
+    supplierId?: string | null;
+    batchCode: string;
+    receivedAt?: Date | string | null;
+    qty: number;
+    landedUnitCostVnd: number;
+  },
+): Promise<string> {
+  const lotId = params.lotId ?? crypto.randomUUID();
+  const receivedAtIso = params.receivedAt ? toIso(params.receivedAt) : new Date().toISOString();
+  await tx.query(
+    `INSERT INTO inventory_cost_lots (
+      lot_id, sku_id, warehouse_id, grn_item_id, supplier_id,
+      batch_code, received_at, initial_qty, remaining_qty,
+      landed_unit_cost_vnd, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::int, $8::int, $9::bigint, NOW())`,
+    [
+      lotId,
+      params.skuId,
+      params.warehouseId,
+      params.grnItemId ?? null,
+      params.supplierId ?? null,
+      params.batchCode,
+      receivedAtIso,
+      params.qty,
+      params.landedUnitCostVnd,
+    ],
+  );
+  return lotId;
+}
+
+export interface ConsumedFifoLotSnapshot {
+  lotId: string;
+  grnItemId: string | null;
+  supplierId: string | null;
+  batchCode: string;
+  receivedAt: string;
+  qty: number;
+  landedUnitCostVnd: number;
+}
+
+export async function consumeFifoCostLotsTx(
+  tx: AtelierDbExecutor,
+  params: { skuId: string; warehouseId: string; qty: number },
+): Promise<ConsumedFifoLotSnapshot[]> {
+  let remaining = Math.max(0, Math.trunc(params.qty));
+  if (remaining <= 0) return [];
+  const openLots = await tx.query<{
+    lot_id: string;
+    grn_item_id: string | null;
+    supplier_id: string | null;
+    batch_code: string;
+    received_at: Date | string;
+    remaining_qty: number | string;
+    landed_unit_cost_vnd: number | string;
+  }>(
+    `SELECT lot_id, grn_item_id, supplier_id, batch_code, received_at, remaining_qty, landed_unit_cost_vnd
+     FROM inventory_cost_lots
+     WHERE sku_id = $1 AND warehouse_id = $2 AND remaining_qty > 0
+     ORDER BY received_at ASC, created_at ASC, lot_id ASC
+     FOR UPDATE`,
+    [params.skuId, params.warehouseId],
+  );
+  const consumed: ConsumedFifoLotSnapshot[] = [];
+  for (const lot of openLots.rows) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, Number(lot.remaining_qty));
+    if (take <= 0) continue;
+    await tx.query(
+      `UPDATE inventory_cost_lots
+       SET remaining_qty = remaining_qty - $1::int
+       WHERE lot_id = $2 AND remaining_qty >= $1::int`,
+      [take, lot.lot_id],
+    );
+    consumed.push({
+      lotId: lot.lot_id,
+      grnItemId: lot.grn_item_id,
+      supplierId: lot.supplier_id,
+      batchCode: lot.batch_code,
+      receivedAt: toIso(lot.received_at),
+      qty: take,
+      landedUnitCostVnd: Number(lot.landed_unit_cost_vnd),
+    });
+    remaining -= take;
+  }
+  return consumed;
+}
+
+export interface InventoryLedgerInsertInput {
+  id?: string;
+  skuId: string;
+  warehouseId: string;
+  deltaAvailable?: number;
+  deltaReserved?: number;
+  deltaCommitted?: number;
+  deltaDamaged?: number;
+  deltaInTransit?: number;
+  balanceAvailableAfter: number;
+  beforeQty?: number | null;
+  afterQty?: number | null;
+  unitCostVnd?: number;
+  totalValueVnd?: number;
+  wacAfterVnd?: number;
+  batchCode?: string | null;
+  reason: InventoryLedgerReasonValue;
+  reasonCode?: string | null;
+  referenceType?: string | null;
+  referenceId?: string | null;
+  transferRef?: string | null;
+  actorId?: string | null;
+  actorEmail?: string | null;
+  note?: string | null;
+}
+
+export async function insertInventoryLedgerRowTx(
+  tx: AtelierDbExecutor,
+  entry: InventoryLedgerInsertInput,
+): Promise<{ id: string; createdAt: string }> {
+  const id = entry.id ?? crypto.randomUUID();
+  const res = await tx.query<{ created_at: Date | string }>(
+    `INSERT INTO inventory_ledger (
+      id, sku_id, warehouse_id,
+      delta_available, delta_reserved, delta_committed, delta_damaged, delta_in_transit,
+      balance_available_after, before_qty, after_qty,
+      unit_cost_vnd, total_value_vnd, wac_after_vnd, batch_code,
+      reason, reason_code, reference_type, reference_id, transfer_ref,
+      actor_id, actor_email, note, created_at
+    ) VALUES (
+      $1, $2, $3,
+      $4::int, $5::int, $6::int, $7::int, $8::int,
+      $9::int, $10::int, $11::int,
+      $12::bigint, $13::bigint, $14::bigint, $15,
+      $16, $17, $18, $19, $20,
+      $21, $22, $23, NOW()
+    )
+    RETURNING created_at`,
+    [
+      id,
+      entry.skuId,
+      entry.warehouseId,
+      entry.deltaAvailable ?? 0,
+      entry.deltaReserved ?? 0,
+      entry.deltaCommitted ?? 0,
+      entry.deltaDamaged ?? 0,
+      entry.deltaInTransit ?? 0,
+      entry.balanceAvailableAfter,
+      entry.beforeQty ?? entry.balanceAvailableAfter,
+      entry.afterQty ?? entry.balanceAvailableAfter,
+      entry.unitCostVnd ?? 0,
+      entry.totalValueVnd ?? 0,
+      entry.wacAfterVnd ?? 0,
+      entry.batchCode ?? null,
+      entry.reason,
+      entry.reasonCode ?? entry.reason,
+      entry.referenceType ?? null,
+      entry.referenceId ?? null,
+      entry.transferRef ?? null,
+      entry.actorId ?? null,
+      entry.actorEmail ?? null,
+      entry.note ?? null,
+    ],
+  );
+  return {
+    id,
+    createdAt: toIso(res.rows[0]?.created_at ?? new Date()),
+  };
+}
+
+export async function postInternalJsonNonFatal(
+  url: string,
+  internalSecret: string,
+  body: unknown,
+  opts: {
+    correlationId: string;
+    traceparent?: string;
+    timeoutMs?: number;
+    onError?: (error: unknown) => void;
+  },
+): Promise<void> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 3000);
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-secret': internalSecret,
+        'X-Correlation-Id': opts.correlationId,
+        traceparent: createChildTraceparent(opts.traceparent),
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    opts.onError?.(error);
+  } finally {
+    clearTimeout(timeout);
+  }
 }

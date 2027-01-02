@@ -1,9 +1,9 @@
 import type { Metadata } from 'next';
-import { CampaignsShowcaseClient } from '@/components/CampaignsShowcaseClient';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
   fetchActiveCampaigns,
   fetchActiveFlashSales,
+  fetchStorefrontHomeStage,
   fetchStorefrontProducts,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
@@ -12,6 +12,7 @@ import {
   buildItemListJsonLd,
   serializeSafeJsonLd,
 } from '@/lib/seo-jsonld';
+import { YaMePromotionsClient } from './_components/YaMePromotionsClient';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,12 +37,16 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 
 export default async function PromotionsLandingPage() {
-  const [campaignsRes, flashSalesRes, productsRes] = await Promise.allSettled([
-    fetchActiveCampaigns(),
-    fetchActiveFlashSales(),
-    fetchStorefrontProducts({ limit: 24 }),
-  ]);
+  const [homeStageRes, campaignsRes, flashSalesRes, productsRes] =
+    await Promise.allSettled([
+      fetchStorefrontHomeStage(),
+      fetchActiveCampaigns(),
+      fetchActiveFlashSales(),
+      fetchStorefrontProducts({ page: 1, pageSize: 120 }),
+    ]);
 
+  const initialHomeStage =
+    homeStageRes.status === 'fulfilled' ? homeStageRes.value : null;
   const campaigns =
     campaignsRes.status === 'fulfilled' ? campaignsRes.value : [];
   const flashSales =
@@ -52,7 +57,7 @@ export default async function PromotionsLandingPage() {
   const siteUrl = getSiteBaseUrl();
   const breadcrumbLd = buildBreadcrumbListJsonLd(siteUrl, [
     { name: 'Trang chủ', path: '/' },
-    { name: 'Ưu đãi & Chiến dịch', path: '/khuyen-mai' },
+    { name: 'Khuyến mãi & Flash Sale', path: '/khuyen-mai' },
   ]);
   const itemListLd = buildItemListJsonLd(
     siteUrl,
@@ -72,7 +77,8 @@ export default async function PromotionsLandingPage() {
           __html: serializeSafeJsonLd([breadcrumbLd, itemListLd]),
         }}
       />
-      <CampaignsShowcaseClient
+      <YaMePromotionsClient
+        initialHomeStage={initialHomeStage}
         campaigns={campaigns}
         flashSales={flashSales}
         featuredProducts={products}

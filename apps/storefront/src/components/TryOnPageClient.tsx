@@ -4,8 +4,10 @@ import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { useCallback } from 'react';
 import {
+  OutfitSlot,
   TryOnGarmentCategory,
   TryOnMode,
+  resolveYaMeTryOnCategory,
   type CartDto,
   type ProductSpuDto,
   type TryOnLineContext,
@@ -16,51 +18,61 @@ import {
   refreshCartCount,
   type TryOnGarmentRef,
 } from '@/lib/storefront-actions';
+import { YAME_REAL_MENS_LOOKBOOK_PRESETS } from '@/features/outfit-studio/presets';
 
 function TryOnStudioSkeleton() {
   return (
     <div
       role="status"
       aria-live="polite"
-      aria-label="Đang khởi tạo Phòng Thử Đồ AI"
-      className="fixed inset-0 z-[1200] flex h-[100svh] w-screen flex-col overflow-hidden bg-[#18120E] text-[#FBF7EF]"
+      aria-label="Đang khởi tạo Phòng Thử Đồ 3D"
+      className="flex min-h-[calc(100svh-80px)] w-full flex-col overflow-hidden bg-[#FCFCFC] text-[#202020]"
     >
-      <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#B08A4A]/22 bg-[#18120E] px-5">
+      <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#EEEEEE] bg-[#FFFFFF] px-5">
         <div className="space-y-1">
-          <p className="text-[10px] font-medium tracking-[0.22em] uppercase text-[#EBCF8F]">
-            PHÒNG THỬ ĐỒ AI · VIRTUAL TRY-ON ATELIER
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666666]">
+            PHÒNG THỬ ĐỒ 3D · VIRTUAL TRY-ON STUDIO
           </p>
-          <p className="font-editorial text-xl font-light text-[#FBF7EF]">
+          <p className="font-[family-name:var(--yame-serif,Georgia,serif)] text-[22px] font-normal text-[#111111]">
             Ướm thử trực tiếp trên vóc dáng thật
           </p>
         </div>
-        <div className="h-8 w-48 animate-pulse rounded-full border border-[#B08A4A]/30 bg-[#241A14]" />
+        <div className="h-9 w-48 animate-pulse rounded-none border border-[#E5E5E3] bg-[#F4F4F4]" />
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(380px,0.9fr)]">
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-[#B08A4A]/22 bg-gradient-to-b from-[#241A14] via-[#1C1410] to-[#140E0B] p-8 text-center">
-          <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-full border border-[#B08A4A]/45 bg-[#1F1712] font-editorial text-lg tracking-wider text-[#EBCF8F]">
-            T&amp;V
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 p-5 lg:grid-cols-[minmax(0,1.1fr)_minmax(380px,0.9fr)]">
+        <div className="flex flex-col items-center justify-center rounded-none border border-[#E5E5E3] bg-[#FFFFFF] p-8 text-center text-[#202020]">
+          <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-none bg-[#1C2024] text-[14px] font-bold tracking-widest text-[#FFFFFF]">
+            TV
           </div>
-          <p className="font-editorial text-2xl font-light text-[#FBF7EF]">
-            Đang chuẩn bị Phòng Thử Đồ AI...
+          <p className="font-[family-name:var(--yame-serif,Georgia,serif)] text-[26px] font-normal text-[#111111]">
+            Đang chuẩn bị Phòng Thử Đồ 3D...
           </p>
-          <p className="mt-2 max-w-sm text-xs leading-relaxed text-[#C9B8A3]">
-            Khởi tạo Gương Camera Thông Minh, ánh sáng Atelier và bảo mật tự động xóa ảnh sau 15 phút.
+          <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-[#666666]">
+            Khởi tạo Gương Camera Thông Minh, ánh sáng Studio và bảo mật tự động xóa ảnh sau 15 phút.
           </p>
-          <div className="mt-5 h-1 w-44 overflow-hidden rounded-full bg-[#3A2B22]">
-            <div className="h-full w-1/2 animate-pulse rounded-full bg-[#EBCF8F]/75" />
+          <div className="mt-5 h-[3px] w-48 overflow-hidden rounded-none bg-[#E5E5E3]">
+            <div className="h-full w-1/2 animate-pulse rounded-none bg-[#1C2024]" />
           </div>
         </div>
 
-        <div className="flex flex-col gap-3 rounded-2xl border border-[#B08A4A]/20 bg-[#1F1713] p-4">
-          <div className="h-8 w-full animate-pulse rounded-xl bg-[#2A1E17]" />
-          <div className="grid flex-1 grid-cols-3 gap-2">
-            <div className="aspect-[3/4] animate-pulse rounded-xl bg-[#2A1E17]" />
-            <div className="aspect-[3/4] animate-pulse rounded-xl bg-[#2A1E17]" />
-            <div className="aspect-[3/4] animate-pulse rounded-xl bg-[#2A1E17]" />
+        <div className="flex flex-col gap-3 rounded-none border border-[#E5E5E3] bg-[#FFFFFF] p-4">
+          <div className="h-10 w-full animate-pulse rounded-none bg-[#F4F4F4]" />
+          <div className="grid flex-1 grid-cols-3 gap-2.5">
+            {YAME_REAL_MENS_LOOKBOOK_PRESETS.slice(0, 3).map((preset) => (
+              <div
+                key={preset.code}
+                className="aspect-[3/4] overflow-hidden rounded-none border border-[#EEEEEE] bg-[#F4F4F4]"
+              >
+                <img
+                  src={preset.primaryGarmentUrl}
+                  alt={preset.labelVi}
+                  className="h-full w-full object-cover opacity-75"
+                />
+              </div>
+            ))}
           </div>
-          <div className="h-12 w-full animate-pulse rounded-full bg-[#B08A4A]/30" />
+          <div className="h-[47px] w-full animate-pulse rounded-none bg-[#1C2024]/20" />
         </div>
       </div>
     </div>
@@ -85,8 +97,12 @@ export interface TryOnPageClientProps {
   initialLineContext?: TryOnLineContext | null;
 }
 
-function isOuterwearProduct(product: ProductSpuDto | null): boolean {
+type TryOnCatalogProduct = ProductSpuDto & { outfitSlot?: OutfitSlot | null };
+
+function isOuterwearProduct(product: TryOnCatalogProduct | null): boolean {
   if (!product) return false;
+  if (product.outfitSlot === OutfitSlot.OUTERWEAR) return true;
+  if (product.outfitSlot === OutfitSlot.TOP) return false;
   const text = `${product.categorySlug ?? ''} ${product.categoryName ?? ''} ${product.slug} ${product.name}`.toLowerCase();
   return (
     text.includes('blazer') ||
@@ -110,18 +126,47 @@ export function TryOnPageClient({
   initialLineContext = null,
 }: TryOnPageClientProps) {
   const router = useRouter();
-  const effectiveProducts = products;
+  const effectiveProducts = products
+    .filter((p) => {
+      if (p.tryonGarmentCategory === TryOnGarmentCategory.NONE) return false;
+      if (
+        p.tryonGarmentCategory === TryOnGarmentCategory.UPPER ||
+        p.tryonGarmentCategory === TryOnGarmentCategory.LOWER ||
+        p.tryonGarmentCategory === TryOnGarmentCategory.OVERALL
+      ) {
+        return true;
+      }
+      return (
+        resolveYaMeTryOnCategory(
+          `${p.categorySlug ?? ''} ${p.categoryName ?? ''} ${p.slug} ${p.name}`,
+        ) !== TryOnGarmentCategory.NONE
+      );
+    })
+    .map((p) => ({
+      ...p,
+      variants: p.variants.map((v, idx) => {
+        const fallbackPrimary =
+          idx === 0
+            ? `/products/${p.slug}-1.webp`
+            : `/products/${p.slug}-v${idx + 1}-1.webp`;
+        return v.lookbookMainUrl
+          ? v
+          : { ...v, lookbookMainUrl: fallbackPrimary };
+      }),
+    }));
 
   const lineIdSet = new Set(initialLineContext?.lineProductIds ?? []);
   const firstLineProduct =
     initialLineContext && lineIdSet.size > 0
-      ? effectiveProducts.find(
+      ? (effectiveProducts.find(
           (p) => lineIdSet.has(p.id) && p.isTryonEnabled,
-        ) ?? effectiveProducts.find((p) => lineIdSet.has(p.id))
+        ) ?? effectiveProducts.find((p) => lineIdSet.has(p.id)))
       : null;
 
   const matchedProduct =
-    (initialSlug ? effectiveProducts.find((p) => p.slug === initialSlug) : null) ??
+    (initialSlug
+      ? effectiveProducts.find((p) => p.slug === initialSlug)
+      : null) ??
     firstLineProduct ??
     effectiveProducts.find((p) => p.isTryonEnabled) ??
     effectiveProducts[0] ??

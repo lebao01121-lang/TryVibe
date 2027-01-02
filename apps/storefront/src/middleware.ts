@@ -78,8 +78,29 @@ function hasValidAuthSessionCookie(request: NextRequest): boolean {
   return Boolean(refreshCookie && refreshCookie.length >= 16);
 }
 
+/**
+ * Builds a safe same-origin `callbackUrl` preserving full query params
+ * (e.g. `/phoi-do?preset=...&productId=...&occasion=...`) while blocking
+ * protocol-relative redirects (`//evil.com`).
+ */
+export function buildLoginCallbackTarget(
+  pathname: string,
+  search: string,
+): string {
+  const safePath =
+    pathname.startsWith('/') && !pathname.startsWith('//') ? pathname : '/';
+  const normalizedSearch =
+    search && search.startsWith('?') ? search : search ? `?${search}` : '';
+  return `${safePath}${normalizedSearch}`.slice(0, 1024);
+}
+
 export function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+
+  // Never interfere with sandboxed storage object proxy responses
+  if (pathname.startsWith('/storage/')) {
+    return NextResponse.next();
+  }
 
   // Never block Next.js internals, static assets, BFF/API proxies, or whitelisted routes
   if (
@@ -105,12 +126,11 @@ export function middleware(request: NextRequest) {
 
   // Enforce mandatory authentication on direct visits to customer service routes
   if (isProtectedServicePath(pathname) && !hasValidAuthSessionCookie(request)) {
-    // The client router keeps the answer to a prefetched link. A redirect kept that way still sends
-    // shoppers to the login page after they sign in; an empty answer makes the router load the page itself.
+    // Do not return a cacheable redirect for client-router prefetches, avoiding post-login redirect loops
     if (request.headers.get('sec-fetch-dest') === 'empty') {
       return new NextResponse(null, { status: 204 });
     }
-    const callbackTarget = `${pathname}${search}`;
+    const callbackTarget = buildLoginCallbackTarget(pathname, search);
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = '/dang-nhap';
     loginUrl.search = '';

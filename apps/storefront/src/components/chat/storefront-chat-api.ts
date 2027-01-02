@@ -1,96 +1,103 @@
 import {
+  AbuseRestrictionLevel,
+  BRAND_IDENTITY,
   CHAT_SOCKET_EVENTS,
-  ChatChannel,
+  ChatAttachmentType,
+  ChatCompensationActionType,
+  ChatComplaintCategory,
+  ChatErpVerificationStatus,
   ChatFeedbackRating,
-  ChatRagStatus,
-  ChatSenderType,
-  ChatSessionStatus,
-  TryOnGarmentCategory,
-  TryOnMode,
-  type ChatFeedbackAnnotationDto,
-  type ChatMessageDto,
+  ChatImageProofCategory,
+  ChatPriorityTier,
+  ChatSessionDekStatus,
+  ConversationalIntentCategory,
+  CopilotActionCardType,
+  CustomerLegitimacyVerdict,
+  CustomerOrderProfileIdentityState,
+  CustomerOrderProfileRecommendedAction,
+  ErrorCode,
+  ErpReceiptCrossCheckMatchStatus,
+  HTTP_HEADERS,
+  InStoreReservationAntiHoardViolationCode,
+  O2OInteractionChannel,
+  OrderReturnEligibilityReason,
+  ReceiptDocumentClass,
+  ReceiptForensicsVerdict,
+  ReceiptMissingRequiredField,
+  ReceiptOcrMode,
+  ReceiptVerificationOutcome,
+  SizeExchangeFitDirection,
+  SizeExchangeResolutionStatus,
+  SmartHandoverTrigger,
+  VerifiedOrderProofMatchedBy,
+  asRecord,
+  normalizeAbuseStrikeSnapshot,
+  normalizeCompensationResult,
+  normalizeCustomerLegitimacyVerdict,
+  normalizeCustomerOrderProfile,
+  normalizeCustomerOrderSnapshotItem,
+  normalizeErpReceiptCrossCheck,
+  normalizeExtractedPurchaseReferences,
+  normalizeHandoverSummaryCard,
+  normalizeReceiptSemanticExtraction,
+  normalizeReceiptVerificationSummary,
+  normalizeRecommendedResolution,
+  normalizeSizeExchangeSessionContext,
+  normalizeSuggestedPolicy,
+  normalizeVerifiedOrderProofContext,
+  type AbuseStrikeSnapshot,
+  type ChatAmbientViewingProduct,
+  type ChatCompensationResult,
+  type ChatHandoverSummaryCard,
+  type ChatReceiptAttachment,
+  type ChatRecommendedResolution,
   type ChatSessionDetailDto,
-  type ChatSessionDto,
-  type ProductSpuDto,
+  type CreateInStoreReservationRequest,
+  type CustomerConfirmResolvedInput,
+  type CustomerOrderProfile,
+  type CustomerOrderSnapshotItem,
+  type ErpReceiptCrossCheck,
+  type ExtractedPurchaseReferences,
+  type GuestOrderOtpSendResponse,
+  type GuestOrderVerifyResponse,
+  type InStoreReservationResponse,
+  type OrderReturnPolicyEvaluation,
+  type QuickSizeExchangeSubmit,
+  type QuickSizeExchangeSubmitResponse,
+  type ReceiptSemanticExtraction,
+  type ReceiptVerificationSummary,
+  type SizeExchangeAlternativeColor,
+  type SizeExchangeAlternativeSize,
+  type SizeExchangeCandidateCard,
+  type SizeExchangeSelectableItem,
+  type SizeExchangeSessionContext,
+  type VerifiedOrderProofContext,
+  type VerifiedOrderProofItem,
+  type VerifyOrderProofRequest,
+  type VerifyOrderProofResponse,
 } from '@atelier/contracts';
-import { apiFetch, getBffBaseUrl, type ApiFetchResult } from '@/lib/api-client';
-import { getPrimaryVariantImage } from '@/lib/catalog-data';
+import {
+  apiFetch,
+  getStoredSession,
+  type ApiFetchResult,
+} from '@/lib/api-client';
 import { getOrCreateGuestSessionId } from '@/lib/guest-session';
-import type { OpenTryOnOptions } from '@/lib/storefront-actions';
+import {
+  interpretQuickSizeExchangeResponse,
+  normalizeStorefrontChatErrorMessage,
+  pickStr,
+  sanitizeCustomerFacingCopy,
+  type StorefrontChatMessageRequestPayload,
+  type SubmitQuickSizeExchangeInput,
+  type SubmitQuickSizeExchangeResult,
+} from './storefront-chat-cards';
+import type { VerifiedGuestOrderScope } from './storefront-chat-normalizers';
 
-// Lightweight active session ID pointer ONLY (no message transcripts stored client-side).
+export * from './storefront-chat-cards';
+export * from './storefront-chat-normalizers';
+
 const ACTIVE_SESSION_POINTER_KEY = 'atelier_storefront_chat_active_session_id';
-
-export interface ChatPolicyCitation {
-  id: string;
-  title: string;
-  source?: string;
-  excerpt?: string;
-}
-
-export interface ChatRecommendedProduct {
-  productId: string;
-  slug: string;
-  name: string;
-  thumbnailUrl: string | null;
-  priceVnd: number | null;
-  recommendedSize?: string | null;
-  colorName?: string | null;
-  variantId?: string | null;
-  categoryHint?: string | null;
-}
-
-export interface UiChatMessage {
-  id: string;
-  sessionId?: string;
-  seqNo?: number;
-  senderType: ChatSenderType;
-  senderName?: string | null;
-  content: string;
-  createdAt: string;
-  citations?: ChatPolicyCitation[];
-  recommendedProducts?: ChatRecommendedProduct[];
-  ragStatus?: ChatRagStatus;
-  model?: string | null;
-  traceId?: string | null;
-  blockedInjection?: boolean;
-  feedbackRating?: ChatFeedbackRating | null;
-  feedbackReason?: string | null;
-  isWelcome?: boolean;
-  isOptimistic?: boolean;
-  isError?: boolean;
-}
-
-export interface SendMessageNormalizedResult {
-  session: ChatSessionDto | null;
-  userMessage: UiChatMessage | null;
-  assistantMessage: UiChatMessage | null;
-  aiMuted: boolean;
-  autoEscalated: boolean;
-  status: ChatSessionStatus | null;
-}
-
-export interface NormalizedSocketChatEvent {
-  event?: string;
-  sessionId: string | null;
-  channel?: ChatChannel;
-  status?: ChatSessionStatus;
-  aiMuted?: boolean;
-  assignedAgentName?: string | null;
-  reason?: string | null;
-  isTyping?: boolean;
-  senderType?: ChatSenderType;
-  senderName?: string | null;
-  messageRaw?: Record<string, unknown> | null;
-  timestamp: string;
-}
-
-export const NEGATIVE_CSAT_REASONS = [
-  'Chưa đúng ý tôi',
-  'Thiếu thông tin sản phẩm/chính sách',
-  'Tư vấn size chưa khớp',
-  'Khác',
-] as const;
+const VERIFIED_GUEST_ORDER_PREFIX = 'atelier_storefront_chat_verified_order_v1:';
 
 export function loadActiveChatSessionId(): string | null {
   if (typeof window === 'undefined') return null;
@@ -118,793 +125,70 @@ export function saveActiveChatSessionId(sessionId: string | null): void {
   }
 }
 
-export function resolveStorefrontRealtimeUrl(): string {
-  const explicitRealtimeUrl = process.env.NEXT_PUBLIC_REALTIME_URL?.trim();
-  if (explicitRealtimeUrl) {
-    return `${explicitRealtimeUrl.replace(/\/+$/, '')}/realtime`;
-  }
-  if (
-    typeof window !== 'undefined' &&
-    window.location.port === '3000' &&
-    (window.location.hostname === '127.0.0.1' ||
-      window.location.hostname === 'localhost')
-  ) {
-    return `${window.location.protocol}//${window.location.hostname}:4000/realtime`;
-  }
-  return `${getBffBaseUrl()}/realtime`;
-}
-
-export function createWelcomeMessage(): UiChatMessage {
-  return {
-    id: 'stylist-welcome',
-    senderType: ChatSenderType.AI_ASSISTANT,
-    content:
-      'Xin chào quý khách đến với TryVibe Atelier. Tôi là Cố vấn Thời trang riêng — sẵn sàng tư vấn số đo chuẩn phom, gợi ý phối đồ còn hàng đúng size, giải đáp chính sách đổi size 7–14 ngày và cơ chế bảo mật ảnh thử đồ tự xóa sau 15 phút.',
-    createdAt: '',
-    isWelcome: true,
-  };
-}
-
-export function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-export function pickStr(
-  rec: Record<string, unknown>,
-  ...keys: string[]
-): string | null {
-  for (const key of keys) {
-    const val = rec[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return null;
-}
-
-export function pickNum(
-  rec: Record<string, unknown>,
-  ...keys: string[]
-): number | null {
-  for (const key of keys) {
-    const val = rec[key];
-    if (typeof val === 'number' && Number.isFinite(val)) {
-      return val;
-    }
-    if (typeof val === 'string' && val.trim().length > 0) {
-      const parsed = Number(val);
-      if (Number.isFinite(parsed)) {
-        return parsed;
-      }
-    }
-  }
-  return null;
-}
-
-function normalizeStatus(raw: unknown): ChatSessionStatus {
-  if (typeof raw === 'string') {
-    const upper = raw.trim().toUpperCase();
+export function loadVerifiedGuestOrderScope(
+  sessionId: string | null,
+): VerifiedGuestOrderScope | null {
+  if (typeof window === 'undefined' || !sessionId?.trim()) return null;
+  const key = `${VERIFIED_GUEST_ORDER_PREFIX}${sessionId.trim()}`;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<VerifiedGuestOrderScope>;
     if (
-      upper === ChatSessionStatus.ACTIVE ||
-      upper === ChatSessionStatus.ESCALATED_TO_HUMAN ||
-      upper === ChatSessionStatus.AGENT_HANDLING ||
-      upper === ChatSessionStatus.RESOLVED ||
-      upper === ChatSessionStatus.FLAGGED_ABUSE ||
-      upper === ChatSessionStatus.ARCHIVED
+      !parsed ||
+      typeof parsed.guestOrderToken !== 'string' ||
+      !parsed.guestOrderToken.trim() ||
+      typeof parsed.orderCode !== 'string' ||
+      !parsed.orderCode.trim() ||
+      typeof parsed.expiresAt !== 'string'
     ) {
-      return upper;
+      window.sessionStorage.removeItem(key);
+      return null;
     }
-  }
-  return ChatSessionStatus.ACTIVE;
-}
-
-function normalizeSenderType(raw: unknown): ChatSenderType {
-  if (typeof raw === 'string') {
-    const upper = raw.trim().toUpperCase();
-    if (
-      upper === ChatSenderType.USER ||
-      upper === ChatSenderType.AI_ASSISTANT ||
-      upper === ChatSenderType.HUMAN_AGENT ||
-      upper === ChatSenderType.SYSTEM
-    ) {
-      return upper;
+    const expiresMs = Date.parse(parsed.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      window.sessionStorage.removeItem(key);
+      return null;
     }
-    if (upper === 'ASSISTANT') return ChatSenderType.AI_ASSISTANT;
-    if (upper === 'AGENT' || upper === 'STAFF') return ChatSenderType.HUMAN_AGENT;
-  }
-  return ChatSenderType.AI_ASSISTANT;
-}
-
-function normalizeRating(raw: unknown): ChatFeedbackRating | null {
-  if (raw === ChatFeedbackRating.UP || raw === 'up') {
-    return ChatFeedbackRating.UP;
-  }
-  if (raw === ChatFeedbackRating.DOWN || raw === 'down') {
-    return ChatFeedbackRating.DOWN;
-  }
-  return null;
-}
-
-export function normalizeCitations(raw: unknown): ChatPolicyCitation[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ChatPolicyCitation[] = [];
-  const seen = new Set<string>();
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const item = raw[i];
-    if (typeof item === 'string' && item.trim().length > 0) {
-      const title = item.trim();
-      if (!seen.has(title)) {
-        seen.add(title);
-        out.push({ id: `cit-${i}`, title });
-      }
-      continue;
-    }
-    const rec = asRecord(item);
-    if (!rec) continue;
-    const title =
-      pickStr(
-        rec,
-        'title',
-        'documentTitle',
-        'docTitle',
-        'policyTitle',
-        'source',
-        'sourceId',
-        'docId',
-        'id',
-      ) ?? 'Tài liệu chính sách Atelier';
-    const source =
-      pickStr(rec, 'source', 'sourceId', 'section', 'category', 'docId') ??
-      undefined;
-    const excerpt =
-      pickStr(rec, 'excerpt', 'snippet', 'summary', 'content', 'quote') ??
-      undefined;
-    const dedupeKey = `${title}|${excerpt?.slice(0, 48) ?? ''}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-    out.push({
-      id: pickStr(rec, 'id', 'sourceId', 'docId') ?? `cit-${i}`,
-      title,
-      source: source && source !== title ? source : undefined,
-      excerpt: excerpt ? excerpt.slice(0, 180) : undefined,
-    });
-  }
-
-  return out.slice(0, 5);
-}
-
-export function normalizeRecommendedProducts(
-  rawData: Record<string, unknown>,
-  catalogBySlug: Map<string, ProductSpuDto>,
-  catalogById: Map<string, ProductSpuDto>,
-): ChatRecommendedProduct[] {
-  const candidates: unknown[] = [];
-
-  for (const field of [
-    'productCards',
-    'recommendedProducts',
-    'suggestedProducts',
-    'matchedProducts',
-    'products',
-    'recommendations',
-  ] as const) {
-    const arr = rawData[field];
-    if (Array.isArray(arr)) {
-      candidates.push(...arr);
-    }
-  }
-
-  if (Array.isArray(rawData.actionCards)) {
-    for (const card of rawData.actionCards) {
-      const cardRec = asRecord(card);
-      if (!cardRec) continue;
-      const payload = asRecord(cardRec.payload);
-      if (payload && Array.isArray(payload.products)) {
-        candidates.push(...payload.products);
-      } else if (payload && Array.isArray(payload.items)) {
-        candidates.push(...payload.items);
-      }
-    }
-  }
-
-  const out: ChatRecommendedProduct[] = [];
-  const seen = new Set<string>();
-
-  for (const rawItem of candidates) {
-    const rec = asRecord(rawItem);
-    if (!rec) continue;
-
-    const rawId = pickStr(rec, 'productId', 'id', 'spuId');
-    const rawSlug = pickStr(rec, 'slug', 'productSlug');
-    const matchedProduct =
-      (rawSlug ? catalogBySlug.get(rawSlug) : undefined) ??
-      (rawId ? catalogById.get(rawId) : undefined);
-
-    const slug = rawSlug ?? matchedProduct?.slug ?? '';
-    const productId = rawId ?? matchedProduct?.id ?? slug;
-    const name =
-      pickStr(rec, 'name', 'productName', 'title') ??
-      matchedProduct?.name ??
-      null;
-
-    if (!name || (!slug && !productId)) continue;
-    const dedupeKey = slug || productId;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-
-    const primaryImg = matchedProduct
-      ? getPrimaryVariantImage(matchedProduct, 0).lookbookUrl || null
-      : null;
-    const thumbnailUrl =
-      pickStr(
-        rec,
-        'thumbnailUrl',
-        'imageUrl',
-        'lookbookMainUrl',
-        'flatImageUrl',
-        'primaryImageUrl',
-        'thumbnail',
-        'image',
-      ) ?? primaryImg;
-
-    const priceVnd =
-      pickNum(
-        rec,
-        'retailPriceVnd',
-        'salePriceVnd',
-        'priceVnd',
-        'minPriceVnd',
-        'price',
-      ) ??
-      matchedProduct?.minPriceVnd ??
-      null;
-
-    const recommendedSize = pickStr(
-      rec,
-      'recommendedSize',
-      'sizeCode',
-      'size',
-      'suggestedSize',
-    );
-    const colorName =
-      pickStr(rec, 'colorName', 'color') ??
-      matchedProduct?.variants[0]?.colorName ??
-      null;
-    const variantId =
-      pickStr(rec, 'variantId') ?? matchedProduct?.variants[0]?.id ?? null;
-    const categoryHint =
-      pickStr(
-        rec,
-        'tryonGarmentCategory',
-        'categorySlug',
-        'categoryName',
-        'slot',
-      ) ??
-      matchedProduct?.tryonGarmentCategory ??
-      null;
-
-    out.push({
-      productId,
-      slug: slug || productId,
-      name,
-      thumbnailUrl,
-      priceVnd,
-      recommendedSize,
-      colorName,
-      variantId,
-      categoryHint,
-    });
-  }
-
-  return out.slice(0, 6);
-}
-
-export function buildTryOnOptionsForRecommendation(
-  item: ChatRecommendedProduct,
-  matchedProduct?: ProductSpuDto,
-): OpenTryOnOptions {
-  const garmentRef = {
-    productId: matchedProduct?.id ?? item.productId,
-    variantId: item.variantId ?? matchedProduct?.variants[0]?.id,
-    skuId:
-      matchedProduct?.variants[0]?.skus.find(
-        (s) =>
-          item.recommendedSize &&
-          s.sizeCode === item.recommendedSize &&
-          s.inStock,
-      )?.id ??
-      matchedProduct?.variants[0]?.skus.find((s) => s.inStock)?.id ??
-      matchedProduct?.variants[0]?.skus[0]?.id,
-    slug: matchedProduct?.slug ?? item.slug,
-    productName: item.name,
-    imageUrl: item.thumbnailUrl,
-  };
-
-  const hint =
-    `${item.categoryHint ?? ''} ${matchedProduct?.tryonGarmentCategory ?? ''} ${matchedProduct?.categorySlug ?? ''} ${item.slug} ${item.name}`.toLowerCase();
-
-  if (
-    matchedProduct?.tryonGarmentCategory === TryOnGarmentCategory.OVERALL ||
-    hint.includes('overall') ||
-    hint.includes('onepiece') ||
-    hint.includes('one_piece') ||
-    hint.includes('dam-') ||
-    hint.includes('đầm') ||
-    hint.includes('ao-dai') ||
-    hint.includes('áo dài')
-  ) {
-    return { mode: TryOnMode.SINGLE, onePiece: garmentRef };
-  }
-
-  if (
-    matchedProduct?.tryonGarmentCategory === TryOnGarmentCategory.LOWER ||
-    hint.includes('lower') ||
-    hint.includes('bottom') ||
-    hint.includes('quan-') ||
-    hint.includes('quần') ||
-    hint.includes('chan-vay') ||
-    hint.includes('chân váy')
-  ) {
-    return { mode: TryOnMode.SINGLE, lower: garmentRef };
-  }
-
-  if (
-    hint.includes('outerwear') ||
-    hint.includes('blazer') ||
-    hint.includes('ao-khoac') ||
-    hint.includes('áo khoác') ||
-    hint.includes('trench') ||
-    hint.includes('mang-to') ||
-    hint.includes('măng tô') ||
-    hint.includes('tweed')
-  ) {
-    return { mode: TryOnMode.SINGLE, outerwear: garmentRef };
-  }
-
-  return { mode: TryOnMode.SINGLE, upper: garmentRef };
-}
-
-export function normalizeChatSession(raw: unknown): ChatSessionDto | null {
-  const rec = asRecord(raw);
-  if (!rec) return null;
-  const id = pickStr(rec, 'id', 'sessionId');
-  if (!id) return null;
-
-  const nowIso = new Date().toISOString();
-  const status = normalizeStatus(rec.status);
-  const rawChannel = pickStr(rec, 'channel');
-  const channel: ChatChannel =
-    rawChannel === ChatChannel.ADMIN_MCP || rawChannel === ChatChannel.PARTNER
-      ? rawChannel
-      : ChatChannel.STOREFRONT;
-
-  return {
-    id,
-    sessionCode: pickStr(rec, 'sessionCode', 'session_code') ?? id.slice(0, 12),
-    channel,
-    status,
-    userId: pickStr(rec, 'userId', 'user_id'),
-    guestSessionId: pickStr(rec, 'guestSessionId', 'guest_session_id'),
-    actorRole: pickStr(rec, 'actorRole', 'actor_role'),
-    supplierId: pickStr(rec, 'supplierId', 'supplier_id'),
-    title: pickStr(rec, 'title'),
-    primaryIntent: pickStr(rec, 'primaryIntent', 'primary_intent'),
-    modelName: pickStr(rec, 'modelName', 'model_name'),
-    aiMuted:
-      rec.aiMuted === true ||
-      rec.ai_muted === true ||
-      status === ChatSessionStatus.AGENT_HANDLING,
-    assignedAgentId: pickStr(rec, 'assignedAgentId', 'assigned_agent_id'),
-    assignedAgentName: pickStr(rec, 'assignedAgentName', 'assigned_agent_name'),
-    escalationReason: pickStr(rec, 'escalationReason', 'escalation_reason'),
-    minConfidence: pickNum(rec, 'minConfidence', 'min_confidence'),
-    ragHitCount: pickNum(rec, 'ragHitCount', 'rag_hit_count') ?? 0,
-    ragMissCount: pickNum(rec, 'ragMissCount', 'rag_miss_count') ?? 0,
-    csatUpCount: pickNum(rec, 'csatUpCount', 'csat_up_count') ?? 0,
-    csatDownCount: pickNum(rec, 'csatDownCount', 'csat_down_count') ?? 0,
-    messageCount: pickNum(rec, 'messageCount', 'message_count') ?? undefined,
-    lastMessagePreview: pickStr(
-      rec,
-      'lastMessagePreview',
-      'last_message_preview',
-    ),
-    avgLatencyMs: pickNum(rec, 'avgLatencyMs', 'avg_latency_ms'),
-    hasSecurityFlags: rec.hasSecurityFlags === true,
-    attributedTryonJobId: pickStr(
-      rec,
-      'attributedTryonJobId',
-      'attributed_tryon_job_id',
-    ),
-    attributedOrderCode: pickStr(
-      rec,
-      'attributedOrderCode',
-      'attributed_order_code',
-    ),
-    lastMessageAt: pickStr(rec, 'lastMessageAt', 'last_message_at'),
-    anonymizedAt: pickStr(rec, 'anonymizedAt', 'anonymized_at'),
-    createdAt: pickStr(rec, 'createdAt', 'created_at') ?? nowIso,
-    updatedAt: pickStr(rec, 'updatedAt', 'updated_at') ?? nowIso,
-  };
-}
-
-export function normalizeChatMessage(
-  raw: unknown,
-  catalogBySlug: Map<string, ProductSpuDto>,
-  catalogById: Map<string, ProductSpuDto>,
-  feedbackByMessageId?: Map<
-    string,
-    { rating: ChatFeedbackRating; reason?: string | null }
-  >,
-): UiChatMessage | null {
-  const rec = asRecord(raw);
-  if (!rec) return null;
-
-  const content =
-    pickStr(
-      rec,
-      'contentRedacted',
-      'content_redacted',
-      'content',
-      'reply',
-      'answer',
-      'message',
-      'text',
-    ) ?? '';
-  if (!content) return null;
-
-  const id =
-    pickStr(rec, 'id', 'messageId', 'message_id') ??
-    `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const senderType = normalizeSenderType(
-    rec.senderType ?? rec.sender_type ?? rec.role,
-  );
-  const citations = normalizeCitations(
-    rec.ragCitations ?? rec.rag_citations_jsonb ?? rec.citations,
-  );
-  const recommendedProducts = normalizeRecommendedProducts(
-    {
-      productCards: rec.productCards ?? rec.product_cards_jsonb,
-      recommendedProducts: rec.recommendedProducts,
-      suggestedProducts: rec.suggestedProducts,
-      matchedProducts: rec.matchedProducts,
-      products: rec.products,
-      recommendations: rec.recommendations,
-      actionCards: rec.actionCards ?? rec.action_cards_jsonb,
-    },
-    catalogBySlug,
-    catalogById,
-  );
-
-  const securityRec = asRecord(rec.securityFlags ?? rec.security_flags_jsonb);
-  const blockedInjection =
-    rec.blockedInjection === true ||
-    securityRec?.blocked === true ||
-    securityRec?.promptInjectionDetected === true;
-
-  const feedbackFromMap = feedbackByMessageId?.get(id);
-  const feedbackRating =
-    normalizeRating(rec.feedbackRating ?? rec.feedback_rating) ??
-    feedbackFromMap?.rating ??
-    null;
-
-  const rawRagStatus = pickStr(rec, 'ragStatus', 'rag_status');
-  const ragStatus: ChatRagStatus | undefined =
-    rawRagStatus === ChatRagStatus.HIT ||
-    rawRagStatus === ChatRagStatus.MISS ||
-    rawRagStatus === ChatRagStatus.SKIPPED
-      ? rawRagStatus
-      : undefined;
-
-  return {
-    id,
-    sessionId: pickStr(rec, 'sessionId', 'session_id') ?? undefined,
-    seqNo: pickNum(rec, 'seqNo', 'seq_no') ?? undefined,
-    senderType,
-    senderName: pickStr(rec, 'senderName', 'sender_name'),
-    content,
-    createdAt:
-      pickStr(rec, 'createdAt', 'created_at') ?? new Date().toISOString(),
-    citations: citations.length > 0 ? citations : undefined,
-    recommendedProducts:
-      recommendedProducts.length > 0 ? recommendedProducts : undefined,
-    ragStatus,
-    model: pickStr(rec, 'modelName', 'model_name', 'model', 'modelUsed'),
-    traceId: pickStr(rec, 'traceId', 'trace_id'),
-    blockedInjection,
-    feedbackRating,
-    feedbackReason: feedbackFromMap?.reason ?? null,
-  };
-}
-
-export function extractSessionList(raw: unknown): ChatSessionDto[] {
-  const candidates: unknown[] = [];
-  if (Array.isArray(raw)) {
-    candidates.push(...raw);
-  } else {
-    const rec = asRecord(raw);
-    if (rec) {
-      if (Array.isArray(rec.items)) candidates.push(...rec.items);
-      else if (Array.isArray(rec.sessions)) candidates.push(...rec.sessions);
-      else if (Array.isArray(rec.data)) candidates.push(...rec.data);
-    }
-  }
-  const sessions: ChatSessionDto[] = [];
-  for (const item of candidates) {
-    const normalized = normalizeChatSession(item);
-    if (normalized) sessions.push(normalized);
-  }
-  return sessions.sort((a, b) => {
-    const aTime = Date.parse(a.lastMessageAt ?? a.updatedAt ?? a.createdAt) || 0;
-    const bTime = Date.parse(b.lastMessageAt ?? b.updatedAt ?? b.createdAt) || 0;
-    return bTime - aTime;
-  });
-}
-
-export function extractSingleSession(raw: unknown): ChatSessionDto | null {
-  const rec = asRecord(raw);
-  if (!rec) return null;
-  if (rec.session) {
-    return normalizeChatSession(rec.session);
-  }
-  return normalizeChatSession(rec);
-}
-
-export function extractSessionDetail(
-  raw: unknown,
-  catalogBySlug: Map<string, ProductSpuDto>,
-  catalogById: Map<string, ProductSpuDto>,
-): { session: ChatSessionDto | null; messages: UiChatMessage[] } {
-  const rec = asRecord(raw);
-  if (!rec) return { session: null, messages: [] };
-
-  const session = rec.session
-    ? normalizeChatSession(rec.session)
-    : normalizeChatSession(rec);
-
-  const feedbackByMessageId = new Map<
-    string,
-    { rating: ChatFeedbackRating; reason?: string | null }
-  >();
-  const rawAnnotations = Array.isArray(rec.feedbackAnnotations)
-    ? (rec.feedbackAnnotations as ChatFeedbackAnnotationDto[])
-    : [];
-  for (const ann of rawAnnotations) {
-    const annRec = asRecord(ann);
-    if (!annRec) continue;
-    const msgId = pickStr(annRec, 'messageId', 'message_id');
-    const rating = normalizeRating(annRec.rating);
-    if (msgId && rating) {
-      feedbackByMessageId.set(msgId, {
-        rating,
-        reason: pickStr(annRec, 'note', 'reason'),
-      });
-    }
-  }
-
-  const rawMessages = Array.isArray(rec.messages)
-    ? (rec.messages as ChatMessageDto[])
-    : [];
-  const messages: UiChatMessage[] = [];
-  for (const rawMsg of rawMessages) {
-    const normalized = normalizeChatMessage(
-      rawMsg,
-      catalogBySlug,
-      catalogById,
-      feedbackByMessageId,
-    );
-    if (normalized) messages.push(normalized);
-  }
-
-  messages.sort((a, b) => {
-    if (typeof a.seqNo === 'number' && typeof b.seqNo === 'number') {
-      return a.seqNo - b.seqNo;
-    }
-    return (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
-  });
-
-  return { session, messages };
-}
-
-export function extractSendMessageResult(
-  raw: unknown,
-  catalogBySlug: Map<string, ProductSpuDto>,
-  catalogById: Map<string, ProductSpuDto>,
-): SendMessageNormalizedResult {
-  const rec = asRecord(raw);
-  if (!rec) {
     return {
-      session: null,
-      userMessage: null,
-      assistantMessage: null,
-      aiMuted: false,
-      autoEscalated: false,
-      status: null,
+      guestOrderToken: parsed.guestOrderToken.trim(),
+      orderCode: parsed.orderCode.trim().toUpperCase(),
+      maskedEmail:
+        typeof parsed.maskedEmail === 'string' ? parsed.maskedEmail.trim() : '',
+      expiresAt: parsed.expiresAt,
     };
+  } catch {
+    return null;
   }
+}
 
-  const session = rec.session ? normalizeChatSession(rec.session) : null;
-  const userMessage = rec.userMessage
-    ? normalizeChatMessage(rec.userMessage, catalogBySlug, catalogById)
-    : null;
-
-  let assistantMessage: UiChatMessage | null = null;
-  const rawAssistant = rec.assistantMessage ?? rec.aiMessage ?? null;
-  if (rawAssistant) {
-    const baseRec = asRecord(rawAssistant);
-    if (baseRec) {
-      const mergedRec: Record<string, unknown> = {
-        ...baseRec,
-        ragCitations:
-          baseRec.ragCitations ??
-          baseRec.citations ??
-          rec.citations ??
-          rec.ragCitations,
-        productCards:
-          baseRec.productCards ??
-          rec.productCards ??
-          rec.recommendedProducts ??
-          rec.suggestedProducts,
-        actionCards: baseRec.actionCards ?? rec.actionCards,
-      };
-      assistantMessage = normalizeChatMessage(
-        mergedRec,
-        catalogBySlug,
-        catalogById,
-      );
+export function saveVerifiedGuestOrderScope(
+  sessionId: string,
+  scope: VerifiedGuestOrderScope | null,
+): void {
+  if (typeof window === 'undefined' || !sessionId.trim()) return;
+  const key = `${VERIFIED_GUEST_ORDER_PREFIX}${sessionId.trim()}`;
+  try {
+    if (scope) {
+      window.sessionStorage.setItem(key, JSON.stringify(scope));
+    } else {
+      window.sessionStorage.removeItem(key);
     }
-  } else if (
-    !session?.aiMuted &&
-    rec.aiMuted !== true &&
-    pickStr(rec, 'reply', 'answer', 'assistantReply')
-  ) {
-    const replyText = pickStr(rec, 'reply', 'answer', 'assistantReply') ?? '';
-    const citations = normalizeCitations(rec.citations ?? rec.ragCitations);
-    const recommendedProducts = normalizeRecommendedProducts(
-      rec,
-      catalogBySlug,
-      catalogById,
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+export function clearVerifiedGuestOrderScope(sessionId: string | null): void {
+  if (typeof window === 'undefined' || !sessionId?.trim()) return;
+  try {
+    window.sessionStorage.removeItem(
+      `${VERIFIED_GUEST_ORDER_PREFIX}${sessionId.trim()}`,
     );
-    assistantMessage = {
-      id:
-        pickStr(rec, 'assistantMessageId', 'messageId') ??
-        `ast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      sessionId: session?.id ?? pickStr(rec, 'sessionId') ?? undefined,
-      senderType: ChatSenderType.AI_ASSISTANT,
-      content: replyText,
-      createdAt: new Date().toISOString(),
-      citations: citations.length > 0 ? citations : undefined,
-      recommendedProducts:
-        recommendedProducts.length > 0 ? recommendedProducts : undefined,
-      model: pickStr(rec, 'model', 'modelName', 'modelUsed'),
-      traceId: pickStr(rec, 'traceId'),
-      blockedInjection: rec.blockedInjection === true,
-    };
+  } catch {
+    // Ignore storage errors
   }
-
-  const status = session?.status ?? (rec.status ? normalizeStatus(rec.status) : null);
-  const aiMuted =
-    session?.aiMuted === true ||
-    rec.aiMuted === true ||
-    status === ChatSessionStatus.AGENT_HANDLING;
-  const autoEscalated =
-    rec.autoEscalated === true ||
-    rec.escalated === true ||
-    status === ChatSessionStatus.ESCALATED_TO_HUMAN;
-
-  return {
-    session,
-    userMessage,
-    assistantMessage,
-    aiMuted,
-    autoEscalated,
-    status,
-  };
 }
-
-/**
- * Normalizes both top-level Socket.io event payloads (ChatMessageEventPayload, etc.)
- * and BFF envelope payloads (`{ event, sessionId, channel, status, aiMuted, payload, timestamp }`).
- */
-export function unwrapChatSocketPayload(raw: unknown): NormalizedSocketChatEvent {
-  const rec = asRecord(raw) ?? {};
-  const inner = asRecord(rec.payload) ?? {};
-
-  const sessionId =
-    pickStr(rec, 'sessionId', 'session_id') ??
-    pickStr(inner, 'sessionId', 'session_id');
-  const rawStatus = rec.status ?? inner.status;
-  const status = rawStatus ? normalizeStatus(rawStatus) : undefined;
-  const aiMuted =
-    typeof rec.aiMuted === 'boolean'
-      ? rec.aiMuted
-      : typeof inner.aiMuted === 'boolean'
-        ? inner.aiMuted
-        : undefined;
-
-  const rawMessage = asRecord(inner.message ?? rec.message);
-  const isTyping =
-    typeof inner.isTyping === 'boolean'
-      ? inner.isTyping
-      : typeof rec.isTyping === 'boolean'
-        ? rec.isTyping
-        : undefined;
-  const rawSenderType = inner.senderType ?? rec.senderType;
-  const senderType = rawSenderType
-    ? normalizeSenderType(rawSenderType)
-    : undefined;
-
-  return {
-    event: pickStr(rec, 'event') ?? undefined,
-    sessionId,
-    status,
-    aiMuted,
-    assignedAgentName:
-      pickStr(inner, 'assignedAgentName', 'agentName', 'senderName') ??
-      pickStr(rec, 'assignedAgentName', 'agentName', 'senderName'),
-    reason: pickStr(inner, 'reason') ?? pickStr(rec, 'reason'),
-    isTyping,
-    senderType,
-    senderName:
-      pickStr(inner, 'senderName', 'assignedAgentName') ??
-      pickStr(rec, 'senderName', 'assignedAgentName'),
-    messageRaw: rawMessage,
-    timestamp:
-      pickStr(rec, 'timestamp', 'emittedAt') ??
-      pickStr(inner, 'timestamp') ??
-      new Date().toISOString(),
-  };
-}
-
-export function upsertChatMessage(
-  prev: UiChatMessage[],
-  incoming: UiChatMessage,
-): UiChatMessage[] {
-  const existingIdx = prev.findIndex((m) => m.id === incoming.id);
-  if (existingIdx >= 0) {
-    const existing = prev[existingIdx];
-    const next = [...prev];
-    next[existingIdx] = {
-      ...existing,
-      ...incoming,
-      feedbackRating: incoming.feedbackRating ?? existing.feedbackRating ?? null,
-      feedbackReason: incoming.feedbackReason ?? existing.feedbackReason ?? null,
-      isOptimistic: false,
-    };
-    return next;
-  }
-
-  // Reconcile optimistic user message if server message arrives via Socket.io or HTTP
-  if (incoming.senderType === ChatSenderType.USER) {
-    const optimisticIdx = prev.findIndex(
-      (m) =>
-        m.isOptimistic &&
-        m.senderType === ChatSenderType.USER &&
-        m.content.trim() === incoming.content.trim(),
-    );
-    if (optimisticIdx >= 0) {
-      const next = [...prev];
-      next[optimisticIdx] = { ...incoming, isOptimistic: false };
-      return next;
-    }
-  }
-
-  const combined = [...prev, incoming];
-  return combined.sort((a, b) => {
-    if (a.isWelcome && !b.isWelcome) return -1;
-    if (!a.isWelcome && b.isWelcome) return 1;
-    if (typeof a.seqNo === 'number' && typeof b.seqNo === 'number') {
-      return a.seqNo - b.seqNo;
-    }
-    return (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
-  });
-}
-
-// ============================================================================
-// Storefront BFF REST Client Wrappers (`/bff/v1/storefront/chat/*`)
-// ============================================================================
 
 export async function listStorefrontChatSessions(): Promise<
   ApiFetchResult<Record<string, unknown>>
@@ -920,13 +204,22 @@ export async function listStorefrontChatSessions(): Promise<
 
 export async function createStorefrontChatSession(input?: {
   title?: string;
+  attributedOrderCode?: string;
+  orderCode?: string;
 }): Promise<ApiFetchResult<Record<string, unknown>>> {
   const guestSessionId = getOrCreateGuestSessionId();
+  const normalizedOrderCode =
+    input?.attributedOrderCode?.trim().toUpperCase() ||
+    input?.orderCode?.trim().toUpperCase() ||
+    undefined;
   return apiFetch<Record<string, unknown>>('/bff/v1/storefront/chat/sessions', {
     method: 'POST',
     timeoutMs: 12_000,
     body: JSON.stringify({
       ...(input?.title ? { title: input.title } : {}),
+      ...(normalizedOrderCode
+        ? { attributedOrderCode: normalizedOrderCode }
+        : {}),
       guestSessionId,
     }),
   });
@@ -956,24 +249,165 @@ export async function deleteStorefrontChatSession(
   );
 }
 
+// ============================================================================
+// Just-in-Time Body Profile & Ambient Viewing Product Context Helpers
+// ============================================================================
+
 export async function sendStorefrontChatMessage(
   sessionId: string,
-  payload: {
-    message: string;
-    bodyProfile?: Record<string, unknown>;
-  },
+  payload: StorefrontChatMessageRequestPayload,
 ): Promise<ApiFetchResult<Record<string, unknown>>> {
   const guestSessionId = getOrCreateGuestSessionId();
+  const headers: Record<string, string> = {};
+  if (payload.guestOrderToken?.trim()) {
+    headers[HTTP_HEADERS.GUEST_ORDER_TOKEN] = payload.guestOrderToken.trim();
+  }
+  const normalizedOrderCode = payload.orderCode?.trim().toUpperCase();
   return apiFetch<Record<string, unknown>>(
     `/bff/v1/storefront/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
       timeoutMs: 38_000,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
       body: JSON.stringify({
         message: payload.message,
         guestSessionId,
         ...(payload.bodyProfile ? { bodyProfile: payload.bodyProfile } : {}),
+        ...(payload.savedBodyProfile
+          ? { savedBodyProfile: payload.savedBodyProfile }
+          : {}),
+        ...(payload.ambientViewingProduct
+          ? { ambientViewingProduct: payload.ambientViewingProduct }
+          : {}),
+        ...(payload.complaintCategory
+          ? { complaintCategory: payload.complaintCategory }
+          : {}),
+        ...(normalizedOrderCode ? { orderCode: normalizedOrderCode } : {}),
       }),
+    },
+  );
+}
+
+export async function sendGuestOrderOtp(payload: {
+  sessionId: string;
+  orderCode: string;
+  contact: string;
+}): Promise<ApiFetchResult<GuestOrderOtpSendResponse>> {
+  return apiFetch<GuestOrderOtpSendResponse>(
+    '/bff/v1/storefront/chat/orders/otp/send',
+    {
+      method: 'POST',
+      skipAuthRefresh: true,
+      timeoutMs: 15_000,
+      body: JSON.stringify({
+        sessionId: payload.sessionId.trim(),
+        orderCode: payload.orderCode.trim().toUpperCase(),
+        contact: payload.contact.trim(),
+      }),
+    },
+  );
+}
+
+export async function verifyGuestOrderOtp(payload: {
+  sessionId: string;
+  orderCode: string;
+  otp: string;
+}): Promise<ApiFetchResult<GuestOrderVerifyResponse>> {
+  return apiFetch<GuestOrderVerifyResponse>(
+    '/bff/v1/storefront/chat/orders/otp/verify',
+    {
+      method: 'POST',
+      skipAuthRefresh: true,
+      timeoutMs: 12_000,
+      body: JSON.stringify({
+        sessionId: payload.sessionId.trim(),
+        orderCode: payload.orderCode.trim().toUpperCase(),
+        otp: payload.otp.trim(),
+      }),
+    },
+  );
+}
+
+export async function uploadStorefrontChatAttachment(
+  sessionId: string,
+  payload: {
+    file: File;
+    attachmentType?: ChatAttachmentType;
+    orderCode?: string;
+    caption?: string;
+    guestOrderToken?: string | null;
+  },
+): Promise<ApiFetchResult<Record<string, unknown>>> {
+  const formData = new FormData();
+  formData.append('file', payload.file);
+  formData.append(
+    'attachmentType',
+    payload.attachmentType ?? ChatAttachmentType.AUTO,
+  );
+  if (payload.orderCode?.trim()) {
+    formData.append('orderCode', payload.orderCode.trim().toUpperCase());
+  }
+  if (payload.caption?.trim()) {
+    formData.append('caption', payload.caption.trim());
+  }
+
+  const headers: Record<string, string> = {};
+  if (payload.guestOrderToken?.trim()) {
+    headers[HTTP_HEADERS.GUEST_ORDER_TOKEN] = payload.guestOrderToken.trim();
+  }
+
+  const res = await apiFetch<Record<string, unknown>>(
+    `/bff/v1/storefront/chat/sessions/${encodeURIComponent(sessionId)}/attachments`,
+    {
+      method: 'POST',
+      timeoutMs: 35_000,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      body: formData,
+    },
+  );
+
+  if (!res.ok) {
+    const normalizedMessage = normalizeStorefrontChatErrorMessage(
+      res.error?.message,
+      {
+        status: res.status,
+        code: res.error?.code,
+        fallback:
+          res.error?.message ??
+          'Không thể tải lên ảnh minh chứng lúc này. Vui lòng thử lại.',
+      },
+    );
+    if (normalizedMessage !== res.error?.message) {
+      return {
+        ...res,
+        error: {
+          code: res.error?.code ?? ErrorCode.DEPENDENCY_UNAVAILABLE,
+          message: normalizedMessage,
+          ...(res.error?.details ? { details: res.error.details } : {}),
+        },
+      };
+    }
+  }
+
+  return res;
+}
+
+export async function resumeStorefrontChatAi(
+  sessionId: string,
+  token?: string,
+): Promise<ApiFetchResult<Record<string, unknown>>> {
+  const guestSessionId = getOrCreateGuestSessionId();
+  const headers: Record<string, string> = {};
+  if (token?.trim()) {
+    headers[HTTP_HEADERS.AUTHORIZATION] = `Bearer ${token.trim()}`;
+  }
+  return apiFetch<Record<string, unknown>>(
+    `/bff/v1/storefront/chat/sessions/${encodeURIComponent(sessionId)}/resume-ai`,
+    {
+      method: 'POST',
+      timeoutMs: 12_000,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      body: JSON.stringify({ guestSessionId }),
     },
   );
 }
@@ -1004,38 +438,493 @@ export async function submitStorefrontChatFeedback(
   );
 }
 
+export interface RequestStorefrontHandoverPayload {
+  reason?: string;
+  complaintCategory?: ChatComplaintCategory;
+  orderCode?: string;
+  guestOrderToken?: string | null;
+}
+
 export async function requestStorefrontChatHandover(
   sessionId: string,
-  reason?: string,
+  reasonOrOptions?: string | RequestStorefrontHandoverPayload,
 ): Promise<ApiFetchResult<Record<string, unknown>>> {
   const guestSessionId = getOrCreateGuestSessionId();
+  const opts: RequestStorefrontHandoverPayload =
+    typeof reasonOrOptions === 'string'
+      ? { reason: reasonOrOptions }
+      : (reasonOrOptions ?? {});
+  const headers: Record<string, string> = {};
+  if (opts.guestOrderToken?.trim()) {
+    headers[HTTP_HEADERS.GUEST_ORDER_TOKEN] = opts.guestOrderToken.trim();
+  }
+  const normalizedOrderCode = opts.orderCode?.trim().toUpperCase();
   return apiFetch<Record<string, unknown>>(
     `/bff/v1/storefront/chat/sessions/${encodeURIComponent(sessionId)}/handover`,
     {
       method: 'POST',
       timeoutMs: 12_000,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
       body: JSON.stringify({
         reason:
-          reason?.trim() ||
-          'Khách hàng yêu cầu kết nối trực tiếp với chuyên viên tư vấn TryVibe Atelier.',
+          opts.reason?.trim() ||
+          `Khách hàng yêu cầu kết nối trực tiếp với chuyên viên tư vấn ${BRAND_IDENTITY.fullName}.`,
+        ...(opts.complaintCategory
+          ? { complaintCategory: opts.complaintCategory }
+          : {}),
+        ...(normalizedOrderCode ? { orderCode: normalizedOrderCode } : {}),
         guestSessionId,
       }),
     },
   );
 }
 
-export async function claimGuestStorefrontChatSessions(
-  guestSessionId: string,
+export async function confirmChatSessionResolved(
+  sessionId: string,
+  payload?: Partial<CustomerConfirmResolvedInput>,
 ): Promise<ApiFetchResult<Record<string, unknown>>> {
+  const guestSessionId =
+    payload?.guestSessionId?.trim() || getOrCreateGuestSessionId();
+  return apiFetch<Record<string, unknown>>(
+    `/bff/v1/storefront/chat/sessions/${encodeURIComponent(sessionId)}/confirm-resolved`,
+    {
+      method: 'POST',
+      timeoutMs: 12_000,
+      body: JSON.stringify({
+        satisfied: payload?.satisfied ?? true,
+        ...(payload?.note?.trim() ? { note: payload.note.trim() } : {}),
+        guestSessionId,
+      }),
+    },
+  );
+}
+
+export async function claimGuestStorefrontChatSessions(): Promise<
+  ApiFetchResult<Record<string, unknown>>
+> {
+  // Rely strictly on the HttpOnly signed `atelier_guest_session` cookie; never send unsigned localStorage UUIDs.
   return apiFetch<Record<string, unknown>>(
     '/bff/v1/storefront/chat/sessions/claim-guest',
     {
       method: 'POST',
       skipAuthRefresh: true,
       timeoutMs: 12_000,
-      body: JSON.stringify({ guestSessionId }),
+      body: JSON.stringify({}),
     },
   );
 }
 
-export { CHAT_SOCKET_EVENTS };
+// ============================================================================
+// Stage 4: Quick Size Exchange Submit & Back-in-Stock Subscription Wrappers
+// ============================================================================
+
+export async function submitQuickSizeExchange(
+  payload: SubmitQuickSizeExchangeInput,
+): Promise<SubmitQuickSizeExchangeResult> {
+  const body: QuickSizeExchangeSubmit = {
+    orderCode: payload.orderCode.trim().toUpperCase(),
+    orderItemId: payload.orderItemId.trim(),
+    targetSkuId: payload.targetSkuId.trim(),
+    targetSize: payload.targetSize.trim().toUpperCase(),
+    qty:
+      typeof payload.qty === 'number' &&
+      Number.isFinite(payload.qty) &&
+      payload.qty >= 1
+        ? Math.min(20, Math.round(payload.qty))
+        : 1,
+    ...(payload.fitDirection ? { fitDirection: payload.fitDirection } : {}),
+    ...(payload.reasonNote?.trim()
+      ? { reasonNote: payload.reasonNote.trim().slice(0, 300) }
+      : {}),
+    ...(payload.sessionId?.trim()
+      ? { sessionId: payload.sessionId.trim() }
+      : {}),
+  };
+
+  const res = await apiFetch<QuickSizeExchangeSubmitResponse>(
+    '/bff/v1/storefront/chat/submit-size-exchange',
+    {
+      method: 'POST',
+      timeoutMs: 15_000,
+      body: JSON.stringify(body),
+    },
+  );
+  return interpretQuickSizeExchangeResponse(res);
+}
+
+export interface SubscribeBackInStockFromChatInput {
+  skuId: string;
+  productId?: string | null;
+  skuCode?: string | null;
+  sizeCode?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  sourceChannel?: string;
+}
+
+export interface SubscribeBackInStockFromChatResult
+  extends ApiFetchResult<{ subscribed?: boolean; message?: string }> {
+  needsEmail: boolean;
+  friendlyMessageVi: string;
+}
+
+export async function subscribeBackInStockFromChat(
+  payload: SubscribeBackInStockFromChatInput,
+): Promise<SubscribeBackInStockFromChatResult> {
+  const stored = getStoredSession();
+  const explicitEmail = payload.email?.trim().toLowerCase() || '';
+  const sessionEmail = stored?.user?.email?.trim().toLowerCase() || '';
+  const effectiveEmail = explicitEmail || sessionEmail || undefined;
+
+  if (!effectiveEmail && !stored?.accessToken) {
+    const msg =
+      'Vui lòng nhập email hợp lệ để TryVibe Fashion Store báo ngay khi sản phẩm về hàng.';
+    return {
+      ok: false,
+      status: 400,
+      data: null,
+      error: { code: ErrorCode.VALIDATION_ERROR, message: msg },
+      headers: null,
+      needsEmail: true,
+      friendlyMessageVi: msg,
+    };
+  }
+
+  const res = await apiFetch<{ subscribed?: boolean; message?: string }>(
+    '/bff/v1/storefront/alerts/back-in-stock',
+    {
+      method: 'POST',
+      skipAuthRefresh: !stored?.accessToken,
+      timeoutMs: 12_000,
+      body: JSON.stringify({
+        skuId: payload.skuId.trim(),
+        ...(payload.productId?.trim()
+          ? { productId: payload.productId.trim() }
+          : {}),
+        ...(payload.skuCode?.trim() ? { skuCode: payload.skuCode.trim() } : {}),
+        ...(payload.sizeCode?.trim()
+          ? { sizeCode: payload.sizeCode.trim().toUpperCase() }
+          : {}),
+        ...(effectiveEmail ? { email: effectiveEmail } : {}),
+        ...(payload.phone?.trim() ? { phone: payload.phone.trim() } : {}),
+        sourceChannel: (payload.sourceChannel?.trim() || 'CHATBOT_SIZE_EXCHANGE').slice(0, 64),
+      }),
+    },
+  );
+
+  if (res.ok) {
+    const sizeText = payload.sizeCode?.trim()
+      ? ` Size ${payload.sizeCode.trim().toUpperCase()}`
+      : '';
+    const defaultSuccess = `Đã đăng ký nhận thông báo${sizeText}. ${BRAND_IDENTITY.fullName} sẽ báo ngay khi sản phẩm có hàng lại!`;
+    return {
+      ...res,
+      needsEmail: false,
+      friendlyMessageVi: sanitizeCustomerFacingCopy(
+        res.data?.message,
+        defaultSuccess,
+      ),
+    };
+  }
+
+  const isEmailValidationError =
+    res.status === 400 &&
+    !effectiveEmail;
+  const fallbackErr = isEmailValidationError
+    ? 'Vui lòng nhập email hợp lệ để nhận thông báo khi sản phẩm có hàng lại.'
+    : 'Chưa thể đăng ký nhận thông báo lúc này. Quý khách vui lòng thử lại sau giây lát.';
+  return {
+    ...res,
+    needsEmail: isEmailValidationError,
+    friendlyMessageVi: sanitizeCustomerFacingCopy(
+      res.error?.message,
+      fallbackErr,
+    ),
+  };
+}
+
+// ============================================================================
+// Phase 5C (TryVibe v10.0): O2O Showroom Availability & 0-VND Order Card API
+// ============================================================================
+
+export interface SubmitInStoreReservationInput {
+  pickupWarehouseId: string;
+  pickupWarehouseCode?: string | null;
+  customerPhone: string;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  sourceSessionId?: string | null;
+  holdHours?: number;
+  customerNote?: string | null;
+  idempotencyKey?: string | null;
+  items: Array<{ skuId: string; qty?: number }>;
+}
+
+export interface SubmitInStoreReservationResult
+  extends ApiFetchResult<InStoreReservationResponse> {
+  violationCode: string | null;
+  friendlyErrorVi: string | null;
+}
+
+/**
+ * Maps Anti-Hoarding 400/403/409 responses from `/reservations/in-store` into
+ * clear, polite Vietnamese customer copy without leaking backend/SQL jargon.
+ */
+export function mapInStoreReservationErrorVi(input: {
+  status?: number | null;
+  code?: string | null;
+  violationCode?: string | null;
+  message?: string | null;
+  details?: Record<string, unknown> | null;
+}): {
+  violationCode: string | null;
+  friendlyErrorVi: string;
+} {
+  const detailsRec = asRecord(input.details);
+  const rawViolation =
+    (typeof input.violationCode === 'string' && input.violationCode.trim()) ||
+    (detailsRec &&
+      pickStr(detailsRec, 'violationCode', 'contractViolationCode')) ||
+    (typeof input.code === 'string' && input.code.trim()) ||
+    '';
+  const normalizedCode = rawViolation.toUpperCase();
+
+  switch (normalizedCode) {
+    case InStoreReservationAntiHoardViolationCode.MAX_ACTIVE_HOLDS_EXCEEDED:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Mỗi số điện thoại chỉ được giữ tối đa 2 phiếu giữ mẫu đang mở cùng lúc. Quý khách vui lòng hoàn tất hoặc hủy bớt phiếu cũ để đặt thêm ạ.',
+      };
+    case InStoreReservationAntiHoardViolationCode.MAX_SKUS_PER_HOLD_EXCEEDED:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Mỗi phiếu giữ mẫu 0₫ tại showroom chỉ hỗ trợ tối đa 3 sản phẩm (SKU). Quý khách vui lòng chọn tối đa 3 sản phẩm nhé.',
+      };
+    case InStoreReservationAntiHoardViolationCode.FLASH_SALE_BLOCKED:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Sản phẩm đang chạy chương trình Flash Sale nên chưa áp dụng giữ mẫu 0₫ tại showroom. Quý khách có thể đặt mua trực tuyến để giữ ưu đãi ngay ạ.',
+      };
+    case 'LOW_STOCK_HOLD_BLOCKED':
+    case InStoreReservationAntiHoardViolationCode.BRANCH_LOW_STOCK_BELOW_THRESHOLD:
+    case ErrorCode.INSUFFICIENT_STOCK:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Chi nhánh hiện còn dưới 2 sản phẩm khả dụng nên chưa thể giữ mẫu 0₫. Quý khách có thể chọn showroom lân cận hoặc ghé trực tiếp cửa hàng để thử ngay ạ.',
+      };
+    case InStoreReservationAntiHoardViolationCode.NO_SHOW_TEMP_BLOCKED:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Số điện thoại hoặc tài khoản hiện tạm khóa đặt giữ mẫu 0₫ trong 7 ngày do có phiếu giữ mẫu quá hạn chưa ghé nhận. Quý khách vẫn có thể ghé trực tiếp showroom mua sắm bình thường ạ.',
+      };
+    case InStoreReservationAntiHoardViolationCode.INVALID_SHOWROOM_WAREHOUSE:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Chi nhánh showroom này hiện tạm ngưng nhận giữ mẫu trực tuyến. Quý khách vui lòng chọn chi nhánh lân cận ạ.',
+      };
+    case ErrorCode.CSRF_INVALID:
+      return {
+        violationCode: normalizedCode,
+        friendlyErrorVi:
+          'Phiên bảo mật vừa được làm mới. Quý khách vui lòng tải lại trang rồi thao tác giữ mẫu lại giúp TryVibe nhé.',
+      };
+    default:
+      break;
+  }
+
+  const fallbackByStatus =
+    input.status === 409
+      ? 'Chưa thể giữ mẫu 0₫ lúc này do giới hạn giữ mẫu hoặc tồn kho chi nhánh vừa thay đổi. Quý khách vui lòng chọn chi nhánh khác hoặc thử lại sau ạ.'
+      : input.status === 403
+        ? 'Tài khoản hoặc số điện thoại hiện tạm thời chưa thể tạo phiếu giữ mẫu 0₫. Quý khách vui lòng liên hệ CSKH hoặc ghé trực tiếp showroom ạ.'
+        : input.status === 400
+          ? 'Thông tin giữ mẫu chưa hợp lệ (vui lòng kiểm tra lại số điện thoại và sản phẩm đã chọn).'
+          : 'Chưa thể tạo phiếu giữ mẫu 0₫ lúc này. Quý khách vui lòng thử lại sau giây lát ạ.';
+
+  const normalized = normalizeStorefrontChatErrorMessage(input.message, {
+    status: input.status,
+    code: input.code,
+    fallback: fallbackByStatus,
+  });
+
+  return {
+    violationCode: normalizedCode || null,
+    friendlyErrorVi: sanitizeCustomerFacingCopy(normalized, fallbackByStatus),
+  };
+}
+
+/**
+ * Builds a clean zero-price-field `CreateInStoreReservationRequest` payload.
+ * Never attaches client price, amount, total, subtotal, discount, deposit, or cost keys.
+ */
+export function buildInStoreReservationRequestPayload(
+  input: SubmitInStoreReservationInput,
+): CreateInStoreReservationRequest {
+  const storedUser = getStoredSession()?.user;
+  const fallbackName =
+    input.customerName?.trim() ||
+    storedUser?.fullName?.trim() ||
+    'Khách hàng Showroom';
+  const cleanedPhone = input.customerPhone.trim().replace(/\s+/g, '');
+  const safeHoldHours =
+    typeof input.holdHours === 'number' && Number.isFinite(input.holdHours)
+      ? Math.min(48, Math.max(1, Math.round(input.holdHours)))
+      : 24;
+
+  const normalizedItems = input.items
+    .filter((item) => typeof item.skuId === 'string' && item.skuId.trim().length > 0)
+    .slice(0, 3)
+    .map((item) => ({
+      skuId: item.skuId.trim(),
+      qty:
+        typeof item.qty === 'number' && Number.isFinite(item.qty) && item.qty >= 1
+          ? Math.min(3, Math.round(item.qty))
+          : 1,
+    }));
+
+  return {
+    pickupWarehouseId: input.pickupWarehouseId.trim(),
+    ...(input.pickupWarehouseCode?.trim()
+      ? { pickupWarehouseCode: input.pickupWarehouseCode.trim() }
+      : {}),
+    reservationChannel: O2OInteractionChannel.WEB_STOREFRONT,
+    customerName: fallbackName.slice(0, 120),
+    customerPhone: cleanedPhone.slice(0, 20),
+    ...(input.customerEmail?.trim()
+      ? { customerEmail: input.customerEmail.trim().toLowerCase() }
+      : storedUser?.email?.trim()
+        ? { customerEmail: storedUser.email.trim().toLowerCase() }
+        : {}),
+    ...(input.sourceSessionId?.trim()
+      ? { sourceSessionId: input.sourceSessionId.trim() }
+      : {}),
+    holdHours: safeHoldHours,
+    ...(input.customerNote?.trim()
+      ? { customerNote: input.customerNote.trim().slice(0, 300) }
+      : {}),
+    ...(input.idempotencyKey?.trim()
+      ? { idempotencyKey: input.idempotencyKey.trim().slice(0, 128) }
+      : {}),
+    items: normalizedItems,
+  };
+}
+
+export async function submitInStoreReservation(
+  input: SubmitInStoreReservationInput,
+  options?: {
+    endpoint?: string;
+    csrfToken?: string | null;
+  },
+): Promise<SubmitInStoreReservationResult> {
+  const payload = buildInStoreReservationRequestPayload(input);
+  const endpoint =
+    options?.endpoint?.trim() || '/bff/v1/storefront/reservations/in-store';
+  const explicitCsrf = options?.csrfToken?.trim();
+
+  const res = await apiFetch<InStoreReservationResponse>(endpoint, {
+    method: 'POST',
+    timeoutMs: 15_000,
+    ...(explicitCsrf
+      ? { headers: { [HTTP_HEADERS.CSRF_TOKEN]: explicitCsrf } }
+      : {}),
+    body: JSON.stringify(payload),
+  });
+
+  if (res.ok && res.data) {
+    return {
+      ...res,
+      violationCode: null,
+      friendlyErrorVi: null,
+    };
+  }
+
+  const mapped = mapInStoreReservationErrorVi({
+    status: res.status,
+    code: res.error?.code,
+    message: res.error?.message,
+    details: asRecord(res.error?.details),
+  });
+
+  return {
+    ...res,
+    violationCode: mapped.violationCode,
+    friendlyErrorVi: mapped.friendlyErrorVi,
+  };
+}
+
+export {
+  AbuseRestrictionLevel,
+  CHAT_SOCKET_EVENTS,
+  ChatAttachmentType,
+  ChatCompensationActionType,
+  ChatComplaintCategory,
+  ChatErpVerificationStatus,
+  ChatImageProofCategory,
+  ChatPriorityTier,
+  ChatSessionDekStatus,
+  ConversationalIntentCategory,
+  CopilotActionCardType,
+  CustomerLegitimacyVerdict,
+  CustomerOrderProfileIdentityState,
+  CustomerOrderProfileRecommendedAction,
+  ErpReceiptCrossCheckMatchStatus,
+  OrderReturnEligibilityReason,
+  ReceiptDocumentClass,
+  ReceiptForensicsVerdict,
+  ReceiptMissingRequiredField,
+  ReceiptOcrMode,
+  ReceiptVerificationOutcome,
+  SizeExchangeFitDirection,
+  SizeExchangeResolutionStatus,
+  SmartHandoverTrigger,
+  VerifiedOrderProofMatchedBy,
+  normalizeAbuseStrikeSnapshot,
+  normalizeCompensationResult,
+  normalizeCustomerLegitimacyVerdict,
+  normalizeCustomerOrderProfile,
+  normalizeCustomerOrderSnapshotItem,
+  normalizeErpReceiptCrossCheck,
+  normalizeExtractedPurchaseReferences,
+  normalizeHandoverSummaryCard,
+  normalizeReceiptSemanticExtraction,
+  normalizeReceiptVerificationSummary,
+  normalizeRecommendedResolution,
+  normalizeSizeExchangeSessionContext,
+  normalizeSuggestedPolicy,
+  normalizeVerifiedOrderProofContext,
+};
+export type {
+  AbuseStrikeSnapshot,
+  ChatAmbientViewingProduct,
+  ChatCompensationResult,
+  ChatHandoverSummaryCard,
+  ChatReceiptAttachment,
+  ChatRecommendedResolution,
+  CustomerConfirmResolvedInput,
+  CustomerOrderProfile,
+  CustomerOrderSnapshotItem,
+  ErpReceiptCrossCheck,
+  ExtractedPurchaseReferences,
+  GuestOrderOtpSendResponse,
+  GuestOrderVerifyResponse,
+  OrderReturnPolicyEvaluation,
+  QuickSizeExchangeSubmit,
+  QuickSizeExchangeSubmitResponse,
+  ReceiptSemanticExtraction,
+  ReceiptVerificationSummary,
+  SizeExchangeAlternativeColor,
+  SizeExchangeAlternativeSize,
+  SizeExchangeCandidateCard,
+  SizeExchangeSelectableItem,
+  SizeExchangeSessionContext,
+  VerifiedOrderProofContext,
+  VerifiedOrderProofItem,
+  VerifyOrderProofRequest,
+  VerifyOrderProofResponse,
+};

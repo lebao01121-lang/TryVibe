@@ -20,6 +20,7 @@ export const ATELIER_TOAST_EVENT = 'atelier:toast';
 
 const MAX_VISIBLE_TOASTS = 3;
 const DEFAULT_DURATION_MS = 3600;
+let toastSequence = 0;
 
 export function showAtelierToast(
   message: string,
@@ -44,23 +45,23 @@ const TONE_STYLES: Record<
   { border: string; dot: string; label: string }
 > = {
   gold: {
-    border: 'border-[#EBCF8F]/45 bg-[#1C1410]/94 text-[#FBF7EF]',
-    dot: 'bg-[#EBCF8F]',
-    label: 'Atelier',
+    border: 'border-white/15 bg-[#111111]/95 text-[#FFFFFF]',
+    dot: 'bg-[#FFFFFF]',
+    label: 'TryVibe Fashion Store',
   },
   success: {
-    border: 'border-[#B08A4A]/65 bg-[#1C1410]/95 text-[#FBF7EF]',
-    dot: 'bg-[#9ED2A1]',
+    border: 'border-[#15803D]/55 bg-[#111111]/95 text-[#FFFFFF]',
+    dot: 'bg-[#22C55E]',
     label: 'Hoàn tất',
   },
   warning: {
-    border: 'border-[#D9A441]/70 bg-[#2A1E17]/95 text-[#FBF7EF]',
-    dot: 'bg-[#EBCF8F]',
+    border: 'border-amber-400/55 bg-[#18181B]/95 text-[#FFFFFF]',
+    dot: 'bg-amber-400',
     label: 'Lưu ý',
   },
   error: {
-    border: 'border-[#C96B5B]/75 bg-[#2A1815]/95 text-[#FBF7EF]',
-    dot: 'bg-[#E58D7D]',
+    border: 'border-[#C81E1E]/70 bg-[#18181B]/95 text-[#FFFFFF]',
+    dot: 'bg-[#EF4444]',
     label: 'Thông báo',
   },
 };
@@ -99,7 +100,8 @@ export function AtelierToastProvider() {
         1800,
         Math.min(10000, custom.detail?.durationMs ?? DEFAULT_DURATION_MS),
       );
-      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      toastSequence += 1;
+      const id = `toast-${Date.now()}-${toastSequence.toString(36)}`;
 
       // Defer setState to a microtask so dispatching a toast synchronously
       // never updates AtelierToastProvider while another component is rendering.
@@ -148,7 +150,7 @@ export function AtelierToastProvider() {
 
   return (
     <div
-      className="pointer-events-none fixed right-4 bottom-6 z-[110] flex w-[min(380px,calc(100vw-2rem))] flex-col gap-2.5 sm:right-6"
+      className="pointer-events-none fixed bottom-[94px] left-1/2 z-[1050] flex w-[min(92vw,420px)] -translate-x-1/2 flex-col gap-2.5"
       role="status"
       aria-live="polite"
       aria-atomic="false"
@@ -158,7 +160,7 @@ export function AtelierToastProvider() {
         return (
           <div
             key={toast.id}
-            className={`pointer-events-auto flex items-start justify-between gap-3 rounded-2xl border px-4 py-3.5 shadow-[0_18px_46px_-18px_rgba(28,20,16,0.72)] backdrop-blur-md transition-all ${style.border}`}
+            className={`pointer-events-auto flex items-start justify-between gap-3 rounded-xl border px-4 py-3.5 shadow-[0_18px_46px_-18px_rgba(17,17,17,0.55)] backdrop-blur-md transition-all ${style.border}`}
           >
             <div className="flex items-start gap-2.5">
               <span
@@ -166,10 +168,10 @@ export function AtelierToastProvider() {
                 aria-hidden="true"
               />
               <div>
-                <p className="text-[10px] tracking-[0.22em] uppercase text-[#EBCF8F]/85">
+                <p className="text-[10px] tracking-[0.2em] uppercase text-white/65">
                   {style.label}
                 </p>
-                <p className="mt-0.5 text-xs leading-relaxed text-[#FBF7EF]">
+                <p className="mt-0.5 text-xs leading-relaxed text-[#FFFFFF]">
                   {toast.message}
                 </p>
               </div>
@@ -179,7 +181,7 @@ export function AtelierToastProvider() {
               type="button"
               onClick={() => dismissToast(toast.id)}
               aria-label="Đóng thông báo"
-              className="shrink-0 rounded-full px-1.5 py-0.5 text-xs text-[#EBCF8F]/70 transition-colors hover:text-[#EBCF8F]"
+              className="shrink-0 rounded-full px-1.5 py-0.5 text-xs text-white/65 transition-colors hover:text-[#FFFFFF]"
             >
               ×
             </button>

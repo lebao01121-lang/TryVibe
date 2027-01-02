@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="vi" data-release-mode="development" data-production-url="https://tryvibe.vn">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+    />
+    <meta name="theme-color" content="#1C1410" />
+    <title>TryVibe Atelier · Native Shell</title>
+    <style>
+      :root {
+        --espresso: #1c1410;
+        --espresso-elevated: #261b16;
+        --espresso-border: rgba(235, 207, 143, 0.24);
+        --gold: #ebcf8f;
+        --gold-muted: #b08a4a;
+        --ivory: #fbf7ef;
+        --ivory-muted: rgba(251, 247, 239, 0.72);
+        --danger: #f0998d;
+        --safe-top: env(safe-area-inset-top, 0px);
+        --safe-bottom: env(safe-area-inset-bottom, 0px);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100svh;
+        min-height: 100dvh;
+        background: radial-gradient(circle at 50% 20%, #2a1e18 0%, var(--espresso) 68%);
+        color: var(--ivory);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .shell {
+        min-height: 100svh;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: calc(24px + var(--safe-top)) 20px calc(28px + var(--safe-bottom));
+      }
+
+      .card {
+        width: 100%;
+        max-width: 420px;
+        background: rgba(38, 27, 22, 0.9);
+        border: 1px solid var(--espresso-border);
+        border-radius: 20px;
+        padding: 32px 24px 26px;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      }
+
+      .monogram-frame {
+        width: 78px;
+        height: 78px;
+        margin: 0 auto 18px;
+        border-radius: 18px;
+        border: 1px solid var(--gold-muted);
+        padding: 4px;
+        background: var(--espresso);
+      }
+
+      .monogram-inner {
+        width: 100%;
+        height: 100%;
+        border-radius: 13px;
+        border: 1px solid rgba(235, 207, 143, 0.65);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .monogram-tv {
+        font-family: Georgia, 'Times New Roman', serif;
+        font-size: 28px;
+        line-height: 1;
+        letter-spacing: 0.08em;
+        color: var(--gold);
+      }
+
+      .monogram-sub {
+        margin-top: 4px;
+        font-size: 8px;
+        letter-spacing: 0.28em;
+        color: var(--ivory-muted);
+      }
+
+      .eyebrow {
+        text-align: center;
+        font-size: 11px;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        color: var(--gold);
+        margin: 0 0 8px;
+      }
+
+      .title {
+        text-align: center;
+        font-family: Georgia, 'Times New Roman', serif;
+        font-size: 26px;
+        font-weight: 400;
+        margin: 0 0 10px;
+        color: var(--ivory);
+      }
+
+      .subtitle {
+        text-align: center;
+        font-size: 13.5px;
+        line-height: 1.55;
+        color: var(--ivory-muted);
+        margin: 0 0 22px;
+      }
+
+      .status-box {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: rgba(28, 20, 16, 0.8);
+        border: 1px solid rgba(235, 207, 143, 0.18);
+        margin-bottom: 18px;
+      }
+
+      .spinner {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 2px solid rgba(235, 207, 143, 0.25);
+        border-top-color: var(--gold);
+        flex-shrink: 0;
+        animation: spin 0.9s linear infinite;
+      }
+
+      .spinner.hidden {
+        display: none;
+      }
+
+      .status-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: var(--gold);
+        flex-shrink: 0;
+        display: none;
+      }
+
+      .status-dot.visible {
+        display: block;
+      }
+
+      .status-dot.error {
+        background: var(--danger);
+      }
+
+      .status-text {
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--ivory);
+        word-break: break-word;
+      }
+
+      .setup-panel {
+        display: none;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .setup-panel.visible {
+        display: flex;
+      }
+
+      html[data-release-mode='production'] #setup-panel,
+      html[data-release-mode='release'] #setup-panel {
+        display: none !important;
+      }
+
+      .release-retry-panel {
+        display: none;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .release-retry-panel.visible {
+        display: flex;
+      }
+
+      label {
+        display: block;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--gold);
+        margin-bottom: 6px;
+      }
+
+      input[type='url'] {
+        width: 100%;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid rgba(235, 207, 143, 0.32);
+        background: var(--espresso);
+        color: var(--ivory);
+        font-size: 14px;
+        outline: none;
+      }
+
+      input[type='url']:focus {
+        border-color: var(--gold);
+        box-shadow: 0 0 0 3px rgba(235, 207, 143, 0.14);
+      }
+
+      .hint {
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--ivory-muted);
+        margin: 0;
+      }
+
+      .presets {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .chip {
+        appearance: none;
+        border: 1px solid rgba(235, 207, 143, 0.28);
+        background: rgba(28, 20, 16, 0.72);
+        color: var(--gold);
+        border-radius: 999px;
+        padding: 6px 12px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .chip:active {
+        transform: scale(0.98);
+      }
+
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin-top: 4px;
+      }
+
+      .btn-primary {
+        appearance: none;
+        border: none;
+        border-radius: 12px;
+        padding: 13px 16px;
+        font-size: 14px;
+        font-weight: 600;
+        background: linear-gradient(135deg, var(--gold) 0%, var(--gold-muted) 100%);
+        color: var(--espresso);
+        cursor: pointer;
+      }
+
+      .btn-secondary {
+        appearance: none;
+        border: 1px solid rgba(235, 207, 143, 0.3);
+        border-radius: 12px;
+        padding: 11px 16px;
+        font-size: 13.5px;
+        font-weight: 500;
+        background: transparent;
+        color: var(--ivory);
+        cursor: pointer;
+      }
+
+      .btn-primary:disabled,
+      .btn-secondary:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+
+      .error-msg {
+        font-size: 12.5px;
+        color: var(--danger);
+        margin: 0;
+        min-height: 18px;
+      }
+
+      .footer-meta {
+        margin-top: 18px;
+        text-align: center;
+        font-size: 11px;
+        letter-spacing: 0.12em;
+        color: rgba(251, 247, 239, 0.48);
+        text-transform: uppercase;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <section class="card" aria-live="polite">
+        <div class="monogram-frame" aria-hidden="true">
+          <div class="monogram-inner">
+            <span class="monogram-tv">TV</span>
+            <span class="monogram-sub">ATELIER</span>
+          </div>
+        </div>
+
+        <p class="eyebrow">Quiet Luxury · Native Shell</p>
+        <h1 class="title">TryVibe Atelier</h1>
+        <p class="subtitle">
+          Đang thiết lập kết nối an toàn tới TryVibe Storefront &amp; Phòng Phối Đồ AI riêng tư.
+        </p>
+
+        <div class="status-box" role="status">
+          <div id="spinner" class="spinner" aria-hidden="true"></div>
+          <div id="status-dot" class="status-dot" aria-hidden="true"></div>
+          <div id="status-text" class="status-text">Đang kiểm tra máy chủ Storefront...</div>
+        </div>
+
+        <form id="setup-panel" class="setup-panel" novalidate>
+          <div>
+            <label for="server-url-input">Địa chỉ máy chủ TryVibe Storefront</label>
+            <input
+              id="server-url-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="http://10.0.2.2:3000"
+              required
+            />
+          </div>
+
+          <p class="hint">
+            Khởi chạy <code>./run</code> trên máy tính, sau đó chọn Emulator hoặc nhập địa chỉ IP LAN
+            (ví dụ <code>http://192.168.1.25:3000</code>) hay tên miền HTTPS chính thức.
+          </p>
+
+          <div class="presets">
+            <button type="button" class="chip" data-preset="http://10.0.2.2:3000">
+              Android Emulator (10.0.2.2:3000)
+            </button>
+            <button type="button" class="chip" data-preset="http://localhost:3000">
+              Localhost (:3000)
+            </button>
+          </div>
+
+          <p id="error-msg" class="error-msg" role="alert"></p>
+
+          <div class="actions">
+            <button id="connect-btn" type="submit" class="btn-primary">
+              Lưu địa chỉ &amp; Mở TryVibe
+            </button>
+            <button id="retry-btn" type="button" class="btn-secondary">
+              Thử kết nối lại
+            </button>
+          </div>
+        </form>
+
+        <div id="release-retry-panel" class="release-retry-panel" hidden>
+          <p id="release-error-msg" class="error-msg" role="alert"></p>
+          <div class="actions">
+            <button id="release-retry-btn" type="button" class="btn-primary">
+              Thử kết nối lại tới tryvibe.vn
+            </button>
+          </div>
+        </div>
+
+        <div id="footer-meta" class="footer-meta">TryVibe Capacitor · v3.0</div>
+      </section>
+    </main>
+
+    <script src="./boot.js"></script>
+  </body>
+</html>

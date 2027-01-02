@@ -17,16 +17,16 @@ export interface PaginationBarProps {
   onPageSizeChange?: (nextPageSize: number) => void;
   /** Allowed page-size choices when `onPageSizeChange` is provided. */
   pageSizeOptions?: readonly number[];
-  /** Unit label displayed in summary (e.g. "thiết kế", "đơn hàng", "đánh giá"). */
+  /** Unit label displayed in summary (e.g. "sản phẩm", "thiết kế", "đơn hàng"). */
   itemLabel?: string;
   /** Optional element ref to scroll smoothly into view when changing pages. */
   scrollTargetRef?: RefObject<HTMLElement | null>;
-  /** Visual surface theme: light Atelier parchment (default) or dark Atelier studio. */
+  /** Visual surface theme: YaMe light canvas (default) or dark studio drawer. */
   tone?: 'light' | 'dark';
   /** Compact density for drawers, modals, and secondary panels. */
   compact?: boolean;
   /**
-   * When true (default), hides the bar if there is only 1 page and no page-size
+   * When false (default), hides the bar if there is only 1 page and no page-size
    * choice would split the current item count into multiple pages.
    * Pass `alwaysShow` to always display the summary & page-size bar when `totalItems > 0`.
    */
@@ -71,9 +71,9 @@ function buildPageTokens(currentPage: number, totalPages: number): PageToken[] {
 }
 
 /**
- * Unified TryVibe Storefront PaginationBar.
- * Matches TryVibe luxury aesthetic (#FBF7EF cream, #1C1410 espresso, #B08A4A / #8A672C antique gold)
- * and supports a dark studio variant for Virtual Try-On / dark drawers.
+ * Unified TryVibe Storefront PaginationBar — Sharp YaMe Minimalist Monochrome edition.
+ * Uses 0px corners (`rounded-none`), `#FFFFFF`/`#FCFCFC` surfaces, `#1C2024` active fill,
+ * `#DDDDDD` hairline borders, `#202020` text, and `tabular-nums`.
  */
 export function PaginationBar({
   page,
@@ -106,7 +106,9 @@ export function PaginationBar({
     if (!onPageSizeChange || !pageSizeOptions || pageSizeOptions.length === 0) {
       return [];
     }
-    const set = new Set<number>(pageSizeOptions.filter((n) => Number.isFinite(n) && n > 0));
+    const set = new Set<number>(
+      pageSizeOptions.filter((n) => Number.isFinite(n) && n > 0),
+    );
     set.add(pageSize);
     return Array.from(set).sort((a, b) => a - b);
   }, [onPageSizeChange, pageSize, pageSizeOptions]);
@@ -125,8 +127,8 @@ export function PaginationBar({
     return null;
   }
 
-  const startItem = (safePage - 1) * pageSize + 1;
-  const endItem = Math.min(totalItems, safePage * pageSize);
+  const startItem = totalItems <= 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const endItem = totalItems <= 0 ? 0 : Math.min(totalItems, safePage * pageSize);
 
   const scrollIntoViewIfNeeded = () => {
     const target = scrollTargetRef?.current;
@@ -156,43 +158,43 @@ export function PaginationBar({
   const isDark = tone === 'dark';
 
   const containerBorder = isDark
-    ? 'border-t border-[#B08A4A]/25 text-[#FBF7EF]/80'
-    : 'border-t border-[#B08A4A]/25 text-[#6B5B4C]';
+    ? 'border-t border-white/15 text-zinc-300'
+    : 'border-t border-[#EEEEEE] text-[#666666]';
 
-  const strongText = isDark ? 'text-[#EBCF8F]' : 'text-[#1C1410]';
+  const strongText = isDark ? 'text-white' : 'text-[#202020]';
 
   const navBtnClass = isDark
-    ? 'inline-flex items-center justify-center rounded-full border border-[#B08A4A]/40 bg-[#1C1410] text-[#FBF7EF] transition-colors hover:border-[#EBCF8F] hover:text-[#EBCF8F] disabled:cursor-not-allowed disabled:opacity-35'
-    : 'inline-flex items-center justify-center rounded-full border border-[#B08A4A]/40 bg-white text-[#1C1410] transition-colors hover:border-[#8A672C] hover:bg-[#FBF7EF] disabled:cursor-not-allowed disabled:opacity-40';
+    ? 'inline-flex items-center justify-center rounded-none border border-white/20 bg-[#18181B] text-white transition-colors hover:border-white/50 disabled:cursor-not-allowed disabled:opacity-35'
+    : 'inline-flex items-center justify-center rounded-none border border-[#DDDDDD] bg-[#FFFFFF] text-[#202020] transition-colors hover:border-[#000000] hover:bg-[#FCFCFC] disabled:cursor-not-allowed disabled:opacity-40';
 
   const pageActiveClass = isDark
-    ? 'bg-[#EBCF8F] font-semibold text-[#1C1410] shadow-xs'
-    : 'bg-[#1C1410] font-semibold text-[#EBCF8F] shadow-xs';
+    ? 'border border-white bg-white font-semibold text-[#000000]'
+    : 'border border-[#1C2024] bg-[#1C2024] font-semibold text-[#FFFFFF]';
 
   const pageIdleClass = isDark
-    ? 'border border-[#B08A4A]/35 bg-[#17110E] text-[#FBF7EF]/85 hover:border-[#EBCF8F] hover:text-[#EBCF8F]'
-    : 'border border-[#B08A4A]/35 bg-white text-[#2B2019] hover:border-[#8A672C] hover:bg-[#FBF7EF]';
+    ? 'border border-white/15 bg-[#18181B] text-zinc-200 hover:border-white/45 hover:text-white'
+    : 'border border-[#DDDDDD] bg-[#FFFFFF] text-[#202020] hover:border-[#000000] hover:bg-[#FCFCFC]';
 
   const selectClass = isDark
-    ? 'rounded-full border border-[#B08A4A]/40 bg-[#17110E] px-2.5 py-1 font-mono text-[11px] text-[#EBCF8F] outline-none focus:border-[#EBCF8F]'
-    : 'rounded-full border border-[#B08A4A]/40 bg-white px-3 py-1 font-mono text-xs text-[#1C1410] outline-none focus:border-[#8A672C]';
+    ? 'rounded-none border border-white/20 bg-[#18181B] px-2.5 py-1.5 text-xs text-white tabular-nums outline-none focus:border-white/60'
+    : 'rounded-none border border-[#DDDDDD] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#202020] tabular-nums outline-none transition-colors focus:border-[#000000]';
 
   return (
     <nav
       aria-label={ariaLabel}
       data-testid={testId}
       className={`flex flex-wrap items-center justify-between gap-3 ${
-        compact ? 'mt-3 pt-3 text-[11px]' : 'mt-8 pt-5 text-xs'
+        compact ? 'mt-3 pt-3 text-[11px]' : 'mt-9 pt-5 text-xs'
       } ${containerBorder} ${className}`}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p className="tabular-nums">
           Hiển thị{' '}
-          <strong className={`font-mono font-semibold ${strongText}`}>
+          <strong className={`font-semibold ${strongText}`}>
             {startItem.toLocaleString('vi-VN')}–{endItem.toLocaleString('vi-VN')}
           </strong>{' '}
           / tổng{' '}
-          <strong className={`font-mono font-semibold ${strongText}`}>
+          <strong className={`font-semibold ${strongText}`}>
             {totalItems.toLocaleString('vi-VN')}
           </strong>{' '}
           {itemLabel}
@@ -226,10 +228,10 @@ export function PaginationBar({
             data-testid={prevTestId ?? (testId ? `${testId}-prev` : undefined)}
             aria-label="Trang trước"
             className={`${navBtnClass} ${
-              compact ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'
-            } whitespace-nowrap`}
+              compact ? 'h-7 px-2.5 text-[11px]' : 'h-8 px-3 text-xs'
+            } cursor-pointer whitespace-nowrap`}
           >
-            ← {compact ? 'Trước' : 'Trang trước'}
+            ← Trước
           </button>
 
           {tokens.map((token) => {
@@ -238,7 +240,7 @@ export function PaginationBar({
                 <span
                   key={token}
                   aria-hidden="true"
-                  className={`px-1 font-mono ${isDark ? 'text-[#FBF7EF]/50' : 'text-[#7A6A5B]'}`}
+                  className={`px-1 select-none ${isDark ? 'text-zinc-400' : 'text-[#888888]'}`}
                 >
                   …
                 </span>
@@ -251,8 +253,9 @@ export function PaginationBar({
                 key={token}
                 type="button"
                 aria-current={isCurrent ? 'page' : undefined}
+                aria-label={`Trang ${token}`}
                 onClick={() => handleGoToPage(token)}
-                className={`inline-flex items-center justify-center rounded-full font-mono tabular-nums transition-colors ${
+                className={`inline-flex cursor-pointer items-center justify-center rounded-none tabular-nums transition-colors ${
                   compact
                     ? 'h-7 min-w-7 px-2 text-[11px]'
                     : 'h-8 min-w-8 px-2.5 text-xs'
@@ -270,10 +273,10 @@ export function PaginationBar({
             data-testid={nextTestId ?? (testId ? `${testId}-next` : undefined)}
             aria-label="Trang sau"
             className={`${navBtnClass} ${
-              compact ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'
-            } whitespace-nowrap`}
+              compact ? 'h-7 px-2.5 text-[11px]' : 'h-8 px-3 text-xs'
+            } cursor-pointer whitespace-nowrap`}
           >
-            {compact ? 'Sau' : 'Trang sau'} →
+            Sau →
           </button>
         </div>
       ) : null}

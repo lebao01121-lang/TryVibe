@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { io, type Socket } from 'socket.io-client';
+import type { Socket } from 'socket.io-client';
 import {
   GarmentLayerCategory,
   TRYON_STREAM_MAX_SECONDS,
@@ -11,14 +11,14 @@ import {
   type TryOnMultiLayerScanResponse,
 } from '@atelier/contracts';
 import { showAtelierToast } from '@/components/AtelierToastProvider';
-import { getStoredSession } from '@/lib/api-client';
-import { getOrCreateGuestSessionId } from '@/lib/guest-session';
-import {
-  AnywearSilhouetteGate,
-  type SilhouetteGateTone,
-} from './AnywearSilhouetteGate';
+import { createStorefrontSocket } from '@/lib/realtime';
+import type { SilhouetteGateTone } from './AnywearSilhouetteGate';
 import { CameraGarmentScannerOverlay } from './CameraGarmentScannerOverlay';
-import { installMediaPipeConsoleGuard } from './lib/mediapipeConsoleGuard';
+import {
+  createVideoPoseLandmarkerSafe,
+  type LightweightPoseHandle,
+  type RawMediaPipeLandmark,
+} from './lib/poseLandmarkerLoader';
 import {
   buildOutfitCollageSheet,
   buildOutfitSignature,
@@ -27,28 +27,45 @@ import {
 } from './lib/outfitCollage';
 import { OpticalBlurVeil } from './OpticalBlurVeil';
 import {
+  PoseLandmarkSmoother,
+  TryOnSynthesisError,
   captureScoredVideoSnapshot,
   connectDecartLiveMirror,
+  createCanvasVideoRecorder,
+  createOptimalLiveGarmentRenderer,
   emitTryOnDemandSignal,
+  fetchLiveGarmentRig,
   inspectTryOnVision,
+  isAbortError,
   isDecartLiveTokenError,
   mapMultiLayerScanToGarmentPayloads,
   parseTryVibeGarmentDragData,
+  pickBestRecorderMimeType,
   prepareVisionDataUrlFromCustomInput,
   requestLiveStreamOffer,
   resolveDecartRealtimeModel,
   scanMultiLayerGarmentSet,
+  synthesizeLiveMirrorFrame,
+  type CanvasVideoRecorderHandle,
   type DecartGarmentDescriptor,
   type DecartLiveMirrorHandle,
   type DecartTokenMeta,
+  type LiveGarmentFitMode,
+  type LiveGarmentRigLayerLike,
+  type LiveMirrorCanvasRenderer,
+  type NormalizedPoseLandmark,
   type TryOnDragGarmentPayload,
   type TryOnSynthesisGarmentInput,
   type TryOnSynthesisProgress,
   type VideoSnapshotResult,
 } from './vton';
+import {
+  computeAspectCoverCrop,
+  remapLandmarksForAspectCover,
+} from './vton/liveGarmentMeshRenderer';
 
 export interface LiveVideoMirrorSlotProps {
-  capabilities: TryOnCapabilitiesDTO | null;
+  capabilities: (TryOnCapabilitiesDTO & { selfHostedOnly?: boolean }) | null;
   privacyConsent: boolean;
   onPrivacyConsentChange: (checked: boolean) => void;
   activeGarments: TryOnSynthesisGarmentInput[];
@@ -71,48 +88,38 @@ export interface LiveVideoMirrorSlotProps {
     colorName?: string;
     source?: 'live_video';
   }) => void;
+  /** Captures a clean webcam portrait and switches straight to HD CatVTON MPS synthesis */
+  onCaptureToHdCatVton?: (snapshotDataUrl: string) => void;
   onCameraActiveChange?: (active: boolean) => void;
 }
 
-type StreamPhase = 'idle' | 'connecting' | 'live' | 'expired' | 'setup_guide';
-
-interface RawMediaPipeLandmark {
-  x: number;
-  y: number;
-  z?: number;
-  visibility?: number;
-}
-
-interface LightweightPoseHandle {
-  detectForVideo: (
-    video: HTMLVideoElement,
-    timestampMs: number,
-  ) => { landmarks?: RawMediaPipeLandmark[][] };
-  close?: () => void;
-}
-
-const LOCAL_POSE_MODEL_URL = '/models/pose_landmarker_lite.task';
-const CDN_POSE_MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
-const LOCAL_POSE_WASM_URL = '/models/wasm';
-const LOCAL_POSE_WASM_PROBE_URL = '/models/wasm/vision_wasm_internal.js';
-const CDN_POSE_WASM_URL =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm';
+type StreamPhase =
+  | 'idle'
+  | 'connecting'
+  | 'live'
+  | 'live_smooth'
+  | 'live_cpu'
+  | 'expired'
+  | 'setup_guide';
 
 const HOT_SWAP_MIN_VEIL_MS = 1850;
 const VISIBILITY_DISCONNECT_TOAST =
   'Đã tạm dừng Gương Video khi chuyển tab để tiết kiệm lượt sử dụng';
-
-function resolveRealtimeUrl(): string {
-  if (typeof window === 'undefined') return '/realtime';
-  const explicit = process.env.NEXT_PUBLIC_REALTIME_URL?.trim();
-  if (explicit) return `${explicit.replace(/\/+$/, '')}/realtime`;
-  const { protocol, hostname, port } = window.location;
-  if (port === '3000' && (hostname === '127.0.0.1' || hostname === 'localhost')) {
-    return `${protocol}//${hostname}:4000/realtime`;
-  }
-  return '/realtime';
-}
+const POSE_CANVAS_W = 256;
+const POSE_CANVAS_H = 340;
+const FIT_MODE_OPTIONS: ReadonlyArray<{
+  id: LiveGarmentFitMode;
+  label: string;
+}> = [
+  { id: 'slim', label: 'Ôm' },
+  { id: 'regular', label: 'Vừa' },
+  { id: 'relaxed', label: 'Rộng' },
+];
+const RECORD_DURATION_OPTIONS = [5, 10, 15] as const;
+type RecordDurationSec = (typeof RECORD_DURATION_OPTIONS)[number];
+const AUTO_HD_STILLNESS_MS = 2500;
+const AUTO_HD_DISPLACEMENT_MAX = 0.008;
+const AUTO_HD_COOLDOWN_MS = 12000;
 
 function formatTimerSec(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -135,73 +142,6 @@ function buildGarmentSignature(
 ): string {
   if (!garment) return '';
   return `${garment.productId}|${garment.variantId}|${garment.garmentRgbaDataUrl ?? garment.garmentImageUrl}`;
-}
-
-async function initLightweightPoseDetector(): Promise<LightweightPoseHandle | null> {
-  if (typeof window === 'undefined') return null;
-  installMediaPipeConsoleGuard();
-  const loader = (async (): Promise<LightweightPoseHandle | null> => {
-    try {
-      const vision = await import('@mediapipe/tasks-vision');
-      let wasmBase = CDN_POSE_WASM_URL;
-      try {
-        const probe = await fetch(LOCAL_POSE_WASM_PROBE_URL, { method: 'HEAD' });
-        if (probe.ok) wasmBase = LOCAL_POSE_WASM_URL;
-      } catch {
-        // Fallback to CDN WASM
-      }
-
-      let modelUrl = CDN_POSE_MODEL_URL;
-      try {
-        const probe = await fetch(LOCAL_POSE_MODEL_URL, { method: 'HEAD' });
-        if (probe.ok) modelUrl = LOCAL_POSE_MODEL_URL;
-      } catch {
-        // Fallback to CDN model
-      }
-
-      let fileset: Awaited<
-        ReturnType<typeof vision.FilesetResolver.forVisionTasks>
-      > | null = null;
-      for (const candidate of wasmBase === LOCAL_POSE_WASM_URL
-        ? [LOCAL_POSE_WASM_URL, CDN_POSE_WASM_URL]
-        : [CDN_POSE_WASM_URL]) {
-        try {
-          fileset = await vision.FilesetResolver.forVisionTasks(candidate);
-          break;
-        } catch {
-          // Try next candidate
-        }
-      }
-      if (!fileset) return null;
-
-      for (const candidate of modelUrl === LOCAL_POSE_MODEL_URL
-        ? [LOCAL_POSE_MODEL_URL, CDN_POSE_MODEL_URL]
-        : [CDN_POSE_MODEL_URL]) {
-        try {
-          const detector = await vision.PoseLandmarker.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: candidate },
-            runningMode: 'VIDEO',
-            numPoses: 1,
-            minPoseDetectionConfidence: 0.48,
-            minPosePresenceConfidence: 0.48,
-            minTrackingConfidence: 0.48,
-          });
-          return detector as unknown as LightweightPoseHandle;
-        } catch {
-          // Try next model candidate
-        }
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
-
-  const timeout = new Promise<null>((resolve) => {
-    window.setTimeout(() => resolve(null), 5500);
-  });
-
-  return Promise.race([loader, timeout]);
 }
 
 function evaluateLiveProximity(
@@ -251,21 +191,28 @@ function evaluateLiveProximity(
     (lh?.y ?? 1.2) <= 0.99 &&
     (rh?.y ?? 1.2) <= 0.99;
 
-  if (fullBodyRequired && (!hipsVisible || shoulderWidth > 0.44)) {
+  if (fullBodyRequired && (!hipsVisible || shoulderWidth > 0.48)) {
     return {
       isTooClose: true,
       aligned: false,
       tone: 'amber',
-      hint: 'Mẫu Đầm / Quần cần lấy rộng hơn — lùi lại 1 bước để thấy eo và thân dưới',
+      hint: 'Mẫu Set phối / Quần Nam cần lấy rộng hơn — lùi lại 1 bước để thấy eo và thân dưới',
     };
   }
 
-  if (shoulderWidth > 0.52 || leftX < 0.04 || rightX > 0.96) {
+  if (
+    shoulderWidth > 0.64 ||
+    leftX < 0.04 ||
+    rightX > 0.96 ||
+    (nose?.y ?? 0.2) < 0.01 ||
+    ls.y > 0.95 ||
+    rs.y > 0.95
+  ) {
     return {
       isTooClose: true,
       aligned: false,
       tone: 'amber',
-      hint: 'Lùi lại 1 bước (~80cm–1.2m) để gương Video AI dựng dáng áo tự nhiên nhất',
+      hint: 'Lùi lại 1 bước (~90cm–1.2m) để gương Video AI dựng dáng áo tự nhiên nhất',
     };
   }
 
@@ -284,6 +231,47 @@ function evaluateLiveProximity(
  * - Multi-Garment Outfit Sheet + Drag & Drop / Ctrl+V + `📷 Quét áo thật qua Cam`
  * - Honest fallback CTA to `✦ Gương AI Tĩnh HD · GPU Local (0đ)` (ZERO fake 2D AR paste!)
  */
+const SMOOTH_Z_ORDER: Record<TryOnSynthesisGarmentInput['slot'], number> = {
+  lower: 1,
+  onePiece: 2,
+  upper: 3,
+  outerwear: 4,
+};
+
+function buildFallbackRigLayersFromGarments(
+  garments: ReadonlyArray<TryOnSynthesisGarmentInput>,
+): LiveGarmentRigLayerLike[] {
+  return garments
+    .slice(0, 3)
+    .map((g) => ({
+      productId: g.productId,
+      variantId: g.variantId,
+      name: g.name,
+      slot: g.slot,
+      zOrder: SMOOTH_Z_ORDER[g.slot] ?? 3,
+      sleeveStyle: g.sleeveStyle ?? 'short_sleeve',
+      garmentRgbaDataUrl: g.garmentRgbaDataUrl ?? g.garmentImageUrl,
+      model3dUrl: g.model3dUrl ?? null,
+      meshGrid: { cols: 10, rows: 14 },
+      luminanceMean: 155,
+      ...(g.garmentBounds
+        ? {
+            anchorRig: {
+              shoulderLeft: { x: 0.25, y: 0.16 },
+              shoulderRight: { x: 0.75, y: 0.16 },
+              hipLeft: { x: 0.3, y: 0.88 },
+              hipRight: { x: 0.7, y: 0.88 },
+              neckCenter: { x: 0.5, y: 0.1 },
+              sleeveLeftTip: { x: 0.08, y: 0.45 },
+              sleeveRightTip: { x: 0.92, y: 0.45 },
+              garmentBounds: g.garmentBounds,
+            },
+          }
+        : {}),
+    }))
+    .sort((a, b) => (a.zOrder ?? 3) - (b.zOrder ?? 3));
+}
+
 export function LiveVideoMirrorSlot({
   capabilities,
   privacyConsent,
@@ -296,6 +284,7 @@ export function LiveVideoMirrorSlot({
   onGarmentPayloadDrop,
   onMultiLayerGarmentDrop,
   onSnapshotCaptured,
+  onCaptureToHdCatVton,
   onCameraActiveChange,
 }: LiveVideoMirrorSlotProps) {
   const streamMaxSeconds = Math.min(
@@ -305,12 +294,27 @@ export function LiveVideoMirrorSlot({
   const streamAvailable = Boolean(
     capabilities?.streamVtonAvailable || capabilities?.realtimeVideoAvailable,
   );
+  const canUseLocalCpuLive = Boolean(
+    capabilities?.hdImageVtonAvailable || capabilities?.smoothLiveMirror60Fps,
+  );
+  const localCpuLiveAvailable = Boolean(
+    !streamAvailable && canUseLocalCpuLive,
+  );
+  const smoothLiveAvailable = Boolean(
+    canUseLocalCpuLive && capabilities?.smoothLiveMirror60Fps !== false,
+  );
+  const preferSmoothLocalFirst = Boolean(
+    smoothLiveAvailable && (capabilities?.selfHostedOnly || !streamAvailable),
+  );
   const liveProvider =
     capabilities?.liveVideoProvider ?? (streamAvailable ? 'decart_lucy' : 'none');
   const liveModelName = capabilities?.liveVideoModel || 'lucy-vton-latest';
 
   const primaryGarment = activeGarments[0] ?? null;
-  const outfitSignature = buildOutfitSignature(activeGarments);
+  const baseOutfitSig = buildOutfitSignature(activeGarments);
+  const outfitSignature = baseOutfitSig
+    ? `${baseOutfitSig}|m3d:${activeGarments.map((g) => g.model3dUrl ?? '').join(',')}`
+    : '';
   const fullBodyRequired = activeGarments.some(
     (g) =>
       requiresFullBodyFraming(g.garmentCategory) ||
@@ -319,8 +323,31 @@ export function LiveVideoMirrorSlot({
   );
 
   const [phase, setPhase] = useState<StreamPhase>(() =>
-    streamAvailable ? 'idle' : 'setup_guide',
+    streamAvailable || localCpuLiveAvailable ? 'idle' : 'setup_guide',
   );
+  const [cpuFrameUrl, setCpuFrameUrl] = useState<string | null>(null);
+  const [cpuSynthesizing, setCpuSynthesizing] = useState(false);
+  const [cpuAutoSync, setCpuAutoSync] = useState(true);
+  const [cpuShowCameraOnly, setCpuShowCameraOnly] = useState(false);
+  const [cpuLatencyMs, setCpuLatencyMs] = useState<number | null>(null);
+  const [cpuErrorMsg, setCpuErrorMsg] = useState<string | null>(null);
+  // Smooth 3D 60 FPS Live Mirror state (MediaPipe Pose + One-Euro + Volumetric 3D / GLB + MediaRecorder)
+  const [fitMode, setFitMode] = useState<LiveGarmentFitMode>('regular');
+  const [autoHdOnStillness, setAutoHdOnStillness] = useState<boolean>(false);
+  const [recordDurationSec, setRecordDurationSec] =
+    useState<RecordDurationSec>(5);
+  const [smoothShowOriginal, setSmoothShowOriginal] = useState<boolean>(false);
+  const [smoothRigLoading, setSmoothRigLoading] = useState<boolean>(false);
+  const [smoothGuestRigHint, setSmoothGuestRigHint] = useState<boolean>(false);
+  const [hdHandoffPending, setHdHandoffPending] = useState<boolean>(false);
+  const [smoothRecording, setSmoothRecording] = useState<boolean>(false);
+  const [smoothRecRemainingSec, setSmoothRecRemainingSec] = useState<number>(5);
+  const [recordedPreview, setRecordedPreview] = useState<{
+    url: string;
+    extension: 'mp4' | 'webm';
+    durationMs: number;
+    sizeBytes: number;
+  } | null>(null);
   const [remainingSec, setRemainingSec] = useState<number>(streamMaxSeconds);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [setupReasonMessage, setSetupReasonMessage] = useState<string | null>(null);
@@ -347,7 +374,7 @@ export function LiveVideoMirrorSlot({
     aiProvider?: 'ollama_vision' | 'heuristic_fallback';
   } | null>(null);
 
-  // Anywear Step-back silhouette gate state
+  // Compact live proximity state (ref-guarded to avoid redundant React re-renders)
   const [poseTooClose, setPoseTooClose] = useState(false);
   const [poseGatePassed, setPoseGatePassed] = useState(false);
   const [poseGuideTone, setPoseGuideTone] =
@@ -355,16 +382,97 @@ export function LiveVideoMirrorSlot({
   const [poseHint, setPoseHint] = useState<string>(
     'Đứng chính diện giữa gương · lùi nhẹ để hiện rõ hai vai',
   );
+  const poseTooCloseRef = useRef(false);
+  const poseGatePassedRef = useRef(false);
+  const poseGuideToneRef = useRef<SilhouetteGateTone>('neutral');
+  const poseHintRef = useRef(
+    'Đứng chính diện giữa gương · lùi nhẹ để hiện rõ hai vai',
+  );
+
+  const setPoseTooCloseGuarded = useCallback((next: boolean) => {
+    if (poseTooCloseRef.current !== next) {
+      poseTooCloseRef.current = next;
+      setPoseTooClose(next);
+    }
+  }, []);
+
+  const setPoseGatePassedGuarded = useCallback((next: boolean) => {
+    if (poseGatePassedRef.current !== next) {
+      poseGatePassedRef.current = next;
+      setPoseGatePassed(next);
+    }
+  }, []);
+
+  const setPoseGuideToneGuarded = useCallback((next: SilhouetteGateTone) => {
+    if (poseGuideToneRef.current !== next) {
+      poseGuideToneRef.current = next;
+      setPoseGuideTone(next);
+    }
+  }, []);
+
+  const setPoseHintGuarded = useCallback((next: string) => {
+    if (poseHintRef.current !== next) {
+      poseHintRef.current = next;
+      setPoseHint(next);
+    }
+  }, []);
 
   const customGarmentInputRef = useRef<HTMLInputElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const smoothCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fpsTextRef = useRef<HTMLSpanElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+
+  const smoothRafRef = useRef<number | null>(null);
+  const smoothStartSeqRef = useRef<number>(0);
+  const smoothPoseDetectorRef = useRef<LightweightPoseHandle | null>(null);
+  const smoothSmootherRef = useRef<PoseLandmarkSmoother>(
+    new PoseLandmarkSmoother({ minCutoff: 1.8, beta: 6.5, dCutoff: 1.5 }),
+  );
+  const smoothRendererRef = useRef<LiveMirrorCanvasRenderer | null>(null);
+  const smoothRendererCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const smoothLayersRef = useRef<LiveGarmentRigLayerLike[]>([]);
+  const smoothRigCacheRef = useRef<Map<string, LiveGarmentRigLayerLike[]>>(
+    new Map(),
+  );
+  const smoothRigAbortRef = useRef<AbortController | null>(null);
+  const smoothRecorderRef = useRef<CanvasVideoRecorderHandle | null>(null);
+  const smoothRecordTimerRef = useRef<number | null>(null);
+  const smoothRecordedUrlRef = useRef<string | null>(null);
+  const smoothShowOriginalRef = useRef<boolean>(false);
+  smoothShowOriginalRef.current = smoothShowOriginal;
+  const fitModeRef = useRef<LiveGarmentFitMode>(fitMode);
+  fitModeRef.current = fitMode;
+  const autoHdOnStillnessRef = useRef<boolean>(autoHdOnStillness);
+  autoHdOnStillnessRef.current = autoHdOnStillness;
+  const recordDurationSecRef = useRef<RecordDurationSec>(recordDurationSec);
+  recordDurationSecRef.current = recordDurationSec;
+  const stillnessPrevAnchorsRef = useRef<Array<{ x: number; y: number }> | null>(
+    null,
+  );
+  const stillnessSinceMsRef = useRef<number | null>(null);
+  const autoHdLastTriggeredRef = useRef<{ sig: string; atMs: number } | null>(
+    null,
+  );
+  const outfitSignatureRef = useRef<string>(outfitSignature);
+  outfitSignatureRef.current = outfitSignature;
+  const handleCaptureToHdCatVtonRef = useRef<() => void>(() => {});
+  const smoothLastSigRef = useRef<string>('');
+  const hdHandoffInFlightRef = useRef<boolean>(false);
+  const fullBodyRequiredRef = useRef<boolean>(fullBodyRequired);
+  fullBodyRequiredRef.current = fullBodyRequired;
 
   const decartHandleRef = useRef<DecartLiveMirrorHandle | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cpuAbortRef = useRef<AbortController | null>(null);
+  const cpuAutoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cpuInFlightRef = useRef(false);
+  const cpuLastSigRef = useRef<string>('');
+  const activeGarmentsRef = useRef(activeGarments);
+  activeGarmentsRef.current = activeGarments;
   const sessionIdRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
   const hotSwapSeqRef = useRef(0);
@@ -402,6 +510,61 @@ export function LiveVideoMirrorSlot({
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (cpuAutoTimerRef.current !== null) {
+      clearTimeout(cpuAutoTimerRef.current);
+      cpuAutoTimerRef.current = null;
+    }
+    if (cpuAbortRef.current) {
+      try {
+        cpuAbortRef.current.abort();
+      } catch {
+        // Ignore abort cleanup
+      }
+      cpuAbortRef.current = null;
+    }
+    cpuInFlightRef.current = false;
+    if (smoothRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(smoothRafRef.current);
+      smoothRafRef.current = null;
+    }
+    if (smoothRigAbortRef.current) {
+      try {
+        smoothRigAbortRef.current.abort();
+      } catch {
+        // Ignore rig abort errors
+      }
+      smoothRigAbortRef.current = null;
+    }
+    if (smoothRecordTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(smoothRecordTimerRef.current);
+      smoothRecordTimerRef.current = null;
+    }
+    if (smoothRecorderRef.current) {
+      try {
+        smoothRecorderRef.current.cancel();
+      } catch {
+        // Ignore recorder cancel errors
+      }
+      smoothRecorderRef.current = null;
+    }
+    if (smoothPoseDetectorRef.current) {
+      try {
+        smoothPoseDetectorRef.current.close?.();
+      } catch {
+        // Ignore MediaPipe detector close errors
+      }
+      smoothPoseDetectorRef.current = null;
+    }
+    if (smoothRendererRef.current) {
+      try {
+        smoothRendererRef.current.dispose();
+      } catch {
+        // Ignore renderer cleanup errors
+      }
+      smoothRendererRef.current = null;
+    }
+    smoothRendererCanvasRef.current = null;
+    smoothSmootherRef.current.reset();
     if (decartHandleRef.current) {
       try {
         decartHandleRef.current.disconnect();
@@ -442,11 +605,101 @@ export function LiveVideoMirrorSlot({
       setHotSwapping(false);
       setHotSwappingId(null);
       setHotSwapProgress(null);
+      setCpuSynthesizing(false);
+      setCpuFrameUrl(null);
+      setCpuErrorMsg(null);
+      setSmoothRigLoading(false);
+      setSmoothGuestRigHint(false);
+      setSmoothRecording(false);
+      setSmoothRecRemainingSec(recordDurationSecRef.current);
+      stillnessPrevAnchorsRef.current = null;
+      stillnessSinceMsRef.current = null;
+    }
+  }, []);
+
+  const clearRecordedPreview = useCallback(() => {
+    if (smoothRecordedUrlRef.current) {
+      try {
+        URL.revokeObjectURL(smoothRecordedUrlRef.current);
+      } catch {
+        // Ignore revoke errors
+      }
+      smoothRecordedUrlRef.current = null;
+    }
+    if (!unmountedRef.current) {
+      setRecordedPreview(null);
     }
   }, []);
 
   const captureMoment = useCallback(
     (opts: { silentToast?: boolean; preferSharpest?: boolean } = {}): boolean => {
+      if (phaseRef.current === 'live_smooth' && smoothCanvasRef.current) {
+        let dataUrl = '';
+        try {
+          dataUrl = smoothCanvasRef.current.toDataURL('image/webp', 0.9);
+          if (
+            !dataUrl ||
+            (!dataUrl.startsWith('data:image/webp') &&
+              !dataUrl.startsWith('data:image/jpeg'))
+          ) {
+            dataUrl = smoothCanvasRef.current.toDataURL('image/jpeg', 0.92);
+          }
+        } catch {
+          dataUrl = '';
+        }
+        if (dataUrl && dataUrl.length >= 64) {
+          const summary = activeGarments
+            .map((g) => `${g.name} · ${g.colorName}`)
+            .join(' + ');
+          const title =
+            activeSwapLabel || primaryGarment?.name || 'Khoảnh khắc Gương 3D 60 FPS';
+          if (primaryGarment?.productId) {
+            emitTryOnDemandSignal({
+              productId: primaryGarment.productId,
+              skuId: primaryGarment.variantId,
+              signalType: TryOnSignalType.LIVE_VIDEO_SNAPSHOT,
+              headers,
+            });
+          }
+          onSnapshotCaptured?.({
+            dataUrl,
+            title,
+            garmentSummary: summary || 'Gương 3D 60 FPS · Cục bộ 0₫',
+            productId: primaryGarment?.productId,
+            variantId: primaryGarment?.variantId,
+            colorName: primaryGarment?.colorName,
+            source: 'live_video',
+          });
+          return true;
+        }
+      }
+
+      if (phaseRef.current === 'live_cpu' && cpuFrameUrl) {
+        const summary = activeGarments
+          .map((g) => `${g.name} · ${g.colorName}`)
+          .join(' + ');
+        const title =
+          activeSwapLabel || primaryGarment?.name || 'Khoảnh khắc Gương Trực Tiếp AI';
+        if (primaryGarment?.productId) {
+          emitTryOnDemandSignal({
+            productId: primaryGarment.productId,
+            skuId: primaryGarment.variantId,
+            signalType: TryOnSignalType.LIVE_VIDEO_SNAPSHOT,
+            headers,
+          });
+        }
+        onSnapshotCaptured?.({
+          dataUrl: cpuFrameUrl,
+          title,
+          garmentSummary: summary || 'Gương Trực Tiếp Cục Bộ · TryVibe',
+          productId: primaryGarment?.productId,
+          variantId: primaryGarment?.variantId,
+          colorName: primaryGarment?.colorName,
+          source: 'live_video',
+        });
+        return true;
+      }
+
       const hasRemoteFrame = Boolean(
         remoteVideoRef.current && remoteVideoRef.current.videoWidth > 0,
       );
@@ -515,6 +768,7 @@ export function LiveVideoMirrorSlot({
     [
       activeGarments,
       activeSwapLabel,
+      cpuFrameUrl,
       headers,
       onSnapshotCaptured,
       outfitSignature,
@@ -539,13 +793,14 @@ export function LiveVideoMirrorSlot({
         stopCameraTracks();
       }
       if (!unmountedRef.current) {
-        const defaultIdlePhase: StreamPhase = streamAvailable
-          ? 'idle'
-          : 'setup_guide';
-        setPhase(opts.nextPhase ?? defaultIdlePhase);
+        const defaultIdlePhase: StreamPhase =
+          streamAvailable || localCpuLiveAvailable ? 'idle' : 'setup_guide';
+        const resolvedNextPhase = opts.nextPhase ?? defaultIdlePhase;
+        phaseRef.current = resolvedNextPhase;
+        setPhase(resolvedNextPhase);
         setRemainingSec(streamMaxSeconds);
-        setPoseTooClose(false);
-        setPoseGatePassed(false);
+        setPoseTooCloseGuarded(false);
+        setPoseGatePassedGuarded(false);
         if (opts.note !== undefined) {
           setStatusNote(opts.note);
         }
@@ -554,30 +809,38 @@ export function LiveVideoMirrorSlot({
     [
       captureMoment,
       disconnectTransportOnly,
+      localCpuLiveAvailable,
+      setPoseGatePassedGuarded,
+      setPoseTooCloseGuarded,
       stopCameraTracks,
       streamAvailable,
       streamMaxSeconds,
     ],
   );
 
-  // Sync Cloud WebRTC setup_guide vs idle
+  // Sync Cloud WebRTC / Local CPU live mirror readiness vs setup_guide
   useEffect(() => {
-    if (phase === 'idle' && !streamAvailable) {
+    if (phase === 'idle' && !streamAvailable && !localCpuLiveAvailable) {
       setPhase('setup_guide');
-    } else if (phase === 'setup_guide' && streamAvailable && !setupReasonMessage) {
+    } else if (
+      phase === 'setup_guide' &&
+      (streamAvailable || localCpuLiveAvailable) &&
+      !setupReasonMessage
+    ) {
       setPhase('idle');
     }
-  }, [phase, setupReasonMessage, streamAvailable]);
+  }, [localCpuLiveAvailable, phase, setupReasonMessage, streamAvailable]);
 
   // Guaranteed hardware & WebRTC teardown on unmount
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      clearRecordedPreview();
       disconnectTransportOnly();
       stopCameraTracks();
     };
-  }, [disconnectTransportOnly, stopCameraTracks]);
+  }, [clearRecordedPreview, disconnectTransportOnly, stopCameraTracks]);
 
   // Free-Credit Saver #2: Auto-disconnect on tab switch / minimize (`visibilitychange`)
   useEffect(() => {
@@ -585,11 +848,17 @@ export function LiveVideoMirrorSlot({
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'hidden' && !document.hidden) return;
       const current = phaseRef.current;
-      if (current === 'live' || current === 'connecting') {
+      if (
+        current === 'live' ||
+        current === 'live_smooth' ||
+        current === 'live_cpu' ||
+        current === 'connecting'
+      ) {
         stopLiveSession({
           captureSnap: false,
           keepLocalPreview: false,
-          nextPhase: !streamAvailable ? 'setup_guide' : 'idle',
+          nextPhase:
+            !streamAvailable && !localCpuLiveAvailable ? 'setup_guide' : 'idle',
           note: VISIBILITY_DISCONNECT_TOAST,
         });
         showAtelierToast(VISIBILITY_DISCONNECT_TOAST, 'gold');
@@ -602,7 +871,7 @@ export function LiveVideoMirrorSlot({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [stopCameraTracks, stopLiveSession, streamAvailable]);
+  }, [localCpuLiveAvailable, stopCameraTracks, stopLiveSession, streamAvailable]);
 
   // Acquire or reuse live local mirrored webcam preview
   const ensureLocalWebcamStream = useCallback(
@@ -676,12 +945,775 @@ export function LiveVideoMirrorSlot({
   }, [ensureLocalWebcamStream]);
 
   // ==========================================================================
+  // Local Apple Silicon / CPU Interactive Live Mirror (`:4000` -> `:4009/v1/tryon/live-frame`)
+  // ==========================================================================
+
+  const runCpuLiveFrameCaptureAndSynthesize = useCallback(
+    async (opts: { forceCancelPrevious?: boolean } = {}) => {
+      if (unmountedRef.current || phaseRef.current !== 'live_cpu') return;
+      const currentGarments = activeGarmentsRef.current;
+      if (currentGarments.length === 0 || !privacyConsent) return;
+      const videoEl = localVideoRef.current;
+      if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0) return;
+
+      if (cpuInFlightRef.current) {
+        if (!opts.forceCancelPrevious) return;
+        try {
+          cpuAbortRef.current?.abort();
+        } catch {
+          // Ignore abort cleanup
+        }
+      }
+
+      const snap = captureScoredVideoSnapshot(videoEl, {
+        mirrorHorizontal: true,
+      });
+      if (!snap?.dataUrl) return;
+
+      const controller = new AbortController();
+      cpuAbortRef.current = controller;
+      cpuInFlightRef.current = true;
+      if (!unmountedRef.current) {
+        setCpuSynthesizing(true);
+        setCpuErrorMsg(null);
+      }
+
+      try {
+        const res = await synthesizeLiveMirrorFrame({
+          personImageDataUrl: snap.dataUrl,
+          garments: currentGarments,
+          lightingPreset: 'atelier',
+          privacyConsent: true,
+          headers,
+          signal: controller.signal,
+        });
+        if (unmountedRef.current || controller.signal.aborted) return;
+        setCpuFrameUrl(res.frameDataUrl);
+        setCpuLatencyMs(res.latencyMs);
+        setCpuErrorMsg(null);
+        setConnectionLabel(`Cục bộ ONNX · ${res.latencyMs}ms`);
+        cpuLastSigRef.current = buildOutfitSignature(currentGarments);
+      } catch (err) {
+        if (unmountedRef.current || isAbortError(err) || controller.signal.aborted) {
+          return;
+        }
+        const msg =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : 'Chưa thể cập nhật khung hình thử đồ lúc này — nhấn Ướm khung này để thử lại.';
+        setCpuErrorMsg(msg);
+      } finally {
+        if (cpuAbortRef.current === controller) {
+          cpuAbortRef.current = null;
+        }
+        cpuInFlightRef.current = false;
+        if (!unmountedRef.current) {
+          setCpuSynthesizing(false);
+        }
+      }
+    },
+    [headers, privacyConsent],
+  );
+
+  const handleStartLocalCpuLiveMirror = useCallback(async () => {
+    if (!privacyConsent) {
+      setStatusNote(
+        'Vui lòng tích đồng ý bảo mật trước khi kích hoạt Gương Trực Tiếp.',
+      );
+      return;
+    }
+    setStatusNote(null);
+    setCpuErrorMsg(null);
+    setCpuShowCameraOnly(false);
+    setPhase('connecting');
+    setConnectionLabel('Đang mở Camera...');
+
+    try {
+      await ensureLocalWebcamStream(768, 1024, 24);
+    } catch (camErr) {
+      stopLiveSession({
+        captureSnap: false,
+        keepLocalPreview: false,
+        nextPhase: 'idle',
+        note:
+          camErr instanceof Error
+            ? camErr.message
+            : 'Không thể bật camera — vui lòng cấp quyền Camera cho trình duyệt.',
+      });
+      return;
+    }
+
+    if (unmountedRef.current) return;
+    setPhase('live_cpu');
+    setConnectionLabel('Cục bộ ONNX · Đang ướm...');
+    cpuLastSigRef.current = outfitSignature;
+    cpuAutoTimerRef.current = setTimeout(() => {
+      void runCpuLiveFrameCaptureAndSynthesize({ forceCancelPrevious: true });
+    }, 450);
+  }, [
+    ensureLocalWebcamStream,
+    outfitSignature,
+    privacyConsent,
+    runCpuLiveFrameCaptureAndSynthesize,
+    stopLiveSession,
+  ]);
+
+  // Trigger instant local CPU Hot-Swap when garments change while in `live_cpu`
+  useEffect(() => {
+    if (phase !== 'live_cpu' || !outfitSignature) return undefined;
+    if (outfitSignature === cpuLastSigRef.current) return undefined;
+    cpuLastSigRef.current = outfitSignature;
+    const primary = activeGarments[0];
+    if (primary?.productId && !primary.productId.startsWith('custom-garment-')) {
+      emitTryOnDemandSignal({
+        productId: primary.productId,
+        signalType: TryOnSignalType.LIVE_VIDEO_HOTSWAP,
+        headers,
+      });
+    }
+    void runCpuLiveFrameCaptureAndSynthesize({ forceCancelPrevious: true });
+    return undefined;
+  }, [
+    activeGarments,
+    headers,
+    outfitSignature,
+    phase,
+    runCpuLiveFrameCaptureAndSynthesize,
+  ]);
+
+  // Gentle auto-refresh loop (recursive setTimeout, 0 setInterval) while in `live_cpu`
+  useEffect(() => {
+    if (phase !== 'live_cpu' || !cpuAutoSync || cpuShowCameraOnly) {
+      return undefined;
+    }
+    let cancelled = false;
+    let handle: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      handle = setTimeout(() => {
+        if (cancelled || phaseRef.current !== 'live_cpu') return;
+        void runCpuLiveFrameCaptureAndSynthesize().finally(() => {
+          schedule();
+        });
+      }, 2600);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (handle !== null) clearTimeout(handle);
+    };
+  }, [
+    cpuAutoSync,
+    cpuShowCameraOnly,
+    phase,
+    runCpuLiveFrameCaptureAndSynthesize,
+  ]);
+
+  // ==========================================================================
+  // Smooth 30–60 FPS AR Live Mirror Engine (Offline MediaPipe + One-Euro + 10x14 Mesh)
+  // ==========================================================================
+
+  const loadSmoothGarmentRig = useCallback(
+    async (garments: TryOnSynthesisGarmentInput[]) => {
+      if (unmountedRef.current || garments.length === 0) return;
+      const sig = `${buildOutfitSignature(garments)}|m3d:${garments.map((g) => g.model3dUrl ?? '').join(',')}`;
+
+      // Immediate local fallback layers for zero-blank <300ms crossfade while server rig hydrates
+      const cached = smoothRigCacheRef.current.get(sig);
+      if (cached && cached.length > 0) {
+        smoothLayersRef.current = cached;
+        return;
+      }
+
+      smoothLayersRef.current = buildFallbackRigLayersFromGarments(garments);
+
+      if (smoothRigAbortRef.current) {
+        try {
+          smoothRigAbortRef.current.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      const controller = new AbortController();
+      smoothRigAbortRef.current = controller;
+      setSmoothRigLoading(true);
+
+      try {
+        const res = await fetchLiveGarmentRig({
+          garments,
+          privacyConsent: true,
+          headers,
+          signal: controller.signal,
+        });
+        if (unmountedRef.current || controller.signal.aborted) return;
+        if (res.ok && res.layers.length > 0) {
+          const modelByProduct = new Map(
+            garments.map((g) => [g.productId, g.model3dUrl ?? null]),
+          );
+          const mergedLayers: LiveGarmentRigLayerLike[] = res.layers.map(
+            (layer) => ({
+              ...layer,
+              model3dUrl:
+                (layer as LiveGarmentRigLayerLike).model3dUrl ??
+                (layer.productId
+                  ? modelByProduct.get(layer.productId)
+                  : undefined) ??
+                garments.find((g) => g.slot === layer.slot)?.model3dUrl ??
+                null,
+            }),
+          );
+          if (smoothRigCacheRef.current.size >= 12) {
+            const oldestKey = smoothRigCacheRef.current.keys().next().value;
+            if (oldestKey) smoothRigCacheRef.current.delete(oldestKey);
+          }
+          smoothRigCacheRef.current.set(sig, mergedLayers);
+          smoothLayersRef.current = mergedLayers;
+          setSmoothGuestRigHint(false);
+        }
+      } catch (err) {
+        // Keep clean client-side border-keyed garment rendering seamlessly;
+        // surface a subtle non-blocking hint pill when unauthenticated (HTTP 401).
+        if (
+          !unmountedRef.current &&
+          !controller.signal.aborted &&
+          err instanceof TryOnSynthesisError &&
+          (err.statusCode === 401 ||
+            err.code === 'UNAUTHORIZED' ||
+            err.code === 'AUTH_REQUIRED_FOR_SERVICE')
+        ) {
+          setSmoothGuestRigHint(true);
+        }
+      } finally {
+        if (smoothRigAbortRef.current === controller) {
+          smoothRigAbortRef.current = null;
+        }
+        if (!unmountedRef.current) {
+          setSmoothRigLoading(false);
+        }
+      }
+    },
+    [headers],
+  );
+
+  const handleStartSmoothLiveMirror = useCallback(async () => {
+    if (!privacyConsent) {
+      setStatusNote(
+        'Vui lòng tích đồng ý bảo mật trước khi kích hoạt Gương 3D 60 FPS.',
+      );
+      return;
+    }
+    clearRecordedPreview();
+    setStatusNote(null);
+    setCpuErrorMsg(null);
+    setSmoothShowOriginal(false);
+    setSmoothGuestRigHint(false);
+    const startSeq = smoothStartSeqRef.current + 1;
+    smoothStartSeqRef.current = startSeq;
+    hdHandoffInFlightRef.current = false;
+    setHdHandoffPending(false);
+    phaseRef.current = 'connecting';
+    setPhase('connecting');
+    setConnectionLabel('Đang mở Camera 60 FPS...');
+
+    try {
+      await ensureLocalWebcamStream(768, 1024, 30);
+    } catch (camErr) {
+      stopLiveSession({
+        captureSnap: false,
+        keepLocalPreview: false,
+        nextPhase: 'idle',
+        note:
+          camErr instanceof Error
+            ? camErr.message
+            : 'Không thể bật camera — vui lòng cấp quyền Camera cho trình duyệt.',
+      });
+      return;
+    }
+
+    if (
+      unmountedRef.current ||
+      phaseRef.current !== 'connecting' ||
+      smoothStartSeqRef.current !== startSeq ||
+      !localStreamRef.current
+    ) {
+      return;
+    }
+    setConnectionLabel('Đang nạp MediaPipe Pose...');
+
+    const detector = await createVideoPoseLandmarkerSafe();
+    if (
+      unmountedRef.current ||
+      phaseRef.current !== 'connecting' ||
+      smoothStartSeqRef.current !== startSeq ||
+      !localStreamRef.current
+    ) {
+      detector?.close?.();
+      return;
+    }
+
+    // Automatic fallback to `live_cpu` if MediaPipe Pose WASM fails to initialize
+    if (!detector) {
+      showAtelierToast(
+        'Trình duyệt chưa khởi tạo được bộ theo dõi 60 FPS — đã tự chuyển sang Gương Cục Bộ ONNX 0₫.',
+        'gold',
+      );
+      void handleStartLocalCpuLiveMirror();
+      return;
+    }
+
+    if (smoothRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(smoothRafRef.current);
+      smoothRafRef.current = null;
+    }
+    if (smoothPoseDetectorRef.current) {
+      try {
+        smoothPoseDetectorRef.current.close?.();
+      } catch {
+        // Ignore prior pose detector cleanup errors
+      }
+      smoothPoseDetectorRef.current = null;
+    }
+    smoothPoseDetectorRef.current = detector;
+    smoothSmootherRef.current.reset();
+    if (smoothRendererRef.current) {
+      try {
+        smoothRendererRef.current.dispose();
+      } catch {
+        // Ignore stale renderer cleanup errors
+      }
+      smoothRendererRef.current = null;
+    }
+    smoothRendererCanvasRef.current = null;
+    smoothLastSigRef.current = outfitSignature;
+    phaseRef.current = 'live_smooth';
+    setPhase('live_smooth');
+    if (fpsTextRef.current) {
+      fpsTextRef.current.textContent = '~60 FPS';
+    }
+    setConnectionLabel('Gương 3D 60 FPS · Cục bộ 0₫');
+
+    void loadSmoothGarmentRig(activeGarmentsRef.current);
+
+    const poseCanvas = document.createElement('canvas');
+    poseCanvas.width = POSE_CANVAS_W;
+    poseCanvas.height = POSE_CANVAS_H;
+    const poseCtx = poseCanvas.getContext('2d');
+
+    let lastDetectTs = 0;
+    let lastPoseVideoTime = -1;
+    let lastPoseRunMs = -Infinity;
+    let adaptivePoseIntervalMs = 33;
+    let frameCountWindow = 0;
+    let fpsWindowStart = performance.now();
+    let gateTick = 0;
+    let alignedSince: number | null = null;
+    let latestSmoothed = smoothSmootherRef.current.smooth([], performance.now());
+    let latestWorldLm: NormalizedPoseLandmark[] | null = null;
+
+    const tick = (nowMs: number) => {
+      if (unmountedRef.current || phaseRef.current !== 'live_smooth') return;
+      const videoEl = localVideoRef.current;
+      const canvasEl = smoothCanvasRef.current;
+      const poseDetector = smoothPoseDetectorRef.current;
+
+      if (
+        videoEl &&
+        canvasEl &&
+        poseDetector &&
+        videoEl.readyState >= 2 &&
+        videoEl.videoWidth > 0
+      ) {
+        let renderer = smoothRendererRef.current;
+        if (!renderer || smoothRendererCanvasRef.current !== canvasEl) {
+          try {
+            renderer?.dispose();
+          } catch {
+            // Ignore previous renderer cleanup errors
+          }
+          renderer = createOptimalLiveGarmentRenderer(canvasEl);
+          smoothRendererRef.current = renderer;
+          smoothRendererCanvasRef.current = canvasEl;
+        }
+
+        if (
+          poseCtx &&
+          videoEl.currentTime !== lastPoseVideoTime &&
+          nowMs - lastPoseRunMs >= adaptivePoseIntervalMs
+        ) {
+          lastPoseVideoTime = videoEl.currentTime;
+          lastPoseRunMs = nowMs;
+          const crop = computeAspectCoverCrop(
+            videoEl.videoWidth,
+            videoEl.videoHeight,
+            POSE_CANVAS_W,
+            POSE_CANVAS_H,
+          );
+          poseCtx.drawImage(
+            videoEl,
+            crop.cropX,
+            crop.cropY,
+            crop.cropW,
+            crop.cropH,
+            0,
+            0,
+            POSE_CANVAS_W,
+            POSE_CANVAS_H,
+          );
+          const detectTs = Math.max(lastDetectTs + 1, Math.round(nowMs));
+          lastDetectTs = detectTs;
+          try {
+            const detectStart = performance.now();
+            const poseRes = poseDetector.detectForVideo(poseCanvas, detectTs);
+            const detectElapsed = performance.now() - detectStart;
+            if (detectElapsed > 22) {
+              adaptivePoseIntervalMs = Math.min(66, adaptivePoseIntervalMs + 8);
+            } else if (detectElapsed < 12) {
+              adaptivePoseIntervalMs = Math.max(33, adaptivePoseIntervalMs - 4);
+            }
+
+            const rawLm = poseRes.landmarks?.[0];
+            const rawWorldLm = poseRes.worldLandmarks?.[0] ?? null;
+            if (rawWorldLm && rawWorldLm.length >= 13) {
+              latestWorldLm = rawWorldLm.map((pt) => ({
+                x: pt.x,
+                y: pt.y,
+                z: pt.z ?? 0,
+                visibility: pt.visibility ?? 1,
+              }));
+            }
+            if (rawLm && rawLm.length >= 13) {
+              latestSmoothed = smoothSmootherRef.current.smooth(rawLm, nowMs);
+              gateTick += 1;
+              if (gateTick % 10 === 1) {
+                const evaluation = evaluateLiveProximity(
+                  rawLm,
+                  fullBodyRequiredRef.current,
+                );
+                setPoseTooCloseGuarded(evaluation.isTooClose);
+                setPoseGuideToneGuarded(evaluation.tone);
+                setPoseHintGuarded(
+                  evaluation.aligned
+                    ? 'Khung dáng chuẩn · Gương 3D 60 FPS Cục bộ 0₫'
+                    : evaluation.hint,
+                );
+                if (evaluation.aligned && !evaluation.isTooClose) {
+                  if (alignedSince === null) {
+                    alignedSince = Date.now();
+                  } else if (Date.now() - alignedSince >= 600) {
+                    setPoseGatePassedGuarded(true);
+                  }
+                } else {
+                  alignedSince = null;
+                  if (evaluation.isTooClose) setPoseGatePassedGuarded(false);
+                }
+              }
+
+              if (
+                autoHdOnStillnessRef.current &&
+                !hdHandoffInFlightRef.current &&
+                activeGarmentsRef.current.length > 0 &&
+                !poseTooCloseRef.current
+              ) {
+                const anchors: Array<{ x: number; y: number }> = [];
+                for (const idx of [11, 12, 23, 24] as const) {
+                  const pt = latestSmoothed[idx];
+                  if (pt && (pt.visibility ?? 0) >= 0.35) {
+                    anchors.push({ x: pt.x, y: pt.y });
+                  }
+                }
+                const prevAnchors = stillnessPrevAnchorsRef.current;
+                if (
+                  anchors.length >= 2 &&
+                  prevAnchors &&
+                  prevAnchors.length === anchors.length
+                ) {
+                  let dispSum = 0;
+                  for (let i = 0; i < anchors.length; i += 1) {
+                    dispSum += Math.hypot(
+                      anchors[i]!.x - prevAnchors[i]!.x,
+                      anchors[i]!.y - prevAnchors[i]!.y,
+                    );
+                  }
+                  const displacement = dispSum / anchors.length;
+                  if (displacement < AUTO_HD_DISPLACEMENT_MAX) {
+                    if (stillnessSinceMsRef.current === null) {
+                      stillnessSinceMsRef.current = nowMs;
+                    } else if (
+                      nowMs - stillnessSinceMsRef.current >=
+                      AUTO_HD_STILLNESS_MS
+                    ) {
+                      const curSig = outfitSignatureRef.current;
+                      const prevTrig = autoHdLastTriggeredRef.current;
+                      if (
+                        !prevTrig ||
+                        prevTrig.sig !== curSig ||
+                        Date.now() - prevTrig.atMs >= AUTO_HD_COOLDOWN_MS
+                      ) {
+                        stillnessSinceMsRef.current = null;
+                        autoHdLastTriggeredRef.current = {
+                          sig: curSig,
+                          atMs: Date.now(),
+                        };
+                        showAtelierToast(
+                          'Đã giữ dáng ổn định 2,5 giây — tự động chụp & dệt CatVTON AI HD!',
+                          'gold',
+                        );
+                        handleCaptureToHdCatVtonRef.current();
+                        if (
+                          unmountedRef.current ||
+                          (phaseRef.current as StreamPhase) !== 'live_smooth'
+                        ) {
+                          return;
+                        }
+                      }
+                    }
+                  } else {
+                    stillnessSinceMsRef.current = null;
+                  }
+                } else {
+                  stillnessSinceMsRef.current = null;
+                }
+                stillnessPrevAnchorsRef.current =
+                  anchors.length >= 2 ? anchors : null;
+              } else {
+                stillnessPrevAnchorsRef.current = null;
+                stillnessSinceMsRef.current = null;
+              }
+            }
+          } catch {
+            // Keep rendering last smoothed pose on single-frame WASM hiccup
+          }
+        }
+
+        renderer.renderToCanvas(
+          videoEl,
+          latestSmoothed,
+          smoothLayersRef.current,
+          {
+            mirrorX: true,
+            timestampMs: nowMs,
+            showOriginalOnly: smoothShowOriginalRef.current,
+            crossfadeDurationMs: 240,
+            enableOcclusion: true,
+            enableLightingMatch: true,
+            landmarksAlreadyAspectCovered: true,
+            fitMode: fitModeRef.current,
+            worldLandmarks: latestWorldLm,
+          },
+        );
+
+        frameCountWindow += 1;
+        const elapsedWindow = nowMs - fpsWindowStart;
+        if (elapsedWindow >= 500) {
+          const measured = Math.max(
+            15,
+            Math.min(60, Math.round((frameCountWindow * 1000) / elapsedWindow)),
+          );
+          if (fpsTextRef.current) {
+            fpsTextRef.current.textContent = `~${measured} FPS`;
+          }
+          frameCountWindow = 0;
+          fpsWindowStart = nowMs;
+        }
+      }
+
+      smoothRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    smoothRafRef.current = window.requestAnimationFrame(tick);
+  }, [
+    clearRecordedPreview,
+    ensureLocalWebcamStream,
+    handleStartLocalCpuLiveMirror,
+    loadSmoothGarmentRig,
+    outfitSignature,
+    privacyConsent,
+    setPoseGatePassedGuarded,
+    setPoseGuideToneGuarded,
+    setPoseHintGuarded,
+    setPoseTooCloseGuarded,
+    stopLiveSession,
+  ]);
+
+  // Trigger instant <300ms crossfade Hot-Swap in `live_smooth` whenever activeGarments changes
+  useEffect(() => {
+    if (phase !== 'live_smooth' || !outfitSignature) return undefined;
+    if (outfitSignature === smoothLastSigRef.current) return undefined;
+    smoothLastSigRef.current = outfitSignature;
+    const primary = activeGarments[0];
+    if (primary?.productId && !primary.productId.startsWith('custom-garment-')) {
+      emitTryOnDemandSignal({
+        productId: primary.productId,
+        signalType: TryOnSignalType.LIVE_VIDEO_HOTSWAP,
+        headers,
+      });
+    }
+    void loadSmoothGarmentRig(activeGarments);
+    return undefined;
+  }, [activeGarments, headers, loadSmoothGarmentRig, outfitSignature, phase]);
+
+  useEffect(() => {
+    stillnessPrevAnchorsRef.current = null;
+    stillnessSinceMsRef.current = null;
+  }, [autoHdOnStillness, outfitSignature, phase]);
+
+  // Record 5s / 10s / 15s 30 FPS RAM-only video directly from the Smooth 3D Mirror canvas
+  const handleToggleSmoothRecord5s = useCallback(async () => {
+    if (smoothRecordTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(smoothRecordTimerRef.current);
+      smoothRecordTimerRef.current = null;
+    }
+    if (smoothRecording && smoothRecorderRef.current) {
+      try {
+        const res = await smoothRecorderRef.current.stop();
+        smoothRecorderRef.current = null;
+        if (!unmountedRef.current && res.sizeBytes > 0) {
+          clearRecordedPreview();
+          const url = URL.createObjectURL(res.blob);
+          smoothRecordedUrlRef.current = url;
+          setRecordedPreview({
+            url,
+            extension: res.extension,
+            durationMs: res.durationMs,
+            sizeBytes: res.sizeBytes,
+          });
+        }
+      } catch {
+        // Ignore stop error
+      } finally {
+        if (!unmountedRef.current) {
+          setSmoothRecording(false);
+          setSmoothRecRemainingSec(recordDurationSec);
+        }
+      }
+      return;
+    }
+
+    const canvas = smoothCanvasRef.current;
+    if (!canvas) return;
+    clearRecordedPreview();
+    const maxDurationMs = recordDurationSec * 1000;
+
+    try {
+      const recorder = createCanvasVideoRecorder(canvas, {
+        fps: 30,
+        maxDurationMs,
+        onProgress: (elapsedMs) => {
+          if (!unmountedRef.current) {
+            setSmoothRecRemainingSec(
+              Math.max(1, Math.ceil((maxDurationMs - elapsedMs) / 1000)),
+            );
+          }
+        },
+      });
+      smoothRecorderRef.current = recorder;
+      setSmoothRecording(true);
+      setSmoothRecRemainingSec(recordDurationSec);
+      recorder.start();
+
+      // Auto-resolve once the 5s / 10s / 15s cap finishes
+      smoothRecordTimerRef.current = window.setTimeout(() => {
+        smoothRecordTimerRef.current = null;
+        if (smoothRecorderRef.current !== recorder) return;
+        void recorder
+          .stop()
+          .then((res) => {
+            if (smoothRecorderRef.current === recorder) {
+              smoothRecorderRef.current = null;
+            }
+            if (!unmountedRef.current && res.sizeBytes > 0) {
+              clearRecordedPreview();
+              const url = URL.createObjectURL(res.blob);
+              smoothRecordedUrlRef.current = url;
+              setRecordedPreview({
+                url,
+                extension: res.extension,
+                durationMs: res.durationMs,
+                sizeBytes: res.sizeBytes,
+              });
+              showAtelierToast(
+                `Đã quay xong video ${recordDurationSec}s mượt 30 FPS (.${res.extension}) — tải ngay hoặc xem lại!`,
+                'gold',
+              );
+            }
+          })
+          .catch(() => {
+            // Cancelled or stopped early
+          })
+          .finally(() => {
+            if (!unmountedRef.current) {
+              setSmoothRecording(false);
+              setSmoothRecRemainingSec(recordDurationSec);
+            }
+          });
+      }, maxDurationMs + 60);
+    } catch (err) {
+      setSmoothRecording(false);
+      showAtelierToast(
+        err instanceof Error
+          ? err.message
+          : 'Trình duyệt hiện chưa hỗ trợ quay video trực tiếp.',
+        'warning',
+      );
+    }
+  }, [clearRecordedPreview, recordDurationSec, smoothRecording]);
+
+  const handleDownloadRecordedVideo = useCallback(() => {
+    if (!recordedPreview || typeof document === 'undefined') return;
+    const anchor = document.createElement('a');
+    anchor.href = recordedPreview.url;
+    anchor.download = `tryvibe-ar-mirror-30fps.${recordedPreview.extension}`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  }, [recordedPreview]);
+
+  // 1-Click Handoff: capture clean webcam frame -> shut down mirror cleanly -> switch to HD tab -> trigger CatVTON MPS!
+  const handleCaptureToHdCatVtonClick = useCallback(() => {
+    if (hdHandoffInFlightRef.current) return;
+    const cleanSnap = captureScoredVideoSnapshot(localVideoRef.current, {
+      mirrorHorizontal: true,
+    });
+    if (!cleanSnap?.dataUrl) {
+      showAtelierToast(
+        'Khung hình Camera chưa sẵn sàng — hãy đợi 1 giây rồi nhấn lại.',
+        'warning',
+      );
+      return;
+    }
+    hdHandoffInFlightRef.current = true;
+    setHdHandoffPending(true);
+    clearRecordedPreview();
+    stopLiveSession({
+      captureSnap: false,
+      keepLocalPreview: false,
+      nextPhase: 'connecting',
+      note: null,
+    });
+    setConnectionLabel('Đang chuyển sang CatVTON AI HD...');
+    if (onCaptureToHdCatVton) {
+      onCaptureToHdCatVton(cleanSnap.dataUrl);
+    } else {
+      hdHandoffInFlightRef.current = false;
+      setHdHandoffPending(false);
+      onSwitchToOfflineHd();
+    }
+  }, [
+    clearRecordedPreview,
+    onCaptureToHdCatVton,
+    onSwitchToOfflineHd,
+    stopLiveSession,
+  ]);
+  handleCaptureToHdCatVtonRef.current = handleCaptureToHdCatVtonClick;
+
+  // ==========================================================================
   // Cloud World-Model WebRTC (`Decart Lucy VTON` / `fal.ai` / `:4029`)
   // ==========================================================================
 
-  // Throttled Anywear Step-back Gate for Cloud WebRTC mode
+  // Throttled Anywear Step-back Gate for Cloud WebRTC & Local CPU live modes
+  // (`live_smooth` evaluates proximity directly inside its single 60 FPS PoseLandmarker loop)
   useEffect(() => {
-    if (phase !== 'live' && phase !== 'connecting') {
+    if (phase !== 'live' && phase !== 'live_cpu') {
       return undefined;
     }
 
@@ -692,22 +1724,22 @@ export function LiveVideoMirrorSlot({
 
     const fallbackDissolveTimer = window.setTimeout(() => {
       if (!cancelled && !detector) {
-        setPoseTooClose(false);
-        setPoseGuideTone('gold');
-        setPoseGatePassed(true);
+        setPoseTooCloseGuarded(false);
+        setPoseGuideToneGuarded('gold');
+        setPoseGatePassedGuarded(true);
       }
     }, 2200);
 
-    void initLightweightPoseDetector().then((inst) => {
+    void createVideoPoseLandmarkerSafe().then((inst) => {
       if (cancelled) {
         inst?.close?.();
         return;
       }
       detector = inst;
       if (!inst) {
-        setPoseTooClose(false);
-        setPoseGuideTone('gold');
-        setPoseGatePassed(true);
+        setPoseTooCloseGuarded(false);
+        setPoseGuideToneGuarded('gold');
+        setPoseGatePassedGuarded(true);
         return;
       }
 
@@ -718,24 +1750,34 @@ export function LiveVideoMirrorSlot({
 
         try {
           const result = detector.detectForVideo(videoEl, performance.now());
+          const rawGateLm = result.landmarks?.[0];
+          const remappedGateLm = rawGateLm
+            ? remapLandmarksForAspectCover(
+                rawGateLm,
+                videoEl.videoWidth,
+                videoEl.videoHeight,
+                576,
+                768,
+              )
+            : undefined;
           const evaluation = evaluateLiveProximity(
-            result.landmarks?.[0],
+            remappedGateLm,
             fullBodyRequired,
           );
-          setPoseTooClose(evaluation.isTooClose);
-          setPoseGuideTone(evaluation.tone);
-          setPoseHint(evaluation.hint);
+          setPoseTooCloseGuarded(evaluation.isTooClose);
+          setPoseGuideToneGuarded(evaluation.tone);
+          setPoseHintGuarded(evaluation.hint);
 
           if (evaluation.aligned && !evaluation.isTooClose) {
             if (alignedSince === null) {
               alignedSince = Date.now();
             } else if (Date.now() - alignedSince >= 650) {
-              setPoseGatePassed(true);
+              setPoseGatePassedGuarded(true);
             }
           } else {
             alignedSince = null;
             if (evaluation.isTooClose) {
-              setPoseGatePassed(false);
+              setPoseGatePassedGuarded(false);
             }
           }
         } catch {
@@ -754,7 +1796,14 @@ export function LiveVideoMirrorSlot({
         // Ignore pose detector cleanup errors
       }
     };
-  }, [fullBodyRequired, phase]);
+  }, [
+    fullBodyRequired,
+    phase,
+    setPoseGatePassedGuarded,
+    setPoseGuideToneGuarded,
+    setPoseHintGuarded,
+    setPoseTooCloseGuarded,
+  ]);
 
   // Sample rolling RAM-only sharpest frame every ~1.2s while Cloud WebRTC live
   useEffect(() => {
@@ -1110,7 +2159,7 @@ export function LiveVideoMirrorSlot({
                     ? { garmentRgbaDataUrl: p.garmentRgbaDataUrl }
                     : {}),
                   ...(p.sleeveStyle ? { sleeveStyle: p.sleeveStyle } : {}),
-                  colorHex: p.colorHex ?? '#EBCF8F',
+                  colorHex: p.colorHex ?? '#E5E5E5',
                   colorName: p.colorName ?? 'Tách lớp AI sạch',
                 }));
 
@@ -1166,7 +2215,7 @@ export function LiveVideoMirrorSlot({
               }
 
               showAtelierToast(
-                `Qwen3.5 Vision đã tự động bóc tách ${layerPayloads.length} lớp trang phục từ ảnh mẫu`,
+                `TryVibe Fashion Store AI đã tự động bóc tách ${layerPayloads.length} lớp trang phục từ ảnh mẫu`,
                 'gold',
               );
               return;
@@ -1290,6 +2339,24 @@ export function LiveVideoMirrorSlot({
 
     if (unmountedRef.current) return;
 
+    const fallbackToLocalLive = (reasonText: string, captureSnap = false) => {
+      stopLiveSession({
+        captureSnap,
+        keepLocalPreview: true,
+        nextPhase: 'connecting',
+        note: null,
+      });
+      showAtelierToast(
+        smoothLiveAvailable
+          ? `${reasonText} — đã tự chuyển sang Gương 3D 60 FPS Cục Bộ 0₫.`
+          : `${reasonText} — đã tự chuyển sang Gương Trực Tiếp Cục Bộ 0₫ (ONNX CPU).`,
+        'gold',
+      );
+      void (smoothLiveAvailable
+        ? handleStartSmoothLiveMirror()
+        : handleStartLocalCpuLiveMirror());
+    };
+
     if (liveProvider === 'remote_gpu') {
       try {
         const pc = new RTCPeerConnection({
@@ -1310,18 +2377,7 @@ export function LiveVideoMirrorSlot({
           }
         };
 
-        const session = getStoredSession();
-        const guestSessionId = getOrCreateGuestSessionId();
-        const socket = io(resolveRealtimeUrl(), {
-          path: '/socket.io/',
-          transports: ['websocket', 'polling'],
-          withCredentials: true,
-          auth: {
-            ...(session?.accessToken ? { token: session.accessToken } : {}),
-            guestSessionId,
-          },
-          timeout: 6000,
-        });
+        const socket = createStorefrontSocket({ timeout: 6000 });
         socketRef.current = socket;
 
         socket.on('connect', () => {
@@ -1391,6 +2447,10 @@ export function LiveVideoMirrorSlot({
         if (unmountedRef.current) return;
 
         if (!answer.ok || !answer.sdp) {
+          if (canUseLocalCpuLive) {
+            fallbackToLocalLive('Gương Video Cloud đang bận');
+            return;
+          }
           setSetupErrorCode(answer.code ?? 'REMOTE_STREAM_GPU_REQUIRED');
           stopLiveSession({
             captureSnap: false,
@@ -1412,6 +2472,10 @@ export function LiveVideoMirrorSlot({
         setConnectionLabel('25–30 FPS');
         startCountdownBreaker(answer.streamMaxSeconds || streamMaxSeconds);
       } catch {
+        if (canUseLocalCpuLive) {
+          fallbackToLocalLive('Gương Video Cloud đang bận');
+          return;
+        }
         setSetupErrorCode('REMOTE_STREAM_GPU_REQUIRED');
         stopLiveSession({
           captureSnap: false,
@@ -1471,6 +2535,10 @@ export function LiveVideoMirrorSlot({
         onDisconnect: (reason) => {
           if (unmountedRef.current || phaseRef.current !== 'live') return;
           const isCredits = reason === 'insufficient_credits';
+          if (isCredits && canUseLocalCpuLive) {
+            fallbackToLocalLive('Gương Video Cloud tạm hết lượt', true);
+            return;
+          }
           if (isCredits) {
             setSetupErrorCode(
               liveProvider === 'fal_lucy'
@@ -1505,6 +2573,11 @@ export function LiveVideoMirrorSlot({
       startCountdownBreaker(resolvedMaxSec);
     } catch (err) {
       if (unmountedRef.current) return;
+
+      if (canUseLocalCpuLive) {
+        fallbackToLocalLive('Gương Video Cloud đang bận');
+        return;
+      }
 
       if (isDecartLiveTokenError(err) && err.isNotConfigured) {
         setSetupErrorCode(err.code);
@@ -1548,7 +2621,10 @@ export function LiveVideoMirrorSlot({
       setSetupReasonMessage(fallbackMsg);
     }
   }, [
+    canUseLocalCpuLive,
     ensureLocalWebcamStream,
+    handleStartLocalCpuLiveMirror,
+    handleStartSmoothLiveMirror,
     headers,
     liveModelName,
     liveProvider,
@@ -1556,6 +2632,7 @@ export function LiveVideoMirrorSlot({
     primaryGarment,
     privacyConsent,
     resolveActiveOutfitDescriptor,
+    smoothLiveAvailable,
     startCountdownBreaker,
     stopLiveSession,
     streamAvailable,
@@ -1591,13 +2668,22 @@ export function LiveVideoMirrorSlot({
     remainingSec <= 2
       ? 'border-rose-500/90 bg-rose-950/88 text-rose-200 animate-pulse shadow-[0_0_20px_rgba(244,63,94,0.6)]'
       : remainingSec <= 5
-        ? 'border-amber-400/85 bg-amber-950/88 text-amber-200 shadow-[0_0_16px_rgba(245,158,11,0.45)]'
-        : 'border-[#FBF7EF]/35 bg-[#1C1410]/82 text-[#FBF7EF]';
+        ? 'border-amber-400/85 bg-amber-950/88 text-[#E5E5E5] shadow-[0_0_16px_rgba(245,158,11,0.45)]'
+        : 'border-[#FFFFFF]/35 bg-[#111214]/82 text-[#FFFFFF]';
 
   const timerToneData =
     remainingSec <= 2 ? 'crimson' : remainingSec <= 5 ? 'amber' : 'white';
 
-  const isStreamingUi = phase === 'live' || phase === 'connecting';
+  const isStreamingUi =
+    phase === 'live' ||
+    phase === 'live_smooth' ||
+    phase === 'live_cpu' ||
+    phase === 'connecting';
+  const isActiveLiveStream =
+    phase === 'live_smooth' || phase === 'live_cpu' || phase === 'live';
+  const isSmoothLive = phase === 'live_smooth';
+  const isLocalCpuLive = phase === 'live_cpu';
+  const canRecordCanvas = Boolean(pickBestRecorderMimeType());
   const normalizedSetupCode = (setupErrorCode ?? '').toUpperCase();
   const effectiveSetupMode: 'fal_lucy' | 'remote_gpu' | 'decart_lucy' =
     normalizedSetupCode.startsWith('FAL_') || liveProvider === 'fal_lucy'
@@ -1613,13 +2699,23 @@ export function LiveVideoMirrorSlot({
       data-stream-phase={phase}
       data-stream-available={String(streamAvailable)}
       data-live-provider={liveProvider}
+      data-pose-gate-passed={String(poseGatePassed)}
+      data-pose-tone={poseGuideTone}
       className="flex h-full w-full flex-col items-center justify-center gap-1.5"
     >
-      {/* Top Action Strip: Cloud World-Model Badge + Camera Garment Scan Trigger */}
+      {/* Top Action Strip: Cloud World-Model / Local CPU Live Badge + Camera Garment Scan Trigger */}
       <div className="flex w-full max-w-[440px] shrink-0 flex-wrap items-center justify-between gap-1.5 px-0.5">
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#B08A4A]/45 bg-[#140E0B] px-3 py-1 text-[10px] font-medium text-[#EBCF8F]">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF]/45 bg-[#111214] px-3 py-1 text-[10px] font-medium text-[#FFFFFF]">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-          <span>Gương Video Trực Tiếp · Thử đồ theo chuyển động</span>
+          <span>
+            {preferSmoothLocalFirst || isSmoothLive
+              ? 'Gương 3D 60 FPS · Cục bộ 0₫'
+              : streamAvailable
+                ? 'Gương Video Trực Tiếp · Thử đồ theo chuyển động'
+                : localCpuLiveAvailable
+                  ? 'Gương Trực Tiếp · Xử lý Cục Bộ 0₫ (ONNX CPU)'
+                  : 'Gương Video Trực Tiếp · Thử đồ theo chuyển động'}
+          </span>
         </span>
 
         <button
@@ -1627,7 +2723,7 @@ export function LiveVideoMirrorSlot({
           data-testid="live-mirror-scan-garment-cam-btn"
           onClick={() => setScannerOpen(true)}
           title="Giơ chiếc áo hoặc quần thật lên trước Camera để tách nền sạch & mặc thử ngay!"
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[#EBCF8F]/70 bg-[#271C15] px-2.5 py-1 text-[10px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[#FFFFFF]/70 bg-[#27272A] px-2.5 py-1 text-[10px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
         >
           <span>📷 Quét áo thật qua Cam</span>
         </button>
@@ -1637,22 +2733,22 @@ export function LiveVideoMirrorSlot({
       {multiLayerScanning ? (
         <div
           role="status"
-          className="flex w-full max-w-[440px] shrink-0 items-center gap-2 rounded-xl border border-[#B08A4A]/45 bg-[#1B130F]/92 px-3 py-1 text-[10px] text-[#EBCF8F]"
+          className="flex w-full max-w-[440px] shrink-0 items-center gap-2 rounded-xl border border-[#FFFFFF]/45 bg-[#18181B]/92 px-3 py-1 text-[10px] text-[#FFFFFF]"
         >
-          <span className="h-2.5 w-2.5 shrink-0 animate-spin rounded-full border border-[#EBCF8F]/35 border-t-[#EBCF8F]" />
+          <span className="h-2.5 w-2.5 shrink-0 animate-spin rounded-full border border-[#FFFFFF]/35 border-t-[#FFFFFF]" />
           <span className="truncate">
-            ✦ Qwen3.5 Vision đang nhận diện &amp; bóc tách các lớp trang phục...
+            ✦ TryVibe Fashion Store AI đang nhận diện &amp; bóc tách các lớp trang phục...
           </span>
         </div>
       ) : multiLayerBadgeInfo ? (
         <div
           data-testid="live-mirror-vision-multilayer-badge"
           role="status"
-          className="flex w-full max-w-[440px] shrink-0 items-center justify-between gap-2 rounded-xl border border-[#EBCF8F]/55 bg-[#1B130F]/94 px-3 py-1 text-[10px] text-[#FBF7EF] shadow-sm"
+          className="flex w-full max-w-[440px] shrink-0 items-center justify-between gap-2 rounded-xl border border-[#FFFFFF]/55 bg-[#18181B]/94 px-3 py-1 text-[10px] text-[#FFFFFF] shadow-sm"
         >
           <span className="min-w-0 truncate">
-            <strong className="font-semibold text-[#EBCF8F]">
-              ✦ Qwen3.5 Vision đã bóc tách {multiLayerBadgeInfo.layerCount} lớp:
+            <strong className="font-semibold text-[#FFFFFF]">
+              ✦ TryVibe Fashion Store AI đã bóc tách {multiLayerBadgeInfo.layerCount} lớp:
             </strong>{' '}
             {multiLayerBadgeInfo.labels.join(' + ')}
           </span>
@@ -1660,7 +2756,7 @@ export function LiveVideoMirrorSlot({
             type="button"
             aria-label="Đóng nhãn bóc tách đa lớp"
             onClick={() => setMultiLayerBadgeInfo(null)}
-            className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[9.5px] text-[#EBD9B4]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]"
+            className="shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 text-[9.5px] text-[#E5E5E5]/75 hover:bg-[#27272A] hover:text-[#FFFFFF]"
           >
             ✕
           </button>
@@ -1739,10 +2835,10 @@ export function LiveVideoMirrorSlot({
             void applyCustomGarmentInput(extracted);
           }
         }}
-        className={`relative flex aspect-[3/4] min-h-0 flex-1 max-h-full max-w-full flex-col justify-between overflow-hidden rounded-2xl border bg-[#16100C] text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)] transition-all ${
+        className={`relative flex aspect-[3/4] min-h-0 flex-1 max-h-full max-w-full flex-col justify-between overflow-hidden rounded-2xl border bg-[#111214] text-[#FFFFFF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)] transition-all ${
           dragActive
-            ? 'border-[#EBCF8F] ring-2 ring-[#EBCF8F]/70'
-            : 'border-[#B08A4A]/45'
+            ? 'border-[#FFFFFF] ring-2 ring-[#FFFFFF]/70'
+            : 'border-[#FFFFFF]/45'
         }`}
       >
         {/* Persistent Cloud WebRTC Remote + Local Preview Video Layers */}
@@ -1766,33 +2862,98 @@ export function LiveVideoMirrorSlot({
           className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
             !localPreviewActive
               ? 'opacity-0'
-              : phase === 'live' && remoteStreamReady
-                ? 'opacity-0'
-                : phase === 'setup_guide'
-                  ? 'opacity-85'
-                  : 'opacity-100'
+              : isSmoothLive
+                ? 'opacity-[0.001]'
+                : phase === 'live' && remoteStreamReady
+                  ? 'opacity-0'
+                  : phase === 'setup_guide'
+                    ? 'opacity-85'
+                    : 'opacity-100'
           }`}
         />
 
-        {/* Drag-over Live Hot-Swap Cue */}
-        {dragActive ? (
-          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[#1C1410]/68 p-4 text-center backdrop-blur-xs">
-            <span className="rounded-full border border-[#EBCF8F] bg-[#1C1410]/92 px-4 py-2 text-xs font-semibold text-[#EBCF8F] shadow-2xl">
-              ✦ Thả để tách nền sạch &amp; mặc trực tiếp lên Gương Video AI
-            </span>
+        {/* Smooth 30–60 FPS AR Live Mirror Canvas Overlay (Zero-PII RAM-only) */}
+        <canvas
+          ref={smoothCanvasRef}
+          width={576}
+          height={768}
+          data-testid="live-mirror-smooth-canvas"
+          className={`pointer-events-none absolute inset-0 z-10 h-full w-full object-cover transition-opacity duration-200 ${
+            isSmoothLive ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+
+        {/* Inline Recorded 5s Video Playback Preview Overlay */}
+        {recordedPreview ? (
+          <div
+            data-testid="live-mirror-recorded-preview"
+            className="absolute inset-0 z-30 flex flex-col justify-between bg-[#111214]/96 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF]/60 bg-[#18181B] px-2.5 py-1 font-mono text-[10px] font-semibold text-[#FFFFFF]">
+                <span>🎬</span>
+                <span>
+                  Video 30 FPS · {(recordedPreview.durationMs / 1000).toFixed(1)}s · .
+                  {recordedPreview.extension}
+                </span>
+              </span>
+              <button
+                type="button"
+                data-testid="live-mirror-close-recorded-btn"
+                onClick={clearRecordedPreview}
+                className="cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#111214] px-2.5 py-1 text-[10px] text-[#E5E5E5] hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
+              >
+                ✕ Quay lại Gương
+              </button>
+            </div>
+
+            <div className="relative my-2 flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-[#FFFFFF]/45 bg-black">
+              <video
+                src={recordedPreview.url}
+                autoPlay
+                loop
+                muted
+                playsInline
+                controls
+                data-testid="live-mirror-recorded-video"
+                className="h-full w-full object-contain"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[9.5px] text-[#E5E5E5]/75">
+                Chỉ lưu tạm trên RAM · 0₫
+              </span>
+              <button
+                type="button"
+                data-testid="live-mirror-download-recorded-btn"
+                onClick={handleDownloadRecordedVideo}
+                className="cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-3.5 py-1.5 text-[10.5px] font-semibold text-[#111111] shadow-md hover:brightness-105"
+              >
+                ⬇ Tải Video (.{recordedPreview.extension})
+              </button>
+            </div>
           </div>
         ) : null}
 
-        {/* Anywear Step-back Gate layered cleanly over live webcam feed */}
-        {isStreamingUi ? (
-          <AnywearSilhouetteGate
-            fullBodyRequired={fullBodyRequired}
-            garmentCategory={primaryGarment?.garmentCategory ?? null}
-            isTooClose={poseTooClose}
-            gatePassed={poseGatePassed}
-            guideTone={poseGuideTone}
-            hint={poseHint}
+        {/* Local CPU/ONNX Live Try-On Synthesized Frame Overlay (Zero-PII RAM-only) */}
+        {isLocalCpuLive && cpuFrameUrl && !cpuShowCameraOnly ? (
+          <img
+            src={cpuFrameUrl}
+            alt="Kết quả Gương Trực Tiếp TryVibe"
+            data-testid="live-mirror-cpu-frame"
+            draggable={false}
+            className="pointer-events-none absolute inset-0 z-10 h-full w-full object-cover transition-opacity duration-300"
           />
+        ) : null}
+
+        {/* Drag-over Live Hot-Swap Cue */}
+        {dragActive ? (
+          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[#111214]/82 p-4 text-center">
+            <span className="rounded-full border border-[#FFFFFF] bg-[#111214]/94 px-4 py-2 text-xs font-semibold text-[#FFFFFF] shadow-2xl">
+              ✦ Thả để tách nền sạch &amp; mặc trực tiếp lên Gương Video AI
+            </span>
+          </div>
         ) : null}
 
         {/* 4-beat OpticalBlurVeil during Cloud WebRTC Hot-Swap */}
@@ -1807,160 +2968,198 @@ export function LiveVideoMirrorSlot({
           />
         ) : null}
 
-        {/* PHASE A: Live / Connecting HUD */}
+        {/* PHASE A: Live / Connecting HUD (100% hidden while smoothRecording for clean Zero-HUD video!) */}
         {isStreamingUi ? (
-          <>
-            {/* Top HUD */}
-            <div className="relative z-20 flex flex-wrap items-center justify-between gap-1.5 p-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  data-testid="live-mirror-countdown-timer"
-                  data-timer-tone={timerToneData}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-xs font-semibold tracking-wider backdrop-blur-md transition-colors duration-300 ${timerToneClass}`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`h-2 w-2 rounded-full ${
-                      remainingSec <= 2
-                        ? 'bg-rose-400'
-                        : remainingSec <= 5
-                          ? 'bg-amber-400'
-                          : 'bg-emerald-400'
-                    }`}
-                  />
-                  <span>{formatTimerSec(remainingSec)}</span>
-                </span>
-
-                {typeof tokenMeta?.dailyRemaining === 'number' &&
-                typeof tokenMeta?.dailyLimit === 'number' ? (
-                  <span
-                    data-testid="live-mirror-daily-cap"
-                    className="hidden rounded-full border border-[#B08A4A]/40 bg-[#1C1410]/80 px-2.5 py-1 font-mono text-[9.5px] text-[#EBD9B4] backdrop-blur-md sm:inline-flex"
-                  >
-                    Còn {tokenMeta.dailyRemaining}/{tokenMeta.dailyLimit} phiên
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  data-testid="live-mirror-capture-moment-btn"
-                  onClick={() => {
-                    captureMoment({ preferSharpest: true });
-                  }}
-                  title="Chụp lưu khung hình sắc nét (tự xóa sau 15 phút) vào khay đối chiếu 0/3"
-                  className="cursor-pointer rounded-full border border-[#EBCF8F]/60 bg-[#2B2019]/88 px-2.5 py-1 text-[10px] font-medium text-[#FBF7EF] backdrop-blur-md transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]"
-                >
-                  ♡ Lưu Look
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="live-mirror-stop-btn"
-                  onClick={() =>
-                    stopLiveSession({
-                      captureSnap: autoCaptureOnFinish,
-                      keepLocalPreview: false,
-                      nextPhase: 'idle',
-                      note: autoCaptureOnFinish
-                        ? 'Đã dừng Gương Video Trực Tiếp & lưu khung hình nét nhất vào khay đối chiếu.'
-                        : 'Đã dừng Gương Video Trực Tiếp.',
-                    })
-                  }
-                  className="cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/85 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] backdrop-blur-md hover:bg-[#EBCF8F] hover:text-[#1C1410]"
-                >
-                  Dừng
-                </button>
-              </div>
-            </div>
-
-            {/* Bottom Hot-Swap Garment Rail */}
-            <div className="relative z-20 m-3 space-y-2 rounded-xl border border-[#B08A4A]/35 bg-[#1C1410]/86 p-2.5 backdrop-blur-md">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-medium tracking-[0.12em] uppercase text-[#EBCF8F]">
-                    Hot-Swap · Kéo thả ảnh / Ctrl+V / Quét Cam
-                  </span>
-                  {activeGarments.length > 1 ? (
+          smoothRecording ? null : (
+            <>
+              {/* Minimal Top HUD */}
+              <div className="relative z-20 flex flex-wrap items-center justify-between gap-1.5 p-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isSmoothLive ? (
+                    <>
+                      <span
+                        data-testid="live-mirror-smooth-badge"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/55 bg-[#111214]/92 px-2.5 py-1 font-mono text-[10px] font-semibold whitespace-nowrap text-emerald-200"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-2 w-2 rounded-full ${
+                            smoothRigLoading
+                              ? 'bg-amber-300 animate-pulse'
+                              : 'bg-emerald-400'
+                          }`}
+                        />
+                        <span>
+                          {smoothRigLoading
+                            ? 'Đang đổi trang phục...'
+                            : 'Gương 3D 60 FPS · Cục bộ 0₫'}
+                        </span>
+                      </span>
+                      <span
+                        ref={fpsTextRef}
+                        data-testid="live-mirror-fps-pill"
+                        className="inline-flex items-center rounded-full border border-[#FFFFFF]/45 bg-[#111214]/92 px-2 py-1 font-mono text-[10px] font-semibold whitespace-nowrap tabular-nums text-[#FFFFFF]"
+                      >
+                        ~60 FPS
+                      </span>
+                    </>
+                  ) : isLocalCpuLive ? (
                     <span
-                      data-testid="live-mirror-outfit-sheet-badge"
-                      className="shrink-0 rounded-full border border-[#EBCF8F]/60 bg-[#2B2019] px-2 py-0.5 font-mono text-[9px] font-semibold text-[#EBCF8F]"
+                      data-testid="live-mirror-cpu-status-pill"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/55 bg-[#111214]/92 px-3 py-1 font-mono text-[10.5px] font-semibold text-emerald-200"
                     >
-                      ✦ Phối {activeGarments.length} món
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 rounded-full ${
+                          cpuSynthesizing
+                            ? 'bg-amber-300 animate-pulse'
+                            : 'bg-emerald-400'
+                        }`}
+                      />
+                      <span>
+                        {cpuSynthesizing
+                          ? 'Đang ướm đồ AI...'
+                          : cpuLatencyMs
+                            ? `Cục bộ AI · ${cpuLatencyMs}ms`
+                            : 'Gương Trực Tiếp · Cục bộ'}
+                      </span>
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="live-mirror-countdown-timer"
+                      data-timer-tone={timerToneData}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-xs font-semibold tracking-wider transition-colors duration-300 ${timerToneClass}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 rounded-full ${
+                          remainingSec <= 2
+                            ? 'bg-rose-400'
+                            : remainingSec <= 5
+                              ? 'bg-amber-400'
+                              : 'bg-emerald-400'
+                        }`}
+                      />
+                      <span>{formatTimerSec(remainingSec)}</span>
+                    </span>
+                  )}
+
+                  {typeof tokenMeta?.dailyRemaining === 'number' &&
+                  typeof tokenMeta?.dailyLimit === 'number' ? (
+                    <span
+                      data-testid="live-mirror-daily-cap"
+                      className="hidden rounded-full border border-[#FFFFFF]/40 bg-[#111214]/92 px-2.5 py-1 font-mono text-[9.5px] text-[#E5E5E5] sm:inline-flex"
+                    >
+                      Còn {tokenMeta.dailyRemaining}/{tokenMeta.dailyLimit} phiên
                     </span>
                   ) : null}
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isSmoothLive ? (
+                    <button
+                      type="button"
+                      data-testid="live-mirror-smooth-toggle-original-btn"
+                      onClick={() => setSmoothShowOriginal((prev) => !prev)}
+                      className="cursor-pointer rounded-full border border-[#FFFFFF]/55 bg-[#111214]/92 px-2.5 py-1 text-[10px] font-medium whitespace-nowrap text-[#E5E5E5] hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
+                    >
+                      {smoothShowOriginal ? 'Xem đồ 3D' : 'So sánh gốc'}
+                    </button>
+                  ) : isLocalCpuLive && cpuFrameUrl ? (
+                    <button
+                      type="button"
+                      data-testid="live-mirror-cpu-toggle-view-btn"
+                      onClick={() => setCpuShowCameraOnly((prev) => !prev)}
+                      className="cursor-pointer rounded-full border border-[#FFFFFF]/55 bg-[#111214]/92 px-2.5 py-1 text-[10px] font-medium text-[#E5E5E5] hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
+                    >
+                      {cpuShowCameraOnly ? 'Xem kết quả AI' : 'So sánh gốc'}
+                    </button>
+                  ) : null}
+
                   <button
                     type="button"
-                    data-testid="live-mirror-auto-capture-toggle"
-                    aria-pressed={autoCaptureOnFinish}
-                    onClick={() => setAutoCaptureOnFinish((prev) => !prev)}
-                    title="Tự động chọn khung hình sắc nét nhất khi đồng hồ chạm 0:00"
-                    className={`cursor-pointer rounded-full border px-2 py-0.5 font-mono text-[9px] transition-colors ${
-                      autoCaptureOnFinish
-                        ? 'border-[#EBCF8F]/70 bg-[#2B2019] text-[#EBCF8F]'
-                        : 'border-[#B08A4A]/30 bg-[#140E0B] text-[#EBD9B4]/65'
-                    }`}
+                    data-testid="live-mirror-capture-moment-btn"
+                    onClick={() => {
+                      captureMoment({ preferSharpest: true });
+                    }}
+                    title="Chụp lưu khung hình sắc nét (tự xóa sau 15 phút) vào khay đối chiếu 0/3"
+                    className="cursor-pointer rounded-full border border-[#FFFFFF]/60 bg-[#27272A]/92 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:border-[#FFFFFF] hover:bg-[#FFFFFF] hover:text-[#111111]"
                   >
-                    {autoCaptureOnFinish ? '✓ Tự chụp 0:00' : 'Tự chụp 0:00: Tắt'}
+                    ♡ Lưu Look
                   </button>
-                  <span className="font-mono text-[#EBD9B4]/80">
-                    {phase === 'connecting'
-                      ? 'Đang mở Camera...'
-                      : connectionLabel}
-                  </span>
+
+                  <button
+                    type="button"
+                    data-testid="live-mirror-stop-btn"
+                    onClick={() =>
+                      stopLiveSession({
+                        captureSnap:
+                          !isLocalCpuLive && !isSmoothLive && autoCaptureOnFinish,
+                        keepLocalPreview: false,
+                        nextPhase: 'idle',
+                        note: isSmoothLive
+                          ? 'Đã dừng Gương 3D 60 FPS Cục Bộ.'
+                          : isLocalCpuLive
+                            ? 'Đã dừng Gương Trực Tiếp Cục Bộ.'
+                            : autoCaptureOnFinish
+                              ? 'Đã dừng Gương Video Trực Tiếp & lưu khung hình nét nhất vào khay đối chiếu.'
+                              : 'Đã dừng Gương Video Trực Tiếp.',
+                      })
+                    }
+                    className="cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#111214]/92 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] hover:bg-[#FFFFFF] hover:text-[#111111]"
+                  >
+                    Dừng
+                  </button>
                 </div>
               </div>
 
-              <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-                <button
-                  type="button"
-                  onClick={() => setScannerOpen(true)}
-                  className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[#EBCF8F]/80 bg-[#2E2118] px-2.5 py-1 text-[10px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              {isActiveLiveStream && poseTooClose ? (
+                <div
+                  data-testid="live-mirror-too-close-pill"
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-none relative z-20 mx-3 flex justify-center"
                 >
-                  <span>📷 Quét áo thật qua Cam</span>
-                </button>
+                  <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#C81E1E]/75 bg-[#111214]/92 px-3 py-1 text-[10.5px] font-medium text-[#E5E5E5] shadow-md">
+                    <span
+                      aria-hidden="true"
+                      className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-400"
+                    />
+                    <span className="truncate">Lùi lại 1 bước · {poseHint}</span>
+                  </span>
+                </div>
+              ) : null}
 
-                <button
-                  type="button"
-                  data-testid="live-mirror-custom-garment-btn"
-                  onClick={() => customGarmentInputRef.current?.click()}
-                  title="Tải lên, kéo thả ảnh hoặc dán (Ctrl+V) bất kỳ ảnh trang phục nào vào gương"
-                  className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-dashed border-[#EBCF8F]/75 bg-[#2A1E17] px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              {isSmoothLive && smoothGuestRigHint ? (
+                <div
+                  data-testid="live-mirror-guest-rig-hint"
+                  role="status"
+                  className="relative z-20 mx-3 mb-2 flex items-center justify-between gap-2 rounded-full border border-[#FFFFFF]/45 bg-[#111214]/92 px-3 py-1 text-[10px] text-[#E5E5E5] shadow-sm"
                 >
-                  <span>+ Thử ảnh bất kỳ</span>
-                </button>
+                  <span className="truncate">
+                    ✦ Đăng nhập để bật tách nền AI CoreML &amp; dệt CatVTON HD
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Ẩn gợi ý đăng nhập"
+                    onClick={() => setSmoothGuestRigHint(false)}
+                    className="shrink-0 cursor-pointer rounded-full px-1 text-[9.5px] text-[#E5E5E5]/70 hover:text-[#FFFFFF]"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : null}
 
-                {quickSwapGarments.slice(0, 6).map((item) => {
-                  const active = primaryGarment?.productId === item.productId;
-                  const swapping = hotSwappingId === item.productId;
-                  return (
-                    <button
-                      key={item.productId}
-                      type="button"
-                      data-testid={`live-hotswap-${item.productId}`}
-                      onClick={() => handleHotSwapClick(item)}
-                      className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] transition-all ${
-                        active
-                          ? 'border-[#EBCF8F] bg-[#EBCF8F] font-semibold text-[#1C1410]'
-                          : 'border-[#B08A4A]/35 bg-[#241A14] text-[#FBF7EF]/85 hover:border-[#EBCF8F]'
-                      }`}
-                    >
-                      <span
-                        className="h-2.5 w-2.5 rounded-full border border-black/25"
-                        style={{ backgroundColor: item.colorHex }}
-                      />
-                      <span className="max-w-[96px] truncate">
-                        {swapping ? 'Đang đổi...' : item.name}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </>
+              {isLocalCpuLive && cpuErrorMsg ? (
+                <div
+                  role="status"
+                  className="relative z-20 mx-3 mb-2 rounded-xl border border-[#C81E1E]/55 bg-[#111214]/92 px-3 py-1.5 text-[10.5px] text-[#E5E5E5]"
+                >
+                  {cpuErrorMsg}
+                </div>
+              ) : null}
+            </>
+          )
         ) : phase === 'setup_guide' ? (
           /* PHASE B: Cloud Provider Setup Guide + Clean Primary CTA to Generative Static HD (0đ) */
           <div
@@ -1968,21 +3167,21 @@ export function LiveVideoMirrorSlot({
             data-setup-provider={effectiveSetupMode}
             className={`relative z-20 flex h-full w-full flex-col items-center justify-between p-4 text-center ${
               localPreviewActive
-                ? 'bg-gradient-to-b from-[#1C1410]/70 via-[#1C1410]/30 to-[#140E0B]/92'
-                : 'bg-[radial-gradient(circle_at_50%_20%,#2B2019_0%,#1C1410_62%,#120C09_100%)]'
+                ? 'bg-gradient-to-b from-[#111214]/70 via-[#111214]/30 to-[#111214]/92'
+                : 'bg-[radial-gradient(circle_at_50%_20%,#27272A_0%,#111214_62%,#111214_100%)]'
             }`}
           >
             <div className="flex w-full items-center justify-between gap-2">
               <span
                 data-testid="live-mirror-offline-fallback-badge"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/88 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] backdrop-blur-md"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF]/45 bg-[#111214]/88 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] backdrop-blur-md"
               >
                 <span
                   aria-hidden="true"
                   className={`h-1.5 w-1.5 rounded-full ${
                     localPreviewActive
                       ? 'bg-emerald-400 animate-pulse'
-                      : 'bg-[#EBCF8F]'
+                      : 'bg-[#FFFFFF]'
                   }`}
                 />
                 <span>
@@ -1997,7 +3196,7 @@ export function LiveVideoMirrorSlot({
                   type="button"
                   data-testid="live-mirror-custom-garment-btn"
                   onClick={() => customGarmentInputRef.current?.click()}
-                  className="cursor-pointer rounded-full border border-dashed border-[#EBCF8F]/65 bg-[#241A14]/90 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] backdrop-blur-md hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                  className="cursor-pointer rounded-full border border-dashed border-[#FFFFFF]/65 bg-[#18181B]/90 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] backdrop-blur-md hover:bg-[#FFFFFF] hover:text-[#111111]"
                 >
                   + Thử ảnh bất kỳ
                 </button>
@@ -2006,7 +3205,7 @@ export function LiveVideoMirrorSlot({
                     type="button"
                     data-testid="live-mirror-preview-webcam-btn"
                     onClick={() => void handleStartLocalPreviewOnly()}
-                    className="cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#241A14]/90 px-2.5 py-1 text-[10px] font-medium text-[#FBF7EF] backdrop-blur-md hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+                    className="cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#18181B]/90 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] backdrop-blur-md hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
                   >
                     Bật gương soi
                   </button>
@@ -2014,7 +3213,7 @@ export function LiveVideoMirrorSlot({
                   <button
                     type="button"
                     onClick={() => stopCameraTracks()}
-                    className="cursor-pointer rounded-full border border-[#B08A4A]/45 bg-[#1C1410]/85 px-2.5 py-1 text-[10px] text-[#EBD9B4] backdrop-blur-md hover:border-[#EBCF8F]"
+                    className="cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#111214]/85 px-2.5 py-1 text-[10px] text-[#E5E5E5] backdrop-blur-md hover:border-[#FFFFFF]"
                   >
                     Tắt camera
                   </button>
@@ -2022,28 +3221,48 @@ export function LiveVideoMirrorSlot({
               </div>
             </div>
 
-            <div className="my-auto w-full max-w-[374px] rounded-2xl border border-[#B08A4A]/50 bg-[#1C1410]/94 p-4 text-left shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md">
-              <p className="text-[9.5px] font-semibold tracking-[0.18em] uppercase text-[#EBCF8F]/85">
+            <div className="my-auto w-full max-w-[374px] rounded-2xl border border-[#FFFFFF]/50 bg-[#111214]/94 p-4 text-left shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md">
+              <p className="text-[9.5px] font-semibold tracking-[0.18em] uppercase text-[#FFFFFF]/85">
                 Phòng Thử Đồ AI TryVibe
               </p>
-              <h3 className="mt-1 font-editorial text-lg leading-snug font-light text-[#FBF7EF]">
+              <h3 className="mt-1 font-editorial text-lg leading-snug font-light text-[#FFFFFF]">
                 Gương Video Trực Tiếp hiện đang bận
               </h3>
 
               {setupReasonMessage || statusNote ? (
-                <p className="mt-1.5 rounded-lg border border-amber-400/35 bg-amber-950/45 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-100">
+                <p className="mt-1.5 rounded-lg border border-[#FFFFFF]/25 bg-[#27272A]/85 px-2.5 py-1.5 text-[10.5px] leading-snug text-[#E5E5E5]">
                   {setupReasonMessage || statusNote}
                 </p>
               ) : null}
 
-              <p className="mt-2 text-[10.5px] leading-relaxed text-[#F4EBDA]/85">
+              <p className="mt-2 text-[10.5px] leading-relaxed text-[#E5E5E5]/85">
                 Bạn có thể chuyển ngay sang chế độ{' '}
-                <strong className="text-[#EBCF8F]">Thử Ảnh Chuẩn HD</strong> để
+                <strong className="text-[#FFFFFF]">Thử Ảnh Chuẩn HD</strong> để
                 ướm thử mọi thiết kế với độ sắc nét cao và bảo mật riêng tư tự
                 xóa sau 15 phút.
               </p>
 
               <div className="mt-3.5 flex flex-col gap-2">
+                {canUseLocalCpuLive ? (
+                  <button
+                    type="button"
+                    data-testid="live-mirror-fallback-local-cpu-btn"
+                    onClick={() => {
+                      if (!privacyConsent) {
+                        onPrivacyConsentChange(true);
+                      }
+                      void (smoothLiveAvailable
+                        ? handleStartSmoothLiveMirror()
+                        : handleStartLocalCpuLiveMirror());
+                    }}
+                    className="w-full cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-4 py-2.5 text-center text-[11px] font-semibold tracking-[0.03em] text-[#111111] shadow-[0_10px_28px_rgba(255,255,255,0.2)] transition-all hover:brightness-105"
+                  >
+                    {smoothLiveAvailable
+                      ? '✦ Dùng Gương 3D 60 FPS · Cục bộ 0₫'
+                      : '✦ Dùng Gương Trực Tiếp Cục Bộ 0₫ (ONNX CPU)'}
+                  </button>
+                ) : null}
+
                 <button
                   type="button"
                   data-testid="live-mirror-fallback-offline-btn"
@@ -2051,48 +3270,62 @@ export function LiveVideoMirrorSlot({
                     stopCameraTracks();
                     onSwitchToOfflineHd();
                   }}
-                  className="w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-4 py-2.5 text-center text-[11px] font-semibold tracking-[0.03em] text-[#1C1410] shadow-[0_10px_28px_rgba(235,207,143,0.28)] transition-all hover:brightness-105"
+                  className={
+                    canUseLocalCpuLive
+                      ? 'w-full cursor-pointer rounded-full border border-[#FFFFFF]/60 bg-[#18181B] px-4 py-2 text-center text-[11px] font-medium text-[#FFFFFF] transition-all hover:bg-[#27272A]'
+                      : 'w-full cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-4 py-2.5 text-center text-[11px] font-semibold tracking-[0.03em] text-[#111111] shadow-[0_10px_28px_rgba(255,255,255,0.2)] transition-all hover:brightness-105'
+                  }
                 >
                   ✦ Chuyển sang Thử Ảnh Chuẩn HD
                 </button>
 
-                <button
-                  type="button"
-                  data-testid="live-mirror-retry-connect-btn"
-                  onClick={() => {
-                    if (!privacyConsent) {
-                      onPrivacyConsentChange(true);
-                    }
-                    void handleStartCloudWebRtcStream();
-                  }}
-                  className="w-full cursor-pointer rounded-full border border-[#B08A4A]/45 bg-[#18110D] px-3 py-1.5 text-[10px] font-medium text-[#EBD9B4] transition-colors hover:border-[#EBCF8F] hover:text-[#FBF7EF]"
-                >
-                  Thử kết nối lại Gương Video
-                </button>
+                {streamAvailable || effectiveSetupMode === 'remote_gpu' ? (
+                  <button
+                    type="button"
+                    data-testid="live-mirror-retry-connect-btn"
+                    onClick={() => {
+                      if (!privacyConsent) {
+                        onPrivacyConsentChange(true);
+                      }
+                      void handleStartCloudWebRtcStream();
+                    }}
+                    className="w-full cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#18181B] px-3 py-1.5 text-[10px] font-medium text-[#E5E5E5] transition-colors hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
+                  >
+                    Thử kết nối lại Gương Video
+                  </button>
+                ) : null}
               </div>
             </div>
 
-            <div className="flex w-full items-center justify-between rounded-xl border border-[#B08A4A]/25 bg-[#1C1410]/82 px-3 py-1.5 font-mono text-[9.5px] text-[#EBD9B4]/80 backdrop-blur-sm">
+            <div className="flex w-full items-center justify-between rounded-xl border border-[#FFFFFF]/25 bg-[#111214]/82 px-3 py-1.5 font-mono text-[9.5px] text-[#E5E5E5]/80 backdrop-blur-sm">
               <span>Bảo mật riêng tư · Tự xóa ảnh sau 15 phút</span>
-              <span className="text-[#EBCF8F]">✦ Thử Ảnh Chuẩn HD</span>
+              <span className="text-[#FFFFFF]">✦ Thử Ảnh Chuẩn HD</span>
             </div>
           </div>
         ) : (
           /* PHASE C: Ready-to-Start Live Video Mirror Card */
-          <div className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-[radial-gradient(circle_at_50%_20%,#2B2019_0%,#1C1410_62%,#120C09_100%)] p-5 text-center">
+          <div className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-[radial-gradient(circle_at_50%_20%,#27272A_0%,#111214_62%,#111214_100%)] p-5 text-center">
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
               <span
                 data-testid="live-mirror-ready-badge"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/45 bg-[#241A14]/90 px-3 py-1 text-[10px] font-medium text-[#EBCF8F]"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF]/45 bg-[#18181B]/90 px-3 py-1 text-[10px] font-medium text-[#FFFFFF]"
               >
                 <span
                   aria-hidden="true"
                   className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"
                 />
                 <span>
-                  {activeGarments.length > 1
-                    ? `Phối ${activeGarments.length} món · 0:${streamMaxSeconds}`
-                    : `Gương Video Trực Tiếp · 0:${streamMaxSeconds}`}
+                  {preferSmoothLocalFirst
+                    ? activeGarments.length > 1
+                      ? `Phối ${activeGarments.length} món · Gương 3D 60 FPS 0₫`
+                      : 'Gương 3D 60 FPS · Cục bộ 0₫'
+                    : localCpuLiveAvailable
+                      ? activeGarments.length > 1
+                        ? `Phối ${activeGarments.length} món · Cục bộ ONNX 0₫`
+                        : 'Gương Trực Tiếp · Cục bộ ONNX 0₫'
+                      : activeGarments.length > 1
+                        ? `Phối ${activeGarments.length} món · 0:${streamMaxSeconds}`
+                        : `Gương Video Trực Tiếp · 0:${streamMaxSeconds}`}
                 </span>
               </span>
 
@@ -2100,43 +3333,64 @@ export function LiveVideoMirrorSlot({
                 type="button"
                 data-testid="live-mirror-custom-garment-btn"
                 onClick={() => customGarmentInputRef.current?.click()}
-                className="cursor-pointer rounded-full border border-dashed border-[#EBCF8F]/65 bg-[#241A14]/90 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                className="cursor-pointer rounded-full border border-dashed border-[#FFFFFF]/65 bg-[#18181B]/90 px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
               >
                 + Thử ảnh trang phục bất kỳ
               </button>
             </div>
 
             <div className="my-auto flex max-w-[348px] flex-col items-center gap-3">
-              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#2B2019]/85 font-editorial text-2xl text-[#EBCF8F]">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#FFFFFF]/45 bg-[#27272A]/85 font-editorial text-2xl text-[#FFFFFF]">
                 ✦
               </div>
 
-              <h3 className="font-editorial text-2xl font-light text-[#FBF7EF]">
+              <h3 className="font-editorial text-2xl font-light text-[#FFFFFF]">
                 {phase === 'expired'
                   ? 'Phiên Gương Video Đã Kết Thúc'
-                  : 'Gương Video Trực Tiếp'}
+                  : preferSmoothLocalFirst
+                    ? 'Gương 3D 60 FPS · Cục bộ 0₫'
+                    : 'Gương Video Trực Tiếp'}
               </h3>
 
-              <p className="text-xs leading-relaxed text-[#EBD9B4]/82">
+              <p className="text-xs leading-relaxed text-[#E5E5E5]/82">
                 {statusNote ||
-                  'Ướm thử trực tiếp trang phục theo chuyển động cơ thể — kéo thả ảnh bất kỳ, dán Ctrl+V hoặc quét áo thật qua Camera để thử ngay.'}
+                  (preferSmoothLocalFirst
+                    ? 'Ướm thử 3D mượt 60 FPS ngay trên trình duyệt & máy cục bộ 0₫ (MediaPipe 3D + lưới trang phục 3D / GLB, chỉ xử lý trong RAM) — quay video 5s/10s/15s sạch không HUD, chọn độ ôm Ôm/Vừa/Rộng hoặc tự dệt CatVTON AI HD sau 2,5s!'
+                    : localCpuLiveAvailable
+                      ? 'Ướm thử trực tiếp trên Camera cục bộ 0₫ (xử lý hoàn toàn trong RAM, không lưu ổ cứng) — đổi món tức thì, kéo thả ảnh hoặc quét áo thật qua Cam.'
+                      : 'Ướm thử trực tiếp trang phục theo chuyển động cơ thể — kéo thả ảnh bất kỳ, dán Ctrl+V hoặc quét áo thật qua Camera để thử ngay.')}
               </p>
 
               {!privacyConsent ? (
-                <label className="mt-1 flex w-full cursor-pointer items-start gap-2 rounded-xl border border-[#B08A4A]/40 bg-[#16100C]/85 p-2.5 text-left text-[10.5px] text-[#F4EBDA]/90">
+                <label className="mt-1 flex w-full cursor-pointer items-start gap-2 rounded-xl border border-[#FFFFFF]/40 bg-[#111214]/85 p-2.5 text-left text-[10.5px] text-[#E5E5E5]/90">
                   <input
                     type="checkbox"
                     data-testid="live-mirror-privacy-checkbox"
                     checked={privacyConsent}
                     onChange={(e) => onPrivacyConsentChange(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#EBCF8F]"
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#FFFFFF]"
                   />
                   <span>
-                    Tôi đồng ý bật Gương Video Trực Tiếp giới hạn tối đa{' '}
-                    <strong className="text-[#EBCF8F]">
-                      0:{streamMaxSeconds}
-                    </strong>{' '}
-                    và tự động ngắt camera khi chuyển tab.
+                    {preferSmoothLocalFirst || localCpuLiveAvailable ? (
+                      <>
+                        Tôi đồng ý bật{' '}
+                        <strong className="text-[#FFFFFF]">
+                          {preferSmoothLocalFirst
+                            ? 'Gương 3D 60 FPS Cục Bộ'
+                            : 'Gương Trực Tiếp Cục Bộ'}
+                        </strong>{' '}
+                        (chỉ xử lý khung hình trong RAM, tự xóa sau 15 phút và
+                        tự ngắt camera khi chuyển tab).
+                      </>
+                    ) : (
+                      <>
+                        Tôi đồng ý bật Gương Video Trực Tiếp giới hạn tối đa{' '}
+                        <strong className="text-[#FFFFFF]">
+                          0:{streamMaxSeconds}
+                        </strong>{' '}
+                        và tự động ngắt camera khi chuyển tab.
+                      </>
+                    )}
                   </span>
                 </label>
               ) : null}
@@ -2146,31 +3400,291 @@ export function LiveVideoMirrorSlot({
                   type="button"
                   data-testid="live-mirror-start-btn"
                   disabled={!privacyConsent}
-                  onClick={() => void handleStartCloudWebRtcStream()}
-                  className="w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2.5 text-xs font-semibold tracking-[0.12em] uppercase text-[#1C1410] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={() =>
+                    void (preferSmoothLocalFirst
+                      ? handleStartSmoothLiveMirror()
+                      : localCpuLiveAvailable
+                        ? handleStartLocalCpuLiveMirror()
+                        : handleStartCloudWebRtcStream())
+                  }
+                  className="w-full cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-5 py-2.5 text-xs font-semibold tracking-[0.12em] uppercase text-[#111111] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  Bắt đầu Gương Video (0:{streamMaxSeconds})
+                  {preferSmoothLocalFirst
+                    ? 'Bắt đầu Gương 3D 60 FPS (Cục bộ 0₫)'
+                    : localCpuLiveAvailable
+                      ? 'Bắt đầu Gương Trực Tiếp (Cục bộ 0₫)'
+                      : `Bắt đầu Gương Video (0:${streamMaxSeconds})`}
                 </button>
 
                 <button
                   type="button"
                   data-testid="live-mirror-fallback-offline-btn"
                   onClick={onSwitchToOfflineHd}
-                  className="w-full cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#2B2019] px-5 py-2 text-[11px] font-medium text-[#EBCF8F] transition-all hover:bg-[#38291F]"
+                  className="w-full cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#27272A] px-5 py-2 text-[11px] font-medium text-[#FFFFFF] transition-all hover:bg-[#3F3F46]"
                 >
                   Chuyển sang Thử Ảnh Chuẩn HD
                 </button>
               </div>
             </div>
 
-            <div className="flex w-full items-center justify-between rounded-xl border border-[#B08A4A]/22 bg-[#221813]/75 px-3 py-1.5 font-mono text-[9.5px] text-[#EBD9B4]/75">
-              <span>0:40–0:06 Trắng</span>
-              <span className="text-amber-300">0:05–0:03 Hổ phách</span>
-              <span className="text-rose-300">0:02–0:01 Đỏ</span>
-            </div>
+            {preferSmoothLocalFirst || localCpuLiveAvailable ? (
+              <div className="flex w-full items-center justify-between rounded-xl border border-[#FFFFFF]/22 bg-[#18181B]/75 px-3 py-1.5 font-mono text-[9.5px] text-[#E5E5E5]/80">
+                <span className="text-emerald-300">100% Cục bộ 0₫</span>
+                <span>MediaPipe · 60 FPS</span>
+                <span>Chỉ lưu tạm RAM</span>
+              </div>
+            ) : (
+              <div className="flex w-full items-center justify-between rounded-xl border border-[#FFFFFF]/22 bg-[#18181B]/75 px-3 py-1.5 font-mono text-[9.5px] text-[#E5E5E5]/75">
+                <span>0:40–0:06 Trắng</span>
+                <span className="text-amber-300">0:05–0:03 Hổ phách</span>
+                <span className="text-rose-300">0:02–0:01 Đỏ</span>
+              </div>
+            )}
           </div>
         )}
       </div>
+
+      {/* External Dock BELOW the 3:4 Mirror Viewport (keeps 100% of torso/outfit unobstructed + Zero-HUD recording stop bar) */}
+      {(isSmoothLive || isLocalCpuLive || phase === 'live') ? (
+        <div
+          data-testid="live-mirror-external-dock"
+          className="w-full max-w-[440px] shrink-0 space-y-1.5 rounded-xl border border-[#FFFFFF]/35 bg-[#111214] p-2 text-[#FFFFFF]"
+        >
+          {isSmoothLive ? (
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              {/* 1-Click Fit Preset Selector (Ôm / Vừa / Rộng) */}
+              <div
+                role="group"
+                aria-label="Chọn phom đồ 3D"
+                data-testid="live-mirror-fit-preset-group"
+                className="inline-flex items-center rounded-full border border-[#FFFFFF]/45 bg-[#111214] p-0.5 text-[9.5px]"
+              >
+                {FIT_MODE_OPTIONS.map((opt) => {
+                  const selected = fitMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`live-mirror-fit-${opt.id}`}
+                      aria-pressed={selected}
+                      onClick={() => setFitMode(opt.id)}
+                      className={`cursor-pointer rounded-full px-2 py-0.5 font-medium whitespace-nowrap transition-colors ${
+                        selected
+                          ? 'bg-[#FFFFFF] font-semibold text-[#111111]'
+                          : 'text-[#E5E5E5] hover:text-[#FFFFFF]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Zero-HUD Video Duration (5s / 10s / 15s) + Record/Stop Countdown */}
+              {canRecordCanvas ? (
+                <div className="inline-flex items-center gap-1">
+                  {!smoothRecording ? (
+                    <div
+                      role="group"
+                      aria-label="Thời lượng quay video"
+                      data-testid="live-mirror-record-duration-group"
+                      className="inline-flex items-center rounded-full border border-[#FFFFFF]/40 bg-[#111214] p-0.5 font-mono text-[9px]"
+                    >
+                      {RECORD_DURATION_OPTIONS.map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          data-testid={`live-mirror-duration-${sec}s`}
+                          aria-pressed={recordDurationSec === sec}
+                          onClick={() => {
+                            setRecordDurationSec(sec);
+                            setSmoothRecRemainingSec(sec);
+                          }}
+                          className={`cursor-pointer rounded-full px-1.5 py-0.5 whitespace-nowrap tabular-nums transition-colors ${
+                            recordDurationSec === sec
+                              ? 'bg-[#27272A] font-semibold text-[#FFFFFF]'
+                              : 'text-[#E5E5E5]/75 hover:text-[#FFFFFF]'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-testid="live-mirror-record-5s-btn"
+                    onClick={() => void handleToggleSmoothRecord5s()}
+                    className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[9.5px] font-semibold whitespace-nowrap tabular-nums transition-colors ${
+                      smoothRecording
+                        ? 'border-rose-400 bg-rose-950 text-rose-200 animate-pulse'
+                        : 'border-rose-400/60 bg-[#18181B] text-rose-200 hover:bg-rose-500 hover:text-white'
+                    }`}
+                  >
+                    {smoothRecording
+                      ? `■ Đang quay ${smoothRecRemainingSec}s · Dừng`
+                      : `● Quay ${recordDurationSec}s`}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate font-medium tracking-[0.1em] uppercase text-[#FFFFFF]">
+                Hot-Swap · Kéo thả ảnh / Ctrl+V / Quét Cam
+              </span>
+              {activeGarments.length > 1 ? (
+                <span
+                  data-testid="live-mirror-outfit-sheet-badge"
+                  className="shrink-0 rounded-full border border-[#FFFFFF]/60 bg-[#27272A] px-2 py-0.5 font-mono text-[9px] font-semibold text-[#FFFFFF]"
+                >
+                  ✦ Phối {activeGarments.length} món
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1">
+              {isSmoothLive ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="live-mirror-capture-to-catvton-btn"
+                    disabled={hdHandoffPending}
+                    onClick={handleCaptureToHdCatVtonClick}
+                    className="cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-2.5 py-0.5 text-[9.5px] font-semibold whitespace-nowrap text-[#111111] shadow-sm transition-all hover:brightness-105 disabled:cursor-wait disabled:opacity-65"
+                  >
+                    {hdHandoffPending
+                      ? 'Đang chuyển CatVTON HD...'
+                      : '✦ Chụp & Dệt CatVTON AI Thật'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-mirror-auto-hd-stillness-toggle"
+                    aria-pressed={autoHdOnStillness}
+                    onClick={() => setAutoHdOnStillness((prev) => !prev)}
+                    title="Tự động chụp & dệt CatVTON AI HD khi giữ dáng đứng yên 2,5 giây"
+                    className={`cursor-pointer rounded-full border px-2 py-0.5 font-mono text-[9px] whitespace-nowrap transition-colors ${
+                      autoHdOnStillness
+                        ? 'border-[#FFFFFF] bg-[#27272A] font-semibold text-[#FFFFFF]'
+                        : 'border-[#FFFFFF]/35 bg-[#111214] text-[#E5E5E5]/75 hover:border-[#FFFFFF]/60'
+                    }`}
+                  >
+                    {autoHdOnStillness ? '✓ Tự dệt HD 2,5s' : 'Tự dệt HD 2,5s'}
+                  </button>
+                </>
+              ) : isLocalCpuLive ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="live-mirror-capture-to-catvton-btn"
+                    disabled={hdHandoffPending}
+                    onClick={handleCaptureToHdCatVtonClick}
+                    className="cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-2.5 py-0.5 text-[9.5px] font-semibold whitespace-nowrap text-[#111111] transition-all hover:brightness-105 disabled:cursor-wait disabled:opacity-65"
+                  >
+                    {hdHandoffPending
+                      ? 'Đang chuyển CatVTON HD...'
+                      : '✦ Chụp & Dệt CatVTON AI Thật'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-mirror-cpu-refresh-btn"
+                    disabled={cpuSynthesizing}
+                    onClick={() =>
+                      void runCpuLiveFrameCaptureAndSynthesize({
+                        forceCancelPrevious: true,
+                      })
+                    }
+                    className="cursor-pointer rounded-full border border-[#FFFFFF]/80 bg-[#27272A] px-2.5 py-0.5 text-[9.5px] font-semibold text-[#FFFFFF] transition-all hover:bg-[#3F3F46] disabled:opacity-60"
+                  >
+                    {cpuSynthesizing ? 'Đang ướm...' : '↻ Ướm khung này'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-mirror-cpu-autosync-toggle"
+                    aria-pressed={cpuAutoSync}
+                    onClick={() => setCpuAutoSync((prev) => !prev)}
+                    className={`cursor-pointer rounded-full border px-2 py-0.5 font-mono text-[9px] transition-colors ${
+                      cpuAutoSync
+                        ? 'border-[#FFFFFF]/70 bg-[#27272A] text-[#FFFFFF]'
+                        : 'border-[#FFFFFF]/30 bg-[#111214] text-[#E5E5E5]/65'
+                    }`}
+                  >
+                    {cpuAutoSync ? '✓ Tự cập nhật' : 'Tự cập nhật: Tắt'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="live-mirror-auto-capture-toggle"
+                  aria-pressed={autoCaptureOnFinish}
+                  onClick={() => setAutoCaptureOnFinish((prev) => !prev)}
+                  title="Tự động chọn khung hình sắc nét nhất khi đồng hồ chạm 0:00"
+                  className={`cursor-pointer rounded-full border px-2 py-0.5 font-mono text-[9px] transition-colors ${
+                    autoCaptureOnFinish
+                      ? 'border-[#FFFFFF]/70 bg-[#27272A] text-[#FFFFFF]'
+                      : 'border-[#FFFFFF]/30 bg-[#111214] text-[#E5E5E5]/65'
+                  }`}
+                >
+                  {autoCaptureOnFinish ? '✓ Tự chụp 0:00' : 'Tự chụp 0:00: Tắt'}
+                </button>
+              )}
+              {!isSmoothLive ? (
+                <span className="hidden font-mono text-[9.5px] text-[#E5E5E5]/80 sm:inline">
+                  {connectionLabel}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+            <button
+              type="button"
+              onClick={() => setScannerOpen(true)}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[#FFFFFF]/80 bg-[#27272A] px-2.5 py-1 text-[10px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
+            >
+              <span>📷 Quét áo thật qua Cam</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="live-mirror-custom-garment-btn"
+              onClick={() => customGarmentInputRef.current?.click()}
+              title="Tải lên, kéo thả ảnh hoặc dán (Ctrl+V) bất kỳ ảnh trang phục nào vào gương"
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-dashed border-[#FFFFFF]/75 bg-[#27272A] px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
+            >
+              <span>+ Thử ảnh bất kỳ</span>
+            </button>
+
+            {quickSwapGarments.slice(0, 6).map((item) => {
+              const active = primaryGarment?.productId === item.productId;
+              const swapping = hotSwappingId === item.productId;
+              return (
+                <button
+                  key={item.productId}
+                  type="button"
+                  data-testid={`live-hotswap-${item.productId}`}
+                  onClick={() => handleHotSwapClick(item)}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] transition-all ${
+                    active
+                      ? 'border-[#FFFFFF] bg-[#FFFFFF] font-semibold text-[#111111]'
+                      : 'border-[#FFFFFF]/35 bg-[#18181B] text-[#FFFFFF]/85 hover:border-[#FFFFFF]'
+                  }`}
+                >
+                  <span
+                    className="h-2.5 w-2.5 rounded-full border border-black/25"
+                    style={{ backgroundColor: item.colorHex }}
+                  />
+                  <span className="max-w-[96px] truncate">
+                    {swapping ? 'Đang đổi...' : item.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -9,45 +9,123 @@ import {
   EInvoiceStatus,
   normalizeVietnamTaxCode,
   OrderStatus,
+  PaymentMethod,
   ReceiptType,
   validateVietnamTaxCode,
   type BuyerVatInfo,
   type EInvoiceDTO,
   type PaymentReceiptDTO,
+  type PaymentReceiptLineItem,
 } from '@atelier/contracts';
 import { PaginationBar } from '@/components/PaginationBar';
 import { usePagination } from '@/hooks/usePagination';
 import { apiDownloadFile, apiFetch, getStoredSession } from '@/lib/api-client';
 import { FORMAT_VND } from '@/lib/catalog-data';
+import {
+  buildTryVibeReceiptViewModelFromDto,
+  TryVibeReceiptPreviewModal,
+  type TryVibeReceiptViewModel,
+} from './TryVibeReceiptDocumentView';
 
 export interface OrderTaxDocumentsSectionProps {
   mode: 'detail' | 'lookup';
   orderCode: string;
   orderStatus: OrderStatus;
+  paymentMethod?: string;
   createdAt: string;
   paidAt?: string | null;
   vatInvoiceRequested?: boolean;
   buyerVatInfo?: BuyerVatInfo | null;
   vatRequestDeadlineAt?: string | null;
   defaultBuyerName?: string;
+  defaultBuyerPhone?: string | null;
   defaultBuyerEmail?: string | null;
   defaultBuyerAddress?: string;
+  fallbackItems?: ReadonlyArray<PaymentReceiptLineItem>;
+  orderSubtotalVnd?: number | null;
+  orderDiscountVnd?: number | null;
+  orderShippingFeeVnd?: number | null;
   /** Required when `mode === 'lookup'` for verified public document access. */
   lookupContact?: string;
+  /** Monotonic trigger bumped when parent receives realtime order/tax updates. */
+  refreshTrigger?: number;
   /** Callback invoked after a post-order VAT request succeeds so parent can refresh order state. */
   onVatRequested?: () => void | Promise<void>;
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export interface Warranty365Status {
+  state: 'inactive' | 'pending' | 'active' | 'expired';
+  remainingWarrantyDays: number;
+  remainingExchangeDays: number;
+  expiresAtIso: string | null;
+}
+
+export function computeWarranty365Status(
+  status: OrderStatus,
+  deliveredAt?: string | null,
+  fallbackIso?: string | null,
+  nowMs: number = Date.now(),
+): Warranty365Status {
+  if (
+    status === OrderStatus.CANCELLED ||
+    status === OrderStatus.FAILED_OUT_OF_STOCK ||
+    status === OrderStatus.LATE_PAYMENT_NEEDS_REFUND
+  ) {
+    return {
+      state: 'inactive',
+      remainingWarrantyDays: 0,
+      remainingExchangeDays: 0,
+      expiresAtIso: null,
+    };
+  }
+  const isDelivered =
+    status === OrderStatus.DELIVERED || status === OrderStatus.COMPLETED;
+  if (!isDelivered) {
+    return {
+      state: 'pending',
+      remainingWarrantyDays: 365,
+      remainingExchangeDays: 14,
+      expiresAtIso: null,
+    };
+  }
+  const parsedDelivered = deliveredAt ? Date.parse(deliveredAt) : NaN;
+  const parsedFallback = fallbackIso ? Date.parse(fallbackIso) : NaN;
+  const baseMs = Number.isFinite(parsedDelivered)
+    ? parsedDelivered
+    : parsedFallback;
+  if (!Number.isFinite(baseMs)) {
+    return {
+      state: 'active',
+      remainingWarrantyDays: 0,
+      remainingExchangeDays: 0,
+      expiresAtIso: null,
+    };
+  }
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const elapsedDays = Math.max(0, Math.floor((safeNowMs - baseMs) / MS_PER_DAY));
+  const remainingWarrantyDays = Math.max(0, 365 - elapsedDays);
+  const remainingExchangeDays = Math.max(0, 14 - elapsedDays);
+  const expiresAtIso = new Date(baseMs + 365 * MS_PER_DAY).toISOString();
+  return {
+    state: remainingWarrantyDays > 0 ? 'active' : 'expired',
+    remainingWarrantyDays,
+    remainingExchangeDays,
+    expiresAtIso,
+  };
+}
+
 const RECEIPT_TYPE_LABELS_VI: Record<string, string> = {
-  [ReceiptType.PAYMENT]: 'Biên lai Thanh toán',
+  [ReceiptType.PAYMENT]: 'Biên lai Bán hàng',
   [ReceiptType.COD_COLLECTED]: 'Biên lai Thu hộ COD',
-  [ReceiptType.REFUND_VOUCHER]: 'Phiếu Hoàn tiền (RMA)',
+  [ReceiptType.REFUND_VOUCHER]: 'Biên lai Hoàn tiền (RMA)',
 };
 
 const EINVOICE_KIND_LABELS_VI: Record<string, { label: string; badgeClass: string }> = {
   [EInvoiceKind.ORIGINAL]: {
-    label: 'HĐĐT Gốc',
-    badgeClass: 'border-[#B08A4A]/50 bg-[#1C1410] text-[#EBCF8F]',
+    label: 'HĐĐT GTGT Gốc',
+    badgeClass: 'border-[#111111] bg-[#111111] text-[#FFFFFF]',
   },
   [EInvoiceKind.ADJUSTMENT_DECREASE]: {
     label: 'HĐĐT Điều chỉnh giảm (RMA)',
@@ -66,11 +144,11 @@ const EINVOICE_KIND_LABELS_VI: Record<string, { label: string; badgeClass: strin
 const EINVOICE_STATUS_LABELS_VI: Record<string, { label: string; badgeClass: string }> = {
   [EInvoiceStatus.REQUESTED]: {
     label: 'Đã tiếp nhận yêu cầu',
-    badgeClass: 'border-[#B08A4A]/40 bg-[#FBF7EF] text-[#5C431C]',
+    badgeClass: 'border-[#E5E5E3] bg-[#F6F6F5] text-[#111111]',
   },
   [EInvoiceStatus.DRAFT]: {
     label: 'Bản nháp',
-    badgeClass: 'border-[#B08A4A]/35 bg-white text-[#6B5B4C]',
+    badgeClass: 'border-[#E5E5E3] bg-[#FFFFFF] text-[#666660]',
   },
   [EInvoiceStatus.ISSUED_XML]: {
     label: 'Đã tạo XML TT 78',
@@ -78,11 +156,11 @@ const EINVOICE_STATUS_LABELS_VI: Record<string, { label: string; badgeClass: str
   },
   [EInvoiceStatus.CQT_SIGNED]: {
     label: 'Đã cấp mã CQT',
-    badgeClass: 'border-emerald-400/70 bg-emerald-50 text-emerald-900',
+    badgeClass: 'border-[#15803D]/35 bg-[#F0FDF4] text-[#15803D]',
   },
   [EInvoiceStatus.SENT_TO_BUYER]: {
     label: 'Đã cấp mã CQT & gửi Email',
-    badgeClass: 'border-emerald-500/70 bg-emerald-50 text-emerald-950',
+    badgeClass: 'border-[#15803D]/40 bg-[#F0FDF4] text-[#15803D]',
   },
   [EInvoiceStatus.ADJUSTED]: {
     label: 'Đã có HĐ Điều chỉnh',
@@ -94,19 +172,37 @@ const EINVOICE_STATUS_LABELS_VI: Record<string, { label: string; badgeClass: str
   },
   [EInvoiceStatus.CANCELLED]: {
     label: 'Đã hủy (Mẫu 04/SS-HĐĐT)',
-    badgeClass: 'border-[#8B2E2E]/40 bg-[#FFF5F4] text-[#8B2E2E]',
+    badgeClass: 'border-[#C81E1E]/35 bg-[#FEF2F2] text-[#C81E1E]',
   },
 };
 
-function extractArray<T>(payload: unknown): T[] {
+function extractReceiptsFromPayload(payload: unknown): PaymentReceiptDTO[] {
   if (Array.isArray(payload)) {
-    return payload as T[];
+    return payload as PaymentReceiptDTO[];
   }
   if (payload && typeof payload === 'object') {
     const rec = payload as Record<string, unknown>;
-    const list = rec.items ?? rec.einvoices ?? rec.receipts;
-    if (Array.isArray(list)) {
-      return list as T[];
+    if (Array.isArray(rec.receipts)) {
+      return rec.receipts as PaymentReceiptDTO[];
+    }
+    if (Array.isArray(rec.items)) {
+      return rec.items as PaymentReceiptDTO[];
+    }
+  }
+  return [];
+}
+
+function extractEinvoicesFromPayload(payload: unknown): EInvoiceDTO[] {
+  if (Array.isArray(payload)) {
+    return payload as EInvoiceDTO[];
+  }
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    if (Array.isArray(rec.einvoices)) {
+      return rec.einvoices as EInvoiceDTO[];
+    }
+    if (Array.isArray(rec.items)) {
+      return rec.items as EInvoiceDTO[];
     }
   }
   return [];
@@ -127,15 +223,22 @@ export function OrderTaxDocumentsSection({
   mode,
   orderCode,
   orderStatus,
+  paymentMethod = '',
   createdAt,
   paidAt,
   vatInvoiceRequested = false,
   buyerVatInfo = null,
   vatRequestDeadlineAt = null,
   defaultBuyerName = '',
+  defaultBuyerPhone = null,
   defaultBuyerEmail = null,
   defaultBuyerAddress = '',
+  fallbackItems,
+  orderSubtotalVnd = null,
+  orderDiscountVnd = null,
+  orderShippingFeeVnd = null,
   lookupContact = '',
+  refreshTrigger = 0,
   onVatRequested,
 }: OrderTaxDocumentsSectionProps) {
   const [receipts, setReceipts] = useState<PaymentReceiptDTO[]>([]);
@@ -144,6 +247,10 @@ export function OrderTaxDocumentsSection({
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [docError, setDocError] = useState<string | null>(null);
   const [docSuccess, setDocSuccess] = useState<string | null>(null);
+
+  // Soft receipt preview modal state
+  const [previewReceiptDto, setPreviewReceiptDto] =
+    useState<PaymentReceiptDTO | null>(null);
 
   // Inline post-order VAT request form
   const [vatFormOpen, setVatFormOpen] = useState(false);
@@ -165,7 +272,12 @@ export function OrderTaxDocumentsSection({
   const [vatError, setVatError] = useState<string | null>(null);
   const [vatSuccess, setVatSuccess] = useState<string | null>(null);
   const [localVatRequested, setLocalVatRequested] = useState(vatInvoiceRequested);
+  const [serverVatDeadlineIso, setServerVatDeadlineIso] = useState<string | null>(
+    vatRequestDeadlineAt,
+  );
   const [nowMs, setNowMs] = useState<number | null>(null);
+
+  const vatFormContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setNowMs(Date.now());
@@ -175,12 +287,16 @@ export function OrderTaxDocumentsSection({
     setLocalVatRequested(vatInvoiceRequested);
   }, [vatInvoiceRequested]);
 
+  useEffect(() => {
+    setServerVatDeadlineIso(vatRequestDeadlineAt);
+  }, [vatRequestDeadlineAt]);
+
   const effectiveDeadlineIso = useMemo(() => {
-    if (vatRequestDeadlineAt) return vatRequestDeadlineAt;
+    if (serverVatDeadlineIso) return serverVatDeadlineIso;
     const createdMs = Date.parse(createdAt);
     if (!Number.isFinite(createdMs)) return null;
     return new Date(createdMs + 24 * 60 * 60 * 1000).toISOString();
-  }, [createdAt, vatRequestDeadlineAt]);
+  }, [createdAt, serverVatDeadlineIso]);
 
   const deadlineMs = useMemo(() => {
     if (!effectiveDeadlineIso) return null;
@@ -212,9 +328,12 @@ export function OrderTaxDocumentsSection({
       }
       const qs = params.toString();
       return {
+        hasJwt: false,
         receiptsList: `/bff/v1/storefront/orders/lookup/receipts?${qs}`,
-        receiptPdf: (receiptId?: string) =>
-          `/bff/v1/storefront/orders/lookup/receipt-pdf?${qs}${receiptId ? `&receiptId=${encodeURIComponent(receiptId)}` : ''}`,
+        receiptPdf: (rec?: PaymentReceiptDTO | null) =>
+          `/bff/v1/storefront/orders/lookup/receipt-pdf?${qs}${rec?.id ? `&receiptId=${encodeURIComponent(rec.id)}` : ''}`,
+        receiptPdfFallback: (rec?: PaymentReceiptDTO | null) =>
+          `/bff/v1/storefront/orders/lookup/receipt-pdf?${qs}${rec?.id ? `&receiptId=${encodeURIComponent(rec.id)}` : ''}`,
         einvoiceList: `/bff/v1/storefront/orders/lookup/einvoice?${qs}`,
         einvoicePdf: (einvoiceId?: string) =>
           `/bff/v1/storefront/orders/lookup/einvoice/pdf?${qs}${einvoiceId ? `&einvoiceId=${encodeURIComponent(einvoiceId)}` : ''}`,
@@ -231,9 +350,14 @@ export function OrderTaxDocumentsSection({
       : `/bff/v1/storefront/orders/${encodeURIComponent(orderCode)}`;
 
     return {
+      hasJwt,
       receiptsList: `${prefix}/receipts`,
-      receiptPdf: (receiptId?: string) =>
-        `${prefix}/receipt-pdf${receiptId ? `?receiptId=${encodeURIComponent(receiptId)}` : ''}`,
+      receiptPdf: (rec?: PaymentReceiptDTO | null) =>
+        hasJwt && rec?.receiptNumber
+          ? `${prefix}/receipts/${encodeURIComponent(rec.receiptNumber)}/pdf`
+          : `${prefix}/receipt-pdf${rec?.id ? `?receiptId=${encodeURIComponent(rec.id)}` : ''}`,
+      receiptPdfFallback: (rec?: PaymentReceiptDTO | null) =>
+        `${prefix}/receipt-pdf${rec?.id ? `?receiptId=${encodeURIComponent(rec.id)}` : ''}`,
       einvoiceList: `${prefix}/einvoice`,
       einvoicePdf: (einvoiceId?: string) =>
         `${prefix}/einvoice/pdf${einvoiceId ? `?einvoiceId=${encodeURIComponent(einvoiceId)}` : ''}`,
@@ -253,52 +377,81 @@ export function OrderTaxDocumentsSection({
     setLoadingDocs(true);
     const urls = buildUrls();
     const [receiptRes, einvoiceRes] = await Promise.all([
-      apiFetch<PaymentReceiptDTO[] | { items?: PaymentReceiptDTO[] }>(urls.receiptsList, {
+      apiFetch<unknown>(urls.receiptsList, {
         skipAuthRefresh: urls.skipAuthRefresh,
       }),
-      apiFetch<EInvoiceDTO[] | { items?: EInvoiceDTO[] }>(urls.einvoiceList, {
+      apiFetch<unknown>(urls.einvoiceList, {
         skipAuthRefresh: urls.skipAuthRefresh,
       }),
     ]);
 
     if (receiptRes.ok && receiptRes.data) {
-      setReceipts(extractArray<PaymentReceiptDTO>(receiptRes.data));
+      setReceipts(extractReceiptsFromPayload(receiptRes.data));
+      if (typeof receiptRes.data === 'object' && !Array.isArray(receiptRes.data)) {
+        const recObj = receiptRes.data as Record<string, unknown>;
+        if (typeof recObj.vatInvoiceRequested === 'boolean') {
+          setLocalVatRequested((prev) => prev || Boolean(recObj.vatInvoiceRequested));
+        }
+        if (typeof recObj.vatRequestDeadlineAt === 'string') {
+          setServerVatDeadlineIso(recObj.vatRequestDeadlineAt);
+        }
+      }
     } else {
       setReceipts([]);
     }
 
-    if (einvoiceRes.ok && einvoiceRes.data) {
-      setEinvoices(extractArray<EInvoiceDTO>(einvoiceRes.data));
-    } else {
-      setEinvoices([]);
-    }
+    const einvoicesFromSeparate =
+      einvoiceRes.ok && einvoiceRes.data
+        ? extractEinvoicesFromPayload(einvoiceRes.data)
+        : [];
+    const einvoicesFromCombined =
+      receiptRes.ok &&
+      receiptRes.data &&
+      typeof receiptRes.data === 'object' &&
+      !Array.isArray(receiptRes.data) &&
+      Array.isArray((receiptRes.data as Record<string, unknown>).einvoices)
+        ? extractEinvoicesFromPayload(receiptRes.data)
+        : [];
+
+    setEinvoices(
+      einvoicesFromSeparate.length > 0
+        ? einvoicesFromSeparate
+        : einvoicesFromCombined,
+    );
 
     setLoadingDocs(false);
   }, [buildUrls, lookupContact, mode]);
 
   useEffect(() => {
     void fetchDocuments();
-  }, [fetchDocuments]);
+  }, [fetchDocuments, orderStatus, paidAt, refreshTrigger]);
 
   const handleDownload = async (
     key: string,
     url: string,
     fallbackFilename: string,
+    secondaryFallbackUrl?: string,
   ) => {
     setDownloadingKey(key);
     setDocError(null);
     setDocSuccess(null);
 
     const urls = buildUrls();
-    const res = await apiDownloadFile(url, fallbackFilename, {
+    let res = await apiDownloadFile(url, fallbackFilename, {
       skipAuthRefresh: urls.skipAuthRefresh,
     });
+
+    if (!res.ok && secondaryFallbackUrl && secondaryFallbackUrl !== url) {
+      res = await apiDownloadFile(secondaryFallbackUrl, fallbackFilename, {
+        skipAuthRefresh: urls.skipAuthRefresh,
+      });
+    }
 
     setDownloadingKey(null);
     if (!res.ok) {
       setDocError(
         res.error?.message ||
-          'Chứng từ chưa sẵn sàng để tải xuống. Biên lai sẽ tự động tạo ngay khi đơn hàng thanh toán thành công.',
+          'Chứng từ chưa sẵn sàng để tải xuống. Biên lai sẽ tự động tạo ngay khi đơn hàng hoàn tất thanh toán.',
       );
       return;
     }
@@ -311,6 +464,17 @@ export function OrderTaxDocumentsSection({
     if (!raw) return null;
     return validateVietnamTaxCode(raw);
   }, [vatTaxCode]);
+
+  const handleOpenVatRequestForm = () => {
+    setVatError(null);
+    setVatFormOpen(true);
+    window.setTimeout(() => {
+      vatFormContainerRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+    }, 60);
+  };
 
   const handleSubmitVatRequest = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -330,7 +494,7 @@ export function OrderTaxDocumentsSection({
     if (!parsed.success) {
       setVatError(
         parsed.error.issues[0]?.message ||
-          'Thông tin hóa đơn VAT chưa hợp lệ. Vui lòng kiểm tra Mã số thuế và tên đơn vị.',
+          'Thông tin hóa đơn VAT chưa hợp lệ. Vui lòng kiểm tra Mã số thuế (10 số hoặc 10-3 số) và tên đơn vị.',
       );
       return;
     }
@@ -359,7 +523,7 @@ export function OrderTaxDocumentsSection({
     if (!res.ok) {
       setVatError(
         res.error?.message ||
-          'Không thể gửi yêu cầu xuất Hóa đơn VAT bổ sung lúc này. Vui lòng kiểm tra lại thời hạn hoặc thử lại sau.',
+          'Không thể gửi yêu cầu xuất Hóa đơn VAT bổ sung lúc này. Vui lòng kiểm tra lại thời hạn 24h hoặc thử lại sau.',
       );
       return;
     }
@@ -368,14 +532,23 @@ export function OrderTaxDocumentsSection({
     setVatFormOpen(false);
     setVatSuccess(
       res.data?.invoiceNumber
-        ? `Đã phát hành Hóa đơn Điện tử ${res.data.symbol}-${res.data.invoiceNumber} (CQT: ${res.data.cqtCode ?? 'đang cấp mã'}). Bạn có thể tải PDF & XML ngay bên dưới.`
-        : 'Đã ghi nhận yêu cầu xuất Hóa đơn Điện tử (VAT) bổ sung thành công!',
+        ? `Đã phát hành Hóa đơn Điện tử GTGT ${res.data.symbol}-${res.data.invoiceNumber} (CQT: ${res.data.cqtCode ?? 'đang cấp mã'}). Bạn có thể tải PDF & XML ngay bên dưới.`
+        : 'Đã ghi nhận yêu cầu xuất Hóa đơn Điện tử GTGT (VAT) thành công!',
     );
     await fetchDocuments();
     if (onVatRequested) {
       await onVatRequested();
     }
   };
+
+  const saleReceipts = useMemo(
+    () => receipts.filter((r) => r.receiptType !== ReceiptType.REFUND_VOUCHER),
+    [receipts],
+  );
+  const refundReceipts = useMemo(
+    () => receipts.filter((r) => r.receiptType === ReceiptType.REFUND_VOUCHER),
+    [receipts],
+  );
 
   const originalInvoices = useMemo(
     () => einvoices.filter((inv) => inv.invoiceKind === EInvoiceKind.ORIGINAL),
@@ -385,10 +558,21 @@ export function OrderTaxDocumentsSection({
     () => einvoices.filter((inv) => inv.invoiceKind !== EInvoiceKind.ORIGINAL),
     [einvoices],
   );
-  const receiptsBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const saleReceiptsBoxRef = useRef<HTMLDivElement | null>(null);
+  const originalInvoicesBoxRef = useRef<HTMLDivElement | null>(null);
+  const refundReceiptsBoxRef = useRef<HTMLDivElement | null>(null);
   const adjustmentsBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const receiptsPagination = usePagination(receipts, {
+  const saleReceiptsPagination = usePagination(saleReceipts, {
+    initialPageSize: 5,
+    resetDeps: [orderCode],
+  });
+  const originalInvoicesPagination = usePagination(originalInvoices, {
+    initialPageSize: 5,
+    resetDeps: [orderCode],
+  });
+  const refundReceiptsPagination = usePagination(refundReceipts, {
     initialPageSize: 5,
     resetDeps: [orderCode],
   });
@@ -396,15 +580,18 @@ export function OrderTaxDocumentsSection({
     initialPageSize: 5,
     resetDeps: [orderCode],
   });
-  const primaryReceipt =
-    receipts.find((r) => r.receiptType === ReceiptType.PAYMENT) ??
-    receipts.find((r) => r.receiptType === ReceiptType.COD_COLLECTED) ??
-    receipts[0] ??
+
+  const primarySaleReceipt =
+    saleReceipts.find((r) => r.receiptType === ReceiptType.PAYMENT) ??
+    saleReceipts.find((r) => r.receiptType === ReceiptType.COD_COLLECTED) ??
+    saleReceipts[0] ??
     null;
 
   const isOrderCancelledOrFailed =
     orderStatus === OrderStatus.CANCELLED ||
     orderStatus === OrderStatus.FAILED_OUT_OF_STOCK;
+
+  const isCodOrder = paymentMethod.trim().toUpperCase() === PaymentMethod.COD;
 
   const canShowAdditionalVatRequest =
     !isOrderCancelledOrFailed &&
@@ -412,59 +599,271 @@ export function OrderTaxDocumentsSection({
     originalInvoices.length === 0 &&
     isDeadlineOpen;
 
+  const previewViewModel = useMemo<TryVibeReceiptViewModel | null>(() => {
+    if (!previewReceiptDto) return null;
+    return buildTryVibeReceiptViewModelFromDto(previewReceiptDto, {
+      buyerName: defaultBuyerName || null,
+      buyerPhone: defaultBuyerPhone || null,
+      buyerEmail: defaultBuyerEmail || null,
+      buyerAddress: defaultBuyerAddress || null,
+      buyerVatInfo,
+      parentReceiptNumber:
+        previewReceiptDto.receiptType === ReceiptType.REFUND_VOUCHER
+          ? primarySaleReceipt?.receiptNumber ?? null
+          : null,
+      fallbackItems,
+      subtotalVnd: orderSubtotalVnd,
+      discountVnd: orderDiscountVnd,
+      shippingFeeVnd: orderShippingFeeVnd,
+    });
+  }, [
+    buyerVatInfo,
+    defaultBuyerAddress,
+    defaultBuyerEmail,
+    defaultBuyerName,
+    defaultBuyerPhone,
+    fallbackItems,
+    orderDiscountVnd,
+    orderShippingFeeVnd,
+    orderSubtotalVnd,
+    previewReceiptDto,
+    primarySaleReceipt?.receiptNumber,
+  ]);
+
   const urls = buildUrls();
+
+  const renderSaleReceiptCard = (rec: PaymentReceiptDTO) => (
+    <article
+      key={rec.id}
+      data-testid="order-receipt-row"
+      className="flex flex-col justify-between rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] p-4 text-xs shadow-xs"
+    >
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E5E3] pb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#111111]">
+              {RECEIPT_TYPE_LABELS_VI[rec.receiptType] ?? 'Biên lai Bán hàng'}
+            </span>
+            <span className="whitespace-nowrap rounded-lg border border-[#15803D]/35 bg-[#F0FDF4] px-2.5 py-0.5 text-[10px] font-semibold text-[#15803D]">
+              ĐÃ THANH TOÁN ✓
+            </span>
+          </div>
+          <Link
+            href={`/bien-lai/${encodeURIComponent(rec.publicVerifyToken)}`}
+            data-testid="verify-receipt-qr-link"
+            className="whitespace-nowrap font-mono text-[10.5px] font-semibold text-[#111111] underline underline-offset-4 hover:text-[#666660]"
+          >
+            Xác thực QR →
+          </Link>
+        </div>
+
+        <h3 className="mt-2.5 text-lg font-semibold tracking-tight text-[#111111]">
+          Số biên lai <span className="font-mono whitespace-nowrap tabular-nums">{rec.receiptNumber}</span>
+        </h3>
+        <p className="mt-1 text-[11px] tabular-nums text-[#666660]">
+          Số tiền thanh toán:{' '}
+          <strong className="whitespace-nowrap font-mono text-sm text-[#111111]">
+            {FORMAT_VND(rec.amountVnd)}
+          </strong>{' '}
+          · Ngày thanh toán{' '}
+          <span className="whitespace-nowrap tabular-nums">
+            {new Date(rec.paidAt || rec.createdAt).toLocaleString('vi-VN')}
+          </span>
+        </p>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2 pt-1">
+        <button
+          type="button"
+          data-testid="preview-soft-receipt-btn"
+          onClick={() => setPreviewReceiptDto(rec)}
+          className="whitespace-nowrap rounded-lg bg-[#111111] px-4 py-2 text-[11px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A]"
+        >
+          Xem biên lai bản mềm
+        </button>
+
+        <button
+          type="button"
+          data-testid="download-receipt-pdf-btn"
+          disabled={downloadingKey === `rec-${rec.id}`}
+          onClick={() =>
+            void handleDownload(
+              `rec-${rec.id}`,
+              urls.receiptPdf(rec),
+              `Bien-lai-TryVibe-${rec.receiptNumber}.pdf`,
+              urls.receiptPdfFallback(rec),
+            )
+          }
+          className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] px-4 py-2 text-[11px] font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5] disabled:opacity-50"
+        >
+          {downloadingKey === `rec-${rec.id}`
+            ? 'Đang tải...'
+            : 'Tải Biên lai (PDF)'}
+        </button>
+
+        {canShowAdditionalVatRequest && rec.id === primarySaleReceipt?.id ? (
+          <button
+            type="button"
+            data-testid="request-vat-einvoice-btn"
+            onClick={handleOpenVatRequestForm}
+            className="whitespace-nowrap rounded-lg border border-[#D4D4D0] bg-[#F6F6F5] px-3.5 py-2 text-[11px] font-semibold text-[#111111] transition-colors hover:bg-[#111111] hover:text-[#FFFFFF]"
+          >
+            Yêu cầu xuất Hóa đơn VAT
+          </button>
+        ) : null}
+      </div>
+    </article>
+  );
+
+  const renderOriginalEinvoiceCard = (inv: EInvoiceDTO) => {
+    const statusMeta = EINVOICE_STATUS_LABELS_VI[inv.status] ?? {
+      label: inv.status,
+      badgeClass: 'border-[#E5E5E3] bg-[#FFFFFF] text-[#111111]',
+    };
+    return (
+      <article
+        key={inv.id}
+        data-testid="original-einvoice-card"
+        className="flex flex-col justify-between rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] p-4 text-xs shadow-xs"
+      >
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E5E3] pb-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="whitespace-nowrap rounded-lg bg-[#111111] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#FFFFFF]">
+                Hóa đơn điện tử GTGT
+              </span>
+              <span
+                className={`whitespace-nowrap rounded-lg border px-2.5 py-0.5 text-[10px] font-medium ${statusMeta.badgeClass}`}
+              >
+                {statusMeta.label}
+              </span>
+            </div>
+            {inv.lookupCode ? (
+              <span
+                data-testid="einvoice-lookup-code"
+                className="whitespace-nowrap font-mono text-[10.5px] font-semibold text-[#111111]"
+              >
+                Tra cứu: {inv.lookupCode}
+              </span>
+            ) : null}
+          </div>
+
+          <h3 className="mt-2.5 text-lg font-semibold tracking-tight text-[#111111]">
+            Ký hiệu <span className="font-mono whitespace-nowrap">{inv.symbol}</span> · Số{' '}
+            <span className="font-mono whitespace-nowrap tabular-nums">
+              {inv.invoiceNumber ?? 'Đang cấp số'}
+            </span>
+          </h3>
+
+          <dl className="mt-2.5 grid gap-2 sm:grid-cols-2">
+            <div>
+              <dt className="text-[10px] uppercase tracking-[0.12em] text-[#666660]">
+                Mã Cơ quan Thuế (CQT)
+              </dt>
+              <dd
+                data-testid="einvoice-cqt-code"
+                className="mt-0.5 break-all font-mono text-[11px] font-semibold text-[#111111]"
+              >
+                {inv.cqtCode || 'Đang đồng bộ CQT'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[10px] uppercase tracking-[0.12em] text-[#666660]">
+                Tổng thanh toán (VAT {inv.vatRatePct}%)
+              </dt>
+              <dd className="mt-0.5 whitespace-nowrap font-mono text-sm font-bold tabular-nums text-[#111111]">
+                {FORMAT_VND(inv.grandTotalVnd)}
+              </dd>
+            </div>
+            <div className="sm:col-span-2">
+              <dt className="text-[10px] uppercase tracking-[0.12em] text-[#666660]">
+                Đơn vị / Người mua
+              </dt>
+              <dd
+                title={inv.buyerCompanyName || inv.buyerFullName || 'Khách hàng lẻ'}
+                className="mt-0.5 truncate text-[#111111]"
+              >
+                {inv.buyerCompanyName || inv.buyerFullName || 'Khách hàng lẻ'}
+                {inv.buyerTaxCode ? (
+                  <span className="ml-1 font-mono text-[11px] text-[#666660]">
+                    (MST: {inv.buyerTaxCode})
+                  </span>
+                ) : null}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            data-testid="download-einvoice-pdf-btn"
+            disabled={downloadingKey === `einv-pdf-${inv.id}`}
+            onClick={() =>
+              void handleDownload(
+                `einv-pdf-${inv.id}`,
+                urls.einvoicePdf(inv.id),
+                `HDDT-${inv.symbol}-${inv.invoiceNumber ?? inv.orderCode}.pdf`,
+              )
+            }
+            className="whitespace-nowrap rounded-lg bg-[#111111] px-4 py-2 text-[11px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A] disabled:opacity-50"
+          >
+            {downloadingKey === `einv-pdf-${inv.id}` ? 'Đang tải...' : 'Tải PDF'}
+          </button>
+          <button
+            type="button"
+            data-testid="download-einvoice-xml-btn"
+            disabled={downloadingKey === `einv-xml-${inv.id}`}
+            onClick={() =>
+              void handleDownload(
+                `einv-xml-${inv.id}`,
+                urls.einvoiceXml(inv.id),
+                `HDDT-${inv.symbol}-${inv.invoiceNumber ?? inv.orderCode}.xml`,
+              )
+            }
+            className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] px-4 py-2 text-[11px] font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5] disabled:opacity-50"
+          >
+            {downloadingKey === `einv-xml-${inv.id}` ? 'Đang tải...' : 'Tải XML'}
+          </button>
+        </div>
+      </article>
+    );
+  };
 
   return (
     <section
+      id="order-tax-documents"
       data-testid="order-tax-documents-section"
-      className="rounded-[28px] border border-[#B08A4A]/35 bg-[#FBF7EF] p-6 shadow-sm"
+      className="scroll-mt-28 rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] p-6"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E5E5E3] pb-4">
         <div>
-          <p className="eyebrow text-[#8A672C]">
-            Chứng từ Thanh toán &amp; Thuế · NĐ 123 / TT 78
+          <p className="eyebrow text-[#666660]">
+            Chứng từ Thanh toán &amp; Thuế · TryVibe Fashion Store
           </p>
-          <h2 className="mt-1 font-editorial text-3xl font-light text-[#1C1410]">
-            Biên lai QR &amp; Hóa đơn Điện tử (VAT)
+          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#111111]">
+            Biên lai Bán hàng (BL) &amp; Hóa đơn Điện tử GTGT
           </h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="download-receipt-pdf-btn"
-            disabled={downloadingKey === 'receipt-primary'}
-            onClick={() =>
-              void handleDownload(
-                'receipt-primary',
-                urls.receiptPdf(primaryReceipt?.id),
-                `bien-lai-${primaryReceipt?.receiptNumber ?? orderCode}.pdf`,
-              )
-            }
-            className="btn btn--gold !px-4 !py-2 !text-xs disabled:opacity-50"
-          >
-            {downloadingKey === 'receipt-primary'
-              ? 'Đang tải Biên lai...'
-              : 'Tải Biên lai PDF (QR)'}
-          </button>
-
-          {primaryReceipt?.publicVerifyToken ? (
-            <Link
-              href={`/bien-lai/${encodeURIComponent(primaryReceipt.publicVerifyToken)}`}
-              data-testid="verify-receipt-qr-link"
-              className="rounded-full border border-[#8A672C]/50 bg-white px-4 py-2 text-[11px] font-medium uppercase tracking-[0.12em] text-[#5C431C] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+        {primarySaleReceipt ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPreviewReceiptDto(primarySaleReceipt)}
+              className="whitespace-nowrap rounded-lg bg-[#111111] px-4 py-2 text-xs font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A]"
             >
-              Xác thực QR ({primaryReceipt.receiptNumber})
-            </Link>
-          ) : null}
-        </div>
+              Xem biên lai bản mềm
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {docError ? (
         <p
           role="alert"
           data-testid="tax-doc-error"
-          className="mt-4 rounded-xl border border-[#8B2E2E]/30 bg-[#FFF5F4] px-3.5 py-2.5 text-xs text-[#8B2E2E]"
+          className="mt-4 rounded-lg border border-[#C81E1E]/30 bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-[#C81E1E]"
         >
           {docError}
         </p>
@@ -473,7 +872,7 @@ export function OrderTaxDocumentsSection({
       {docSuccess ? (
         <p
           role="status"
-          className="mt-4 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950"
+          className="mt-4 rounded-lg border border-[#15803D]/35 bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#15803D]"
         >
           {docSuccess}
         </p>
@@ -483,227 +882,238 @@ export function OrderTaxDocumentsSection({
         <p
           role="status"
           data-testid="vat-request-success"
-          className="mt-4 rounded-xl border border-emerald-400/70 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950"
+          className="mt-4 rounded-lg border border-[#15803D]/40 bg-[#F0FDF4] px-4 py-3 text-xs font-medium text-[#15803D]"
         >
           {vatSuccess}
         </p>
       ) : null}
 
-      {/* Receipts Summary Row (Payment / COD / Refund Vouchers) */}
-      <div
-        ref={receiptsBoxRef}
-        className="mt-4 scroll-mt-28 rounded-2xl border border-[#B08A4A]/25 bg-white p-4 text-xs"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8A672C]">
-            Biên lai mua hàng &amp; Phiếu hoàn tiền (chữ ký số HMAC-SHA256)
-          </p>
-          {!paidAt && receipts.length === 0 ? (
-            <span className="text-[11px] text-[#7A6A5B]">
-              Tự động phát hành sau khi xác nhận thanh toán
-            </span>
-          ) : null}
+      {loadingDocs ? (
+        <div className="mt-4 rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] p-4 text-xs text-[#666660]">
+          Đang kiểm tra chứng từ biên lai bản mềm &amp; hóa đơn điện tử...
         </div>
-
-        {loadingDocs ? (
-          <p className="mt-2 text-[#7A6A5B]">Đang kiểm tra chứng từ biên lai &amp; hóa đơn...</p>
-        ) : receipts.length === 0 ? (
-          <p className="mt-2 text-[#6B5B4C]">
-            Biên lai PDF tích hợp mã QR xác thực chống giả mạo sẽ khả dụng ngay khi giao dịch được
-            ghi nhận. Bạn vẫn có thể nhấn <strong>Tải Biên lai PDF (QR)</strong> ở trên để kiểm tra
-            trực tiếp.
+      ) : receipts.length === 0 ? (
+        /* STATE 1: Pending payment / Uncollected COD (0 receipts issued yet) */
+        <div
+          data-testid="tax-doc-pending-notice"
+          className="mt-4 rounded-xl border border-dashed border-[#D4D4D0] bg-[#FFFFFF] p-5 text-xs text-[#666660]"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-[#111111]">
+              {isOrderCancelledOrFailed
+                ? 'Không phát sinh chứng từ thu'
+                : isCodOrder
+                  ? 'Chờ giao hàng & thu tiền COD'
+                  : paidAt
+                    ? 'Đang đồng bộ biên lai bản mềm'
+                    : 'Chờ hoàn tất thanh toán'}
+            </span>
+          </div>
+          <p className="mt-2.5 leading-relaxed text-[#111111]">
+            {isOrderCancelledOrFailed ? (
+              <>
+                Đơn hàng đã hủy trước khi phát sinh giao dịch thu tiền nên không phát hành
+                biên lai thanh toán.
+              </>
+            ) : isCodOrder ? (
+              <>
+                <strong>Đơn hàng thu hộ (COD):</strong> Biên lai bán hàng bản mềm (
+                <code>BL-...</code>) kèm mã QR chống giả mạo sẽ được hệ thống tự động phát hành
+                và gửi qua email ngay sau khi đơn vị vận chuyển giao hàng và xác nhận thu tiền
+                COD thành công.
+              </>
+            ) : (
+              <>
+                Biên lai bán hàng bản mềm (<code>BL-...</code>) tích hợp chữ ký số HMAC-SHA256
+                sẽ được hệ thống tự động phát hành ngay sau khi giao dịch thanh toán của bạn hoàn
+                tất.
+              </>
+            )}
           </p>
-        ) : (
-          <ul className="mt-3 space-y-2.5">
-            {receiptsPagination.pageItems.map((rec) => (
-              <li
+        </div>
+      ) : originalInvoices.length > 0 ? (
+        /* STATE 3: Parallel Sale Receipt (BL-...) & VAT E-Invoice (1C26TTR-...) */
+        <div
+          ref={saleReceiptsBoxRef}
+          data-testid="parallel-receipt-einvoice-grid"
+          className="mt-4 scroll-mt-28 space-y-3"
+        >
+          <div
+            ref={originalInvoicesBoxRef}
+            data-testid="original-einvoice-list"
+            className="grid gap-4 lg:grid-cols-2"
+          >
+            {saleReceiptsPagination.pageItems.map((rec) => renderSaleReceiptCard(rec))}
+            {originalInvoicesPagination.pageItems.map((inv) =>
+              renderOriginalEinvoiceCard(inv),
+            )}
+          </div>
+          {saleReceipts.length > 5 ? (
+            <PaginationBar
+              page={saleReceiptsPagination.page}
+              totalPages={saleReceiptsPagination.totalPages}
+              totalItems={saleReceiptsPagination.totalItems}
+              pageSize={saleReceiptsPagination.pageSize}
+              pageSizeOptions={[5, 10, 20, 50]}
+              itemLabel="biên lai bán hàng"
+              compact
+              scrollTargetRef={saleReceiptsBoxRef}
+              ariaLabel="Phân trang danh sách biên lai bán hàng"
+              onPageChange={saleReceiptsPagination.setPage}
+              onPageSizeChange={saleReceiptsPagination.setPageSize}
+            />
+          ) : null}
+          <PaginationBar
+            page={originalInvoicesPagination.page}
+            totalPages={originalInvoicesPagination.totalPages}
+            totalItems={originalInvoicesPagination.totalItems}
+            pageSize={originalInvoicesPagination.pageSize}
+            pageSizeOptions={[5, 10, 20, 50]}
+            itemLabel="hóa đơn điện tử GTGT"
+            compact
+            scrollTargetRef={originalInvoicesBoxRef}
+            ariaLabel="Phân trang hóa đơn điện tử GTGT"
+            onPageChange={originalInvoicesPagination.setPage}
+            onPageSizeChange={originalInvoicesPagination.setPageSize}
+          />
+        </div>
+      ) : (
+        /* STATE 2: Paid (Online / POS / Collected COD) — Branded Sale Receipt Card(s) */
+        <div
+          ref={saleReceiptsBoxRef}
+          className="mt-4 scroll-mt-28 space-y-3"
+        >
+          {saleReceiptsPagination.pageItems.map((rec) => renderSaleReceiptCard(rec))}
+          <PaginationBar
+            page={saleReceiptsPagination.page}
+            totalPages={saleReceiptsPagination.totalPages}
+            totalItems={saleReceiptsPagination.totalItems}
+            pageSize={saleReceiptsPagination.pageSize}
+            pageSizeOptions={[5, 10, 20, 50]}
+            itemLabel="biên lai"
+            compact
+            scrollTargetRef={saleReceiptsBoxRef}
+            ariaLabel="Phân trang danh sách biên lai"
+            onPageChange={saleReceiptsPagination.setPage}
+            onPageSizeChange={saleReceiptsPagination.setPageSize}
+          />
+        </div>
+      )}
+
+      {/* When VAT E-Invoice already exists even while saleReceipts === 0 (edge case) */}
+      {receipts.length === 0 && originalInvoices.length > 0 ? (
+        <div
+          ref={originalInvoicesBoxRef}
+          data-testid="original-einvoice-list"
+          className="mt-4 space-y-3"
+        >
+          {originalInvoicesPagination.pageItems.map((inv) =>
+            renderOriginalEinvoiceCard(inv),
+          )}
+          <PaginationBar
+            page={originalInvoicesPagination.page}
+            totalPages={originalInvoicesPagination.totalPages}
+            totalItems={originalInvoicesPagination.totalItems}
+            pageSize={originalInvoicesPagination.pageSize}
+            pageSizeOptions={[5, 10, 20, 50]}
+            itemLabel="hóa đơn điện tử GTGT"
+            compact
+            scrollTargetRef={originalInvoicesBoxRef}
+            ariaLabel="Phân trang hóa đơn điện tử GTGT"
+            onPageChange={originalInvoicesPagination.setPage}
+            onPageSizeChange={originalInvoicesPagination.setPageSize}
+          />
+        </div>
+      ) : null}
+
+      {/* STATE 4: Refund / RMA Vouchers (Preserves Original BL-... Above & Shows Refund BL-... Below) */}
+      {refundReceipts.length > 0 ? (
+        <div
+          ref={refundReceiptsBoxRef}
+          data-testid="refund-receipt-list"
+          className="mt-4 scroll-mt-28 space-y-3"
+        >
+          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+            Biên lai Hoàn tiền &amp; Điều chỉnh giao dịch ({refundReceipts.length})
+          </p>
+          {refundReceiptsPagination.pageItems.map((rec) => {
+            const parentNo =
+              (rec as PaymentReceiptDTO & { parentReceiptNumber?: string | null })
+                .parentReceiptNumber ??
+              primarySaleReceipt?.receiptNumber ??
+              null;
+            return (
+              <article
                 key={rec.id}
-                data-testid="order-receipt-row"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#B08A4A]/25 bg-[#FBF7EF]/70 px-3.5 py-2.5"
+                data-testid="refund-receipt-card"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-[#FFFFFF] p-4 text-xs shadow-xs"
               >
-                <div className="space-y-0.5">
+                <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono font-semibold text-[#1C1410]">
-                      {rec.receiptNumber}
+                    <span className="whitespace-nowrap rounded-lg border border-amber-400/75 bg-amber-50 px-2.5 py-0.5 text-[10px] font-semibold text-amber-950">
+                      Biên lai Hoàn tiền ({rec.receiptNumber})
                     </span>
-                    <span
-                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                        rec.receiptType === ReceiptType.REFUND_VOUCHER
-                          ? 'border-amber-400/70 bg-amber-50 text-amber-950'
-                          : 'border-emerald-400/60 bg-emerald-50 text-emerald-900'
-                      }`}
-                    >
-                      {RECEIPT_TYPE_LABELS_VI[rec.receiptType] ?? rec.receiptType}
+                    <span className="whitespace-nowrap font-mono text-xs font-bold tabular-nums text-[#111111]">
+                      {FORMAT_VND(Math.abs(rec.amountVnd))}
                     </span>
                   </div>
-                  <p className="text-[11px] text-[#6B5B4C]">
-                    Số tiền: <strong>{FORMAT_VND(rec.amountVnd)}</strong> · Phát hành{' '}
-                    {new Date(rec.paidAt || rec.createdAt).toLocaleString('vi-VN')}
+                  <p className="text-[11px] text-[#666660]">
+                    Phát hành{' '}
+                    <span className="whitespace-nowrap tabular-nums">
+                      {new Date(rec.paidAt || rec.createdAt).toLocaleString('vi-VN')}
+                    </span>
+                    {parentNo ? (
+                      <>
+                        {' · '}Tham chiếu biên lai gốc:{' '}
+                        <code className="whitespace-nowrap font-mono font-semibold text-[#111111]">
+                          {parentNo}
+                        </code>
+                      </>
+                    ) : null}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="preview-refund-receipt-btn"
+                    onClick={() => setPreviewReceiptDto(rec)}
+                    className="whitespace-nowrap rounded-lg bg-[#111111] px-3.5 py-1.5 text-[11px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A]"
+                  >
+                    Xem biên lai bản mềm
+                  </button>
                   <button
                     type="button"
                     disabled={downloadingKey === `rec-${rec.id}`}
                     onClick={() =>
                       void handleDownload(
                         `rec-${rec.id}`,
-                        urls.receiptPdf(rec.id),
-                        `bien-lai-${rec.receiptNumber}.pdf`,
+                        urls.receiptPdf(rec),
+                        `Bien-lai-TryVibe-${rec.receiptNumber}.pdf`,
+                        urls.receiptPdfFallback(rec),
                       )
                     }
-                    className="rounded-full bg-[#1C1410] px-3 py-1.5 text-[11px] font-medium text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+                    className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-1.5 text-[11px] font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5] disabled:opacity-50"
                   >
                     {downloadingKey === `rec-${rec.id}` ? 'Đang tải...' : 'Tải PDF'}
                   </button>
-                  <Link
-                    href={`/bien-lai/${encodeURIComponent(rec.publicVerifyToken)}`}
-                    className="rounded-full border border-[#8A672C]/45 bg-white px-3 py-1.5 text-[11px] font-medium text-[#5C431C] hover:bg-[#F4EBDA]"
-                  >
-                    Mở trang xác thực QR
-                  </Link>
                 </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        <PaginationBar
-          page={receiptsPagination.page}
-          totalPages={receiptsPagination.totalPages}
-          totalItems={receiptsPagination.totalItems}
-          pageSize={receiptsPagination.pageSize}
-          pageSizeOptions={[5, 10]}
-          itemLabel="biên lai"
-          compact
-          scrollTargetRef={receiptsBoxRef}
-          ariaLabel="Phân trang danh sách biên lai"
-          onPageChange={receiptsPagination.setPage}
-          onPageSizeChange={receiptsPagination.setPageSize}
-        />
-      </div>
-
-      {/* Original E-Invoice Card(s) */}
-      {originalInvoices.length > 0 ? (
-        <div
-          data-testid="original-einvoice-list"
-          className="mt-4 space-y-3"
-        >
-          {originalInvoices.map((inv) => {
-            const statusMeta = EINVOICE_STATUS_LABELS_VI[inv.status] ?? {
-              label: inv.status,
-              badgeClass: 'border-[#B08A4A]/40 bg-white text-[#2B2019]',
-            };
-            return (
-              <article
-                key={inv.id}
-                data-testid="original-einvoice-card"
-                className="rounded-2xl border border-[#B08A4A]/45 bg-white p-4 text-xs shadow-xs"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#B08A4A]/20 pb-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded-full bg-[#1C1410] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#EBCF8F]">
-                        HĐĐT Gốc (VAT)
-                      </span>
-                      <span
-                        className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${statusMeta.badgeClass}`}
-                      >
-                        {statusMeta.label}
-                      </span>
-                    </div>
-                    <h3 className="mt-1.5 font-editorial text-2xl font-medium text-[#1C1410]">
-                      Ký hiệu <span className="font-mono">{inv.symbol}</span> · Số{' '}
-                      <span className="font-mono">{inv.invoiceNumber ?? 'Đang cấp số'}</span>
-                    </h3>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="download-einvoice-pdf-btn"
-                      disabled={downloadingKey === `einv-pdf-${inv.id}`}
-                      onClick={() =>
-                        void handleDownload(
-                          `einv-pdf-${inv.id}`,
-                          urls.einvoicePdf(inv.id),
-                          `HDDT-${inv.symbol}-${inv.invoiceNumber ?? inv.orderCode}.pdf`,
-                        )
-                      }
-                      className="rounded-full bg-[#1C1410] px-4 py-1.5 text-[11px] font-medium uppercase tracking-[0.12em] text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
-                    >
-                      {downloadingKey === `einv-pdf-${inv.id}`
-                        ? 'Đang tải...'
-                        : 'Tải HĐĐT gốc (PDF)'}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="download-einvoice-xml-btn"
-                      disabled={downloadingKey === `einv-xml-${inv.id}`}
-                      onClick={() =>
-                        void handleDownload(
-                          `einv-xml-${inv.id}`,
-                          urls.einvoiceXml(inv.id),
-                          `HDDT-${inv.symbol}-${inv.invoiceNumber ?? inv.orderCode}.xml`,
-                        )
-                      }
-                      className="rounded-full border border-[#8A672C]/55 bg-[#FBF7EF] px-4 py-1.5 text-[11px] font-medium uppercase tracking-[0.12em] text-[#5C431C] hover:bg-[#F4EBDA] disabled:opacity-50"
-                    >
-                      {downloadingKey === `einv-xml-${inv.id}`
-                        ? 'Đang tải...'
-                        : 'Tải HĐĐT gốc (XML)'}
-                    </button>
-                  </div>
-                </div>
-
-                <dl className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                  <div>
-                    <dt className="text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
-                      Mã Cơ quan Thuế (CQT)
-                    </dt>
-                    <dd
-                      data-testid="einvoice-cqt-code"
-                      className="mt-0.5 break-all font-mono text-[11px] font-semibold text-[#1C1410]"
-                    >
-                      {inv.cqtCode || 'Đang đồng bộ CQT'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
-                      Mã tra cứu hóa đơn
-                    </dt>
-                    <dd
-                      data-testid="einvoice-lookup-code"
-                      className="mt-0.5 font-mono text-[11px] font-semibold text-[#8A672C]"
-                    >
-                      {inv.lookupCode || '—'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
-                      Đơn vị / Người mua
-                    </dt>
-                    <dd className="mt-0.5 text-[#1C1410]">
-                      {inv.buyerCompanyName || inv.buyerFullName || 'Khách hàng lẻ'}
-                      {inv.buyerTaxCode ? (
-                        <span className="ml-1 font-mono text-[11px] text-[#6B5B4C]">
-                          (MST: {inv.buyerTaxCode})
-                        </span>
-                      ) : null}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] uppercase tracking-[0.14em] text-[#7A6A5B]">
-                      Tổng thanh toán (VAT {inv.vatRatePct}%)
-                    </dt>
-                    <dd className="mt-0.5 font-editorial text-lg font-medium text-[#1C1410]">
-                      {FORMAT_VND(inv.grandTotalVnd)}
-                    </dd>
-                  </div>
-                </dl>
               </article>
             );
           })}
+          <PaginationBar
+            page={refundReceiptsPagination.page}
+            totalPages={refundReceiptsPagination.totalPages}
+            totalItems={refundReceiptsPagination.totalItems}
+            pageSize={refundReceiptsPagination.pageSize}
+            pageSizeOptions={[5, 10, 20, 50]}
+            itemLabel="biên lai hoàn tiền"
+            compact
+            scrollTargetRef={refundReceiptsBoxRef}
+            ariaLabel="Phân trang biên lai hoàn tiền"
+            onPageChange={refundReceiptsPagination.setPage}
+            onPageSizeChange={refundReceiptsPagination.setPageSize}
+          />
         </div>
       ) : null}
 
@@ -714,58 +1124,60 @@ export function OrderTaxDocumentsSection({
           data-testid="adjustment-einvoice-list"
           className="mt-4 scroll-mt-28 space-y-3"
         >
-          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8A672C]">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
             Hóa đơn Điều chỉnh / Thay thế liên kết ({adjustmentOrReplacementInvoices.length})
           </p>
           {adjustmentsPagination.pageItems.map((inv) => {
             const kindMeta = EINVOICE_KIND_LABELS_VI[inv.invoiceKind] ?? {
               label: inv.invoiceKind,
-              badgeClass: 'border-[#B08A4A]/45 bg-[#F4EBDA] text-[#5C431C]',
+              badgeClass: 'border-[#E5E5E3] bg-[#F6F6F5] text-[#111111]',
             };
             const statusMeta = EINVOICE_STATUS_LABELS_VI[inv.status] ?? {
               label: inv.status,
-              badgeClass: 'border-[#B08A4A]/35 bg-white text-[#5C4B41]',
+              badgeClass: 'border-[#E5E5E3] bg-[#FFFFFF] text-[#666660]',
             };
             return (
               <article
                 key={inv.id}
                 data-testid="adjustment-einvoice-card"
-                className="rounded-2xl border border-amber-400/55 bg-[#FFFDF8] p-4 text-xs shadow-xs"
+                className="rounded-xl border border-amber-300 bg-[#FFFFFF] p-4 text-xs shadow-xs"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${kindMeta.badgeClass}`}
+                        className={`whitespace-nowrap rounded-lg border px-2.5 py-0.5 text-[10px] font-semibold ${kindMeta.badgeClass}`}
                       >
                         {kindMeta.label}
                       </span>
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${statusMeta.badgeClass}`}
+                        className={`whitespace-nowrap rounded-lg border px-2.5 py-0.5 text-[10px] font-medium ${statusMeta.badgeClass}`}
                       >
                         {statusMeta.label}
                       </span>
                     </div>
-                    <h4 className="mt-1.5 font-editorial text-xl font-medium text-[#1C1410]">
-                      Ký hiệu <span className="font-mono">{inv.symbol}</span> · Số{' '}
-                      <span className="font-mono">{inv.invoiceNumber ?? '—'}</span>
+                    <h4 className="mt-1.5 text-base font-semibold text-[#111111]">
+                      Ký hiệu <span className="font-mono whitespace-nowrap">{inv.symbol}</span> · Số{' '}
+                      <span className="font-mono whitespace-nowrap tabular-nums">
+                        {inv.invoiceNumber ?? '—'}
+                      </span>
                     </h4>
                     {inv.parentSymbol || inv.parentInvoiceNumber ? (
-                      <p className="mt-0.5 text-[11px] text-[#6B5B4C]">
+                      <p className="mt-0.5 text-[11px] text-[#666660]">
                         Tham chiếu HĐĐT gốc:{' '}
-                        <code className="font-mono font-semibold text-[#1C1410]">
+                        <code className="whitespace-nowrap font-mono font-semibold text-[#111111]">
                           {inv.parentSymbol ?? inv.symbol}-{inv.parentInvoiceNumber ?? '—'}
                         </code>
                         {inv.adjustmentReason ? ` · Lý do: ${inv.adjustmentReason}` : ''}
                       </p>
                     ) : inv.adjustmentReason ? (
-                      <p className="mt-0.5 text-[11px] text-[#6B5B4C]">
+                      <p className="mt-0.5 text-[11px] text-[#666660]">
                         Lý do: {inv.adjustmentReason}
                       </p>
                     ) : null}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={downloadingKey === `einv-pdf-${inv.id}`}
@@ -776,7 +1188,7 @@ export function OrderTaxDocumentsSection({
                           `HDDT-${inv.invoiceKind}-${inv.symbol}-${inv.invoiceNumber ?? inv.id}.pdf`,
                         )
                       }
-                      className="rounded-full bg-[#1C1410] px-3.5 py-1.5 text-[11px] font-medium text-[#EBCF8F] hover:opacity-90 disabled:opacity-50"
+                      className="whitespace-nowrap rounded-lg bg-[#111111] px-3.5 py-1.5 text-[11px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A] disabled:opacity-50"
                     >
                       {downloadingKey === `einv-pdf-${inv.id}` ? 'Đang tải...' : 'Tải PDF'}
                     </button>
@@ -790,29 +1202,29 @@ export function OrderTaxDocumentsSection({
                           `HDDT-${inv.invoiceKind}-${inv.symbol}-${inv.invoiceNumber ?? inv.id}.xml`,
                         )
                       }
-                      className="rounded-full border border-[#8A672C]/50 bg-white px-3.5 py-1.5 text-[11px] font-medium text-[#5C431C] hover:bg-[#F4EBDA] disabled:opacity-50"
+                      className="whitespace-nowrap rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-1.5 text-[11px] font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5] disabled:opacity-50"
                     >
                       {downloadingKey === `einv-xml-${inv.id}` ? 'Đang tải...' : 'Tải XML'}
                     </button>
                   </div>
                 </div>
 
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/15 pt-2.5 text-[11px]">
-                  <span className="text-[#6B5B4C]">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E3] pt-2.5 text-[11px]">
+                  <span className="text-[#666660]">
                     Mã CQT:{' '}
-                    <code className="font-mono font-semibold text-[#1C1410]">
+                    <code className="font-mono font-semibold text-[#111111]">
                       {inv.cqtCode || 'Đang cấp mã'}
                     </code>
                     {inv.lookupCode ? (
                       <>
                         {' · '}Mã tra cứu:{' '}
-                        <code className="font-mono font-semibold text-[#8A672C]">
+                        <code className="font-mono font-semibold text-[#111111]">
                           {inv.lookupCode}
                         </code>
                       </>
                     ) : null}
                   </span>
-                  <span className="font-editorial text-base font-semibold text-[#1C1410]">
+                  <span className="whitespace-nowrap font-mono text-sm font-semibold tabular-nums text-[#111111]">
                     Giá trị điều chỉnh: {FORMAT_VND(inv.grandTotalVnd)}
                   </span>
                 </div>
@@ -824,7 +1236,7 @@ export function OrderTaxDocumentsSection({
             totalPages={adjustmentsPagination.totalPages}
             totalItems={adjustmentsPagination.totalItems}
             pageSize={adjustmentsPagination.pageSize}
-            pageSizeOptions={[5, 10]}
+            pageSizeOptions={[5, 10, 20, 50]}
             itemLabel="hóa đơn điều chỉnh"
             compact
             scrollTargetRef={adjustmentsBoxRef}
@@ -835,24 +1247,29 @@ export function OrderTaxDocumentsSection({
         </div>
       ) : null}
 
-      {/* Post-Order Additional VAT Invoice Request Form (when deadline open & not yet requested) */}
+      {/* Post-Order Additional VAT Invoice Request Form (within 24h deadline & not yet requested) */}
       {canShowAdditionalVatRequest ? (
         <div
+          ref={vatFormContainerRef}
           data-testid="additional-vat-request-box"
-          className="mt-4 rounded-2xl border border-[#B08A4A]/40 bg-white p-4 text-xs"
+          className="mt-4 rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] p-4 text-xs"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="font-medium text-[#1C1410]">
-                Yêu cầu xuất hóa đơn VAT bổ sung
+              <p className="font-semibold text-[#111111]">
+                Yêu cầu xuất Hóa đơn VAT (GTGT) trong 24h
               </p>
               {deadlineMs && nowMs !== null ? (
                 <p
                   data-testid="vat-deadline-countdown"
-                  className="mt-0.5 text-[11px] text-[#8A672C]"
+                  className="mt-0.5 text-[11px] tabular-nums text-[#666660]"
                 >
-                  Còn <strong>{formatRemainingCountdownVi(deadlineMs, nowMs)}</strong> để gửi yêu
-                  cầu xuất hóa đơn (hạn chót {new Date(deadlineMs).toLocaleString('vi-VN')}).
+                  Còn <strong className="text-[#111111]">{formatRemainingCountdownVi(deadlineMs, nowMs)}</strong> để gửi yêu
+                  cầu xuất hóa đơn (hạn chót{' '}
+                  <span className="whitespace-nowrap">
+                    {new Date(deadlineMs).toLocaleString('vi-VN')}
+                  </span>
+                  ).
                 </p>
               ) : null}
             </div>
@@ -863,9 +1280,9 @@ export function OrderTaxDocumentsSection({
                 setVatError(null);
                 setVatFormOpen((prev) => !prev);
               }}
-              className="rounded-full border border-[#1C1410] bg-[#1C1410] px-4 py-1.5 text-[11px] font-medium uppercase tracking-[0.12em] text-[#EBCF8F] transition-opacity hover:opacity-90"
+              className="whitespace-nowrap rounded-lg bg-[#111111] px-4 py-2 text-[11px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A]"
             >
-              {vatFormOpen ? 'Thu gọn biểu mẫu' : 'Yêu cầu xuất hóa đơn VAT bổ sung'}
+              {vatFormOpen ? 'Thu gọn biểu mẫu' : 'Yêu cầu xuất Hóa đơn VAT'}
             </button>
           </div>
 
@@ -873,16 +1290,16 @@ export function OrderTaxDocumentsSection({
             <form
               onSubmit={handleSubmitVatRequest}
               data-testid="additional-vat-request-form"
-              className="mt-4 space-y-3.5 border-t border-[#B08A4A]/20 pt-4"
+              className="mt-4 space-y-3.5 border-t border-[#E5E5E3] pt-4"
             >
-              <div className="inline-flex rounded-full border border-[#B08A4A]/40 bg-[#FBF7EF] p-1 text-xs">
+              <div className="inline-flex rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] p-1 text-xs">
                 <button
                   type="button"
                   onClick={() => setVatBuyerType(BuyerVatType.CORPORATE)}
-                  className={`rounded-full px-3.5 py-1 font-medium transition-colors ${
+                  className={`rounded-md px-3.5 py-1.5 font-semibold transition-colors ${
                     vatBuyerType === BuyerVatType.CORPORATE
-                      ? 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'text-[#5C4B41]'
+                      ? 'bg-[#111111] text-[#FFFFFF]'
+                      : 'text-[#666660] hover:text-[#111111]'
                   }`}
                 >
                   Doanh nghiệp / Tổ chức
@@ -890,10 +1307,10 @@ export function OrderTaxDocumentsSection({
                 <button
                   type="button"
                   onClick={() => setVatBuyerType(BuyerVatType.PERSONAL)}
-                  className={`rounded-full px-3.5 py-1 font-medium transition-colors ${
+                  className={`rounded-md px-3.5 py-1.5 font-semibold transition-colors ${
                     vatBuyerType === BuyerVatType.PERSONAL
-                      ? 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'text-[#5C4B41]'
+                      ? 'bg-[#111111] text-[#FFFFFF]'
+                      : 'text-[#666660] hover:text-[#111111]'
                   }`}
                 >
                   Cá nhân
@@ -902,8 +1319,8 @@ export function OrderTaxDocumentsSection({
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="text-xs">
-                  <span className="text-[#5C4B41]">
-                    Mã số thuế (MST){' '}
+                  <span className="text-[#666660]">
+                    Mã số thuế (MST 10 hoặc 13 chữ số){' '}
                     {vatBuyerType === BuyerVatType.CORPORATE ? '*' : '(tùy chọn)'}
                   </span>
                   <input
@@ -912,20 +1329,20 @@ export function OrderTaxDocumentsSection({
                     onChange={(e) => setVatTaxCode(e.target.value)}
                     placeholder="0109998888 hoặc 0109998888-001"
                     data-testid="additional-vat-mst-input"
-                    className={`mt-1 w-full rounded-xl border bg-[#FBF7EF]/50 px-3 py-2 font-mono text-sm text-[#1C1410] outline-none ${
+                    className={`mt-1 w-full rounded-lg border bg-[#F6F6F5] px-3 py-2 font-mono text-sm text-[#111111] outline-none focus:bg-[#FFFFFF] ${
                       liveMstValidation
                         ? liveMstValidation.valid
-                          ? 'border-emerald-600/60'
-                          : 'border-[#8B2E2E]/60'
-                        : 'border-[#B08A4A]/35 focus:border-[#8A672C]'
+                          ? 'border-[#15803D]'
+                          : 'border-[#C81E1E]'
+                        : 'border-[#E5E5E3] focus:border-[#111111]'
                     }`}
                   />
                   {liveMstValidation ? (
                     <span
                       className={`mt-1 block text-[11px] ${
                         liveMstValidation.valid
-                          ? 'font-medium text-emerald-800'
-                          : 'text-[#8B2E2E]'
+                          ? 'font-medium text-[#15803D]'
+                          : 'text-[#C81E1E]'
                       }`}
                     >
                       {liveMstValidation.valid
@@ -937,63 +1354,63 @@ export function OrderTaxDocumentsSection({
 
                 {vatBuyerType === BuyerVatType.CORPORATE ? (
                   <label className="text-xs">
-                    <span className="text-[#5C4B41]">Tên công ty / Đơn vị *</span>
+                    <span className="text-[#666660]">Tên công ty / Đơn vị *</span>
                     <input
                       type="text"
                       value={vatCompanyName}
                       onChange={(e) => setVatCompanyName(e.target.value)}
                       placeholder="Công ty TNHH Thời Trang Việt Nam"
                       data-testid="additional-vat-company-input"
-                      className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/50 px-3 py-2 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                      className="mt-1 w-full rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-sm text-[#111111] outline-none focus:border-[#111111] focus:bg-[#FFFFFF]"
                     />
                   </label>
                 ) : (
                   <label className="text-xs">
-                    <span className="text-[#5C4B41]">Họ tên người mua *</span>
+                    <span className="text-[#666660]">Họ tên người mua *</span>
                     <input
                       type="text"
                       value={vatFullName}
                       onChange={(e) => setVatFullName(e.target.value)}
                       placeholder="Nguyễn Minh Anh"
-                      className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/50 px-3 py-2 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                      className="mt-1 w-full rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-sm text-[#111111] outline-none focus:border-[#111111] focus:bg-[#FFFFFF]"
                     />
                   </label>
                 )}
 
                 {vatBuyerType === BuyerVatType.CORPORATE ? (
                   <label className="text-xs">
-                    <span className="text-[#5C4B41]">Họ tên người mua hàng</span>
+                    <span className="text-[#666660]">Họ tên người mua hàng</span>
                     <input
                       type="text"
                       value={vatFullName}
                       onChange={(e) => setVatFullName(e.target.value)}
                       placeholder="Nguyễn Minh Anh"
-                      className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/50 px-3 py-2 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                      className="mt-1 w-full rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-sm text-[#111111] outline-none focus:border-[#111111] focus:bg-[#FFFFFF]"
                     />
                   </label>
                 ) : null}
 
                 <label className="text-xs">
-                  <span className="text-[#5C4B41]">Email nhận hóa đơn PDF &amp; XML</span>
+                  <span className="text-[#666660]">Email nhận hóa đơn PDF &amp; XML</span>
                   <input
                     type="email"
                     value={vatInvoiceEmail}
                     onChange={(e) => setVatInvoiceEmail(e.target.value)}
                     placeholder="ketoan@congty.vn"
                     data-testid="additional-vat-email-input"
-                    className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/50 px-3 py-2 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                    className="mt-1 w-full rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-sm text-[#111111] outline-none focus:border-[#111111] focus:bg-[#FFFFFF]"
                   />
                 </label>
 
                 <label className="text-xs sm:col-span-2">
-                  <span className="text-[#5C4B41]">Địa chỉ ghi trên hóa đơn VAT</span>
+                  <span className="text-[#666660]">Địa chỉ ghi trên hóa đơn VAT</span>
                   <input
                     type="text"
                     value={vatTaxAddress}
                     onChange={(e) => setVatTaxAddress(e.target.value)}
                     placeholder="18 Hàng Trống, Hoàn Kiếm, Hà Nội"
                     data-testid="additional-vat-address-input"
-                    className="mt-1 w-full rounded-xl border border-[#B08A4A]/35 bg-[#FBF7EF]/50 px-3 py-2 text-sm text-[#1C1410] outline-none focus:border-[#8A672C]"
+                    className="mt-1 w-full rounded-lg border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-sm text-[#111111] outline-none focus:border-[#111111] focus:bg-[#FFFFFF]"
                   />
                 </label>
               </div>
@@ -1002,7 +1419,7 @@ export function OrderTaxDocumentsSection({
                 <p
                   role="alert"
                   data-testid="additional-vat-error"
-                  className="rounded-xl border border-[#8B2E2E]/30 bg-[#FFF5F4] px-3 py-2 text-xs text-[#8B2E2E]"
+                  className="rounded-lg border border-[#C81E1E]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#C81E1E]"
                 >
                   {vatError}
                 </p>
@@ -1012,7 +1429,7 @@ export function OrderTaxDocumentsSection({
                 <button
                   type="button"
                   onClick={() => setVatFormOpen(false)}
-                  className="rounded-full border border-[#8A672C]/40 px-4 py-2 text-xs text-[#5C431C]"
+                  className="rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] px-4 py-2 text-xs font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5]"
                 >
                   Hủy
                 </button>
@@ -1020,7 +1437,7 @@ export function OrderTaxDocumentsSection({
                   type="submit"
                   disabled={submittingVat}
                   data-testid="additional-vat-submit-btn"
-                  className="btn btn--gold !px-5 !py-2 !text-xs disabled:opacity-50"
+                  className="rounded-lg bg-[#111111] px-5 py-2 text-xs font-semibold text-[#FFFFFF] transition-colors hover:bg-[#27272A] disabled:opacity-50"
                 >
                   {submittingVat ? 'Đang phát hành HĐĐT...' : 'Gửi yêu cầu xuất HĐĐT'}
                 </button>
@@ -1029,8 +1446,8 @@ export function OrderTaxDocumentsSection({
           ) : null}
         </div>
       ) : localVatRequested && originalInvoices.length === 0 ? (
-        <div className="mt-4 rounded-2xl border border-[#B08A4A]/30 bg-white/80 px-4 py-3 text-xs text-[#5C4B41]">
-          <strong className="text-[#1C1410]">Đã ghi nhận yêu cầu xuất Hóa đơn VAT</strong>
+        <div className="mt-4 rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] px-4 py-3 text-xs text-[#666660]">
+          <strong className="text-[#111111]">Đã ghi nhận yêu cầu xuất Hóa đơn VAT</strong>
           {buyerVatInfo?.companyName || buyerVatInfo?.taxCode ? (
             <span>
               {' '}
@@ -1042,6 +1459,28 @@ export function OrderTaxDocumentsSection({
           toán.
         </div>
       ) : null}
+
+      {/* Branded TryVibe Soft Receipt Preview & Print Modal */}
+      <TryVibeReceiptPreviewModal
+        open={Boolean(previewReceiptDto && previewViewModel)}
+        receipt={previewViewModel}
+        downloadingPdf={
+          Boolean(previewReceiptDto) &&
+          downloadingKey === `modal-rec-${previewReceiptDto?.id}`
+        }
+        onDownloadPdf={
+          previewReceiptDto
+            ? () =>
+                void handleDownload(
+                  `modal-rec-${previewReceiptDto.id}`,
+                  urls.receiptPdf(previewReceiptDto),
+                  `Bien-lai-TryVibe-${previewReceiptDto.receiptNumber}.pdf`,
+                  urls.receiptPdfFallback(previewReceiptDto),
+                )
+            : undefined
+        }
+        onClose={() => setPreviewReceiptDto(null)}
+      />
     </section>
   );
 }

@@ -110,7 +110,7 @@ export function CompactCompareBar({
     <>
       <div
         data-testid="tryon-compact-compare-bar"
-        className="flex w-full flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#B08A4A]/28 bg-[#1E1510]/92 px-3 py-2 text-[#FBF7EF] shadow-lg"
+        className="flex w-full flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#27272A] bg-[#18181B] px-3 py-2 text-[#FFFFFF] shadow-lg"
       >
         {/* Left: Primary Save + Retake + Download Controls */}
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
@@ -124,7 +124,7 @@ export function CompactCompareBar({
                 ? 'Khay đã đủ 3/3 bộ — xóa bớt 1 bộ để lưu thêm'
                 : 'Lưu chân dung thử đồ hiện tại vào khay so sánh'
             }
-            className="inline-flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-[#EBCF8F]/60 bg-[#2B2019] px-3 py-1.5 text-[11px] font-medium text-[#EBCF8F] transition-all hover:border-[#EBCF8F] hover:bg-[#38291F] disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-[#E5E5E3]/35 bg-[#27272A] px-3 py-1.5 text-[11px] font-medium text-[#FFFFFF] transition-all hover:border-[#FFFFFF] hover:bg-[#3F3F46] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <span aria-hidden="true">✦</span>
             <span className="truncate">
@@ -137,7 +137,7 @@ export function CompactCompareBar({
               type="button"
               data-testid="tryon-retake-btn"
               onClick={onRetakePhoto}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#B08A4A]/30 bg-[#16100C] px-2.5 py-1 text-[10px] font-medium text-[#F4EBDA]/85 transition-colors hover:border-[#EBCF8F]/65 hover:text-[#EBCF8F]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#27272A] bg-[#111214] px-2.5 py-1 text-[10px] font-medium text-[#E5E5E3] transition-colors hover:border-[#FFFFFF]/60 hover:text-[#FFFFFF]"
             >
               <span aria-hidden="true">↺</span>
               <span>Chụp / Đổi ảnh khác</span>
@@ -148,7 +148,7 @@ export function CompactCompareBar({
               data-testid="tryon-download-btn"
               disabled={!canDownload}
               onClick={onDownloadResult}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#B08A4A]/30 bg-[#16100C] px-2.5 py-1 text-[10px] font-medium text-[#F4EBDA]/85 transition-colors hover:border-[#EBCF8F]/65 hover:text-[#EBCF8F] disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#27272A] bg-[#111214] px-2.5 py-1 text-[10px] font-medium text-[#E5E5E3] transition-colors hover:border-[#FFFFFF]/60 hover:text-[#FFFFFF] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <span aria-hidden="true">⬇</span>
               <span>Tải ảnh</span>
@@ -159,7 +159,7 @@ export function CompactCompareBar({
                 type="button"
                 data-testid="tryon-compare-two-btn"
                 onClick={() => setCompareOpen(true)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-2.5 py-1 text-[10px] font-semibold text-[#1C1410] shadow-sm transition-all hover:brightness-105"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#FFFFFF] px-2.5 py-1 text-[10px] font-semibold text-[#111111] shadow-sm transition-all hover:bg-[#E5E5E3]"
               >
                 <span>Đối chiếu 2 bộ</span>
               </button>
@@ -179,9 +179,9 @@ export function CompactCompareBar({
                 <li
                   key={`compare-empty-${idx}`}
                   data-testid={`tryon-saved-empty-${idx}`}
-                  className="flex h-[68px] w-[52px] flex-col items-center justify-center rounded-lg border border-dashed border-[#B08A4A]/28 bg-[#16100C]/80 text-center"
+                  className="flex h-[68px] w-[52px] flex-col items-center justify-center rounded-lg border border-dashed border-[#27272A] bg-[#111214]/85 text-center"
                 >
-                  <span className="font-editorial text-xs text-[#EBCF8F]/55">
+                  <span className="font-editorial text-xs text-[#E5E5E3]/50">
                     0{idx + 1}
                   </span>
                 </li>
@@ -193,10 +193,10 @@ export function CompactCompareBar({
               <li
                 key={look.id}
                 data-testid={`tryon-saved-look-${idx}`}
-                className={`group relative h-[68px] w-[52px] overflow-hidden rounded-lg border bg-[#140E0B] transition-all ${
+                className={`group relative h-[68px] w-[52px] overflow-hidden rounded-lg border bg-[#111214] transition-all ${
                   isSelected
-                    ? 'border-[#EBCF8F] ring-1 ring-[#EBCF8F]'
-                    : 'border-[#B08A4A]/40 hover:border-[#EBCF8F]/80'
+                    ? 'border-[#FFFFFF] ring-1 ring-[#FFFFFF]'
+                    : 'border-[#27272A] hover:border-[#E5E5E3]/80'
                 }`}
               >
                 <button
@@ -211,11 +211,11 @@ export function CompactCompareBar({
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                   />
                   {look.source === 'live_video' ? (
-                    <span className="pointer-events-none absolute top-0.5 left-0.5 rounded bg-[#1C1410]/88 px-1 py-[1px] font-mono text-[7px] font-semibold tracking-wider uppercase text-[#EBCF8F]">
+                    <span className="pointer-events-none absolute top-0.5 left-0.5 rounded bg-[#111214]/88 px-1 py-[1px] font-mono text-[7px] font-semibold tracking-wider uppercase text-[#FFFFFF]">
                       LIVE
                     </span>
                   ) : null}
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#140E0B]/95 to-transparent px-1 pt-2 pb-0.5 text-left font-mono text-[8px] text-[#EBCF8F]">
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#111214]/95 to-transparent px-1 pt-2 pb-0.5 text-left font-mono text-[8px] text-[#FFFFFF]">
                     0{idx + 1}
                   </span>
                 </button>
@@ -228,7 +228,7 @@ export function CompactCompareBar({
                     event.stopPropagation();
                     onRemoveLook(look.id);
                   }}
-                  className="absolute top-0.5 right-0.5 z-10 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/90 text-[10px] leading-none text-[#EBCF8F] transition-colors hover:border-red-300 hover:bg-red-900 hover:text-white"
+                  className="absolute top-0.5 right-0.5 z-10 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-[#E5E5E3]/40 bg-[#111214]/90 text-[10px] leading-none text-[#FFFFFF] transition-colors hover:border-[#C81E1E] hover:bg-[#C81E1E] hover:text-white"
                 >
                   ×
                 </button>
@@ -245,20 +245,20 @@ export function CompactCompareBar({
           role="dialog"
           aria-modal="true"
           aria-label="Đối chiếu trực tiếp 2 bộ trang phục"
-          className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#140E0B]/88 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#111214]/88 p-4 backdrop-blur-md"
           onClick={() => setCompareOpen(false)}
         >
           <div
-            className="flex max-h-[92svh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#B08A4A]/45 bg-[#1C1410] text-[#FBF7EF] shadow-[0_32px_96px_-20px_rgba(0,0,0,0.9)]"
+            className="flex max-h-[92svh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#27272A] bg-[#18181B] text-[#FFFFFF] shadow-[0_32px_96px_-20px_rgba(0,0,0,0.9)]"
             onClick={(event) => event.stopPropagation()}
           >
             {/* Header */}
-            <div className="flex items-center justify-between gap-3 border-b border-[#B08A4A]/25 bg-[#18110D] px-5 py-3.5">
+            <div className="flex items-center justify-between gap-3 border-b border-[#27272A] bg-[#111214] px-5 py-3.5">
               <div>
-                <p className="text-[10px] font-medium tracking-[0.22em] uppercase text-[#EBCF8F]">
+                <p className="text-[10px] font-medium tracking-[0.22em] uppercase text-[#A1A1AA]">
                   Đối Chiếu Trực Tiếp · TryVibe AI
                 </p>
-                <h3 className="mt-0.5 font-editorial text-xl text-[#FBF7EF]">
+                <h3 className="mt-0.5 font-editorial text-xl text-[#FFFFFF]">
                   So sánh 2 bộ trang phục đã lưu
                 </h3>
               </div>
@@ -267,7 +267,7 @@ export function CompactCompareBar({
                 type="button"
                 data-testid="tryon-compare-close-btn"
                 onClick={() => setCompareOpen(false)}
-                className="cursor-pointer rounded-full border border-[#B08A4A]/40 bg-[#2B2019] px-3.5 py-1.5 text-xs font-medium text-[#F4EBDA] transition-colors hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+                className="cursor-pointer rounded-full border border-[#27272A] bg-[#27272A] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] transition-colors hover:border-[#FFFFFF] hover:bg-[#3F3F46]"
               >
                 ✕ Đóng đối chiếu
               </button>
@@ -275,9 +275,9 @@ export function CompactCompareBar({
 
             {/* Optional selector pills when all 3 slots are filled */}
             {savedLooks.length === 3 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#B08A4A]/18 bg-[#211813] px-5 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] bg-[#18181B] px-5 py-2 text-[11px]">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[#EBD9B4]/70">Khung Trái:</span>
+                  <span className="text-[#A1A1AA]">Khung Trái:</span>
                   {savedLooks.map((look, i) => (
                     <button
                       key={`pick-left-${look.id}`}
@@ -286,8 +286,8 @@ export function CompactCompareBar({
                       onClick={() => setLeftCompareId(look.id)}
                       className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
                         look.id === leftLook.id
-                          ? 'bg-[#EBCF8F] text-[#1C1410]'
-                          : 'border border-[#B08A4A]/35 text-[#FBF7EF]/80 hover:border-[#EBCF8F]'
+                          ? 'bg-[#FFFFFF] text-[#111111]'
+                          : 'border border-[#27272A] text-[#E5E5E3]/80 hover:border-[#FFFFFF]'
                       }`}
                     >
                       Bộ 0{i + 1}
@@ -296,7 +296,7 @@ export function CompactCompareBar({
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[#EBD9B4]/70">Khung Phải:</span>
+                  <span className="text-[#A1A1AA]">Khung Phải:</span>
                   {savedLooks.map((look, i) => (
                     <button
                       key={`pick-right-${look.id}`}
@@ -305,8 +305,8 @@ export function CompactCompareBar({
                       onClick={() => setRightCompareId(look.id)}
                       className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
                         look.id === rightLook.id
-                          ? 'bg-[#EBCF8F] text-[#1C1410]'
-                          : 'border border-[#B08A4A]/35 text-[#FBF7EF]/80 hover:border-[#EBCF8F]'
+                          ? 'bg-[#FFFFFF] text-[#111111]'
+                          : 'border border-[#27272A] text-[#E5E5E3]/80 hover:border-[#FFFFFF]'
                       }`}
                     >
                       Bộ 0{i + 1}
@@ -325,31 +325,31 @@ export function CompactCompareBar({
                 <div
                   key={look.id}
                   data-testid={testId}
-                  className="flex flex-col overflow-hidden rounded-xl border border-[#B08A4A]/35 bg-[#16100C]"
+                  className="flex flex-col overflow-hidden rounded-xl border border-[#27272A] bg-[#111214]"
                 >
-                  <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#120C09]">
+                  <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#09090B]">
                     <img
                       src={look.resultDataUrl}
                       alt={look.title}
                       className="h-full w-full object-cover"
                     />
-                    <span className="absolute top-2.5 left-2.5 rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/85 px-2.5 py-0.5 text-[10px] tracking-[0.14em] uppercase text-[#EBCF8F] backdrop-blur-sm">
+                    <span className="absolute top-2.5 left-2.5 rounded-full border border-[#E5E5E3]/30 bg-[#111214]/85 px-2.5 py-0.5 text-[10px] tracking-[0.14em] uppercase text-[#FFFFFF] backdrop-blur-sm">
                       {label}
                     </span>
                   </div>
 
                   <div className="flex flex-1 flex-col justify-between gap-2 p-3">
                     <div>
-                      <p className="truncate text-sm font-medium text-[#FBF7EF]">
+                      <p className="truncate text-sm font-medium text-[#FFFFFF]">
                         {look.title}
                       </p>
-                      <p className="mt-0.5 truncate text-[11px] text-[#EBD9B4]/70">
+                      <p className="mt-0.5 truncate text-[11px] text-[#A1A1AA]">
                         {look.garmentSummary || look.subtitle}
                       </p>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <span className="font-mono text-xs font-semibold text-[#EBCF8F]">
+                      <span className="font-mono text-xs font-semibold text-[#FFFFFF]">
                         {FORMAT_VND(look.priceVnd)}
                       </span>
                       <div className="flex items-center gap-1.5">
@@ -359,7 +359,7 @@ export function CompactCompareBar({
                             onSelectLook(look);
                             setCompareOpen(false);
                           }}
-                          className="cursor-pointer rounded-full border border-[#EBCF8F]/50 bg-[#261B15] px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#33241B]"
+                          className="cursor-pointer rounded-full border border-[#E5E5E3]/35 bg-[#27272A] px-2.5 py-1 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:border-[#FFFFFF] hover:bg-[#3F3F46]"
                         >
                           Xem Size
                         </button>
@@ -371,7 +371,7 @@ export function CompactCompareBar({
                               onAddLookToCart(look);
                               setCompareOpen(false);
                             }}
-                            className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-3 py-1 text-[10px] font-semibold tracking-[0.06em] uppercase text-[#1C1410] transition-all hover:brightness-105"
+                            className="cursor-pointer rounded-full bg-[#FFFFFF] px-3 py-1 text-[10px] font-semibold tracking-[0.06em] uppercase text-[#111111] transition-all hover:bg-[#E5E5E3]"
                           >
                             Thêm vào giỏ
                           </button>
@@ -382,7 +382,7 @@ export function CompactCompareBar({
                               onSelectLook(look);
                               setCompareOpen(false);
                             }}
-                            className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-3 py-1 text-[10px] font-semibold tracking-[0.08em] uppercase text-[#1C1410] transition-all hover:brightness-105"
+                            className="cursor-pointer rounded-full bg-[#FFFFFF] px-3 py-1 text-[10px] font-semibold tracking-[0.08em] uppercase text-[#111111] transition-all hover:bg-[#E5E5E3]"
                           >
                             Chọn bộ này
                           </button>

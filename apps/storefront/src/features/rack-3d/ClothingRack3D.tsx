@@ -49,7 +49,7 @@ import {
 import { FlatRackFallback, type RackBagFeedback } from './FlatRackFallback';
 import { plateau } from './physics/springPendulum';
 
-const ALL_STANDARD_SIZES = ['XS', 'S', 'M', 'L', 'XL'] as const;
+const ALL_STANDARD_SIZES = ['S', 'M', 'L', 'XL', 'XXL'] as const;
 const BODY_PROFILE_STORAGE_KEY = 'atelier_body_profile_v1';
 
 const RackCanvasR3F = dynamic(() => import('./RackCanvasR3F'), {
@@ -59,7 +59,7 @@ const RackCanvasR3F = dynamic(() => import('./RackCanvasR3F'), {
       className="pointer-events-none absolute inset-0 flex items-center justify-center"
       aria-hidden="true"
     >
-      <div className="aspect-[2/3] w-56 rounded-3xl border border-[#EBCF8F]/25 bg-[#F4EBDA]/10 shadow-inner" />
+      <div className="aspect-[2/3] w-56 rounded-3xl border border-[#FFFFFF]/20 bg-[#FFFFFF]/8 shadow-inner" />
     </div>
   ),
 });
@@ -147,11 +147,12 @@ function isOuterwearRackItem(item: RackGarmentItemDto): boolean {
     text.includes('trench') ||
     text.includes('coat') ||
     text.includes('jacket') ||
+    text.includes('bomber') ||
+    text.includes('varsity') ||
     text.includes('ao-khoac') ||
     text.includes('áo khoác') ||
     text.includes('măng tô') ||
     text.includes('mang-to') ||
-    text.includes('tweed') ||
     text.includes('cardigan')
   );
 }
@@ -188,25 +189,27 @@ function buildRackTryOnOptions(
 }
 
 function isAccessoryRackItem(item: RackGarmentItemDto): boolean {
+  if (item.tryonGarmentCategory === TryOnGarmentCategory.NONE) return true;
   const text = `${item.slug} ${item.name}`.toLowerCase();
   return (
     text.includes('that-lung') ||
     text.includes('thắt lưng') ||
-    text.includes('khan-lua') ||
-    text.includes('khăn lụa') ||
-    text.includes('vi-cam-tay') ||
-    text.includes('ví cầm tay') ||
-    text.includes('clutch') ||
+    text.includes('balo') ||
+    text.includes('tui-deo') ||
+    text.includes('vi-da') ||
+    text.includes('nuoc-hoa') ||
+    text.includes('edp') ||
     text.includes('belt') ||
-    text.includes('scarf') ||
+    text.includes('giay') ||
+    text.includes('dep') ||
     text.includes('phu-kien') ||
     text.includes('phụ kiện')
   );
 }
 
 export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
-  // Prioritize hanging couture garments (blazers, dresses, silk blouses, trousers, coats)
-  // first on the brass rail so accessories (belts, scarves, clutches) don't open at slot 01.
+  // Prioritize hanging Men's garments (jackets, polos, shirts, jeans, trousers)
+  // first on the rail so non-hanging accessories/shoes open after core apparel.
   const items = useMemo(() => {
     if (!rawItems || rawItems.length <= 1) return rawItems;
     const hanging = rawItems.filter((it) => !isAccessoryRackItem(it));
@@ -627,12 +630,18 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
       ? activeVariant.inStockSizes
       : (activeVariant?.skus ?? []).filter((s) => s.inStock).map((s) => s.sizeCode),
   );
+  const variantSkuSizes = (activeVariant?.skus ?? []).map((s) => s.sizeCode);
+  const hasStandardAlpha = variantSkuSizes.some((sz) =>
+    (ALL_STANDARD_SIZES as readonly string[]).includes(sz),
+  );
   const sizeList =
-    activeVariant && activeVariant.inStockSizes.length > 0
-      ? Array.from(
-          new Set<string>([...ALL_STANDARD_SIZES, ...activeVariant.inStockSizes]),
-        )
-      : [...ALL_STANDARD_SIZES];
+    variantSkuSizes.length > 0 && !hasStandardAlpha
+      ? Array.from(new Set<string>(variantSkuSizes))
+      : activeVariant && activeVariant.inStockSizes.length > 0
+        ? Array.from(
+            new Set<string>([...ALL_STANDARD_SIZES, ...activeVariant.inStockSizes]),
+          )
+        : [...ALL_STANDARD_SIZES];
 
   const { chosenSize: activeSize, sku: activeSku } =
     resolveActiveSkuForItem(activeItem);
@@ -648,7 +657,7 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
     <div className="relative w-full" data-pin-host="rack">
       <section
         ref={sectionRef}
-        className="rack relative min-h-[100svh] bg-[#1C1410] text-[#FBF7EF]"
+        className="rack relative min-h-[100svh] bg-[#111214] text-[#FFFFFF]"
         id="rack"
         data-nav-theme="dark"
         data-rack-mode={useFallback ? 'flat' : 'webgl'}
@@ -714,12 +723,12 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
           ) : null}
 
           {/* Editorial Title Overlay (.rack__head) */}
-          <div className="rack__head pointer-events-none absolute bottom-[calc(clamp(40px,10vh,110px)+46px)] left-[clamp(16px,5vw,72px)] z-[2] drop-shadow-[0_2px_24px_rgba(20,14,10,0.85)]">
+          <div className="rack__head pointer-events-none absolute bottom-[calc(clamp(40px,10vh,110px)+46px)] left-[clamp(16px,5vw,72px)] z-[2] drop-shadow-[0_2px_24px_rgba(0,0,0,0.85)]">
             <p className="eyebrow">Bộ sưu tập · Giá treo thanh đồng 3D</p>
             <h2 className="h2 !text-[clamp(30px,3.4vw,52px)]">
               Chọn một dáng,
               <br />
-              <em className="text-[#EBCF8F]">thiết kế sẽ bước ra.</em>
+              <em className="text-[#E5E5E5]">thiết kế sẽ bước ra.</em>
             </h2>
           </div>
 
@@ -762,7 +771,7 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                 data-testid="rack-flip-btn"
                 onClick={() => handleToggleBack(activeItem.productId)}
                 aria-pressed={isBack}
-                className="rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/70 px-3 py-1 text-[10px] tracking-[0.16em] uppercase text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
+                className="rounded-full border border-[#FFFFFF]/35 bg-[#111214]/80 px-3 py-1 text-[10px] tracking-[0.16em] uppercase text-[#FFFFFF] transition-colors hover:border-[#FFFFFF] hover:bg-[#FFFFFF]/15"
               >
                 {isBack ? '↻ Mặt sau · Lật trước' : '↻ Mặt trước / sau'}
               </button>
@@ -791,14 +800,14 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                       onClick={() => handleSelectVariant(activeItem.productId, vIdx)}
                       className={`h-5 w-5 rounded-full border transition-transform ${
                         selected
-                          ? 'scale-110 border-[#EBCF8F] ring-2 ring-[#B08A4A]'
-                          : 'border-[#FBF7EF]/35 hover:scale-105'
+                          ? 'scale-110 border-[#FFFFFF] ring-2 ring-[#FFFFFF]/60'
+                          : 'border-[#FFFFFF]/35 hover:scale-105'
                       }`}
                       style={{ backgroundColor: variant.colorHex }}
                     />
                   );
                 })}
-                <span className="ml-1 text-xs text-[#EBCF8F]/85">
+                <span className="ml-1 text-xs text-[#E5E5E5]">
                   {activeVariant?.colorName}
                 </span>
               </div>
@@ -819,10 +828,10 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                     onClick={() => handleSelectSize(activeItem.productId, sz)}
                     className={`inline-flex min-w-[34px] items-center justify-center rounded-full border px-2 py-0.5 text-[10px] tracking-[0.12em] transition-colors ${
                       selected
-                        ? 'border-[#EBCF8F] bg-[#EBCF8F] font-medium text-[#1C1410]'
+                        ? 'border-[#FFFFFF] bg-[#FFFFFF] font-medium text-[#111111]'
                         : available
-                          ? 'border-[#EBCF8F]/50 bg-[#EBCF8F]/10 text-[#FBF7EF] hover:border-[#EBCF8F]'
-                          : 'cursor-not-allowed border-[#FBF7EF]/15 text-[#FBF7EF]/35 line-through'
+                          ? 'border-[#FFFFFF]/35 bg-[#FFFFFF]/10 text-[#FFFFFF] hover:border-[#FFFFFF]'
+                          : 'cursor-not-allowed border-[#FFFFFF]/15 text-[#FFFFFF]/35 line-through'
                     }`}
                   >
                     {sz}
@@ -842,11 +851,12 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                 data-testid="rack-add-to-bag-btn"
                 disabled={isAddingActive || !activeSku?.inStock}
                 onClick={() => void handleAddToBag(activeItem)}
-                className="inline-flex flex-1 items-center justify-center rounded-full bg-[#EBCF8F] px-4 py-2.5 text-[11px] font-medium tracking-[0.16em] uppercase text-[#1C1410] transition-opacity hover:opacity-90 disabled:opacity-45"
+                className="inline-flex flex-1 items-center justify-center rounded-full bg-[#FFFFFF] px-4 py-2.5 text-[11px] font-medium tracking-[0.16em] uppercase text-[#111111] transition-opacity hover:opacity-90 disabled:opacity-45"
               >
                 {isAddingActive ? 'Đang thêm...' : '+ Thêm vào giỏ'}
               </button>
-              {activeItem.isTryonEnabled ? (
+              {activeItem.isTryonEnabled &&
+              activeItem.tryonGarmentCategory !== TryOnGarmentCategory.NONE ? (
                 <>
                   <button
                     type="button"
@@ -869,7 +879,7 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                         garmentCategory: activeItem.tryonGarmentCategory,
                       })
                     }
-                    className="inline-flex cursor-pointer items-center justify-center rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/85 px-3 py-2.5 text-[10.5px] font-medium tracking-[0.1em] uppercase text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-full border border-[#FFFFFF]/55 bg-[#111214]/85 px-3 py-2.5 text-[10.5px] font-medium tracking-[0.1em] uppercase text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
                     title="Thử nhanh trên Gương Nổi PiP hoặc kéo thẻ thả vào gương"
                   >
                     + Thử Ngay
@@ -878,7 +888,7 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                     type="button"
                     data-testid="rack-tryon-btn"
                     onClick={() => handleOpenTryOn(activeItem)}
-                    className="inline-flex items-center justify-center rounded-full border border-[#EBCF8F]/60 bg-[#2A1E17]/85 px-4 py-2.5 text-[11px] font-medium tracking-[0.14em] uppercase text-[#EBCF8F] transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F]/15"
+                    className="inline-flex items-center justify-center rounded-full border border-[#FFFFFF]/45 bg-[#18181B]/90 px-4 py-2.5 text-[11px] font-medium tracking-[0.14em] uppercase text-[#FFFFFF] transition-colors hover:border-[#FFFFFF] hover:bg-[#FFFFFF]/15"
                     data-cursor="view"
                     data-cursor-label="Thử AI"
                   >
@@ -891,14 +901,14 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
             <div className="mt-2.5 flex items-center justify-between gap-2">
               <Link
                 href={`/san-pham/${activeItem.slug}`}
-                className="text-[11px] tracking-[0.16em] uppercase text-[#EBCF8F]/85 underline underline-offset-4 transition-colors hover:text-[#EBCF8F]"
+                className="text-[11px] tracking-[0.16em] uppercase text-[#E5E5E5] underline underline-offset-4 transition-colors hover:text-[#FFFFFF]"
                 data-cursor="view"
                 data-cursor-label="Xem"
               >
                 Xem thiết kế →
               </Link>
               {recommendedSize && inStockSet.has(recommendedSize) ? (
-                <span className="text-[10px] text-[#EBCF8F]/80">
+                <span className="text-[10px] text-[#E5E5E5]/85">
                   Hồ sơ: Size {recommendedSize}
                 </span>
               ) : null}
@@ -909,8 +919,8 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                 role="status"
                 className={`mt-2.5 rounded-xl border px-3 py-1.5 text-[11px] ${
                   activeFeedback.kind === 'success'
-                    ? 'border-[#EBCF8F]/45 bg-[#2A1E17]/85 text-[#EBCF8F]'
-                    : 'border-[#C96B5B]/55 bg-[#2A1815]/90 text-[#F4B8AE]'
+                    ? 'border-[#15803D]/60 bg-[#15803D]/20 text-[#DCFCE7]'
+                    : 'border-[#C81E1E]/60 bg-[#C81E1E]/20 text-[#FECACA]'
                 }`}
               >
                 {activeFeedback.message}
@@ -919,8 +929,8 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
           </aside>
 
           {/* Subtle Gesture Hint (.rack__hint) */}
-          <div className="rack__hint pointer-events-none absolute bottom-[clamp(40px,10vh,110px)] left-[clamp(16px,5vw,72px)] z-[2] hidden items-center gap-3 text-[11px] tracking-[0.18em] uppercase text-[#FBF7EF]/55 md:flex">
-            <span className="inline-block h-px w-8 bg-[#B08A4A]" />
+          <div className="rack__hint pointer-events-none absolute bottom-[clamp(40px,10vh,110px)] left-[clamp(16px,5vw,72px)] z-[2] hidden items-center gap-3 text-[11px] tracking-[0.18em] uppercase text-[#FFFFFF]/60 md:flex">
+            <span className="inline-block h-px w-8 bg-[#FFFFFF]/55" />
             Rê chuột để gió lay · Cuộn để xem thiết kế kế tiếp
           </div>
 
@@ -944,8 +954,8 @@ export function ClothingRack3D({ items: rawItems }: ClothingRack3DProps) {
                   onClick={() => handlePickGarment(idx)}
                   className={`h-1.5 rounded-full transition-all duration-300 ${
                     selected
-                      ? 'w-6 bg-[#B08A4A]'
-                      : 'w-1.5 bg-[#EBCF8F]/35 hover:bg-[#EBCF8F]/70'
+                      ? 'w-6 bg-[#FFFFFF]'
+                      : 'w-1.5 bg-[#FFFFFF]/35 hover:bg-[#FFFFFF]/70'
                   }`}
                 />
               );

@@ -12,7 +12,7 @@ const ATELIER_AUTH_STYLES = `
 @keyframes atelierAuthFadeUp {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0);
+    transform: translate3d(0, 12px, 0);
   }
   100% {
     opacity: 1;
@@ -21,19 +21,19 @@ const ATELIER_AUTH_STYLES = `
 }
 
 .atelier-auth-enter {
-  animation: atelierAuthFadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: atelierAuthFadeUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .atelier-auth-stagger-1 {
-  animation: atelierAuthFadeUp 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both;
+  animation: atelierAuthFadeUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.05s both;
 }
 
 .atelier-auth-stagger-2 {
-  animation: atelierAuthFadeUp 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.12s both;
+  animation: atelierAuthFadeUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.1s both;
 }
 
 .atelier-auth-stagger-3 {
-  animation: atelierAuthFadeUp 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
+  animation: atelierAuthFadeUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -59,7 +59,7 @@ export interface AtelierAuthShellProps {
   footer?: ReactNode;
 }
 
-function SparkleMirrorIcon() {
+function VipTierIcon() {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -67,49 +67,7 @@ function SparkleMirrorIcon() {
       height={15}
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="shrink-0"
-    >
-      <path d="M12 3l1.9 4.7L18.5 9.5l-4.6 1.8L12 16l-1.9-4.7L5.5 9.5l4.6-1.8L12 3z" />
-      <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
-    </svg>
-  );
-}
-
-function TailoringSyncIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width={15}
-      height={15}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="shrink-0"
-    >
-      <rect x="3" y="4" width="18" height="16" rx="3" />
-      <path d="M7 9h10" />
-      <path d="M7 13h6" />
-      <path d="M15 15l2 2 3-3" />
-    </svg>
-  );
-}
-
-function CrownPrivilegeIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width={15}
-      height={15}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
+      strokeWidth={1.7}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -121,21 +79,61 @@ function CrownPrivilegeIcon() {
   );
 }
 
+function WarrantyShieldIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={15}
+      height={15}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
+      <path d="M9 12l2 2 4-4" />
+    </svg>
+  );
+}
+
+function SparkleMirrorIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={15}
+      height={15}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path d="M12 3l1.9 4.7L18.5 9.5l-4.6 1.8L12 16l-1.9-4.7L5.5 9.5l4.6-1.8L12 3z" />
+      <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
+    </svg>
+  );
+}
+
 const MEMBER_PRIVILEGES = [
   {
+    icon: VipTierIcon,
+    title: 'VIP Trục Kép · Giảm trọn đời 5%–15% & 6 Hạng thẻ',
+    detail: 'Chiết khấu VIP 5%–15% trọn đời (từ 1 triệu) & 6 Hạng thẻ 12 tháng: Member → Diamond',
+  },
+  {
+    icon: WarrantyShieldIcon,
+    title: 'Freeship từ 50.000₫ · Bảo hành 365 ngày & Đổi trả 14 ngày',
+    detail: '100% Miễn phí ship đơn từ 50.000₫ · Bảo hành đường may, khóa kéo, keo đế theo SĐT',
+  },
+  {
     icon: SparkleMirrorIcon,
-    title: 'Phòng Thử Đồ AI & Gương Thông Minh',
-    detail: 'Ướm thử phom dáng trực quan tức thì, tự xóa ảnh bảo mật sau 15 phút',
-  },
-  {
-    icon: TailoringSyncIcon,
-    title: 'Đồng bộ số đo & Phối đồ Mix & Match',
-    detail: 'Lưu hồ sơ vóc dáng và bộ phối cá nhân xuyên suốt thiết bị',
-  },
-  {
-    icon: CrownPrivilegeIcon,
-    title: 'Đặc quyền VIP & Ưu đãi Bộ sưu tập Mùa',
-    detail: 'Đặt trước thiết kế giới hạn và hưởng đặc quyền thành viên',
+    title: 'Studio Phối Đồ Nam 3D & Giữ hàng 0₫ tại shop',
+    detail: 'Đồng bộ số đo Nam (S–XXL, Quần 29–36, Giày 39–45) và giữ mẫu 24h tại cửa hàng gần nhất',
   },
 ] as const;
 
@@ -152,79 +150,63 @@ export function AtelierAuthShell({
   return (
     <section
       data-testid="atelier-auth-shell"
-      className="relative w-full overflow-hidden bg-[#FBF7EF] text-[#1F1814]"
+      className="relative w-full overflow-hidden bg-[#FFFFFF] text-[#111111]"
     >
       <style>{ATELIER_AUTH_STYLES}</style>
 
       <div className="grid min-h-[calc(100vh-88px)] grid-cols-1 lg:grid-cols-12">
-        {/* Desktop Quiet Luxury Architectural Editorial Panel (7 / 12 columns ~58%) */}
+        {/* Desktop Minimalist Monochrome Brand Panel */}
         <aside
           aria-label="Không gian thành viên TryVibe Fashion Store"
-          className="relative hidden overflow-hidden bg-[#1F1814] lg:col-span-7 lg:flex lg:flex-col lg:justify-between lg:p-10 xl:p-12"
+          className="relative hidden overflow-hidden border-r border-[#E5E5E3] bg-[#111111] text-[#FFFFFF] lg:col-span-6 lg:flex lg:flex-col lg:justify-between lg:p-10 xl:col-span-7 xl:p-14"
         >
-          {/* Quiet Luxury Architectural Gradient & Monogram Stage */}
-          <div className="pointer-events-none absolute inset-0">
-            <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_72%_28%,rgba(235,207,143,0.22),rgba(176,138,74,0.08)_38%,rgba(31,24,20,0.96)_76%,#18120E_100%)]" />
-            <div className="absolute inset-4 rounded-[22px] border border-[#D6B485]/22" />
-            <div className="absolute inset-8 rounded-[18px] border border-[#D6B485]/10" />
-            <div className="absolute top-1/2 right-12 hidden h-[300px] w-[230px] -translate-y-1/2 flex-col items-center justify-center rounded-t-full border border-[#D6B485]/22 bg-gradient-to-b from-[#FBF7EF]/6 via-[#B08A4A]/5 to-transparent xl:flex">
-              <span className="font-editorial text-5xl font-light tracking-[0.22em] text-[#EBCF8F]/65">
-                T&amp;V
-              </span>
-              <span className="mt-2 text-[9px] uppercase tracking-[0.34em] text-[#EBD9B4]/55">
-                QUIET LUXURY
-              </span>
-            </div>
+          <div className="pointer-events-none absolute inset-0 opacity-20">
+            <div className="absolute inset-6 rounded-2xl border border-white/15" />
           </div>
 
-          {/* Top Editorial Bar */}
           <div className="relative z-10 flex items-center justify-between gap-4">
-            <div className="inline-flex items-center gap-2.5 rounded-full border border-[#D6B485]/35 bg-[#1F1814]/55 px-4 py-1.5 backdrop-blur-md">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#D6B485]" />
-              <span className="text-[10px] font-medium uppercase tracking-[0.28em] text-[#FBF7EF]">
-                TryVibe Store · Hà Nội &amp; TP.HCM
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/5 px-3.5 py-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#FFFFFF]" />
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.22em] text-[#FFFFFF]">
+                TryVibe Fashion Store · Hà Nội &amp; TP.HCM
               </span>
             </div>
 
-            <div className="inline-flex items-center gap-2 rounded-full border border-[#D6B485]/30 bg-[#1F1814]/55 px-3.5 py-1.5 text-[10.5px] tracking-[0.14em] text-[#EBD9B4] backdrop-blur-md">
-              <span className="font-medium text-[#FBF7EF]">
-                Thành viên TryVibe
-              </span>
-            </div>
+            <span className="rounded-full border border-white/15 bg-white/5 px-3 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-white/80">
+              VIP 5%–15% · Freeship 50K
+            </span>
           </div>
 
-          {/* Bottom Editorial Quote + 3 Member Privileges */}
           <div className="relative z-10 max-w-xl">
-            <p className="text-[10.5px] font-medium uppercase tracking-[0.3em] text-[#D6B485]">
-              Thời trang may sẵn đương đại
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.22em] text-white/65">
+              Mặc Bền · Mặc Mềm · Không Lỗi Mốt
             </p>
-            <blockquote className="font-editorial mt-2.5 text-[28px] font-light italic leading-[1.24] text-[#FBF7EF] xl:text-[33px]">
-              “Vẻ đẹp vượt thời gian bắt đầu từ sự vừa vặn hoàn mỹ dành riêng cho
-              bạn.”
-            </blockquote>
-            <p className="mt-2 text-xs tracking-[0.04em] text-[#EBD9B4]/85">
-              TryVibe Fashion Store — Tuyển chọn chất liệu tự nhiên &amp; Phòng Thử Đồ AI riêng tư
+            <h2 className="mt-3 text-3xl font-semibold leading-tight tracking-[-0.02em] text-[#FFFFFF] xl:text-4xl">
+              Một tài khoản cho toàn bộ đơn hàng, hạng VIP &amp; bảo hành 365 ngày.
+            </h2>
+            <p className="mt-3 text-sm leading-relaxed text-white/70">
+              TryVibe Fashion Store — Thời trang thiết yếu &amp; công nghệ mặc hằng ngày,
+              tích điểm minh bạch theo SĐT trên cả trực tuyến và cửa hàng.
             </p>
 
-            <div className="my-5 h-px w-16 bg-gradient-to-r from-[#D6B485] via-[#B88B4A]/60 to-transparent" />
+            <div className="my-6 h-px w-16 bg-white/25" />
 
-            {/* 3 Refined Member Privilege Highlights */}
             <ul className="space-y-2.5">
               {MEMBER_PRIVILEGES.map((item) => {
                 const Icon = item.icon;
                 return (
                   <li
                     key={item.title}
-                    className="flex items-start gap-3 rounded-2xl border border-[#D6B485]/18 bg-[#1F1814]/45 px-3.5 py-2.5 backdrop-blur-md"
+                    className="flex items-start gap-3 rounded-xl border border-white/12 bg-white/[0.04] px-4 py-3"
                   >
-                    <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#D6B485]/40 bg-[#B88B4A]/20 text-[#EBCF8F]">
+                    <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-[#FFFFFF]">
                       <Icon />
                     </span>
                     <div className="min-w-0">
-                      <p className="text-[12.5px] font-medium leading-snug text-[#FBF7EF]">
+                      <p className="text-[13px] font-semibold leading-snug text-[#FFFFFF]">
                         {item.title}
                       </p>
-                      <p className="mt-0.5 text-[11px] leading-snug text-[#EBD9B4]/75">
+                      <p className="mt-0.5 text-xs leading-snug text-white/65">
                         {item.detail}
                       </p>
                     </div>
@@ -235,67 +217,50 @@ export function AtelierAuthShell({
           </div>
         </aside>
 
-        {/* Mobile Compact Editorial Header Banner */}
-        <div className="relative h-44 overflow-hidden bg-[radial-gradient(ellipse_at_75%_20%,rgba(235,207,143,0.22),rgba(31,24,20,0.96)_68%,#18120E_100%)] sm:h-52 lg:hidden">
-          <div className="pointer-events-none absolute inset-3 rounded-2xl border border-[#D6B485]/20" />
-          <div className="relative z-10 flex h-full flex-col justify-between px-5 pb-10 pt-5">
-            <div className="inline-flex w-fit items-center gap-2 rounded-full border border-[#D6B485]/35 bg-[#1F1814]/55 px-3 py-1 backdrop-blur-md">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#D6B485]" />
-              <span className="text-[9.5px] font-medium uppercase tracking-[0.26em] text-[#FBF7EF]">
-                TryVibe Store
-              </span>
-            </div>
-            <div>
-              <p className="font-editorial text-xl font-light italic leading-snug text-[#FBF7EF]">
-                Không gian thời trang &amp; Phòng thử đồ AI dành riêng cho bạn
-              </p>
-              <p className="mt-1 text-[11px] text-[#EBD9B4]/80">
-                TryVibe Fashion Store · Đặc quyền thành viên
-              </p>
-            </div>
+        {/* Mobile Compact Brand Banner */}
+        <div className="bg-[#111111] px-5 py-7 text-[#FFFFFF] lg:hidden">
+          <div className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/5 px-3 py-1">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#FFFFFF]" />
+            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.2em]">
+              TryVibe Fashion Store
+            </span>
           </div>
+          <p className="mt-3 text-xl font-semibold leading-snug tracking-[-0.01em]">
+            Thành viên VIP giảm trọn đời 5%–15% &amp; Freeship từ 50.000₫
+          </p>
+          <p className="mt-1 text-xs text-white/70">
+            Đồng bộ đơn hàng, giữ hàng 0₫ tại shop và Phòng Thử Đồ AI.
+          </p>
         </div>
 
-        {/* Right Editorial Ivory Auth Panel (5 / 12 columns ~42%) */}
-        <div className="relative flex items-center justify-center bg-[radial-gradient(ellipse_80%_55%_at_50%_0%,rgba(214,180,133,0.18),transparent_72%)] px-4 pb-10 pt-0 sm:px-8 lg:col-span-5 lg:px-8 lg:py-8 xl:px-12">
-          <div className="atelier-auth-enter relative z-10 -mt-7 w-full max-w-[448px] overflow-hidden rounded-[28px] border border-[#B88B4A]/30 bg-[#FFFDF9]/95 p-6 shadow-[0_28px_72px_-28px_rgba(31,24,20,0.22),0_4px_18px_-6px_rgba(184,139,74,0.12)] backdrop-blur-md sm:p-8 lg:mt-0">
-            {/* Subtle Champagne Gold Top Accent Hairline & Ambient Glow */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-transparent via-[#B88B4A] to-transparent"
-            />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-16 left-1/2 h-32 w-64 -translate-x-1/2 rounded-full bg-[#D6B485]/22 blur-2xl"
-            />
-
-            {/* Header */}
-            <header className="atelier-auth-stagger-1 relative">
+        {/* Right Minimalist Retail Light Auth Panel */}
+        <div className="flex items-center justify-center bg-[#F6F6F5] px-4 py-8 sm:px-8 lg:col-span-6 lg:px-10 xl:col-span-5">
+          <div className="atelier-auth-enter w-full max-w-[448px] rounded-2xl border border-[#E5E5E3] bg-[#FFFFFF] p-6 shadow-sm sm:p-8">
+            <header className="atelier-auth-stagger-1">
               {eyebrow ? (
-                <p className="atelier-eyebrow inline-flex items-center gap-2 text-[#8A672C]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#B88B4A]" />
+                <p className="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-[#666660]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#111111]" />
                   <span>{eyebrow}</span>
                 </p>
               ) : null}
-              <h1 className="font-editorial mt-2 text-[32px] font-light leading-[1.12] tracking-[-0.01em] text-[#1F1814] sm:text-[36px]">
+              <h1 className="mt-2 text-2xl font-bold leading-tight tracking-[-0.02em] text-[#111111] sm:text-3xl">
                 {title}
               </h1>
               {subtitle ? (
-                <p className="mt-2 text-[12.5px] leading-relaxed text-[#6E5D4F]">
+                <p className="mt-2 text-[13px] leading-relaxed text-[#666660]">
                   {subtitle}
                 </p>
               ) : null}
             </header>
 
-            {/* Optional Animated Login / Register Tab Switcher */}
             {activeTab ? (
               <nav
                 aria-label="Chuyển đổi đăng nhập và đăng ký"
-                className="atelier-auth-stagger-2 relative mt-5 grid grid-cols-2 rounded-full border border-[#B88B4A]/30 bg-[#F4EBDA]/75 p-1"
+                className="atelier-auth-stagger-2 relative mt-5 grid grid-cols-2 rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] p-1"
               >
                 <span
                   aria-hidden="true"
-                  className={`pointer-events-none absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-full bg-[#1F1814] shadow-[0_6px_16px_-6px_rgba(31,24,20,0.6)] transition-transform duration-300 ease-out motion-reduce:transition-none ${
+                  className={`pointer-events-none absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-lg bg-[#111111] transition-transform duration-200 ease-out motion-reduce:transition-none ${
                     activeTab === 'register'
                       ? 'translate-x-full'
                       : 'translate-x-0'
@@ -305,10 +270,10 @@ export function AtelierAuthShell({
                   href={loginHref}
                   data-testid="auth-shell-tab-login"
                   aria-current={activeTab === 'login' ? 'page' : undefined}
-                  className={`relative z-10 flex items-center justify-center rounded-full py-2 text-[11px] font-medium uppercase tracking-[0.16em] transition-colors duration-200 ${
+                  className={`relative z-10 flex items-center justify-center rounded-lg py-2 text-xs font-semibold uppercase tracking-[0.12em] transition-colors ${
                     activeTab === 'login'
-                      ? 'text-[#EBCF8F]'
-                      : 'text-[#6E5D4F] hover:text-[#1F1814]'
+                      ? 'text-[#FFFFFF]'
+                      : 'text-[#666660] hover:text-[#111111]'
                   }`}
                 >
                   Đăng nhập
@@ -317,10 +282,10 @@ export function AtelierAuthShell({
                   href={registerHref}
                   data-testid="auth-shell-tab-register"
                   aria-current={activeTab === 'register' ? 'page' : undefined}
-                  className={`relative z-10 flex items-center justify-center rounded-full py-2 text-[11px] font-medium uppercase tracking-[0.16em] transition-colors duration-200 ${
+                  className={`relative z-10 flex items-center justify-center rounded-lg py-2 text-xs font-semibold uppercase tracking-[0.12em] transition-colors ${
                     activeTab === 'register'
-                      ? 'text-[#EBCF8F]'
-                      : 'text-[#6E5D4F] hover:text-[#1F1814]'
+                      ? 'text-[#FFFFFF]'
+                      : 'text-[#666660] hover:text-[#111111]'
                   }`}
                 >
                   Đăng ký mới
@@ -328,14 +293,10 @@ export function AtelierAuthShell({
               </nav>
             ) : null}
 
-            {/* Primary Form / Card Content */}
-            <div className="atelier-auth-stagger-3 relative mt-5">
-              {children}
-            </div>
+            <div className="atelier-auth-stagger-3 mt-5">{children}</div>
 
-            {/* Optional Footer Slot */}
             {footer ? (
-              <footer className="relative mt-6 border-t border-[#B88B4A]/20 pt-4 text-center text-xs text-[#7A6A5B]">
+              <footer className="mt-6 border-t border-[#E5E5E3] pt-4 text-center text-xs text-[#666660]">
                 {footer}
               </footer>
             ) : null}
@@ -426,7 +387,7 @@ export function AtelierPasswordInput({
         minLength={minLength}
         disabled={disabled}
         data-testid={dataTestId}
-        className={`w-full rounded-2xl border border-[#B88B4A]/35 bg-white py-2.5 pl-4 pr-11 text-sm text-[#1F1814] placeholder:text-[#9A8B7C] outline-none transition-all duration-200 focus:border-[#B88B4A] focus:shadow-[0_0_0_4px_rgba(214,180,133,0.18)] focus:ring-1 focus:ring-[#D6B485]/60 disabled:cursor-not-allowed disabled:opacity-60 ${className}`.trim()}
+        className={`w-full rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] py-2.5 pl-3.5 pr-11 text-sm text-[#111111] placeholder:text-[#666660]/70 outline-none transition-colors focus:border-[#111111] focus:ring-2 focus:ring-[#111111]/10 disabled:cursor-not-allowed disabled:opacity-60 ${className}`.trim()}
       />
       <button
         type="button"
@@ -436,7 +397,7 @@ export function AtelierPasswordInput({
         aria-pressed={visible}
         title={visible ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
         onClick={() => setVisible((prev) => !prev)}
-        className="absolute right-2 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-xl text-[#7A6A5B] transition-colors duration-150 hover:bg-[#F4EBDA]/80 hover:text-[#1F1814] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B88B4A]/60 disabled:cursor-not-allowed disabled:opacity-50"
+        className="absolute right-2 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-[#666660] transition-colors hover:bg-[#F6F6F5] hover:text-[#111111] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111111]/30 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {visible ? <EyeClosedIcon /> : <EyeOpenIcon />}
       </button>
@@ -472,25 +433,62 @@ export function AtelierGoldButton({
       disabled={isDisabled}
       aria-busy={loading || undefined}
       data-testid={dataTestId}
-      className={`group relative isolate inline-flex items-center justify-center gap-2.5 overflow-hidden rounded-full border border-[#B88B4A]/45 bg-[#1F1814] px-6 py-3 text-xs font-medium uppercase tracking-[0.2em] text-[#EBCF8F] shadow-[0_12px_28px_-14px_rgba(31,24,20,0.65)] transition-all duration-200 hover:border-[#D6B485]/80 hover:bg-[#2A201A] hover:shadow-[0_16px_34px_-16px_rgba(184,139,74,0.45)] active:scale-[0.985] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55 ${
+      className={`inline-flex items-center justify-center gap-2 rounded-xl bg-[#111111] px-6 py-3 text-xs font-semibold uppercase tracking-[0.14em] text-[#FFFFFF] transition-colors hover:bg-[#27272A] active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55 ${
         fullWidth ? 'w-full' : ''
       } ${className}`.trim()}
     >
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-y-0 -left-1/2 z-[1] w-1/2 -skew-x-[22deg] bg-gradient-to-r from-transparent via-[#FFF5D6]/38 to-transparent opacity-0 transition-none group-hover:translate-x-[380%] group-hover:opacity-100 group-hover:transition-transform group-hover:duration-700 group-hover:ease-out group-disabled:hidden motion-reduce:hidden"
-      />
       {loading ? (
         <>
           <span
             aria-hidden="true"
-            className="relative z-[2] h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[#EBCF8F]/35 border-t-[#EBCF8F] motion-reduce:animate-none"
+            className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-white/30 border-t-[#FFFFFF] motion-reduce:animate-none"
           />
-          <span className="relative z-[2]">{loadingText ?? children}</span>
+          <span>{loadingText ?? children}</span>
         </>
       ) : (
-        <span className="relative z-[2]">{children}</span>
+        <span>{children}</span>
       )}
     </button>
   );
+}
+
+const KNOWN_OAUTH_ERROR_MESSAGES_VI: Readonly<Record<string, string>> = {
+  OAUTH_LOCAL_ACCOUNT_CONFLICT:
+    'Email này đã được đăng ký tài khoản trên website. Không thể đăng nhập nhanh bằng Google/GitHub — vui lòng đăng nhập bằng Email & Mật khẩu.',
+  OAUTH_PROVIDER_MISMATCH:
+    'Email này đã được liên kết với phương thức đăng nhập nhanh khác. Vui lòng chọn đúng nhà cung cấp đã tạo tài khoản.',
+  OAUTH_NOT_CONFIGURED:
+    'Phương thức đăng nhập nhanh này chưa được cấu hình khóa OAuth2 trên máy chủ.',
+  OAUTH_CANCELLED:
+    'Bạn đã hủy quá trình đăng nhập nhanh. Vui lòng thử lại nếu muốn tiếp tục.',
+  ACCESS_DENIED:
+    'Bạn đã hủy quá trình đăng nhập nhanh. Vui lòng thử lại nếu muốn tiếp tục.',
+  OAUTH_STATE_INVALID:
+    'Phiên xác thực OAuth2 không hợp lệ hoặc đã hết hạn. Vui lòng bấm đăng nhập lại.',
+  OAUTH_EMAIL_UNVERIFIED:
+    'Tài khoản Google/GitHub chưa xác minh email nên không thể đăng nhập nhanh.',
+  OAUTH_PROVIDER_ERROR:
+    'Không thể kết nối tới nhà cung cấp OAuth2. Vui lòng thử lại sau giây lát.',
+  OAUTH_TICKET_INVALID:
+    'Mã xác thực đăng nhập nhanh đã hết hạn hoặc đã được sử dụng. Vui lòng đăng nhập lại.',
+  OAUTH_RAW_IP_ORIGIN_UNSUPPORTED:
+    'Google OAuth2 không cho phép đăng nhập trực tiếp trên địa chỉ IP nội bộ trần (192.168.x.x). Vui lòng mở qua http://localhost:3000 (VS Code Port Forwarding), link HTTPS Dev Tunnel (*.devtunnels.ms), hoặc <ip>.nip.io:3000.',
+  ADMIN_OAUTH_FORBIDDEN:
+    'Tài khoản này không có quyền quản trị trên TryVibe Admin Portal.',
+};
+
+export function resolveSafeOAuthErrorMessageVi(
+  oauthError: string | null | undefined,
+  oauthErrorCode: string | null | undefined,
+  fallbackMessageVi = 'Đăng nhập nhanh không thành công. Vui lòng thử lại hoặc sử dụng Email & Mật khẩu.',
+): string {
+  for (const candidate of [oauthErrorCode, oauthError]) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = candidate.trim().toUpperCase();
+    if (!normalized || normalized.length > 64) continue;
+    if (Object.hasOwn(KNOWN_OAUTH_ERROR_MESSAGES_VI, normalized)) {
+      return KNOWN_OAUTH_ERROR_MESSAGES_VI[normalized]!;
+    }
+  }
+  return fallbackMessageVi;
 }

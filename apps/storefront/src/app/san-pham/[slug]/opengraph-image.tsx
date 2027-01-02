@@ -19,7 +19,7 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
   const { slug } = await params;
 
   let productName = 'Thiết Kế Thời Trang TryVibe';
-  let fabricLine = 'Lụa tơ tằm Bảo Lộc · Linen hữu cơ cao cấp';
+  let fabricLine = 'Thiết kế tối giản · Mặc bền · Mặc mềm · Chuẩn phom';
   let priceText = 'TryVibe Fashion Store';
   let categoryText = 'BỘ SƯU TẬP TRYVIBE';
   let ratingSummary = '';
@@ -39,7 +39,7 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
         null;
     }
     if (composite?.fitStats && composite.fitStats.totalReviews > 0) {
-      ratingSummary = `★ ${composite.fitStats.averageRating.toFixed(1)} · ${composite.fitStats.totalReviews} ĐÁNH GIÁ ĐỘ VỪA`;
+      ratingSummary = `★ ${composite.fitStats.averageRating.toFixed(1)} · ${composite.fitStats.totalReviews} ĐÁNH GIÁ KHÁCH HÀNG`;
     }
   } catch {
     // Keep clean editorial fallback text if BFF is unreachable
@@ -56,14 +56,13 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'stretch',
-          backgroundColor: '#FBF7EF',
-          color: '#1C1410',
+          backgroundColor: '#FCFCFC',
+          color: '#202020',
           padding: '42px 48px',
-          border: '12px solid #B08A4A',
-          fontFamily: 'serif',
+          border: '10px solid #1C2024',
+          fontFamily: 'sans-serif',
         }}
       >
-        {/* Left: Product Editorial Details */}
         <div
           style={{
             display: 'flex',
@@ -78,17 +77,17 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              borderBottom: '2px solid rgba(176, 138, 74, 0.35)',
+              borderBottom: '1px solid #E5E5E3',
               paddingBottom: '16px',
             }}
           >
             <span
               style={{
-                fontSize: '16px',
-                letterSpacing: '5px',
-                color: '#8A672C',
+                fontSize: '14px',
+                letterSpacing: '3px',
+                color: '#666666',
                 fontFamily: 'sans-serif',
-                fontWeight: 600,
+                fontWeight: 700,
               }}
             >
               {categoryText}
@@ -96,11 +95,12 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
             <span
               style={{
                 fontSize: '18px',
-                color: '#1C1410',
-                letterSpacing: '2px',
+                color: '#111111',
+                letterSpacing: '1.5px',
+                fontWeight: 700,
               }}
             >
-              TryVibe · Fashion Store
+              TryVibe.vn
             </span>
           </div>
 
@@ -115,10 +115,10 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
           >
             <div
               style={{
-                fontSize: '54px',
-                lineHeight: 1.08,
-                color: '#1C1410',
-                fontWeight: 500,
+                fontSize: '50px',
+                lineHeight: 1.12,
+                color: '#000000',
+                fontWeight: 600,
                 display: 'flex',
               }}
             >
@@ -126,10 +126,10 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
             </div>
             <div
               style={{
-                fontSize: '22px',
-                color: '#5C4B41',
+                fontSize: '20px',
+                color: '#666666',
                 fontFamily: 'sans-serif',
-                lineHeight: 1.38,
+                lineHeight: 1.4,
                 display: 'flex',
               }}
             >
@@ -140,13 +140,14 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
                 style={{
                   display: 'flex',
                   alignSelf: 'flex-start',
-                  backgroundColor: '#F4EBDA',
-                  border: '1px solid #B08A4A',
-                  color: '#8A672C',
-                  padding: '8px 18px',
-                  borderRadius: '999px',
-                  fontSize: '15px',
-                  letterSpacing: '2px',
+                  backgroundColor: '#FFFFFF',
+                  border: '1px solid #202020',
+                  color: '#202020',
+                  padding: '8px 16px',
+                  borderRadius: '0px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  letterSpacing: '1.5px',
                   fontFamily: 'sans-serif',
                 }}
               >
@@ -160,7 +161,7 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'flex-end',
-              borderTop: '2px solid rgba(176, 138, 74, 0.35)',
+              borderTop: '1px solid #E5E5E3',
               paddingTop: '18px',
             }}
           >
@@ -173,19 +174,20 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
             >
               <span
                 style={{
-                  fontSize: '14px',
-                  letterSpacing: '4px',
-                  color: '#8A672C',
+                  fontSize: '12px',
+                  letterSpacing: '2.5px',
+                  color: '#666666',
                   fontFamily: 'sans-serif',
+                  fontWeight: 600,
                 }}
               >
-                GIÁ NIÊM YẾT
+                GIÁ BÁN
               </span>
               <span
                 style={{
                   fontSize: '42px',
-                  color: '#8A672C',
-                  fontWeight: 600,
+                  color: '#111111',
+                  fontWeight: 700,
                 }}
               >
                 {priceText}
@@ -195,21 +197,21 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
             <div
               style={{
                 display: 'flex',
-                backgroundColor: '#1C1410',
-                color: '#EBCF8F',
-                padding: '12px 22px',
-                borderRadius: '999px',
+                backgroundColor: '#1C2024',
+                color: '#FFFFFF',
+                padding: '13px 24px',
+                borderRadius: '0px',
                 fontSize: '14px',
-                letterSpacing: '2.5px',
+                fontWeight: 600,
+                letterSpacing: '1.5px',
                 fontFamily: 'sans-serif',
               }}
             >
-              SẴN SIZE · THỬ ĐỒ AI
+              MIỄN PHÍ SHIP* · THỬ ĐỒ 3D
             </div>
           </div>
         </div>
 
-        {/* Right: Framed Product / Lookbook Photograph */}
         <div
           style={{
             display: 'flex',
@@ -223,10 +225,10 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
               display: 'flex',
               width: '390px',
               height: '520px',
-              borderRadius: '24px',
+              borderRadius: '0px',
               overflow: 'hidden',
-              border: '3px solid #B08A4A',
-              backgroundColor: '#1C1410',
+              border: '1px solid #E5E5E3',
+              backgroundColor: '#F4F4F4',
             }}
           >
             {productPhoto ? (
@@ -249,8 +251,10 @@ export default async function OpenGraphImage({ params }: OpenGraphImageProps) {
                   height: '100%',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  color: '#EBCF8F',
+                  backgroundColor: '#1C2024',
+                  color: '#FFFFFF',
                   fontSize: '26px',
+                  fontWeight: 700,
                 }}
               >
                 TryVibe Fashion Store

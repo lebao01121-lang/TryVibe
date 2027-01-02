@@ -10,8 +10,38 @@ export interface ItemListEntryInput {
   priceVnd?: number;
 }
 
-export function serializeSafeJsonLd(payload: Record<string, unknown> | Array<Record<string, unknown>>): string {
-  return JSON.stringify(payload).replace(/</g, '\\u003c');
+export function serializeSafeJsonLd(
+  payload: Record<string, unknown> | Array<Record<string, unknown>>,
+): string {
+  if (Array.isArray(payload)) {
+    const firstContext = payload.find(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry['@context'] === 'string' &&
+        entry['@context'].trim().length > 0,
+    )?.['@context'];
+    const context =
+      typeof firstContext === 'string' ? firstContext : 'https://schema.org';
+    const graph = payload
+      .filter((entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === 'object'),
+      )
+      .map((entry) => {
+        const rest = { ...entry };
+        delete rest['@context'];
+        return rest;
+      });
+    return JSON.stringify({
+      '@context': context,
+      '@graph': graph,
+    }).replace(/</g, '\\u003c');
+  }
+  const normalized =
+    typeof payload['@context'] === 'string' &&
+    payload['@context'].trim().length > 0
+      ? payload
+      : { '@context': 'https://schema.org', ...payload };
+  return JSON.stringify(normalized).replace(/</g, '\\u003c');
 }
 
 export function buildOrganizationJsonLd(siteUrl: string): Record<string, unknown> {
@@ -24,7 +54,7 @@ export function buildOrganizationJsonLd(siteUrl: string): Record<string, unknown
     url: base,
     logo: `${base}/icon.svg`,
     description:
-      'Cửa hàng thời trang Quiet Luxury may sẵn cao cấp tại Hà Nội & TP.HCM chuyên lụa tơ tằm Bảo Lộc, linen hữu cơ sẵn kho XS–XL và trải nghiệm thử đồ AI riêng tư.',
+      'Thương hiệu thời trang & phụ kiện Nam TryVibe: Áo thun, Sơ mi, Áo khoác, Quần Jeans 29–36, Giày Dép 39–45, Nước Hoa EDP No.01–No.10, phom chuẩn F1–F5, Thẻ VIP 5–15% và Freeship toàn quốc từ 50.000₫.',
     address: {
       '@type': 'PostalAddress',
       streetAddress:

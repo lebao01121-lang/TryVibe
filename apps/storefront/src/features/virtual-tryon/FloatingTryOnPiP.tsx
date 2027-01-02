@@ -18,6 +18,7 @@ import { CameraGarmentScannerOverlay } from './CameraGarmentScannerOverlay';
 import {
   cleanAndNormalizeCustomGarmentImage,
   extractDroppedOrPastedImageSource,
+  inferSlotFromGarmentText,
   isCustomGarmentProductId,
 } from './lib/outfitCollage';
 import { OpticalBlurVeil } from './OpticalBlurVeil';
@@ -71,32 +72,11 @@ function inferSlotFromPayload(
   if (payload.slot) return payload.slot;
   if (payload.garmentCategory === TryOnGarmentCategory.OVERALL) return 'onePiece';
   if (payload.garmentCategory === TryOnGarmentCategory.LOWER) return 'lower';
-  const probe = `${payload.slug ?? ''} ${payload.name}`.toLowerCase();
-  if (
-    probe.includes('đầm') ||
-    probe.includes('dam-') ||
-    probe.includes('áo dài') ||
-    probe.includes('ao-dai')
-  ) {
-    return 'onePiece';
+  const inferred = inferSlotFromGarmentText(`${payload.slug ?? ''} ${payload.name}`);
+  if (payload.garmentCategory === TryOnGarmentCategory.UPPER) {
+    return inferred.slot === 'outerwear' ? 'outerwear' : 'upper';
   }
-  if (
-    probe.includes('quần') ||
-    probe.includes('quan-') ||
-    probe.includes('chân váy') ||
-    probe.includes('chan-vay')
-  ) {
-    return 'lower';
-  }
-  if (
-    probe.includes('khoác') ||
-    probe.includes('blazer') ||
-    probe.includes('trench') ||
-    probe.includes('tweed')
-  ) {
-    return 'outerwear';
-  }
-  return 'upper';
+  return inferred.slot;
 }
 
 function buildOpenOptsFromGarment(
@@ -169,6 +149,7 @@ export function FloatingTryOnPiP({
   const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const liveSessionIdRef = useRef<string | null>(null);
   const liveHotSwapSeqRef = useRef(0);
+  const pipSnapSeqRef = useRef(0);
   const lastLiveGarmentSigRef = useRef('');
   const bestFrameRef = useRef<{ sig: string; frame: VideoSnapshotResult } | null>(
     null,
@@ -273,8 +254,9 @@ export function FloatingTryOnPiP({
 
       const title = garment?.name || 'Khoảnh khắc Live Video PiP';
       const colorPart = garment?.colorName ? ` · ${garment.colorName}` : '';
+      pipSnapSeqRef.current += 1;
       const { looks } = pipMirrorStore.pushSavedLook({
-        id: `pip-live-snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `pip-live-snap-${Date.now()}-${pipSnapSeqRef.current.toString(36)}`,
         title,
         subtitle: `Live Video PiP${colorPart}`,
         priceVnd: garment?.priceVnd ?? 0,
@@ -747,6 +729,18 @@ export function FloatingTryOnPiP({
       const live = sessionPersonStore.getFrame();
       if (live) {
         setRemainingSeconds(sessionPersonStore.getRemainingSeconds());
+      } else {
+        setRemainingSeconds(0);
+        const current = pipMirrorStore.getSnapshot();
+        if (current.personFrame !== null || current.resultDataUrl !== null) {
+          abortRef.current?.abort();
+          pipMirrorStore.patch({
+            personFrame: null,
+            resultDataUrl: null,
+            providerBadge: null,
+            synthesizing: false,
+          });
+        }
       }
     };
     syncTtl();
@@ -803,7 +797,7 @@ export function FloatingTryOnPiP({
           garmentStudioDataUrl: garment.garmentStudioDataUrl,
           sleeveStyle: garment.sleeveStyle,
           garmentBounds: garment.garmentBounds,
-          colorHex: garment.colorHex ?? '#EBD9B4',
+          colorHex: garment.colorHex ?? '#D4D4D8',
           colorName: garment.colorName ?? 'Nguyên bản',
         },
       ],
@@ -812,6 +806,7 @@ export function FloatingTryOnPiP({
       garmentCategory,
       requiresFullBodyFraming: requiresFullBodyFraming(garmentCategory),
       mode: 'SINGLE',
+      qualityMode: 'fast',
       signal: controller.signal,
       onProgress: (update) => {
         if (reqIdRef.current === reqId) {
@@ -961,10 +956,10 @@ export function FloatingTryOnPiP({
 
   const liveTimerToneClass =
     liveRemainingSec <= 2
-      ? 'border-rose-500/90 bg-rose-950/90 text-rose-200 animate-pulse'
+      ? 'border-[#C81E1E] bg-[#C81E1E]/90 text-[#FFFFFF] animate-pulse'
       : liveRemainingSec <= 5
-        ? 'border-amber-400/85 bg-amber-950/90 text-amber-200'
-        : 'border-[#FBF7EF]/35 bg-[#1C1410]/82 text-[#FBF7EF]';
+        ? 'border-[#E5E5E3]/70 bg-[#27272A]/95 text-[#FFFFFF]'
+        : 'border-[#E5E5E3]/35 bg-[#111214]/85 text-[#FFFFFF]';
 
   const liveTimerToneData =
     liveRemainingSec <= 2 ? 'crimson' : liveRemainingSec <= 5 ? 'amber' : 'white';
@@ -1014,10 +1009,10 @@ export function FloatingTryOnPiP({
           void applyPipCustomGarmentInput(extracted);
         }
       }}
-      className={`fixed right-5 bottom-5 z-[1100] flex w-[272px] flex-col overflow-hidden rounded-2xl border bg-[#18120E]/96 text-[#FBF7EF] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.85)] backdrop-blur-xl transition-all sm:w-[296px] ${
+      className={`fixed right-5 bottom-5 z-[1100] flex w-[272px] flex-col overflow-hidden rounded-2xl border bg-[#18181B]/96 text-[#FFFFFF] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.85)] backdrop-blur-xl transition-all sm:w-[296px] ${
         dragOver
-          ? 'scale-[1.02] border-[#EBCF8F] ring-2 ring-[#EBCF8F]/60'
-          : 'border-[#B08A4A]/55'
+          ? 'scale-[1.02] border-[#FFFFFF] ring-2 ring-[#FFFFFF]/60'
+          : 'border-[#27272A]'
       }`}
     >
       <input
@@ -1051,18 +1046,18 @@ export function FloatingTryOnPiP({
         }}
       />
 
-      {/* Compact Espresso Header with Live / Offline Mode Pill + Fullscreen Expand */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-[#B08A4A]/25 px-3 py-2">
+      {/* Compact Studio Header with Live / Offline Mode Pill + Fullscreen Expand */}
+      <div className="flex items-center justify-between gap-1.5 border-b border-[#27272A] px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span
             aria-hidden="true"
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
               useLivePiPMode && livePhase === 'live'
-                ? 'bg-emerald-400 animate-pulse'
-                : 'bg-[#EBCF8F]'
+                ? 'bg-[#15803D] animate-pulse'
+                : 'bg-[#FFFFFF]'
             }`}
           />
-          <span className="truncate text-[10px] font-semibold tracking-[0.1em] uppercase text-[#EBCF8F]">
+          <span className="truncate text-[10px] font-semibold tracking-[0.1em] uppercase text-[#FFFFFF]">
             {useLivePiPMode ? 'Gương Video PiP' : 'TryVibe ✦ PiP'}
           </span>
         </div>
@@ -1089,7 +1084,7 @@ export function FloatingTryOnPiP({
                 ? 'Chuyển sang Thử Ảnh Chuẩn HD'
                 : 'Chuyển sang Gương Video Trực Tiếp'
             }
-            className="cursor-pointer rounded-full border border-[#B08A4A]/40 bg-[#211712] px-2 py-0.5 text-[9.5px] font-medium text-[#EBD9B4] transition-colors hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+            className="cursor-pointer rounded-full border border-[#27272A] bg-[#111214] px-2 py-0.5 text-[9.5px] font-medium text-[#E5E5E3] transition-colors hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
           >
             {useLivePiPMode ? 'Ảnh HD' : 'Gương Video'}
           </button>
@@ -1099,7 +1094,7 @@ export function FloatingTryOnPiP({
             data-testid="pip-expand-btn"
             onClick={handleExpand}
             title="Phóng toàn màn hình Phòng Thử Đồ AI"
-            className="cursor-pointer rounded-full border border-[#EBCF8F]/45 bg-[#261B15] px-2 py-0.5 text-[9.5px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+            className="cursor-pointer rounded-full border border-[#E5E5E3]/35 bg-[#27272A] px-2 py-0.5 text-[9.5px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
           >
             ↗ Mở rộng
           </button>
@@ -1110,10 +1105,11 @@ export function FloatingTryOnPiP({
             onClick={() => {
               abortRef.current?.abort();
               stopPipLiveStream({ keepLocalPreview: false, nextPhase: 'idle' });
+              sessionPersonStore.clearFrame(true);
               pipMirrorStore.closePip();
             }}
             aria-label="Đóng gương nổi PiP"
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[#B08A4A]/30 text-xs text-[#F4EBDA]/75 hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[#27272A] text-xs text-[#E5E5E3]/80 hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
           >
             ✕
           </button>
@@ -1121,7 +1117,7 @@ export function FloatingTryOnPiP({
       </div>
 
       {/* 3:4 Portrait Mirror Viewport */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#120C09]">
+      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#111214]">
         {useLivePiPMode ? (
           <>
             {/* Persistent Cloud Live Video Layers */}
@@ -1185,7 +1181,7 @@ export function FloatingTryOnPiP({
                         capturePipLiveMoment({ preferSharpest: true });
                       }}
                       title="Chụp lưu khung hình sắc nét vào khay đối chiếu 0/3"
-                      className="cursor-pointer rounded-full border border-[#EBCF8F]/60 bg-[#2B2019]/88 px-2 py-0.5 text-[9.5px] font-medium text-[#FBF7EF] backdrop-blur-md transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                      className="cursor-pointer rounded-full border border-[#E5E5E3]/45 bg-[#18181B]/90 px-2 py-0.5 text-[9.5px] font-medium text-[#FFFFFF] backdrop-blur-md transition-colors hover:border-[#FFFFFF] hover:bg-[#FFFFFF] hover:text-[#111111]"
                     >
                       ♡ Lưu Look
                     </button>
@@ -1203,7 +1199,7 @@ export function FloatingTryOnPiP({
                             : 'Đã dừng Gương Video Trực Tiếp.',
                         })
                       }
-                      className="cursor-pointer rounded-full border border-[#EBCF8F]/50 bg-[#1C1410]/85 px-2 py-0.5 text-[9.5px] font-medium text-[#EBCF8F] backdrop-blur-md hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+                      className="cursor-pointer rounded-full border border-[#E5E5E3]/40 bg-[#111214]/88 px-2 py-0.5 text-[9.5px] font-medium text-[#FFFFFF] backdrop-blur-md hover:bg-[#FFFFFF] hover:text-[#111111]"
                     >
                       Dừng
                     </button>
@@ -1218,8 +1214,8 @@ export function FloatingTryOnPiP({
                   title="Tự động lưu khung hình sắc nét nhất khi hết 0:40"
                   className={`absolute bottom-2.5 left-2.5 z-20 cursor-pointer rounded-full border px-2 py-0.5 font-mono text-[8.5px] backdrop-blur-md transition-colors ${
                     autoCaptureOnFinish
-                      ? 'border-[#EBCF8F]/55 bg-[#1C1410]/82 text-[#EBCF8F]'
-                      : 'border-[#B08A4A]/30 bg-[#1C1410]/70 text-[#EBD9B4]/65'
+                      ? 'border-[#FFFFFF]/55 bg-[#111214]/85 text-[#FFFFFF]'
+                      : 'border-[#27272A] bg-[#111214]/75 text-[#A1A1AA]'
                   }`}
                 >
                   {autoCaptureOnFinish ? '✓ Tự chụp 0:00' : 'Tự chụp 0:00: Tắt'}
@@ -1238,16 +1234,16 @@ export function FloatingTryOnPiP({
               <div
                 data-testid="pip-live-setup-guide"
                 data-setup-provider={pipSetupMode}
-                className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-gradient-to-b from-[#1C1410]/68 via-[#1C1410]/45 to-[#140E0B]/92 p-3 text-center"
+                className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-gradient-to-b from-[#111214]/75 via-[#111214]/55 to-[#111214]/95 p-3 text-center"
               >
-                <span className="rounded-full border border-[#EBCF8F]/45 bg-[#1C1410]/85 px-2.5 py-0.5 text-[9px] font-medium text-[#EBCF8F]">
+                <span className="rounded-full border border-[#E5E5E3]/30 bg-[#18181B]/90 px-2.5 py-0.5 text-[9px] font-medium text-[#FFFFFF]">
                   Gương Video Trực Tiếp
                 </span>
-                <div className="my-auto w-full space-y-2 rounded-xl border border-[#B08A4A]/45 bg-[#1C1410]/92 p-3 text-left backdrop-blur-md">
-                  <p className="font-editorial text-sm leading-snug text-[#FBF7EF]">
+                <div className="my-auto w-full space-y-2 rounded-xl border border-[#27272A] bg-[#18181B]/95 p-3 text-left backdrop-blur-md">
+                  <p className="font-editorial text-sm leading-snug text-[#FFFFFF]">
                     Gương Video Trực Tiếp đang bận
                   </p>
-                  <p className="text-[9.5px] leading-snug text-[#EBD9B4]/85">
+                  <p className="text-[9.5px] leading-snug text-[#E5E5E3]/85">
                     {liveNotice ||
                       'Hệ thống thử đồ video đang bận, bạn có thể chuyển sang Thử Ảnh Chuẩn HD hoặc thử lại sau giây lát.'}
                   </p>
@@ -1259,27 +1255,27 @@ export function FloatingTryOnPiP({
                       stopPipLiveStream({ keepLocalPreview: false, nextPhase: 'idle' });
                       pipMirrorStore.patch({ mode: 'offline_hd' });
                     }}
-                    className="w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3 py-1.5 text-[9.5px] font-semibold text-[#1C1410]"
+                    className="w-full cursor-pointer rounded-full bg-[#FFFFFF] px-3 py-1.5 text-[9.5px] font-semibold text-[#111111] transition-colors hover:bg-[#E5E5E3]"
                   >
                     ✦ Chuyển sang Thử Ảnh Chuẩn HD
                   </button>
                 </div>
-                <span className="font-mono text-[8.5px] text-[#EBD9B4]/75">
+                <span className="font-mono text-[8.5px] text-[#A1A1AA]">
                   Bảo mật riêng tư · Tự xóa ảnh sau 15 phút
                 </span>
               </div>
             ) : (
               /* Ready / Expired Live Video PiP Start Card */
-              <div className="relative z-20 flex h-full w-full flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_50%_20%,#2B2019_0%,#1C1410_65%,#120C09_100%)] p-3.5 text-center">
-                <span className="flex h-10 w-10 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#241A14] font-editorial text-base text-[#EBCF8F]">
+              <div className="relative z-20 flex h-full w-full flex-col items-center justify-center gap-2 bg-[#111214] p-3.5 text-center">
+                <span className="flex h-10 w-10 items-center justify-center rounded-full border border-[#27272A] bg-[#18181B] font-editorial text-base text-[#FFFFFF]">
                   ✦
                 </span>
-                <p className="font-editorial text-base leading-tight text-[#FBF7EF]">
+                <p className="font-editorial text-base leading-tight text-[#FFFFFF]">
                   {livePhase === 'expired'
                     ? 'Phiên Gương Video Đã Kết Thúc'
                     : 'Gương Video Trực Tiếp'}
                 </p>
-                <p className="text-[9.5px] leading-snug text-[#EBD9B4]/80">
+                <p className="text-[9.5px] leading-snug text-[#A1A1AA]">
                   {liveNotice ||
                     'Bật Gương Video Trực Tiếp, rồi kéo thả bất kỳ thiết kế nào vào gương để ướm thử ngay.'}
                 </p>
@@ -1288,7 +1284,7 @@ export function FloatingTryOnPiP({
                   type="button"
                   data-testid="pip-live-start-btn"
                   onClick={() => void handleStartPipCloudStream()}
-                  className="mt-1 w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-3.5 py-2 text-[9.5px] font-semibold tracking-[0.06em] uppercase text-[#1C1410]"
+                  className="mt-1 w-full cursor-pointer rounded-full bg-[#FFFFFF] px-3.5 py-2 text-[9.5px] font-semibold tracking-[0.06em] uppercase text-[#111111] transition-colors hover:bg-[#E5E5E3]"
                 >
                   ▶ Bật Gương Video (0:{streamMaxSeconds})
                 </button>
@@ -1296,7 +1292,7 @@ export function FloatingTryOnPiP({
                 <button
                   type="button"
                   onClick={() => pipMirrorStore.patch({ mode: 'offline_hd' })}
-                  className="cursor-pointer text-[9.5px] text-[#EBCF8F]/85 underline underline-offset-2 hover:text-[#FBF7EF]"
+                  className="cursor-pointer text-[9.5px] text-[#E5E5E3]/85 underline underline-offset-2 hover:text-[#FFFFFF]"
                 >
                   Hoặc dùng Thử Ảnh Chuẩn HD
                 </button>
@@ -1324,13 +1320,13 @@ export function FloatingTryOnPiP({
               />
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 p-4 text-center">
-                <span className="flex h-11 w-11 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#241A14] font-editorial text-lg text-[#EBCF8F]">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full border border-[#27272A] bg-[#18181B] font-editorial text-lg text-[#FFFFFF]">
                   ✦
                 </span>
-                <p className="font-editorial text-lg leading-tight text-[#FBF7EF]">
+                <p className="font-editorial text-lg leading-tight text-[#FFFFFF]">
                   Kéo thả sản phẩm vào đây
                 </p>
-                <p className="text-[10.5px] leading-snug text-[#EBD9B4]/75">
+                <p className="text-[10.5px] leading-snug text-[#A1A1AA]">
                   Tải ảnh chân dung của bạn hoặc bật Gương Camera để ướm thử AI HD trực tiếp.
                 </p>
                 <div className="mt-1 flex flex-col gap-1.5">
@@ -1338,7 +1334,7 @@ export function FloatingTryOnPiP({
                     type="button"
                     data-testid="pip-open-tryon-capture-btn"
                     onClick={handleExpand}
-                    className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#B08A4A] px-3.5 py-1.5 text-[9.5px] font-semibold tracking-[0.05em] uppercase text-[#1C1410]"
+                    className="cursor-pointer rounded-full bg-[#FFFFFF] px-3.5 py-1.5 text-[9.5px] font-semibold tracking-[0.05em] uppercase text-[#111111] transition-colors hover:bg-[#E5E5E3]"
                   >
                     ✦ Tải ảnh / Bật Camera
                   </button>
@@ -1347,7 +1343,7 @@ export function FloatingTryOnPiP({
             )}
 
             {snap.personFrame ? (
-              <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded-full border border-[#EBCF8F]/35 bg-[#1C1410]/76 px-2 py-0.5 font-mono text-[9px] text-[#EBCF8F] backdrop-blur-sm">
+              <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded-full border border-[#E5E5E3]/30 bg-[#111214]/80 px-2 py-0.5 font-mono text-[9px] text-[#FFFFFF] backdrop-blur-sm">
                 🔒 {ttlMin}:{ttlSec}
               </span>
             ) : null}
@@ -1356,26 +1352,26 @@ export function FloatingTryOnPiP({
               <div
                 data-testid="pip-error-recovery"
                 role="alert"
-                className="absolute inset-x-2.5 bottom-2.5 z-20 rounded-xl border border-amber-400/50 bg-[#1C1410]/94 p-2.5 text-left text-[10px] text-[#FBF7EF] shadow-xl backdrop-blur-md"
+                className="absolute inset-x-2.5 bottom-2.5 z-20 rounded-xl border border-[#C81E1E]/60 bg-[#18181B]/95 p-2.5 text-left text-[10px] text-[#FFFFFF] shadow-xl backdrop-blur-md"
               >
-                <p className="font-semibold text-amber-200">
+                <p className="font-semibold text-[#FCA5A5]">
                   Không thể tạo sinh · +1 lượt đã hoàn
                 </p>
-                <p className="mt-0.5 line-clamp-3 leading-snug text-[#F4EBDA]/85">
+                <p className="mt-0.5 line-clamp-3 leading-snug text-[#E5E5E3]/85">
                   {snap.errorMessage}
                 </p>
                 <div className="mt-2 flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setRetryCount((c) => c + 1)}
-                    className="cursor-pointer rounded-full bg-[#EBCF8F] px-2.5 py-0.5 text-[9.5px] font-semibold text-[#1C1410]"
+                    className="cursor-pointer rounded-full bg-[#FFFFFF] px-2.5 py-0.5 text-[9.5px] font-semibold text-[#111111] hover:bg-[#E5E5E3]"
                   >
                     Thử lại
                   </button>
                   <button
                     type="button"
                     onClick={handleExpand}
-                    className="cursor-pointer rounded-full border border-[#B08A4A]/45 px-2.5 py-0.5 text-[9.5px] text-[#EBCF8F]"
+                    className="cursor-pointer rounded-full border border-[#27272A] px-2.5 py-0.5 text-[9.5px] text-[#FFFFFF] hover:border-[#FFFFFF]"
                   >
                     Mở gương
                   </button>
@@ -1407,8 +1403,8 @@ export function FloatingTryOnPiP({
         )}
 
         {dragOver ? (
-          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#1C1410]/72 p-4 text-center backdrop-blur-xs">
-            <p className="rounded-full border border-[#EBCF8F] bg-[#1C1410]/90 px-3.5 py-1.5 text-[11px] font-semibold text-[#EBCF8F]">
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#111214]/75 p-4 text-center backdrop-blur-xs">
+            <p className="rounded-full border border-[#FFFFFF] bg-[#18181B]/95 px-3.5 py-1.5 text-[11px] font-semibold text-[#FFFFFF]">
               {useLivePiPMode && livePhase === 'live'
                 ? '✦ Thả để mặc Live 30 FPS ngay'
                 : '✦ Thả để mặc thử ngay'}
@@ -1418,7 +1414,7 @@ export function FloatingTryOnPiP({
       </div>
 
       {/* Bottom Active Garment Strip + Camera Scan + Custom Garment Upload Pill */}
-      <div className="flex flex-col gap-1.5 border-t border-[#B08A4A]/22 bg-[#1D1510] px-3 py-2">
+      <div className="flex flex-col gap-1.5 border-t border-[#27272A] bg-[#18181B] px-3 py-2">
         <div className="flex items-center justify-between gap-2">
           {snap.activeGarment ? (
             <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -1430,14 +1426,14 @@ export function FloatingTryOnPiP({
                     snap.activeGarment.imageUrl
                   }
                   alt={snap.activeGarment.name}
-                  className="h-9 w-7 shrink-0 rounded border border-[#B08A4A]/35 bg-[#F5EFE4] object-cover"
+                  className="h-9 w-7 shrink-0 rounded border border-[#27272A] bg-[#F6F6F5] object-cover"
                 />
               ) : null}
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[10.5px] font-medium text-[#FBF7EF]">
+                <p className="truncate text-[10.5px] font-medium text-[#FFFFFF]">
                   {snap.activeGarment.name}
                 </p>
-                <p className="truncate font-mono text-[9.5px] text-[#EBCF8F]">
+                <p className="truncate font-mono text-[9.5px] text-[#E5E5E3]">
                   {snap.activeGarment.priceVnd
                     ? FORMAT_VND(snap.activeGarment.priceVnd)
                     : 'Kéo thả / Ctrl+V / Quét Cam'}
@@ -1445,7 +1441,7 @@ export function FloatingTryOnPiP({
               </div>
             </div>
           ) : (
-            <p className="truncate text-[10px] text-[#EBD9B4]/75">
+            <p className="truncate text-[10px] text-[#A1A1AA]">
               Kéo thả ảnh hoặc quét áo thật qua Cam
             </p>
           )}
@@ -1456,7 +1452,7 @@ export function FloatingTryOnPiP({
               data-testid="pip-open-compare-tray-btn"
               onClick={handleExpand}
               title="Mở Phòng Thử Đồ AI để đối chiếu các Look đã lưu, xem Size 4 vùng & thêm vào giỏ hàng"
-              className="shrink-0 cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] px-2.5 py-1 text-[9.5px] font-semibold text-[#1C1410] shadow-xs transition-all hover:brightness-105"
+              className="shrink-0 cursor-pointer rounded-full bg-[#FFFFFF] px-2.5 py-1 text-[9.5px] font-semibold text-[#111111] shadow-xs transition-all hover:bg-[#E5E5E3]"
             >
               Khay {snap.savedLooks.length}/{MAX_COMPARE_SAVED_LOOKS} · Giỏ ↗
             </button>
@@ -1469,7 +1465,7 @@ export function FloatingTryOnPiP({
             data-testid="pip-scan-garment-cam-btn"
             onClick={() => setScannerOpen(true)}
             title="Giơ phẳng chiếc áo / quần thật trước Camera để tách nền sạch & mặc thử"
-            className="flex-1 cursor-pointer truncate rounded-full border border-[#EBCF8F]/75 bg-[#2B2019] px-2 py-1 text-[9.5px] font-semibold text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+            className="flex-1 cursor-pointer truncate rounded-full border border-[#E5E5E3]/45 bg-[#27272A] px-2 py-1 text-[9.5px] font-semibold text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
           >
             📷 Quét áo thật qua Cam
           </button>
@@ -1479,7 +1475,7 @@ export function FloatingTryOnPiP({
             data-testid="pip-custom-garment-btn"
             onClick={() => pipCustomGarmentInputRef.current?.click()}
             title="Tải lên, kéo thả ảnh sản phẩm bất kỳ hoặc dán Ctrl+V"
-            className="cursor-pointer rounded-full border border-dashed border-[#EBCF8F]/55 bg-[#241A14] px-2.5 py-1 text-[9.5px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+            className="cursor-pointer rounded-full border border-dashed border-[#E5E5E3]/40 bg-[#111214] px-2.5 py-1 text-[9.5px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111]"
           >
             + Ảnh bất kỳ
           </button>

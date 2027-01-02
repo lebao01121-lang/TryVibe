@@ -15,8 +15,10 @@ import {
   resolveTryOnErrorStatusBadge,
   resolveTryOnJobMaxWaitMs,
   shouldRenderTryOnErrorGuidance,
+  synthesizeLiveMirrorFrame,
   synthesizeTryOn,
 } from '../features/virtual-tryon/vton/tryOnSynthesisClient';
+import { computeTryOnCacheKey } from '../features/virtual-tryon/vton/sessionPersonStore';
 import type {
   SessionPersonFrame,
   TryOnSynthesisGarmentInput,
@@ -73,11 +75,12 @@ describe('tryOnSynthesisClient — timeout alignment, error classification, quot
     globalThis.fetch = originalFetch;
   });
 
-  it('aligns single-step JOB_MAX_WAIT_MS to 140s and scales multi-step OUTFIT to 240s', () => {
-    assert.equal(JOB_MAX_WAIT_MS, 140_000);
+  it('aligns single-step JOB_MAX_WAIT_MS to 165s (>= 150s CatVTON MPS) and scales multi-step OUTFIT to 240s', () => {
+    assert.equal(JOB_MAX_WAIT_MS, 165_000);
+    assert.ok(JOB_MAX_WAIT_MS >= 150_000);
     assert.equal(OUTFIT_JOB_MAX_WAIT_MS, 240_000);
-    assert.equal(resolveTryOnJobMaxWaitMs(undefined), 140_000);
-    assert.equal(resolveTryOnJobMaxWaitMs(1), 140_000);
+    assert.equal(resolveTryOnJobMaxWaitMs(undefined), 165_000);
+    assert.equal(resolveTryOnJobMaxWaitMs(1), 165_000);
     assert.equal(resolveTryOnJobMaxWaitMs(2), 240_000);
     assert.equal(resolveTryOnJobMaxWaitMs(3), 240_000);
   });
@@ -524,5 +527,311 @@ describe('tryOnSynthesisClient — timeout alignment, error classification, quot
     assert.equal(netErr.code, 'BFF_UNREACHABLE');
     assert.equal(netErr.isNetworkUnreachable, true);
     assert.equal(netErr.quotaRefunded, false);
+  });
+
+  it('forwards optional qualityMode and separates fast vs HD client cache keys (legacy key unchanged)', async () => {
+    const garments = [createTestGarment('dress-quality-1')];
+    const legacyKey = await computeTryOnCacheKey('hash-quality', garments, 'atelier');
+    const hdKey = await computeTryOnCacheKey('hash-quality', garments, 'atelier', 'hd');
+    const fastKey = await computeTryOnCacheKey('hash-quality', garments, 'atelier', 'fast');
+    assert.equal(hdKey, legacyKey);
+    assert.notEqual(fastKey, legacyKey);
+
+    const sentBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: { code: 'LOCAL_VTON_WORKER_BUSY', message: 'Worker busy' },
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    for (const qualityMode of ['fast', undefined] as const) {
+      sentBodies.length = 0;
+      await assert.rejects(
+        synthesizeTryOn({
+          personFrame: createTestPersonFrame(`hash-quality-${qualityMode ?? 'legacy'}`),
+          garments,
+          lightingPreset: 'atelier',
+          privacyConsent: true,
+          ...(qualityMode ? { qualityMode } : {}),
+        }),
+        TryOnSynthesisError,
+      );
+      assert.ok(sentBodies.length >= 1);
+      for (const body of sentBodies) {
+        if (qualityMode) {
+          assert.equal(body.qualityMode, 'fast');
+        } else {
+          assert.equal('qualityMode' in body, false);
+        }
+      }
+    }
+  });
+
+  it('passes 28s timeoutMs to apiFetch (never prematurely aborting at 8s) and rewrites local MinIO URLs for Safari', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      let sawAbortBefore12s = false;
+
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        notifyFetchStarted();
+        return await new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            sawAbortBefore12s = true;
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+          setTimeout(() => {
+            resolve(
+              new Response(
+                JSON.stringify({
+                  success: true,
+                  data: {
+                    jobId: 'job-macos-12s',
+                    status: 'COMPLETED',
+                    cacheHit: false,
+                    providerUsed: 'PHOTOMETRIC_INPAINT',
+                    sanitizedMinioPresignedUrl:
+                      'http://127.0.0.1:9000/atelier-private-tryon/results/job-macos-12s.webp?X-Amz-Signature=abc',
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              ),
+            );
+          }, 12_000);
+        });
+      }) as typeof fetch;
+
+      const synthPromise = synthesizeTryOn({
+        personFrame: createTestPersonFrame('hash-macos-12s'),
+        garments: [createTestGarment('shirt-bao-loc-12s')],
+        lightingPreset: 'atelier',
+        privacyConsent: true,
+      });
+
+      await fetchStarted;
+      t.mock.timers.tick(12_500);
+      const res = await synthPromise;
+
+      assert.equal(sawAbortBefore12s, false, 'Must NOT abort at apiFetch default 8s timeout');
+      assert.equal(
+        res.resultDataUrl,
+        '/storage/atelier-private-tryon/results/job-macos-12s.webp?X-Amz-Signature=abc',
+      );
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
+  it('loads the encrypted result as the signed-in owner and keeps it in memory, retrying a failed download', async () => {
+    const originalFileReader = globalThis.FileReader;
+    globalThis.FileReader = class {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(blob: Blob) {
+        void blob.arrayBuffer().then((buf) => {
+          this.result = `data:${blob.type};base64,${Buffer.from(buf).toString('base64')}`;
+          this.onload?.();
+        });
+      }
+    } as unknown as typeof FileReader;
+    try {
+      setStoredSession({ accessToken: 'jwt-owner' } as Parameters<typeof setStoredSession>[0]);
+      const picture = 'data:image/webp;base64,UklGRg==';
+
+      for (const instant of [true, false]) {
+        const jobId = `job-owner-${instant}`;
+        const done = {
+          jobId,
+          status: 'COMPLETED',
+          providerUsed: 'local_gpu',
+          sanitizedMinioPresignedUrl: `/bff/v1/tryon/jobs/${jobId}/image`,
+        };
+        const imageTokens: Array<string | null> = [];
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/image')) {
+            imageTokens.push(new Headers(init?.headers).get('authorization'));
+            // Waiting jobs poll again, so one lost download must not lose the result
+            return !instant && imageTokens.length === 1
+              ? new Response('', { status: 502 })
+              : new Response(Buffer.from('RIFF'), {
+                  status: 200,
+                  headers: { 'Content-Type': 'image/webp' },
+                });
+          }
+          const data = instant || url.includes('/jobs/') ? done : { jobId, status: 'QUEUED' };
+          return new Response(JSON.stringify({ success: true, data }), {
+            status: data.status === 'QUEUED' ? 202 : 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as typeof fetch;
+
+        const result = await synthesizeTryOn({
+          personFrame: createTestPersonFrame(`hash-owner-${instant}`),
+          garments: [createTestGarment(`dress-owner-${instant}`)],
+          lightingPreset: 'atelier',
+          privacyConsent: true,
+        });
+        assert.equal(result.resultDataUrl, picture);
+        assert.deepEqual(
+          imageTokens,
+          instant ? ['Bearer jwt-owner'] : ['Bearer jwt-owner', 'Bearer jwt-owner'],
+        );
+      }
+    } finally {
+      globalThis.FileReader = originalFileReader;
+    }
+  });
+
+  it('maps 401 AUTH_REQUIRED_FOR_SERVICE clearly and executes synthesizeLiveMirrorFrame with consent enforcement', async () => {
+    assert.equal(
+      mapVietnameseErrorMessage(401, 'AUTH_REQUIRED_FOR_SERVICE', undefined),
+      'Vui lòng đăng nhập thành viên TryVibe để sử dụng Phòng Thử Đồ AI.',
+    );
+    assert.equal(isNetworkUnreachableError(401, 'AUTH_REQUIRED_FOR_SERVICE', undefined), false);
+
+    const authErr = new TryOnSynthesisError(
+      mapVietnameseErrorMessage(401, 'AUTH_REQUIRED_FOR_SERVICE', undefined),
+      'AUTH_REQUIRED_FOR_SERVICE',
+      { statusCode: 401, isNetworkUnreachable: false, quotaRefunded: false },
+    );
+    const badge = resolveTryOnErrorStatusBadge(
+      classifyTryOnSynthesisError(authErr),
+      'online',
+      FALLBACK_BADGE,
+    );
+    assert.equal(badge.label, 'Cần đăng nhập thành viên');
+
+    await assert.rejects(
+      synthesizeLiveMirrorFrame({
+        personImageDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+        garments: [createTestGarment('live-consent-check')],
+        privacyConsent: false,
+      }),
+      (err: unknown) =>
+        err instanceof TryOnSynthesisError && err.code === 'PRIVACY_CONSENT_REQUIRED',
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            ok: true,
+            frameDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQ',
+            width: 576,
+            height: 768,
+            latencyMs: 310,
+            engine: 'SELF_HOSTED_ONNX_CPU_LIVE',
+            zeroPiiRamOnly: true,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const liveRes = await synthesizeLiveMirrorFrame({
+      personImageDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+      garments: [createTestGarment('live-ok')],
+      privacyConsent: true,
+    });
+    assert.equal(liveRes.ok, true);
+    assert.equal(liveRes.frameDataUrl, 'data:image/webp;base64,UklGRh4AAABXRUJQ');
+    assert.equal(liveRes.engine, 'SELF_HOSTED_ONNX_CPU_LIVE');
+    assert.equal(liveRes.zeroPiiRamOnly, true);
+  });
+
+  it('classifies khaki/denim shirts as upper and khaki/denim/suit jackets as outerwear (never lower)', async () => {
+    const { inferGarmentSlot, resolveGarmentCategoryForSpec, buildActiveGarmentSpec } =
+      await import('../features/virtual-tryon/vton/virtual-tryon-modal-helpers');
+
+    const makeProduct = (
+      slug: string,
+      name: string,
+      categorySlug: string,
+      tryonGarmentCategory: TryOnGarmentCategory,
+    ) =>
+      ({
+        id: `id-${slug}`,
+        categoryId: 'cat-1',
+        categorySlug,
+        categoryName: categorySlug,
+        slug,
+        name,
+        brandName: 'TryVibe Fashion Store',
+        description: name,
+        fabricComposition: 'Cotton',
+        fitType: 'F4_LOOSE',
+        stretchLevel: 'LIGHT',
+        fabricWeight: '220gsm',
+        gender: 'MEN',
+        isTryonEnabled: true,
+        tryonGarmentCategory,
+        tryonFlatAssetUrl: `/seed/${slug}.webp`,
+        minPriceVnd: 339000,
+        stockStatusSummary: 'IN_STOCK',
+        status: 'PUBLISHED',
+        sizeChartId: null,
+        sizeChart: null,
+        occasionSlugs: [],
+        seasonSlugs: [],
+        variants: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }) as unknown as Parameters<typeof inferGarmentSlot>[0];
+
+    const khakiShirt = makeProduct(
+      'ao-so-mi-tay-ngan-easycare-seventy-seven',
+      'Áo Sơ Mi Tay Ngắn DurableTex™ Vải Kaki Rã Thân Cách Điệu Túi Nắp Phom Rộng F4 - The Weekend 103 Xám Đậm',
+      'ao-so-mi-tay-ngan',
+      TryOnGarmentCategory.UPPER,
+    );
+    assert.equal(inferGarmentSlot(khakiShirt), 'upper');
+    const khakiSpec = buildActiveGarmentSpec('upper', khakiShirt, 0, 'M');
+    assert.equal(resolveGarmentCategoryForSpec(khakiSpec), TryOnGarmentCategory.UPPER);
+
+    assert.equal(
+      inferGarmentSlot(
+        makeProduct(
+          'ao-khoac-jean-trucker-denim-no-style',
+          'Áo Khoác Raw Jean DurableTex™ Đứng Phom Bền Bỉ Phom Vừa F3',
+          'ao-khoac-jean',
+          TryOnGarmentCategory.UPPER,
+        ),
+      ),
+      'outerwear',
+    );
+    assert.equal(
+      inferGarmentSlot(
+        makeProduct(
+          'ao-khoac-blazer-smart-suit-the-ceo',
+          'Áo Khoác Dù 2 Mặt Đảo Chiều CloudTouch™ Chần Bông Giữ Ấm',
+          'ao-khoac-blazer',
+          TryOnGarmentCategory.UPPER,
+        ),
+      ),
+      'outerwear',
+    );
+    assert.equal(
+      inferGarmentSlot(
+        makeProduct(
+          'quan-short-kaki-chinos-lung-gai-weekend',
+          'Quần Short Lưng Gài DurableTex™ Dài Qua Gối',
+          'quan-short',
+          TryOnGarmentCategory.LOWER,
+        ),
+      ),
+      'lower',
+    );
   });
 });

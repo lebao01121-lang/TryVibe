@@ -7,6 +7,7 @@ import {
   type ParsedGarmentLayer,
 } from '@atelier/contracts';
 import { FORMAT_VND } from '@/lib/catalog-data';
+import { normalizeMediaUrl } from '@/lib/media-url';
 import {
   cleanAndNormalizeCustomGarmentImage,
   extractDroppedOrPastedImageSource,
@@ -36,11 +37,11 @@ export interface MirrorGarmentDropZoneProps {
 }
 
 const LAYER_CATEGORY_VI: Record<string, string> = {
-  [GarmentLayerCategory.UPPER]: 'Áo',
-  [GarmentLayerCategory.LOWER]: 'Quần/Váy',
-  [GarmentLayerCategory.OVERALL]: 'Đầm liền',
+  [GarmentLayerCategory.UPPER]: 'Áo Nam',
+  [GarmentLayerCategory.LOWER]: 'Quần Nam',
+  [GarmentLayerCategory.OVERALL]: 'Set phối',
   [GarmentLayerCategory.OUTERWEAR]: 'Khoác ngoài',
-  [GarmentLayerCategory.AO_DAI]: 'Áo Dài',
+  [GarmentLayerCategory.AO_DAI]: 'Áo Khoác Dài Nam',
 };
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -68,7 +69,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
  *  3. Clipboard `Ctrl+V` paste (`onPaste`)
  *
  * Calls `POST /bff/v1/storefront/tryon/garment/parse-multilayer` (offline SegFormer ONNX)
- * to extract discrete garment layers (`[Áo]`, `[Quần/Váy]`, `[Khoác ngoài]`, `[Áo Dài]`)
+ * to extract discrete garment layers (`[Áo Nam]`, `[Quần Nam]`, `[Khoác ngoài]`, `[Set phối]`)
  * with `dominantColorHex` swatches and up to 3 in-stock TryVibe catalog matches.
  */
 export function MirrorGarmentDropZone({
@@ -238,10 +239,10 @@ export function MirrorGarmentDropZone({
 
         handleTransferSource(event.dataTransfer);
       }}
-      className={`rounded-xl border transition-all outline-none focus-visible:ring-1 focus-visible:ring-[#EBCF8F] ${
+      className={`rounded-xl border transition-all outline-none focus-visible:ring-1 focus-visible:ring-[#FFFFFF] ${
         dragActive
-          ? 'border-[#EBCF8F] bg-[#2D2118]/95 shadow-[0_0_24px_rgba(235,207,143,0.28)]'
-          : 'border-dashed border-[#B08A4A]/45 bg-[#16100C]/80 hover:border-[#EBCF8F]/70'
+          ? 'border-[#FFFFFF] bg-[#27272A]/95 shadow-[0_0_24px_rgba(255,255,255,0.2)]'
+          : 'border-dashed border-[#FFFFFF]/45 bg-[#111214]/80 hover:border-[#FFFFFF]/70'
       } ${compact ? 'px-3 py-2' : 'p-3.5'}`}
     >
       <input
@@ -264,21 +265,21 @@ export function MirrorGarmentDropZone({
         <div className="flex min-w-0 items-center gap-2">
           <span
             aria-hidden="true"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#241A14] text-[11px] text-[#EBCF8F]"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#FFFFFF]/45 bg-[#18181B] text-[11px] text-[#FFFFFF]"
           >
             {parsing ? (
-              <span className="h-3 w-3 animate-spin rounded-full border border-[#EBCF8F]/35 border-t-[#EBCF8F]" />
+              <span className="h-3 w-3 animate-spin rounded-full border border-[#FFFFFF]/35 border-t-[#FFFFFF]" />
             ) : (
               '✦'
             )}
           </span>
           <div className="min-w-0">
-            <p className="truncate text-[10.5px] font-medium text-[#FBF7EF]">
+            <p className="truncate text-[10.5px] font-medium text-[#FFFFFF]">
               {parsing
                 ? 'Đang tách lớp trang phục thông minh bằng AI...'
                 : 'Kéo thả ảnh trang phục hoặc dán Ctrl+V'}
             </p>
-            <p className="truncate text-[9.5px] text-[#EBD9B4]/68">
+            <p className="truncate text-[9.5px] text-[#E5E5E5]/68">
               Nhận thẻ sản phẩm TryVibe hoặc ảnh phối đồ đa lớp
             </p>
           </div>
@@ -294,7 +295,7 @@ export function MirrorGarmentDropZone({
                 setPreviewDataUrl(null);
                 setErrorMsg(null);
               }}
-              className="cursor-pointer rounded-full border border-[#B08A4A]/35 px-2 py-0.5 text-[9.5px] text-[#EBD9B4]/75 hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+              className="cursor-pointer rounded-full border border-[#FFFFFF]/35 px-2 py-0.5 text-[9.5px] text-[#E5E5E5]/75 hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
             >
               Xóa
             </button>
@@ -306,7 +307,7 @@ export function MirrorGarmentDropZone({
               disabled={parsing}
               onClick={onOpenCameraScanner}
               title="Giơ phẳng áo hoặc quần thật trước Camera để AI tự động tách nền & mặc thử"
-              className="cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#2B2019] px-2.5 py-0.5 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410] disabled:opacity-50"
+              className="cursor-pointer rounded-full border border-[#FFFFFF]/65 bg-[#27272A] px-2.5 py-0.5 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111] disabled:opacity-50"
             >
               📷 Quét qua Cam
             </button>
@@ -316,7 +317,7 @@ export function MirrorGarmentDropZone({
             data-testid="mirror-garment-browse-btn"
             disabled={parsing}
             onClick={() => fileInputRef.current?.click()}
-            className="cursor-pointer rounded-full border border-[#EBCF8F]/55 bg-[#241A14] px-2.5 py-0.5 text-[10px] font-medium text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F] hover:text-[#1C1410] disabled:opacity-50"
+            className="cursor-pointer rounded-full border border-[#FFFFFF]/55 bg-[#18181B] px-2.5 py-0.5 text-[10px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF] hover:text-[#111111] disabled:opacity-50"
           >
             Chọn ảnh
           </button>
@@ -327,7 +328,7 @@ export function MirrorGarmentDropZone({
         <p
           role="alert"
           data-testid="mirror-garment-dropzone-error"
-          className="mt-2 rounded-lg border border-amber-400/45 bg-amber-950/55 px-2.5 py-1.5 text-[10px] leading-snug text-amber-100"
+          className="mt-2 rounded-lg border border-[#C81E1E]/55 bg-[#C81E1E]/18 px-2.5 py-1.5 text-[10px] leading-snug text-[#E5E5E5]"
         >
           {errorMsg}
         </p>
@@ -337,7 +338,7 @@ export function MirrorGarmentDropZone({
       {layers.length > 0 ? (
         <div
           data-testid="mirror-garment-parsed-layers"
-          className="mt-2.5 space-y-2 border-t border-[#B08A4A]/22 pt-2"
+          className="mt-2.5 space-y-2 border-t border-[#FFFFFF]/22 pt-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex flex-wrap items-center gap-1">
@@ -354,8 +355,8 @@ export function MirrorGarmentDropZone({
                     onClick={() => setActiveLayerId(layer.layerId)}
                     className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium transition-colors ${
                       selected
-                        ? 'border-[#EBCF8F] bg-[#EBCF8F] text-[#1C1410]'
-                        : 'border-[#B08A4A]/40 bg-[#221813] text-[#F4EBDA] hover:border-[#EBCF8F]'
+                        ? 'border-[#FFFFFF] bg-[#FFFFFF] text-[#111111]'
+                        : 'border-[#FFFFFF]/40 bg-[#18181B] text-[#E5E5E5] hover:border-[#FFFFFF]'
                     }`}
                   >
                     <span
@@ -373,7 +374,7 @@ export function MirrorGarmentDropZone({
             </div>
 
             {backendLabel ? (
-              <span className="font-mono text-[9px] text-[#EBD9B4]/65">
+              <span className="font-mono text-[9px] text-[#E5E5E5]/65">
                 {backendLabel}
                 {typeof latencyMs === 'number' && latencyMs > 0
                   ? ` · ${Math.round(latencyMs)}ms`
@@ -389,14 +390,14 @@ export function MirrorGarmentDropZone({
                   <img
                     src={activeLayer.cropDataUrl || previewDataUrl || ''}
                     alt={activeLayer.label}
-                    className="h-10 w-8 shrink-0 rounded-md border border-[#B08A4A]/40 object-cover"
+                    className="h-10 w-8 shrink-0 rounded-md border border-[#FFFFFF]/40 object-cover"
                   />
                 ) : null}
-                <div className="min-w-0 flex-1 text-[10px] text-[#EBD9B4]/85">
-                  <p className="truncate font-medium text-[#FBF7EF]">
+                <div className="min-w-0 flex-1 text-[10px] text-[#E5E5E5]/85">
+                  <p className="truncate font-medium text-[#FFFFFF]">
                     Gợi ý tương đồng còn hàng TryVibe ({activeLayer.label})
                   </p>
-                  <p className="font-mono text-[9px] text-[#EBCF8F]/80">
+                  <p className="font-mono text-[9px] text-[#FFFFFF]/80">
                     Sắc chủ đạo {activeLayer.dominantColorHex} · phủ{' '}
                     {Math.round(activeLayer.coverageRatio * 100)}%
                   </p>
@@ -409,18 +410,18 @@ export function MirrorGarmentDropZone({
                     <div
                       key={`${activeLayer.layerId}-${item.spuId}`}
                       data-testid={`parsed-suggestion-${item.slug}`}
-                      className="flex items-center gap-2 rounded-lg border border-[#B08A4A]/30 bg-[#1D1510] p-1.5"
+                      className="flex items-center gap-2 rounded-lg border border-[#FFFFFF]/30 bg-[#18181B] p-1.5"
                     >
                       <img
-                        src={item.imageUrl}
+                        src={normalizeMediaUrl(item.imageUrl) ?? item.imageUrl}
                         alt={item.title}
-                        className="h-11 w-8 shrink-0 rounded bg-[#F5EFE4] object-cover"
+                        className="h-11 w-8 shrink-0 rounded bg-[#F5F5F5] object-cover"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-[10px] font-medium text-[#FBF7EF]">
+                        <p className="truncate text-[10px] font-medium text-[#FFFFFF]">
                           {item.title}
                         </p>
-                        <p className="font-mono text-[9px] text-[#EBCF8F]">
+                        <p className="font-mono text-[9px] text-[#FFFFFF]">
                           {FORMAT_VND(item.priceVnd)}
                         </p>
                         <button
@@ -429,7 +430,7 @@ export function MirrorGarmentDropZone({
                           onClick={() =>
                             onSelectCatalogSuggestion?.(item, activeLayer)
                           }
-                          className="mt-0.5 cursor-pointer rounded-full bg-[#EBCF8F] px-2 py-0.5 text-[9px] font-semibold text-[#1C1410] transition-colors hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="mt-0.5 cursor-pointer rounded-full bg-[#FFFFFF] px-2 py-0.5 text-[9px] font-semibold text-[#111111] transition-colors hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           {item.inStock ? '+ Thử ngay' : 'Hết hàng'}
                         </button>
@@ -438,7 +439,7 @@ export function MirrorGarmentDropZone({
                   ))}
                 </div>
               ) : (
-                <p className="text-[10px] text-[#EBD9B4]/70">
+                <p className="text-[10px] text-[#E5E5E5]/70">
                   Chọn trực tiếp mẫu tương ứng trong Tủ đồ Atelier bên dưới để ướm thử.
                 </p>
               )}

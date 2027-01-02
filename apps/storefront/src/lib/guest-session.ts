@@ -1,12 +1,14 @@
 const GUEST_SESSION_STORAGE_KEY = 'atelier_guest_session_id';
 
 let memoryGuestSessionId: string | null = null;
+let guestIdSequence = 0;
 
 function generateGuestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `guest-${crypto.randomUUID()}`;
   }
-  return `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  guestIdSequence += 1;
+  return `guest-${Date.now().toString(36)}-${guestIdSequence.toString(36)}`;
 }
 
 export function getExistingGuestSessionId(): string | null {
@@ -40,4 +42,20 @@ export function getOrCreateGuestSessionId(): string {
     }
   }
   return created;
+}
+
+export function resetGuestSessionId(): void {
+  memoryGuestSessionId = null;
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.localStorage.removeItem(GUEST_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage restrictions in private browsing mode
+  }
+}
+
+export function rotateGuestSessionId(): string {
+  resetGuestSessionId();
+  return getOrCreateGuestSessionId();
 }

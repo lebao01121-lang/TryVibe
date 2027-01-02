@@ -1,17 +1,19 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
-import { BrandOverviewClient } from '@/components/brand/BrandOverviewClient';
+import { notFound, redirect } from 'next/navigation';
+import { BRAND_IDENTITY } from '@atelier/contracts';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
   fetchStorefrontBrandOverview,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
+import { resolveYaMeBrandCoverUrl } from '@/lib/catalog-data';
 import {
   buildBrandJsonLd,
   buildBreadcrumbListJsonLd,
   buildCollectionPageJsonLd,
   serializeSafeJsonLd,
 } from '@/lib/seo-jsonld';
+import { YaMeBrandOverviewClient } from '../_components/YaMeBrandOverviewClient';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,7 +39,7 @@ export async function generateMetadata({
   const canonicalUrl = `${siteUrl}/thuong-hieu/${encodeURIComponent(brand.slug)}`;
   const description =
     brand.storyVi?.trim() ||
-    `Khám phá các dòng sản phẩm chính hãng của ${brand.name} (${brand.originCountry}) tại TryVibe — sẵn size XS–XL và hỗ trợ Thử đồ AI.`;
+    `Khám phá các dòng thời trang & phụ kiện Nam chính hãng của ${brand.name} (${brand.originCountry}) tại TryVibe — phom F1–F5 (S–XXL), quần 29–36, giày 39–45 và Thử đồ 3D.`;
 
   return {
     title: `${brand.name} · Không gian Thương hiệu | TryVibe Fashion Store`,
@@ -52,9 +54,7 @@ export async function generateMetadata({
       type: 'website',
       locale: 'vi_VN',
       siteName: 'TryVibe Fashion Store',
-      ...(brand.coverImageUrl || brand.logoUrl
-        ? { images: [{ url: brand.coverImageUrl || brand.logoUrl! }] }
-        : {}),
+      images: [{ url: resolveYaMeBrandCoverUrl(brand.coverImageUrl) }],
     },
   };
 }
@@ -63,6 +63,10 @@ export default async function BrandOverviewPage({
   params,
 }: BrandOverviewPageProps) {
   const { brandSlug } = await params;
+
+  if (BRAND_IDENTITY.legacyBrandSlugs.includes(brandSlug.trim().toLowerCase())) {
+    redirect(`/thuong-hieu/${encodeURIComponent(BRAND_IDENTITY.defaultBrandSlug)}`);
+  }
   const overview = await fetchStorefrontBrandOverview(brandSlug);
 
   if (!overview) {
@@ -107,7 +111,7 @@ export default async function BrandOverviewPage({
           __html: serializeSafeJsonLd([breadcrumbLd, brandLd, collectionPageLd]),
         }}
       />
-      <BrandOverviewClient overview={overview} />
+      <YaMeBrandOverviewClient overview={overview} />
     </InnerPageFrame>
   );
 }

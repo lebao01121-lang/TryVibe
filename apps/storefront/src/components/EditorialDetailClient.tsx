@@ -20,8 +20,10 @@ import { apiFetch, getStoredSession } from '@/lib/api-client';
 import {
   getCurrentReturnPath,
   requireStorefrontAuthForService,
+  sanitizeCallbackPath,
 } from '@/lib/auth-gate';
 import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
+import { normalizeMediaUrl } from '@/lib/media-url';
 import {
   emitCartUpdated,
   openQuickBagDrawer,
@@ -101,20 +103,21 @@ function SafeEditorialVideo({
   }, []);
 
   const showVideo = !blockVideo && !failed && Boolean(videoUrl.trim());
+  const safePosterUrl = normalizeMediaUrl(posterUrl);
 
   return (
     <div
-      className={`relative w-full overflow-hidden rounded-3xl bg-[#1C1410] ${aspectClass}`}
+      className={`relative w-full overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#111111] ${aspectClass}`}
     >
-      {posterUrl ? (
+      {safePosterUrl ? (
         <img
-          src={posterUrl}
+          src={safePosterUrl}
           alt={alt}
           className="h-full w-full object-cover"
         />
       ) : (
-        <div className="flex h-full w-full items-center justify-center bg-[radial-gradient(circle_at_50%_35%,rgba(235,207,143,0.18),#1C1410_72%)] font-editorial text-4xl font-light tracking-[0.22em] text-[#EBCF8F]/60">
-          T&amp;V
+        <div className="flex h-full w-full items-center justify-center bg-[#111111] text-2xl font-semibold tracking-[0.22em] text-[#FFFFFF]/70">
+          TRYVIBE
         </div>
       )}
       {showVideo ? (
@@ -127,7 +130,7 @@ function SafeEditorialVideo({
           loop
           playsInline
           controls
-          poster={posterUrl ?? undefined}
+          poster={safePosterUrl ?? undefined}
           onLoadedData={() => setLoaded(true)}
           onError={() => {
             setLoaded(false);
@@ -177,33 +180,32 @@ function ShoppableProductCard({
   const displayPrice = activeSku?.salePriceVnd ?? item.priceVnd;
   const isBusy = Boolean(activeSku && busySkuId === activeSku.skuId);
 
+  const productHref = item.slug
+    ? `/san-pham/${encodeURIComponent(item.slug)}`
+    : '/bo-suu-tap';
+
   return (
     <article
       data-testid={`editorial-shoppable-card-${item.slug || item.productId}`}
-      className={`flex flex-col justify-between rounded-3xl border bg-[#FBF7EF] p-4 transition-all ${
+      className={`flex flex-col justify-between rounded-2xl border bg-[#FFFFFF] p-4 transition-colors ${
         highlighted
-          ? 'border-[#8A672C] ring-2 ring-[#B08A4A]/40 shadow-lg'
-          : 'border-[#B08A4A]/25 hover:border-[#8A672C] hover:shadow-md'
+          ? 'border-[#111111] ring-1 ring-[#111111]'
+          : 'border-[#E5E5E3] hover:border-[#111111]'
       }`}
     >
       <div>
-        <div className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[#F4EBDA]">
-          <Link
-            href={
-              item.slug ? `/san-pham/${encodeURIComponent(item.slug)}` : '/bo-suu-tap'
-            }
-            className="block h-full w-full"
-          >
+        <div className="relative aspect-[3/4] overflow-hidden rounded-xl bg-[#F6F6F5]">
+          <Link href={productHref} className="block h-full w-full">
             {item.imageUrl ? (
               <img
                 src={item.imageUrl}
                 alt={item.name}
                 loading="lazy"
-                className="h-full w-full object-cover transition-transform duration-700 ease-out hover:scale-[1.06]"
+                className="h-full w-full object-cover transition-transform duration-500 ease-out hover:scale-[1.04]"
               />
             ) : (
-              <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-[#F4EBDA] to-[#EAE0CC] font-editorial text-3xl font-light tracking-[0.22em] text-[#8A672C]">
-                T&amp;V
+              <div className="flex h-full w-full items-center justify-center bg-[#F6F6F5] text-lg font-semibold tracking-[0.18em] text-[#666660]">
+                TRYVIBE
               </div>
             )}
           </Link>
@@ -211,7 +213,7 @@ function ShoppableProductCard({
             <button
               type="button"
               onClick={() => onOpenPip(item)}
-              className="absolute top-3 left-3 cursor-pointer rounded-full border border-[#EBCF8F]/65 bg-[#1C1410]/85 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] backdrop-blur-sm hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              className="absolute top-2.5 left-2.5 cursor-pointer rounded-full border border-[#E5E5E3] bg-[#FFFFFF]/95 px-2.5 py-1 text-[10px] font-semibold text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#111111] hover:text-[#FFFFFF]"
             >
               + Gương PiP
             </button>
@@ -220,19 +222,18 @@ function ShoppableProductCard({
 
         <div className="mt-3.5 px-0.5">
           <Link
-            href={
-              item.slug ? `/san-pham/${encodeURIComponent(item.slug)}` : '/bo-suu-tap'
-            }
-            className="font-editorial block text-xl leading-snug text-[#1C1410] hover:text-[#8A672C]"
+            href={productHref}
+            title={item.name}
+            className="block line-clamp-2 text-sm font-semibold leading-snug text-[#111111] hover:underline"
           >
             {item.name}
           </Link>
-          <div className="mt-1 flex items-baseline gap-2 tabular-nums">
-            <span className="font-editorial text-2xl text-[#8A672C]">
+          <div className="mt-1.5 flex items-baseline gap-2 whitespace-nowrap tabular-nums">
+            <span className="text-base font-semibold text-[#111111]">
               {FORMAT_VND(displayPrice)}
             </span>
             {item.originalPriceVnd && item.originalPriceVnd > displayPrice ? (
-              <span className="text-xs text-[#7A6A5B] line-through">
+              <span className="text-xs text-[#666660] line-through">
                 {FORMAT_VND(item.originalPriceVnd)}
               </span>
             ) : null}
@@ -241,7 +242,7 @@ function ShoppableProductCard({
           {/* Inline Size Picker */}
           {item.sizes.length > 0 ? (
             <div className="mt-3">
-              <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-[#7A6A5B]">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#666660]">
                 Chọn Size
                 {activeSku?.colorName ? ` · ${activeSku.colorName}` : ''}
               </p>
@@ -260,10 +261,10 @@ function ShoppableProductCard({
                       aria-checked={selected}
                       role="radio"
                       onClick={() => onSelectSku(item.productId, sz.skuId)}
-                      className={`min-w-[36px] cursor-pointer rounded-full border px-2.5 py-1 font-mono text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
+                      className={`min-w-[34px] cursor-pointer rounded-full border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
                         selected
-                          ? 'border-[#1C1410] bg-[#1C1410] text-[#EBCF8F]'
-                          : 'border-[#B08A4A]/40 bg-white text-[#1C1410] hover:border-[#8A672C]'
+                          ? 'border-[#111111] bg-[#111111] text-[#FFFFFF]'
+                          : 'border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] hover:border-[#111111]'
                       }`}
                     >
                       {sz.sizeCode}
@@ -276,31 +277,45 @@ function ShoppableProductCard({
         </div>
       </div>
 
-      <div className="mt-4 space-y-2 border-t border-[#B08A4A]/15 pt-3">
+      <div className="mt-4 space-y-2 border-t border-[#E5E5E3] pt-3">
         {addedNotice ? (
           <p className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-[11px] text-emerald-900">
             {addedNotice}
           </p>
         ) : null}
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={isBusy || (item.sizes.length > 0 && !activeSku?.inStock)}
-            data-testid={`editorial-add-to-cart-${item.slug || item.productId}`}
-            onClick={() => onAddToCart(item, activeSku)}
-            className="flex-1 cursor-pointer rounded-full bg-[#1C1410] px-3.5 py-2 text-[11px] font-medium uppercase tracking-[0.14em] text-[#EBCF8F] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {isBusy ? 'Đang thêm...' : '+ Thêm vào giỏ'}
-          </button>
+        <button
+          type="button"
+          disabled={isBusy || (item.sizes.length > 0 && !activeSku?.inStock)}
+          data-testid={`editorial-add-to-cart-${item.slug || item.productId}`}
+          onClick={() => onAddToCart(item, activeSku)}
+          className="w-full cursor-pointer rounded-full bg-[#111111] px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#FFFFFF] transition-colors hover:bg-[#2A2A28] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {isBusy ? 'Đang thêm...' : '+ Thêm vào giỏ'}
+        </button>
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             data-testid={`editorial-tryon-${item.slug || item.productId}`}
             onClick={() => onOpenTryOn(item, activeSku)}
-            className="cursor-pointer rounded-full border border-[#8A672C]/60 bg-white px-3.5 py-2 text-[11px] font-medium text-[#1C1410] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+            className="cursor-pointer rounded-full border border-[#111111] bg-[#FFFFFF] px-3 py-2 text-[11px] font-semibold text-[#111111] whitespace-nowrap transition-colors hover:bg-[#111111] hover:text-[#FFFFFF]"
           >
-            ✦ Ướm thử AI ngay
+            Thử 3D
           </button>
+          <Link
+            href={productHref}
+            data-testid={`editorial-view-product-${item.slug || item.productId}`}
+            className="flex items-center justify-center rounded-full border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-2 text-[11px] font-semibold text-[#111111] whitespace-nowrap transition-colors hover:border-[#111111]"
+          >
+            Xem sản phẩm
+          </Link>
         </div>
+        <Link
+          href={`/phoi-do?productId=${encodeURIComponent(item.productId)}`}
+          data-testid={`editorial-style-on-model-${item.slug || item.productId}`}
+          className="block w-full pt-0.5 text-center text-[11px] font-medium text-[#666660] transition-colors hover:text-[#111111] hover:underline"
+        >
+          Phối đồ trên Người mẫu →
+        </Link>
       </div>
     </article>
   );
@@ -347,21 +362,21 @@ function InteractiveHotspotStage({
   return (
     <div
       data-testid={`editorial-hotspot-stage-${stageKey}`}
-      className="grid items-start gap-6 rounded-[32px] border border-[#B08A4A]/30 bg-[#F4EBDA]/45 p-4 sm:p-6 lg:grid-cols-[1.35fr_0.85fr]"
+      className="grid items-start gap-6 rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] p-4 sm:p-6 lg:grid-cols-[1.35fr_0.85fr]"
     >
       {/* Interactive Pinned Lookbook Photo */}
       <div>
-        <div className="relative overflow-hidden rounded-2xl bg-[#1C1410]">
+        <div className="relative overflow-hidden rounded-xl border border-[#E5E5E3] bg-[#FFFFFF]">
           {imageUrl ? (
             <img
               src={imageUrl}
-              alt={caption || 'Lookbook mua sắm tại chỗ TryVibe'}
+              alt={caption || 'Cẩm nang phối đồ mua sắm tại chỗ TryVibe'}
               className="w-full object-cover"
             />
           ) : (
-            <div className="flex aspect-[4/3] w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_50%_35%,rgba(235,207,143,0.2),#1C1410_72%)]">
-              <span className="font-editorial text-4xl font-light tracking-[0.22em] text-[#EBCF8F]/70">
-                T&amp;V
+            <div className="flex aspect-[4/3] w-full flex-col items-center justify-center bg-[#F6F6F5]">
+              <span className="text-2xl font-semibold tracking-[0.22em] text-[#111111]">
+                TRYVIBE
               </span>
             </div>
           )}
@@ -369,35 +384,33 @@ function InteractiveHotspotStage({
           {hotspots.map((hs, idx) => {
             const isSelected = idx === activeIdx;
             const label =
-              hs.labelVi || hs.label || hs.productName || `Thiết kế #${idx + 1}`;
+              hs.labelVi || hs.label || hs.productName || `Sản phẩm [${idx + 1}]`;
             return (
               <button
                 key={hs.id || `${hs.productId}-${idx}`}
                 type="button"
                 data-testid={`editorial-hotspot-pin-${stageKey}-${idx}`}
-                aria-label={`Chọn điểm ghim: ${label}`}
+                aria-label={`Chọn điểm ghim [${idx + 1}]: ${label}`}
                 aria-pressed={isSelected}
                 onClick={() => setActiveIdx(idx)}
                 style={{
                   left: `${Math.min(94, Math.max(6, hs.pinXPct))}%`,
                   top: `${Math.min(92, Math.max(8, hs.pinYPct))}%`,
                 }}
-                className={`group absolute -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-full border transition-all ${
+                className={`group absolute -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-full border font-mono text-[11px] font-semibold leading-none tabular-nums transition-all ${
                   isSelected
-                    ? 'z-20 scale-115 border-[#EBCF8F] bg-[#1C1410] p-2.5 text-[#EBCF8F] shadow-xl ring-4 ring-[#EBCF8F]/35'
-                    : 'z-10 border-[#EBCF8F]/85 bg-[#1C1410]/78 p-2 text-[#FBF7EF] shadow-lg hover:scale-110'
+                    ? 'z-20 scale-110 border-[#111111] bg-[#111111] px-2.5 py-1.5 text-[#FFFFFF] shadow-md ring-4 ring-[#111111]/20'
+                    : 'z-10 border-[#111111] bg-[#FFFFFF]/95 px-2 py-1 text-[#111111] shadow-sm hover:bg-[#111111] hover:text-[#FFFFFF]'
                 }`}
               >
-                <span className="flex h-3 w-3 items-center justify-center rounded-full bg-[#EBCF8F] font-mono text-[9px] font-bold text-[#1C1410]">
-                  {idx + 1}
-                </span>
+                [{idx + 1}]
               </button>
             );
           })}
         </div>
 
         {caption ? (
-          <p className="mt-3 text-center text-xs italic text-[#6B5B4C]">
+          <p className="mt-3 text-center text-xs text-[#666660]">
             {caption}
           </p>
         ) : null}
@@ -412,13 +425,13 @@ function InteractiveHotspotStage({
                   key={`chip-${hs.id || hs.productId}-${idx}`}
                   type="button"
                   onClick={() => setActiveIdx(idx)}
-                  className={`cursor-pointer rounded-full px-3 py-1 text-[11px] transition-colors ${
+                  className={`cursor-pointer rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
                     idx === activeIdx
-                      ? 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'border border-[#B08A4A]/35 bg-white text-[#2B2019] hover:border-[#8A672C]'
+                      ? 'border border-[#111111] bg-[#111111] text-[#FFFFFF]'
+                      : 'border border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] hover:border-[#111111]'
                   }`}
                 >
-                  #{idx + 1} · {label}
+                  [{idx + 1}] {label}
                 </button>
               );
             })}
@@ -430,11 +443,11 @@ function InteractiveHotspotStage({
       {activeProduct ? (
         <div className="space-y-3">
           <div className="flex items-center justify-between px-1">
-            <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#8A672C]">
-              ✦ Mua ngay từ điểm ghim #{activeIdx + 1}
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#111111]">
+              Điểm ghim [{activeIdx + 1}] · Mua ngay
             </p>
-            <span className="text-[11px] text-[#7A6A5B]">
-              {activeIdx + 1}/{hotspots.length} thiết kế
+            <span className="text-[11px] text-[#666660] tabular-nums whitespace-nowrap">
+              {activeIdx + 1}/{hotspots.length} sản phẩm
             </span>
           </div>
 
@@ -509,11 +522,12 @@ export function EditorialDetailClient({
               ? buildSizesFromProduct(catalog)
               : [];
 
-      const imageUrl =
+      const imageUrl = normalizeMediaUrl(
         hotspot?.imageUrl ||
-        embedded?.imageUrl ||
-        (catalog ? getPrimaryVariantImage(catalog, 0).lookbookUrl : '') ||
-        null;
+          embedded?.imageUrl ||
+          (catalog ? getPrimaryVariantImage(catalog, 0).lookbookUrl : '') ||
+          null,
+      );
 
       return {
         productId: embedded?.productId ?? catalog?.id ?? productId,
@@ -698,7 +712,7 @@ export function EditorialDetailClient({
     });
   };
 
-  const coverImageSrc = article.coverImageUrl?.trim() || null;
+  const coverImageSrc = normalizeMediaUrl(article.coverImageUrl);
   const coverVideoSrc = article.coverVideoUrl?.trim() || null;
   const topLevelHotspots = article.hotspots ?? [];
   const publishedDate = useMemo(() => {
@@ -717,28 +731,31 @@ export function EditorialDetailClient({
   return (
     <article
       data-testid="editorial-detail-page"
-      className="mx-auto max-w-6xl px-6 py-10 lg:px-10"
+      className="mx-auto max-w-6xl bg-[#FFFFFF] px-6 py-8 text-[#111111] lg:px-10"
     >
       {/* Breadcrumb */}
-      <nav aria-label="Breadcrumb" className="mb-6 text-xs text-[#7A6A5B]">
-        <Link href="/" className="hover:text-[#8A672C]">
+      <nav aria-label="Breadcrumb" className="mb-6 text-xs text-[#666660]">
+        <Link href="/" className="transition-colors hover:text-[#111111]">
           Trang chủ
         </Link>{' '}
         /{' '}
-        <Link href="/cam-hung" className="hover:text-[#8A672C]">
-          Lookbook &amp; Cảm hứng
+        <Link href="/cam-hung" className="transition-colors hover:text-[#111111]">
+          Mặc Sao Cho Đúng Gu
         </Link>{' '}
-        / <span className="text-[#1C1410]">{article.title}</span>
+        / <span className="font-medium text-[#111111]">{article.title}</span>
       </nav>
 
       {/* Editorial Header */}
       <header className="max-w-4xl">
-        <div className="flex flex-wrap items-center gap-3 text-[11px] uppercase tracking-[0.18em] text-[#8A672C]">
-          <span>TryVibe Shoppable Editorial</span>
+        <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+          <span>Mặc Sao Cho Đúng Gu · Cẩm Nang Phối Đồ &amp; Chất Liệu</span>
           {publishedDate ? (
             <>
               <span>·</span>
-              <time dateTime={article.publishedAt || article.createdAt}>
+              <time
+                dateTime={article.publishedAt || article.createdAt}
+                className="tabular-nums"
+              >
                 {publishedDate}
               </time>
             </>
@@ -746,17 +763,19 @@ export function EditorialDetailClient({
           {allReferencedProducts.length > 0 ? (
             <>
               <span>·</span>
-              <span>{allReferencedProducts.length} thiết kế mua tại chỗ</span>
+              <span className="tabular-nums">
+                {allReferencedProducts.length} sản phẩm mua tại chỗ
+              </span>
             </>
           ) : null}
         </div>
 
-        <h1 className="font-editorial mt-3 text-4xl font-light leading-tight text-[#1C1410] sm:text-6xl">
+        <h1 className="mt-3 text-3xl font-semibold leading-tight tracking-tight text-[#111111] sm:text-5xl">
           {article.title}
         </h1>
 
         {article.summary ? (
-          <p className="mt-4 text-base leading-relaxed text-[#5C4B41]">
+          <p className="mt-4 text-base leading-relaxed text-[#666660]">
             {article.summary}
           </p>
         ) : null}
@@ -783,7 +802,7 @@ export function EditorialDetailClient({
           <InteractiveHotspotStage
             stageKey="cover"
             imageUrl={coverImageSrc}
-            caption="Chạm vào các điểm ghim đánh số trên ảnh để chọn Size, Ướm thử AI hoặc Thêm vào giỏ hàng ngay."
+            caption="Chạm vào các điểm ghim [1] [2] trên ảnh để chọn Size, bấm Thử 3D hoặc Xem sản phẩm ngay."
             hotspots={topLevelHotspots}
             resolveProduct={resolveProduct}
             selectedSkuMap={selectedSkuMap}
@@ -795,7 +814,7 @@ export function EditorialDetailClient({
             onOpenPip={handleOpenPip}
           />
         ) : coverImageSrc ? (
-          <div className="overflow-hidden rounded-[32px] border border-[#B08A4A]/25 bg-[#F4EBDA]">
+          <div className="overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5]">
             <img
               src={coverImageSrc}
               alt={article.title}
@@ -809,11 +828,11 @@ export function EditorialDetailClient({
       {coverVideoSrc && topLevelHotspots.length > 0 ? (
         <section className="mt-10">
           <div className="mb-4">
-            <p className="atelier-eyebrow text-[#8A672C]">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
               Shop The Look · Điểm ghim tương tác
             </p>
-            <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410]">
-              Chạm vào thiết kế để Ướm thử AI &amp; Đặt mua
+            <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#111111]">
+              Chạm điểm ghim [1] [2] để Thử 3D &amp; Xem sản phẩm
             </h2>
           </div>
           <InteractiveHotspotStage
@@ -842,12 +861,12 @@ export function EditorialDetailClient({
               return (
                 <section key={blockKey} className="mx-auto max-w-3xl text-center">
                   {block.headingVi ? (
-                    <h2 className="font-editorial text-3xl font-light text-[#1C1410] sm:text-4xl">
+                    <h2 className="text-2xl font-semibold tracking-tight text-[#111111] sm:text-3xl">
                       {block.headingVi}
                     </h2>
                   ) : null}
                   {block.bodyVi ? (
-                    <p className="mt-4 whitespace-pre-line text-sm leading-relaxed text-[#5C4B41] sm:text-base">
+                    <p className="mt-4 whitespace-pre-line text-sm leading-relaxed text-[#666660] sm:text-base">
                       {block.bodyVi}
                     </p>
                   ) : null}
@@ -859,12 +878,12 @@ export function EditorialDetailClient({
               return (
                 <section key={blockKey} className="mx-auto max-w-3xl space-y-3">
                   {block.headingVi ? (
-                    <h2 className="font-editorial text-3xl font-light text-[#1C1410]">
+                    <h2 className="text-2xl font-semibold tracking-tight text-[#111111]">
                       {block.headingVi}
                     </h2>
                   ) : null}
                   {block.bodyVi ? (
-                    <div className="space-y-3 whitespace-pre-line text-sm leading-8 text-[#2B2019] sm:text-[15px]">
+                    <div className="space-y-3 whitespace-pre-line text-sm leading-8 text-[#111111] sm:text-[15px]">
                       {block.bodyVi}
                     </div>
                   ) : null}
@@ -876,13 +895,13 @@ export function EditorialDetailClient({
               return (
                 <blockquote
                   key={blockKey}
-                  className="mx-auto max-w-3xl rounded-3xl border-l-4 border-[#B08A4A] bg-[#F4EBDA]/60 px-7 py-6"
+                  className="mx-auto max-w-3xl rounded-2xl border border-[#E5E5E3] border-l-4 border-l-[#111111] bg-[#F6F6F5] px-7 py-6"
                 >
-                  <p className="font-editorial text-2xl font-light italic leading-relaxed text-[#1C1410] sm:text-3xl">
+                  <p className="text-xl font-medium leading-relaxed text-[#111111] sm:text-2xl">
                     &ldquo;{block.bodyVi || block.headingVi}&rdquo;
                   </p>
                   {block.captionVi ? (
-                    <footer className="mt-3 text-xs uppercase tracking-[0.18em] text-[#8A672C]">
+                    <footer className="mt-3 text-xs font-semibold uppercase tracking-[0.14em] text-[#666660]">
                       — {block.captionVi}
                     </footer>
                   ) : null}
@@ -891,11 +910,11 @@ export function EditorialDetailClient({
             }
 
             if (block.type === 'IMAGE_FULL') {
-              const imgSrc = block.imageUrl?.trim() || coverImageSrc;
+              const imgSrc = normalizeMediaUrl(block.imageUrl) || coverImageSrc;
               if (!imgSrc) return null;
               return (
                 <figure key={blockKey} className="space-y-3">
-                  <div className="overflow-hidden rounded-3xl border border-[#B08A4A]/25 bg-[#F4EBDA]">
+                  <div className="overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5]">
                     <img
                       src={imgSrc}
                       alt={block.captionVi || block.headingVi || article.title}
@@ -904,7 +923,7 @@ export function EditorialDetailClient({
                     />
                   </div>
                   {block.captionVi ? (
-                    <figcaption className="text-center text-xs italic text-[#6B5B4C]">
+                    <figcaption className="text-center text-xs text-[#666660]">
                       {block.captionVi}
                     </figcaption>
                   ) : null}
@@ -916,17 +935,17 @@ export function EditorialDetailClient({
               return (
                 <section key={blockKey} className="space-y-3">
                   {block.headingVi ? (
-                    <h2 className="font-editorial text-3xl font-light text-[#1C1410]">
+                    <h2 className="text-2xl font-semibold tracking-tight text-[#111111]">
                       {block.headingVi}
                     </h2>
                   ) : null}
                   <SafeEditorialVideo
                     videoUrl={block.videoUrl.trim()}
-                    posterUrl={block.imageUrl?.trim() || coverImageSrc}
+                    posterUrl={normalizeMediaUrl(block.imageUrl) || coverImageSrc}
                     alt={block.headingVi || article.title}
                   />
                   {block.captionVi ? (
-                    <p className="text-center text-xs italic text-[#6B5B4C]">
+                    <p className="text-center text-xs text-[#666660]">
                       {block.captionVi}
                     </p>
                   ) : null}
@@ -935,7 +954,7 @@ export function EditorialDetailClient({
             }
 
             if (block.type === 'LOOKBOOK_SHOPPABLE') {
-              const stageImg = block.imageUrl?.trim() || coverImageSrc;
+              const stageImg = normalizeMediaUrl(block.imageUrl) || coverImageSrc;
               const blockHotspots =
                 block.hotspots && block.hotspots.length > 0
                   ? block.hotspots
@@ -944,10 +963,10 @@ export function EditorialDetailClient({
                 <section key={blockKey} className="space-y-4">
                   {block.headingVi ? (
                     <div>
-                      <p className="atelier-eyebrow text-[#8A672C]">
-                        Lookbook Mua Sắm Tại Chỗ
+                      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+                        Mặc Sao Cho Đúng Gu · Phối đồ tại chỗ
                       </p>
-                      <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410]">
+                      <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#111111]">
                         {block.headingVi}
                       </h2>
                     </div>
@@ -968,7 +987,7 @@ export function EditorialDetailClient({
                       onOpenPip={handleOpenPip}
                     />
                   ) : stageImg ? (
-                    <div className="overflow-hidden rounded-3xl border border-[#B08A4A]/25 bg-[#F4EBDA]">
+                    <div className="overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5]">
                       <img
                         src={stageImg}
                         alt={block.captionVi || block.headingVi || article.title}
@@ -989,15 +1008,15 @@ export function EditorialDetailClient({
                 <section key={blockKey} className="space-y-5">
                   {block.headingVi ? (
                     <div>
-                      <p className="atelier-eyebrow text-[#8A672C]">
-                        Thiết kế chọn lọc
+                      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+                        Sản phẩm gợi ý
                       </p>
-                      <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410]">
+                      <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#111111]">
                         {block.headingVi}
                       </h2>
                     </div>
                   ) : null}
-                  <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
                     {gridItems.map((item) => (
                       <ShoppableProductCard
                         key={`${blockKey}-${item.productId}`}
@@ -1020,22 +1039,22 @@ export function EditorialDetailClient({
               return (
                 <section
                   key={blockKey}
-                  className="rounded-[32px] border border-[#B08A4A]/40 bg-[#1C1410] p-8 text-center text-[#FBF7EF] shadow-lg sm:p-10"
+                  className="rounded-2xl border border-[#111111] bg-[#111111] p-8 text-center text-[#FFFFFF] sm:p-10"
                 >
                   {block.headingVi ? (
-                    <h2 className="font-editorial text-3xl font-light text-[#EBCF8F] sm:text-4xl">
+                    <h2 className="text-2xl font-semibold tracking-tight text-[#FFFFFF] sm:text-3xl">
                       {block.headingVi}
                     </h2>
                   ) : null}
                   {block.bodyVi ? (
-                    <p className="mx-auto mt-3 max-w-2xl text-sm text-[#FBF7EF]/80">
+                    <p className="mx-auto mt-3 max-w-2xl text-sm text-[#FFFFFF]/80">
                       {block.bodyVi}
                     </p>
                   ) : null}
                   <div className="mt-6 flex justify-center">
                     <Link
-                      href={block.ctaUrl?.trim() || '/bo-suu-tap'}
-                      className="rounded-full bg-[#B08A4A] px-7 py-3 text-xs font-medium uppercase tracking-[0.18em] text-[#1C1410] transition-colors hover:bg-[#EBCF8F]"
+                      href={sanitizeCallbackPath(block.ctaUrl, '/bo-suu-tap')}
+                      className="rounded-full bg-[#FFFFFF] px-7 py-3 text-xs font-semibold uppercase tracking-[0.14em] text-[#111111] transition-opacity hover:opacity-90"
                     >
                       {block.ctaLabel?.trim() || 'Khám phá ngay'}
                     </Link>
@@ -1054,26 +1073,26 @@ export function EditorialDetailClient({
         <section
           ref={productsShelfRef}
           data-testid="editorial-embedded-products-shelf"
-          className="mt-14 scroll-mt-28 border-t border-[#B08A4A]/25 pt-10"
+          className="mt-14 scroll-mt-28 border-t border-[#E5E5E3] pt-10"
         >
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
-              <p className="atelier-eyebrow text-[#8A672C]">
-                Shop The Story · Chọn Size &amp; Mua Ngay
+              <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+                Mua Sắm Tại Chỗ · Thử 3D &amp; Chọn Size
               </p>
-              <h2 className="font-editorial mt-1 text-3xl font-light text-[#1C1410] sm:text-4xl">
-                Thiết kế xuất hiện trong bài viết ({allReferencedProducts.length})
+              <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#111111] sm:text-3xl">
+                Sản phẩm trong bài viết ({allReferencedProducts.length})
               </h2>
             </div>
             <Link
               href="/bo-suu-tap"
-              className="text-xs text-[#8A672C] underline underline-offset-4 hover:text-[#1C1410]"
+              className="text-xs font-semibold text-[#111111] underline underline-offset-4 hover:opacity-70"
             >
               Xem toàn bộ Bộ sưu tập →
             </Link>
           </div>
 
-          <div className="mt-7 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
             {productsPagination.pageItems.map((item) => (
               <ShoppableProductCard
                 key={`shelf-${item.productId}`}
@@ -1094,10 +1113,10 @@ export function EditorialDetailClient({
             totalPages={productsPagination.totalPages}
             totalItems={productsPagination.totalItems}
             pageSize={productsPagination.pageSize}
-            pageSizeOptions={[12, 24]}
-            itemLabel="thiết kế"
+            pageSizeOptions={[12, 24, 48]}
+            itemLabel="sản phẩm"
             scrollTargetRef={productsShelfRef}
-            ariaLabel="Phân trang thiết kế trong bài viết"
+            ariaLabel="Phân trang sản phẩm trong bài viết"
             testId="editorial-products-pagination"
             onPageChange={productsPagination.setPage}
             onPageSizeChange={productsPagination.setPageSize}
@@ -1106,19 +1125,32 @@ export function EditorialDetailClient({
       ) : null}
 
       {/* Footer Navigation */}
-      <div className="mt-12 flex flex-wrap items-center justify-between gap-4 border-t border-[#B08A4A]/25 pt-6">
+      <div className="mt-12 flex flex-wrap items-center justify-between gap-4 border-t border-[#E5E5E3] pt-6">
         <Link
           href="/cam-hung"
-          className="rounded-full border border-[#8A672C]/50 px-5 py-2.5 text-xs uppercase tracking-[0.16em] text-[#8A672C] transition-colors hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+          className="rounded-full border border-[#E5E5E3] bg-[#FFFFFF] px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.12em] text-[#111111] transition-colors hover:border-[#111111]"
         >
-          ← Tất cả bài Lookbook &amp; Cảm hứng
+          ← Tất cả bài Mặc Sao Cho Đúng Gu
         </Link>
-        <Link
-          href="/bo-suu-tap"
-          className="rounded-full bg-[#1C1410] px-6 py-2.5 text-xs uppercase tracking-[0.16em] text-[#EBCF8F] hover:opacity-90"
-        >
-          Khám phá Bộ sưu tập TryVibe →
-        </Link>
+        <div className="flex flex-wrap items-center gap-3">
+          <Link
+            href={
+              allReferencedProducts[0]?.productId
+                ? `/phoi-do?productId=${encodeURIComponent(allReferencedProducts[0].productId)}`
+                : '/phoi-do'
+            }
+            data-testid="editorial-footer-style-studio-link"
+            className="rounded-full border border-[#111111] bg-[#F6F6F5] px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.12em] text-[#111111] transition-colors hover:bg-[#111111] hover:text-[#FFFFFF]"
+          >
+            Phối đồ trên Người mẫu
+          </Link>
+          <Link
+            href="/bo-suu-tap"
+            className="rounded-full bg-[#111111] px-6 py-2.5 text-xs font-semibold uppercase tracking-[0.12em] text-[#FFFFFF] transition-colors hover:bg-[#2A2A28]"
+          >
+            Khám phá Bộ sưu tập →
+          </Link>
+        </div>
       </div>
     </article>
   );

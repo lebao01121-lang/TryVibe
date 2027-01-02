@@ -1,35 +1,17 @@
 import {
   COLOR_FAMILY_CATALOG,
+  YAME_CATEGORY_HIERARCHY,
+  YAME_FIT_LABELS_VI,
+  expandYaMeCategoryFilterSlugs,
+  foldVietnamese as foldCatalogSearch,
+  isPrimaryStoreBrandSlug,
   normalizeColorFamily,
+  normalizeYaMeFitType,
+  resolveCanonicalYaMeLineSlug,
   type ProductSpuDto,
+  type YaMeFitCode,
 } from '@atelier/contracts';
-
-export interface OccasionCard {
-  key: string;
-  slug: string;
-  title: string;
-  tagline: string;
-  paletteBg: string;
-  paletteInk: string;
-  accentHex: string;
-  featuredCount: number;
-}
-
-export interface SeasonDrop {
-  slug: string;
-  months: string;
-  title: string;
-  note: string;
-  isCurrent: boolean;
-}
-
-export interface PackagingTier {
-  id: string;
-  name: string;
-  description: string;
-  priceVnd: number;
-  swatchHex: string;
-}
+import { normalizeMediaUrl } from './media-url';
 
 export interface CategoryNavItem {
   slug: string;
@@ -50,6 +32,7 @@ export interface CatalogColorFamilyBucket extends CatalogFacetBucket {
 export interface CatalogFacetDistribution {
   categories: CatalogFacetBucket[];
   colorFamilies: CatalogColorFamilyBucket[];
+  fitCodes?: CatalogFacetBucket[];
   occasions: CatalogFacetBucket[];
   seasons: CatalogFacetBucket[];
   priceRange: {
@@ -131,6 +114,213 @@ export interface StorefrontCampaignView {
   products?: ProductSpuDto[];
 }
 
+export const YAME_PRICE_BUCKETS = [
+  { id: 'lt50k', label: 'Dưới 50.000₫', shortLabel: '< 50.000₫', min: '', max: '49999' },
+  { id: '50k-100k', label: '50.000₫ – 100.000₫', shortLabel: '50–100K', min: '50000', max: '100000' },
+  { id: '100k-200k', label: '100.000₫ – 200.000₫', shortLabel: '100–200K', min: '100000', max: '200000' },
+  { id: '200k-400k', label: '200.000₫ – 400.000₫', shortLabel: '200–400K', min: '200000', max: '400000' },
+  { id: 'gt400k', label: 'Trên 400.000₫', shortLabel: '> 400K', min: '400001', max: '' },
+] as const;
+export type YaMePriceBucketId = (typeof YAME_PRICE_BUCKETS)[number]['id'];
+
+export const matchesYaMePriceBucket = (priceVnd: number, bucketId: string): boolean => {
+  const normId = bucketId.trim().toLowerCase().replace(/_/g, '-');
+  const b = YAME_PRICE_BUCKETS.find((x) => x.id === normId);
+  if (!b) return true;
+  if (b.min && priceVnd < Number(b.min)) return false;
+  if (b.max && priceVnd > Number(b.max)) return false;
+  return true;
+};
+
+export interface StorefrontCatalogFilterCriteria {
+  category?: string;
+  subCategory?: string;
+  productLine?: string;
+  brandSlug?: string;
+  fitCode?: string;
+  priceBucket?: string;
+  minPrice?: string;
+  maxPrice?: string;
+  size?: string;
+  mySize?: string;
+  colorFamily?: string;
+  color?: string;
+  occasion?: string;
+  occasionProductSlugs?: readonly string[];
+  season?: string;
+  seasonProductSlugs?: readonly string[];
+  saleOnly?: boolean;
+  isTryonEnabled?: boolean;
+  q?: string;
+  sort?: string;
+}
+
+export function matchesColorFamily(
+  product: ProductSpuDto,
+  targetFamilySlug: string,
+): boolean {
+  const want = targetFamilySlug.trim().toLowerCase();
+  if (!want) return true;
+  if (
+    product.colorFamily &&
+    normalizeColorFamily(product.colorFamily).slug === want
+  ) {
+    return true;
+  }
+  return product.variants.some(
+    (v) =>
+      normalizeColorFamily(
+        (v as { colorFamily?: string | null }).colorFamily || v.colorName,
+      ).slug === want,
+  );
+}
+
+export function productMatchesCategorySlug(
+  product: ProductSpuDto,
+  rawSlug: string,
+): boolean {
+  const expanded = new Set(expandYaMeCategoryFilterSlugs(rawSlug));
+  if (expanded.size === 0) return true;
+  const prodSlugs = [
+    product.categorySlug,
+    product.parentCategorySlug,
+    ...(product.categorySlugs ?? []),
+  ].filter((s): s is string => Boolean(s));
+  return prodSlugs.some((s) => expanded.has(s.trim().toLowerCase()));
+}
+
+export function filterStorefrontCatalogProducts(
+  allProducts: readonly ProductSpuDto[],
+  criteria: StorefrontCatalogFilterCriteria,
+  flashLookup?: ReturnType<typeof buildFlashSaleLookup>,
+): ProductSpuDto[] {
+  const wantLine = resolveCanonicalYaMeLineSlug(criteria.productLine);
+  const wantBrand = (criteria.brandSlug ?? '').trim().toLowerCase();
+  const wantPrimaryBrand = wantBrand ? isPrimaryStoreBrandSlug(wantBrand) : false;
+  const wantFit = criteria.fitCode ? normalizeYaMeFitType(criteria.fitCode) : null;
+  const wantSize = (criteria.mySize || criteria.size || '').trim().toUpperCase();
+  const requireSizeStock = Boolean(criteria.mySize);
+  const wantColorFamily = (criteria.colorFamily ?? '').trim().toLowerCase();
+  const wantColor = foldCatalogSearch((criteria.color ?? '').trim());
+  const minVnd = criteria.minPrice ? Number(criteria.minPrice) : Number.NaN;
+  const maxVnd = criteria.maxPrice ? Number(criteria.maxPrice) : Number.NaN;
+  const qFolded = foldCatalogSearch((criteria.q ?? '').trim());
+
+  const filtered = allProducts.filter((p) => {
+    if (criteria.category && !productMatchesCategorySlug(p, criteria.category)) {
+      return false;
+    }
+    if (criteria.subCategory && !productMatchesCategorySlug(p, criteria.subCategory)) {
+      return false;
+    }
+    if (wantLine) {
+      const prodLine = resolveCanonicalYaMeLineSlug(p.productLineSlug);
+      if (prodLine !== wantLine) return false;
+    }
+    if (wantBrand) {
+      const pBrand = (p.brandSlug ?? '').toLowerCase();
+      const byName = p.brandName.toLowerCase().replace(/\s+/g, '-');
+      const ok =
+        pBrand === wantBrand ||
+        byName === wantBrand ||
+        (wantPrimaryBrand && (!pBrand || isPrimaryStoreBrandSlug(pBrand)));
+      if (!ok) return false;
+    }
+    if (wantFit && normalizeYaMeFitType(p.fitType) !== wantFit) {
+      return false;
+    }
+    const flash = flashLookup ? findFlashSaleForProduct(p, flashLookup) : null;
+    const effectivePrice = flash?.flashPriceVnd ?? p.minPriceVnd;
+    if (
+      criteria.priceBucket &&
+      !matchesYaMePriceBucket(effectivePrice, criteria.priceBucket)
+    ) {
+      return false;
+    }
+    if (Number.isFinite(minVnd) && effectivePrice < minVnd) return false;
+    if (Number.isFinite(maxVnd) && effectivePrice > maxVnd) return false;
+    if (wantSize) {
+      const hasSize = p.variants.some((v) =>
+        v.skus.some(
+          (sku) =>
+            sku.sizeCode.toUpperCase() === wantSize &&
+            (!requireSizeStock || sku.inStock),
+        ),
+      );
+      if (!hasSize) return false;
+    }
+    if (wantColorFamily) {
+      if (!matchesColorFamily(p, wantColorFamily)) return false;
+    } else if (wantColor) {
+      const hasRawColor = p.variants.some((v) =>
+        foldCatalogSearch(v.colorName).includes(wantColor),
+      );
+      if (!hasRawColor) return false;
+    }
+    if (criteria.occasion) {
+      const wantOcc = criteria.occasion.trim().toLowerCase();
+      const occSet = criteria.occasionProductSlugs
+        ? new Set(criteria.occasionProductSlugs.map((s) => s.toLowerCase()))
+        : null;
+      const byProdOcc = (p.occasionSlugs ?? []).some(
+        (s) => s.toLowerCase() === wantOcc,
+      );
+      const byOccList = occSet ? occSet.has(p.slug.toLowerCase()) : false;
+      if (!byProdOcc && !byOccList && ((p.occasionSlugs?.length ?? 0) > 0 || (occSet?.size ?? 0) > 0)) {
+        return false;
+      }
+    }
+    if (criteria.season) {
+      const wantSeason = criteria.season.trim().toLowerCase();
+      const seasonSet = criteria.seasonProductSlugs
+        ? new Set(criteria.seasonProductSlugs.map((s) => s.toLowerCase()))
+        : null;
+      const byProdSeason = (p.seasonSlugs ?? []).some(
+        (s) => s.toLowerCase() === wantSeason,
+      );
+      const bySeasonList = seasonSet ? seasonSet.has(p.slug.toLowerCase()) : false;
+      if (!byProdSeason && !bySeasonList && ((p.seasonSlugs?.length ?? 0) > 0 || (seasonSet?.size ?? 0) > 0)) {
+        return false;
+      }
+    }
+    if (criteria.isTryonEnabled && !p.isTryonEnabled) return false;
+    if (criteria.saleOnly) {
+      const hasMarkdown =
+        Boolean(flash || p.flashSale) ||
+        p.variants.some((v) =>
+          v.skus.some(
+            (s) =>
+              typeof s.salePriceVnd === 'number' &&
+              s.salePriceVnd > 0 &&
+              s.salePriceVnd < s.basePriceVnd,
+          ),
+        );
+      if (!hasMarkdown) return false;
+    }
+    if (qFolded) {
+      const haystack = foldCatalogSearch(
+        `${p.name} ${p.slug} ${p.categoryName ?? ''} ${p.parentCategoryName ?? ''} ${p.productLineName ?? ''} ${p.fabricComposition ?? ''}`,
+      );
+      const tokens = qFolded.split(/\s+/).filter(Boolean);
+      if (!tokens.every((tok) => haystack.includes(tok))) return false;
+    }
+    return true;
+  });
+
+  if (criteria.sort === 'price_asc') {
+    return [...filtered].sort((a, b) => a.minPriceVnd - b.minPriceVnd);
+  }
+  if (criteria.sort === 'price_desc') {
+    return [...filtered].sort((a, b) => b.minPriceVnd - a.minPriceVnd);
+  }
+  if (criteria.sort === 'newest') {
+    return [...filtered].sort((a, b) =>
+      (b.createdAt ?? '').localeCompare(a.createdAt ?? ''),
+    );
+  }
+  return filtered;
+}
+
 export const FORMAT_VND = (amount: number): string =>
   `${new Intl.NumberFormat('vi-VN').format(amount)}₫`;
 
@@ -143,7 +333,7 @@ export function resolveColorFamilyFallback(
   return {
     slug: canonical.slug,
     label: canonical.label,
-    hex: catalogEntry?.hex || canonical.hex || rawHex || '#B08A4A',
+    hex: catalogEntry?.hex || canonical.hex || rawHex || '#666660',
   };
 }
 
@@ -265,6 +455,7 @@ export function deriveFacetsFromProducts(
 ): CatalogFacetDistribution {
   const catMap = new Map<string, CatalogFacetBucket>();
   const colorMap = new Map<string, CatalogColorFamilyBucket>();
+  const fitMap = new Map<YaMeFitCode, CatalogFacetBucket>();
   const occMap = new Map<string, CatalogFacetBucket>();
   const seasonMap = new Map<string, CatalogFacetBucket>();
   let minVnd = Number.POSITIVE_INFINITY;
@@ -277,6 +468,16 @@ export function deriveFacetsFromProducts(
         slug: product.categorySlug,
         label: product.categoryName || prev?.label || prettifySlug(product.categorySlug),
         count: (prev?.count ?? 0) + 1,
+      });
+    }
+
+    if (product.fitType) {
+      const fitCode = normalizeYaMeFitType(product.fitType);
+      const prevFit = fitMap.get(fitCode);
+      fitMap.set(fitCode, {
+        slug: fitCode,
+        label: YAME_FIT_LABELS_VI[fitCode],
+        count: (prevFit?.count ?? 0) + 1,
       });
     }
 
@@ -325,9 +526,22 @@ export function deriveFacetsFromProducts(
     }
   }
 
+  const parentBuckets: CatalogFacetBucket[] = YAME_CATEGORY_HIERARCHY.map(
+    (parent) => ({
+      slug: parent.slug,
+      label: parent.name,
+      count: products.filter((p) => productMatchesCategorySlug(p, parent.slug))
+        .length,
+    }),
+  ).filter((b) => b.count > 0);
+
   return {
-    categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count),
+    categories:
+      parentBuckets.length > 0
+        ? parentBuckets
+        : Array.from(catMap.values()).sort((a, b) => b.count - a.count),
     colorFamilies: Array.from(colorMap.values()).sort((a, b) => b.count - a.count),
+    fitCodes: Array.from(fitMap.values()),
     occasions: Array.from(occMap.values()).sort((a, b) => b.count - a.count),
     seasons: Array.from(seasonMap.values()).sort((a, b) => b.count - a.count),
     priceRange:
@@ -336,20 +550,12 @@ export function deriveFacetsFromProducts(
 }
 
 export function extractProductArray(raw: unknown): ProductSpuDto[] {
-  if (Array.isArray(raw)) {
-    return raw as ProductSpuDto[];
-  }
+  if (Array.isArray(raw)) return raw as ProductSpuDto[];
   if (raw && typeof raw === 'object') {
     const record = raw as Record<string, unknown>;
-    if (Array.isArray(record.items)) {
-      return record.items as ProductSpuDto[];
-    }
-    if (Array.isArray(record.products)) {
-      return record.products as ProductSpuDto[];
-    }
-    if (Array.isArray(record.hits)) {
-      return record.hits as ProductSpuDto[];
-    }
+    if (Array.isArray(record.items)) return record.items as ProductSpuDto[];
+    if (Array.isArray(record.products)) return record.products as ProductSpuDto[];
+    if (Array.isArray(record.hits)) return record.hits as ProductSpuDto[];
   }
   return [];
 }
@@ -422,6 +628,10 @@ export function extractCatalogQueryResult(
   const parsedColorFamilies = parseColorFamilyBuckets(
     rawFacet.colorFamilies ?? rawFacet.colorFamily ?? rawFacet.colors,
   );
+  const parsedFits = parseFacetBuckets(
+    rawFacet.fitCodes ?? rawFacet.fitCode ?? rawFacet.fitType,
+    new Map(Object.entries(YAME_FIT_LABELS_VI)),
+  );
   const parsedOccasions = parseFacetBuckets(
     rawFacet.occasions ?? rawFacet.occasionSlugs,
     new Map(),
@@ -454,6 +664,7 @@ export function extractCatalogQueryResult(
       categories: parsedCategories.length > 0 ? parsedCategories : derived.categories,
       colorFamilies:
         parsedColorFamilies.length > 0 ? parsedColorFamilies : derived.colorFamilies,
+      fitCodes: parsedFits.length > 0 ? parsedFits : derived.fitCodes,
       occasions: parsedOccasions.length > 0 ? parsedOccasions : derived.occasions,
       seasons: parsedSeasons.length > 0 ? parsedSeasons : derived.seasons,
       priceRange,
@@ -665,22 +876,80 @@ export function getPrimaryVariantImage(
   variantIndex = 0,
 ): { lookbookUrl: string; flatUrl: string } {
   const variant = product.variants[variantIndex] ?? product.variants[0];
-
-  const lookbookUrl =
+  const fallbackSlugPhoto = product.slug ? `/products/${product.slug}-1.webp` : '';
+  const rawLookbookUrl =
     variant?.lookbookMainUrl ||
     variant?.rackFrontUrl ||
     variant?.studioLayerUrl ||
     variant?.tryonFlatPreviewUrl ||
     product.tryonFlatAssetUrl ||
-    '';
-
-  const flatUrl =
+    fallbackSlugPhoto;
+  const rawFlatUrl =
     variant?.tryonFlatPreviewUrl ||
     product.tryonFlatAssetUrl ||
     variant?.lookbookMainUrl ||
     variant?.rackFrontUrl ||
     variant?.studioLayerUrl ||
-    '';
+    fallbackSlugPhoto;
+  return {
+    lookbookUrl: normalizeMediaUrl(rawLookbookUrl) || fallbackSlugPhoto,
+    flatUrl: normalizeMediaUrl(rawFlatUrl) || fallbackSlugPhoto,
+  };
+}
 
-  return { lookbookUrl, flatUrl };
+export const isObsoleteDemoAssetUrl = (url?: string | null): boolean =>
+  !url || /\/studio-looks\/(look-\d|model-)/i.test(url.trim());
+
+export function resolveYaMeCampaignBannerUrl(campaign?: {
+  slug?: string | null;
+  type?: string | null;
+  campaignType?: string | null;
+  heroBannerUrl?: string | null;
+  heroImageUrl?: string | null;
+  bannerImageUrl?: string | null;
+} | null): string {
+  const live = normalizeMediaUrl(
+    campaign?.heroBannerUrl || campaign?.heroImageUrl || campaign?.bannerImageUrl,
+  );
+  if (live && !isObsoleteDemoAssetUrl(live)) return live;
+  const probe = `${campaign?.type ?? ''} ${campaign?.campaignType ?? ''} ${campaign?.slug ?? ''}`.toLowerCase();
+  if (/flash/.test(probe)) return '/campaigns/promo-flash-sale.webp';
+  if (/clearance|outlet|xa-kho/.test(probe)) return '/campaigns/promo-outlet-sale.webp';
+  return '/campaigns/promo-mo-ban-20.webp';
+}
+
+export const resolveYaMeBrandCoverUrl = (coverImageUrl?: string | null): string => {
+  const normalized = normalizeMediaUrl(coverImageUrl);
+  return normalized && !isObsoleteDemoAssetUrl(normalized)
+    ? normalized
+    : '/campaigns/brand-tryvibe-men-cover.webp';
+};
+
+export function resolveYaMeProductLineBannerUrl(
+  lineSlug?: string | null,
+  heroBannerUrl?: string | null,
+): string {
+  const normalized = normalizeMediaUrl(heroBannerUrl);
+  if (normalized && !isObsoleteDemoAssetUrl(normalized)) return normalized;
+  const canonical = resolveCanonicalYaMeLineSlug(lineSlug);
+  if (canonical === 'seventy-seven') return '/campaigns/line-seventy-seven.webp';
+  if (canonical === 'the-ceo') return '/campaigns/line-the-ceo.webp';
+  if (canonical === 'y2010') return '/campaigns/line-y2010.webp';
+  if (canonical === 'the-beginner') return '/campaigns/season-gu-the-thao.webp';
+  if (canonical === 'the-no-style') return '/campaigns/season-gu-cong-nghe.webp';
+  if (canonical === 'the-weekend') return '/campaigns/season-gu-don-gian.webp';
+  return '/campaigns/line-non-branded.webp';
+}
+
+export function resolveYaMeSeasonBannerUrl(
+  seasonSlug?: string | null,
+  bannerUrl?: string | null,
+): string {
+  const normalized = normalizeMediaUrl(bannerUrl);
+  if (normalized && !isObsoleteDemoAssetUrl(normalized)) return normalized;
+  const s = (seasonSlug ?? '').toLowerCase();
+  if (/cong-nghe|tech/.test(s)) return '/campaigns/season-gu-cong-nghe.webp';
+  if (/the-thao|active|trainer/.test(s)) return '/campaigns/season-gu-the-thao.webp';
+  if (/phu-kien|nuoc-hoa|giay/.test(s)) return '/campaigns/season-phu-kien-nuoc-hoa.webp';
+  return '/campaigns/season-gu-don-gian.webp';
 }

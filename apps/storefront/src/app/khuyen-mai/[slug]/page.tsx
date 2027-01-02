@@ -1,6 +1,5 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { CampaignDetailClient } from '@/components/CampaignDetailClient';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
   fetchActiveFlashSales,
@@ -13,6 +12,7 @@ import {
   buildItemListJsonLd,
   serializeSafeJsonLd,
 } from '@/lib/seo-jsonld';
+import { YaMeCampaignDetailClient } from '../_components/YaMeCampaignDetailClient';
 
 export const dynamic = 'force-dynamic';
 
@@ -71,29 +71,33 @@ export default async function CampaignDetailPage({
   if (!campaign) {
     return (
       <InnerPageFrame>
-        <div className="mx-auto max-w-xl px-6 py-20 text-center">
-          <div className="rounded-3xl border border-[#B08A4A]/30 bg-[#FBF7EF] p-10">
-            <p className="atelier-eyebrow text-[#8A672C]">Chiến dịch TryVibe</p>
-            <h1 className="font-editorial mt-2 text-4xl font-light text-[#1C1410]">
-              Chiến dịch không còn hoạt động
-            </h1>
-            <p className="mt-3 text-sm text-[#7A6A5B]">
-              Chương trình ưu đãi &ldquo;{slug}&rdquo; đã kết thúc hoặc chưa mở bán.
-              Khám phá các chương trình đang diễn ra tại TryVibe nhé!
-            </p>
-            <div className="mt-6 flex flex-wrap justify-center gap-3">
-              <Link
-                href="/khuyen-mai"
-                className="rounded-full bg-[#1C1410] px-6 py-3 text-xs uppercase tracking-[0.18em] text-[#EBCF8F]"
-              >
-                Xem ưu đãi đang mở
-              </Link>
-              <Link
-                href="/bo-suu-tap"
-                className="rounded-full border border-[#8A672C] px-6 py-3 text-xs uppercase tracking-[0.18em] text-[#8A672C]"
-              >
-                Về Bộ sưu tập
-              </Link>
+        <div className="min-h-[60vh] bg-[#FCFCFC] text-[#202020]">
+          <div className="mx-auto max-w-xl px-5 py-20 text-center">
+            <div className="rounded-none border border-[#E5E5E5] bg-[#FFFFFF] p-10">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#666666]">
+                CHIẾN DỊCH TRYVIBE
+              </p>
+              <h1 className="mt-2 font-[family-name:var(--yame-serif,Georgia,serif)] text-[30px] leading-tight font-normal text-[#000000]">
+                Chiến dịch không còn hoạt động
+              </h1>
+              <p className="mt-3 text-[13px] leading-relaxed text-[#666666]">
+                Chương trình ưu đãi &ldquo;{slug}&rdquo; đã kết thúc hoặc chưa mở bán.
+                Khám phá các chương trình đang diễn ra tại TryVibe.
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-3">
+                <Link
+                  href="/khuyen-mai"
+                  className="inline-flex h-[44px] items-center justify-center rounded-none bg-[#1C2024] px-6 text-[12px] font-medium uppercase tracking-[0.08em] text-[#FFFFFF] transition-colors hover:bg-[#000000]"
+                >
+                  Xem ưu đãi đang mở
+                </Link>
+                <Link
+                  href="/bo-suu-tap"
+                  className="inline-flex h-[44px] items-center justify-center rounded-none border border-[#1C2024] bg-[#FFFFFF] px-6 text-[12px] font-medium uppercase tracking-[0.08em] text-[#1C2024] transition-colors hover:bg-[#1C2024] hover:text-[#FFFFFF]"
+                >
+                  Về Bộ sưu tập
+                </Link>
+              </div>
             </div>
           </div>
         </div>
@@ -154,7 +158,7 @@ export default async function CampaignDetailPage({
   const siteUrl = getSiteBaseUrl();
   const breadcrumbLd = buildBreadcrumbListJsonLd(siteUrl, [
     { name: 'Trang chủ', path: '/' },
-    { name: 'Ưu đãi & Chiến dịch', path: '/khuyen-mai' },
+    { name: 'Khuyến mãi', path: '/khuyen-mai' },
     { name: campaign.name, path: `/khuyen-mai/${encodeURIComponent(campaign.slug)}` },
   ]);
   const itemListLd = buildItemListJsonLd(
@@ -175,7 +179,7 @@ export default async function CampaignDetailPage({
           __html: serializeSafeJsonLd([breadcrumbLd, itemListLd]),
         }}
       />
-      <CampaignDetailClient
+      <YaMeCampaignDetailClient
         campaign={campaign}
         products={campaignProducts}
         flashSales={combinedFlashSales}

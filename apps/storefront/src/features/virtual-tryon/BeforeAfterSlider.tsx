@@ -208,7 +208,7 @@ export function BeforeAfterSlider({
           }}
           onPointerUp={() => setDragging(false)}
           onPointerCancel={() => setDragging(false)}
-          className="relative aspect-[3/4] h-full max-h-full max-w-full cursor-ew-resize select-none overflow-hidden rounded-2xl border border-[#B08A4A]/45 bg-[#1C1410] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)] touch-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EBCF8F]/75"
+          className="relative aspect-[3/4] h-full max-h-full max-w-full cursor-ew-resize select-none overflow-hidden rounded-2xl border border-[#FFFFFF]/45 bg-[#111214] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.9)] touch-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFFFFF]/75"
         >
           {/* Base Layer (Right side = Trước / Original Locked Session Person Frame) */}
           <img
@@ -238,7 +238,7 @@ export function BeforeAfterSlider({
           {typeof remainingSeconds === 'number' ? (
             <span
               data-testid="tryon-privacy-countdown"
-              className="pointer-events-none absolute top-3 left-3 z-20 inline-flex items-center gap-1 rounded-full border border-[#EBCF8F]/35 bg-[#1C1410]/72 px-2.5 py-0.5 font-mono text-[10px] tracking-[0.04em] text-[#EBCF8F] backdrop-blur-md"
+              className="pointer-events-none absolute top-3 left-3 z-20 inline-flex items-center gap-1 rounded-full border border-[#FFFFFF]/35 bg-[#111214]/72 px-2.5 py-0.5 font-mono text-[10px] tracking-[0.04em] text-[#FFFFFF] backdrop-blur-md"
             >
               <span aria-hidden="true">🔒</span>
               <span>{formatCountdown(remainingSeconds)}</span>
@@ -248,12 +248,12 @@ export function BeforeAfterSlider({
           {/* HUD #2: Clean Vertical Champagne-Gold Curtain Divider + Interactive Handle */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 z-10 w-[1.5px] bg-[#EBCF8F]/95 shadow-[0_0_16px_rgba(235,207,143,0.9)]"
+            className="pointer-events-none absolute inset-y-0 z-10 w-[1.5px] bg-[#FFFFFF]/95 shadow-[0_0_16px_rgba(255,255,255,0.75)]"
             style={{ left: `${clampedPct}%` }}
           >
-            <div className="absolute top-1/2 left-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-[#EBCF8F]/85 bg-[#1C1410]/88 px-2.5 py-1 text-[10px] font-medium tracking-[0.05em] text-[#EBCF8F] shadow-[0_8px_24px_rgba(0,0,0,0.75)] backdrop-blur-md">
+            <div className="absolute top-1/2 left-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-[#FFFFFF]/85 bg-[#111214]/88 px-2.5 py-1 text-[10px] font-medium tracking-[0.05em] text-[#FFFFFF] shadow-[0_8px_24px_rgba(0,0,0,0.75)] backdrop-blur-md">
               <span>◀ Sau</span>
-              <span className="text-[#B08A4A]">|</span>
+              <span className="text-[#A1A1AA]">|</span>
               <span>Trước ▶</span>
             </div>
           </div>
@@ -263,7 +263,7 @@ export function BeforeAfterSlider({
             data-slider-control="true"
             data-testid="tryon-stage-ghost-hud"
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[#FBF7EF]/15 bg-[#1C1410]/68 p-1 backdrop-blur-md"
+            className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF]/15 bg-[#111214]/68 p-1 backdrop-blur-md"
           >
             <button
               type="button"
@@ -271,7 +271,7 @@ export function BeforeAfterSlider({
               title="Phóng to chi tiết vải"
               aria-label="Phóng to ảnh kết quả"
               onClick={() => setZoomOpen(true)}
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#FBF7EF]/90 transition-colors hover:bg-[#EBCF8F]/20 hover:text-[#EBCF8F]"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#FFFFFF]/90 transition-colors hover:bg-[#FFFFFF]/20 hover:text-[#FFFFFF]"
             >
               ↗
             </button>
@@ -288,7 +288,7 @@ export function BeforeAfterSlider({
                 userInteractedRef.current = true;
                 setSplitPct((prev) => (prev >= 95 ? 50 : 100));
               }}
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#FBF7EF]/90 transition-colors hover:bg-[#EBCF8F]/20 hover:text-[#EBCF8F]"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#FFFFFF]/90 transition-colors hover:bg-[#FFFFFF]/20 hover:text-[#FFFFFF]"
             >
               ⇆
             </button>
@@ -309,7 +309,7 @@ export function BeforeAfterSlider({
                     onDownloadResult?.();
                   }
                 }}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F]/20"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-xs text-[#FFFFFF] transition-colors hover:bg-[#FFFFFF]/20"
               >
                 {onSaveLook && canSave ? '♡' : '⬇'}
               </button>
@@ -321,7 +321,7 @@ export function BeforeAfterSlider({
       {/* Clean 2-Row External Control Dock BELOW Photo Frame (ZERO face/torso occlusion & ZERO title crushing!) */}
       <div
         data-testid="tryon-external-lighting-dock"
-        className="flex w-full max-w-[520px] shrink-0 flex-col gap-1.5 rounded-xl border border-[#B08A4A]/28 bg-[#18110D]/92 px-3 py-2"
+        className="flex w-full max-w-[520px] shrink-0 flex-col gap-1.5 rounded-xl border border-[#FFFFFF]/28 bg-[#18181B]/92 px-3 py-2"
       >
         {providerBadge || garmentSummary ? (
           <div className="flex min-w-0 w-full flex-wrap items-center gap-x-2 gap-y-1">
@@ -330,8 +330,8 @@ export function BeforeAfterSlider({
                 data-testid="tryon-provider-badge"
                 className={`shrink-0 rounded-full border px-2 py-0.5 text-[9.5px] font-medium tracking-[0.03em] whitespace-nowrap ${
                   isInstantCacheBadge
-                    ? 'border-[#EBCF8F]/65 bg-[#2B2019] text-[#EBCF8F]'
-                    : 'border-[#B08A4A]/40 bg-[#221813] text-[#F4EBDA]'
+                    ? 'border-[#FFFFFF]/65 bg-[#27272A] text-[#FFFFFF]'
+                    : 'border-[#FFFFFF]/40 bg-[#18181B] text-[#E5E5E5]'
                 }`}
               >
                 {providerBadge}
@@ -341,7 +341,7 @@ export function BeforeAfterSlider({
               <p
                 data-testid="tryon-dock-garment-summary"
                 title={garmentSummary}
-                className="min-w-0 flex-1 text-[11px] font-medium leading-snug text-[#F4EBDA]/92"
+                className="min-w-0 flex-1 text-[11px] font-medium leading-snug text-[#E5E5E5]/92"
               >
                 {garmentSummary}
               </p>
@@ -349,15 +349,15 @@ export function BeforeAfterSlider({
           </div>
         ) : null}
 
-        <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[#B08A4A]/18 pt-1.5">
-          <span className="text-[9.5px] font-medium tracking-[0.08em] uppercase text-[#EBD9B4]/68">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[#FFFFFF]/18 pt-1.5">
+          <span className="text-[9.5px] font-medium tracking-[0.08em] uppercase text-[#E5E5E5]/68">
             Ánh sáng phòng thử
           </span>
 
           <div
             role="group"
             aria-label="Chọn ánh sáng phòng thử (áp dụng tức thì 0ms)"
-            className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[#B08A4A]/35 bg-[#120C09] p-0.5"
+            className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[#FFFFFF]/35 bg-[#111214] p-0.5"
           >
             {LIGHTING_PRESET_OPTIONS.map((option) => {
               const isActive = lightingPreset === option.id;
@@ -370,8 +370,8 @@ export function BeforeAfterSlider({
                   onClick={() => onLightingPresetChange(option.id)}
                   className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[10px] font-medium tracking-[0.04em] whitespace-nowrap transition-all ${
                     isActive
-                      ? 'bg-gradient-to-r from-[#EBCF8F] to-[#C8A25D] text-[#1C1410] shadow-sm'
-                      : 'text-[#FBF7EF]/75 hover:bg-[#2B2019] hover:text-[#EBCF8F]'
+                      ? 'bg-[#FFFFFF] text-[#111111] shadow-sm'
+                      : 'text-[#FFFFFF]/75 hover:bg-[#27272A] hover:text-[#FFFFFF]'
                   }`}
                 >
                   {option.label}
@@ -390,7 +390,7 @@ export function BeforeAfterSlider({
           aria-modal="true"
           aria-label="Phóng to kết quả thử đồ AI"
           onClick={() => setZoomOpen(false)}
-          className="fixed inset-0 z-[1350] flex items-center justify-center bg-[#0F0A08]/92 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-[1350] flex items-center justify-center bg-[#09090B]/92 p-4 backdrop-blur-md"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -400,12 +400,12 @@ export function BeforeAfterSlider({
               src={afterImageUrl}
               alt="Ảnh thử đồ phóng to TryVibe"
               style={{ filter: afterPhotometricFilter }}
-              className="max-h-[84svh] w-auto rounded-2xl border border-[#EBCF8F]/45 object-contain shadow-2xl"
+              className="max-h-[84svh] w-auto rounded-2xl border border-[#FFFFFF]/45 object-contain shadow-2xl"
             />
             <button
               type="button"
               onClick={() => setZoomOpen(false)}
-              className="cursor-pointer rounded-full border border-[#EBCF8F]/60 bg-[#1C1410] px-4 py-1.5 text-xs font-medium text-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              className="cursor-pointer rounded-full border border-[#FFFFFF]/60 bg-[#111214] px-4 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#FFFFFF] hover:text-[#111111]"
             >
               ✕ Đóng phóng to
             </button>

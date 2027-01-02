@@ -9,32 +9,38 @@ import {
   AtelierAuthShell,
   AtelierGoldButton,
   AtelierPasswordInput,
+  resolveSafeOAuthErrorMessageVi,
 } from '@/components/auth/AtelierAuthShell';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
   apiFetch,
-  clearStoredSession,
   getStoredSession,
+  logoutCustomer,
   setStoredSession,
   subscribeSession,
   type StoredSession,
 } from '@/lib/api-client';
-import { clearGuestDwellState, sanitizeCallbackPath } from '@/lib/auth-gate';
+import {
+  clearGuestDwellState,
+  isSafeRelativeStorefrontPath,
+  sanitizeCallbackPath,
+} from '@/lib/auth-gate';
 
 const INPUT_CLASS =
-  'mt-1.5 w-full rounded-2xl border border-[#B88B4A]/35 bg-white px-4 py-2.5 text-sm text-[#1F1814] placeholder:text-[#9A8B7C] outline-none transition-all duration-200 focus:border-[#B88B4A] focus:shadow-[0_0_0_4px_rgba(214,180,133,0.18)] focus:ring-1 focus:ring-[#D6B485]/60 disabled:cursor-not-allowed disabled:opacity-60';
+  'mt-1.5 w-full rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-2.5 text-sm text-[#111111] placeholder:text-[#666660]/70 outline-none transition-colors focus:border-[#111111] focus:ring-2 focus:ring-[#111111]/10 disabled:cursor-not-allowed disabled:opacity-60';
 
 function resolveExploreHref(callbackUrl: string): string {
+  const safeCallbackUrl = sanitizeCallbackPath(callbackUrl, '/');
   if (
-    !callbackUrl ||
-    callbackUrl === '/tai-khoan' ||
-    callbackUrl.startsWith('/dang-nhap') ||
-    callbackUrl.startsWith('/dang-ky') ||
-    callbackUrl.startsWith('/quen-mat-khau')
+    !safeCallbackUrl ||
+    safeCallbackUrl === '/tai-khoan' ||
+    safeCallbackUrl.startsWith('/dang-nhap') ||
+    safeCallbackUrl.startsWith('/dang-ky') ||
+    safeCallbackUrl.startsWith('/quen-mat-khau')
   ) {
     return '/';
   }
-  return callbackUrl;
+  return safeCallbackUrl;
 }
 
 function buildAuthHref(
@@ -50,11 +56,11 @@ function extractPreservedAuthQuery(params: URLSearchParams): string {
   const rawReturnTo = params.get('returnTo')?.trim();
   const rawReason = params.get('reason')?.trim();
 
-  if (rawCallbackUrl && rawCallbackUrl.startsWith('/') && !rawCallbackUrl.startsWith('//')) {
-    next.set('callbackUrl', rawCallbackUrl);
+  if (rawCallbackUrl && isSafeRelativeStorefrontPath(rawCallbackUrl)) {
+    next.set('callbackUrl', sanitizeCallbackPath(rawCallbackUrl, '/tai-khoan'));
   }
-  if (rawReturnTo && rawReturnTo.startsWith('/') && !rawReturnTo.startsWith('//')) {
-    next.set('returnTo', rawReturnTo);
+  if (rawReturnTo && isSafeRelativeStorefrontPath(rawReturnTo)) {
+    next.set('returnTo', sanitizeCallbackPath(rawReturnTo, '/tai-khoan'));
   }
   if (rawReason) {
     next.set('reason', rawReason);
@@ -64,22 +70,25 @@ function extractPreservedAuthQuery(params: URLSearchParams): string {
 
 function formatRoleLabel(user: UserSummaryDto): string {
   const roles = user.roles ?? [];
-  if (roles.includes('SUPER_ADMIN')) return 'Quản trị viên Atelier';
+  if (roles.includes('SUPER_ADMIN')) return 'Quản trị viên TryVibe Fashion Store';
   if (roles.includes('WAREHOUSE_MANAGER')) return 'Quản lý Kho';
-  if (roles.includes('SUPPLIER')) return 'Đối tác Atelier';
-  return 'Thành viên Atelier';
+  if (roles.includes('SUPPLIER')) return 'Đối tác TryVibe Fashion Store';
+  return 'Thành viên TryVibe Fashion Store';
 }
 
 function formatTierLabel(tier?: string): string | null {
   switch (tier) {
     case 'DIAMOND':
-      return 'Hạng Kim Cương';
+      return 'Hạng Diamond';
+    case 'PLATINUM':
+      return 'Hạng Platinum';
     case 'GOLD':
-      return 'Hạng Vàng';
+      return 'Hạng Gold';
     case 'SILVER':
-      return 'Hạng Bạc';
+      return 'Hạng Silver';
     case 'BRONZE':
-      return 'Hạng Đồng';
+    case 'MEMBER':
+      return 'Hạng Member';
     default:
       return null;
   }
@@ -125,8 +134,11 @@ export default function CustomerRegisterPage() {
     const oauthErrorCode = params.get('oauthErrorCode');
     if (oauthError || oauthErrorCode) {
       setErrorMessage(
-        oauthError?.trim() ||
+        resolveSafeOAuthErrorMessageVi(
+          oauthError,
+          oauthErrorCode,
           'Đăng nhập nhanh không thành công. Vui lòng thử lại hoặc đăng ký bằng Email & Mật khẩu.',
+        ),
       );
       params.delete('oauthError');
       params.delete('oauthErrorCode');
@@ -201,15 +213,7 @@ export default function CustomerRegisterPage() {
   const handleSwitchAccountLogout = async () => {
     setLoggingOut(true);
     setErrorMessage(null);
-    try {
-      await apiFetch('/bff/v1/auth/logout', {
-        method: 'POST',
-        skipAuthRefresh: true,
-      });
-    } catch {
-      // Best-effort server logout; always clear local session state below
-    }
-    clearStoredSession();
+    await logoutCustomer();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('atelier:session-changed'));
     }
@@ -226,11 +230,11 @@ export default function CustomerRegisterPage() {
   return (
     <InnerPageFrame>
       <AtelierAuthShell
-        eyebrow={activeUser ? 'Phiên đăng nhập hiện tại' : 'Thành viên Atelier'}
+        eyebrow={activeUser ? 'Phiên đăng nhập hiện tại' : 'Thành viên TryVibe Fashion Store'}
         title={activeUser ? 'Chào mừng trở lại' : 'Tạo tài khoản mới'}
         subtitle={
           activeUser
-            ? 'Bạn đang đăng nhập tài khoản TryVibe Atelier. Tiếp tục hành trình mua sắm hoặc đăng xuất để tạo tài khoản khác.'
+            ? 'Bạn đang đăng nhập tài khoản TryVibe Fashion Store. Tiếp tục hành trình mua sắm hoặc đăng xuất để tạo tài khoản khác.'
             : 'Lưu hồ sơ số đo chuẩn xác, đồng bộ giỏ đồ phối sẵn và nhận hạn mức phòng thử đồ AI miễn phí mỗi ngày.'
         }
         activeTab={activeUser ? undefined : 'register'}
@@ -239,14 +243,14 @@ export default function CustomerRegisterPage() {
         footer={
           activeUser ? (
             <span>
-              Bảo mật phiên bởi <strong className="font-medium text-[#5C4630]">TryVibe Atelier</strong>
+              Bảo mật phiên bởi <strong className="font-semibold text-[#111111]">TryVibe Fashion Store</strong>
             </span>
           ) : (
             <>
               Đã có tài khoản?{' '}
               <Link
                 href={loginHref}
-                className="font-medium text-[#8A672C] underline decoration-[#B88B4A]/50 underline-offset-4 transition-colors hover:text-[#1F1814]"
+                className="font-semibold text-[#111111] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:decoration-[#111111]"
               >
                 Đăng nhập ngay
               </Link>
@@ -256,24 +260,24 @@ export default function CustomerRegisterPage() {
       >
         {activeUser ? (
           <div data-testid="already-logged-in-card" className="space-y-5">
-            <div className="rounded-2xl border border-[#B88B4A]/35 bg-[#FBF7EF]/90 p-4">
+            <div className="rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] p-4">
               <div className="flex items-center gap-3.5">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-[#B88B4A]/50 bg-[#1F1814] font-editorial text-lg font-medium tracking-wide text-[#EBCF8F]">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#111111] text-base font-semibold tracking-wide text-[#FFFFFF]">
                   {getInitials(activeUser.fullName, activeUser.email)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium text-[#1F1814]">
+                  <p className="truncate text-sm font-semibold text-[#111111]">
                     {activeUser.fullName}
                   </p>
-                  <p className="truncate text-xs text-[#6E5D4F]">
+                  <p className="truncate text-xs text-[#666660]">
                     {activeUser.email}
                   </p>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center rounded-full border border-[#B88B4A]/40 bg-[#F4EBDA] px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[#6B4E1E]">
+                    <span className="inline-flex items-center rounded-full border border-[#E5E5E3] bg-[#FFFFFF] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#111111]">
                       {formatRoleLabel(activeUser)}
                     </span>
                     {tierLabel ? (
-                      <span className="inline-flex items-center rounded-full border border-[#1F1814]/15 bg-white px-2.5 py-0.5 text-[10px] font-medium tracking-[0.06em] text-[#5C4630]">
+                      <span className="inline-flex items-center rounded-full bg-[#111111] px-2.5 py-0.5 text-[10px] font-medium tracking-[0.06em] text-[#FFFFFF]">
                         {tierLabel}
                       </span>
                     ) : null}
@@ -294,7 +298,7 @@ export default function CustomerRegisterPage() {
               <Link
                 href={exploreHref}
                 data-testid="welcome-back-explore-btn"
-                className="flex w-full items-center justify-center rounded-full border border-[#B88B4A]/45 bg-white px-5 py-2.5 text-xs font-medium uppercase tracking-[0.18em] text-[#5C4630] transition-colors duration-200 hover:border-[#8A672C] hover:bg-[#F4EBDA]/70 hover:text-[#1F1814]"
+                className="flex w-full items-center justify-center rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5]"
               >
                 Tiếp tục khám phá
               </Link>
@@ -304,7 +308,7 @@ export default function CustomerRegisterPage() {
                 disabled={loggingOut}
                 data-testid="welcome-back-logout-btn"
                 onClick={() => void handleSwitchAccountLogout()}
-                className="flex w-full items-center justify-center rounded-full px-4 py-2 text-xs font-medium text-[#7A6A5B] underline decoration-[#B88B4A]/45 underline-offset-4 transition-colors hover:text-[#8B2E2E] disabled:opacity-50"
+                className="flex w-full items-center justify-center rounded-xl px-4 py-2 text-xs font-medium text-[#666660] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:text-[#C81E1E] disabled:opacity-50"
               >
                 {loggingOut
                   ? 'Đang đăng xuất...'
@@ -318,7 +322,7 @@ export default function CustomerRegisterPage() {
               <div
                 role="status"
                 data-testid="auth-required-banner"
-                className="mb-4 rounded-2xl border border-[#B88B4A]/45 bg-[#F4EBDA]/80 px-4 py-3 text-xs leading-relaxed text-[#5C4630]"
+                className="mb-4 rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] px-4 py-3 text-xs leading-relaxed text-[#111111]"
               >
                 Vui lòng đăng nhập hoặc đăng ký tài khoản thành viên TryVibe để
                 tiếp tục sử dụng dịch vụ bạn vừa chọn.
@@ -329,7 +333,7 @@ export default function CustomerRegisterPage() {
               <div className="block text-xs">
                 <label
                   htmlFor="register-fullname"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Họ và tên
                 </label>
@@ -350,7 +354,7 @@ export default function CustomerRegisterPage() {
               <div className="block text-xs">
                 <label
                   htmlFor="register-email"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Email
                 </label>
@@ -371,7 +375,7 @@ export default function CustomerRegisterPage() {
               <div className="block text-xs">
                 <label
                   htmlFor="register-phone"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Số điện thoại (tùy chọn)
                 </label>
@@ -391,7 +395,7 @@ export default function CustomerRegisterPage() {
               <div className="block text-xs">
                 <label
                   htmlFor="register-password"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Mật khẩu (tối thiểu 8 ký tự)
                 </label>
@@ -412,7 +416,7 @@ export default function CustomerRegisterPage() {
                 <p
                   role="alert"
                   data-testid="register-error-alert"
-                  className="rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-3.5 py-2.5 text-xs leading-relaxed text-[#8B2E2E]"
+                  className="rounded-xl border border-[#C81E1E]/30 bg-[#FEF2F2] px-3.5 py-2.5 text-xs leading-relaxed text-[#C81E1E]"
                 >
                   {errorMessage}
                 </p>

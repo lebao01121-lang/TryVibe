@@ -1,3 +1,7 @@
+import { clamp, lerp } from '@atelier/contracts';
+
+export { clamp };
+
 export interface SpringPendulumState {
   /** Z-axis lateral pendulum swing angle in radians (clamped to [-0.6, 0.6]). */
   a: number;
@@ -30,18 +34,10 @@ const MAX_DT = 0.05;
 const MAX_SWAY_RAD = 0.6;
 const MAX_TWIST_RAD = 0.45;
 
-export function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function lerp(start: number, end: number, t: number): number {
-  return start + (end - start) * t;
-}
-
 /**
  * Normalizes backend `fabricWeight` (normalized 0.25..1.0, numeric GSM, or
- * descriptive strings such as "19 momme" / "240gsm" / "heavy tweed") into [0.25, 1.0].
- * 0.25 = airy silk / organza; 1.0 = heavy tweed / structured wool.
+ * descriptive strings such as "180gsm" / "260gsm" / "heavy denim") into [0.25, 1.0].
+ * 0.25 = ultra-light cool-touch / jersey; 1.0 = heavy denim / structured wool.
  */
 export function normalizeFabricWeight(
   fabricWeight: number | string | null | undefined,
@@ -73,20 +69,21 @@ export function normalizeFabricWeight(
     }
 
     if (
-      raw.includes('silk') ||
-      raw.includes('lụa') ||
-      raw.includes('tơ') ||
-      raw.includes('organza') ||
-      raw.includes('voan')
+      raw.includes('cool touch') ||
+      raw.includes('modal') ||
+      raw.includes('bamboo') ||
+      raw.includes('airism')
     ) {
       return 0.28;
     }
     if (
-      raw.includes('tweed') ||
+      raw.includes('denim') ||
+      raw.includes('jean') ||
       raw.includes('wool') ||
       raw.includes('cashmere') ||
       raw.includes('len') ||
-      raw.includes('dạ')
+      raw.includes('dạ') ||
+      raw.includes('fleece')
     ) {
       return 0.92;
     }
@@ -100,8 +97,8 @@ export function normalizeFabricWeight(
 
 /**
  * Derives 2-axis spring-damper constants smoothly from `fabricWeight`.
- * Silk (0.25) has soft restoring force, light damping, and high wind responsiveness;
- * Heavy tweed/wool (1.0) has firmer stiffness, crisp damping, and calmer wind inertia.
+ * Cool-touch jersey (0.25) has soft restoring force, light damping, and high wind responsiveness;
+ * Heavy denim/wool (1.0) has firmer stiffness, crisp damping, and calmer wind inertia.
  */
 export function computeSpringParams(
   fabricWeight: number | string | null | undefined,

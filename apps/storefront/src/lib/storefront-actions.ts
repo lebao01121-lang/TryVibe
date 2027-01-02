@@ -1,16 +1,29 @@
 import {
   TryOnGarmentCategory,
   TryOnMode,
+  resolveYaMeTryOnCategory,
   type CartDto,
   type ProductSpuDto,
   type TryOnLineContext,
 } from '@atelier/contracts';
+import type {
+  OutfitTryOnAccessoryItem,
+  OutfitTryOnPayload,
+  OutfitTryOnWearableItem,
+} from '@/features/virtual-tryon/outfit-tryon-bridge';
 import { getStoredSession } from './api-client';
 import {
   getCurrentReturnPath,
   purgeLegacyGuestCartStorage,
   requireStorefrontAuthForService,
 } from './auth-gate';
+import { normalizeMediaUrl, rewriteMinioUrlsDeep } from './media-url';
+
+export type {
+  OutfitTryOnAccessoryItem,
+  OutfitTryOnPayload,
+  OutfitTryOnWearableItem,
+};
 
 export interface TryOnGarmentRef {
   productId: string;
@@ -30,6 +43,7 @@ export interface OpenTryOnOptions {
   outerwear?: TryOnGarmentRef | null;
   accessory?: TryOnGarmentRef | null;
   lineContext?: TryOnLineContext | null;
+  outfitTryOnPayload?: OutfitTryOnPayload | null;
 }
 
 export type TryOnLaunchOptions = OpenTryOnOptions;
@@ -41,11 +55,15 @@ export interface OpenProductLineTryOnParams {
 }
 
 export type ActiveStudioOutfitSlotKey =
+  | 'HEADWEAR'
   | 'TOP'
   | 'BOTTOM'
   | 'ONE_PIECE'
   | 'OUTERWEAR'
-  | 'ACCESSORY';
+  | 'SOCKS'
+  | 'FOOTWEAR'
+  | 'ACCESSORY'
+  | 'COMPANION';
 
 export interface ActiveStudioOutfitSlotEntry {
   productId: string;
@@ -84,9 +102,10 @@ export function saveActiveStudioOutfitSnapshot(
       window.localStorage.removeItem(ACTIVE_STUDIO_OUTFIT_STORAGE_KEY);
       return;
     }
+    const normalized = rewriteMinioUrlsDeep(snapshot);
     window.localStorage.setItem(
       ACTIVE_STUDIO_OUTFIT_STORAGE_KEY,
-      JSON.stringify(snapshot),
+      JSON.stringify(normalized),
     );
   } catch {
     // Ignore storage quota / private mode errors
@@ -108,7 +127,14 @@ export function loadActiveStudioOutfitSnapshot(): ActiveStudioOutfitSnapshot | n
     ) {
       return null;
     }
-    return parsed;
+    const normalized = rewriteMinioUrlsDeep(parsed);
+    if (normalized !== parsed) {
+      window.localStorage.setItem(
+        ACTIVE_STUDIO_OUTFIT_STORAGE_KEY,
+        JSON.stringify(normalized),
+      );
+    }
+    return normalized;
   } catch {
     return null;
   }
@@ -122,7 +148,11 @@ export function saveCachedCartSnapshot(cart: CartDto | null): void {
       window.localStorage.removeItem(CACHED_CART_STORAGE_KEY);
       return;
     }
-    window.localStorage.setItem(CACHED_CART_STORAGE_KEY, JSON.stringify(cart));
+    const normalized = rewriteMinioUrlsDeep(cart);
+    window.localStorage.setItem(
+      CACHED_CART_STORAGE_KEY,
+      JSON.stringify(normalized),
+    );
   } catch {
     // Ignore storage quota / private mode errors
   }
@@ -141,7 +171,14 @@ export function loadCachedCartSnapshot(): CartDto | null {
     if (!parsed || typeof parsed !== 'object') {
       return null;
     }
-    return parsed;
+    const normalized = rewriteMinioUrlsDeep(parsed);
+    if (normalized !== parsed) {
+      window.localStorage.setItem(
+        CACHED_CART_STORAGE_KEY,
+        JSON.stringify(normalized),
+      );
+    }
+    return normalized;
   } catch {
     return null;
   }
@@ -165,9 +202,9 @@ export function openQuickBagDrawer(quickProduct?: ProductSpuDto | null): void {
         unitPriceVnd: firstSku.salePriceVnd ?? quickProduct.minPriceVnd,
         productTitle: quickProduct.name,
         thumbnailUrl:
-          firstVar?.lookbookMainUrl ||
-          firstVar?.tryonFlatPreviewUrl ||
-          undefined,
+          normalizeMediaUrl(
+            firstVar?.lookbookMainUrl || firstVar?.tryonFlatPreviewUrl,
+          ) ?? undefined,
         openCartDrawer: true,
         returnPath: getCurrentReturnPath(),
         createdAt: Date.now(),
@@ -198,48 +235,46 @@ function buildGarmentSlotPatch(
   initialGarment?: TryOnGarmentRef | null,
 ): Pick<OpenTryOnOptions, 'upper' | 'lower' | 'onePiece' | 'outerwear'> {
   if (!initialGarment) return {};
-  if (initialGarment.garmentCategory === TryOnGarmentCategory.OVERALL) {
-    return { onePiece: initialGarment };
-  }
-  if (initialGarment.garmentCategory === TryOnGarmentCategory.LOWER) {
-    return { lower: initialGarment };
-  }
-  const text = `${initialGarment.slug ?? ''} ${initialGarment.productName ?? ''}`.toLowerCase();
-  if (
-    text.includes('dam-') ||
-    text.includes('đầm') ||
-    text.includes('ao-dai') ||
-    text.includes('áo dài')
-  ) {
-    return { onePiece: initialGarment };
-  }
-  if (
-    text.includes('quan-') ||
-    text.includes('quần') ||
-    text.includes('chan-vay') ||
-    text.includes('chân váy')
-  ) {
-    return { lower: initialGarment };
-  }
-  if (
-    text.includes('blazer') ||
-    text.includes('ao-khoac') ||
-    text.includes('áo khoác') ||
-    text.includes('trench') ||
-    text.includes('mang-to') ||
-    text.includes('măng tô') ||
-    text.includes('tweed')
-  ) {
+  const probe = `${initialGarment.slug ?? ''} ${initialGarment.productName ?? ''}`;
+  const cat = initialGarment.garmentCategory ?? resolveYaMeTryOnCategory(probe);
+  if (cat === TryOnGarmentCategory.NONE) return {};
+  if (cat === TryOnGarmentCategory.OVERALL) return { onePiece: initialGarment };
+  if (cat === TryOnGarmentCategory.LOWER) return { lower: initialGarment };
+  if (/\b(ao[-_\s]?khoac|blazer|bomber|hoodie|jacket|trench|cardigan)\b/i.test(probe)) {
     return { outerwear: initialGarment };
   }
   return { upper: initialGarment };
 }
 
+function isNonVtonGarment(ref?: TryOnGarmentRef | null): boolean {
+  if (!ref) return false;
+  if (ref.garmentCategory === TryOnGarmentCategory.NONE) return true;
+  return resolveYaMeTryOnCategory(`${ref.slug ?? ''} ${ref.productName ?? ''}`) === TryOnGarmentCategory.NONE;
+}
+
 export function openVirtualTryOnModal(opts: OpenTryOnOptions = {}): void {
   if (typeof window === 'undefined') return;
+  const singleRef = opts.onePiece ?? opts.upper ?? opts.lower ?? opts.outerwear ?? null;
+  if (singleRef && !opts.outfitTryOnPayload?.wearableGarments?.length && isNonVtonGarment(singleRef)) {
+    return;
+  }
   if (!getStoredSession()?.accessToken) {
+    const firstOutfitWearable =
+      opts.outfitTryOnPayload?.wearableGarments?.[0] ?? null;
     const primaryGarment =
-      opts.onePiece ?? opts.upper ?? opts.lower ?? opts.outerwear ?? null;
+      opts.onePiece ??
+      opts.upper ??
+      opts.lower ??
+      opts.outerwear ??
+      (firstOutfitWearable
+        ? {
+            productId: firstOutfitWearable.productId,
+            skuId: firstOutfitWearable.skuId ?? undefined,
+            slug: firstOutfitWearable.slug,
+            productName: firstOutfitWearable.title,
+            imageUrl: firstOutfitWearable.garmentImageUrl,
+          }
+        : null);
     const lineContext = opts.lineContext ?? null;
     const cleanLineProductIds = lineContext?.lineProductIds
       ?.map((id) => id.trim())
@@ -250,7 +285,9 @@ export function openVirtualTryOnModal(opts: OpenTryOnOptions = {}): void {
       productId: cleanOptionalNonEmpty(primaryGarment?.productId),
       variantId: cleanOptionalNonEmpty(primaryGarment?.variantId),
       skuId: cleanOptionalNonEmpty(primaryGarment?.skuId),
-      garmentImageUrl: cleanOptionalNonEmpty(primaryGarment?.imageUrl),
+      garmentImageUrl: cleanOptionalNonEmpty(
+        normalizeMediaUrl(primaryGarment?.imageUrl),
+      ),
       productTitle:
         cleanOptionalNonEmpty(lineContext?.productLineName) ??
         cleanOptionalNonEmpty(primaryGarment?.productName),
@@ -274,6 +311,8 @@ export function openVirtualTryOnModal(opts: OpenTryOnOptions = {}): void {
     }),
   );
 }
+
+export const openTryOnModal = openVirtualTryOnModal;
 
 export function openProductLineTryOn(params: OpenProductLineTryOnParams): void {
   if (typeof window === 'undefined') return;
@@ -312,7 +351,9 @@ export function openProductLineTryOn(params: OpenProductLineTryOnParams): void {
       productId: cleanOptionalNonEmpty(initialGarment?.productId),
       variantId: cleanOptionalNonEmpty(initialGarment?.variantId),
       skuId: cleanOptionalNonEmpty(initialGarment?.skuId),
-      garmentImageUrl: cleanOptionalNonEmpty(initialGarment?.imageUrl),
+      garmentImageUrl: cleanOptionalNonEmpty(
+        normalizeMediaUrl(initialGarment?.imageUrl),
+      ),
       productTitle: normalizedLineContext.productLineName,
       mode,
       tryOnOptions: intentTryOnOptions as unknown as Record<string, unknown>,
@@ -337,11 +378,12 @@ export function openProductLineTryOn(params: OpenProductLineTryOnParams): void {
 }
 
 export function emitCartUpdated(cart: CartDto | null): void {
-  saveCachedCartSnapshot(cart);
+  const cleanCart = cart ? rewriteMinioUrlsDeep(cart) : null;
+  saveCachedCartSnapshot(cleanCart);
   if (typeof window === 'undefined') return;
   window.dispatchEvent(
     new CustomEvent<CartDto | null>(EVT_CART_UPDATED, {
-      detail: getStoredSession()?.accessToken ? cart : null,
+      detail: getStoredSession()?.accessToken ? cleanCart : null,
     }),
   );
 }

@@ -60,13 +60,13 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
         style={{
           margin: 0,
           minHeight: '100svh',
-          backgroundColor: '#FBF7EF',
-          color: '#2B2019',
+          backgroundColor: '#FFFFFF',
+          color: '#111111',
           fontFamily: 'system-ui, -apple-system, sans-serif',
         }}
       >
         <section
-          className="relative flex min-h-[100svh] items-center justify-center overflow-hidden bg-[#FBF7EF] px-6 py-24 text-[#2B2019]"
+          className="relative flex min-h-[100svh] items-center justify-center overflow-hidden bg-[#FFFFFF] px-6 py-24 text-[#111111]"
           role="alert"
           aria-live="assertive"
           style={{
@@ -76,66 +76,52 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
             alignItems: 'center',
             justifyContent: 'center',
             padding: '6rem 1.5rem',
-            backgroundColor: '#FBF7EF',
-            color: '#2B2019',
+            backgroundColor: '#FFFFFF',
+            color: '#111111',
           }}
         >
           <div
-            className="pointer-events-none absolute inset-0"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              pointerEvents: 'none',
-              background:
-                'radial-gradient(ellipse 55% 45% at 50% 25%, rgba(235, 207, 143, 0.28), transparent 72%), radial-gradient(ellipse 70% 50% at 50% 95%, rgba(176, 138, 74, 0.14), transparent 75%)',
-            }}
-            aria-hidden="true"
-          />
-
-          <div
-            className="relative z-10 w-full max-w-xl rounded-[32px] border border-[#B08A4A]/35 bg-[#F4EBDA]/75 p-8 text-center shadow-[0_30px_80px_-40px_rgba(28,20,16,0.35)] backdrop-blur-md sm:p-12"
+            className="relative z-10 w-full max-w-lg rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] p-8 text-center sm:p-10"
             style={{
               position: 'relative',
               zIndex: 10,
               width: '100%',
-              maxWidth: '36rem',
-              borderRadius: '32px',
-              border: '1px solid rgba(176, 138, 74, 0.35)',
-              backgroundColor: 'rgba(244, 235, 218, 0.8)',
-              padding: '2.5rem 2rem',
+              maxWidth: '32rem',
+              borderRadius: '16px',
+              border: '1px solid #E5E5E3',
+              backgroundColor: '#F6F6F5',
+              padding: '2.25rem 2rem',
               textAlign: 'center',
-              boxShadow: '0 30px 80px -40px rgba(28, 20, 16, 0.35)',
             }}
           >
             <div
-              className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-full border border-[#B08A4A]/45 bg-[#1C1410] font-editorial text-xl tracking-wider text-[#EBCF8F]"
+              className="mx-auto mb-5 flex h-12 w-12 items-center justify-center rounded-xl bg-[#111111] text-sm font-bold tracking-wider text-[#FFFFFF]"
               style={{
-                margin: '0 auto 1.5rem',
+                margin: '0 auto 1.25rem',
                 display: 'flex',
-                height: '4rem',
-                width: '4rem',
+                height: '3rem',
+                width: '3rem',
                 alignItems: 'center',
                 justifyContent: 'center',
-                borderRadius: '9999px',
-                border: '1px solid rgba(176, 138, 74, 0.45)',
-                backgroundColor: '#1C1410',
-                fontFamily: 'Georgia, "Times New Roman", serif',
-                fontSize: '1.25rem',
+                borderRadius: '12px',
+                backgroundColor: '#111111',
+                fontSize: '0.875rem',
+                fontWeight: 700,
                 letterSpacing: '0.06em',
-                color: '#EBCF8F',
+                color: '#FFFFFF',
               }}
             >
-              T&amp;V
+              TV
             </div>
 
             <p
-              className="atelier-eyebrow text-[#8A672C]"
+              className="atelier-eyebrow text-[#666660]"
               style={{
                 fontSize: '0.6875rem',
-                letterSpacing: '0.28em',
+                letterSpacing: '0.18em',
                 textTransform: 'uppercase',
-                fontWeight: 500,
-                color: '#8A672C',
+                fontWeight: 600,
+                color: '#666660',
                 margin: 0,
               }}
             >
@@ -143,28 +129,27 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
             </p>
 
             <h1
-              className="font-editorial mt-3 text-4xl leading-tight font-light text-[#1C1410] sm:text-5xl"
+              className="mt-2.5 text-2xl leading-tight font-semibold text-[#111111] sm:text-3xl"
               style={{
-                fontFamily: 'Georgia, "Times New Roman", serif',
                 marginTop: '0.75rem',
                 marginBottom: 0,
-                fontSize: '2.5rem',
-                lineHeight: 1.15,
-                fontWeight: 300,
-                color: '#1C1410',
+                fontSize: '1.75rem',
+                lineHeight: 1.2,
+                fontWeight: 600,
+                color: '#111111',
               }}
             >
               Không gian đang tạm gián đoạn
             </h1>
 
             <p
-              className="mx-auto mt-4 max-w-md text-sm leading-relaxed text-[#7A6A5B]"
+              className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-[#666660]"
               style={{
-                margin: '1rem auto 0',
+                margin: '0.85rem auto 0',
                 maxWidth: '28rem',
                 fontSize: '0.875rem',
                 lineHeight: 1.65,
-                color: '#7A6A5B',
+                color: '#666660',
               }}
             >
               Một chi tiết hiển thị vừa gặp sự cố ngoài dự kiến. Bạn có thể tải
@@ -173,17 +158,17 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
 
             {error?.digest ? (
               <p
-                className="mt-4 inline-block rounded-full border border-[#B08A4A]/30 bg-[#FBF7EF] px-3.5 py-1 font-mono text-[11px] text-[#8A672C]"
+                className="mt-4 inline-block rounded-md border border-[#E5E5E3] bg-[#FFFFFF] px-3 py-1 font-mono text-[11px] text-[#666660]"
                 style={{
                   marginTop: '1rem',
                   display: 'inline-block',
-                  borderRadius: '9999px',
-                  border: '1px solid rgba(176, 138, 74, 0.3)',
-                  backgroundColor: '#FBF7EF',
-                  padding: '0.25rem 0.875rem',
+                  borderRadius: '6px',
+                  border: '1px solid #E5E5E3',
+                  backgroundColor: '#FFFFFF',
+                  padding: '0.25rem 0.75rem',
                   fontFamily: 'monospace',
                   fontSize: '11px',
-                  color: '#8A672C',
+                  color: '#666660',
                 }}
               >
                 Mã tham chiếu: {error.digest}
@@ -191,31 +176,31 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
             ) : null}
 
             <div
-              className="mt-8 flex flex-wrap items-center justify-center gap-3.5"
+              className="mt-7 flex flex-wrap items-center justify-center gap-3"
               style={{
-                marginTop: '2rem',
+                marginTop: '1.75rem',
                 display: 'flex',
                 flexWrap: 'wrap',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: '0.875rem',
+                gap: '0.75rem',
               }}
             >
               <button
                 type="button"
                 onClick={handleRetry}
-                className="rounded-full bg-[#1C1410] px-7 py-3 text-xs font-medium tracking-[0.2em] uppercase text-[#EBCF8F] transition-colors hover:bg-[#2A1E17]"
+                className="rounded-lg bg-[#111111] px-6 py-2.5 text-xs font-semibold tracking-wide uppercase text-[#FFFFFF] transition-colors hover:bg-[#27272A]"
                 style={{
                   cursor: 'pointer',
                   border: 'none',
-                  borderRadius: '9999px',
-                  backgroundColor: '#1C1410',
-                  padding: '0.75rem 1.75rem',
+                  borderRadius: '8px',
+                  backgroundColor: '#111111',
+                  padding: '0.7rem 1.5rem',
                   fontSize: '0.75rem',
-                  fontWeight: 500,
-                  letterSpacing: '0.2em',
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
                   textTransform: 'uppercase',
-                  color: '#EBCF8F',
+                  color: '#FFFFFF',
                 }}
               >
                 Thử tải lại
@@ -223,18 +208,18 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
 
               <a
                 href="/"
-                className="rounded-full border border-[#B08A4A] bg-[#FBF7EF] px-7 py-3 text-xs font-medium tracking-[0.2em] uppercase text-[#2B2019] transition-colors hover:border-[#8A672C] hover:bg-[#EBD9B4]/40"
+                className="rounded-lg border border-[#D4D4D0] bg-[#FFFFFF] px-6 py-2.5 text-xs font-semibold tracking-wide uppercase text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5]"
                 style={{
                   textDecoration: 'none',
-                  borderRadius: '9999px',
-                  border: '1px solid #B08A4A',
-                  backgroundColor: '#FBF7EF',
-                  padding: '0.75rem 1.75rem',
+                  borderRadius: '8px',
+                  border: '1px solid #D4D4D0',
+                  backgroundColor: '#FFFFFF',
+                  padding: '0.7rem 1.5rem',
                   fontSize: '0.75rem',
-                  fontWeight: 500,
-                  letterSpacing: '0.2em',
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
                   textTransform: 'uppercase',
-                  color: '#2B2019',
+                  color: '#111111',
                 }}
               >
                 Về Trang Chủ

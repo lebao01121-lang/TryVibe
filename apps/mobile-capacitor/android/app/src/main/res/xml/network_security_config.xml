@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Global HTTPS enforcement: block all cleartext HTTP traffic and trust system CAs only -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Production domain pinning for tryvibe.vn and all subdomains -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">tryvibe.vn</domain>
+        <pin-set expiration="2028-12-31">
+            <!--
+              SPKI SHA-256 Certificate Pinning Rotation Guide (verify BEFORE Google Play upload):
+              1. Primary pin: Live leaf or intermediate CA SPKI SHA-256 of https://tryvibe.vn
+                 (default below: ISRG Root X1 — replace/verify against active production cert chain).
+              2. Backup pin: Secondary CA / standby keypair SPKI SHA-256
+                 (default below: Google Trust Services Root R1 — ALWAYS keep >= 2 pins to avoid lockout).
+              3. Extract SPKI SHA-256 from live server or PEM certificate:
+                 openssl s_client -servername tryvibe.vn -connect tryvibe.vn:443 </dev/null 2>/dev/null \
+                   | openssl x509 -pubkey -noout \
+                   | openssl pkey -pubin -outform der \
+                   | openssl dgst -sha256 -binary \
+                   | openssl enc -base64
+              4. Update BOTH pins and expiration date whenever rotating TLS certificates/CAs.
+            -->
+            <pin digest="SHA-256">C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=</pin>
+            <pin digest="SHA-256">hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=</pin>
+        </pin-set>
+    </domain-config>
+
+    <!--
+      Debug-only overrides (active ONLY when android:debuggable="true", ignored in release builds):
+      Allows trusting developer-installed local CA certificates for local HTTPS testing.
+    -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+            <certificates src="system" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

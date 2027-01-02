@@ -17,14 +17,14 @@ export async function generateMetadata(): Promise<Metadata> {
   const canonical = `${siteUrl}/cam-hung`;
 
   return {
-    title: 'Lookbook & Cảm hứng | TryVibe Fashion Store',
+    title: 'Mặc Sao Cho Đúng Gu · Cẩm Nang Phối Đồ & Chất Liệu | TryVibe Fashion Store',
     description:
-      'Ấn phẩm Lookbook mua sắm tại chỗ và cẩm nang phong cách Quiet Luxury TryVibe: chạm điểm ghim Hotspot để chọn size, ướm thử AI hoặc thêm vào giỏ hàng ngay.',
+      'Cẩm nang phối đồ, phân tích chất liệu mặc bền – mặc mềm và lookbook mua sắm tại chỗ TryVibe: chạm điểm ghim để chọn size, thử 3D hoặc xem sản phẩm ngay.',
     alternates: { canonical },
     openGraph: {
-      title: 'Lookbook & Cảm hứng | TryVibe Fashion Store',
+      title: 'Mặc Sao Cho Đúng Gu · Cẩm Nang Phối Đồ & Chất Liệu | TryVibe Fashion Store',
       description:
-        'Khám phá Lookbook tương tác có điểm ghim Hotspot sản phẩm, ướm thử AI và đặt mua ngay tại chỗ.',
+        'Khám phá cẩm nang phối đồ theo gu, hiểu rõ chất liệu và mua sắm trực tiếp qua điểm ghim tương tác.',
       url: canonical,
       type: 'website',
       locale: 'vi_VN',
@@ -42,7 +42,7 @@ export default async function EditorialIndexPage() {
   const siteUrl = getSiteBaseUrl();
   const breadcrumbLd = buildBreadcrumbListJsonLd(siteUrl, [
     { name: 'Trang chủ', path: '/' },
-    { name: 'Lookbook & Cảm hứng', path: '/cam-hung' },
+    { name: 'Mặc Sao Cho Đúng Gu', path: '/cam-hung' },
   ]);
 
   return (

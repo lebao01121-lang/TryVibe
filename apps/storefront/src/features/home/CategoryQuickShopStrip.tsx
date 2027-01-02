@@ -1,276 +1,149 @@
 import Link from 'next/link';
-import type { ReactNode } from 'react';
+import type { ProductSpuDto } from '@atelier/contracts';
+import { productMatchesCategorySlug } from '@/lib/catalog-data';
 
 export interface CategoryQuickShopStripProps {
+  products?: ProductSpuDto[];
   categoryCounts?: Record<string, number>;
   activeFlashSaleCount?: number;
 }
 
-interface QuickShopCategory {
+interface EditorialCategoryTile {
   readonly id: string;
-  readonly slug: string | null;
-  readonly label: string;
+  readonly title: string;
+  readonly sizeHint: string;
   readonly href: string;
-  readonly isPromo?: boolean;
-  readonly icon: ReactNode;
+  readonly photoUrl: string;
+  readonly categorySlugs: readonly string[];
 }
 
-const QUICK_SHOP_CATEGORIES: readonly QuickShopCategory[] = [
+const EDITORIAL_CATEGORY_TILES: readonly EditorialCategoryTile[] = [
   {
-    id: 'all',
-    slug: null,
-    label: 'Tất cả',
-    href: '/bo-suu-tap',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <rect x="3" y="3" width="7" height="7" rx="1.5" />
-        <rect x="14" y="3" width="7" height="7" rx="1.5" />
-        <rect x="3" y="14" width="7" height="7" rx="1.5" />
-        <rect x="14" y="14" width="7" height="7" rx="1.5" />
-      </svg>
-    ),
+    id: 'ao-thun-polo',
+    title: 'Áo Thun, Polo & Dệt Kim Nam',
+    sizeHint: 'Phom F1–F5 · S–XXL',
+    href: '/bo-suu-tap?category=ao-thun',
+    photoUrl: '/campaigns/tile-ao-thun-polo.webp',
+    categorySlugs: ['ao', 'ao-thun', 'ao-polo'],
   },
   {
-    id: 'ao-blazer',
-    slug: 'ao-blazer',
-    label: 'Áo & Blazer',
-    href: '/bo-suu-tap?category=ao-blazer',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M9 3 6 6l-3 2 2 5 2-1v9h10v-9l2 1 2-5-3-2-3-3" />
-        <path d="M9 3 12 10 15 3" />
-      </svg>
-    ),
-  },
-  {
-    id: 'ao-so-mi',
-    slug: 'ao-so-mi',
-    label: 'Áo Sơ Mi',
-    href: '/bo-suu-tap?category=ao-so-mi',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M8 4 5 7 3 12l3 1 1-2v9h10v-9l1 2 3-1-2-5-3-3" />
-        <path d="M8 4a4 4 0 0 0 8 0" />
-        <path d="M12 8v12" />
-      </svg>
-    ),
-  },
-  {
-    id: 'dam-du-tiec',
-    slug: 'dam-du-tiec',
-    label: 'Đầm Dự Tiệc',
-    href: '/bo-suu-tap?category=dam-du-tiec',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M9 3 7 8l2 3-4 10h14l-4-10 2-3-2-5" />
-        <path d="M9 3c1 1.5 5 1.5 6 0" />
-      </svg>
-    ),
-  },
-  {
-    id: 'quan-chan-vay',
-    slug: 'quan-chan-vay',
-    label: 'Quần & Chân Váy',
-    href: '/bo-suu-tap?category=quan-chan-vay',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M6 4h12l1.5 17H14l-2-9-2 9H4.5L6 4Z" />
-        <path d="M6 8h12" />
-      </svg>
-    ),
-  },
-  {
-    id: 'ao-khoac',
-    slug: 'ao-khoac',
-    label: 'Áo Khoác',
+    id: 'so-mi-ao-khoac',
+    title: 'Áo Sơ Mi & Áo Khoác Nam',
+    sizeHint: 'Chống nhăn & Trượt nước · S–XXL',
     href: '/bo-suu-tap?category=ao-khoac',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M8 3 4 7l-1 10 4 1v3h10v-3l4-1-1-10-4-4" />
-        <path d="M12 3v18" />
-        <path d="M9 11h1.5" />
-        <path d="M13.5 11H15" />
-      </svg>
-    ),
+    photoUrl: '/campaigns/tile-so-mi-ao-khoac.webp',
+    categorySlugs: ['ao-so-mi', 'ao-khoac', 'ao-blazer'],
   },
   {
-    id: 'phu-kien',
-    slug: 'phu-kien',
-    label: 'Phụ Kiện',
+    id: 'quan-jeans-dai-tay',
+    title: 'Quần Jeans, Quần Tây & Short',
+    sizeHint: 'Vòng lưng 29–36 · S–XXL',
+    href: '/bo-suu-tap?category=quan-jeans',
+    photoUrl: '/campaigns/tile-quan-jeans-dai-tay.webp',
+    categorySlugs: ['quan', 'quan-jeans', 'quan-dai', 'quan-tay', 'quan-short'],
+  },
+  {
+    id: 'nuoc-hoa-giay-phu-kien',
+    title: 'Nước Hoa EDP, Giày Dép & Phụ Kiện',
+    sizeHint: 'Giày 39–45 · EDP 8ml/50ml · Combo 3/5',
     href: '/bo-suu-tap?category=phu-kien',
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M6 9h12l1 11H5L6 9Z" />
-        <path d="M9 9V6.5a3 3 0 0 1 6 0V9" />
-      </svg>
-    ),
-  },
-  {
-    id: 'flash-sale',
-    slug: null,
-    label: 'Ưu đãi Flash Sale',
-    href: '/khuyen-mai',
-    isPromo: true,
-    icon: (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" />
-      </svg>
-    ),
+    photoUrl: '/campaigns/tile-nuoc-hoa-giay-phu-kien.webp',
+    categorySlugs: ['phu-kien', 'giay-dep', 'nuoc-hoa', 'balo-tui', 'vi-that-lung'],
   },
 ];
 
+function resolveTileCount(
+  tile: EditorialCategoryTile,
+  products?: ProductSpuDto[],
+  categoryCounts?: Record<string, number>,
+): number {
+  if (products && products.length > 0) {
+    return products.filter((p) =>
+      tile.categorySlugs.some((slug) => productMatchesCategorySlug(p, slug)),
+    ).length;
+  }
+  if (!categoryCounts) return 0;
+  return tile.categorySlugs.reduce(
+    (sum, slug) => sum + (categoryCounts[slug] ?? 0),
+    0,
+  );
+}
+
 export function CategoryQuickShopStrip({
+  products,
   categoryCounts,
-  activeFlashSaleCount = 0,
 }: CategoryQuickShopStripProps) {
+  const headingText =
+    'ÁO QUẦN PHOM F1–F5, GIÀY DÉP & NƯỚC HOA NAM — THIẾT YẾU, BỀN BỈ, ĐÚNG GU.'.normalize(
+      'NFC',
+    );
+
   return (
     <section
       data-testid="category-quick-shop-strip"
       data-nav-theme="light"
-      aria-label="Danh mục mua sắm nhanh"
-      className="relative border-b border-[#B08A4A]/25 bg-[#FBF7EF] text-[#2B2019]"
+      aria-labelledby="yame-lookbook-split-heading"
+      className="bg-[#FCFCFC] text-[#202020]"
     >
-      <div className="mx-auto max-w-7xl px-6 py-5 lg:px-10">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <span
-              className="h-1.5 w-1.5 rounded-full bg-[#B08A4A]"
-              aria-hidden="true"
-            />
-            <p className="atelier-eyebrow text-[#8A672C]">
-              Mua sắm nhanh theo danh mục · Sẵn kho XS–XL
-            </p>
-          </div>
-          <Link
-            href="/bo-suu-tap"
-            className="text-xs font-medium text-[#8A672C] transition-colors hover:text-[#1C1410]"
+      <div className="mx-auto grid max-w-[1400px] grid-cols-1 items-end gap-6 px-5 pt-16 pb-6 lg:grid-cols-12">
+        <div className="lg:col-span-7">
+          <h2
+            id="yame-lookbook-split-heading"
+            className="font-[family-name:var(--yame-serif,Georgia,serif)] text-[28px] leading-[1.18] font-normal text-[#000000] sm:text-[38px] lg:text-[42px]"
           >
-            Xem toàn bộ danh mục →
-          </Link>
+            {headingText}
+          </h2>
         </div>
+        <div className="lg:col-span-5">
+          <p className="text-[15px] leading-[1.65] text-[#454A4C]">
+            Trọn bộ tủ đồ nam giới chuẩn hình thể Việt: hệ phom F1–F5 rõ ràng, quần Jeans &amp; Quần Tây 29–36, giày dép 39–45, nước hoa EDP No.01–No.10 cùng chính sách giảm mặc định -5% và mở bán mới -20%.
+          </p>
+        </div>
+      </div>
 
+      <div className="mx-auto max-w-[1400px] px-5 pb-4">
         <nav
-          aria-label="Danh mục sản phẩm TryVibe"
-          className="flex items-center gap-2.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          aria-label="Danh mục thiết kế nam chủ lực"
+          className="grid grid-cols-2 gap-5 lg:grid-cols-4"
         >
-          {QUICK_SHOP_CATEGORIES.map((item) => {
-            const count = item.slug ? categoryCounts?.[item.slug] : undefined;
-
-            if (item.isPromo) {
-              return (
-                <Link
-                  key={item.id}
-                  href={item.href}
-                  data-testid={`quick-shop-cat-${item.id}`}
-                  className="group inline-flex shrink-0 items-center gap-2 rounded-full border border-[#B08A4A] bg-[#1C1410] px-4 py-2.5 text-xs font-medium tracking-[0.04em] text-[#EBCF8F] shadow-[0_8px_22px_-12px_rgba(28,20,16,0.65)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#EBCF8F] hover:bg-[#2A1E17]"
-                >
-                  <span className="text-[#EBCF8F]">{item.icon}</span>
-                  <span>{item.label}</span>
-                  {activeFlashSaleCount > 0 ? (
-                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#EBCF8F] px-1.5 font-mono text-[10px] font-semibold text-[#1C1410]">
-                      {activeFlashSaleCount}
-                    </span>
-                  ) : null}
-                </Link>
-              );
-            }
+          {EDITORIAL_CATEGORY_TILES.map((tile) => {
+            const count = resolveTileCount(tile, products, categoryCounts);
+            const countLabel =
+              count > 0 ? `${count} thiết kế · ${tile.sizeHint}` : tile.sizeHint;
 
             return (
               <Link
-                key={item.id}
-                href={item.href}
-                data-testid={`quick-shop-cat-${item.id}`}
-                className="group inline-flex shrink-0 items-center gap-2 rounded-full border border-[#B08A4A]/30 bg-[#F4EBDA]/60 px-4 py-2.5 text-xs font-medium tracking-[0.03em] text-[#2B2019] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#8A672C] hover:bg-[#1C1410] hover:text-[#FBF7EF]"
+                key={tile.id}
+                href={tile.href}
+                data-testid={`station-card-${tile.id}`}
+                className="group relative block aspect-[3/4] w-full overflow-hidden rounded-none bg-[#F4F4F4]"
               >
-                <span className="text-[#8A672C] transition-colors group-hover:text-[#EBCF8F]">
-                  {item.icon}
-                </span>
-                <span>{item.label}</span>
-                {typeof count === 'number' && count > 0 ? (
-                  <span className="rounded-full bg-[#FBF7EF]/90 px-1.5 py-0.5 font-mono text-[10px] text-[#7A6A5B] transition-colors group-hover:bg-[#EBCF8F]/20 group-hover:text-[#EBCF8F]">
-                    {count}
+                <img
+                  src={tile.photoUrl}
+                  alt={tile.title}
+                  width={480}
+                  height={640}
+                  loading="lazy"
+                  decoding="async"
+                  className="h-full w-full object-cover object-top transition-transform duration-500 group-hover:scale-[1.04]"
+                />
+
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent"
+                />
+
+                <div className="absolute inset-x-0 bottom-0 z-10 p-4 sm:p-5 text-[#FFFFFF]">
+                  <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-white/80 whitespace-nowrap tabular-nums">
+                    {countLabel}
+                  </p>
+                  <h3 className="mt-1 text-[15px] sm:text-[16px] font-medium leading-snug text-[#FFFFFF]">
+                    {tile.title}
+                  </h3>
+                  <span className="mt-2 inline-block text-[13px] font-normal text-[#FFFFFF] underline underline-offset-4 transition-opacity group-hover:opacity-85">
+                    Xem sản phẩm
                   </span>
-                ) : null}
+                </div>
               </Link>
             );
           })}

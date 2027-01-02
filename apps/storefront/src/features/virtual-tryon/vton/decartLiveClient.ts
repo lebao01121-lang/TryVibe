@@ -289,7 +289,7 @@ export function buildDecartVtonPrompt(garment: DecartGarmentDescriptor): string 
       : '';
   const namePart = garment.name.trim() || 'atelier garment';
   if (garment.slot === 'onePiece') {
-    return `Put on this ${colorPart}${namePart} dress from the reference image with natural fabric drape and tailored fit, preserving face, hair, hands and room background.`;
+    return `Put on this ${colorPart}${namePart} coordinated menswear set from the reference image with natural fabric drape and tailored fit, preserving face, hair, hands and room background.`;
   }
   if (garment.slot === 'lower') {
     return `Put on these ${colorPart}${namePart} bottoms from the reference image with realistic tailoring and folds, preserving face, upper top, hands and room background.`;

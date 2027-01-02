@@ -1,14 +1,16 @@
 'use client';
 
 import { useEffect, useId, useMemo, useState } from 'react';
-import { FitPreference, SizeCode } from '@atelier/contracts';
+import { FitPreference } from '@atelier/contracts';
 import { useScrollLock } from '@atelier/motion-kit';
 
-export type StudioRecommendedSize = 'XS' | 'S' | 'M' | 'L' | 'XL';
+export type StudioRecommendedSize = 'XS' | 'S' | 'M' | 'L' | 'XL' | 'XXL';
 
 export interface StudioSizeProfile {
   heightCm: number;
   weightKg: number;
+  chestCm?: number;
+  /** Retained alias synced with `chestCm` for existing storage/spec callers. */
   bustCm: number;
   waistCm: number;
   hipCm: number;
@@ -19,23 +21,24 @@ export interface StudioSizeProfile {
 
 export const STUDIO_SIZE_PROFILE_STORAGE_KEY = 'atelier_studio_size_profile_v1';
 
-const ORDERED_SIZES: StudioRecommendedSize[] = ['XS', 'S', 'M', 'L', 'XL'];
+const ORDERED_SIZES: StudioRecommendedSize[] = ['S', 'M', 'L', 'XL', 'XXL'];
 
-const ATELIER_SIZE_BANDS: Array<{
+const MENS_SIZE_BANDS: Array<{
   size: StudioRecommendedSize;
   heightRange: string;
   weightRange: string;
-  bust: number;
+  waistPants: string;
+  chest: number;
   waist: number;
   hip: number;
   weightMid: number;
   heightMid: number;
 }> = [
-  { size: 'XS', heightRange: '148–158', weightRange: '40–47', bust: 80, waist: 62, hip: 86, weightMid: 43.5, heightMid: 153 },
-  { size: 'S', heightRange: '155–164', weightRange: '46–53', bust: 84, waist: 66, hip: 90, weightMid: 49.5, heightMid: 159.5 },
-  { size: 'M', heightRange: '160–169', weightRange: '52–60', bust: 88, waist: 70, hip: 94, weightMid: 56, heightMid: 164.5 },
-  { size: 'L', heightRange: '165–175', weightRange: '59–68', bust: 93, waist: 75, hip: 99, weightMid: 63.5, heightMid: 170 },
-  { size: 'XL', heightRange: '170–182', weightRange: '67–78', bust: 98, waist: 80, hip: 104, weightMid: 72.5, heightMid: 176 },
+  { size: 'S', heightRange: '160–167', weightRange: '52–60', waistPants: '29–30', chest: 90, waist: 74, hip: 90, weightMid: 56, heightMid: 163.5 },
+  { size: 'M', heightRange: '165–172', weightRange: '60–67', waistPants: '30–31', chest: 95, waist: 78, hip: 94, weightMid: 63.5, heightMid: 168.5 },
+  { size: 'L', heightRange: '170–177', weightRange: '67–75', waistPants: '31–32', chest: 100, waist: 83, hip: 98, weightMid: 71, heightMid: 173.5 },
+  { size: 'XL', heightRange: '175–182', weightRange: '75–84', waistPants: '33–34', chest: 105, waist: 88, hip: 103, weightMid: 79.5, heightMid: 178.5 },
+  { size: 'XXL', heightRange: '178–188', weightRange: '84–96', waistPants: '35–36', chest: 111, waist: 94, hip: 108, weightMid: 90, heightMid: 183 },
 ];
 
 const FIT_OPTIONS: Array<{
@@ -43,15 +46,16 @@ const FIT_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
-  { value: FitPreference.SLIM, label: 'Ôm tôn dáng', hint: 'Gọn eo và cầu vai' },
-  { value: FitPreference.REGULAR, label: 'Chuẩn xưởng', hint: 'Độ rủ tự nhiên đặc trưng' },
-  { value: FitPreference.RELAXED, label: 'Thoải mái', hint: 'Tăng nhẹ biên độ cử động' },
+  { value: FitPreference.SLIM, label: 'F1–F2 · Ôm gọn (Slim)', hint: 'Gọn vai ngực & lưng quần' },
+  { value: FitPreference.REGULAR, label: 'F3 · Suông chuẩn (Regular)', hint: 'Chuẩn phom nam giới Việt' },
+  { value: FitPreference.RELAXED, label: 'F4–F5 · Rộng thoải mái (Boxy)', hint: 'Phóng khoáng dễ phối lớp' },
 ];
 
 export function computeRecommendedStudioSize(input: {
   heightCm: number;
   weightKg: number;
-  bustCm: number;
+  chestCm?: number;
+  bustCm?: number;
   waistCm: number;
   hipCm: number;
   fitPreference: FitPreference;
@@ -59,24 +63,18 @@ export function computeRecommendedStudioSize(input: {
   recommendedSize: StudioRecommendedSize;
   fitNote: string;
 } {
-  let bestIdx = 2; // M default
+  const chestVal = input.chestCm ?? input.bustCm ?? 96;
+  let bestIdx = 2;
   let bestDistance = Number.POSITIVE_INFINITY;
 
-  ATELIER_SIZE_BANDS.forEach((band, idx) => {
-    const dWeight = Math.abs(input.weightKg - band.weightMid) / 6.5;
-    const dHeight = Math.abs(input.heightCm - band.heightMid) / 10;
-    const dBust = Math.abs(input.bustCm - band.bust) / 4.5;
-    const dWaist = Math.abs(input.waistCm - band.waist) / 4.2;
-    const dHip = Math.abs(input.hipCm - band.hip) / 5.0;
-
-    // Prioritize bust/waist/weight for structured couture silhouettes
+  MENS_SIZE_BANDS.forEach((band, idx) => {
+    const dWeight = Math.abs(input.weightKg - band.weightMid) / 7.5;
+    const dHeight = Math.abs(input.heightCm - band.heightMid) / 9;
+    const dChest = Math.abs(chestVal - band.chest) / 5.0;
+    const dWaist = Math.abs(input.waistCm - band.waist) / 4.8;
+    const dHip = Math.abs(input.hipCm - band.hip) / 5.5;
     const weightedDist =
-      dWeight * 0.3 +
-      dWaist * 0.25 +
-      dBust * 0.22 +
-      dHip * 0.13 +
-      dHeight * 0.1;
-
+      dWeight * 0.34 + dChest * 0.24 + dWaist * 0.22 + dHeight * 0.12 + dHip * 0.08;
     if (weightedDist < bestDistance) {
       bestDistance = weightedDist;
       bestIdx = idx;
@@ -84,26 +82,20 @@ export function computeRecommendedStudioSize(input: {
   });
 
   if (input.fitPreference === FitPreference.RELAXED && bestIdx < ORDERED_SIZES.length - 1) {
-    const band = ATELIER_SIZE_BANDS[bestIdx]!;
-    if (input.waistCm >= band.waist + 1 || input.bustCm >= band.bust + 1 || input.weightKg >= band.weightMid + 2) {
+    const band = MENS_SIZE_BANDS[bestIdx]!;
+    if (input.waistCm >= band.waist + 1 || chestVal >= band.chest + 1 || input.weightKg >= band.weightMid + 2) {
       bestIdx += 1;
     }
   } else if (input.fitPreference === FitPreference.SLIM && bestIdx > 0) {
-    const band = ATELIER_SIZE_BANDS[bestIdx]!;
-    if (input.waistCm <= band.waist - 1 && input.bustCm <= band.bust - 1) {
+    const band = MENS_SIZE_BANDS[bestIdx]!;
+    if (input.waistCm <= band.waist - 1 && chestVal <= band.chest - 1) {
       bestIdx -= 1;
     }
   }
 
-  const recommendedSize = ORDERED_SIZES[bestIdx] ?? SizeCode.M;
-  const band = ATELIER_SIZE_BANDS[bestIdx]!;
-
-  const fitNote =
-    input.fitPreference === FitPreference.RELAXED
-      ? `Phom ${recommendedSize} tạo độ rủ thoáng nhẹ quanh vòng eo (${band.waist} cm) và cầu vai.`
-      : input.fitPreference === FitPreference.SLIM
-        ? `Phom ${recommendedSize} ôm gọn đường chiết eo (${band.waist} cm), tôn dáng thanh thoát.`
-        : `Phom ${recommendedSize} cân đối với vòng ngực ~${band.bust} cm và eo ~${band.waist} cm chuẩn rập TryVibe.`;
+  const recommendedSize = ORDERED_SIZES[bestIdx] ?? 'L';
+  const band = MENS_SIZE_BANDS[bestIdx]!;
+  const fitNote = `Size ${recommendedSize} (Quần ${band.waistPants}) cân đối với vòng ngực ~${band.chest} cm và lưng quần ~${band.waist} cm theo chuẩn phom Nam TryVibe.`;
 
   return { recommendedSize, fitNote };
 }
@@ -117,21 +109,29 @@ export function loadSavedStudioSizeProfile(): StudioSizeProfile | null {
     if (
       typeof parsed.heightCm === 'number' &&
       typeof parsed.weightKg === 'number' &&
-      typeof parsed.recommendedSize === 'string' &&
-      ORDERED_SIZES.includes(parsed.recommendedSize as StudioRecommendedSize)
+      typeof parsed.recommendedSize === 'string'
     ) {
+      const chest =
+        typeof parsed.chestCm === 'number'
+          ? parsed.chestCm
+          : typeof parsed.bustCm === 'number'
+            ? parsed.bustCm
+            : 96;
       return {
         heightCm: parsed.heightCm,
         weightKg: parsed.weightKg,
-        bustCm: typeof parsed.bustCm === 'number' ? parsed.bustCm : 84,
-        waistCm: typeof parsed.waistCm === 'number' ? parsed.waistCm : 66,
-        hipCm: typeof parsed.hipCm === 'number' ? parsed.hipCm : 90,
+        chestCm: chest,
+        bustCm: chest,
+        waistCm: typeof parsed.waistCm === 'number' ? parsed.waistCm : 80,
+        hipCm: typeof parsed.hipCm === 'number' ? parsed.hipCm : 95,
         fitPreference:
           parsed.fitPreference === FitPreference.SLIM ||
           parsed.fitPreference === FitPreference.RELAXED
             ? parsed.fitPreference
             : FitPreference.REGULAR,
-        recommendedSize: parsed.recommendedSize as StudioRecommendedSize,
+        recommendedSize: (['XS', ...ORDERED_SIZES].includes(parsed.recommendedSize)
+          ? parsed.recommendedSize
+          : 'L') as StudioRecommendedSize,
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
       };
     }
@@ -169,11 +169,13 @@ export function SizeGuideModal({
   useScrollLock(open);
   const titleId = useId();
 
-  const [heightCm, setHeightCm] = useState(initialProfile?.heightCm ?? 162);
-  const [weightKg, setWeightKg] = useState(initialProfile?.weightKg ?? 52);
-  const [bustCm, setBustCm] = useState(initialProfile?.bustCm ?? 85);
-  const [waistCm, setWaistCm] = useState(initialProfile?.waistCm ?? 67);
-  const [hipCm, setHipCm] = useState(initialProfile?.hipCm ?? 91);
+  const [heightCm, setHeightCm] = useState(initialProfile?.heightCm ?? 172);
+  const [weightKg, setWeightKg] = useState(initialProfile?.weightKg ?? 66);
+  const [chestCm, setChestCm] = useState(
+    initialProfile?.chestCm ?? initialProfile?.bustCm ?? 96,
+  );
+  const [waistCm, setWaistCm] = useState(initialProfile?.waistCm ?? 80);
+  const [hipCm, setHipCm] = useState(initialProfile?.hipCm ?? 95);
   const [fitPreference, setFitPreference] = useState<FitPreference>(
     initialProfile?.fitPreference ?? FitPreference.REGULAR,
   );
@@ -182,7 +184,7 @@ export function SizeGuideModal({
     if (!open || !initialProfile) return;
     setHeightCm(initialProfile.heightCm);
     setWeightKg(initialProfile.weightKg);
-    setBustCm(initialProfile.bustCm);
+    setChestCm(initialProfile.chestCm ?? initialProfile.bustCm);
     setWaistCm(initialProfile.waistCm);
     setHipCm(initialProfile.hipCm);
     setFitPreference(initialProfile.fitPreference);
@@ -191,9 +193,7 @@ export function SizeGuideModal({
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onClose();
-      }
+      if (event.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -204,23 +204,22 @@ export function SizeGuideModal({
       computeRecommendedStudioSize({
         heightCm,
         weightKg,
-        bustCm,
+        chestCm,
         waistCm,
         hipCm,
         fitPreference,
       }),
-    [heightCm, weightKg, bustCm, waistCm, hipCm, fitPreference],
+    [heightCm, weightKg, chestCm, waistCm, hipCm, fitPreference],
   );
 
-  if (!open) {
-    return null;
-  }
+  if (!open) return null;
 
   const handleConfirm = () => {
     const nextProfile: StudioSizeProfile = {
       heightCm,
       weightKg,
-      bustCm,
+      chestCm,
+      bustCm: chestCm,
       waistCm,
       hipCm,
       fitPreference,
@@ -238,30 +237,25 @@ export function SizeGuideModal({
       data-lenis-prevent=""
       className="fixed inset-0 z-[115] flex items-center justify-center p-4 sm:p-6"
     >
-      {/* Backdrop Scrim */}
       <div
-        className="absolute inset-0 bg-[#140E0A]/65 backdrop-blur-[4px]"
+        className="absolute inset-0 bg-black/65"
         onClick={onClose}
         aria-hidden="true"
       />
 
-      {/* Dialog Card */}
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="relative z-10 flex max-h-[90svh] w-full max-w-[680px] flex-col overflow-hidden rounded-[26px] border border-[#B08A4A]/40 bg-[#FBF7EF] text-[#2B2019] shadow-[0_32px_80px_-24px_rgba(20,14,10,0.65)]"
+        className="relative z-10 flex max-h-[90svh] w-full max-w-[680px] flex-col overflow-hidden rounded-none border border-[#E5E5E5] bg-[#FFFFFF] text-[#111111]"
       >
-        <header className="flex items-start justify-between gap-4 border-b border-[#B08A4A]/20 px-6 py-5">
+        <header className="flex items-start justify-between gap-4 border-b border-[#EEEEEE] px-6 py-5">
           <div>
-            <p className="text-[10px] font-medium tracking-[0.26em] uppercase text-[#8A672C]">
-              Hồ Sơ Số Đo · TryVibe Atelier
+            <p className="text-[11px] font-semibold tracking-[0.16em] uppercase text-[#666660]">
+              Hồ Sơ Số Đo Nam · TryVibe Fashion Store
             </p>
-            <h3
-              id={titleId}
-              className="font-editorial mt-1 text-3xl font-normal text-[#1C1410]"
-            >
-              Đo dáng &amp; gợi ý kích cỡ chuẩn rập
+            <h3 id={titleId} className="mt-1 text-2xl font-medium text-[#000000]">
+              Đo phom Nam F1–F5 &amp; quy đổi Size S–XXL / 29–36
             </h3>
           </div>
           <button
@@ -269,143 +263,125 @@ export function SizeGuideModal({
             data-testid="size-guide-close-btn"
             onClick={onClose}
             aria-label="Đóng hồ sơ số đo"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#B08A4A]/35 text-lg text-[#8A672C] transition-colors hover:bg-[#F4EBDA] hover:text-[#1C1410]"
+            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-none border border-[#CCCCCC] text-lg text-[#202020] hover:border-[#111111]"
           >
             ×
           </button>
         </header>
 
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5" data-lenis-prevent="">
-          {/* Recommendation Banner */}
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#B08A4A]/35 bg-[#1C1410] px-5 py-4 text-[#FBF7EF]">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-none bg-[#1C2024] px-5 py-4 text-[#FFFFFF]">
             <div>
-              <p className="text-[10px] tracking-[0.22em] uppercase text-[#EBCF8F]">
-                Kích cỡ khuyến nghị cho bộ phối
+              <p className="text-[10px] tracking-[0.18em] uppercase text-[#FFFFFF]/75">
+                Kích cỡ khuyến nghị cho bộ phối Nam
               </p>
               <p
                 data-testid="size-guide-recommended"
-                className="font-editorial mt-0.5 text-4xl font-light text-[#FBF7EF]"
+                className="mt-0.5 text-3xl font-bold text-[#FFFFFF]"
               >
                 Size {computation.recommendedSize}
               </p>
             </div>
-            <p className="max-w-[340px] text-xs leading-relaxed text-[#FBF7EF]/80">
+            <p className="max-w-[340px] text-xs leading-relaxed text-[#FFFFFF]/85">
               {computation.fitNote}
             </p>
           </div>
 
-          {/* Primary Sliders: Height & Weight */}
           <div className="grid gap-4 sm:grid-cols-2">
-            <div className="rounded-2xl border border-[#B08A4A]/25 bg-white/85 p-4">
+            <div className="rounded-none border border-[#E5E5E5] bg-[#FCFCFC] p-4">
               <div className="flex items-center justify-between text-xs">
-                <label
-                  htmlFor="studio-size-height"
-                  className="font-medium tracking-[0.14em] uppercase text-[#8A672C]"
-                >
+                <label htmlFor="studio-size-height" className="font-medium uppercase text-[#666660]">
                   Chiều cao
                 </label>
-                <span className="font-mono text-sm font-semibold text-[#1C1410]">
+                <span className="font-mono text-sm font-semibold tabular-nums text-[#111111]">
                   {heightCm} cm
                 </span>
               </div>
               <input
                 id="studio-size-height"
                 type="range"
-                min={145}
-                max={185}
+                min={155}
+                max={195}
                 value={heightCm}
                 onChange={(e) => setHeightCm(Number(e.target.value))}
-                className="mt-2.5 w-full accent-[#B08A4A]"
+                className="mt-2.5 w-full accent-[#1C2024]"
               />
-              <div className="mt-1 flex justify-between font-mono text-[10px] text-[#7A6A5B]">
-                <span>145 cm</span>
-                <span>185 cm</span>
-              </div>
             </div>
 
-            <div className="rounded-2xl border border-[#B08A4A]/25 bg-white/85 p-4">
+            <div className="rounded-none border border-[#E5E5E5] bg-[#FCFCFC] p-4">
               <div className="flex items-center justify-between text-xs">
-                <label
-                  htmlFor="studio-size-weight"
-                  className="font-medium tracking-[0.14em] uppercase text-[#8A672C]"
-                >
+                <label htmlFor="studio-size-weight" className="font-medium uppercase text-[#666660]">
                   Cân nặng
                 </label>
-                <span className="font-mono text-sm font-semibold text-[#1C1410]">
+                <span className="font-mono text-sm font-semibold tabular-nums text-[#111111]">
                   {weightKg} kg
                 </span>
               </div>
               <input
                 id="studio-size-weight"
                 type="range"
-                min={38}
-                max={85}
+                min={48}
+                max={105}
                 value={weightKg}
                 onChange={(e) => setWeightKg(Number(e.target.value))}
-                className="mt-2.5 w-full accent-[#B08A4A]"
+                className="mt-2.5 w-full accent-[#1C2024]"
               />
-              <div className="mt-1 flex justify-between font-mono text-[10px] text-[#7A6A5B]">
-                <span>38 kg</span>
-                <span>85 kg</span>
-              </div>
             </div>
           </div>
 
-          {/* 3-Point Atelier Measurements */}
           <div className="grid grid-cols-3 gap-3">
-            <label className="block rounded-2xl border border-[#B08A4A]/25 bg-white/85 p-3">
-              <span className="block text-[10px] font-medium tracking-[0.14em] uppercase text-[#8A672C]">
+            <label className="block rounded-none border border-[#E5E5E5] bg-[#FCFCFC] p-3">
+              <span className="block text-[10px] font-medium uppercase text-[#666660]">
                 Vòng ngực (cm)
               </span>
               <input
                 type="number"
-                min={70}
-                max={120}
-                value={bustCm}
+                min={78}
+                max={130}
+                value={chestCm}
                 onChange={(e) =>
-                  setBustCm(Math.max(70, Math.min(120, Number(e.target.value) || 84)))
+                  setChestCm(Math.max(78, Math.min(130, Number(e.target.value) || 96)))
                 }
-                className="mt-1.5 w-full rounded-lg border border-[#B08A4A]/30 bg-[#FBF7EF] px-2.5 py-1.5 font-mono text-sm font-medium text-[#1C1410] outline-none focus:border-[#8A672C]"
+                className="mt-1.5 w-full rounded-none border border-[#CCCCCC] bg-[#FFFFFF] px-2.5 py-1.5 font-mono text-sm tabular-nums text-[#111111] outline-none focus:border-[#111111]"
               />
             </label>
 
-            <label className="block rounded-2xl border border-[#B08A4A]/25 bg-white/85 p-3">
-              <span className="block text-[10px] font-medium tracking-[0.14em] uppercase text-[#8A672C]">
-                Vòng eo (cm)
+            <label className="block rounded-none border border-[#E5E5E5] bg-[#FCFCFC] p-3">
+              <span className="block text-[10px] font-medium uppercase text-[#666660]">
+                Lưng quần (cm)
               </span>
               <input
                 type="number"
-                min={52}
-                max={105}
+                min={64}
+                max={115}
                 value={waistCm}
                 onChange={(e) =>
-                  setWaistCm(Math.max(52, Math.min(105, Number(e.target.value) || 66)))
+                  setWaistCm(Math.max(64, Math.min(115, Number(e.target.value) || 80)))
                 }
-                className="mt-1.5 w-full rounded-lg border border-[#B08A4A]/30 bg-[#FBF7EF] px-2.5 py-1.5 font-mono text-sm font-medium text-[#1C1410] outline-none focus:border-[#8A672C]"
+                className="mt-1.5 w-full rounded-none border border-[#CCCCCC] bg-[#FFFFFF] px-2.5 py-1.5 font-mono text-sm tabular-nums text-[#111111] outline-none focus:border-[#111111]"
               />
             </label>
 
-            <label className="block rounded-2xl border border-[#B08A4A]/25 bg-white/85 p-3">
-              <span className="block text-[10px] font-medium tracking-[0.14em] uppercase text-[#8A672C]">
+            <label className="block rounded-none border border-[#E5E5E5] bg-[#FCFCFC] p-3">
+              <span className="block text-[10px] font-medium uppercase text-[#666660]">
                 Vòng hông (cm)
               </span>
               <input
                 type="number"
-                min={76}
-                max={125}
+                min={80}
+                max={130}
                 value={hipCm}
                 onChange={(e) =>
-                  setHipCm(Math.max(76, Math.min(125, Number(e.target.value) || 90)))
+                  setHipCm(Math.max(80, Math.min(130, Number(e.target.value) || 95)))
                 }
-                className="mt-1.5 w-full rounded-lg border border-[#B08A4A]/30 bg-[#FBF7EF] px-2.5 py-1.5 font-mono text-sm font-medium text-[#1C1410] outline-none focus:border-[#8A672C]"
+                className="mt-1.5 w-full rounded-none border border-[#CCCCCC] bg-[#FFFFFF] px-2.5 py-1.5 font-mono text-sm tabular-nums text-[#111111] outline-none focus:border-[#111111]"
               />
             </label>
           </div>
 
-          {/* Fit Preference */}
           <div>
-            <p className="text-[11px] font-medium tracking-[0.18em] uppercase text-[#8A672C]">
-              Gu phom dáng yêu thích
+            <p className="text-[11px] font-medium uppercase text-[#666660]">
+              Gu phom dáng Nam (F1–F5)
             </p>
             <div className="mt-2 grid gap-2 sm:grid-cols-3">
               {FIT_OPTIONS.map((opt) => {
@@ -415,16 +391,16 @@ export function SizeGuideModal({
                     key={opt.value}
                     type="button"
                     onClick={() => setFitPreference(opt.value)}
-                    className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                    className={`cursor-pointer rounded-none border px-3 py-2.5 text-left transition-colors ${
                       active
-                        ? 'border-[#1C1410] bg-[#1C1410] text-[#FBF7EF]'
-                        : 'border-[#B08A4A]/30 bg-white/85 text-[#2B2019] hover:border-[#8A672C]'
+                        ? 'border-[#1C2024] bg-[#1C2024] text-[#FFFFFF]'
+                        : 'border-[#CCCCCC] bg-[#FFFFFF] text-[#202020] hover:border-[#111111]'
                     }`}
                   >
                     <span className="block text-xs font-medium">{opt.label}</span>
                     <span
                       className={`mt-0.5 block text-[10px] ${
-                        active ? 'text-[#EBCF8F]/85' : 'text-[#7A6A5B]'
+                        active ? 'text-[#FFFFFF]/80' : 'text-[#666660]'
                       }`}
                     >
                       {opt.hint}
@@ -435,35 +411,48 @@ export function SizeGuideModal({
             </div>
           </div>
 
-          {/* Reference Size Chart Table */}
-          <div className="w-full overflow-x-auto rounded-2xl border border-[#B08A4A]/25 bg-white">
-            <table className="w-full min-w-[440px] text-left text-xs">
-              <thead className="border-b border-[#B08A4A]/20 bg-[#F4EBDA]/65 text-[10px] tracking-[0.14em] uppercase text-[#8A672C]">
+          <div className="overflow-x-auto w-full rounded-none border border-[#E5E5E5] bg-[#FFFFFF]">
+            <table className="w-full min-w-[480px] text-left text-xs">
+              <thead className="border-b border-[#E5E5E5] bg-[#F5F5F5] text-[10px] uppercase text-[#666660]">
                 <tr>
-                  <th className="whitespace-nowrap px-3 py-2">Size</th>
+                  <th className="whitespace-nowrap px-3 py-2">Size Áo</th>
+                  <th className="whitespace-nowrap px-3 py-2">Size Quần</th>
                   <th className="whitespace-nowrap px-3 py-2">Cao (cm)</th>
                   <th className="whitespace-nowrap px-3 py-2">Nặng (kg)</th>
                   <th className="whitespace-nowrap px-3 py-2">Ngực</th>
-                  <th className="whitespace-nowrap px-3 py-2">Eo</th>
-                  <th className="whitespace-nowrap px-3 py-2">Hông</th>
+                  <th className="whitespace-nowrap px-3 py-2">Lưng</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#B08A4A]/15 font-mono text-[11px] tabular-nums">
-                {ATELIER_SIZE_BANDS.map((row) => {
+              <tbody className="divide-y divide-[#EEEEEE] font-mono text-[11px] tabular-nums">
+                {MENS_SIZE_BANDS.map((row) => {
                   const isRec = row.size === computation.recommendedSize;
                   return (
                     <tr
                       key={row.size}
-                      className={isRec ? 'bg-[#EBD9B4]/40 font-semibold text-[#1C1410]' : 'text-[#5C4B3E]'}
+                      className={
+                        isRec
+                          ? 'bg-[#F4F4F4] font-semibold text-[#111111]'
+                          : 'text-[#666660]'
+                      }
                     >
-                      <td className="whitespace-nowrap px-3 py-1.5 font-sans font-semibold">
-                        {row.size} {isRec ? '✦' : ''}
+                      <td className="whitespace-nowrap px-3 py-2 font-sans font-semibold">
+                        {row.size} {isRec ? '●' : ''}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-1.5">{row.heightRange}</td>
-                      <td className="whitespace-nowrap px-3 py-1.5">{row.weightRange}</td>
-                      <td className="whitespace-nowrap px-3 py-1.5">{row.bust}</td>
-                      <td className="whitespace-nowrap px-3 py-1.5">{row.waist}</td>
-                      <td className="whitespace-nowrap px-3 py-1.5">{row.hip}</td>
+                      <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                        {row.waistPants}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                        {row.heightRange}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                        {row.weightRange}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                        {row.chest}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                        {row.waist}
+                      </td>
                     </tr>
                   );
                 })}
@@ -472,15 +461,16 @@ export function SizeGuideModal({
           </div>
         </div>
 
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-[#B08A4A]/20 bg-[#F4EBDA]/55 px-6 py-4">
-          <p className="text-[11px] text-[#6B5B4C]">
-            Lưu hồ sơ để xưởng tự động chọn Size <strong>{computation.recommendedSize}</strong> cho các thiết kế mới.
+        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EEEEEE] bg-[#FCFCFC] px-6 py-4">
+          <p className="text-[12px] text-[#666660]">
+            Lưu hồ sơ để Studio tự động chọn Size{' '}
+            <strong className="text-[#111111]">{computation.recommendedSize}</strong>.
           </p>
           <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-full border border-[#8A672C]/35 bg-white px-4 py-2 text-[11px] tracking-[0.14em] uppercase text-[#2B2019] transition-colors hover:border-[#1C1410]"
+              className="h-[40px] cursor-pointer rounded-none border border-[#CCCCCC] bg-[#FFFFFF] px-4 text-[12px] font-medium text-[#202020] hover:border-[#111111]"
             >
               Đóng
             </button>
@@ -488,7 +478,7 @@ export function SizeGuideModal({
               type="button"
               data-testid="size-guide-save-btn"
               onClick={handleConfirm}
-              className="btn btn--gold !px-5 !py-2.5 !text-[11px]"
+              className="h-[40px] cursor-pointer rounded-none bg-[#1C2024] px-5 text-[12px] font-medium text-[#FFFFFF] hover:bg-[#000000]"
             >
               Lưu hồ sơ · Size {computation.recommendedSize}
             </button>

@@ -1,305 +1,140 @@
-import { OutfitSlot, type ProductSpuDto } from '@atelier/contracts';
-import {
-  applyOutfitSlotSelection,
-  inferProductOutfitSlot,
-  resolveSelectionFromProduct,
-  type OuterwearDrapeStyle,
-  type OutfitSlotsMap,
-} from './compositor';
-
-export type OutfitPresetId = 'evening-burgundy' | 'modern-office' | 'morning-coffee';
-
-export interface OutfitPresetItemSpec {
-  slot: OutfitSlot;
-  slug: string;
-  drapeStyle?: OuterwearDrapeStyle;
-  preferredColorKeywords?: readonly string[];
+export interface RealMensLookbookPresetAsset {
+  readonly code: string;
+  readonly labelVi: string;
+  readonly occasionVi: string;
+  readonly frontImageUrl: string;
+  readonly thumbnailUrl: string;
+  readonly primaryGarmentUrl: string;
+  readonly secondaryGarmentUrl: string;
 }
 
-export interface OutfitPresetDefinition {
-  id: OutfitPresetId;
-  label: string;
-  shortDescription: string;
-  lightingMode: 'morning' | 'evening';
-  items: readonly OutfitPresetItemSpec[];
-}
-
-export const OUTFIT_PRESETS: readonly OutfitPresetDefinition[] = [
+export const YAME_REAL_MENS_LOOKBOOK_PRESETS: readonly RealMensLookbookPresetAsset[] = [
   {
-    id: 'evening-burgundy',
-    label: 'Dạ Tiệc Đỏ Vang',
-    shortDescription: 'Đầm lụa satin cổ đổ · Blazer khoác vai · Clutch Champagne',
-    lightingMode: 'evening',
-    items: [
-      {
-        slot: OutfitSlot.ONE_PIECE,
-        slug: 'dam-du-tiec-lua-satin-co-do',
-        preferredColorKeywords: ['đỏ', 'vang', 'rượu', 'burgundy', 'ruby'],
-      },
-      {
-        slot: OutfitSlot.OUTERWEAR,
-        slug: 'ao-blazer-linen-dang-suong',
-        drapeStyle: 'shoulder',
-        preferredColorKeywords: ['ngà', 'ivory', 'cát', 'kem'],
-      },
-      {
-        slot: OutfitSlot.ACCESSORY,
-        slug: 'vi-cam-tay-clutch-champagne',
-        preferredColorKeywords: ['champagne', 'vàng', 'ngà'],
-      },
-    ],
+    code: 'PRESET_CONG_SO_NAM_01',
+    labelVi: 'Công Sở CEO',
+    occasionVi: 'Công sở & Gặp gỡ',
+    frontImageUrl: '/studio-looks/preset-cong-so-ceo.webp',
+    thumbnailUrl: '/studio-looks/preset-cong-so-ceo-thumb.webp',
+    primaryGarmentUrl: '/products/ao-so-mi-nam-oxford-tay-dai-1.webp',
+    secondaryGarmentUrl: '/products/quan-tay-nam-xep-ly-tailored-1.webp',
   },
   {
-    id: 'modern-office',
-    label: 'Công Sở Thanh Lịch',
-    shortDescription: 'Sơ mi lụa tơ tằm · Quần tây xếp ly · Blazer linen · Thắt lưng đồng',
-    lightingMode: 'morning',
-    items: [
-      {
-        slot: OutfitSlot.TOP,
-        slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-        preferredColorKeywords: ['ngà', 'trắng', 'ivory', 'champagne'],
-      },
-      {
-        slot: OutfitSlot.BOTTOM,
-        slug: 'quan-tay-ong-suong-xep-ly-doi',
-        preferredColorKeywords: ['cát', 'kem', 'sand', 'be'],
-      },
-      {
-        slot: OutfitSlot.OUTERWEAR,
-        slug: 'ao-blazer-linen-dang-suong',
-        drapeStyle: 'front',
-        preferredColorKeywords: ['cát', 'ngà', 'ivory', 'cacao'],
-      },
-      {
-        slot: OutfitSlot.ACCESSORY,
-        slug: 'that-lung-da-khoa-dong',
-        preferredColorKeywords: ['cacao', 'nâu', 'đồng', 'espresso'],
-      },
-    ],
+    code: 'PRESET_DAO_PHO_NAM_01',
+    labelVi: 'Dạo Phố Weekend',
+    occasionVi: 'Dạo phố cuối tuần',
+    frontImageUrl: '/studio-looks/preset-dao-pho-weekend.webp',
+    thumbnailUrl: '/studio-looks/preset-dao-pho-weekend-thumb.webp',
+    primaryGarmentUrl: '/products/ao-polo-det-kim-bong-ai-cap-1.webp',
+    secondaryGarmentUrl: '/products/quan-jeans-nam-slim-co-gian-1.webp',
   },
   {
-    id: 'morning-coffee',
-    label: 'Cà Phê Sáng',
-    shortDescription: 'Sơ mi lụa · Chân váy midi xếp ly · Cardigan Merino · Khăn lụa',
-    lightingMode: 'morning',
-    items: [
-      {
-        slot: OutfitSlot.TOP,
-        slug: 'ao-so-mi-lua-to-tam-tam-xuan',
-        preferredColorKeywords: ['ngà', 'champagne', 'trắng'],
-      },
-      {
-        slot: OutfitSlot.BOTTOM,
-        slug: 'chan-vay-xep-ly-midi-cap-cao',
-        preferredColorKeywords: ['cát', 'be', 'nâu', 'kem'],
-      },
-      {
-        slot: OutfitSlot.OUTERWEAR,
-        slug: 'ao-cardigan-len-merino-khuy-sung',
-        drapeStyle: 'shoulder',
-        preferredColorKeywords: ['kem', 'ngà', 'yến mạch', 'cát'],
-      },
-      {
-        slot: OutfitSlot.ACCESSORY,
-        slug: 'khan-lua-hoa-tiet-tam-xuan',
-        preferredColorKeywords: ['champagne', 'vàng', 'ngà', 'đỏ'],
-      },
-    ],
+    code: 'PRESET_TIEC_TOI_NAM_01',
+    labelVi: 'Thể Thao Active',
+    occasionVi: 'Thể thao & Năng động',
+    frontImageUrl: '/studio-looks/preset-the-thao-active.webp',
+    thumbnailUrl: '/studio-looks/preset-the-thao-active-thumb.webp',
+    primaryGarmentUrl: '/products/ao-thun-nam-coolmax-co-tron-1.webp',
+    secondaryGarmentUrl: '/products/quan-short-nam-the-thao-quickdry-1.webp',
+  },
+  {
+    code: 'PRESET_RESORT_NAM_01',
+    labelVi: 'Du Lịch Outdoor',
+    occasionVi: 'Du lịch & Di chuyển',
+    frontImageUrl: '/studio-looks/preset-du-lich-outdoor.webp',
+    thumbnailUrl: '/studio-looks/preset-du-lich-outdoor-thumb.webp',
+    primaryGarmentUrl: '/products/ao-khoac-gio-nam-truot-nuoc-1.webp',
+    secondaryGarmentUrl: '/products/quan-dai-nam-cargo-ripstop-1.webp',
   },
 ] as const;
 
-function pickPreferredVariantIndex(
-  product: ProductSpuDto,
-  keywords?: readonly string[],
-): number {
-  if (!keywords || keywords.length === 0 || product.variants.length <= 1) {
-    return 0;
+export interface EditorialStoryCopyInput {
+  customerName?: string | null;
+  heightCm: number;
+  weightKg: number;
+  fitPreference: string;
+  activeLookLabel: string;
+  occasionLabel: string;
+  slotNames: readonly string[];
+  fabricHighlights: readonly string[];
+  comboDiscountPct: number;
+  variationSeed?: number;
+}
+
+function describeFitPreferenceVi(fitPreference: string): string {
+  const normalized = fitPreference.trim().toLowerCase();
+  if (
+    normalized.includes('slim') ||
+    normalized.includes('f1') ||
+    normalized.includes('f2') ||
+    normalized.includes('ôm')
+  ) {
+    return 'ôm gọn tôn vai ngực (F1–F2)';
   }
-  const idx = product.variants.findIndex((variant) => {
-    const name = variant.colorName.toLowerCase();
-    return keywords.some((kw) => name.includes(kw.toLowerCase()));
-  });
-  return idx >= 0 ? idx : 0;
-}
-
-/**
- * Resolves a curated preset into a ready-to-render OutfitSlotsMap from live catalog products,
- * matching exact slugs first and gracefully falling back to the first available piece in that slot.
- */
-export function resolvePresetSlots(
-  presetId: OutfitPresetId,
-  products: readonly ProductSpuDto[],
-  preferredSize?: string | null,
-): OutfitSlotsMap {
-  const preset = OUTFIT_PRESETS.find((p) => p.id === presetId) ?? OUTFIT_PRESETS[0];
-  if (!preset || products.length === 0) {
-    return {};
+  if (
+    normalized.includes('relax') ||
+    normalized.includes('loose') ||
+    normalized.includes('boxy') ||
+    normalized.includes('f4') ||
+    normalized.includes('f5')
+  ) {
+    return 'rộng phóng khoáng chuẩn Boxy (F4–F5)';
   }
+  return 'suông tiêu chuẩn nam giới Việt (F3 Regular)';
+}
 
-  const bySlug = new Map<string, ProductSpuDto>();
-  for (const product of products) {
-    bySlug.set(product.slug.toLowerCase(), product);
+function sanitizeUniqueTextList(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
   }
-
-  const usedProductIds = new Set<string>();
-  let resolvedSlots: OutfitSlotsMap = {};
-
-  for (const spec of preset.items) {
-    const exact = bySlug.get(spec.slug.toLowerCase());
-    const candidate =
-      (exact && !usedProductIds.has(exact.id) ? exact : undefined) ??
-      products.find(
-        (p) => !usedProductIds.has(p.id) && inferProductOutfitSlot(p) === spec.slot,
-      );
-
-    if (!candidate) {
-      continue;
-    }
-
-    usedProductIds.add(candidate.id);
-    const variantIndex = pickPreferredVariantIndex(candidate, spec.preferredColorKeywords);
-    const selection = resolveSelectionFromProduct(candidate, {
-      slot: spec.slot,
-      variantIndex,
-      preferredSize,
-      drapeStyle: spec.drapeStyle,
-    });
-    resolvedSlots = applyOutfitSlotSelection(resolvedSlots, selection);
-  }
-
-  return resolvedSlots;
+  return result;
 }
 
-export interface HarmonyProductsResult {
-  anchorLabel: string;
-  anchorColor: string;
-  anchorColorHex: string;
-  items: ProductSpuDto[];
-}
+export function buildEditorialStoryCopy(input: EditorialStoryCopyInput): string {
+  const cleanName = input.customerName?.trim();
+  const safeHeight =
+    Number.isFinite(input.heightCm) && input.heightCm > 0
+      ? Math.round(input.heightCm)
+      : 172;
+  const safeWeight =
+    Number.isFinite(input.weightKg) && input.weightKg > 0
+      ? Math.round(input.weightKg)
+      : 66;
+  const fitPhrase = describeFitPreferenceVi(input.fitPreference);
+  const lookLabel = input.activeLookLabel.trim() || 'Bản Phối Nam TryVibe';
+  const occasion = input.occasionLabel.trim() || 'nhịp sống thường nhật';
+  const pieces = sanitizeUniqueTextList(input.slotNames);
+  const fabrics = sanitizeUniqueTextList(input.fabricHighlights);
+  const safeComboPct =
+    Number.isFinite(input.comboDiscountPct) && input.comboDiscountPct > 0
+      ? Math.round(input.comboDiscountPct)
+      : 0;
 
-const HARMONY_TONE_KEYWORDS = [
-  'ngà',
-  'kem',
-  'ivory',
-  'champagne',
-  'cát',
-  'sand',
-  'be',
-  'espresso',
-  'cacao',
-  'nâu',
-  'đồng',
-  'vàng',
-  'bơ',
-  'trắng',
-  'linen',
-  'yến mạch',
-  'gold',
-];
+  const piecesLine =
+    pieces.length > 0
+      ? pieces.join(' · ')
+      : 'các thiết kế nam tuyển chọn từ TryVibe Fashion Store';
+  const fabricLine =
+    fabrics.length > 0
+      ? fabrics.slice(0, 3).join(', ')
+      : 'Cotton Compact 2 chiều, Pique thoáng khí và Denim co giãn bền phom';
 
-function isQuietLuxuryNeutralHex(hex: string): boolean {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return false;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
+  const opener = cleanName
+    ? `Dành riêng cho ${cleanName}, bản phối “${lookLabel}” được hiệu chỉnh gọn gàng cho ${occasion.toLowerCase()}.`
+    : `Bản phối “${lookLabel}” mang tinh thần tối giản hiện đại dành cho phái mạnh trong ${occasion.toLowerCase()}.`;
 
-  // Warm ivory / champagne / sand (high luminance, warm R >= G >= B)
-  const isWarmLight = r >= 185 && g >= 165 && b >= 125 && r >= b - 8;
-  // Deep espresso / cocoa / bronze (low luminance, warm R >= G >= B)
-  const isWarmDark = r <= 110 && g <= 85 && b <= 70 && r >= b;
-  return isWarmLight || isWarmDark;
-}
+  const proportionLine = `Trên vóc dáng ${safeHeight} cm · ${safeWeight} kg với gu mặc ${fitPhrase}, từng món trang phục (${piecesLine}) cân bằng tỷ lệ vai, lưng và ống quần.`;
+  const textureLine = `Chất liệu chủ đạo ${fabricLine} giữ bề mặt đứng phom, thoáng mát và bền màu suốt 365 ngày sử dụng.`;
+  const privilegeLine =
+    safeComboPct > 0
+      ? `Ưu đãi phối bộ: giảm ngay -${safeComboPct}% khi đặt trọn bộ cùng chính sách Miễn phí ship toàn quốc từ 50.000₫.`
+      : `Gợi ý phối đồ: kết hợp từ 2–3 món (Áo, Quần, Giày/Phụ kiện hoặc Nước hoa EDP) để mở khóa ưu đãi Combo Set.`;
 
-function productHasHarmonyTone(product: ProductSpuDto): boolean {
-  return product.variants.some((variant) => {
-    const colorLower = variant.colorName.toLowerCase();
-    if (HARMONY_TONE_KEYWORDS.some((kw) => colorLower.includes(kw))) {
-      return true;
-    }
-    return isQuietLuxuryNeutralHex(variant.colorHex);
-  });
-}
-
-function compactAnchorLabel(productName: string): string {
-  const words = productName.trim().split(/\s+/);
-  if (words.length <= 4) return productName.trim();
-  return words.slice(0, 4).join(' ');
-}
-
-/**
- * Computes stylist-recommended harmony pieces prioritizing complementary
- * OUTERWEAR & ACCESSORY items in Ivory / Champagne / Sand / Espresso tones
- * not yet placed on the mannequin.
- */
-export function computeHarmonyProducts(
-  products: readonly ProductSpuDto[],
-  currentSlots: OutfitSlotsMap,
-): HarmonyProductsResult {
-  const anchor =
-    currentSlots[OutfitSlot.ONE_PIECE] ??
-    currentSlots[OutfitSlot.TOP] ??
-    currentSlots[OutfitSlot.BOTTOM] ??
-    currentSlots[OutfitSlot.OUTERWEAR] ??
-    currentSlots[OutfitSlot.ACCESSORY] ??
-    null;
-
-  const anchorLabel = anchor ? compactAnchorLabel(anchor.productName) : 'Đầm Lụa TryVibe';
-  const anchorColor = anchor ? anchor.colorName : 'Đỏ Rượu Vang';
-  const anchorColorHex = anchor ? anchor.colorHex : '#6F1D2B';
-
-  const activeProductIds = new Set(
-    Object.values(currentSlots)
-      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
-      .map((entry) => entry.productId),
-  );
-
-  const hasOnePiece = Boolean(currentSlots[OutfitSlot.ONE_PIECE]);
-  const hasTop = Boolean(currentSlots[OutfitSlot.TOP]);
-  const hasBottom = Boolean(currentSlots[OutfitSlot.BOTTOM]);
-  const hasOuterwear = Boolean(currentSlots[OutfitSlot.OUTERWEAR]);
-  const hasAccessory = Boolean(currentSlots[OutfitSlot.ACCESSORY]);
-
-  const scored = products
-    .filter((product) => !activeProductIds.has(product.id))
-    .map((product, index) => {
-      const slot = inferProductOutfitSlot(product);
-      let score = 0;
-
-      // Strongly prioritize complementary OUTERWEAR & ACCESSORY pieces
-      if (slot === OutfitSlot.OUTERWEAR) {
-        score += hasOuterwear ? 34 : 62;
-      } else if (slot === OutfitSlot.ACCESSORY) {
-        score += hasAccessory ? 32 : 60;
-      } else if (slot === OutfitSlot.BOTTOM && hasTop && !hasBottom) {
-        score += 48;
-      } else if (slot === OutfitSlot.TOP && hasBottom && !hasTop) {
-        score += 48;
-      } else if (hasOnePiece && (slot === OutfitSlot.TOP || slot === OutfitSlot.BOTTOM)) {
-        // Demote pieces that would mutually exclude the active one-piece anchor
-        score -= 20;
-      } else {
-        score += 12;
-      }
-
-      // Boost Ivory / Champagne / Sand / Espresso palette harmony
-      if (productHasHarmonyTone(product)) {
-        score += 24;
-      }
-
-      return { product, score, index };
-    })
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.index - b.index;
-    });
-
-  return {
-    anchorLabel,
-    anchorColor,
-    anchorColorHex,
-    items: scored.map((entry) => entry.product),
-  };
+  return `${opener}\n\n${proportionLine}\n\n${textureLine}\n\n${privilegeLine}`;
 }

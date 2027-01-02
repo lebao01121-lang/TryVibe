@@ -11,8 +11,8 @@
   "include": [
     "**/*.ts",
     "**/*.tsx",
+    ".next-dev/types/**/*.ts",
     ".next/types/**/*.ts",
-    ".next/cache/dev/types/**/*.ts",
     "next-env.d.ts",
     ".next-check/types/**/*.ts"
   ],

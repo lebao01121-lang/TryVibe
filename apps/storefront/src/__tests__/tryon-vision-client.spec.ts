@@ -262,7 +262,7 @@ describe('tryOnVisionClient — inspectTryOnVision & prepareVisionDataUrlFromIma
         silhouetteVi: 'Dáng suông nhẹ',
         fabricHintVi: 'Lụa tơ tằm mềm rũ',
         colorNameVi: 'Kem ngà ấm',
-        stylingNoteVi: 'Rất hợp phối quần âu ống đứng hoặc chân váy midi.',
+        stylingNoteVi: 'Rất hợp phối quần tây ống đứng hoặc quần jeans nam.',
       },
     };
 

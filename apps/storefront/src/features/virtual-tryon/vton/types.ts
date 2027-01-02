@@ -5,8 +5,13 @@ import type {
   ParseMultilayerRequest,
   ParseMultilayerResponse,
   ParsedGarmentLayer,
+  TryOnAnchorPoint,
   TryOnCapabilitiesDTO,
+  TryOnDepthMapResponse,
+  TryOnGarmentAnchorRig,
   TryOnGarmentCategory,
+  TryOnLiveGarmentRigLayer,
+  TryOnLiveGarmentRigResponse,
   TryOnProviderTier,
   TryOnStreamAnswer,
   TryOnStreamHotSwap,
@@ -24,7 +29,12 @@ export type {
   ParseMultilayerRequest,
   ParseMultilayerResponse,
   ParsedGarmentLayer,
+  TryOnAnchorPoint,
   TryOnCapabilitiesDTO,
+  TryOnDepthMapResponse,
+  TryOnGarmentAnchorRig,
+  TryOnLiveGarmentRigLayer,
+  TryOnLiveGarmentRigResponse,
   TryOnStreamAnswer,
   TryOnStreamHotSwap,
   TryOnStreamIceCandidate,
@@ -91,6 +101,9 @@ export type TryOnProviderId =
 
 export type TryOnSynthesisMode = 'SINGLE' | 'OUTFIT';
 
+/** Optional CatVTON speed preset: `fast` = 8 denoising steps, `hd` = 20 steps (default). */
+export type TryOnQualityMode = 'fast' | 'hd';
+
 export type TryOnSynthesisJobStatus =
   | 'QUEUED'
   | 'PROCESSING'
@@ -98,7 +111,7 @@ export type TryOnSynthesisJobStatus =
   | 'FAILED'
   | 'CANCELLED';
 
-export type TryOnSizeCode = 'XS' | 'S' | 'M' | 'L' | 'XL';
+export type TryOnSizeCode = 'XS' | 'S' | 'M' | 'L' | 'XL' | 'XXL';
 
 export interface NormalizedPoseLandmark {
   x: number;
@@ -117,6 +130,8 @@ export interface SessionPersonFrame {
   presetId?: string;
   label: string;
   poseLandmarks: NormalizedPoseLandmark[];
+  /** True when no pose was found, so `poseLandmarks` only describe an average standing person */
+  isPoseGuessed?: boolean;
   ambientRgb: [number, number, number];
   /** True only when head, hips, knees (25, 26), and ankles (27, 28) are cleanly captured inside the frame */
   isFullBodyCaptured: boolean;
@@ -150,6 +165,8 @@ export interface TryOnSynthesisGarmentInput {
   garmentCategory?: TryOnGarmentCategory;
   name: string;
   garmentImageUrl: string;
+  /** Optional 3D binary glTF (.glb) asset URL for Three.js PBR volumetric rendering */
+  model3dUrl?: string | null;
   /** Optional transparent RGBA cutout DataURL for instant 30–60 FPS local mesh deformation */
   garmentRgbaDataUrl?: string;
   /** Optional 768x1024 #FFFFFF studio sheet DataURL for CatVTON diffusion conditioning */
@@ -235,6 +252,7 @@ export interface SynthesizeTryOnParams {
   requiresFullBodyFraming?: boolean;
   mode?: TryOnSynthesisMode;
   visionHints?: TryOnVisionSynthesisHints;
+  qualityMode?: TryOnQualityMode;
   onStageChange?: (stageIndex: number) => void;
   onProgress?: (update: TryOnSynthesisProgress) => void;
   signal?: AbortSignal;

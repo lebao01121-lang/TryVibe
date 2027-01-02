@@ -471,10 +471,10 @@ export async function prepareVisionDataUrlFromCustomInput(
 }
 
 const DEFAULT_MULTILAYER_SLOT_LABEL_VI: Record<TryOnMultiLayerScanSlot, string> = {
-  upper: 'Áo sơ mi / Áo trong AI',
-  outerwear: 'Áo khoác ngoài AI',
-  lower: 'Quần / Chân váy AI',
-  onePiece: 'Đầm liền AI',
+  upper: 'Áo sơ mi / Áo thun Nam AI',
+  outerwear: 'Áo khoác Nam AI',
+  lower: 'Quần Nam AI',
+  onePiece: 'Set phối đồng bộ Nam AI',
 };
 
 const MULTILAYER_SLOT_CATEGORY: Record<
@@ -512,6 +512,8 @@ export function mapMultiLayerScanToGarmentPayloads(
     }
   }
 
+let visionBatchSequence = 0;
+
   // Keep anatomically compatible slot combinations (e.g. upper + outerwear + lower, or onePiece + outerwear)
   if (bySlot.has('onePiece') && (bySlot.has('upper') || bySlot.has('lower'))) {
     if (bySlot.has('upper') && bySlot.has('lower')) {
@@ -522,7 +524,8 @@ export function mapMultiLayerScanToGarmentPayloads(
     }
   }
 
-  const batchId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  visionBatchSequence += 1;
+  const batchId = `${Date.now()}-${visionBatchSequence.toString(36)}`;
   const cleanBase = fallbackBaseName
     ?.replace(/\.(jpe?g|png|webp|avif|gif)$/i, '')
     .replace(/[-_]+/g, ' ')

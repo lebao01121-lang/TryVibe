@@ -14,7 +14,6 @@ import {
 import {
   TryOnMode,
   type CartDto,
-  type PendingServiceIntent,
   type TryOnLineContext,
 } from '@atelier/contracts';
 import { showAtelierToast } from '@/components/AtelierToastProvider';
@@ -22,8 +21,10 @@ import { invalidateWishlistCache } from '@/components/WishlistButton';
 import {
   apiFetch,
   getStoredSession,
+  hasStorefrontSessionHint,
   restoreSessionFromRefreshCookie,
   subscribeSession,
+  syncStorefrontSessionSilently,
 } from '@/lib/api-client';
 import {
   AUTH_GATE_OPEN_EVENT,
@@ -35,6 +36,7 @@ import {
   clearPendingServiceIntent,
   consumePendingServiceIntent,
   createInitialGuestDwellState,
+  dispatchModelStylingReplayReady,
   dispatchOpenStylistChat,
   getAuthGateMode,
   getEffectiveLimitSec,
@@ -42,10 +44,15 @@ import {
   hasCsrfSessionHintCookie,
   hasGuestGateCookie,
   isAuthGateWhitelistedPath,
+  isModelStylingPendingIntent,
   isSearchOrSocialCrawler,
+  normalizePathname,
   purgeLegacyGuestCartStorage,
   readGuestDwellState,
+  readModelStylingDraftSnapshot,
   readPendingServiceIntent,
+  sanitizeCallbackPath,
+  saveModelStylingDraftSnapshot,
   savePendingServiceIntent,
   setGuestGateCookie,
   writeGuestDwellState,
@@ -53,6 +60,9 @@ import {
   type AuthGateOpenRequestDetail,
   type AuthGateTriggerReason,
   type GuestDwellState,
+  type ModelStylingReplayReadyDetail,
+  type ModelStylingSnapshot,
+  type PendingServiceIntent,
 } from '@/lib/auth-gate';
 import {
   emitCartUpdated,
@@ -79,6 +89,12 @@ export interface StorefrontAuthGateContextValue {
   ) => T | false;
   openServiceAuthGate: (intent: PendingServiceIntent) => void;
   closeAuthGate: () => void;
+  registerModelStylingSnapshotProvider: (
+    provider: () => ModelStylingSnapshot | null,
+  ) => () => void;
+  registerModelStylingReplayHandler: (
+    handler: (detail: ModelStylingReplayReadyDetail) => void,
+  ) => () => void;
 }
 
 const StorefrontAuthGateContext =
@@ -126,6 +142,52 @@ export function StorefrontAuthGateProvider({
   const lastInteractionRecordMsRef = useRef<number>(0);
   const replayingIntentRef = useRef<boolean>(false);
   const isCrawlerRef = useRef<boolean>(false);
+  const modelStylingSnapshotProviderRef = useRef<
+    (() => ModelStylingSnapshot | null) | null
+  >(null);
+  const modelStylingReplayHandlerRef = useRef<
+    ((detail: ModelStylingReplayReadyDetail) => void) | null
+  >(null);
+  const prevDwellLockActiveRef = useRef<boolean>(false);
+
+  const registerModelStylingSnapshotProvider = useCallback(
+    (provider: () => ModelStylingSnapshot | null) => {
+      modelStylingSnapshotProviderRef.current = provider;
+      return () => {
+        if (modelStylingSnapshotProviderRef.current === provider) {
+          modelStylingSnapshotProviderRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
+  const registerModelStylingReplayHandler = useCallback(
+    (handler: (detail: ModelStylingReplayReadyDetail) => void) => {
+      modelStylingReplayHandlerRef.current = handler;
+      return () => {
+        if (modelStylingReplayHandlerRef.current === handler) {
+          modelStylingReplayHandlerRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
+  const captureModelStylingDraftForDwellLock = useCallback(() => {
+    const provider = modelStylingSnapshotProviderRef.current;
+    if (!provider) return;
+    try {
+      const snapshot = provider();
+      if (!snapshot) return;
+      const hasSlots = Object.keys(snapshot.slots).length > 0;
+      if (hasSlots || snapshot.activeStudioModelId) {
+        saveModelStylingDraftSnapshot(snapshot);
+      }
+    } catch {
+      // Never allow snapshot serialization issues to break auth gate locking
+    }
+  }, []);
 
   // Sync auth state on mount + perform silent refresh once if refresh/CSRF hint cookie exists
   useEffect(() => {
@@ -150,7 +212,7 @@ export function StorefrontAuthGateProvider({
     const alreadyAuthed = syncFromStorage();
     if (alreadyAuthed) {
       setAuthResolved(true);
-    } else if (hasCsrfSessionHintCookie()) {
+    } else if (hasStorefrontSessionHint() || hasCsrfSessionHintCookie()) {
       void restoreSessionFromRefreshCookie().then((refreshed) => {
         if (!active) return;
         const authed = Boolean(refreshed?.accessToken);
@@ -177,6 +239,52 @@ export function StorefrontAuthGateProvider({
       unsub();
     };
   }, []);
+
+  // Realtime Socket.io `auth:permissions_updated` + focus/visibility silent role sync for logged-in Storefront sessions
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return undefined;
+
+    let disposed = false;
+    let lastFocusSyncMs = 0;
+    let activeSocket: { disconnect: () => void } | null = null;
+
+    void import('@/lib/realtime')
+      .then(({ createStorefrontSocket }) => {
+        if (disposed || !getStoredSession()?.accessToken) return;
+        activeSocket = createStorefrontSocket({
+          reconnectionAttempts: 5,
+          timeout: 6000,
+        });
+      })
+      .catch(() => {
+        // Realtime socket is opportunistic; focus/403 recovery remains active
+      });
+
+    const syncOnTabReturn = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastFocusSyncMs < 4000) return;
+      lastFocusSyncMs = now;
+      if (getStoredSession()?.accessToken) {
+        void syncStorefrontSessionSilently();
+      }
+    };
+
+    window.addEventListener('focus', syncOnTabReturn);
+    document.addEventListener('visibilitychange', syncOnTabReturn);
+
+    return () => {
+      disposed = true;
+      activeSocket?.disconnect();
+      window.removeEventListener('focus', syncOnTabReturn);
+      document.removeEventListener('visibilitychange', syncOnTabReturn);
+    };
+  }, [isAuthenticated]);
 
   // Hydrate dwell state from localStorage + tv_guest_gate cookie (anti-F5 bypass)
   useEffect(() => {
@@ -270,7 +378,7 @@ export function StorefrontAuthGateProvider({
     };
   }, []);
 
-  // 1-second Active Dwell Time ticker
+  // 1-second Active Dwell Time ticker (recursive setTimeout with clean unmount)
   useEffect(() => {
     if (
       !authResolved ||
@@ -282,7 +390,11 @@ export function StorefrontAuthGateProvider({
       return undefined;
     }
 
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const tick = () => {
+      if (cancelled) return;
       if (getStoredSession()?.accessToken) {
         clearGuestDwellState();
         return;
@@ -314,16 +426,37 @@ export function StorefrontAuthGateProvider({
         if (changed) {
           writeGuestDwellState(nextState);
           if (nextState.gateTriggered) {
+            if (!baseline.gateTriggered) {
+              captureModelStylingDraftForDwellLock();
+            }
             setGuestGateCookie();
           }
           return nextState;
         }
         return baseline !== prev ? baseline : prev;
       });
-    }, 1000);
 
-    return () => window.clearInterval(timer);
-  }, [authResolved, isAuthenticated, isWhitelisted, baseLimitSec, gateMode]);
+      if (!cancelled) {
+        timerId = window.setTimeout(tick, 1000);
+      }
+    };
+
+    timerId = window.setTimeout(tick, 1000);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [
+    authResolved,
+    isAuthenticated,
+    isWhitelisted,
+    baseLimitSec,
+    gateMode,
+    captureModelStylingDraftForDwellLock,
+  ]);
 
   // Listen for imperative service-lock requests from any storefront button/helper
   useEffect(() => {
@@ -354,8 +487,44 @@ export function StorefrontAuthGateProvider({
     const session = getStoredSession();
     if (!session?.accessToken) return;
 
-    const intent = consumePendingServiceIntent(Date.now());
-    if (!intent) return;
+    const nowMs = Date.now();
+    const peeked = readPendingServiceIntent(nowMs);
+    if (!peeked) {
+      const dwellDraft = readModelStylingDraftSnapshot(nowMs);
+      if (dwellDraft) {
+        const draftDetail: ModelStylingReplayReadyDetail = {
+          source: 'DWELL_DRAFT',
+        };
+        modelStylingReplayHandlerRef.current?.(draftDetail);
+        dispatchModelStylingReplayReady(draftDetail);
+      }
+      return;
+    }
+
+    // Hand off the 4 Model Styling intents to UnifiedModelStylingWorkspace via single-use token
+    if (isModelStylingPendingIntent(peeked)) {
+      setActivePendingIntent(null);
+      setServiceGateOpen(false);
+      const safeReturnPath = sanitizeCallbackPath(peeked.returnPath, '/phoi-do');
+      const targetPathname = normalizePathname(safeReturnPath);
+      const currentPathname = normalizePathname(pathname);
+      if (targetPathname !== currentPathname) {
+        router.push(safeReturnPath);
+        return;
+      }
+
+      const replayDetail: ModelStylingReplayReadyDetail = {
+        intentToken: peeked.intentToken,
+        type: peeked.type,
+        source: 'INTENT',
+      };
+      modelStylingReplayHandlerRef.current?.(replayDetail);
+      dispatchModelStylingReplayReady(replayDetail);
+      return;
+    }
+
+    const intent = consumePendingServiceIntent(nowMs);
+    if (!intent || isModelStylingPendingIntent(intent)) return;
 
     replayingIntentRef.current = true;
     setActivePendingIntent(null);
@@ -449,7 +618,9 @@ export function StorefrontAuthGateProvider({
               'Đã thêm sản phẩm — đang chuyển tới trang thanh toán an toàn.',
               'success',
             );
-            router.push(intent.returnPath || '/thanh-toan');
+            router.push(
+              sanitizeCallbackPath(intent.returnPath, '/thanh-toan'),
+            );
           } else {
             showAtelierToast(
               res.error?.message || 'Không thể xử lý Mua ngay. Vui lòng thử lại.',
@@ -466,7 +637,9 @@ export function StorefrontAuthGateProvider({
                 `/thu-do-ai?dong=${encodeURIComponent(intent.productLineSlug)}`,
               );
             } else {
-              router.push(intent.returnPath || '/thu-do-ai');
+              router.push(
+                sanitizeCallbackPath(intent.returnPath, '/thu-do-ai'),
+              );
             }
           } else {
             const rawOpts = (intent.tryOnOptions ?? {}) as Partial<TryOnLaunchOptions>;
@@ -500,7 +673,7 @@ export function StorefrontAuthGateProvider({
         }
 
         case 'OPEN_OUTFIT_BUILDER': {
-          const target = intent.returnPath || '/phoi-do';
+          const target = sanitizeCallbackPath(intent.returnPath, '/phoi-do');
           router.push(target);
           break;
         }
@@ -553,7 +726,7 @@ export function StorefrontAuthGateProvider({
     } finally {
       replayingIntentRef.current = false;
     }
-  }, [router]);
+  }, [pathname, router]);
 
   // Trigger PendingIntent replay automatically whenever user becomes authenticated
   // (works for in-modal login/register, /dang-nhap, /dang-ky, AND Google/GitHub OAuth return)
@@ -599,6 +772,14 @@ export function StorefrontAuthGateProvider({
     !isWhitelisted &&
     !isCrawlerRef.current &&
     (dwellState.gateTriggered || dwellState.elapsedSec >= effectiveLimitSec);
+
+  // Capture current Model Styling stage snapshot whenever DWELL_TIMEOUT lock activates
+  useEffect(() => {
+    if (dwellLockActive && !prevDwellLockActiveRef.current) {
+      captureModelStylingDraftForDwellLock();
+    }
+    prevDwellLockActiveRef.current = dwellLockActive;
+  }, [dwellLockActive, captureModelStylingDraftForDwellLock]);
 
   const gateOpen = !isAuthenticated && !isWhitelisted && (dwellLockActive || serviceGateOpen);
   const gateReason: AuthGateTriggerReason = dwellLockActive
@@ -649,6 +830,8 @@ export function StorefrontAuthGateProvider({
       requireAuthForService,
       openServiceAuthGate,
       closeAuthGate,
+      registerModelStylingSnapshotProvider,
+      registerModelStylingReplayHandler,
     }),
     [
       isAuthenticated,
@@ -663,6 +846,8 @@ export function StorefrontAuthGateProvider({
       requireAuthForService,
       openServiceAuthGate,
       closeAuthGate,
+      registerModelStylingSnapshotProvider,
+      registerModelStylingReplayHandler,
     ],
   );
 

@@ -1,4 +1,4 @@
-import { io, type Socket } from 'socket.io-client';
+import type { Socket } from 'socket.io-client';
 import {
   DECART_DEFAULT_VTON_MODEL,
   DECART_FREE_SETUP_URL,
@@ -12,7 +12,12 @@ import {
   type LiveVideoProvider,
   type ParseMultilayerRequest,
   type ParseMultilayerResponse,
+  type TryOnAnchorPoint,
   type TryOnCapabilitiesDTO,
+  type TryOnDepthMapResponse,
+  type TryOnGarmentAnchorRig,
+  type TryOnLiveGarmentRigLayer,
+  type TryOnLiveGarmentRigResponse,
   type TryOnSignalType,
   type TryOnStreamAnswer,
   type TryOnStreamOffer,
@@ -21,10 +26,13 @@ import {
 } from '@atelier/contracts';
 import { apiFetch, getStoredSession } from '@/lib/api-client';
 import { getOrCreateGuestSessionId } from '@/lib/guest-session';
+import { rewriteLocalMinioUrl } from '@/lib/media-url';
+import { createStorefrontSocket } from '@/lib/realtime';
 import {
   computeTryOnCacheKey,
   sessionPersonStore,
 } from './sessionPersonStore';
+import { normalizeGarmentLuminanceMean } from './liveGarmentMeshRenderer';
 import type {
   BffTryOnJobStatusResponse,
   BffTryOnSynthesizeResponse,
@@ -37,6 +45,7 @@ import type {
   SynthesizeTryOnParams,
   TryOnGarmentSlot,
   TryOnProviderId,
+  TryOnSynthesisGarmentInput,
   TryOnSynthesisJobStatus,
   TryOnSynthesisMode,
   TryOnSynthesisProgress,
@@ -45,6 +54,9 @@ import type {
 
 const CAPABILITIES_ENDPOINT = '/bff/v1/storefront/tryon/capabilities';
 const SYNTHESIZE_ENDPOINT = '/bff/v1/tryon/synthesize';
+const LIVE_FRAME_ENDPOINT = '/bff/v1/storefront/tryon/live-frame';
+const LIVE_GARMENT_RIG_ENDPOINT = '/bff/v1/storefront/tryon/live-garment-rig';
+const DEPTH_MAP_ENDPOINT = '/bff/v1/storefront/tryon/depth-map';
 const JOBS_BASE_ENDPOINT = '/bff/v1/tryon/jobs';
 const MULTILAYER_PARSE_ENDPOINT =
   '/bff/v1/storefront/tryon/garment/parse-multilayer';
@@ -61,7 +73,30 @@ export type TryOnBffReachability = 'unknown' | 'online' | 'offline';
 export type StorefrontTryOnCapabilities = TryOnCapabilitiesDTO & {
   offlineMotionReelReady?: boolean;
   cloudI2vReady?: boolean;
+  inProcessCpuEngine?: boolean;
 };
+
+/**
+ * Only skip silent JWT refresh when the browser has neither a stored customer session
+ * nor an `atelier_csrf_token` cookie (anonymous guest / Node test environment).
+ * Authenticated customers with an expired short-lived access token seamlessly refresh
+ * via their HttpOnly refresh cookie instead of hitting spurious 401 failures!
+ */
+export function shouldSkipAuthRefreshForTryOn(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+  if (getStoredSession()?.accessToken) {
+    return false;
+  }
+  if (
+    typeof document !== 'undefined' &&
+    /(?:^|;\s*)atelier_csrf_token=[^;]+/.test(document.cookie ?? '')
+  ) {
+    return false;
+  }
+  return true;
+}
 
 let cachedCapabilitiesSnapshot: StorefrontTryOnCapabilities | null = null;
 let lastBffReachability: TryOnBffReachability = 'unknown';
@@ -97,7 +132,7 @@ export const LOCAL_WORKER_OFFLINE_GUIDANCE =
 const INITIAL_REQUEST_TIMEOUT_MS = 28_000;
 const POLL_INTERVAL_MS = 1_200;
 const POLL_REQUEST_TIMEOUT_MS = 6_000;
-export const JOB_MAX_WAIT_MS = 140_000;
+export const JOB_MAX_WAIT_MS = 165_000;
 export const OUTFIT_JOB_MAX_WAIT_MS = 240_000;
 
 export function resolveTryOnJobMaxWaitMs(stepTotal?: number): number {
@@ -124,6 +159,8 @@ const NON_NETWORK_TRYON_ERROR_CODES = new Set([
   'LOCAL_VTON_WEIGHTS_NOT_INSTALLED',
   'LOCAL_VTON_CANCELLED',
   'LOCAL_VTON_WORKER_OFFLINE',
+  'AUTH_REQUIRED_FOR_SERVICE',
+  'UNAUTHORIZED',
 ]);
 
 export function isNetworkUnreachableError(
@@ -312,7 +349,12 @@ function resolveSafeResultUrl(raw: Record<string, unknown>): string | undefined 
   if (candidate.startsWith('/') || candidate.startsWith('data:image/')) {
     return candidate;
   }
-  return isSanitizedTryOnResultUrl(candidate) ? candidate : undefined;
+  if (!isSanitizedTryOnResultUrl(candidate)) {
+    return undefined;
+  }
+  // Rewrite local MinIO presigned URLs (`http://127.0.0.1:9000/...`) to same-origin
+  // `/storage/...` so Safari never hits cross-origin fetch/download restrictions.
+  return rewriteLocalMinioUrl(candidate);
 }
 
 export function resolveProviderBadge(
@@ -410,7 +452,7 @@ export function emitTryOnDemandSignal(params: EmitTryOnDemandSignalParams): void
   });
 }
 
-export function buildFallbackCapabilities(): StorefrontTryOnCapabilities {
+function buildFallbackCapabilities(): StorefrontTryOnCapabilities {
   return {
     activeTier: TryOnProviderTier.UNCONFIGURED,
     realtimeVideoAvailable: false,
@@ -424,6 +466,9 @@ export function buildFallbackCapabilities(): StorefrontTryOnCapabilities {
     weightsReady: false,
     offlineMotionReelReady: false,
     cloudI2vReady: false,
+    smoothLiveMirror60Fps: false,
+    depth3dVideoReady: false,
+    deviceBackend: undefined,
     loraLoaded: false,
     vramFreeMb: 0,
     gpuName: undefined,
@@ -474,8 +519,8 @@ export async function fetchTryOnCapabilities(
       const res = await apiFetch<Record<string, unknown>>(CAPABILITIES_ENDPOINT, {
         method: 'GET',
         headers,
-        skipAuthRefresh: true,
-        timeoutMs: 4500,
+        skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+        timeoutMs: 7_000,
       });
       if (!res.ok || !res.data || typeof res.data !== 'object') {
         if (
@@ -517,6 +562,29 @@ export async function fetchTryOnCapabilities(
       );
       const cloudI2vReady =
         pickBoolean(raw, 'cloudI2vReady', 'cloud_i2v_ready') ?? false;
+      const inProcessCpuEngine =
+        pickBoolean(raw, 'inProcessCpuEngine', 'in_process_cpu_engine') ?? false;
+      const smoothLiveMirror60Fps = pickBoolean(
+        raw,
+        'smoothLiveMirror60Fps',
+        'smooth_live_mirror_60fps',
+      );
+      const depth3dVideoReady = pickBoolean(
+        raw,
+        'depth3dVideoReady',
+        'depth_3d_video_ready',
+      );
+      const rawDeviceBackend = pickString(
+        raw,
+        'deviceBackend',
+        'device_backend',
+      )?.toLowerCase();
+      const deviceBackend: 'cuda' | 'mps' | 'cpu' | undefined =
+        rawDeviceBackend === 'cuda' ||
+        rawDeviceBackend === 'mps' ||
+        rawDeviceBackend === 'cpu'
+          ? rawDeviceBackend
+          : undefined;
       const loraLoaded = pickBoolean(raw, 'loraLoaded', 'lora_loaded');
       const vramFreeMb = pickNumber(raw, 'vramFreeMb', 'vram_free_mb');
       const gpuName = pickString(raw, 'gpuName', 'gpu_name');
@@ -569,6 +637,12 @@ export async function fetchTryOnCapabilities(
           ? { offlineMotionReelReady }
           : {}),
         cloudI2vReady,
+        ...(inProcessCpuEngine ? { inProcessCpuEngine: true } : {}),
+        ...(typeof smoothLiveMirror60Fps === 'boolean'
+          ? { smoothLiveMirror60Fps }
+          : {}),
+        ...(typeof depth3dVideoReady === 'boolean' ? { depth3dVideoReady } : {}),
+        ...(deviceBackend ? { deviceBackend } : {}),
         ...(typeof loraLoaded === 'boolean' ? { loraLoaded } : {}),
         ...(typeof vramFreeMb === 'number' ? { vramFreeMb } : {}),
         ...(gpuName ? { gpuName } : {}),
@@ -606,7 +680,7 @@ export async function parseMultilayerGarment(
   const res = await apiFetch<ParseMultilayerResponse>(MULTILAYER_PARSE_ENDPOINT, {
     method: 'POST',
     headers,
-    skipAuthRefresh: true,
+    skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
     timeoutMs: 18_000,
     body: JSON.stringify({
       ...(payload.imageDataUrl ? { imageDataUrl: payload.imageDataUrl } : {}),
@@ -719,7 +793,8 @@ export async function scanPhysicalGarmentDetailed(
     const res = await apiFetch<Record<string, unknown>>(GARMENT_SCAN_ENDPOINT, {
       method: 'POST',
       headers,
-      skipAuthRefresh: true,
+      skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+      timeoutMs: 18_000,
       signal: linked.signal,
       body: JSON.stringify({
         imageBase64: payload.imageBase64,
@@ -834,9 +909,16 @@ export async function convertImageSourceToBase64DataUrl(
     return trimmed;
   }
 
+  const headers = new Headers();
+  if (trimmed.startsWith('/bff/')) {
+    headers.set(HTTP_HEADERS.GUEST_SESSION_ID, getOrCreateGuestSessionId());
+    const token = getStoredSession()?.accessToken;
+    if (token) headers.set(HTTP_HEADERS.AUTHORIZATION, `Bearer ${token}`);
+  }
   const resp = await fetch(trimmed, {
     mode: 'cors',
     credentials: trimmed.startsWith('/') ? 'include' : 'omit',
+    headers,
     signal,
   });
   if (!resp.ok) {
@@ -857,6 +939,16 @@ export async function convertImageSourceToBase64DataUrl(
       reject(new Error('Lỗi đọc luồng ảnh kết quả AI trên trình duyệt.'));
     reader.readAsDataURL(blob);
   });
+}
+
+/** Results are stored encrypted: load them once as the signed-in owner, `<img src>` cannot send a token. */
+export async function loadTryOnResultImage(
+  resultUrl: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  return resultUrl.startsWith('/bff/')
+    ? convertImageSourceToBase64DataUrl(resultUrl, signal)
+    : resultUrl;
 }
 
 /**
@@ -880,7 +972,8 @@ export async function extractFittedGarmentLayer(
       {
         method: 'POST',
         headers,
-        skipAuthRefresh: true,
+        skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+        timeoutMs: 22_000,
         signal: linked.signal,
         body: JSON.stringify({
           imageBase64,
@@ -926,7 +1019,8 @@ export async function extractFittedGarmentLayer(
 export type MotionReelPreset =
   | 'editorial_sway'
   | 'runway_zoom'
-  | 'gentle_breeze';
+  | 'gentle_breeze'
+  | 'depth_orbit';
 
 export type MotionReelClothType =
   | 'upper'
@@ -976,7 +1070,8 @@ function normalizeMotionReelPreset(
   if (
     raw === 'editorial_sway' ||
     raw === 'runway_zoom' ||
-    raw === 'gentle_breeze'
+    raw === 'gentle_breeze' ||
+    raw === 'depth_orbit'
   ) {
     return raw;
   }
@@ -1035,7 +1130,7 @@ export async function requestOfflineMotionReel(
         ...guestHeaders,
         ...(headers ?? {}),
       },
-      skipAuthRefresh: true,
+      skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
       signal: linked.signal,
       timeoutMs,
       body: JSON.stringify({
@@ -1387,21 +1482,6 @@ function createLinkedSignal(
   };
 }
 
-function resolveRealtimeSocketUrl(): string {
-  if (typeof window === 'undefined') {
-    return '/realtime';
-  }
-  const explicit = process.env.NEXT_PUBLIC_REALTIME_URL?.trim();
-  if (explicit) {
-    return `${explicit.replace(/\/+$/, '')}/realtime`;
-  }
-  const { protocol, hostname, port } = window.location;
-  if (port === '3000' && (hostname === '127.0.0.1' || hostname === 'localhost')) {
-    return `${protocol}//${hostname}:4000/realtime`;
-  }
-  return '/realtime';
-}
-
 function sendFireAndForgetCancel(jobId: string): void {
   const url = `${JOBS_BASE_ENDPOINT}/${encodeURIComponent(jobId)}/cancel`;
   void apiFetch<unknown>(url, {
@@ -1453,6 +1533,13 @@ export function mapVietnameseErrorMessage(
   }
   if (isNetworkUnreachableError(statusCode, errorCode, rawMessage)) {
     return BFF_OFFLINE_GUIDANCE;
+  }
+  if (
+    statusCode === 401 ||
+    code === 'AUTH_REQUIRED_FOR_SERVICE' ||
+    code === 'UNAUTHORIZED'
+  ) {
+    return 'Vui lòng đăng nhập thành viên TryVibe để sử dụng Phòng Thử Đồ AI.';
   }
   if (code === 'INVALID_IMAGE_MAGIC_BYTES') {
     return 'Định dạng ảnh không hợp lệ. Hệ thống chỉ chấp nhận ảnh JPEG, PNG hoặc WebP dưới 10MB.';
@@ -1612,6 +1699,19 @@ export function resolveTryOnErrorStatusBadge(
   const code = (synthesisError?.code ?? '').trim().toUpperCase();
 
   if (
+    code === 'AUTH_REQUIRED_FOR_SERVICE' ||
+    code === 'UNAUTHORIZED' ||
+    synthesisError?.statusCode === 401
+  ) {
+    return {
+      isHealthy: false,
+      label: 'Cần đăng nhập thành viên',
+      guidanceDetail:
+        'Đăng nhập tài khoản thành viên TryVibe để kích hoạt Phòng Thử Đồ AI rồi nhấn Thử lại ngay.',
+    };
+  }
+
+  if (
     code === 'LOCAL_VTON_TIMEOUT' ||
     code === 'TRYON_JOB_TIMEOUT' ||
     code === 'UPSTREAM_TIMEOUT' ||
@@ -1715,6 +1815,7 @@ function waitForAsyncTryOnJob(
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
     let pollInFlight = false;
+    let loadingResult = false;
 
     let highestPct = Math.max(1, Math.min(99, initialProgressPct));
     let lastStepCurrent = Math.max(1, initialStepCurrent);
@@ -1923,6 +2024,8 @@ function waitForAsyncTryOnJob(
 
       const resultUrl = resolveSafeResultUrl(data);
       if (status === 'COMPLETED' && resultUrl) {
+        if (loadingResult) return;
+        loadingResult = true;
         const provider = (pickString(data, 'providerUsed', 'provider_used', 'provider') ??
           'hf_gradio') as TryOnProviderId;
         const cacheHit = pickBoolean(data, 'cacheHit', 'cache_hit') ?? false;
@@ -1953,30 +2056,38 @@ function waitForAsyncTryOnJob(
             ? Math.round(stepTotal)
             : lastStepTotal;
 
-        emitUpdate(
-          'COMPLETED',
-          100,
-          stageLabel || 'Hoàn tất ướm thử AI Tạo Sinh',
-          finalStepTotal,
-          finalStepTotal,
-        );
+        loadTryOnResultImage(resultUrl, signal).then(
+          (resultDataUrl) => {
+            if (settled) return;
+            emitUpdate(
+              'COMPLETED',
+              100,
+              stageLabel || 'Hoàn tất ướm thử AI Tạo Sinh',
+              finalStepTotal,
+              finalStepTotal,
+            );
 
-        const completedResult: TryOnSynthesisResult = {
-          cacheKey: serverCacheKey || cacheKey,
-          cacheHit,
-          provider,
-          providerBadge,
-          activeTier: normalizeActiveTier(data.activeTier),
-          resultDataUrl: resultUrl,
-          latencyMs: Math.max(1, Math.round(nowMs() - startedAt)),
-          cleanCollarApplied: true,
-          jobId,
-          expiresInSeconds,
-          quotaRemaining,
-          stepTotal: finalStepTotal,
-        };
-        sessionPersonStore.setCachedResult(cacheKey, completedResult);
-        finishResolve(completedResult);
+            const completedResult: TryOnSynthesisResult = {
+              cacheKey: serverCacheKey || cacheKey,
+              cacheHit,
+              provider,
+              providerBadge,
+              activeTier: normalizeActiveTier(data.activeTier),
+              resultDataUrl,
+              latencyMs: Math.max(1, Math.round(nowMs() - startedAt)),
+              cleanCollarApplied: true,
+              jobId,
+              expiresInSeconds,
+              quotaRemaining,
+              stepTotal: finalStepTotal,
+            };
+            sessionPersonStore.setCachedResult(cacheKey, completedResult);
+            finishResolve(completedResult);
+          },
+          () => {
+            loadingResult = false; // The next poll tries again
+          },
+        );
         return;
       }
 
@@ -1999,17 +2110,7 @@ function waitForAsyncTryOnJob(
 
     if (typeof window !== 'undefined') {
       try {
-        const socketUrl = resolveRealtimeSocketUrl();
-        const session = getStoredSession();
-        const guestSessionId = getOrCreateGuestSessionId();
-        socket = io(socketUrl, {
-          path: '/socket.io/',
-          transports: ['websocket', 'polling'],
-          withCredentials: true,
-          auth: {
-            ...(session?.accessToken ? { token: session.accessToken } : {}),
-            guestSessionId,
-          },
+        socket = createStorefrontSocket({
           reconnection: true,
           reconnectionAttempts: 2,
           reconnectionDelay: 800,
@@ -2051,7 +2152,8 @@ function waitForAsyncTryOnJob(
           `${JOBS_BASE_ENDPOINT}/${encodeURIComponent(jobId)}`,
           {
             method: 'GET',
-            skipAuthRefresh: true,
+            skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+            timeoutMs: POLL_REQUEST_TIMEOUT_MS,
             signal: linked.signal,
           },
         );
@@ -2087,7 +2189,7 @@ export interface VtonProviderAdapter {
  * Zero-Trust Generative VTON synthesis client (ZERO local 2D/3D garment sticker fallback!).
  * 1. Requires explicit `privacyConsent === true` before touching the network.
  * 2. Client-side SHA-256 LRU cache (`sessionPersonStore`) -> instant return (`⚡ Tức thì từ bộ nhớ đệm`).
- * 3. `POST /bff/v1/tryon/synthesize` -> sanitized TryVibe MinIO presigned URL (`sanitizedMinioPresignedUrl`)
+ * 3. `POST /bff/v1/tryon/synthesize` -> owner-checked image route (`sanitizedMinioPresignedUrl`)
  *    either synchronously (`200 OK` cache hit) or asynchronously (`202 Accepted` + Socket.io/polling).
  * 4. If Generative VTON is temporarily unavailable or unconfigured, fails honestly without pasting
  *    distorted 2D/3D clothes over the customer's real portrait.
@@ -2105,6 +2207,7 @@ export async function synthesizeTryOn(
     requiresFullBodyFraming,
     mode,
     visionHints,
+    qualityMode,
     onStageChange,
     onProgress,
     signal,
@@ -2132,6 +2235,7 @@ export async function synthesizeTryOn(
     personFrame.frameHash,
     garments,
     'atelier',
+    qualityMode,
   );
 
   if (signal?.aborted) {
@@ -2207,6 +2311,7 @@ export async function synthesizeTryOn(
       ? { poseLandmarks: serializedPoseLandmarks }
       : {}),
     ...(visionHints ? { visionHints } : {}),
+    ...(qualityMode ? { qualityMode } : {}),
     garments: garments.map((g) => {
       const studioOrPrimaryUrl = g.garmentStudioDataUrl ?? g.garmentImageUrl;
       return {
@@ -2227,7 +2332,8 @@ export async function synthesizeTryOn(
   try {
     const res = await apiFetch<BffTryOnSynthesizeResponse>(SYNTHESIZE_ENDPOINT, {
       method: 'POST',
-      skipAuthRefresh: true,
+      skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+      timeoutMs: INITIAL_REQUEST_TIMEOUT_MS,
       signal: linked.signal,
       body: JSON.stringify(requestBody),
     });
@@ -2359,7 +2465,7 @@ export async function synthesizeTryOn(
         provider,
         providerBadge,
         activeTier: normalizeActiveTier(raw.activeTier),
-        resultDataUrl: resultUrl,
+        resultDataUrl: await loadTryOnResultImage(resultUrl, signal),
         latencyMs: Math.max(1, Math.round(nowMs() - startedAt)),
         cleanCollarApplied: true,
         jobId,
@@ -2445,6 +2551,494 @@ export async function synthesizeTryOn(
       'Không thể kết nối Cổng AI Tạo Sinh lúc này. Ảnh chân dung gốc của bạn được giữ nguyên (0 lượt bị trừ).',
       'GENERATIVE_PROVIDER_UNAVAILABLE',
     );
+  }
+}
+
+export interface LiveMirrorFrameRequestParams {
+  personImageDataUrl: string;
+  garments: TryOnSynthesisGarmentInput[];
+  lightingPreset?: 'morning' | 'atelier' | 'evening';
+  privacyConsent: boolean;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface LiveMirrorFrameResponse {
+  ok: boolean;
+  frameDataUrl: string;
+  width: number;
+  height: number;
+  latencyMs: number;
+  engine: string;
+  zeroPiiRamOnly: boolean;
+}
+
+/**
+ * Interactive local/CPU live mirror frame synthesis via
+ * `POST /bff/v1/storefront/tryon/live-frame` (Zero-PII RAM-only, 0 MinIO writes).
+ * Used cleanly on macOS Apple Silicon / non-CUDA machines when Cloud WebRTC isn't configured.
+ */
+export async function synthesizeLiveMirrorFrame(
+  params: LiveMirrorFrameRequestParams,
+): Promise<LiveMirrorFrameResponse> {
+  const {
+    personImageDataUrl,
+    garments,
+    lightingPreset = 'atelier',
+    privacyConsent,
+    headers,
+    signal,
+  } = params;
+
+  if (!privacyConsent) {
+    throw new TryOnSynthesisError(
+      'Vui lòng tích đồng ý bảo mật trước khi kích hoạt Gương Trực Tiếp.',
+      'PRIVACY_CONSENT_REQUIRED',
+    );
+  }
+
+  const timeoutMs = 22_000;
+  const linked = createLinkedSignal(signal, timeoutMs);
+  try {
+    const res = await apiFetch<Record<string, unknown>>(LIVE_FRAME_ENDPOINT, {
+      method: 'POST',
+      headers,
+      skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+      timeoutMs,
+      signal: linked.signal,
+      body: JSON.stringify({
+        personImageDataUrl,
+        lightingPreset,
+        privacyConsent: true as const,
+        garments: garments.slice(0, 3).map((g) => {
+          const studioOrPrimaryUrl = g.garmentStudioDataUrl ?? g.garmentImageUrl;
+          return {
+            productId: g.productId,
+            variantId: g.variantId,
+            slot: g.slot,
+            ...(g.garmentCategory ? { garmentCategory: g.garmentCategory } : {}),
+            name: g.name,
+            garmentImageUrl: studioOrPrimaryUrl,
+            cleanGarmentUrl768x1024: studioOrPrimaryUrl,
+            colorHex: g.colorHex,
+            colorName: g.colorName,
+          };
+        }),
+      }),
+    });
+
+    if (signal?.aborted) {
+      throw createAbortError('Đã dừng cập nhật khung hình Gương Trực Tiếp.');
+    }
+
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      const code = (res.error?.code ?? '').trim().toUpperCase() || 'LIVE_FRAME_FAILED';
+      const netDown = isNetworkUnreachableError(
+        res.status,
+        code,
+        res.error?.message,
+      );
+      throw new TryOnSynthesisError(
+        mapVietnameseErrorMessage(res.status, code, res.error?.message),
+        netDown ? 'BFF_UNREACHABLE' : code,
+        { statusCode: res.status, isNetworkUnreachable: netDown },
+      );
+    }
+
+    const raw = asRecord(res.data);
+    const frameDataUrl = pickString(raw, 'frameDataUrl', 'frame_data_url');
+    if (!frameDataUrl || !frameDataUrl.startsWith('data:image/')) {
+      throw new TryOnSynthesisError(
+        'Không nhận được khung hình thử đồ hợp lệ từ Gương Trực Tiếp.',
+        'LIVE_FRAME_INVALID_OUTPUT',
+      );
+    }
+
+    return {
+      ok: true,
+      frameDataUrl,
+      width: pickNumber(raw, 'width') ?? 576,
+      height: pickNumber(raw, 'height') ?? 768,
+      latencyMs: pickNumber(raw, 'latencyMs', 'latency_ms') ?? 0,
+      engine: pickString(raw, 'engine') ?? 'SELF_HOSTED_ONNX_CPU_LIVE',
+      zeroPiiRamOnly:
+        pickBoolean(raw, 'zeroPiiRamOnly', 'zero_pii_ram_only') ?? true,
+    };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+export interface FetchLiveGarmentRigParams {
+  garments: TryOnSynthesisGarmentInput[];
+  privacyConsent: boolean;
+  ambientFrameBase64?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface FetchTryOnDepthMapParams {
+  imageDataUrl: string;
+  clothType?: MotionReelClothType;
+  privacyConsent?: boolean;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+function normalizeAnchorPoint(
+  raw: unknown,
+  fallbackX: number,
+  fallbackY: number,
+): TryOnAnchorPoint {
+  const obj = asRecord(raw);
+  const x = pickNumber(obj, 'x');
+  const y = pickNumber(obj, 'y');
+  return {
+    x: typeof x === 'number' ? Math.max(0, Math.min(1, x)) : fallbackX,
+    y: typeof y === 'number' ? Math.max(0, Math.min(1, y)) : fallbackY,
+  };
+}
+
+function normalizeGarmentAnchorRig(raw: unknown): TryOnGarmentAnchorRig {
+  const obj = asRecord(raw);
+  const bounds = normalizeGarmentBounds(obj.garmentBounds ?? obj.garment_bounds);
+  return {
+    shoulderLeft: normalizeAnchorPoint(
+      obj.shoulderLeft ?? obj.shoulder_left,
+      bounds.x0 + (bounds.x1 - bounds.x0) * 0.24,
+      bounds.y0 + (bounds.y1 - bounds.y0) * 0.14,
+    ),
+    shoulderRight: normalizeAnchorPoint(
+      obj.shoulderRight ?? obj.shoulder_right,
+      bounds.x0 + (bounds.x1 - bounds.x0) * 0.76,
+      bounds.y0 + (bounds.y1 - bounds.y0) * 0.14,
+    ),
+    hipLeft: normalizeAnchorPoint(
+      obj.hipLeft ?? obj.hip_left,
+      bounds.x0 + (bounds.x1 - bounds.x0) * 0.28,
+      bounds.y1 - (bounds.y1 - bounds.y0) * 0.08,
+    ),
+    hipRight: normalizeAnchorPoint(
+      obj.hipRight ?? obj.hip_right,
+      bounds.x0 + (bounds.x1 - bounds.x0) * 0.72,
+      bounds.y1 - (bounds.y1 - bounds.y0) * 0.08,
+    ),
+    neckCenter: normalizeAnchorPoint(
+      obj.neckCenter ?? obj.neck_center,
+      (bounds.x0 + bounds.x1) * 0.5,
+      bounds.y0 + (bounds.y1 - bounds.y0) * 0.08,
+    ),
+    sleeveLeftTip: normalizeAnchorPoint(
+      obj.sleeveLeftTip ?? obj.sleeve_left_tip,
+      bounds.x0,
+      bounds.y0 + (bounds.y1 - bounds.y0) * 0.48,
+    ),
+    sleeveRightTip: normalizeAnchorPoint(
+      obj.sleeveRightTip ?? obj.sleeve_right_tip,
+      bounds.x1,
+      bounds.y0 + (bounds.y1 - bounds.y0) * 0.48,
+    ),
+    garmentBounds: bounds,
+  };
+}
+
+const LIVE_RIG_Z_ORDER: Record<TryOnGarmentSlot, number> = {
+  lower: 1,
+  onePiece: 2,
+  upper: 3,
+  outerwear: 4,
+};
+
+function normalizeRigLayer(
+  rawItem: unknown,
+  fallbackSlot: TryOnGarmentSlot,
+): TryOnLiveGarmentRigLayer | null {
+  const obj = asRecord(rawItem);
+  const garmentRgbaDataUrl = pickString(
+    obj,
+    'garmentRgbaDataUrl',
+    'garment_rgba_data_url',
+  );
+  if (!garmentRgbaDataUrl) return null;
+
+  const slot = normalizeDetectedSlot(obj.slot, fallbackSlot);
+  const meshRaw = asRecord(obj.meshGrid ?? obj.mesh_grid);
+  const cols = Math.max(
+    4,
+    Math.min(20, Math.round(pickNumber(meshRaw, 'cols') ?? 10)),
+  );
+  const rows = Math.max(
+    4,
+    Math.min(28, Math.round(pickNumber(meshRaw, 'rows') ?? 14)),
+  );
+  const productId = pickString(obj, 'productId', 'product_id');
+  const variantId = pickString(obj, 'variantId', 'variant_id');
+  const name = pickString(obj, 'name');
+
+  return {
+    ...(productId ? { productId } : {}),
+    ...(variantId ? { variantId } : {}),
+    ...(name ? { name } : {}),
+    slot,
+    zOrder: pickNumber(obj, 'zOrder', 'z_order') ?? LIVE_RIG_Z_ORDER[slot],
+    sleeveStyle: normalizeSleeveStyle(obj.sleeveStyle ?? obj.sleeve_style),
+    garmentRgbaDataUrl,
+    anchorRig: normalizeGarmentAnchorRig(obj.anchorRig ?? obj.anchor_rig ?? obj),
+    meshGrid: { cols, rows },
+    luminanceMean: normalizeGarmentLuminanceMean(
+      pickNumber(obj, 'luminanceMean', 'luminance_mean'),
+    ),
+  };
+}
+
+/**
+ * Fetches clean EXIF-free 768x1024 RGBA garment cutouts + anatomical anchor rigs
+ * from `POST /bff/v1/storefront/tryon/live-garment-rig` (Zero-PII RAM-only, 25s timeout)
+ * for smooth 30–60 FPS AR Live Mirror mesh deformation.
+ */
+export async function fetchLiveGarmentRig(
+  params: FetchLiveGarmentRigParams,
+): Promise<TryOnLiveGarmentRigResponse> {
+  const { garments, privacyConsent, ambientFrameBase64, headers, signal } =
+    params;
+
+  if (!privacyConsent) {
+    throw new TryOnSynthesisError(
+      'Vui lòng tích đồng ý bảo mật trước khi kích hoạt Gương AR 60 FPS.',
+      'PRIVACY_CONSENT_REQUIRED',
+    );
+  }
+
+  const timeoutMs = 25_000;
+  const linked = createLinkedSignal(signal, timeoutMs);
+  try {
+    const guestHeaders: Record<string, string> =
+      typeof window !== 'undefined'
+        ? { [HTTP_HEADERS.GUEST_SESSION_ID]: getOrCreateGuestSessionId() }
+        : {};
+
+    const res = await apiFetch<Record<string, unknown>>(
+      LIVE_GARMENT_RIG_ENDPOINT,
+      {
+        method: 'POST',
+        headers: {
+          ...guestHeaders,
+          ...(headers ?? {}),
+        },
+        skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+        timeoutMs,
+        signal: linked.signal,
+        body: JSON.stringify({
+          privacyConsent: true as const,
+          ...(ambientFrameBase64 ? { ambientFrameBase64 } : {}),
+          garments: garments.slice(0, 3).map((g) => ({
+            productId: g.productId,
+            variantId: g.variantId,
+            slot: g.slot,
+            ...(g.garmentCategory ? { garmentCategory: g.garmentCategory } : {}),
+            name: g.name,
+            garmentImageUrl: g.garmentStudioDataUrl ?? g.garmentImageUrl,
+            ...(g.garmentRgbaDataUrl
+              ? { garmentRgbaDataUrl: g.garmentRgbaDataUrl }
+              : {}),
+            ...(g.sleeveStyle ? { sleeveStyle: g.sleeveStyle } : {}),
+            colorHex: g.colorHex,
+            colorName: g.colorName,
+          })),
+        }),
+      },
+    );
+
+    if (signal?.aborted) {
+      throw createAbortError('Đã hủy nạp bộ khung trang phục Gương AR 60 FPS.');
+    }
+
+    if (linked.didTimeout() && !res.ok && res.status === 0) {
+      throw new TryOnSynthesisError(
+        mapVietnameseErrorMessage(504, 'TRYON_REQUEST_TIMEOUT', undefined),
+        'TRYON_REQUEST_TIMEOUT',
+        { statusCode: 504, isNetworkUnreachable: false, quotaRefunded: false },
+      );
+    }
+
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      const code =
+        (res.error?.code ?? '').trim().toUpperCase() || 'LIVE_GARMENT_RIG_FAILED';
+      const netDown = isNetworkUnreachableError(
+        res.status,
+        code,
+        res.error?.message,
+      );
+      throw new TryOnSynthesisError(
+        mapVietnameseErrorMessage(res.status, code, res.error?.message),
+        netDown ? 'BFF_UNREACHABLE' : code,
+        { statusCode: res.status, isNetworkUnreachable: netDown },
+      );
+    }
+
+    const raw = asRecord(res.data);
+    const rawLayers = Array.isArray(raw.layers) ? raw.layers : [];
+    const normalizedLayers = rawLayers
+      .map((item, idx) =>
+        normalizeRigLayer(item, garments[idx]?.slot ?? 'upper'),
+      )
+      .filter((layer): layer is TryOnLiveGarmentRigLayer => layer !== null)
+      .sort((a, b) => a.zOrder - b.zOrder);
+
+    const parsedPrimary =
+      normalizeRigLayer(
+        raw.primaryRig ?? raw.primary_rig,
+        garments[0]?.slot ?? 'upper',
+      ) ??
+      normalizedLayers[0] ??
+      null;
+
+    return {
+      ok: pickBoolean(raw, 'ok') ?? normalizedLayers.length > 0,
+      layers: normalizedLayers,
+      primaryRig: parsedPrimary,
+      latencyMs: pickNumber(raw, 'latencyMs', 'latency_ms') ?? 0,
+      engine: pickString(raw, 'engine') ?? 'SELF_HOSTED_CPU_RIG',
+      zeroPiiRamOnly:
+        pickBoolean(raw, 'zeroPiiRamOnly', 'zero_pii_ram_only') ?? true,
+    };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+/**
+ * Computes a real `Depth-Anything-V2` 3D depth map + `SegFormer` cloth-only & person masks
+ * via `POST /bff/v1/storefront/tryon/depth-map` (Zero-PII RAM-only, 30s timeout)
+ * to power the real-time 60 FPS WebGL2 `DepthMotionVideoPlayer`.
+ */
+export async function fetchTryOnDepthMap(
+  params: FetchTryOnDepthMapParams,
+): Promise<TryOnDepthMapResponse> {
+  const {
+    imageDataUrl,
+    clothType = 'upper',
+    privacyConsent = true,
+    headers,
+    signal,
+  } = params;
+
+  if (!privacyConsent) {
+    throw new TryOnSynthesisError(
+      'Vui lòng tích đồng ý bảo mật trước khi tạo bản đồ chiều sâu 3D.',
+      'PRIVACY_CONSENT_REQUIRED',
+    );
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError('Đã hủy tạo bản đồ chiều sâu 3D.');
+  }
+
+  const timeoutMs = 30_000;
+  const linked = createLinkedSignal(signal, timeoutMs);
+  try {
+    const imageBase64 = await convertImageSourceToBase64DataUrl(
+      imageDataUrl,
+      linked.signal,
+    );
+
+    if (signal?.aborted) {
+      throw createAbortError('Đã hủy tạo bản đồ chiều sâu 3D.');
+    }
+
+    const guestHeaders: Record<string, string> =
+      typeof window !== 'undefined'
+        ? { [HTTP_HEADERS.GUEST_SESSION_ID]: getOrCreateGuestSessionId() }
+        : {};
+
+    const res = await apiFetch<Record<string, unknown>>(DEPTH_MAP_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        ...guestHeaders,
+        ...(headers ?? {}),
+      },
+      skipAuthRefresh: shouldSkipAuthRefreshForTryOn(),
+      timeoutMs,
+      signal: linked.signal,
+      body: JSON.stringify({
+        imageBase64,
+        clothType,
+        privacyConsent: true as const,
+      }),
+    });
+
+    if (signal?.aborted) {
+      throw createAbortError('Đã hủy tạo bản đồ chiều sâu 3D.');
+    }
+
+    if (linked.didTimeout() && !res.ok && res.status === 0) {
+      throw new TryOnSynthesisError(
+        mapVietnameseErrorMessage(504, 'TRYON_REQUEST_TIMEOUT', undefined),
+        'TRYON_REQUEST_TIMEOUT',
+        { statusCode: 504, isNetworkUnreachable: false, quotaRefunded: false },
+      );
+    }
+
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      const code =
+        (res.error?.code ?? '').trim().toUpperCase() || 'DEPTH_MAP_FAILED';
+      const netDown = isNetworkUnreachableError(
+        res.status,
+        code,
+        res.error?.message,
+      );
+      throw new TryOnSynthesisError(
+        mapVietnameseErrorMessage(res.status, code, res.error?.message),
+        netDown ? 'BFF_UNREACHABLE' : code,
+        { statusCode: res.status, isNetworkUnreachable: netDown },
+      );
+    }
+
+    const raw = asRecord(res.data);
+    const depthMapDataUrl = pickString(
+      raw,
+      'depthMapDataUrl',
+      'depth_map_data_url',
+    );
+    const clothMaskDataUrl = pickString(
+      raw,
+      'clothMaskDataUrl',
+      'cloth_mask_data_url',
+    );
+    const personMaskDataUrl =
+      pickString(raw, 'personMaskDataUrl', 'person_mask_data_url') ??
+      clothMaskDataUrl;
+
+    if (
+      !depthMapDataUrl ||
+      !depthMapDataUrl.startsWith('data:image/') ||
+      !clothMaskDataUrl ||
+      !clothMaskDataUrl.startsWith('data:image/') ||
+      !personMaskDataUrl
+    ) {
+      throw new TryOnSynthesisError(
+        'Dữ liệu bản đồ chiều sâu 3D trả về không hợp lệ.',
+        'DEPTH_MAP_INVALID_OUTPUT',
+        { statusCode: res.status },
+      );
+    }
+
+    return {
+      ok: pickBoolean(raw, 'ok') ?? true,
+      depthMapDataUrl,
+      clothMaskDataUrl,
+      personMaskDataUrl,
+      width: pickNumber(raw, 'width') ?? 384,
+      height: pickNumber(raw, 'height') ?? 512,
+      depthBackend:
+        pickString(raw, 'depthBackend', 'depth_backend') ??
+        'depth_anything_v2_onnx',
+      latencyMs: pickNumber(raw, 'latencyMs', 'latency_ms') ?? 0,
+      zeroPiiRamOnly:
+        pickBoolean(raw, 'zeroPiiRamOnly', 'zero_pii_ram_only') ?? true,
+    };
+  } finally {
+    linked.cleanup();
   }
 }
 

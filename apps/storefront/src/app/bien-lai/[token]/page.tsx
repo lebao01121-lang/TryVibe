@@ -7,9 +7,9 @@ interface ReceiptVerifyPageProps {
 }
 
 export const metadata: Metadata = {
-  title: 'Xác thực Biên lai Điện tử (QR) · TryVibe Fashion Atelier',
+  title: 'Xác thực Biên lai Điện tử (QR) · TryVibe Fashion Store',
   description:
-    'Kiểm tra tính toàn vẹn và chữ ký số HMAC-SHA256 của Biên lai mua hàng TryVibe Fashion Atelier trực tuyến.',
+    'Kiểm tra tính toàn vẹn, chữ ký số HMAC-SHA256 và thông tin bảo hành điện tử 365 ngày của Biên lai mua hàng TryVibe Fashion Store trực tuyến.',
   robots: {
     index: false,
     follow: false,

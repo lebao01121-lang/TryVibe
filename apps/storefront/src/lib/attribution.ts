@@ -1,4 +1,5 @@
 import { apiFetch } from './api-client';
+import { normalizeMediaUrl, rewriteMinioUrlsDeep } from './media-url';
 
 export const ATTRIBUTION_COOKIE_NAME = 'tv_attrib_v1';
 const ATTRIBUTION_COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
@@ -51,11 +52,14 @@ export interface PixelEventPayloadInput {
   utmCampaign?: string;
 }
 
+let attributionIdSequence = 0;
+
 function generateId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}-${crypto.randomUUID()}`;
   }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  attributionIdSequence += 1;
+  return `${prefix}-${Date.now()}-${attributionIdSequence.toString(36)}`;
 }
 
 export function getOrCreateVisitorHash(): string {
@@ -243,10 +247,16 @@ export function recordRecentlyViewedProduct(
     const existing: RecentlyViewedProductItem[] = raw
       ? (JSON.parse(raw) as RecentlyViewedProductItem[])
       : [];
-    const safeList = Array.isArray(existing) ? existing : [];
+    const safeList = Array.isArray(existing)
+      ? rewriteMinioUrlsDeep(existing)
+      : [];
     const filtered = safeList.filter((entry) => entry && entry.slug !== item.slug);
     const updated: RecentlyViewedProductItem[] = [
-      { ...item, viewedAt: new Date().toISOString() },
+      {
+        ...item,
+        imageUrl: normalizeMediaUrl(item.imageUrl) ?? item.imageUrl,
+        viewedAt: new Date().toISOString(),
+      },
       ...filtered,
     ].slice(0, MAX_RECENTLY_VIEWED);
     window.localStorage.setItem(
@@ -255,29 +265,5 @@ export function recordRecentlyViewedProduct(
     );
   } catch {
     // Ignore storage restrictions
-  }
-}
-
-export function loadRecentlyViewedProducts(
-  excludeSlug?: string,
-  limit = 6,
-): RecentlyViewedProductItem[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(RECENTLY_VIEWED_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as RecentlyViewedProductItem[];
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item) =>
-          item &&
-          typeof item.slug === 'string' &&
-          item.slug.length > 0 &&
-          (!excludeSlug || item.slug !== excludeSlug),
-      )
-      .slice(0, limit);
-  } catch {
-    return [];
   }
 }

@@ -58,8 +58,8 @@ const BURST_INTERVAL_MS = 120;
 
 const SLOT_BADGE_LABELS: Record<TryOnGarmentSlot, string> = {
   upper: 'Áo thân trên',
-  lower: 'Quần · Chân váy',
-  onePiece: 'Đầm nguyên bộ',
+  lower: 'Quần Nam',
+  onePiece: 'Set phối đồng bộ',
   outerwear: 'Áo khoác ngoài',
 };
 
@@ -70,10 +70,10 @@ const SLEEVE_STYLE_LABELS: Record<GarmentSleeveStyle, string> = {
 };
 
 const SLOT_DEFAULT_NAMES: Record<TryOnGarmentSlot, string> = {
-  upper: 'Áo thật quét qua Cam',
-  lower: 'Quần · Chân váy quét qua Cam',
-  onePiece: 'Đầm nguyên bộ quét qua Cam',
-  outerwear: 'Áo khoác thật quét qua Cam',
+  upper: 'Áo Nam quét qua Cam',
+  lower: 'Quần Nam quét qua Cam',
+  onePiece: 'Set phối Nam quét qua Cam',
+  outerwear: 'Áo khoác Nam quét qua Cam',
 };
 
 interface BurstFrameCandidate {
@@ -201,7 +201,7 @@ function sleepMs(ms: number): Promise<void> {
  * - Framing brackets + 1.5s steady auto-capture countdown + manual `"Quét ngay"` button
  * - 3-frame rapid burst (`120ms` apart) -> selects frame with highest Sobel gradient sharpness
  * - Sends to `POST /bff/v1/storefront/tryon/garment/scan` to strip hands & room background 100%
- * - Displays clean RGBA garment preview + detected slot badge (`Áo thân trên` / `Quần · Chân váy` / `Đầm nguyên bộ`)
+ * - Displays clean RGBA garment preview + detected slot badge (`Áo thân trên` / `Quần Nam` / `Set phối đồng bộ`)
  *   and equips directly onto the active Live Mirror or Static Mirror!
  */
 export function CameraGarmentScannerOverlay({
@@ -230,6 +230,7 @@ export function CameraGarmentScannerOverlay({
   const ownedStreamRef = useRef<MediaStream | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scanningLockRef = useRef(false);
+  const camScanSequenceRef = useRef(0);
 
   useEffect(() => {
     setMounted(true);
@@ -529,9 +530,8 @@ export function CameraGarmentScannerOverlay({
 
   const handleEquipScannedGarment = useCallback(() => {
     if (!scanResult) return;
-    const uniqueId = `${CUSTOM_GARMENT_ID_PREFIX}camscan-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 6)}`;
+    camScanSequenceRef.current += 1;
+    const uniqueId = `${CUSTOM_GARMENT_ID_PREFIX}camscan-${Date.now()}-${camScanSequenceRef.current.toString(36)}`;
     const payload: TryOnDragGarmentPayload = {
       productId: uniqueId,
       variantId: `${uniqueId}-v1`,
@@ -542,7 +542,7 @@ export function CameraGarmentScannerOverlay({
       sleeveStyle: scanResult.sleeveStyle,
       garmentBounds: scanResult.garmentBounds,
       colorName: `${SLOT_BADGE_LABELS[selectedSlot]} · ${SLEEVE_STYLE_LABELS[scanResult.sleeveStyle]}`,
-      colorHex: '#EBCF8F',
+      colorHex: '#E5E5E5',
       slot: selectedSlot,
       garmentCategory: mapSlotToTryOnCategory(selectedSlot),
     };
@@ -560,16 +560,16 @@ export function CameraGarmentScannerOverlay({
       role="dialog"
       aria-modal="true"
       aria-label="Quét Áo Thật Qua Camera"
-      className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#0E0907]/85 p-3 backdrop-blur-md sm:p-5"
+      className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#09090B]/85 p-3 backdrop-blur-md sm:p-5"
     >
-      <div className="relative flex max-h-[92svh] w-full max-w-[440px] flex-col overflow-hidden rounded-3xl border border-[#B08A4A]/55 bg-[#18110D] text-[#FBF7EF] shadow-[0_32px_90px_rgba(0,0,0,0.92)]">
+      <div className="relative flex max-h-[92svh] w-full max-w-[440px] flex-col overflow-hidden rounded-3xl border border-[#FFFFFF]/55 bg-[#18181B] text-[#FFFFFF] shadow-[0_32px_90px_rgba(0,0,0,0.92)]">
         {/* Luxury Atelier Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-[#B08A4A]/28 bg-[#1E1510] px-4 py-3">
+        <div className="flex items-center justify-between gap-2 border-b border-[#FFFFFF]/28 bg-[#18181B] px-4 py-3">
           <div className="min-w-0">
-            <p className="text-[9.5px] font-semibold tracking-[0.18em] uppercase text-[#EBCF8F]">
+            <p className="text-[9.5px] font-semibold tracking-[0.18em] uppercase text-[#FFFFFF]">
               TryVibe AI · Quét Trang Phục
             </p>
-            <h3 className="truncate font-editorial text-lg font-light text-[#FBF7EF]">
+            <h3 className="truncate font-editorial text-lg font-light text-[#FFFFFF]">
               📷 Quét Áo / Quần Thật Qua Cam
             </h3>
           </div>
@@ -580,7 +580,7 @@ export function CameraGarmentScannerOverlay({
                 type="button"
                 onClick={() => setMirrorView((m) => !m)}
                 title="Đảo chiều gương nếu áo có chữ in trước ngực"
-                className="cursor-pointer rounded-full border border-[#B08A4A]/40 bg-[#251A14] px-2.5 py-1 text-[10px] text-[#EBD9B4] transition-colors hover:border-[#EBCF8F] hover:text-[#EBCF8F]"
+                className="cursor-pointer rounded-full border border-[#FFFFFF]/40 bg-[#27272A] px-2.5 py-1 text-[10px] text-[#E5E5E5] transition-colors hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
               >
                 {mirrorView ? '⇄ Lật chữ' : '⇄ Gương'}
               </button>
@@ -590,7 +590,7 @@ export function CameraGarmentScannerOverlay({
               data-testid="camera-garment-scanner-close-btn"
               onClick={onClose}
               aria-label="Đóng cửa sổ quét áo"
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-[#B08A4A]/40 bg-[#251A14] text-xs text-[#FBF7EF]/85 transition-colors hover:border-[#EBCF8F] hover:bg-[#EBCF8F] hover:text-[#1C1410]"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-[#FFFFFF]/40 bg-[#27272A] text-xs text-[#FFFFFF]/85 transition-colors hover:border-[#FFFFFF] hover:bg-[#FFFFFF] hover:text-[#111111]"
             >
               ✕
             </button>
@@ -598,7 +598,7 @@ export function CameraGarmentScannerOverlay({
         </div>
 
         {/* 3:4 Framing / Extracted RGBA Preview Stage */}
-        <div className="relative mx-auto aspect-[3/4] w-full max-h-[60svh] overflow-hidden bg-[#110C09]">
+        <div className="relative mx-auto aspect-[3/4] w-full max-h-[60svh] overflow-hidden bg-[#111214]">
           {/* Live Camera Feed */}
           <video
             ref={videoRef}
@@ -624,7 +624,7 @@ export function CameraGarmentScannerOverlay({
                 <path
                   d="M28 56 V24 H60 M240 24 H272 V56 M28 344 V376 H60 M240 376 H272 V344"
                   fill="none"
-                  stroke="#EBCF8F"
+                  stroke="#FFFFFF"
                   strokeWidth="2.4"
                   strokeLinecap="round"
                 />
@@ -635,15 +635,15 @@ export function CameraGarmentScannerOverlay({
                   height="352"
                   rx="16"
                   fill="none"
-                  stroke="rgba(235, 207, 143, 0.26)"
+                  stroke="rgba(255, 255, 255, 0.24)"
                   strokeWidth="1"
                   strokeDasharray="5 6"
                 />
               </svg>
 
               {/* Top Instruction Pill */}
-              <div className="relative z-10 mx-auto max-w-[340px] rounded-2xl border border-[#EBCF8F]/50 bg-[#1C1410]/88 px-3.5 py-2 text-center shadow-xl backdrop-blur-md">
-                <p className="text-[11px] leading-snug font-medium text-[#FBF7EF]">
+              <div className="relative z-10 mx-auto max-w-[340px] rounded-2xl border border-[#FFFFFF]/50 bg-[#111214]/88 px-3.5 py-2 text-center shadow-xl backdrop-blur-md">
+                <p className="text-[11px] leading-snug font-medium text-[#FFFFFF]">
                   Giơ phẳng chiếc áo / quần thật (hoặc ảnh trên điện thoại) vào
                   khung — Tự động tách nền sau 1.5s
                 </p>
@@ -653,15 +653,15 @@ export function CameraGarmentScannerOverlay({
               {phase === 'burst_scanning' ? (
                 <div
                   data-testid="camera-garment-scanner-loading"
-                  className="relative z-10 mx-auto my-auto flex max-w-[300px] flex-col items-center gap-2.5 rounded-2xl border border-[#EBCF8F]/60 bg-[#1C1410]/92 px-5 py-4 text-center shadow-2xl backdrop-blur-md"
+                  className="relative z-10 mx-auto my-auto flex max-w-[300px] flex-col items-center gap-2.5 rounded-2xl border border-[#FFFFFF]/60 bg-[#111214]/92 px-5 py-4 text-center shadow-2xl backdrop-blur-md"
                 >
-                  <span className="h-7 w-7 animate-spin rounded-full border-2 border-[#EBCF8F]/25 border-t-[#EBCF8F]" />
-                  <p className="text-xs font-medium text-[#EBCF8F]">
+                  <span className="h-7 w-7 animate-spin rounded-full border-2 border-[#FFFFFF]/25 border-t-[#FFFFFF]" />
+                  <p className="text-xs font-medium text-[#FFFFFF]">
                     {burstProgressText}
                   </p>
                 </div>
               ) : autoScanEnabled && autoHoldPct > 0 ? (
-                <div className="relative z-10 mx-auto mt-auto mb-2 flex items-center gap-2 rounded-full border border-[#EBCF8F]/70 bg-[#1C1410]/90 px-3.5 py-1 text-[10.5px] font-medium text-[#EBCF8F] shadow-lg backdrop-blur-md">
+                <div className="relative z-10 mx-auto mt-auto mb-2 flex items-center gap-2 rounded-full border border-[#FFFFFF]/70 bg-[#111214]/90 px-3.5 py-1 text-[10.5px] font-medium text-[#FFFFFF] shadow-lg backdrop-blur-md">
                   <span className="h-2 w-2 animate-ping rounded-full bg-emerald-400" />
                   <span>Giữ yên trang phục... {autoHoldPct}%</span>
                 </div>
@@ -673,12 +673,12 @@ export function CameraGarmentScannerOverlay({
           {phase === 'preview' && scanResult ? (
             <div
               data-testid="camera-garment-scanner-preview"
-              className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-[radial-gradient(circle_at_50%_38%,#2E2219_0%,#19120E_68%,#100B08_100%)] p-4"
+              className="relative z-20 flex h-full w-full flex-col items-center justify-between bg-[radial-gradient(circle_at_50%_38%,#27272A_0%,#18181B_68%,#111214_100%)] p-4"
             >
               <div className="flex w-full flex-wrap items-center justify-between gap-1.5">
                 <span
                   data-testid="camera-garment-detected-slot-badge"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F] bg-[#2B2019]/95 px-3 py-1 text-[10.5px] font-semibold text-[#EBCF8F] shadow-md"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#FFFFFF] bg-[#27272A]/95 px-3 py-1 text-[10.5px] font-semibold text-[#FFFFFF] shadow-md"
                 >
                   <span>✦</span>
                   <span>{SLOT_BADGE_LABELS[selectedSlot]}</span>
@@ -711,8 +711,8 @@ export function CameraGarmentScannerOverlay({
                       onClick={() => setSelectedSlot(slotOpt)}
                       className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[10px] transition-colors ${
                         active
-                          ? 'border-[#EBCF8F] bg-[#EBCF8F] font-semibold text-[#1C1410]'
-                          : 'border-[#B08A4A]/35 bg-[#221813] text-[#EBD9B4] hover:border-[#EBCF8F]'
+                          ? 'border-[#FFFFFF] bg-[#FFFFFF] font-semibold text-[#111111]'
+                          : 'border-[#FFFFFF]/35 bg-[#18181B] text-[#E5E5E5] hover:border-[#FFFFFF]'
                       }`}
                     >
                       {SLOT_BADGE_LABELS[slotOpt]}
@@ -725,11 +725,11 @@ export function CameraGarmentScannerOverlay({
 
           {/* Honest Error / Retry Overlay */}
           {phase === 'error' ? (
-            <div className="relative z-20 flex h-full w-full flex-col items-center justify-center gap-3 bg-[#16100C]/92 p-5 text-center backdrop-blur-md">
-              <span className="flex h-11 w-11 items-center justify-center rounded-full border border-amber-400/50 bg-amber-950/60 text-lg text-amber-300">
+            <div className="relative z-20 flex h-full w-full flex-col items-center justify-center gap-3 bg-[#111214]/92 p-5 text-center backdrop-blur-md">
+              <span className="flex h-11 w-11 items-center justify-center rounded-full border border-[#C81E1E]/60 bg-[#C81E1E]/20 text-lg text-[#FCA5A5]">
                 !
               </span>
-              <p className="max-w-[310px] text-xs leading-relaxed text-amber-100">
+              <p className="max-w-[310px] text-xs leading-relaxed text-[#E5E5E5]">
                 {errorMessage ||
                   'Chưa nhận diện rõ chiếc áo/quần — hãy giơ phẳng vào giữa khung hình đủ sáng.'}
               </p>
@@ -740,7 +740,7 @@ export function CameraGarmentScannerOverlay({
                     setErrorMessage(null);
                     setPhase('framing');
                   }}
-                  className="cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] to-[#B08A4A] px-4 py-2 text-xs font-semibold text-[#1C1410]"
+                  className="cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-4 py-2 text-xs font-semibold text-[#111111]"
                 >
                   Quét lại ngay
                 </button>
@@ -750,7 +750,7 @@ export function CameraGarmentScannerOverlay({
         </div>
 
         {/* Footer Action Bar */}
-        <div className="flex flex-col gap-2 border-t border-[#B08A4A]/28 bg-[#1E1510] px-4 py-3">
+        <div className="flex flex-col gap-2 border-t border-[#FFFFFF]/28 bg-[#18181B] px-4 py-3">
           {phase === 'preview' && scanResult ? (
             <div className="flex items-center gap-2">
               <button
@@ -759,7 +759,7 @@ export function CameraGarmentScannerOverlay({
                   setScanResult(null);
                   setPhase('framing');
                 }}
-                className="cursor-pointer rounded-full border border-[#B08A4A]/45 bg-[#261B14] px-3.5 py-2 text-xs font-medium text-[#EBD9B4] transition-colors hover:border-[#EBCF8F] hover:text-[#FBF7EF]"
+                className="cursor-pointer rounded-full border border-[#FFFFFF]/45 bg-[#27272A] px-3.5 py-2 text-xs font-medium text-[#E5E5E5] transition-colors hover:border-[#FFFFFF] hover:text-[#FFFFFF]"
               >
                 ↺ Quét lại
               </button>
@@ -767,7 +767,7 @@ export function CameraGarmentScannerOverlay({
                 type="button"
                 data-testid="camera-garment-equip-btn"
                 onClick={handleEquipScannedGarment}
-                className="flex-1 cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-4 py-2 text-xs font-semibold tracking-[0.06em] uppercase text-[#1C1410] shadow-lg transition-all hover:brightness-105"
+                className="flex-1 cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-4 py-2 text-xs font-semibold tracking-[0.06em] uppercase text-[#111111] shadow-lg transition-all hover:brightness-105"
               >
                 ✦ Mặc ngay lên Gương AI
               </button>
@@ -780,8 +780,8 @@ export function CameraGarmentScannerOverlay({
                 onClick={() => setAutoScanEnabled((v) => !v)}
                 className={`cursor-pointer rounded-full border px-3 py-1.5 font-mono text-[10px] transition-colors ${
                   autoScanEnabled
-                    ? 'border-[#EBCF8F]/60 bg-[#2B2019] text-[#EBCF8F]'
-                    : 'border-[#B08A4A]/30 bg-[#17110D] text-[#EBD9B4]/70'
+                    ? 'border-[#FFFFFF]/60 bg-[#27272A] text-[#FFFFFF]'
+                    : 'border-[#FFFFFF]/30 bg-[#111214] text-[#E5E5E5]/70'
                 }`}
               >
                 {autoScanEnabled ? '✓ Tự chụp 1.5s: Bật' : 'Tự chụp 1.5s: Tắt'}
@@ -792,7 +792,7 @@ export function CameraGarmentScannerOverlay({
                 data-testid="camera-garment-scan-now-btn"
                 disabled={!cameraReady || phase === 'burst_scanning'}
                 onClick={() => void executeBurstScan()}
-                className="flex-1 cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2 text-xs font-semibold tracking-[0.08em] uppercase text-[#1C1410] shadow-md transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex-1 cursor-pointer rounded-full bg-[#FFFFFF] hover:bg-[#E5E5E5] px-5 py-2 text-xs font-semibold tracking-[0.08em] uppercase text-[#111111] shadow-md transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 📷 Quét ngay
               </button>

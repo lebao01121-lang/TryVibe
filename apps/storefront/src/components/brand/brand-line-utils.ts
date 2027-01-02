@@ -333,6 +333,6 @@ export function formatBrandTypeLabelVi(brandType: BrandType): string {
       return 'Phiên bản Hợp tác Giới hạn';
     case BrandType.IN_HOUSE_ATELIER:
     default:
-      return 'Thương hiệu Độc quyền Atelier';
+      return 'Thương hiệu Độc quyền TryVibe Fashion Store';
   }
 }

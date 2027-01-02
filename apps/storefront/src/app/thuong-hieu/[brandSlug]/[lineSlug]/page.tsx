@@ -1,13 +1,17 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
-import { BrandProductLineClient } from '@/components/brand/BrandProductLineClient';
+import { notFound, redirect } from 'next/navigation';
+import { BRAND_IDENTITY } from '@atelier/contracts';
 import { InnerPageFrame } from '@/components/layout/InnerPageFrame';
 import {
   fetchActiveFlashSales,
   fetchStorefrontBrandLineDetail,
   getSiteBaseUrl,
 } from '@/lib/bootstrap';
-import { getPrimaryVariantImage } from '@/lib/catalog-data';
+import {
+  getPrimaryVariantImage,
+  resolveYaMeBrandCoverUrl,
+  resolveYaMeProductLineBannerUrl,
+} from '@/lib/catalog-data';
 import {
   buildBrandJsonLd,
   buildBreadcrumbListJsonLd,
@@ -15,6 +19,7 @@ import {
   buildItemListJsonLd,
   serializeSafeJsonLd,
 } from '@/lib/seo-jsonld';
+import { YaMeBrandLineClient } from '../../_components/YaMeBrandLineClient';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,13 +46,10 @@ export async function generateMetadata({
   const description =
     line.taglineVi?.trim() ||
     line.storyVi?.trim() ||
-    `Khám phá trọn bộ thiết kế dòng ${line.nameVi} từ ${brand.name} — sẵn kho XS–XL, sào đồ 3D và Phòng Thử Đồ AI TryVibe.`;
+    `Khám phá trọn bộ thiết kế Nam dòng ${line.nameVi} từ ${brand.name} — phom F1–F5 (S–XXL), quần 29–36, giày 39–45, sào đồ 3D và Phòng Thử Đồ 3D TryVibe.`;
   const ogImage =
-    line.heroBannerUrl ||
-    brand.coverImageUrl ||
-    (detail.products[0]
-      ? getPrimaryVariantImage(detail.products[0], 0).lookbookUrl
-      : undefined);
+    resolveYaMeProductLineBannerUrl(line.slug, line.heroBannerUrl) ||
+    resolveYaMeBrandCoverUrl(brand.coverImageUrl);
 
   return {
     title: `${line.nameVi} · ${brand.name} | TryVibe Fashion Store`,
@@ -71,6 +73,12 @@ export default async function BrandProductLinePage({
   params,
 }: BrandProductLinePageProps) {
   const { brandSlug, lineSlug } = await params;
+
+  if (BRAND_IDENTITY.legacyBrandSlugs.includes(brandSlug.trim().toLowerCase())) {
+    redirect(
+      `/thuong-hieu/${encodeURIComponent(BRAND_IDENTITY.defaultBrandSlug)}/${encodeURIComponent(lineSlug)}`,
+    );
+  }
 
   const [detail, flashSalesSettled] = await Promise.all([
     fetchStorefrontBrandLineDetail(brandSlug, lineSlug),
@@ -138,7 +146,7 @@ export default async function BrandProductLinePage({
           ]),
         }}
       />
-      <BrandProductLineClient
+      <YaMeBrandLineClient
         detail={detail}
         initialFlashSales={flashSalesSettled}
       />

@@ -5,6 +5,7 @@ import { useMemo, useRef, useState } from 'react';
 import type { EditorialArticle } from '@atelier/contracts';
 import { PaginationBar } from '@/components/PaginationBar';
 import { usePagination } from '@/hooks/usePagination';
+import { normalizeMediaUrl } from '@/lib/media-url';
 
 export interface EditorialListClientProps {
   initialArticles: EditorialArticle[];
@@ -123,54 +124,50 @@ export function EditorialListClient({
   return (
     <div
       data-testid="editorial-list-page"
-      className="mx-auto max-w-7xl px-6 py-10 lg:px-10"
+      className="mx-auto max-w-7xl bg-[#FFFFFF] px-6 py-8 text-[#111111] lg:px-10"
     >
       {/* Breadcrumb */}
-      <nav aria-label="Breadcrumb" className="mb-5 text-xs text-[#7A6A5B]">
-        <Link href="/" className="hover:text-[#8A672C]">
+      <nav aria-label="Breadcrumb" className="mb-5 text-xs text-[#666660]">
+        <Link href="/" className="transition-colors hover:text-[#111111]">
           Trang chủ
         </Link>{' '}
-        / <span className="text-[#1C1410]">Lookbook &amp; Cảm hứng</span>
+        / <span className="font-medium text-[#111111]">Mặc Sao Cho Đúng Gu</span>
       </nav>
 
-      {/* Editorial Magazine Hero Banner */}
-      <section className="relative overflow-hidden rounded-[32px] border border-[#B08A4A]/35 bg-[#1C1410] px-7 py-10 text-[#FBF7EF] shadow-xl sm:px-12 sm:py-14">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-24 -right-24 h-72 w-72 rounded-full bg-[#B08A4A]/20 blur-3xl"
-        />
-        <div className="relative z-10 max-w-3xl">
-          <p className="atelier-eyebrow text-[#EBCF8F]">
-            TryVibe Editorial · Shoppable Lookbook &amp; Câu Chuyện Phong Cách
+      {/* Minimalist Retail Style Guide Hero */}
+      <section className="rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] px-6 py-8 sm:px-10 sm:py-11">
+        <div className="max-w-3xl">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#666660]">
+            TryVibe Style Guide · Cẩm Nang Phối Đồ &amp; Chất Liệu
           </p>
-          <h1 className="font-editorial mt-2 text-4xl font-light leading-tight text-[#FBF7EF] sm:text-6xl">
-            Cảm hứng &amp; Lookbook Mua Sắm Tại Chỗ
+          <h1 className="mt-2 text-3xl font-semibold leading-tight tracking-tight text-[#111111] sm:text-5xl">
+            Mặc Sao Cho Đúng Gu · Cẩm Nang Phối Đồ &amp; Chất Liệu
           </h1>
-          <p className="mt-4 max-w-2xl text-sm leading-relaxed text-[#FBF7EF]/80">
-            Khám phá những câu chuyện chất liệu lụa tơ tằm Bảo Lộc, linen hữu cơ
-            và cẩm nang phối đồ Quiet Luxury. Chạm trực tiếp vào điểm ghim
-            Hotspot trên từng bức ảnh để chọn size, ướm thử AI hoặc thêm vào giỏ
-            ngay trong lúc đọc.
+          <p className="mt-3.5 max-w-2xl text-sm leading-relaxed text-[#666660]">
+            Công thức phối đồ thực dụng theo từng Gu, phân tích chất liệu mặc
+            bền – mặc mềm – không lỗi mốt. Chạm điểm ghim [1] [2] trực tiếp
+            trên ảnh để chọn size, bấm Thử 3D hoặc xem sản phẩm ngay trong lúc
+            đọc.
           </p>
           <div className="mt-6 flex flex-wrap gap-3">
             <Link
               href="/bo-suu-tap"
-              className="rounded-full bg-[#B08A4A] px-6 py-2.5 text-xs font-medium uppercase tracking-[0.18em] text-[#1C1410] transition-colors hover:bg-[#EBCF8F]"
+              className="rounded-full bg-[#111111] px-6 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#FFFFFF] transition-colors hover:bg-[#2A2A28]"
             >
               Khám phá Bộ sưu tập
             </Link>
             <Link
               href="/thu-do-ai"
-              className="rounded-full border border-[#EBCF8F]/50 px-6 py-2.5 text-xs uppercase tracking-[0.18em] text-[#EBCF8F] transition-colors hover:bg-[#EBCF8F]/10"
+              className="rounded-full border border-[#111111] bg-[#FFFFFF] px-6 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#111111] transition-colors hover:bg-[#111111] hover:text-[#FFFFFF]"
             >
-              ✦ Phòng Thử Đồ AI
+              Phòng Thử Đồ 3D
             </Link>
           </div>
         </div>
       </section>
 
       {/* Search, Filter & Sort Toolbar */}
-      <section className="mt-8 rounded-3xl border border-[#B08A4A]/25 bg-[#F4EBDA]/55 p-4 sm:p-5">
+      <section className="mt-6 rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] p-4 sm:p-5">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="flex flex-1 flex-wrap items-center gap-2">
             <input
@@ -178,26 +175,27 @@ export function EditorialListClient({
               data-testid="editorial-search-input"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm bài Lookbook, xu hướng mùa, chất liệu..."
-              className="min-w-[220px] flex-1 rounded-full border border-[#B08A4A]/35 bg-white px-4 py-2 text-xs text-[#1C1410] outline-none focus:border-[#8A672C]"
+              placeholder="Tìm công thức phối đồ, chất liệu, phom dáng..."
+              aria-label="Tìm kiếm cẩm nang phối đồ và chất liệu"
+              className="min-w-[220px] flex-1 rounded-full border border-[#E5E5E3] bg-[#FFFFFF] px-4 py-2 text-xs text-[#111111] placeholder:text-[#666660] outline-none transition-colors focus:border-[#111111]"
             />
 
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { id: 'ALL', label: 'Tất cả' },
-                  { id: 'SHOPPABLE', label: '✦ Mua tại chỗ' },
-                  { id: 'VIDEO', label: '▶ Có Video' },
+                  { id: 'SHOPPABLE', label: 'Mua tại chỗ' },
+                  { id: 'VIDEO', label: 'Có Video' },
                 ] as const
               ).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setFilterMode(tab.id)}
-                  className={`cursor-pointer rounded-full px-3.5 py-1.5 text-xs transition-colors ${
+                  className={`cursor-pointer rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                     filterMode === tab.id
-                      ? 'bg-[#1C1410] text-[#EBCF8F]'
-                      : 'border border-[#B08A4A]/35 bg-white text-[#2B2019] hover:border-[#8A672C]'
+                      ? 'border border-[#111111] bg-[#111111] text-[#FFFFFF]'
+                      : 'border border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] hover:border-[#111111]'
                   }`}
                 >
                   {tab.label}
@@ -214,10 +212,10 @@ export function EditorialListClient({
               id="editorial-sort"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as EditorialSortMode)}
-              className="rounded-full border border-[#B08A4A]/35 bg-white px-3.5 py-2 text-xs text-[#1C1410] outline-none focus:border-[#8A672C]"
+              className="rounded-full border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#111111] outline-none transition-colors focus:border-[#111111]"
             >
               <option value="NEWEST">Mới xuất bản nhất</option>
-              <option value="MOST_PRODUCTS">Nhiều thiết kế nhất</option>
+              <option value="MOST_PRODUCTS">Nhiều sản phẩm nhất</option>
               <option value="TITLE_ASC">Tiêu đề A → Z</option>
             </select>
           </div>
@@ -230,17 +228,19 @@ export function EditorialListClient({
       {pageItems.length === 0 ? (
         <div
           data-testid="editorial-empty-state"
-          className="mt-10 rounded-3xl border border-[#B08A4A]/25 bg-[#FBF7EF] p-12 text-center"
+          className="mt-8 rounded-2xl border border-[#E5E5E3] bg-[#F6F6F5] p-12 text-center"
         >
-          <p className="atelier-eyebrow text-[#8A672C]">TryVibe Editorial</p>
-          <h2 className="font-editorial mt-2 text-3xl font-light text-[#1C1410]">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#666660]">
+            Mặc Sao Cho Đúng Gu · TryVibe
+          </p>
+          <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[#111111]">
             {initialArticles.length === 0
-              ? 'Những ấn phẩm Lookbook mới đang được hoàn thiện'
+              ? 'Cẩm nang phối đồ mới đang được cập nhật'
               : 'Không tìm thấy bài viết phù hợp bộ lọc'}
           </h2>
-          <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-[#7A6A5B]">
+          <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-[#666660]">
             {initialArticles.length === 0
-              ? 'Khám phá ngay Bộ sưu tập sẵn kho hoặc các chiến dịch ưu đãi đang diễn ra tại TryVibe.'
+              ? 'Khám phá ngay Bộ sưu tập sẵn kho hoặc các sản phẩm mặc bền tại TryVibe.'
               : 'Thử xóa từ khóa tìm kiếm hoặc chuyển sang chế độ xem Tất cả.'}
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3">
@@ -251,23 +251,23 @@ export function EditorialListClient({
                   setSearchQuery('');
                   setFilterMode('ALL');
                 }}
-                className="cursor-pointer rounded-full bg-[#1C1410] px-6 py-2.5 text-xs uppercase tracking-[0.16em] text-[#EBCF8F]"
+                className="cursor-pointer rounded-full bg-[#111111] px-6 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#FFFFFF] transition-colors hover:bg-[#2A2A28]"
               >
                 Đặt lại bộ lọc
               </button>
             ) : null}
             <Link
               href="/bo-suu-tap"
-              className="rounded-full border border-[#8A672C] px-6 py-2.5 text-xs uppercase tracking-[0.16em] text-[#8A672C] hover:bg-[#1C1410] hover:text-[#EBCF8F]"
+              className="rounded-full border border-[#111111] bg-[#FFFFFF] px-6 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#111111] transition-colors hover:bg-[#111111] hover:text-[#FFFFFF]"
             >
               Xem Bộ sưu tập
             </Link>
           </div>
         </div>
       ) : (
-        <div className="mt-8 grid gap-7 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {pageItems.map((article) => {
-            const coverSrc = article.coverImageUrl?.trim() || null;
+            const coverSrc = normalizeMediaUrl(article.coverImageUrl);
             const hotspotCount = countArticleHotspots(article);
             const productCount = countArticleProducts(article);
             const videoFlag = hasArticleVideo(article);
@@ -276,76 +276,76 @@ export function EditorialListClient({
               <article
                 key={article.id}
                 data-testid={`editorial-card-${article.slug}`}
-                className="group flex flex-col overflow-hidden rounded-3xl border border-[#B08A4A]/25 bg-[#FBF7EF] transition-all hover:border-[#8A672C] hover:shadow-lg"
+                className="group flex flex-col overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#FFFFFF] transition-colors hover:border-[#111111]"
               >
                 <Link
                   href={`/cam-hung/${encodeURIComponent(article.slug)}`}
-                  className="relative aspect-[4/3] w-full overflow-hidden bg-[#F4EBDA]"
+                  className="relative aspect-[4/3] w-full overflow-hidden bg-[#F6F6F5]"
                 >
                   {coverSrc ? (
                     <img
                       src={coverSrc}
                       alt={article.title}
                       loading="lazy"
-                      className="h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.05]"
+                      className="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.04]"
                     />
                   ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_50%_35%,rgba(176,138,74,0.22),#1C1410_80%)]">
-                      <span className="font-editorial text-4xl font-light tracking-[0.22em] text-[#EBCF8F]/75">
-                        T&amp;V
+                    <div className="flex h-full w-full flex-col items-center justify-center bg-[#F6F6F5]">
+                      <span className="text-2xl font-semibold tracking-[0.2em] text-[#111111]">
+                        TRYVIBE
                       </span>
-                      <span className="mt-1.5 text-[10px] uppercase tracking-[0.24em] text-[#EBD9B4]/60">
-                        TryVibe Editorial
+                      <span className="mt-1 text-[10px] font-medium uppercase tracking-[0.18em] text-[#666660]">
+                        Style Guide
                       </span>
                     </div>
                   )}
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#1C1410]/55 via-transparent to-transparent" />
                   <div className="absolute top-3 left-3 flex flex-wrap gap-1.5">
                     {hotspotCount > 0 ? (
-                      <span className="rounded-full bg-[#1C1410]/85 px-2.5 py-1 text-[10px] font-medium text-[#EBCF8F] backdrop-blur-sm">
-                        ✦ {hotspotCount} điểm ghim
+                      <span className="rounded-full bg-[#111111] px-2.5 py-1 font-mono text-[10px] font-semibold text-[#FFFFFF] whitespace-nowrap tabular-nums">
+                        [{hotspotCount}] điểm ghim
                       </span>
                     ) : null}
                     {videoFlag ? (
-                      <span className="rounded-full bg-[#B08A4A]/90 px-2.5 py-1 text-[10px] font-semibold text-[#1C1410]">
-                        ▶ Video
+                      <span className="rounded-full border border-[#E5E5E3] bg-[#FFFFFF]/95 px-2.5 py-1 text-[10px] font-semibold text-[#111111] whitespace-nowrap">
+                        Video
                       </span>
                     ) : null}
                   </div>
                   <div className="absolute right-3 bottom-3">
-                    <span className="rounded-full bg-[#FBF7EF]/92 px-2.5 py-1 font-mono text-[10px] text-[#1C1410] tabular-nums">
+                    <span className="rounded-full border border-[#E5E5E3] bg-[#FFFFFF]/95 px-2.5 py-1 font-mono text-[10px] text-[#111111] whitespace-nowrap tabular-nums">
                       {formatPublishedDate(article)}
                     </span>
                   </div>
                 </Link>
 
-                <div className="flex flex-1 flex-col justify-between p-5">
+                <div className="flex flex-1 flex-col justify-between bg-[#F6F6F5]/45 p-5">
                   <div>
-                    <p className="text-[10px] font-medium uppercase tracking-[0.18em] text-[#8A672C]">
-                      TryVibe Journal
+                    <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[#666660]">
+                      Cẩm nang phối đồ
                       {productCount > 0
-                        ? ` · ${productCount} thiết kế mua ngay`
+                        ? ` · ${productCount} sản phẩm`
                         : ''}
                     </p>
                     <Link
                       href={`/cam-hung/${encodeURIComponent(article.slug)}`}
-                      className="font-editorial mt-1.5 block text-2xl leading-snug text-[#1C1410] transition-colors group-hover:text-[#8A672C]"
+                      title={article.title}
+                      className="mt-1.5 block line-clamp-2 text-lg font-semibold leading-snug tracking-tight text-[#111111] transition-colors group-hover:underline"
                     >
                       {article.title}
                     </Link>
                     {article.summary ? (
-                      <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-[#6B5B4C]">
+                      <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-[#666660]">
                         {article.summary}
                       </p>
                     ) : null}
                   </div>
 
-                  <div className="mt-5 flex items-center justify-between border-t border-[#B08A4A]/18 pt-3.5">
+                  <div className="mt-5 flex items-center justify-between border-t border-[#E5E5E3] pt-3.5">
                     <Link
                       href={`/cam-hung/${encodeURIComponent(article.slug)}`}
-                      className="text-xs font-medium uppercase tracking-[0.14em] text-[#8A672C] transition-colors hover:text-[#1C1410]"
+                      className="text-xs font-semibold uppercase tracking-[0.12em] text-[#111111] transition-opacity hover:opacity-70"
                     >
-                      Đọc &amp; Mua tại chỗ →
+                      Đọc &amp; mua tại chỗ →
                     </Link>
                   </div>
                 </div>
@@ -355,17 +355,17 @@ export function EditorialListClient({
         </div>
       )}
 
-      {/* Standard PaginationBar ([12, 24]) */}
+      {/* Standard PaginationBar ([12, 24, 48]) */}
       <PaginationBar
         page={page}
         totalPages={totalPages}
         totalItems={totalItems}
         pageSize={pageSize}
-        pageSizeOptions={[12, 24]}
+        pageSizeOptions={[12, 24, 48]}
         itemLabel="bài viết"
         alwaysShow={totalItems > 0}
         scrollTargetRef={gridTopRef}
-        ariaLabel="Phân trang bài viết Lookbook & Cảm hứng"
+        ariaLabel="Phân trang Cẩm nang Mặc Sao Cho Đúng Gu"
         testId="editorial-list-pagination"
         onPageChange={setPage}
         onPageSizeChange={setPageSize}

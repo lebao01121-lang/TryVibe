@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TryVibe Atelier</string>
+    <string name="title_activity_main">TryVibe Atelier</string>
+    <string name="package_name">vn.tryvibe.atelier</string>
+    <string name="custom_url_scheme">vn.tryvibe.atelier</string>
+</resources>

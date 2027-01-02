@@ -1,6 +1,10 @@
 'use client';
 
 import {
+  sessionPersonStore,
+  type SessionPersonFrameStore,
+} from './sessionPersonStore';
+import {
   TRYON_SESSION_TTL_MS,
   type LightingPresetId,
   type SessionPersonFrame,
@@ -80,10 +84,63 @@ const INITIAL_STATE: PipMirrorSnapshot = {
 
 type Listener = (state: PipMirrorSnapshot) => void;
 
-class PipMirrorStore {
+export class PipMirrorStore {
   private state: PipMirrorSnapshot = { ...INITIAL_STATE };
   private listeners = new Set<Listener>();
   private ttlTimer: ReturnType<typeof setTimeout> | null = null;
+  private portraitExpiresAt: number | null = null;
+
+  constructor(personStore: SessionPersonFrameStore = sessionPersonStore) {
+    personStore.subscribe((reason) => {
+      if (reason === 'expired' || reason === 'manual_clear') {
+        this.purgePortraitState(true);
+      }
+    });
+  }
+
+  private syncPortraitExpiry(
+    personFrame: SessionPersonFrame | null,
+    resultDataUrl: string | null,
+  ): void {
+    if (personFrame) {
+      const now = Date.now();
+      const capturedAt = Number.isFinite(personFrame.capturedAt)
+        ? personFrame.capturedAt
+        : now;
+      this.portraitExpiresAt =
+        Number.isFinite(personFrame.expiresAt) && personFrame.expiresAt > 0
+          ? personFrame.expiresAt
+          : capturedAt + TRYON_SESSION_TTL_MS;
+    } else if (resultDataUrl) {
+      this.portraitExpiresAt =
+        this.portraitExpiresAt ?? Date.now() + TRYON_SESSION_TTL_MS;
+    } else {
+      this.portraitExpiresAt = null;
+    }
+  }
+
+  private purgePortraitState(shouldEmit: boolean): boolean {
+    if (
+      this.state.personFrame === null &&
+      this.state.resultDataUrl === null &&
+      this.portraitExpiresAt === null
+    ) {
+      return false;
+    }
+    this.portraitExpiresAt = null;
+    this.state = {
+      ...this.state,
+      personFrame: null,
+      resultDataUrl: null,
+      providerBadge: null,
+      synthesizing: false,
+    };
+    this.scheduleNextExpiryTimer();
+    if (shouldEmit) {
+      this.emit();
+    }
+    return true;
+  }
 
   getSnapshot(): PipMirrorSnapshot {
     this.pruneExpiredLooks(false);
@@ -113,23 +170,48 @@ class PipMirrorStore {
       clearTimeout(this.ttlTimer);
       this.ttlTimer = null;
     }
-    if (this.state.savedLooks.length === 0) return;
-    const earliest = Math.min(...this.state.savedLooks.map((l) => l.expiresAt));
-    const delayMs = Math.max(250, earliest - Date.now() + 50);
+    const deadlines: number[] = this.state.savedLooks.map((l) => l.expiresAt);
+    if (
+      (this.state.personFrame !== null || this.state.resultDataUrl !== null) &&
+      this.portraitExpiresAt !== null
+    ) {
+      deadlines.push(this.portraitExpiresAt);
+    }
+    if (deadlines.length === 0) return;
+    const earliest = Math.min(...deadlines);
+    const delayMs = Math.max(25, earliest - Date.now() + 25);
     this.ttlTimer = setTimeout(() => {
       this.pruneExpiredLooks(true);
     }, delayMs);
+    this.ttlTimer.unref?.();
   }
 
   pruneExpiredLooks(shouldEmit = true): boolean {
     const now = Date.now();
     const alive = this.state.savedLooks.filter((look) => look.expiresAt > now);
-    if (alive.length === this.state.savedLooks.length) {
+    const looksChanged = alive.length !== this.state.savedLooks.length;
+    const portraitExpired =
+      (this.state.personFrame !== null || this.state.resultDataUrl !== null) &&
+      this.portraitExpiresAt !== null &&
+      this.portraitExpiresAt <= now;
+
+    if (!looksChanged && !portraitExpired) {
       return false;
+    }
+    if (portraitExpired) {
+      this.portraitExpiresAt = null;
     }
     this.state = {
       ...this.state,
-      savedLooks: alive,
+      ...(looksChanged ? { savedLooks: alive } : {}),
+      ...(portraitExpired
+        ? {
+            personFrame: null,
+            resultDataUrl: null,
+            providerBadge: null,
+            synthesizing: false,
+          }
+        : {}),
     };
     this.scheduleNextExpiryTimer();
     if (shouldEmit) {
@@ -172,15 +254,12 @@ class PipMirrorStore {
   }
 
   clearSavedLooks(): void {
-    if (this.ttlTimer !== null) {
-      clearTimeout(this.ttlTimer);
-      this.ttlTimer = null;
-    }
     if (this.state.savedLooks.length === 0) return;
     this.state = {
       ...this.state,
       savedLooks: [],
     };
+    this.scheduleNextExpiryTimer();
     this.emit();
   }
 
@@ -189,7 +268,17 @@ class PipMirrorStore {
       ...this.state,
       ...partial,
     };
-    if (partial.savedLooks !== undefined) {
+    if (
+      partial.personFrame !== undefined ||
+      partial.resultDataUrl !== undefined
+    ) {
+      this.syncPortraitExpiry(this.state.personFrame, this.state.resultDataUrl);
+    }
+    if (
+      partial.savedLooks !== undefined ||
+      partial.personFrame !== undefined ||
+      partial.resultDataUrl !== undefined
+    ) {
       this.scheduleNextExpiryTimer();
     }
     this.emit();
@@ -224,6 +313,8 @@ class PipMirrorStore {
       synthesizing: false,
       errorMessage: null,
     };
+    this.syncPortraitExpiry(params.personFrame, params.resultDataUrl);
+    this.scheduleNextExpiryTimer();
     this.emit();
   }
 
@@ -240,14 +331,20 @@ class PipMirrorStore {
   }
 
   closePip(): void {
+    this.portraitExpiresAt = null;
     this.state = {
       ...this.state,
       isOpen: false,
       isMinimized: false,
       liveActive: false,
+      personFrame: null,
+      resultDataUrl: null,
+      providerBadge: null,
+      privacyConsent: false,
       synthesizing: false,
       errorMessage: null,
     };
+    this.scheduleNextExpiryTimer();
     this.emit();
   }
 }

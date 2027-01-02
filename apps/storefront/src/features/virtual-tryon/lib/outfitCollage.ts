@@ -1,6 +1,9 @@
 'use client';
 
-import { TryOnGarmentCategory } from '@atelier/contracts';
+import {
+  TryOnGarmentCategory,
+  resolveYaMeTryOnCategory,
+} from '@atelier/contracts';
 import { scanPhysicalGarment } from '../vton/tryOnSynthesisClient';
 import type {
   TryOnDragGarmentPayload,
@@ -100,7 +103,7 @@ export function buildOutfitCollagePrompt(
     const single = garments[0]!;
     const desc = describePieceForPrompt(single);
     if (single.slot === 'onePiece') {
-      return `Put on this ${desc} dress from the reference image with natural fabric drape and tailored fit, preserving face, hair, hands and room background.`;
+      return `Put on this ${desc} coordinated menswear set from the reference image with natural fabric drape and tailored fit, preserving face, hair, hands and room background.`;
     }
     if (single.slot === 'lower') {
       return `Put on these ${desc} bottoms from the reference image with realistic tailoring and folds, preserving face, upper top, hands and room background.`;
@@ -127,7 +130,7 @@ export function buildOutfitCollagePrompt(
     const innerDesc = describePieceForPrompt((upper ?? onePiece)!);
     const outerDesc = describePieceForPrompt(outerwear);
     if (onePiece && !upper) {
-      return `Put on both pieces from the reference studio outfit sheet together: wear the ${innerDesc} dress layered with the ${outerDesc} outerwear naturally over the shoulders and arms, preserving face, hair, hands and room background.`;
+      return `Put on both pieces from the reference studio outfit sheet together: wear the ${innerDesc} menswear set layered with the ${outerDesc} outerwear naturally over the shoulders and arms, preserving face, hair, hands and room background.`;
     }
     return `Put on both upper-body layers from the reference studio outfit sheet together: wear the ${innerDesc} inner top underneath the ${outerDesc} outerwear layered naturally over shoulders and arms, preserving face, hair, hands and room background.`;
   }
@@ -565,45 +568,35 @@ export function extractDroppedOrPastedImageSource(
   return null;
 }
 
+const OUTERWEAR_TEXT_RE =
+  /\b(?:ao[-_\s]?khoac|blazer|trench|bomber|varsity|cardigan|jacket|coat|mang[-_\s]?to|outerwear|vest|puffer|ao[-_\s]?phao|phao|gile)\b/i;
+const ONE_PIECE_TEXT_RE =
+  /\b(?:set[-_\s]?phoi|bo[-_\s]?phoi|jumpsuit|one[-_\s]?piece|overall|ao[-_\s]?dai)\b/i;
+
+function foldVietnameseForSlot(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase();
+}
+
 export function inferSlotFromGarmentText(
   text: string,
   fallbackSlot: TryOnGarmentSlot = 'upper',
 ): { slot: TryOnGarmentSlot; garmentCategory: TryOnGarmentCategory } {
-  const probe = text.toLowerCase();
-  if (
-    probe.includes('đầm') ||
-    probe.includes('dam ') ||
-    probe.includes('váy liền') ||
-    probe.includes('áo dài') ||
-    probe.includes('ao dai') ||
-    probe.includes('dress') ||
-    probe.includes('jumpsuit')
-  ) {
+  const folded = foldVietnameseForSlot(text);
+  if (ONE_PIECE_TEXT_RE.test(folded)) {
     return { slot: 'onePiece', garmentCategory: TryOnGarmentCategory.OVERALL };
   }
-  if (
-    probe.includes('quần') ||
-    probe.includes('chân váy') ||
-    probe.includes('pants') ||
-    probe.includes('trousers') ||
-    probe.includes('skirt') ||
-    probe.includes('jeans') ||
-    probe.includes('shorts')
-  ) {
-    return { slot: 'lower', garmentCategory: TryOnGarmentCategory.LOWER };
-  }
-  if (
-    probe.includes('khoác') ||
-    probe.includes('blazer') ||
-    probe.includes('trench') ||
-    probe.includes('cardigan') ||
-    probe.includes('jacket') ||
-    probe.includes('coat') ||
-    probe.includes('vest') ||
-    probe.includes('puffer') ||
-    probe.includes('phao')
-  ) {
+  if (OUTERWEAR_TEXT_RE.test(folded)) {
     return { slot: 'outerwear', garmentCategory: TryOnGarmentCategory.UPPER };
+  }
+  if (/\bsuit\b/i.test(folded)) {
+    return { slot: 'onePiece', garmentCategory: TryOnGarmentCategory.OVERALL };
+  }
+  if (resolveYaMeTryOnCategory(text) === TryOnGarmentCategory.LOWER) {
+    return { slot: 'lower', garmentCategory: TryOnGarmentCategory.LOWER };
   }
   const resolvedCategory =
     fallbackSlot === 'onePiece'
@@ -643,6 +636,8 @@ async function renderDrawableToStudioDataUrl(
   return canvas.toDataURL('image/jpeg', 0.91);
 }
 
+let customGarmentSequence = 0;
+
 /**
  * Normalizes any custom dropped/pasted/uploaded product image File or URL into
  * a ready-to-wear `TryOnDragGarmentPayload` (EXIF-stripped `768x1024` `#FFFFFF`
@@ -670,7 +665,8 @@ export async function normalizeCustomGarmentImage(params: {
     cleanLabel,
     preferredSlot,
   );
-  const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  customGarmentSequence += 1;
+  const uniqueSuffix = `${Date.now()}-${customGarmentSequence.toString(36)}`;
   const productId = `${CUSTOM_GARMENT_ID_PREFIX}${uniqueSuffix}`;
 
   if (file) {

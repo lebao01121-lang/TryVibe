@@ -14,11 +14,13 @@ import { apiFetch, setStoredSession } from '@/lib/api-client';
 import {
   describePendingIntentForGate,
   getCurrentReturnPath,
+  sanitizeCallbackPath,
   type AuthGateMode,
   type AuthGateTriggerReason,
   type PendingServiceIntent,
 } from '@/lib/auth-gate';
 import { FORMAT_VND } from '@/lib/catalog-data';
+import { normalizeMediaUrl } from '@/lib/media-url';
 
 export interface AtelierAuthGateModalProps {
   open: boolean;
@@ -48,11 +50,11 @@ interface GatePreviewCardData {
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-const LUXURY_INPUT_CLASS =
-  'w-full rounded-2xl border border-[#B08A4A]/35 bg-white px-4 py-2.5 text-sm text-[#1C1410] placeholder:text-[#9C8B7B] shadow-[inset_0_1px_2px_rgba(28,20,16,0.03)] outline-none transition-all duration-200 focus:border-[#B08A4A] focus:bg-[#FFFDFB] focus:shadow-[0_0_0_3px_rgba(214,180,133,0.28)] disabled:cursor-not-allowed disabled:opacity-60';
+const RETAIL_INPUT_CLASS =
+  'w-full rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-2.5 text-sm text-[#111111] placeholder:text-[#666660]/70 outline-none transition-colors focus:border-[#111111] focus:ring-2 focus:ring-[#111111]/10 disabled:cursor-not-allowed disabled:opacity-60';
 
 const PRIMARY_CTA_CLASS =
-  'group relative flex w-full items-center justify-center gap-2 overflow-hidden rounded-full border border-[#D6B485]/35 bg-[#1C1410] py-3.5 text-xs font-medium uppercase tracking-[0.22em] text-[#EBCF8F] shadow-[0_14px_30px_-14px_rgba(28,20,16,0.75)] transition-all duration-300 hover:border-[#EBCF8F]/65 hover:bg-[#241A15] hover:shadow-[0_18px_36px_-14px_rgba(176,138,74,0.45)] active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-55 disabled:active:scale-100';
+  'flex w-full items-center justify-center gap-2 rounded-xl bg-[#111111] py-3 text-xs font-semibold uppercase tracking-[0.16em] text-[#FFFFFF] transition-colors hover:bg-[#27272A] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55 disabled:active:scale-100';
 
 const MODAL_KEYFRAMES_CSS = `
 @keyframes atelierGateBackdropIn {
@@ -67,7 +69,7 @@ const MODAL_KEYFRAMES_CSS = `
 @keyframes atelierGateCardIn {
   from {
     opacity: 0;
-    transform: translateY(14px) scale(0.975);
+    transform: translateY(12px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -87,28 +89,19 @@ const MODAL_KEYFRAMES_CSS = `
 }
 
 .atelier-gate-backdrop {
-  animation: atelierGateBackdropIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: atelierGateBackdropIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .atelier-gate-card {
-  animation: atelierGateCardIn 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: atelierGateCardIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .atelier-gate-panel {
-  animation: atelierGatePanelIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: atelierGatePanelIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .atelier-gate-tab-indicator {
-  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.atelier-gate-cta-shimmer {
-  transform: translateX(-135%) skewX(-18deg);
-  transition: transform 720ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.group:hover:not(:disabled) .atelier-gate-cta-shimmer {
-  transform: translateX(135%) skewX(-18deg);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -118,13 +111,8 @@ const MODAL_KEYFRAMES_CSS = `
     animation: none !important;
   }
 
-  .atelier-gate-tab-indicator,
-  .atelier-gate-cta-shimmer {
+  .atelier-gate-tab-indicator {
     transition: none !important;
-  }
-
-  .atelier-gate-cta-shimmer {
-    display: none !important;
   }
 }
 `;
@@ -314,10 +302,11 @@ export function AtelierAuthGateModal({
     setErrorMessage(null);
     setShowLoginPassword(false);
     setShowRegisterPassword(false);
+    const fallbackReturnPath = getCurrentReturnPath();
     setReturnToPath(
-      pendingIntent?.returnPath && pendingIntent.returnPath.startsWith('/')
-        ? pendingIntent.returnPath
-        : getCurrentReturnPath(),
+      pendingIntent?.returnPath
+        ? sanitizeCallbackPath(pendingIntent.returnPath, fallbackReturnPath)
+        : fallbackReturnPath,
     );
   }, [open, pendingIntent]);
 
@@ -401,17 +390,17 @@ export function AtelierAuthGateModal({
   const contextCopy = useMemo(() => {
     if (reason === 'DWELL_TIMEOUT') {
       return {
-        eyebrow: 'TryVibe Membership',
-        headline: 'Trải nghiệm trọn vẹn Không gian Thời trang TryVibe',
+        eyebrow: 'TryVibe Fashion Store',
+        headline: 'Trải nghiệm trọn vẹn TryVibe Fashion Store',
         description:
-          'Vui lòng đăng nhập hoặc tạo tài khoản thành viên miễn phí để tiếp tục khám phá bộ sưu tập, Phòng Thử Đồ AI và đặc quyền cá nhân hóa.',
-        badge: 'Đặc quyền thành viên miễn phí',
+          'Vui lòng đăng nhập hoặc tạo tài khoản thành viên TryVibe Fashion Store miễn phí để tiếp tục khám phá bộ sưu tập, phòng thử đồ trực tuyến và đặc quyền cá nhân hóa.',
+        badge: 'Đặc quyền thành viên TryVibe Fashion Store',
       };
     }
 
     const described = describePendingIntentForGate(pendingIntent);
     return {
-      eyebrow: 'TryVibe Membership',
+      eyebrow: 'TryVibe Fashion Store',
       headline: described.headline,
       description: described.description,
       badge: described.actionBadge,
@@ -527,6 +516,86 @@ export function AtelierAuthGateModal({
       };
     }
 
+    if (pendingIntent.type === 'MODEL_STYLING_RENDER_COMBO') {
+      const slotCount = Object.keys(pendingIntent.snapshot.slots).length;
+      const modelLabel =
+        pendingIntent.modelLabel || 'Người mẫu Nam TryVibe';
+      return {
+        actionLabel: 'Tự động kết xuất AI trên người mẫu',
+        title: pendingIntent.productTitle || 'Bộ tự phối theo gu của bạn',
+        thumbnailUrl: pendingIntent.thumbnailUrl ?? null,
+        fallbackIcon: 'outfit',
+        meta: `${modelLabel}${slotCount > 0 ? ` · ${slotCount} khe đã chọn` : ''}`,
+        note: 'Toàn bộ người mẫu Nam, 6 khe trang phục và kích cỡ bạn vừa chọn được giữ nguyên và kết xuất ngay sau khi đăng nhập.',
+      };
+    }
+
+    if (pendingIntent.type === 'MODEL_STYLING_ADD_BUNDLE_CART') {
+      const checkedSlots = Object.values(pendingIntent.snapshot.slots).filter(
+        (slot) => slot?.checkedForCart,
+      );
+      const count =
+        typeof pendingIntent.checkedCount === 'number' &&
+        pendingIntent.checkedCount > 0
+          ? pendingIntent.checkedCount
+          : checkedSlots.length;
+      const sizes = checkedSlots
+        .map((slot) => slot?.sizeCode)
+        .filter((s): s is string => Boolean(s));
+      const modelLabel = pendingIntent.modelLabel || 'Mẫu Nam';
+      return {
+        actionLabel: 'Tự động thêm trọn bộ vào giỏ hàng',
+        title:
+          pendingIntent.productTitle ||
+          `Bộ phối TryVibe (${count || 1} thiết kế)`,
+        thumbnailUrl: pendingIntent.thumbnailUrl ?? null,
+        fallbackIcon: 'bag',
+        meta: [
+          modelLabel,
+          count > 0 ? `${count} món đã chọn` : null,
+          sizes.length > 0 ? `Size ${Array.from(new Set(sizes)).join(', ')}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        note: 'Sau khi đăng nhập, hệ thống sẽ tự động thêm đúng các món và kích cỡ bạn chọn vào giỏ hàng.',
+      };
+    }
+
+    if (pendingIntent.type === 'MODEL_STYLING_SAVE_OUTFIT') {
+      const slotCount = Object.keys(pendingIntent.snapshot.slots).length;
+      const modelLabel = pendingIntent.modelLabel || 'Mẫu Nam';
+      return {
+        actionLabel: 'Tự động lưu vào Tủ đồ cá nhân',
+        title:
+          pendingIntent.titleVi ||
+          pendingIntent.productTitle ||
+          'Bộ phối riêng của tôi',
+        thumbnailUrl:
+          pendingIntent.thumbnailUrl ?? pendingIntent.previewImageUrl ?? null,
+        fallbackIcon: 'heart',
+        meta: `${modelLabel}${slotCount > 0 ? ` · ${slotCount} thiết kế` : ''}`,
+        note: 'Sau khi đăng nhập, bộ tự phối này sẽ được lưu tự động vào Tủ đồ cá nhân của bạn.',
+      };
+    }
+
+    if (pendingIntent.type === 'MODEL_STYLING_PERSONAL_TRYON') {
+      const count =
+        typeof pendingIntent.itemCount === 'number' &&
+        pendingIntent.itemCount > 0
+          ? pendingIntent.itemCount
+          : Object.keys(pendingIntent.snapshot.slots).length;
+      const modelLabel = pendingIntent.modelLabel || 'Mẫu Nam';
+      return {
+        actionLabel: 'Tự động mở Phòng Thử Đồ AI cả bộ',
+        title:
+          pendingIntent.productTitle || 'Ướm thử trọn bộ trên vóc dáng của bạn',
+        thumbnailUrl: pendingIntent.thumbnailUrl ?? null,
+        fallbackIcon: 'tryon',
+        meta: `${modelLabel}${count > 0 ? ` · ${count} món` : ''} · Tự động xóa ảnh sau 15 phút`,
+        note: 'Sau khi đăng nhập, Phòng Thử Đồ AI sẽ mở ngay kèm trọn bộ thiết kế bạn đang phối.',
+      };
+    }
+
     if (pendingIntent.type === 'OPEN_CART_DRAWER') {
       return {
         actionLabel: 'Tự động mở Giỏ hàng cá nhân',
@@ -636,11 +705,7 @@ export function AtelierAuthGateModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="atelier-auth-gate-title"
-      className="atelier-gate-backdrop fixed inset-0 z-[1200] flex items-center justify-center bg-[#120D0A]/78 px-4 py-5 backdrop-blur-md"
-      style={{
-        backgroundImage:
-          'radial-gradient(ellipse 56% 46% at 50% 42%, rgba(214, 180, 133, 0.14), transparent 72%)',
-      }}
+      className="atelier-gate-backdrop fixed inset-0 z-[1200] flex items-center justify-center bg-[#111111]/60 px-4 py-5 backdrop-blur-sm"
       onClick={(event) => {
         if (event.target === event.currentTarget && !hardLocked) {
           onClose?.();
@@ -651,20 +716,8 @@ export function AtelierAuthGateModal({
 
       <div
         ref={dialogRef}
-        className="atelier-gate-card relative max-h-[92vh] w-full max-w-[480px] overflow-hidden rounded-[28px] border border-[#B08A4A]/40 bg-[#FFFDF9] text-[#1C1410] shadow-[0_38px_100px_-24px_rgba(12,8,5,0.72),0_0_0_1px_rgba(235,207,143,0.18)]"
+        className="atelier-gate-card relative max-h-[92vh] w-full max-w-[468px] overflow-hidden rounded-2xl border border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] shadow-2xl"
       >
-        {/* Champagne Gold Top Accent Hairline */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px] bg-gradient-to-r from-transparent via-[#D6B485] to-transparent"
-        />
-
-        {/* Soft Ambient Top Champagne Glow */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-0 h-36 bg-[radial-gradient(ellipse_78%_80%_at_50%_-15%,rgba(214,180,133,0.22),transparent_72%)]"
-        />
-
         {/* Close button strictly hidden when HARD_LOCK is active */}
         {!hardLocked && onClose ? (
           <button
@@ -672,7 +725,7 @@ export function AtelierAuthGateModal({
             data-testid="auth-gate-close-btn"
             aria-label="Đóng hộp thoại đăng nhập"
             onClick={onClose}
-            className="absolute right-5 top-5 z-20 inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#B08A4A]/32 bg-[#FFFDF9]/90 text-[#5C4630] shadow-[0_6px_16px_-10px_rgba(28,20,16,0.45)] transition-all duration-200 hover:border-[#8A672C] hover:bg-[#F4EBDA] hover:text-[#1C1410] active:scale-95"
+            className="absolute right-4 top-4 z-20 inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] text-[#666660] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5] hover:text-[#111111] active:scale-95"
           >
             <svg
               width="14"
@@ -691,55 +744,58 @@ export function AtelierAuthGateModal({
           </button>
         ) : null}
 
-        <div className="relative z-10 max-h-[92vh] overflow-y-auto p-6 sm:px-8 sm:py-7">
-          {/* Editorial Header */}
+        <div className="relative z-10 max-h-[92vh] overflow-y-auto p-6 sm:px-7 sm:py-7">
+          {/* Header */}
           <div className={!hardLocked && onClose ? 'pr-9' : ''}>
-            <div className="inline-flex items-center gap-2 rounded-full border border-[#B08A4A]/35 bg-[#F4EBDA]/80 px-3 py-1 text-[10px] font-medium uppercase tracking-[0.2em] text-[#8A672C]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#B08A4A] shadow-[0_0_8px_rgba(176,138,74,0.75)]" />
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#E5E5E3] bg-[#F6F6F5] px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-[#111111]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#111111]" />
               <span>{contextCopy.badge}</span>
             </div>
             <h2
               id="atelier-auth-gate-title"
-              className="font-editorial mt-3 text-[27px] font-light leading-[1.16] tracking-[-0.01em] text-[#1C1410] sm:text-[30px]"
+              className="mt-3 text-2xl font-bold leading-tight tracking-[-0.02em] text-[#111111]"
             >
               {contextCopy.headline}
             </h2>
-            <p className="mt-2 text-[12.5px] leading-relaxed text-[#6E5C4E]">
+            <p className="mt-2 text-[13px] leading-relaxed text-[#666660]">
               {contextCopy.description}
             </p>
           </div>
 
-          {/* Refined Pending Service Intent Preview Card */}
+          {/* Pending Service Intent Preview Card */}
           {previewCard ? (
             <div
               data-testid="auth-gate-intent-preview"
-              className="mt-4 overflow-hidden rounded-2xl border border-[#B08A4A]/32 bg-gradient-to-br from-white via-[#FFFDF8] to-[#F7EFE0]/75 p-3.5 shadow-[0_12px_28px_-20px_rgba(28,20,16,0.35)]"
+              className="mt-4 overflow-hidden rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] p-3.5"
             >
-              <div className="flex items-start gap-3.5">
-                {previewCard.thumbnailUrl ? (
-                  <img
-                    src={previewCard.thumbnailUrl}
-                    alt={previewCard.title}
-                    className="h-[62px] w-[50px] shrink-0 rounded-xl border border-[#B08A4A]/25 object-cover shadow-xs"
-                  />
-                ) : (
-                  <div className="flex h-[54px] w-[50px] shrink-0 items-center justify-center rounded-xl border border-[#B08A4A]/30 bg-gradient-to-br from-[#F4EBDA] to-[#EBD9B4]/65 text-[#8A672C]">
-                    <IntentFallbackGlyph kind={previewCard.fallbackIcon} />
-                  </div>
-                )}
+              <div className="flex items-start gap-3">
+                {(() => {
+                  const thumbSrc = normalizeMediaUrl(previewCard.thumbnailUrl);
+                  return thumbSrc ? (
+                    <img
+                      src={thumbSrc}
+                      alt={previewCard.title}
+                      className="h-[60px] w-[48px] shrink-0 rounded-lg border border-[#E5E5E3] object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-[52px] w-[48px] shrink-0 items-center justify-center rounded-lg border border-[#E5E5E3] bg-[#FFFFFF] text-[#111111]">
+                      <IntentFallbackGlyph kind={previewCard.fallbackIcon} />
+                    </div>
+                  );
+                })()}
 
                 <div className="min-w-0 flex-1">
-                  <div className="inline-flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.16em] text-[#8A672C]">
-                    <span className="h-1 w-1 rounded-full bg-[#B08A4A]" />
+                  <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#666660]">
+                    <span className="h-1 w-1 rounded-full bg-[#111111]" />
                     <span className="truncate">{previewCard.actionLabel}</span>
                   </div>
-                  <p className="mt-0.5 truncate text-[13px] font-medium text-[#1C1410]">
+                  <p className="mt-0.5 truncate text-[13px] font-semibold text-[#111111]">
                     {previewCard.title}
                   </p>
-                  <p className="mt-0.5 text-[11px] font-medium text-[#8A672C]">
+                  <p className="mt-0.5 text-[11px] font-medium tabular-nums text-[#111111]">
                     {previewCard.meta}
                   </p>
-                  <p className="mt-1 text-[11px] leading-snug text-[#6E5C4E]">
+                  <p className="mt-1 text-[11px] leading-snug text-[#666660]">
                     {previewCard.note}
                   </p>
                 </div>
@@ -747,15 +803,15 @@ export function AtelierAuthGateModal({
             </div>
           ) : null}
 
-          {/* Animated 2-Tab Switcher with Smooth Sliding Indicator */}
+          {/* 2-Tab Switcher */}
           <div
             role="tablist"
             aria-label="Chế độ xác thực thành viên"
-            className="relative mt-5 grid grid-cols-2 rounded-full border border-[#B08A4A]/32 bg-[#F3EAD8]/75 p-1 shadow-[inset_0_1px_2px_rgba(28,20,16,0.06)]"
+            className="relative mt-5 grid grid-cols-2 rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] p-1"
           >
             <span
               aria-hidden="true"
-              className="atelier-gate-tab-indicator pointer-events-none absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-full border border-[#D6B485]/35 bg-[#1C1410] shadow-[0_8px_18px_-8px_rgba(28,20,16,0.6)]"
+              className="atelier-gate-tab-indicator pointer-events-none absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-lg bg-[#111111]"
               style={{
                 transform:
                   activeTab === 'login' ? 'translateX(0%)' : 'translateX(100%)',
@@ -767,10 +823,10 @@ export function AtelierAuthGateModal({
               data-testid="auth-gate-tab-login"
               aria-selected={activeTab === 'login'}
               onClick={() => handleSwitchTab('login')}
-              className={`relative z-10 rounded-full py-2 text-[11px] font-medium uppercase tracking-[0.18em] transition-colors duration-200 ${
+              className={`relative z-10 rounded-lg py-2 text-xs font-semibold uppercase tracking-[0.12em] transition-colors ${
                 activeTab === 'login'
-                  ? 'text-[#EBCF8F]'
-                  : 'text-[#6E5C4E] hover:text-[#1C1410]'
+                  ? 'text-[#FFFFFF]'
+                  : 'text-[#666660] hover:text-[#111111]'
               }`}
             >
               Đăng nhập
@@ -781,10 +837,10 @@ export function AtelierAuthGateModal({
               data-testid="auth-gate-tab-register"
               aria-selected={activeTab === 'register'}
               onClick={() => handleSwitchTab('register')}
-              className={`relative z-10 rounded-full py-2 text-[11px] font-medium uppercase tracking-[0.18em] transition-colors duration-200 ${
+              className={`relative z-10 rounded-lg py-2 text-xs font-semibold uppercase tracking-[0.12em] transition-colors ${
                 activeTab === 'register'
-                  ? 'text-[#EBCF8F]'
-                  : 'text-[#6E5C4E] hover:text-[#1C1410]'
+                  ? 'text-[#FFFFFF]'
+                  : 'text-[#666660] hover:text-[#111111]'
               }`}
             >
               Đăng ký mới
@@ -802,7 +858,7 @@ export function AtelierAuthGateModal({
               <div className="block text-xs">
                 <label
                   htmlFor="auth-gate-login-email"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Email
                 </label>
@@ -816,7 +872,7 @@ export function AtelierAuthGateModal({
                   disabled={submitting}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className={`mt-1.5 ${LUXURY_INPUT_CLASS}`}
+                  className={`mt-1.5 ${RETAIL_INPUT_CLASS}`}
                 />
               </div>
 
@@ -824,13 +880,13 @@ export function AtelierAuthGateModal({
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="auth-gate-login-password"
-                    className="text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                    className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                   >
                     Mật khẩu
                   </label>
                   <Link
                     href="/quen-mat-khau"
-                    className="text-[11.5px] font-medium text-[#8A672C] underline-offset-4 transition-colors hover:text-[#1C1410] hover:underline"
+                    className="text-[11.5px] font-medium text-[#666660] underline-offset-4 transition-colors hover:text-[#111111] hover:underline"
                   >
                     Quên mật khẩu?
                   </Link>
@@ -846,7 +902,7 @@ export function AtelierAuthGateModal({
                     disabled={submitting}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className={`${LUXURY_INPUT_CLASS} pr-11`}
+                    className={`${RETAIL_INPUT_CLASS} pr-11`}
                   />
                   <button
                     type="button"
@@ -856,7 +912,7 @@ export function AtelierAuthGateModal({
                     }
                     aria-pressed={showLoginPassword}
                     onClick={() => setShowLoginPassword((prev) => !prev)}
-                    className="absolute right-2.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-xl text-[#8A672C] transition-colors hover:bg-[#F4EBDA]/80 hover:text-[#1C1410] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B08A4A]/50 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="absolute right-2 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-[#666660] transition-colors hover:bg-[#F6F6F5] hover:text-[#111111] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#111111]/30 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <PasswordVisibilityIcon visible={showLoginPassword} />
                   </button>
@@ -867,7 +923,7 @@ export function AtelierAuthGateModal({
                 <p
                   role="alert"
                   data-testid="auth-gate-error-alert"
-                  className="rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-3.5 py-2.5 text-xs leading-relaxed text-[#8B2E2E]"
+                  className="rounded-xl border border-[#C81E1E]/30 bg-[#FEF2F2] px-3.5 py-2.5 text-xs leading-relaxed text-[#C81E1E]"
                 >
                   {errorMessage}
                 </p>
@@ -879,14 +935,8 @@ export function AtelierAuthGateModal({
                 disabled={submitting}
                 className={PRIMARY_CTA_CLASS}
               >
-                <span
-                  aria-hidden="true"
-                  className="atelier-gate-cta-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#EBCF8F]/35 to-transparent"
-                />
-                <span className="relative z-10 inline-flex items-center gap-2">
-                  {submitting ? <SubmitSpinner /> : null}
-                  <span>{submitting ? 'Đang xác thực...' : 'ĐĂNG NHẬP'}</span>
-                </span>
+                {submitting ? <SubmitSpinner /> : null}
+                <span>{submitting ? 'Đang xác thực...' : 'ĐĂNG NHẬP'}</span>
               </button>
             </form>
           ) : (
@@ -899,7 +949,7 @@ export function AtelierAuthGateModal({
               <div className="block text-xs">
                 <label
                   htmlFor="auth-gate-register-fullname"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Họ và tên
                 </label>
@@ -913,14 +963,14 @@ export function AtelierAuthGateModal({
                   disabled={submitting}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  className={`mt-1 ${LUXURY_INPUT_CLASS}`}
+                  className={`mt-1 ${RETAIL_INPUT_CLASS}`}
                 />
               </div>
 
               <div className="block text-xs">
                 <label
                   htmlFor="auth-gate-register-email"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Email
                 </label>
@@ -934,14 +984,14 @@ export function AtelierAuthGateModal({
                   disabled={submitting}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className={`mt-1 ${LUXURY_INPUT_CLASS}`}
+                  className={`mt-1 ${RETAIL_INPUT_CLASS}`}
                 />
               </div>
 
               <div className="block text-xs">
                 <label
                   htmlFor="auth-gate-register-phone"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Số điện thoại (tùy chọn)
                 </label>
@@ -954,14 +1004,14 @@ export function AtelierAuthGateModal({
                   disabled={submitting}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  className={`mt-1 ${LUXURY_INPUT_CLASS}`}
+                  className={`mt-1 ${RETAIL_INPUT_CLASS}`}
                 />
               </div>
 
               <div className="block text-xs">
                 <label
                   htmlFor="auth-gate-register-password"
-                  className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
                 >
                   Mật khẩu (tối thiểu 8 ký tự)
                 </label>
@@ -977,7 +1027,7 @@ export function AtelierAuthGateModal({
                     disabled={submitting}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className={`${LUXURY_INPUT_CLASS} pr-11`}
+                    className={`${RETAIL_INPUT_CLASS} pr-11`}
                   />
                   <button
                     type="button"
@@ -987,7 +1037,7 @@ export function AtelierAuthGateModal({
                     }
                     aria-pressed={showRegisterPassword}
                     onClick={() => setShowRegisterPassword((prev) => !prev)}
-                    className="absolute right-2.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-xl text-[#8A672C] transition-colors hover:bg-[#F4EBDA]/80 hover:text-[#1C1410] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B08A4A]/50 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="absolute right-2 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-[#666660] transition-colors hover:bg-[#F6F6F5] hover:text-[#111111] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#111111]/30 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <PasswordVisibilityIcon visible={showRegisterPassword} />
                   </button>
@@ -998,7 +1048,7 @@ export function AtelierAuthGateModal({
                 <p
                   role="alert"
                   data-testid="auth-gate-error-alert"
-                  className="rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-3.5 py-2.5 text-xs leading-relaxed text-[#8B2E2E]"
+                  className="rounded-xl border border-[#C81E1E]/30 bg-[#FEF2F2] px-3.5 py-2.5 text-xs leading-relaxed text-[#C81E1E]"
                 >
                   {errorMessage}
                 </p>
@@ -1010,15 +1060,9 @@ export function AtelierAuthGateModal({
                 disabled={submitting}
                 className={PRIMARY_CTA_CLASS}
               >
-                <span
-                  aria-hidden="true"
-                  className="atelier-gate-cta-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#EBCF8F]/35 to-transparent"
-                />
-                <span className="relative z-10 inline-flex items-center gap-2">
-                  {submitting ? <SubmitSpinner /> : null}
-                  <span>
-                    {submitting ? 'Đang khởi tạo...' : 'TẠO TÀI KHOẢN'}
-                  </span>
+                {submitting ? <SubmitSpinner /> : null}
+                <span>
+                  {submitting ? 'Đang khởi tạo...' : 'TẠO TÀI KHOẢN'}
                 </span>
               </button>
             </form>
@@ -1027,7 +1071,7 @@ export function AtelierAuthGateModal({
           {/* Google / GitHub 1-Click OAuth preserving returnTo & PendingIntent */}
           <SocialOAuthButtons
             mode={activeTab}
-            returnTo={returnToPath}
+            returnTo={sanitizeCallbackPath(returnToPath, '/')}
             disabled={submitting}
             onInlineError={setErrorMessage}
           />
@@ -1036,12 +1080,12 @@ export function AtelierAuthGateModal({
           {reason === 'DWELL_TIMEOUT' &&
           canSoftExtendOnce &&
           onSoftExtendOnce ? (
-            <div className="mt-4 border-t border-[#B08A4A]/20 pt-3.5 text-center">
+            <div className="mt-4 border-t border-[#E5E5E3] pt-3.5 text-center">
               <button
                 type="button"
                 data-testid="auth-gate-soft-extend-btn"
                 onClick={onSoftExtendOnce}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8A672C] underline decoration-[#B08A4A]/50 underline-offset-4 transition-colors hover:text-[#1C1410] hover:decoration-[#1C1410]"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#666660] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:text-[#111111] hover:decoration-[#111111]"
               >
                 Xem thêm 60 giây
               </button>

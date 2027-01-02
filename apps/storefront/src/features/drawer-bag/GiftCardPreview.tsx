@@ -1,113 +1,110 @@
 'use client';
 
+import { useId } from 'react';
+
 export interface GiftCardPreviewProps {
   note: string;
-  visible: boolean;
+  visible?: boolean;
   inline?: boolean;
+  onChange?: (nextValue: string) => void;
+  maxLength?: number;
 }
 
 /**
- * Faithful `.order__card` slanted (-4deg) ivory Atelier gift card
- * displaying monogram `T&V`, live keystroke-synced calligraphic Dancing Script
- * (`var(--cursive)`) message (maxLength 140), and Atelier signature.
- * Supports both floating drawer presentation and inline Checkout presentation.
+ * Unified sharp YaMe gift card preview & editable studio handwritten card.
  */
 export function GiftCardPreview({
   note,
-  visible,
-  inline = false,
+  visible = true,
+  inline = true,
+  onChange,
+  maxLength = 140,
 }: GiftCardPreviewProps) {
+  const inputId = useId();
   const trimmed = note.trim();
   const isEmpty = trimmed.length === 0;
 
-  if (inline) {
+  if (onChange) {
     return (
-      <div
-        className="order__card relative mx-auto flex w-full max-w-[380px] flex-col"
-        style={{
-          aspectRatio: '3 / 2',
-          padding: '24px 30px',
-          background: 'radial-gradient(ellipse at 30% 20%, #fffdf8, #f6eedd 80%)',
-          borderRadius: '6px',
-          boxShadow:
-            '0 24px 50px -24px rgba(28, 20, 16, 0.35), 0 0 0 1px rgba(176, 138, 74, 0.32)',
-          transform: visible ? 'rotate(-4deg)' : 'translateY(12px) rotate(-6deg)',
-          opacity: visible ? 1 : 0.6,
-          transition:
-            'transform 0.65s cubic-bezier(0.22, 0.8, 0.22, 1), opacity 0.45s ease',
-          color: '#3a2a20',
-        }}
-      >
-        <span
-          className="pointer-events-none absolute inset-[10px] rounded-[3px] border border-[#B08A4A]/45"
-          aria-hidden="true"
-        />
+      <div data-testid="studio-gift-card" className="space-y-2">
+        <div className="flex items-center justify-between">
+          <label
+            htmlFor={inputId}
+            className="text-[11px] font-medium tracking-[0.16em] uppercase text-[#111111]"
+          >
+            Lời nhắn thiệp quà tặng
+          </label>
+          <span className="font-mono text-[11px] tabular-nums text-[#666660]">
+            {note.length}/{maxLength}
+          </span>
+        </div>
 
-        <span className="order__mono text-center font-editorial text-[20px] tracking-[0.04em] text-[#B08A4A]">
-          T<i className="mx-0.5 text-[0.6em]">&#38;</i>V
-        </span>
-
-        <p
-          className={`my-1.5 flex flex-1 items-center justify-center overflow-hidden text-center font-script text-[clamp(18px,2vw,25px)] leading-[1.28] font-medium break-words ${
-            isEmpty ? 'is-empty opacity-40' : 'opacity-100'
-          }`}
-          style={{ fontFamily: 'var(--cursive, var(--font-dancing-script), cursive)' }}
-        >
-          {isEmpty ? 'Viết vài dòng cho người nhận…' : note}
-        </p>
-
-        <i className="order__sign text-right font-editorial text-[12px] text-[#8A672C]">
-          — TryVibe gửi kèm thiết kế
-        </i>
+        <div className="relative rounded-none border border-[#E5E5E3] bg-[#FCFCFC] p-3">
+          <div className="relative rounded-none border border-[#202020]/20 bg-[#FFFFFF] px-4 py-3">
+            <div className="flex items-center justify-between border-b border-[#EEEEEE] pb-1.5">
+              <span className="text-[10px] font-semibold tracking-[0.18em] uppercase text-[#666660]">
+                GIFT CARD · TRYVIBE MEN
+              </span>
+              <span className="text-[11px] font-semibold tracking-[0.12em] text-[#111111]">
+                T&amp;V
+              </span>
+            </div>
+            <textarea
+              id={inputId}
+              data-testid="studio-gift-note-input"
+              rows={2}
+              maxLength={maxLength}
+              value={note}
+              onChange={(event) =>
+                onChange(event.target.value.slice(0, maxLength))
+              }
+              placeholder="Chúc anh luôn phong độ và vững bước trên mọi hành trình..."
+              aria-label="Lời nhắn thiệp viết tay"
+              className="mt-2 w-full resize-none border-0 bg-transparent p-0 text-[18px] leading-snug text-[#111111] outline-none"
+              style={{
+                fontFamily: 'var(--cursive, var(--font-dancing-script), cursive)',
+              }}
+            />
+            <div className="mt-1 flex items-center justify-between text-[10px] text-[#666660]">
+              <span>Thiệp giấy mỹ thuật tối giản</span>
+              <span className="font-medium text-[#111111]">— TryVibe</span>
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
 
   return (
     <div
-      aria-hidden="true"
-      className="order__card pointer-events-none hidden lg:flex"
+      aria-hidden={inline ? undefined : true}
+      className="order__card relative mx-auto flex w-full max-w-[380px] flex-col rounded-none border border-[#E5E5E3] bg-[#FFFFFF] p-6 text-[#111111]"
       style={{
-        position: 'absolute',
-        right: 'calc(min(470px, 92vw) + 5vw)',
-        bottom: '16vh',
-        width: 'min(380px, 30vw)',
         aspectRatio: '3 / 2',
-        padding: '28px 34px',
-        background: 'radial-gradient(ellipse at 30% 20%, #fffdf8, #f6eedd 80%)',
-        borderRadius: '6px',
-        boxShadow: '0 40px 80px -30px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(176, 138, 74, 0.25)',
-        transform: visible ? 'rotate(-4deg)' : 'translateY(40px) rotate(-7deg)',
-        opacity: visible ? 1 : 0,
-        transition:
-          'transform 0.85s cubic-bezier(0.22, 0.8, 0.22, 1) 0.12s, opacity 0.55s ease 0.12s',
-        flexDirection: 'column',
-        color: '#3a2a20',
+        opacity: visible ? 1 : 0.6,
       }}
     >
-      {/* Inner gold hairline border */}
       <span
-        className="pointer-events-none absolute inset-[10px] rounded-[3px] border border-[#B08A4A]/45"
+        className="pointer-events-none absolute inset-[10px] rounded-none border border-[#E5E5E3]"
         aria-hidden="true"
       />
-
-      <span className="order__mono text-center font-editorial text-[22px] tracking-[0.04em] text-[#B08A4A]">
-        T<i className="mx-0.5 text-[0.6em]">&#38;</i>V
+      <span className="order__mono text-center text-base font-semibold tracking-[0.14em] text-[#111111]">
+        T<span className="mx-0.5 text-xs font-normal text-[#666660]">&amp;</span>V
       </span>
-
       <p
-        id="odCard"
-        className={`my-1.5 flex flex-1 items-center justify-center overflow-hidden text-center font-script text-[clamp(20px,1.8vw,28px)] leading-[1.25] font-medium break-words ${
-          isEmpty ? 'is-empty opacity-40' : 'opacity-100'
+        id={inline ? undefined : 'odCard'}
+        className={`my-2 flex flex-1 items-center justify-center overflow-hidden text-center text-[clamp(16px,1.7vw,21px)] leading-snug break-words ${
+          isEmpty ? 'is-empty text-[#666660] opacity-75' : 'text-[#111111]'
         }`}
-        style={{ fontFamily: 'var(--cursive, var(--font-dancing-script), cursive)' }}
+        style={{
+          fontFamily: 'var(--cursive, var(--font-dancing-script), cursive)',
+        }}
       >
-        {isEmpty ? 'Viết vài dòng cho người nhận…' : note}
+        {isEmpty ? 'Viết vài dòng gửi tặng người nhận…' : note}
       </p>
-
-      <i className="order__sign text-right font-editorial text-[13px] text-[#8A672C]">
-        — TryVibe gửi kèm thiết kế
-      </i>
+      <span className="order__sign text-right text-xs text-[#666660]">
+        — TryVibe Fashion Store
+      </span>
     </div>
   );
 }

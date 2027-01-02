@@ -1,3 +1,5 @@
+import { foldVietnamese } from '@atelier/contracts';
+
 export interface VnWard {
   code: string;
   name: string;
@@ -1068,17 +1070,11 @@ export const VN_PROVINCES: readonly VnProvince[] = [
 ] as const;
 
 function normalizeAdminLabel(value: string): string {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
+  return foldVietnamese(value)
     .replace(
       /^(thanh pho|tp\.?|tinh|quan|q\.?|huyen|thi xa|tx\.?|phuong|p\.?|xa|thi tran)\s+/i,
       '',
     )
-    .replace(/\s+/g, ' ')
     .trim();
 }
 

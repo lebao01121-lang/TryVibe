@@ -12,15 +12,17 @@ export const metadata: Metadata = {
 export default function PaymentResultPage() {
   return (
     <InnerPageFrame>
-      <Suspense
-        fallback={
-          <div className="mx-auto max-w-3xl px-4 py-16 text-center text-sm text-[#7A6A5B]">
-            Đang tải thông tin đối soát thanh toán từ TryVibe…
-          </div>
-        }
-      >
-        <PaymentResultClient />
-      </Suspense>
+      <div className="w-full bg-[#FCFCFC] text-[#202020]">
+        <Suspense
+          fallback={
+            <div className="mx-auto max-w-[840px] px-5 py-16 text-center text-[14px] text-[#666660]">
+              Đang tải thông tin đối soát thanh toán từ TryVibe…
+            </div>
+          }
+        >
+          <PaymentResultClient />
+        </Suspense>
+      </div>
     </InnerPageFrame>
   );
 }

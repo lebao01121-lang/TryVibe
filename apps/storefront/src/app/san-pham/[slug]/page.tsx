@@ -6,7 +6,8 @@ import { fetchActiveFlashSales, fetchPdpCompositeBySlug, getSiteBaseUrl } from '
 import { FORMAT_VND, getPrimaryVariantImage } from '@/lib/catalog-data';
 import { buildBreadcrumbListJsonLd, serializeSafeJsonLd } from '@/lib/seo-jsonld';
 
-export const dynamic = 'force-dynamic';
+export const revalidate = 120;
+export const dynamicParams = true;
 
 interface ProductDetailPageProps {
   params: Promise<{ slug: string }>;
@@ -29,21 +30,29 @@ export async function generateMetadata({
   const { product } = composite;
   const siteUrl = getSiteBaseUrl();
   const canonicalUrl = `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}`;
-  const ogImageUrl = `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}/opengraph-image`;
+  const customOgImage = product.ogImageUrl?.trim();
+  const ogImageUrl = customOgImage
+    ? customOgImage.startsWith('http')
+      ? customOgImage
+      : `${siteUrl}${customOgImage.startsWith('/') ? '' : '/'}${customOgImage}`
+    : `${siteUrl}/san-pham/${encodeURIComponent(product.slug)}/opengraph-image`;
 
   const description =
     product.seoDescription ||
     [
       product.subtitle || product.description || product.fabricComposition,
       `Giá từ ${FORMAT_VND(product.minPriceVnd)}.`,
-      'Sẵn size XS–XL, đổi size miễn phí 14 ngày và hỗ trợ ướm thử dáng thực tế bằng AI tại TryVibe.',
+      'Sẵn size S–XXL · Quần 29–36 · Giày 39–45, đổi size 14 ngày và hỗ trợ ướm thử dáng thực tế bằng AI tại TryVibe.',
     ]
       .filter(Boolean)
       .join(' ');
 
+  const customSeoTitle = product.seoTitle?.trim() || '';
   const pageTitle =
-    product.seoTitle ||
+    customSeoTitle ||
     `${product.name} · ${product.categoryName} | TryVibe Fashion Store`;
+  const socialTitle =
+    customSeoTitle || `${product.name} | TryVibe Fashion Store`;
 
   return {
     title: pageTitle,
@@ -52,7 +61,7 @@ export async function generateMetadata({
       canonical: canonicalUrl,
     },
     openGraph: {
-      title: `${product.name} | TryVibe Fashion Store`,
+      title: socialTitle,
       description,
       url: canonicalUrl,
       type: 'website',
@@ -69,7 +78,7 @@ export async function generateMetadata({
     },
     twitter: {
       card: 'summary_large_image',
-      title: `${product.name} | TryVibe Fashion Store`,
+      title: socialTitle,
       description,
       images: [ogImageUrl],
     },
@@ -172,7 +181,6 @@ export default async function ProductDetailPage({
 
   const breadcrumbJsonLd = buildBreadcrumbListJsonLd(siteUrl, [
     { name: 'Trang chủ', path: '/' },
-    { name: 'Bộ sưu tập', path: '/bo-suu-tap' },
     {
       name: product.categoryName,
       path: `/bo-suu-tap/${encodeURIComponent(product.categorySlug)}`,

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#1C1410</color>
+    <color name="colorPrimaryDark">#1C1410</color>
+    <color name="colorAccent">#B08A4A</color>
+    <color name="tryvibe_espresso">#1C1410</color>
+    <color name="tryvibe_gold">#EBCF8F</color>
+    <color name="tryvibe_ivory">#FBF7EF</color>
+</resources>

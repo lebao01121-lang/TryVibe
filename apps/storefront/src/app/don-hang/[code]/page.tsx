@@ -4,6 +4,16 @@ import { OrderDetailClient } from '@/features/orders/OrderDetailClient';
 
 interface OrderDetailPageProps {
   params: Promise<{ code: string }>;
+  searchParams?: Promise<{
+    t?: string | string[];
+    action?: string | string[];
+    section?: string | string[];
+  }>;
+}
+
+function pickFirstParam(val: string | string[] | undefined): string | null {
+  const raw = Array.isArray(val) ? val[0] : val;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
 }
 
 export async function generateMetadata({
@@ -11,17 +21,28 @@ export async function generateMetadata({
 }: OrderDetailPageProps): Promise<Metadata> {
   const { code } = await params;
   return {
-    title: `Đơn hàng #${code} · TryVibe Fashion Atelier`,
+    title: `Đơn hàng #${code} · TryVibe Fashion Store`,
     description:
-      'Theo dõi hành trình đơn hàng thời trang, xem ảnh chụp hộp quà trước khi niêm phong, đổi size 1 chạm và gửi đánh giá độ vừa xác thực.',
+      'Theo dõi hành trình đơn hàng thời trang, chứng từ biên lai & hóa đơn điện tử, bảo hành 365 ngày và đổi size 14 ngày tại TryVibe.',
   };
 }
 
-export default async function OrderDetailPage({ params }: OrderDetailPageProps) {
+export default async function OrderDetailPage({
+  params,
+  searchParams,
+}: OrderDetailPageProps) {
   const { code } = await params;
+  const query = (await searchParams) ?? {};
   return (
     <InnerPageFrame>
-      <OrderDetailClient orderCode={decodeURIComponent(code)} />
+      <div className="w-full bg-[#FCFCFC] text-[#202020]">
+        <OrderDetailClient
+          orderCode={decodeURIComponent(code)}
+          emailAccessToken={pickFirstParam(query.t)}
+          initialAction={pickFirstParam(query.action)}
+          initialSection={pickFirstParam(query.section)}
+        />
+      </div>
     </InnerPageFrame>
   );
 }

@@ -14,12 +14,29 @@ import {
 
 export type PerformanceTier = 'HIGH' | 'MEDIUM' | 'LOW';
 
+export interface NetworkInformationSnapshot {
+  saveData?: boolean;
+  effectiveType?: string;
+  downlink?: number;
+}
+
+export interface HardwareSignalsSnapshot {
+  prefersReducedMotion?: boolean;
+  hardwareConcurrency?: number | null;
+  deviceMemory?: number | null;
+  isCoarsePointer?: boolean;
+  isMobileUa?: boolean;
+  isConstrainedNetwork?: boolean;
+  probeWebglLowPower?: () => boolean;
+}
+
 export interface AdaptivePerformanceContextValue {
   tier: PerformanceTier;
   detectedTier: PerformanceTier;
   override: PerformanceTier | null;
   avgFps: number | null;
   isLowPower: boolean;
+  isConstrainedNetwork: boolean;
   setOverride: (next: PerformanceTier | null) => void;
   toggleLowPower: () => void;
 }
@@ -33,6 +50,7 @@ const FPS_WARMUP_FRAMES = 15;
 const FPS_LOW_THRESHOLD = 38;
 const FPS_SEVERE_LOW_THRESHOLD = 22;
 const FPS_REQUIRED_LOW_WINDOWS = 2;
+const CONSTRAINED_DOWNLINK_MBPS = 2.5;
 
 const LOW_POWER_GPU_REGEX =
   /swiftshader|llvmpipe|softpipe|microsoft basic render driver|mali-400|mali-450/i;
@@ -43,12 +61,115 @@ const DEFAULT_CONTEXT_VALUE: AdaptivePerformanceContextValue = {
   override: null,
   avgFps: null,
   isLowPower: false,
+  isConstrainedNetwork: false,
   setOverride: () => {},
   toggleLowPower: () => {},
 };
 
 const AdaptivePerformanceContext =
   createContext<AdaptivePerformanceContextValue>(DEFAULT_CONTEXT_VALUE);
+
+interface BrowserNetworkConnection extends NetworkInformationSnapshot {
+  addEventListener?: (type: 'change', listener: () => void) => void;
+  removeEventListener?: (type: 'change', listener: () => void) => void;
+}
+
+function getBrowserNetworkConnection(): BrowserNetworkConnection | null {
+  if (typeof navigator === 'undefined') return null;
+  const nav = navigator as Navigator & {
+    connection?: BrowserNetworkConnection;
+    mozConnection?: BrowserNetworkConnection;
+    webkitConnection?: BrowserNetworkConnection;
+  };
+  return nav.connection ?? nav.mozConnection ?? nav.webkitConnection ?? null;
+}
+
+export function detectConstrainedNetworkFromSnapshot(
+  conn?: NetworkInformationSnapshot | null,
+): boolean {
+  if (!conn) return false;
+  if (conn.saveData === true) return true;
+  const effectiveType =
+    typeof conn.effectiveType === 'string'
+      ? conn.effectiveType.trim().toLowerCase()
+      : '';
+  if (
+    effectiveType === 'slow-2g' ||
+    effectiveType === '2g' ||
+    effectiveType === '3g'
+  ) {
+    return true;
+  }
+  if (
+    typeof conn.downlink === 'number' &&
+    Number.isFinite(conn.downlink) &&
+    conn.downlink > 0 &&
+    conn.downlink < CONSTRAINED_DOWNLINK_MBPS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function detectConstrainedNetwork(): boolean {
+  return detectConstrainedNetworkFromSnapshot(getBrowserNetworkConnection());
+}
+
+export function classifyHardwarePerformanceTier(
+  signals: HardwareSignalsSnapshot,
+): PerformanceTier {
+  if (signals.prefersReducedMotion) {
+    return 'LOW';
+  }
+
+  const cores =
+    typeof signals.hardwareConcurrency === 'number' &&
+    Number.isFinite(signals.hardwareConcurrency) &&
+    signals.hardwareConcurrency > 0
+      ? signals.hardwareConcurrency
+      : 8;
+
+  const deviceMemory =
+    typeof signals.deviceMemory === 'number' &&
+    Number.isFinite(signals.deviceMemory) &&
+    signals.deviceMemory > 0
+      ? signals.deviceMemory
+      : 8;
+
+  const isCoarsePointer = Boolean(signals.isCoarsePointer);
+  const isMobile = isCoarsePointer || Boolean(signals.isMobileUa);
+  const isConstrainedNetwork = Boolean(signals.isConstrainedNetwork);
+
+  const lowCores = cores <= 4;
+  const lowMemory = deviceMemory <= 4;
+
+  // Classify weak laptops/desktops (<= 4GB RAM & <= 4 cores), ultra-low hardware,
+  // and low-end / slow-network mobile devices directly into LOW.
+  let tier: PerformanceTier = 'HIGH';
+  if (
+    (lowMemory && lowCores) ||
+    cores <= 2 ||
+    deviceMemory <= 2 ||
+    (isMobile && (lowCores || lowMemory || isConstrainedNetwork))
+  ) {
+    tier = 'LOW';
+  } else if (lowCores || lowMemory || isConstrainedNetwork) {
+    tier = 'MEDIUM';
+  }
+
+  // Skip synchronous WebGL2 probe when already LOW or on coarse-pointer touch devices
+  // to avoid main-thread WebGL context creation stall on boot.
+  if (
+    tier !== 'LOW' &&
+    !isCoarsePointer &&
+    typeof signals.probeWebglLowPower === 'function' &&
+    signals.probeWebglLowPower()
+  ) {
+    tier = 'LOW';
+  }
+
+  return tier;
+}
 
 function parsePerformanceTier(raw: unknown): PerformanceTier | null {
   if (typeof raw !== 'string') return null;
@@ -144,7 +265,9 @@ function probeWebglRendererIsLowPower(): boolean {
   }
 }
 
-function detectHardwarePerformanceTier(): PerformanceTier {
+function detectHardwarePerformanceTier(
+  constrainedNetworkOverride?: boolean,
+): PerformanceTier {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
     return 'HIGH';
   }
@@ -152,46 +275,25 @@ function detectHardwarePerformanceTier(): PerformanceTier {
   const prefersReducedMotion = window.matchMedia(
     '(prefers-reduced-motion: reduce)',
   ).matches;
-  if (prefersReducedMotion) {
-    return 'LOW';
-  }
-
-  const cores =
-    typeof navigator.hardwareConcurrency === 'number' &&
-    Number.isFinite(navigator.hardwareConcurrency)
-      ? navigator.hardwareConcurrency
-      : 8;
-
   const navWithMemory = navigator as Navigator & { deviceMemory?: number };
-  const deviceMemory =
-    typeof navWithMemory.deviceMemory === 'number' &&
-    Number.isFinite(navWithMemory.deviceMemory)
-      ? navWithMemory.deviceMemory
-      : 8;
-
   const isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
   const isMobileUa = /Mobi|Android|iPhone|iPad|iPod/i.test(
     navigator.userAgent || '',
   );
-  const isMobile = isCoarsePointer || isMobileUa;
+  const isConstrainedNetwork =
+    typeof constrainedNetworkOverride === 'boolean'
+      ? constrainedNetworkOverride
+      : detectConstrainedNetwork();
 
-  const lowCores = cores <= 4;
-  const lowMemory = deviceMemory <= 4;
-
-  // Normal 4-core/4GB desktops with real WebGL GPUs get MEDIUM (keeps full 3D Brass Rack smooth at 1.25 DPR).
-  // Reserve automatic LOW strictly for software rasterizers, reduced-motion, or low-end mobile devices.
-  let tier: PerformanceTier = 'HIGH';
-  if ((lowCores && lowMemory && isMobile) || (cores <= 2 && lowMemory)) {
-    tier = 'LOW';
-  } else if (lowCores || lowMemory) {
-    tier = 'MEDIUM';
-  }
-
-  if (tier !== 'LOW' && probeWebglRendererIsLowPower()) {
-    tier = 'LOW';
-  }
-
-  return tier;
+  return classifyHardwarePerformanceTier({
+    prefersReducedMotion,
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    deviceMemory: navWithMemory.deviceMemory,
+    isCoarsePointer,
+    isMobileUa,
+    isConstrainedNetwork,
+    probeWebglLowPower: probeWebglRendererIsLowPower,
+  });
 }
 
 export function AdaptivePerformanceProvider({
@@ -199,10 +301,13 @@ export function AdaptivePerformanceProvider({
 }: {
   children: ReactNode;
 }): JSX.Element {
-  // SSR-safe initial state: always 'HIGH' during SSR & first client render for zero hydration mismatch
+  // SSR-safe initial state: deterministic during SSR & first client render for zero hydration mismatch
   const [detectedTier, setDetectedTier] = useState<PerformanceTier>('HIGH');
   const [override, setOverrideState] = useState<PerformanceTier | null>(null);
   const [avgFps, setAvgFps] = useState<number | null>(null);
+  const [isConstrainedNetwork, setIsConstrainedNetwork] =
+    useState<boolean>(false);
+  const [hydrated, setHydrated] = useState<boolean>(false);
 
   const tier: PerformanceTier = override ?? detectedTier;
   const isLowPower = tier === 'LOW';
@@ -224,8 +329,8 @@ export function AdaptivePerformanceProvider({
     writeStoredTierOverride(next);
   }, []);
 
-  // 1. Hydrate overrides (URL query ?perfTier=... > localStorage), run zero-blocking hardware heuristic,
-  //    and wire reduced-motion + custom event + multi-tab storage listeners
+  // 1. Hydrate overrides (URL query ?perfTier=... > localStorage), run non-blocking hardware + network heuristic,
+  //    and wire reduced-motion, connection.change, custom event, and multi-tab storage listeners
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
 
@@ -237,11 +342,15 @@ export function AdaptivePerformanceProvider({
       setOverrideState(storedOverride);
     }
 
-    const hwTier = detectHardwarePerformanceTier();
+    const initialConstrained = detectConstrainedNetwork();
+    setIsConstrainedNetwork(initialConstrained);
+
+    const hwTier = detectHardwarePerformanceTier(initialConstrained);
     hardwareTierRef.current = hwTier;
     setDetectedTier((prev) =>
       fpsDowngradedRef.current ? 'LOW' : prev === hwTier ? prev : hwTier,
     );
+    setHydrated(true);
 
     const reducedMotionQuery = window.matchMedia(
       '(prefers-reduced-motion: reduce)',
@@ -256,6 +365,18 @@ export function AdaptivePerformanceProvider({
       }
     };
     reducedMotionQuery.addEventListener('change', handleReducedMotionChange);
+
+    const connection = getBrowserNetworkConnection();
+    const handleConnectionChange = () => {
+      const nextConstrained = detectConstrainedNetworkFromSnapshot(connection);
+      setIsConstrainedNetwork(nextConstrained);
+      const nextHwTier = detectHardwarePerformanceTier(nextConstrained);
+      hardwareTierRef.current = nextHwTier;
+      setDetectedTier((prev) =>
+        fpsDowngradedRef.current ? 'LOW' : prev === nextHwTier ? prev : nextHwTier,
+      );
+    };
+    connection?.addEventListener?.('change', handleConnectionChange);
 
     const handleCustomTierEvent = (event: Event) => {
       const customEvent = event as CustomEvent<
@@ -299,6 +420,7 @@ export function AdaptivePerformanceProvider({
 
     return () => {
       reducedMotionQuery.removeEventListener('change', handleReducedMotionChange);
+      connection?.removeEventListener?.('change', handleConnectionChange);
       window.removeEventListener(PERF_TIER_EVENT_NAME, handleCustomTierEvent);
       window.removeEventListener('storage', handleStorage);
     };
@@ -391,7 +513,12 @@ export function AdaptivePerformanceProvider({
     };
 
     const scheduleSampling = () => {
-      if (cancelled || document.hidden || windowsCompleted >= FPS_REQUIRED_LOW_WINDOWS) {
+      if (
+        cancelled ||
+        document.hidden ||
+        tierRef.current === 'LOW' ||
+        windowsCompleted >= FPS_REQUIRED_LOW_WINDOWS
+      ) {
         return;
       }
       if (!rafId) {
@@ -426,14 +553,27 @@ export function AdaptivePerformanceProvider({
     };
   }, []);
 
-  // 3. Mirror effective tier onto <html data-perf-tier="..."> and observe direct QA DOM mutations
+  // 3. Mirror effective tier & constrained network flag onto <html> after hydration
+  //    so pre-paint script attributes are never flashed back to HIGH during mount
   useEffect(() => {
-    if (typeof document === 'undefined') return;
+    if (!hydrated || typeof document === 'undefined') return;
     const root = document.documentElement;
     if (root.dataset.perfTier !== tier) {
       root.dataset.perfTier = tier;
     }
-  }, [tier]);
+  }, [hydrated, tier]);
+
+  useEffect(() => {
+    if (!hydrated || typeof document === 'undefined') return;
+    const root = document.documentElement;
+    if (isConstrainedNetwork) {
+      if (root.dataset.networkSave !== 'true') {
+        root.dataset.networkSave = 'true';
+      }
+    } else if ('networkSave' in root.dataset) {
+      delete root.dataset.networkSave;
+    }
+  }, [hydrated, isConstrainedNetwork]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -474,10 +614,20 @@ export function AdaptivePerformanceProvider({
       override,
       avgFps,
       isLowPower,
+      isConstrainedNetwork,
       setOverride,
       toggleLowPower,
     }),
-    [tier, detectedTier, override, avgFps, isLowPower, setOverride, toggleLowPower],
+    [
+      tier,
+      detectedTier,
+      override,
+      avgFps,
+      isLowPower,
+      isConstrainedNetwork,
+      setOverride,
+      toggleLowPower,
+    ],
   );
 
   return (
@@ -511,32 +661,32 @@ export function PerformanceTierToggle({
       aria-label="Chuyển đổi chế độ hiệu ứng đồ họa Cao cấp hoặc Tiết kiệm pin"
       title={titleText}
       onClick={toggleLowPower}
-      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#B08A4A]/35 bg-[#2A1E17]/85 px-3 py-1 text-[11px] leading-none tracking-[0.04em] text-[#FBF7EF]/85 transition-colors hover:border-[#EBCF8F]/70 hover:text-[#FBF7EF] ${className}`.trim()}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-none border border-[#111111] bg-[#111111] px-3 py-1.5 text-[11px] leading-none tracking-[0.04em] text-[#FFFFFF] transition-colors hover:bg-[#18181B] ${className}`.trim()}
     >
       <span
         aria-hidden="true"
         className={`h-1.5 w-1.5 rounded-full transition-colors ${
-          isLowPower ? 'bg-[#B08A4A]' : 'bg-[#EBCF8F]'
+          isLowPower ? 'bg-[#666660]' : 'bg-[#15803D]'
         }`}
       />
-      <span className="text-[#FBF7EF]/65">Hiệu ứng:</span>
+      <span className="text-white/70">Hiệu ứng:</span>
       <span
         className={
           !isLowPower
-            ? 'font-medium text-[#EBCF8F]'
-            : 'text-[#FBF7EF]/45'
+            ? 'font-semibold text-[#FFFFFF]'
+            : 'text-white/45'
         }
       >
         Cao cấp
       </span>
-      <span aria-hidden="true" className="text-[#B08A4A]/50">
+      <span aria-hidden="true" className="text-white/30">
         |
       </span>
       <span
         className={
           isLowPower
-            ? 'font-medium text-[#EBCF8F]'
-            : 'text-[#FBF7EF]/45'
+            ? 'font-semibold text-[#FFFFFF]'
+            : 'text-white/45'
         }
       >
         Tiết kiệm pin

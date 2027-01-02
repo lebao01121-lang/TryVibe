@@ -24,7 +24,7 @@ interface ResetPasswordResponse {
 }
 
 const INPUT_CLASS =
-  'mt-1.5 w-full rounded-2xl border border-[#B88B4A]/35 bg-white px-4 py-2.5 text-sm text-[#1F1814] placeholder:text-[#9A8B7C] outline-none transition-all duration-200 focus:border-[#B88B4A] focus:shadow-[0_0_0_4px_rgba(214,180,133,0.18)] focus:ring-1 focus:ring-[#D6B485]/60 disabled:cursor-not-allowed disabled:opacity-60';
+  'mt-1.5 w-full rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] px-3.5 py-2.5 text-sm text-[#111111] placeholder:text-[#666660]/70 outline-none transition-colors focus:border-[#111111] focus:ring-2 focus:ring-[#111111]/10 disabled:cursor-not-allowed disabled:opacity-60';
 
 export default function ForgotPasswordPage() {
   const router = useRouter();
@@ -170,7 +170,7 @@ export default function ForgotPasswordPage() {
             Đã nhớ lại mật khẩu?{' '}
             <Link
               href="/dang-nhap"
-              className="font-medium text-[#8A672C] underline decoration-[#B88B4A]/50 underline-offset-4 transition-colors hover:text-[#1F1814]"
+              className="font-semibold text-[#111111] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:decoration-[#111111]"
             >
               Quay lại đăng nhập
             </Link>
@@ -180,28 +180,28 @@ export default function ForgotPasswordPage() {
         {/* Stepper */}
         <div className="grid grid-cols-2 gap-2.5 text-[11px]">
           <div
-            className={`rounded-2xl border px-3.5 py-2.5 transition-colors ${
+            className={`rounded-xl border px-3.5 py-2.5 transition-colors ${
               step === 'request'
-                ? 'border-[#1F1814] bg-[#1F1814] text-[#EBCF8F]'
-                : 'border-[#B88B4A]/35 bg-[#F4EBDA]/75 text-[#5C431C]'
+                ? 'border-[#111111] bg-[#111111] text-[#FFFFFF]'
+                : 'border-[#E5E5E3] bg-[#F6F6F5] text-[#111111]'
             }`}
           >
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em]">
+            <span className="font-mono text-[10px] uppercase tracking-[0.16em]">
               Bước 1
             </span>
-            <p className="mt-0.5 font-medium">Nhận mã OTP</p>
+            <p className="mt-0.5 font-semibold">Nhận mã OTP</p>
           </div>
           <div
-            className={`rounded-2xl border px-3.5 py-2.5 transition-colors ${
+            className={`rounded-xl border px-3.5 py-2.5 transition-colors ${
               step === 'reset' || step === 'done'
-                ? 'border-[#1F1814] bg-[#1F1814] text-[#EBCF8F]'
-                : 'border-[#B88B4A]/25 bg-white text-[#7A6A5B]'
+                ? 'border-[#111111] bg-[#111111] text-[#FFFFFF]'
+                : 'border-[#E5E5E3] bg-[#FFFFFF] text-[#666660]'
             }`}
           >
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em]">
+            <span className="font-mono text-[10px] uppercase tracking-[0.16em]">
               Bước 2
             </span>
-            <p className="mt-0.5 font-medium">Đặt mật khẩu mới</p>
+            <p className="mt-0.5 font-semibold">Đặt mật khẩu mới</p>
           </div>
         </div>
 
@@ -209,7 +209,7 @@ export default function ForgotPasswordPage() {
           <div
             role="status"
             data-testid="forgot-password-status"
-            className="mt-4 rounded-2xl border border-emerald-300/80 bg-emerald-50/90 px-4 py-3 text-xs leading-relaxed text-emerald-950"
+            className="mt-4 rounded-xl border border-[#15803D]/30 bg-[#F0FDF4] px-4 py-3 text-xs leading-relaxed text-[#15803D]"
           >
             {infoMessage}
           </div>
@@ -218,7 +218,7 @@ export default function ForgotPasswordPage() {
         {errorMessage ? (
           <div
             role="alert"
-            className="mt-4 rounded-2xl border border-[#8B2E2E]/35 bg-[#FFF5F4] px-4 py-3 text-xs leading-relaxed text-[#8B2E2E]"
+            className="mt-4 rounded-xl border border-[#C81E1E]/30 bg-[#FEF2F2] px-4 py-3 text-xs leading-relaxed text-[#C81E1E]"
           >
             {errorMessage}
           </div>
@@ -229,7 +229,7 @@ export default function ForgotPasswordPage() {
             <div className="block text-xs">
               <label
                 htmlFor="forgot-email"
-                className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
               >
                 Email đăng ký
               </label>
@@ -264,7 +264,7 @@ export default function ForgotPasswordPage() {
             <div className="block text-xs">
               <label
                 htmlFor="reset-email"
-                className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
               >
                 Email tài khoản
               </label>
@@ -284,7 +284,7 @@ export default function ForgotPasswordPage() {
             <div className="block text-xs">
               <label
                 htmlFor="reset-otp"
-                className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
               >
                 Mã khôi phục 6 chữ số (OTP)
               </label>
@@ -308,7 +308,7 @@ export default function ForgotPasswordPage() {
             <div className="block text-xs">
               <label
                 htmlFor="reset-new-password"
-                className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
               >
                 Mật khẩu mới (tối thiểu 8 ký tự)
               </label>
@@ -329,7 +329,7 @@ export default function ForgotPasswordPage() {
             <div className="block text-xs">
               <label
                 htmlFor="reset-confirm-password"
-                className="block text-[11px] font-medium uppercase tracking-[0.16em] text-[#8A672C]"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#666660]"
               >
                 Xác nhận mật khẩu mới
               </label>
@@ -363,13 +363,13 @@ export default function ForgotPasswordPage() {
                   setErrorMessage(null);
                   setStep('request');
                 }}
-                className="text-[#7A6A5B] underline decoration-[#B88B4A]/45 underline-offset-4 transition-colors hover:text-[#1F1814]"
+                className="text-[#666660] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:text-[#111111]"
               >
                 ← Gửi lại mã khác
               </button>
               <Link
                 href="/dang-nhap"
-                className="font-medium text-[#8A672C] underline decoration-[#B88B4A]/45 underline-offset-4 transition-colors hover:text-[#1F1814]"
+                className="font-semibold text-[#111111] underline decoration-[#E5E5E3] underline-offset-4 transition-colors hover:decoration-[#111111]"
               >
                 Về trang đăng nhập
               </Link>
@@ -388,7 +388,7 @@ export default function ForgotPasswordPage() {
             </AtelierGoldButton>
             <Link
               href="/dang-nhap"
-              className="flex w-full items-center justify-center rounded-full border border-[#B88B4A]/45 bg-white py-2.5 text-center text-xs font-medium uppercase tracking-[0.18em] text-[#8A672C] transition-colors hover:border-[#8A672C] hover:bg-[#F4EBDA]/70 hover:text-[#1F1814]"
+              className="flex w-full items-center justify-center rounded-xl border border-[#E5E5E3] bg-[#FFFFFF] py-2.5 text-center text-xs font-semibold uppercase tracking-[0.14em] text-[#111111] transition-colors hover:border-[#111111] hover:bg-[#F6F6F5]"
             >
               Mở trang Đăng nhập ngay
             </Link>

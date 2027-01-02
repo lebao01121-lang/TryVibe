@@ -1,8 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { clamp } from '@atelier/contracts';
+import {
+  YAME_REAL_MENS_LOOKBOOK_PRESETS,
+  type RealMensLookbookPresetAsset,
+} from '@/features/outfit-studio/presets';
+import { detectImageMimeFromFile } from '@/lib/image-binary-guard';
 import { installMediaPipeConsoleGuard } from './lib/mediapipeConsoleGuard';
-import { hasFullBodyPoseLandmarks } from './vton/sessionPersonStore';
+import {
+  computeSha256Hex,
+  hasFullBodyPoseLandmarks,
+} from './vton/sessionPersonStore';
 import type {
   NormalizedPoseLandmark,
   SessionPersonFrame,
@@ -23,12 +32,7 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 const LOCAL_MODEL_URL = '/models/pose_landmarker_lite.task';
-const CDN_MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 const LOCAL_WASM_URL = '/models/wasm';
-const LOCAL_WASM_PROBE_URL = '/models/wasm/vision_wasm_internal.js';
-const CDN_WASM_URL =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm';
 
 interface RawLandmark {
   x: number;
@@ -42,73 +46,6 @@ interface ImagePoseLandmarkerHandle {
     image: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
   ) => { landmarks?: RawLandmark[][] };
   close?: () => void;
-}
-
-function clamp(v: number, min: number, max: number): number {
-  if (!Number.isFinite(v)) return min;
-  return Math.max(min, Math.min(max, v));
-}
-
-async function detectImageMimeFromMagicBytes(
-  file: File,
-): Promise<'image/jpeg' | 'image/png' | 'image/webp' | null> {
-  const slice = file.slice(0, 12);
-  const buffer = await slice.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  if (bytes.length < 12) return null;
-
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return 'image/png';
-  }
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp';
-  }
-
-  return null;
-}
-
-async function computeSha256HexFromDataUrl(dataUrl: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(dataUrl);
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest), (b) =>
-      b.toString(16).padStart(2, '0'),
-    ).join('');
-  }
-  let h1 = 0x811c9dc5;
-  let h2 = 0xdeadbeef;
-  const step = Math.max(1, Math.floor(bytes.length / 4096));
-  for (let i = 0; i < bytes.length; i += step) {
-    const ch = bytes[i] ?? 0;
-    h1 = Math.imul(h1 ^ ch, 0x01000193);
-    h2 = Math.imul(h2 ^ ch, 2654435761);
-  }
-  const chunk = `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0)
-    .toString(16)
-    .padStart(8, '0')}`;
-  return (chunk + chunk + chunk + chunk).slice(0, 64);
 }
 
 function buildHeuristic33Landmarks(): NormalizedPoseLandmark[] {
@@ -140,71 +77,46 @@ async function createImageLandmarkerSafe(): Promise<ImagePoseLandmarkerHandle | 
   if (typeof window === 'undefined') return null;
   installMediaPipeConsoleGuard();
 
+  let timedOut = false;
+  let timerId: number | null = null;
+
   const task = (async (): Promise<ImagePoseLandmarkerHandle | null> => {
     try {
       const vision = await import('@mediapipe/tasks-vision');
+      const fileset = await vision.FilesetResolver.forVisionTasks(LOCAL_WASM_URL);
+      if (timedOut) return null;
 
-      let wasmBase = CDN_WASM_URL;
-      try {
-        const probe = await fetch(LOCAL_WASM_PROBE_URL, { method: 'HEAD' });
-        if (probe.ok) wasmBase = LOCAL_WASM_URL;
-      } catch {
-        // Fallback to CDN WASM
-      }
-
-      let modelUrl = CDN_MODEL_URL;
-      try {
-        const probe = await fetch(LOCAL_MODEL_URL, { method: 'HEAD' });
-        if (probe.ok) modelUrl = LOCAL_MODEL_URL;
-      } catch {
-        // Fallback to CDN model
-      }
-
-      const wasmCandidates =
-        wasmBase === LOCAL_WASM_URL
-          ? [LOCAL_WASM_URL, CDN_WASM_URL]
-          : [CDN_WASM_URL];
-
-      let fileset: Awaited<
-        ReturnType<typeof vision.FilesetResolver.forVisionTasks>
-      > | null = null;
-      for (const candidate of wasmCandidates) {
-        try {
-          fileset = await vision.FilesetResolver.forVisionTasks(candidate);
-          break;
-        } catch {
-          // Try next WASM base
-        }
-      }
-      if (!fileset) return null;
-
-      const modelCandidates =
-        modelUrl === LOCAL_MODEL_URL
-          ? [LOCAL_MODEL_URL, CDN_MODEL_URL]
-          : [CDN_MODEL_URL];
-
-      for (const candidate of modelCandidates) {
+      for (const delegate of ['GPU', 'CPU'] as const) {
         try {
           const inst = await vision.PoseLandmarker.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: candidate },
+            baseOptions: { modelAssetPath: LOCAL_MODEL_URL, delegate },
             runningMode: 'IMAGE',
             numPoses: 1,
             minPoseDetectionConfidence: 0.45,
             minPosePresenceConfidence: 0.45,
           });
+          if (timedOut) {
+            inst.close?.();
+            return null;
+          }
           return inst as unknown as ImagePoseLandmarkerHandle;
         } catch {
-          // Try next model asset
+          // Retry with CPU delegate when GPU WebGL delegate is unavailable
         }
       }
       return null;
     } catch {
       return null;
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
     }
   })();
 
   const timeout = new Promise<null>((resolve) => {
-    window.setTimeout(() => resolve(null), 4500);
+    timerId = window.setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, 4500);
   });
 
   return Promise.race([task, timeout]);
@@ -404,7 +316,7 @@ export function PhotoUploadGate({
           );
         }
 
-        const realMime = await detectImageMimeFromMagicBytes(file);
+        const realMime = await detectImageMimeFromFile(file);
         if (!realMime) {
           throw new Error(
             'Magic Bytes không hợp lệ — vui lòng tải lên ảnh JPEG, PNG hoặc WebP thực.',
@@ -450,7 +362,7 @@ export function PhotoUploadGate({
 
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        ctx.fillStyle = '#1C1410';
+        ctx.fillStyle = '#111214';
         ctx.fillRect(0, 0, TARGET_WIDTH, TARGET_HEIGHT);
         ctx.drawImage(
           img,
@@ -466,7 +378,7 @@ export function PhotoUploadGate({
 
         const ambientRgb = sampleAmbientRgb(ctx, TARGET_WIDTH, TARGET_HEIGHT);
         const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-        const frameHash = await computeSha256HexFromDataUrl(dataUrl);
+        const frameHash = await computeSha256Hex(dataUrl);
 
         if (unmountedRef.current) return;
 
@@ -514,6 +426,7 @@ export function PhotoUploadGate({
           source: 'upload',
           label: cleanName || 'Ảnh chân dung của bạn',
           poseLandmarks,
+          isPoseGuessed: !rawLandmarks,
           ambientRgb,
           isFullBodyCaptured,
           capturedAt: now,
@@ -553,6 +466,36 @@ export function PhotoUploadGate({
       return false;
     },
     [processSelectedFile],
+  );
+
+  const handleSelectRealLookbookPreset = useCallback(
+    async (preset: RealMensLookbookPresetAsset) => {
+      if (!privacyConsent) {
+        setErrorMessage(
+          `Vui lòng tích chọn đồng ý bảo mật ${retentionMinutes} phút trước khi chọn mẫu Lookbook Nam.`,
+        );
+        return;
+      }
+      try {
+        setErrorMessage(null);
+        setProcessing(true);
+        setStatusMessage(`Đang nạp mẫu ${preset.labelVi}...`);
+        const res = await fetch(preset.frontImageUrl);
+        if (!res.ok) throw new Error('Không thể tải ảnh mẫu Lookbook Nam.');
+        const blob = await res.blob();
+        const file = new File([blob], `${preset.labelVi}.webp`, {
+          type: blob.type || 'image/webp',
+        });
+        await processSelectedFile(file);
+      } catch (err) {
+        setProcessing(false);
+        setStatusMessage(null);
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Không thể nạp ảnh mẫu Lookbook Nam.',
+        );
+      }
+    },
+    [privacyConsent, processSelectedFile, retentionMinutes],
   );
 
   // Allow direct Ctrl+V clipboard image paste whenever PhotoUploadGate is open
@@ -612,10 +555,10 @@ export function PhotoUploadGate({
             void processSelectedFile(dropped);
           }
         }}
-        className={`relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col items-center justify-between overflow-y-auto rounded-2xl border px-5 py-5 text-center text-[#FBF7EF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] transition-colors ${
+        className={`relative flex aspect-[3/4] h-full max-h-full max-w-full flex-col items-center justify-between overflow-y-auto rounded-2xl border px-5 py-5 text-center text-[#FFFFFF] shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] transition-colors ${
           dragActive
-            ? 'border-[#EBCF8F] bg-[#2B2019]/95'
-            : 'border-dashed border-[#B08A4A]/48 bg-[#1C1410]/92'
+            ? 'border-[#FFFFFF] bg-[#27272A]/95'
+            : 'border-dashed border-[#E5E5E3]/35 bg-[#18181B]/95'
         }`}
       >
         <input
@@ -633,15 +576,15 @@ export function PhotoUploadGate({
           }}
         />
 
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EBCF8F]/40 bg-[#241A14]/90 px-3 py-1 text-[10px] font-medium tracking-[0.16em] uppercase text-[#EBCF8F]">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E5E3]/25 bg-[#27272A] px-3 py-1 text-[10px] font-medium tracking-[0.16em] uppercase text-[#FFFFFF]">
           <span aria-hidden="true">🔒</span>
           <span>TỰ ĐỘNG XÓA ẢNH SAU {retentionMinutes} PHÚT</span>
         </span>
 
         <div className="my-auto flex w-full max-w-[332px] flex-col items-center py-2">
-          <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#EBCF8F]/45 bg-[#2B2019]/85 text-2xl text-[#EBCF8F] shadow-inner">
+          <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#E5E5E3]/30 bg-[#27272A] text-2xl text-[#FFFFFF] shadow-inner">
             {processing ? (
-              <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-[#EBCF8F]/30 border-t-[#EBCF8F]" />
+              <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-[#FFFFFF]/30 border-t-[#FFFFFF]" />
             ) : (
               <svg
                 width="26"
@@ -661,25 +604,25 @@ export function PhotoUploadGate({
             )}
           </div>
 
-          <h3 className="mt-3 font-editorial text-2xl font-medium text-[#FBF7EF]">
+          <h3 className="mt-3 font-editorial text-2xl font-medium text-[#FFFFFF]">
             {processing ? 'Đang xử lý ảnh chân dung' : 'Tải Ảnh Của Bạn'}
           </h3>
 
-          <p className="mt-1 text-xs leading-relaxed text-[#FBF7EF]/72">
+          <p className="mt-1 text-xs leading-relaxed text-[#E5E5E3]/75">
             {processing && statusMessage
               ? statusMessage
               : fullBodyRequired
-                ? 'Kéo thả, dán Ctrl+V hoặc chọn ảnh toàn thân chính diện (rõ từ vai tới gấu) để AI Tạo Sinh dựng trọn dáng Đầm / Quần.'
+                ? 'Kéo thả, dán Ctrl+V hoặc chọn ảnh toàn thân chính diện (rõ từ vai tới ống quần) để AI Tạo Sinh dựng trọn dáng Set phối / Quần Nam.'
                 : 'Kéo thả ảnh chân dung, dán Ctrl+V hoặc chọn từ thiết bị. Hệ thống kiểm tra Magic Bytes, xóa EXIF và chuẩn hóa tỷ lệ 3:4.'}
           </p>
 
           {fullBodyRequired ? (
             <p
               data-testid="tryon-fullbody-framing-reminder"
-              className="mt-2.5 w-full rounded-xl border border-amber-400/45 bg-amber-950/50 px-3 py-1.5 text-left text-[10.5px] leading-snug text-amber-100"
+              className="mt-2.5 w-full rounded-xl border border-[#E5E5E3]/25 bg-[#27272A]/85 px-3 py-1.5 text-left text-[10.5px] leading-snug text-[#E5E5E3]"
             >
-              <strong className="text-[#EBCF8F]">Lưu ý toàn thân:</strong> Mẫu
-              đang chọn là Đầm liền hoặc Quần — nên dùng ảnh toàn thân để AI tạo
+              <strong className="text-[#FFFFFF]">Lưu ý toàn thân:</strong> Mẫu
+              đang chọn là Set phối đồng bộ hoặc Quần Nam — nên dùng ảnh toàn thân để AI tạo
               sinh chuẩn phom.
             </p>
           ) : null}
@@ -687,8 +630,8 @@ export function PhotoUploadGate({
           <label
             className={`mt-3 flex w-full cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-left text-[10.5px] leading-snug transition-colors ${
               privacyConsent
-                ? 'border-[#EBCF8F]/70 bg-[#2B2019]/90 text-[#FBF7EF]'
-                : 'border-[#B08A4A]/38 bg-[#16100C]/85 text-[#F4EBDA]/88 hover:border-[#EBCF8F]/60'
+                ? 'border-[#FFFFFF]/65 bg-[#27272A] text-[#FFFFFF]'
+                : 'border-[#27272A] bg-[#111214]/90 text-[#E5E5E3]/85 hover:border-[#E5E5E3]/45'
             }`}
           >
             <input
@@ -699,13 +642,13 @@ export function PhotoUploadGate({
                 onPrivacyConsentChange(event.target.checked);
                 if (event.target.checked) setErrorMessage(null);
               }}
-              className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[#EBCF8F]"
+              className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[#FFFFFF]"
             />
             <span>
               Tôi đồng ý gửi ảnh qua{' '}
-              <strong className="text-[#EBCF8F]">Cổng AI Tạo Sinh</strong> và
+              <strong className="text-[#FFFFFF]">Cổng AI Tạo Sinh</strong> và
               xác nhận ảnh được xóa sạch EXIF, tự hủy sau{' '}
-              <strong className="text-[#EBCF8F]">
+              <strong className="text-[#FFFFFF]">
                 {retentionMinutes} phút
               </strong>
               .
@@ -717,7 +660,7 @@ export function PhotoUploadGate({
             disabled={processing || !privacyConsent}
             data-testid="tryon-photo-upload-btn"
             onClick={() => inputRef.current?.click()}
-            className="mt-3.5 w-full cursor-pointer rounded-full bg-gradient-to-r from-[#EBCF8F] via-[#D2AC65] to-[#B08A4A] px-5 py-2.5 text-xs font-semibold tracking-[0.14em] uppercase text-[#1C1410] shadow-[0_12px_28px_-10px_rgba(235,207,143,0.55)] transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+            className="mt-3.5 w-full cursor-pointer rounded-full bg-[#FFFFFF] px-5 py-2.5 text-xs font-semibold tracking-[0.14em] uppercase text-[#111111] shadow-sm transition-all hover:bg-[#E5E5E3] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {processing
               ? 'Đang phân tích...'
@@ -726,7 +669,7 @@ export function PhotoUploadGate({
                 : 'Tích đồng ý bảo mật để chọn ảnh'}
           </button>
 
-          <p className="mt-2 text-[10px] tracking-[0.1em] text-[#EBD9B4]/65">
+          <p className="mt-2 text-[10px] tracking-[0.1em] text-[#E5E5E3]/65">
             Hỗ trợ JPEG · PNG · WebP · Tối đa 10MB
           </p>
 
@@ -734,7 +677,7 @@ export function PhotoUploadGate({
             <div
               data-testid="tryon-photo-upload-error"
               role="alert"
-              className="mt-2.5 w-full rounded-xl border border-amber-400/50 bg-amber-950/55 px-3 py-2 text-[11px] leading-snug text-amber-100"
+              className="mt-2.5 w-full rounded-xl border border-[#C81E1E]/60 bg-[#C81E1E]/18 px-3 py-2 text-[11px] leading-snug text-[#FFFFFF]"
             >
               {errorMessage}
             </div>
@@ -742,7 +685,40 @@ export function PhotoUploadGate({
         </div>
 
         <div className="w-full space-y-2">
-          <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#B08A4A]/22 bg-[#241A14]/72 p-2 text-[10px] text-[#F4EBDA]/80">
+          <div
+            data-testid="tryon-real-lookbook-quick-picks"
+            className="rounded-xl border border-[#27272A] bg-[#111214]/90 p-2 text-left"
+          >
+            <p className="mb-1.5 text-[9.5px] font-medium uppercase tracking-[0.12em] text-[#E5E5E3]/75">
+              Hoặc thử nhanh trên 4 mẫu Lookbook Nam thực tế
+            </p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {YAME_REAL_MENS_LOOKBOOK_PRESETS.map((preset) => (
+                <button
+                  key={preset.code}
+                  type="button"
+                  disabled={processing}
+                  onClick={() => void handleSelectRealLookbookPreset(preset)}
+                  title={`Chọn mẫu ${preset.labelVi}`}
+                  className="group flex cursor-pointer flex-col overflow-hidden rounded-lg border border-[#27272A] bg-[#18181B] text-left transition-colors hover:border-[#FFFFFF] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span className="block aspect-[3/4] w-full overflow-hidden bg-[#27272A]">
+                    <img
+                      src={preset.thumbnailUrl}
+                      alt={preset.labelVi}
+                      loading="lazy"
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                    />
+                  </span>
+                  <span className="block truncate px-1 py-0.5 text-center text-[8.5px] font-medium text-[#E5E5E3]">
+                    {preset.labelVi}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#27272A] bg-[#111214]/85 p-2 text-[10px] text-[#E5E5E3]/80">
             <span>Chụp chính diện</span>
             <span>{fullBodyRequired ? 'Rõ toàn thân' : 'Rõ hai vai & eo'}</span>
             <span>Ánh sáng đều</span>

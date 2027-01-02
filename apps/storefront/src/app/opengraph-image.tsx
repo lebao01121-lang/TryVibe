@@ -6,18 +6,16 @@ import {
 import { loadSafeOgImageDataUri } from '@/lib/og-image-loader';
 
 export const runtime = 'nodejs';
-export const alt = 'TryVibe · Fashion Store — Thời Trang May Sẵn Cao Cấp & Thử Đồ AI';
-export const size = {
-  width: 1200,
-  height: 630,
-};
+export const alt =
+  'TryVibe · Thời Trang & Phụ Kiện Nam Phom F1–F5 · VIP 5–15% · Freeship Từ 50K';
+export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
 export default async function OpenGraphImage() {
-  let headline = 'Thời Trang May Sẵn Cao Cấp';
+  let headline = 'Thời Trang & Phụ Kiện Nam Tối Giản';
   let subtitle =
-    'Lụa tơ tằm Bảo Lộc · Linen hữu cơ sẵn kho XS–XL · Phòng thử đồ AI riêng tư';
-  let badgeText = 'TRYVIBE FASHION STORE · HÀ NỘI & TP.HCM';
+    'Phom chuẩn F1–F5 · Quần 29–36 · Giày 39–45 · Nước hoa EDP · VIP 5–15% · Freeship từ 50.000₫';
+  let badgeText = 'TRYVIBE FASHION STORE · THỜI TRANG NAM VIỆT NAM';
   let remoteHeroUrl: string | null = null;
   let secondaryRemoteUrl: string | null = null;
 
@@ -29,28 +27,18 @@ export default async function OpenGraphImage() {
 
     if (bootSettled.status === 'fulfilled') {
       const boot = bootSettled.value;
-      if (boot.hero?.title) {
-        headline = boot.hero.title;
-      }
-      if (boot.intro?.tagline) {
-        subtitle = boot.intro.tagline;
-      }
+      if (boot.hero?.title) headline = boot.hero.title;
+      if (boot.tagline) subtitle = boot.tagline;
       const firstFeatured = boot.featuredProducts?.[0];
       const secondFeatured = boot.featuredProducts?.[1];
-      const featuredImg =
+      remoteHeroUrl =
         firstFeatured?.variants?.[0]?.lookbookMainUrl ??
         firstFeatured?.variants?.[0]?.studioLayerUrl ??
         null;
-      const secondaryImg =
+      secondaryRemoteUrl =
         secondFeatured?.variants?.[0]?.lookbookMainUrl ??
         secondFeatured?.variants?.[0]?.studioLayerUrl ??
         null;
-      if (featuredImg) {
-        remoteHeroUrl = featuredImg;
-      }
-      if (secondaryImg) {
-        secondaryRemoteUrl = secondaryImg;
-      }
     }
 
     if (
@@ -60,11 +48,12 @@ export default async function OpenGraphImage() {
       const leadCampaign = campaignsSettled.value[0]!;
       badgeText = `CHIẾN DỊCH ĐANG MỞ · ${leadCampaign.name.toUpperCase()}`;
       if (leadCampaign.ogImageUrl || leadCampaign.heroBannerUrl) {
-        remoteHeroUrl = leadCampaign.ogImageUrl || leadCampaign.heroBannerUrl || remoteHeroUrl;
+        remoteHeroUrl =
+          leadCampaign.ogImageUrl || leadCampaign.heroBannerUrl || remoteHeroUrl;
       }
     }
   } catch {
-    // Graceful offline fallback during static/isolated renders
+    // Graceful offline fallback
   }
 
   const [primaryPhoto, secondaryPhoto] = await Promise.all([
@@ -79,16 +68,15 @@ export default async function OpenGraphImage() {
           width: '100%',
           height: '100%',
           display: 'flex',
-          backgroundColor: '#FBF7EF',
-          color: '#1C1410',
-          border: '12px solid #B08A4A',
+          backgroundColor: '#FCFCFC',
+          color: '#202020',
+          border: '12px solid #000000',
           padding: '40px 48px',
           justifyContent: 'space-between',
           alignItems: 'stretch',
-          fontFamily: 'serif',
+          fontFamily: 'sans-serif',
         }}
       >
-        {/* Left Editorial Column */}
         <div
           style={{
             display: 'flex',
@@ -99,37 +87,27 @@ export default async function OpenGraphImage() {
           }}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            <div
+            <span
               style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '12px',
+                fontSize: '18px',
+                letterSpacing: '5px',
+                color: '#000000',
+                fontWeight: 700,
               }}
             >
-              <span
-                style={{
-                  fontSize: '18px',
-                  letterSpacing: '5px',
-                  color: '#8A672C',
-                  fontFamily: 'sans-serif',
-                  fontWeight: 600,
-                }}
-              >
-                TRYVIBE · FASHION STORE
-              </span>
-            </div>
-
+              TRYVIBE · MEN&apos;S FASHION STORE
+            </span>
             <div
               style={{
                 display: 'flex',
                 alignSelf: 'flex-start',
-                backgroundColor: '#1C1410',
-                color: '#EBCF8F',
-                borderRadius: '999px',
-                padding: '8px 18px',
+                backgroundColor: '#1C2024',
+                color: '#FFFFFF',
+                borderRadius: '0px',
+                padding: '8px 16px',
                 fontSize: '13px',
-                letterSpacing: '2.5px',
-                fontFamily: 'sans-serif',
+                letterSpacing: '2px',
+                fontWeight: 600,
               }}
             >
               {badgeText.slice(0, 56)}
@@ -140,10 +118,10 @@ export default async function OpenGraphImage() {
             <div
               style={{
                 display: 'flex',
-                fontSize: '58px',
-                lineHeight: 1.06,
-                fontWeight: 500,
-                color: '#1C1410',
+                fontSize: '54px',
+                lineHeight: 1.08,
+                fontWeight: 700,
+                color: '#000000',
               }}
             >
               {headline}
@@ -151,10 +129,9 @@ export default async function OpenGraphImage() {
             <div
               style={{
                 display: 'flex',
-                fontSize: '22px',
-                lineHeight: 1.4,
-                color: '#5C4B41',
-                fontFamily: 'sans-serif',
+                fontSize: '20px',
+                lineHeight: 1.45,
+                color: '#666666',
               }}
             >
               {subtitle}
@@ -166,35 +143,28 @@ export default async function OpenGraphImage() {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              borderTop: '2px solid rgba(176, 138, 74, 0.35)',
+              borderTop: '2px solid #EEEEEE',
               paddingTop: '18px',
             }}
           >
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '4px',
-                fontFamily: 'sans-serif',
-              }}
-            >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <span
                 style={{
                   fontSize: '13px',
-                  letterSpacing: '3px',
-                  color: '#8A672C',
+                  letterSpacing: '2px',
+                  color: '#666666',
+                  fontWeight: 600,
                 }}
               >
-                28 TRÀNG TIỀN, HOÀN KIẾM (HN) &amp; 14 XUÂN THỦY, THẢO ĐIỀN (TP.HCM)
+                MỞ BÁN MỚI -20% · BẢO HÀNH 365 NGÀY · ĐỔI HÀNG 14 NGÀY
               </span>
-              <span style={{ fontSize: '17px', color: '#1C1410' }}>
-                Giá treo 3D · Outfit Studio · Thử đồ AI riêng tư
+              <span style={{ fontSize: '17px', color: '#111111', fontWeight: 500 }}>
+                Áo Quần Nam · Giày Dép · Nước Hoa EDP · Phụ Kiện · Xưởng Phối Đồ 3D
               </span>
             </div>
           </div>
         </div>
 
-        {/* Right Editorial Lookbook Photo Composition */}
         <div
           style={{
             display: 'flex',
@@ -211,23 +181,19 @@ export default async function OpenGraphImage() {
                 display: 'flex',
                 width: '170px',
                 height: '420px',
-                borderRadius: '20px',
+                borderRadius: '0px',
                 overflow: 'hidden',
-                border: '2px solid rgba(176, 138, 74, 0.55)',
-                backgroundColor: '#F4EBDA',
+                border: '1px solid #EEEEEE',
+                backgroundColor: '#F5F5F5',
                 marginTop: '60px',
               }}
             >
               <img
                 src={secondaryPhoto}
-                alt="TryVibe Editorial Lookbook"
+                alt="TryVibe Men Lookbook"
                 width={170}
                 height={420}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                }}
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               />
             </div>
           ) : null}
@@ -238,24 +204,20 @@ export default async function OpenGraphImage() {
               flexDirection: 'column',
               width: '290px',
               height: '510px',
-              borderRadius: '24px',
+              borderRadius: '0px',
               overflow: 'hidden',
-              border: '3px solid #B08A4A',
-              backgroundColor: '#1C1410',
+              border: '2px solid #000000',
+              backgroundColor: '#1C2024',
               position: 'relative',
             }}
           >
             {primaryPhoto ? (
               <img
                 src={primaryPhoto}
-                alt="TryVibe Editorial Lookbook"
+                alt="TryVibe Men Lookbook"
                 width={290}
                 height={510}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                }}
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               />
             ) : (
               <div
@@ -265,19 +227,19 @@ export default async function OpenGraphImage() {
                   height: '100%',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  color: '#EBCF8F',
-                  fontSize: '28px',
+                  color: '#FFFFFF',
+                  fontSize: '26px',
+                  fontWeight: 700,
+                  letterSpacing: '2px',
                 }}
               >
-                TryVibe Store
+                TryVibe.vn
               </div>
             )}
           </div>
         </div>
       </div>
     ),
-    {
-      ...size,
-    },
+    { ...size },
   );
 }

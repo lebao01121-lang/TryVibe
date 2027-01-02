@@ -12,7 +12,6 @@ describe('storefront auth gate', () => {
     const res = open('/tai-khoan', { 'sec-fetch-dest': 'document' });
     assert.equal(res.status, 307);
     assert.match(res.headers.get('location') ?? '', /\/dang-nhap\?callbackUrl=%2Ftai-khoan/);
-    // Older browsers and plain HTTP clients send no Sec-Fetch-Dest header.
     assert.equal(open('/tai-khoan').status, 307);
   });
 

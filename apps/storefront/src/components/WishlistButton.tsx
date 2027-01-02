@@ -258,10 +258,10 @@ export function WishlistButton({
         aria-pressed={isSaved}
         aria-label={isSaved ? 'Bỏ khỏi danh sách Yêu thích' : 'Lưu vào danh sách Yêu thích'}
         data-testid="pdp-wishlist-btn"
-        className={`inline-flex items-center justify-center gap-2 rounded-full border px-4 py-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+        className={`inline-flex items-center justify-center gap-2 rounded-none border px-4 py-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
           isSaved
-            ? 'border-[#8B2E2E]/45 bg-[#FFF5F4] text-[#8B2E2E]'
-            : 'border-[#B08A4A]/45 bg-[#FBF7EF] text-[#1C1410] hover:border-[#8A672C]'
+            ? 'border-[#C81E1E]/40 bg-[#FEF2F2] text-[#C81E1E]'
+            : 'border-[#E5E5E5] bg-[#FFFFFF] text-[#111111] hover:border-[#111111]'
         } ${className}`}
       >
         {heartSvg}
@@ -285,8 +285,8 @@ export function WishlistButton({
       data-testid={`wishlist-heart-${productId}`}
       className={`inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border backdrop-blur-sm transition-all disabled:opacity-50 ${
         isSaved
-          ? 'border-[#8B2E2E]/40 bg-[#FFF5F4]/95 text-[#8B2E2E] shadow-sm'
-          : 'border-[#B08A4A]/45 bg-[#FBF7EF]/90 text-[#1C1410] hover:border-[#1C1410] hover:bg-white'
+          ? 'border-[#C81E1E]/35 bg-[#FFFFFF]/95 text-[#C81E1E] shadow-sm'
+          : 'border-[#E5E5E5] bg-[#FFFFFF]/92 text-[#111111] hover:border-[#111111] hover:bg-[#FFFFFF]'
       } ${className}`}
     >
       {heartSvg}

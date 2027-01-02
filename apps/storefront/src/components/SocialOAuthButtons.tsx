@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { apiFetch, getBffBaseUrl } from '@/lib/api-client';
+import { apiFetch } from '@/lib/api-client';
+import { sanitizeCallbackPath } from '@/lib/auth-gate';
 
 export type SocialOAuthProvider = 'google' | 'github';
 
@@ -23,54 +24,53 @@ export interface SocialOAuthButtonsProps {
   onInlineError?: (message: string | null) => void;
 }
 
-function sanitizeReturnTo(raw?: string): string {
-  if (!raw) return '/tai-khoan';
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
-    return '/tai-khoan';
+function isPublicNonLocalhostHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host !== '' &&
+      host !== 'localhost' &&
+      host !== '127.0.0.1' &&
+      host !== '::1' &&
+      host !== '0.0.0.0'
+    );
+  } catch {
+    return false;
   }
-  return trimmed;
 }
 
-function resolveOAuthStartBaseUrl(): string {
+export function resolveOAuthStartBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_BFF_URL?.trim().replace(
     /\/+$/,
     '',
   );
-  if (configured) {
-    if (typeof window !== 'undefined') {
-      const host = window.location.hostname;
-      if (host === 'localhost' || host === '127.0.0.1') {
-        try {
-          const parsed = new URL(configured);
-          if (
-            parsed.hostname === 'localhost' ||
-            parsed.hostname === '127.0.0.1'
-          ) {
-            // Keep configured localhost so redirect URI aligns with Google/GitHub Console
-            return configured;
-          }
-        } catch {
-          // Fallback to configured string
-        }
-      }
-    }
+  // Always use same-origin `/bff/...` Next.js proxy unless an explicit public non-localhost API domain is configured.
+  if (configured && isPublicNonLocalhostHttpUrl(configured)) {
     return configured;
   }
-
-  const fromClient = getBffBaseUrl().trim().replace(/\/+$/, '');
-  if (fromClient) {
-    return fromClient;
-  }
-
-  if (typeof window !== 'undefined') {
-    const host = window.location.hostname;
-    if (host === 'localhost' || host === '127.0.0.1') {
-      return `http://${host}:4000`;
-    }
-  }
-
   return '';
+}
+
+export function buildStorefrontOAuthStartHref(
+  provider: SocialOAuthProvider,
+  returnTo: string,
+  browserOrigin?: string,
+): string {
+  const safeReturnTo = sanitizeCallbackPath(returnTo, '/tai-khoan');
+  const startBase = resolveOAuthStartBaseUrl();
+  const trimmedOrigin = browserOrigin?.trim().replace(/\/+$/, '');
+  const query = new URLSearchParams({
+    portal: 'storefront',
+    returnTo: safeReturnTo,
+    ...(trimmedOrigin && /^https?:\/\/[^\s/?#]+$/i.test(trimmedOrigin)
+      ? { portalOrigin: trimmedOrigin }
+      : {}),
+  });
+  return `${startBase}/bff/v1/auth/oauth/${encodeURIComponent(provider)}/start?${query.toString()}`;
 }
 
 function GoogleMarkIcon() {
@@ -129,7 +129,7 @@ function SubtleInfoIcon() {
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
-      className="shrink-0 text-[#B88B4A]"
+      className="shrink-0 text-[#666660]"
     >
       <circle cx="12" cy="12" r="9.5" />
       <line x1="12" y1="10.5" x2="12" y2="16" />
@@ -192,13 +192,11 @@ export function SocialOAuthButtons({
     onInlineError?.(null);
     setRedirectingProvider(provider);
 
-    const safeReturnTo = sanitizeReturnTo(returnTo);
-    const startBase = resolveOAuthStartBaseUrl();
-    const query = new URLSearchParams({
-      portal: 'storefront',
-      returnTo: safeReturnTo,
-    });
-    window.location.href = `${startBase}/bff/v1/auth/oauth/${provider}/start?${query.toString()}`;
+    window.location.href = buildStorefrontOAuthStartHref(
+      provider,
+      returnTo,
+      typeof window !== 'undefined' ? window.location.origin : undefined,
+    );
   };
 
   const isBusy = disabled || redirectingProvider !== null;
@@ -210,28 +208,26 @@ export function SocialOAuthButtons({
       : 'Tài khoản đăng nhập nhanh Google/GitHub tách biệt với tài khoản đăng ký bằng mật khẩu (ngoại lệ đặc quyền Quản trị).';
 
   const baseOAuthButtonClass =
-    'group flex h-11 w-full items-center justify-center gap-2.5 rounded-2xl border px-3.5 text-[13px] font-medium transition-all duration-200 active:scale-[0.99] motion-reduce:transition-none motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55';
+    'flex h-11 w-full items-center justify-center gap-2.5 rounded-xl border px-3.5 text-[13px] font-medium transition-colors active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55';
 
   return (
     <div className="mt-5">
-      {/* Editorial Quiet Luxury Divider */}
       <div className="relative flex items-center">
-        <div className="flex-1 border-t border-[#B88B4A]/25" />
-        <span className="px-3 text-[10.5px] font-medium uppercase tracking-[0.18em] text-[#8A672C]/90">
+        <div className="flex-1 border-t border-[#E5E5E3]" />
+        <span className="px-3 text-[11px] font-medium uppercase tracking-[0.14em] text-[#666660]">
           hoặc đăng nhập nhanh
         </span>
-        <div className="flex-1 border-t border-[#B88B4A]/25" />
+        <div className="flex-1 border-t border-[#E5E5E3]" />
       </div>
 
-      {/* Balanced Side-by-Side Outlined 2-Column OAuth Buttons */}
-      <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <button
           type="button"
           data-testid="oauth-google-btn"
           aria-label="Đăng nhập nhanh bằng Google"
           disabled={isBusy}
           onClick={() => handleStartOAuth('google')}
-          className={`${baseOAuthButtonClass} border-[#B88B4A]/32 bg-[#FFFDF9] text-[#1F1814] shadow-[0_6px_18px_-14px_rgba(31,24,20,0.32)] hover:-translate-y-[0.5px] hover:border-[#B88B4A]/75 hover:bg-[#F7F0E2] hover:shadow-[0_10px_22px_-14px_rgba(184,139,74,0.4)]`}
+          className={`${baseOAuthButtonClass} border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] hover:border-[#111111] hover:bg-[#F6F6F5]`}
         >
           <GoogleMarkIcon />
           <span className="truncate">
@@ -252,8 +248,8 @@ export function SocialOAuthButtons({
           onClick={() => handleStartOAuth('github')}
           className={`${baseOAuthButtonClass} ${
             githubUnconfigured
-              ? 'border-[#B88B4A]/22 bg-[#FAF5EB]/85 text-[#5C4B3E] hover:border-[#B88B4A]/55 hover:bg-[#F4EBDA]'
-              : 'border-[#B88B4A]/32 bg-[#FFFDF9] text-[#1F1814] shadow-[0_6px_18px_-14px_rgba(31,24,20,0.32)] hover:-translate-y-[0.5px] hover:border-[#B88B4A]/75 hover:bg-[#F7F0E2] hover:shadow-[0_10px_22px_-14px_rgba(184,139,74,0.4)]'
+              ? 'border-[#E5E5E3] bg-[#F6F6F5] text-[#666660] hover:border-[#111111]/40 hover:text-[#111111]'
+              : 'border-[#E5E5E3] bg-[#FFFFFF] text-[#111111] hover:border-[#111111] hover:bg-[#F6F6F5]'
           }`}
         >
           <GitHubMarkIcon />
@@ -263,28 +259,26 @@ export function SocialOAuthButtons({
           {githubUnconfigured ? (
             <span
               aria-hidden="true"
-              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#B88B4A]/55"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#666660]/60"
             />
           ) : null}
         </button>
       </div>
 
-      {/* Inline Configuration Hint for Unconfigured OAuth Provider */}
       {configHint ? (
         <p
           role="status"
           data-testid="oauth-config-hint"
-          className="mt-3 rounded-2xl border border-[#B88B4A]/40 bg-[#FFF9EC] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[#6B4E1F]"
+          className="mt-3 rounded-xl border border-[#E5E5E3] bg-[#F6F6F5] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[#111111]"
         >
           {configHint}
         </p>
       ) : null}
 
-      {/* Compact 1-Line Account Separation Note (Full Policy on Hover Title) */}
       <p
         data-testid="oauth-policy-notice"
         title={policyTooltip}
-        className="mt-3 flex items-center justify-center gap-1.5 text-center text-[11px] leading-snug text-[#7A6A5B]"
+        className="mt-3 flex items-center justify-center gap-1.5 text-center text-[11px] leading-snug text-[#666660]"
       >
         <SubtleInfoIcon />
         <span>

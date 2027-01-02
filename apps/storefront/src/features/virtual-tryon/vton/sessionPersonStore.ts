@@ -3,6 +3,7 @@ import {
   type LightingPresetId,
   type NormalizedPoseLandmark,
   type SessionPersonFrame,
+  type TryOnQualityMode,
   type TryOnSynthesisGarmentInput,
   type TryOnSynthesisResult,
 } from './types';
@@ -227,11 +228,14 @@ export async function computeSha256Hex(
 /**
  * Computes a deterministic cache key across the locked person frame hash,
  * canonically sorted garments (productId + variantId + slot + colorHex), and lighting preset.
+ * `qualityMode === 'fast'` appends a `|fast` suffix so fast previews never reuse HD
+ * cache entries; omitted/`'hd'` keep the exact legacy key.
  */
 export async function computeTryOnCacheKey(
   personFrameHash: string,
   garments: readonly TryOnSynthesisGarmentInput[],
   lightingPreset: LightingPresetId,
+  qualityMode?: TryOnQualityMode,
 ): Promise<string> {
   const garmentSignature = [...garments]
     .map((g) =>
@@ -246,7 +250,8 @@ export async function computeTryOnCacheKey(
     .sort()
     .join('|');
 
-  const canonical = `vton-v4|${personFrameHash.trim()}|${garmentSignature}|${lightingPreset}`;
+  const qualitySuffix = qualityMode === 'fast' ? '|fast' : '';
+  const canonical = `vton-v4|${personFrameHash.trim()}|${garmentSignature}|${lightingPreset}${qualitySuffix}`;
   return computeSha256Hex(canonical);
 }
 

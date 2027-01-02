@@ -29,7 +29,7 @@ export interface AnywearSilhouetteGateProps {
 }
 
 /**
- * Anywear-inspired inverted translucent dark mask (`rgba(16, 12, 10, 0.72)`) cutting out
+ * Anywear-inspired inverted translucent dark mask (`rgba(17, 18, 20, 0.74)`) cutting out
  * a crisp glowing silhouette:
  * - Head-and-shoulders cutout for `UPPER` / `OUTERWEAR`
  * - Head-to-ankle full-body cutout for `OVERALL` / `LOWER` / `AO_DAI`
@@ -63,24 +63,24 @@ export function AnywearSilhouetteGate({
 
   const glowStroke =
     guideTone === 'gold' && !hasAmberWarning
-      ? '#EBCF8F'
+      ? '#FFFFFF'
       : hasAmberWarning
-        ? '#F5B74F'
-        : 'rgba(251, 247, 239, 0.82)';
+        ? '#F87171'
+        : 'rgba(255, 255, 255, 0.82)';
 
   const glowShadow =
     guideTone === 'gold' && !hasAmberWarning
-      ? 'drop-shadow(0 0 14px rgba(235, 207, 143, 0.85))'
+      ? 'drop-shadow(0 0 14px rgba(255, 255, 255, 0.75))'
       : hasAmberWarning
-        ? 'drop-shadow(0 0 12px rgba(245, 183, 79, 0.75))'
-        : 'drop-shadow(0 0 10px rgba(251, 247, 239, 0.45))';
+        ? 'drop-shadow(0 0 12px rgba(200, 30, 30, 0.75))'
+        : 'drop-shadow(0 0 10px rgba(255, 255, 255, 0.4))';
 
-  // Crisp couture silhouette paths (300×400 portrait 3:4 coordinate space)
+  // Crisp menswear silhouette paths (300×400 portrait 3:4 coordinate space)
   // Upper-body cutout: centered head + neck + shoulders + torso down to bottom edge
   const upperBodyCutoutPath =
     'M 150 48 C 171 48 186 66 186 90 C 186 108 177 123 167 130 C 167 141 174 147 194 154 C 222 164 240 189 245 232 L 254 402 L 46 402 L 55 232 C 60 189 78 164 106 154 C 126 147 133 141 133 130 C 123 123 114 108 114 90 C 114 66 129 48 150 48 Z';
 
-  // Full-body head-to-ankle cutout for OVERALL dresses / LOWER trousers / AO_DAI
+  // Full-body head-to-ankle cutout for OVERALL co-ord sets / LOWER trousers
   const fullBodyCutoutPath =
     'M 150 28 C 164 28 174 40 174 56 C 174 68 168 78 161 84 C 161 92 167 97 182 103 C 201 111 210 129 208 162 L 201 206 C 211 244 218 298 220 364 C 220 374 212 380 202 380 L 166 380 C 159 380 154 374 154 364 L 152 292 L 148 292 L 146 364 C 146 374 141 380 134 380 L 98 380 C 88 380 80 374 80 364 C 82 298 89 244 99 206 L 92 162 C 90 129 99 111 118 103 C 133 97 139 92 139 84 C 132 78 126 68 126 56 C 126 40 136 28 150 28 Z';
 
@@ -122,11 +122,11 @@ export function AnywearSilhouetteGate({
           y="0"
           width="300"
           height="400"
-          fill="rgba(16, 12, 10, 0.72)"
+          fill="rgba(17, 18, 20, 0.74)"
           mask={`url(#${maskId})`}
         />
 
-        {/* Crisp glowing couture silhouette contour */}
+        {/* Crisp glowing menswear silhouette contour */}
         <path
           d={activePath}
           fill="none"
@@ -192,10 +192,10 @@ export function AnywearSilhouetteGate({
           aria-live="polite"
           className="absolute inset-x-0 top-1/2 flex -translate-y-1/2 flex-col items-center gap-1.5 px-4 text-center"
         >
-          <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/75 bg-[#1C1410]/90 px-4 py-1.5 text-xs font-medium tracking-[0.05em] text-[#FBF7EF] shadow-[0_12px_36px_rgba(0,0,0,0.65)] backdrop-blur-md">
+          <div className="inline-flex items-center gap-2 rounded-full border border-[#C81E1E]/75 bg-[#111214]/92 px-4 py-1.5 text-xs font-medium tracking-[0.05em] text-[#FFFFFF] shadow-[0_12px_36px_rgba(0,0,0,0.65)] backdrop-blur-md">
             <span
               aria-hidden="true"
-              className="inline-flex h-2 w-2 animate-pulse rounded-full bg-amber-400"
+              className="inline-flex h-2 w-2 animate-pulse rounded-full bg-[#C81E1E]"
             />
             <span>
               {framingWarning
@@ -204,14 +204,14 @@ export function AnywearSilhouetteGate({
             </span>
           </div>
           {framingWarning || hint ? (
-            <p className="max-w-[290px] rounded-xl border border-amber-400/35 bg-[#1C1410]/85 px-3 py-1 text-[10.5px] leading-snug text-amber-100 backdrop-blur-sm">
+            <p className="max-w-[290px] rounded-xl border border-[#FFFFFF]/20 bg-[#18181B]/90 px-3 py-1 text-[10.5px] leading-snug text-[#E5E5E5] backdrop-blur-sm">
               {framingWarning || hint}
             </p>
           ) : null}
           {qualityWarning ? (
             <p
               data-testid="anywear-quality-warning-subpill"
-              className="max-w-[290px] rounded-full border border-amber-400/45 bg-[#261A10]/90 px-3 py-0.5 text-[10px] text-amber-200 backdrop-blur-sm"
+              className="max-w-[290px] rounded-full border border-[#C81E1E]/55 bg-[#18181B]/92 px-3 py-0.5 text-[10px] text-[#FECACA] backdrop-blur-sm"
             >
               {qualityWarning}
             </p>
@@ -227,10 +227,10 @@ export function AnywearSilhouetteGate({
           aria-live="polite"
           className="absolute inset-x-0 top-1/2 flex -translate-y-1/2 flex-col items-center gap-1.5 px-4 text-center"
         >
-          <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/80 bg-[#261A10]/92 px-4 py-1.5 text-[11px] font-medium text-amber-100 shadow-[0_12px_36px_rgba(0,0,0,0.7)] backdrop-blur-md">
+          <div className="inline-flex items-center gap-2 rounded-full border border-[#C81E1E]/75 bg-[#18181B]/94 px-4 py-1.5 text-[11px] font-medium text-[#FFFFFF] shadow-[0_12px_36px_rgba(0,0,0,0.7)] backdrop-blur-md">
             <span
               aria-hidden="true"
-              className="inline-flex h-2 w-2 animate-pulse rounded-full bg-amber-400"
+              className="inline-flex h-2 w-2 animate-pulse rounded-full bg-[#C81E1E]"
             />
             <span>{qualityWarning}</span>
           </div>

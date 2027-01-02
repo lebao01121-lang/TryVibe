@@ -1,21 +1,19 @@
+import { cache } from 'react';
 import {
   BrandProductLineStatus,
   BrandType,
+  resolveCanonicalYaMeLineSlug,
+  sortByNaturalSizeOrder,
   type ApiResponse,
-  type AtelierStep,
   type BrandDto,
   type BrandProductLineDto,
-  type CampaignFinale,
   type CampaignHero,
-  type CampaignIntro,
   type EditorialArticle,
   type HomeStageResponse,
   type OccasionLookbookDto,
   type PackagingOptionDto,
   type ProductFitStatsDto,
   type ProductSpuDto,
-  type RackCollectionDto,
-  type RackGarmentItemDto,
   type SeasonalCollectionDto,
   type StorefrontBootstrapDto,
   type StorefrontBrandLineDetailDto,
@@ -25,12 +23,16 @@ import {
 import {
   extractActiveFlashSales,
   extractCatalogQueryResult,
+  isObsoleteDemoAssetUrl,
+  resolveYaMeBrandCoverUrl,
+  resolveYaMeCampaignBannerUrl,
+  resolveYaMeProductLineBannerUrl,
+  resolveYaMeSeasonBannerUrl,
   type ActiveFlashSaleEventView,
   type CatalogFacetDistribution,
-  type OccasionCard,
-  type SeasonDrop,
   type StorefrontCampaignView,
 } from './catalog-data';
+import { normalizeMediaUrl, rewriteMinioUrlsDeep } from './media-url';
 
 export type StorefrontHeroView = Omit<CampaignHero, 'posterUrl'> & {
   posterUrl: string | null;
@@ -40,26 +42,36 @@ export interface StorefrontBootstrapView {
   source: 'live-bff' | 'bff-unavailable';
   connectionError?: string | null;
   bffUrl: string;
-  intro: CampaignIntro;
   hero: StorefrontHeroView;
-  atelierSteps: AtelierStep[];
-  finale: CampaignFinale;
+  tagline: string;
   rackPreviewCount: number;
-  occasionsCount: number;
   seasonsCount: number;
   serviceStatus: string;
-  occasions: OccasionCard[];
-  seasons: SeasonDrop[];
   featuredProducts: ProductSpuDto[];
   packagingOptions: PackagingOptionDto[];
 }
 
 export interface ProductQueryParams {
+  category?: string;
   categorySlug?: string;
+  subCategory?: string;
+  subCategorySlug?: string;
+  kieu?: string;
+  style?: string;
+  subType?: string;
   brandSlug?: string;
+  dong?: string;
+  line?: string;
   productLineSlug?: string;
+  productLineId?: string;
   q?: string;
   size?: string;
+  fit?: string;
+  fitType?: string;
+  fitCode?: string;
+  priceBucket?: string;
+  sale?: string;
+  saleMode?: string;
   color?: string;
   colorFamily?: string;
   occasion?: string;
@@ -100,7 +112,56 @@ interface StorefrontMemoryCacheEntry<T> {
 }
 
 const storefrontMemoryCache = new Map<string, StorefrontMemoryCacheEntry<unknown>>();
-const MAX_STOREFRONT_CACHE_ENTRIES = 128;
+export const MAX_STOREFRONT_CACHE_ENTRIES = 128;
+const HOME_SSR_MEMORY_TTL_MS = 20_000;
+
+const ALLOWED_PRODUCT_QUERY_KEYS = [
+  'brandSlug',
+  'category',
+  'categorySlug',
+  'color',
+  'colorFamily',
+  'dong',
+  'fit',
+  'fitCode',
+  'fitType',
+  'inStock',
+  'isTryonEnabled',
+  'kieu',
+  'limit',
+  'line',
+  'maxPrice',
+  'minPrice',
+  'occasion',
+  'page',
+  'pageSize',
+  'priceBucket',
+  'productLineId',
+  'productLineSlug',
+  'q',
+  'sale',
+  'saleMode',
+  'season',
+  'size',
+  'sort',
+  'style',
+  'subCategory',
+  'subCategorySlug',
+  'subType',
+] as const satisfies ReadonlyArray<keyof ProductQueryParams>;
+
+const dedupeSsrRequest = <TArgs extends unknown[], TResult>(
+  fn: (...args: TArgs) => TResult,
+): ((...args: TArgs) => TResult) =>
+  typeof cache === 'function' ? cache(fn) : fn;
+
+function pruneExpiredMemoryCache(now = Date.now()): void {
+  for (const [existingKey, existingEntry] of storefrontMemoryCache.entries()) {
+    if (now >= existingEntry.expiresAt) {
+      storefrontMemoryCache.delete(existingKey);
+    }
+  }
+}
 
 function getMemoryCached<T>(key: string): T | null {
   const entry = storefrontMemoryCache.get(key);
@@ -109,6 +170,8 @@ function getMemoryCached<T>(key: string): T | null {
     storefrontMemoryCache.delete(key);
     return null;
   }
+  storefrontMemoryCache.delete(key);
+  storefrontMemoryCache.set(key, entry);
   return entry.value as T;
 }
 
@@ -118,20 +181,23 @@ function setMemoryCached<T>(
   ttlMs: number,
   tags: readonly string[],
 ): void {
-  if (
-    storefrontMemoryCache.size >= MAX_STOREFRONT_CACHE_ENTRIES &&
-    !storefrontMemoryCache.has(key)
-  ) {
-    const oldestKey = storefrontMemoryCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      storefrontMemoryCache.delete(oldestKey);
-    }
+  if (ttlMs <= 0) return;
+  const now = Date.now();
+  pruneExpiredMemoryCache(now);
+  if (storefrontMemoryCache.has(key)) {
+    storefrontMemoryCache.delete(key);
   }
-  storefrontMemoryCache.set(key, {
-    value,
-    expiresAt: Date.now() + ttlMs,
-    tags,
-  });
+  while (storefrontMemoryCache.size >= MAX_STOREFRONT_CACHE_ENTRIES) {
+    const oldestKey = storefrontMemoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    storefrontMemoryCache.delete(oldestKey);
+  }
+  storefrontMemoryCache.set(key, { value, expiresAt: now + ttlMs, tags });
+}
+
+export function getStorefrontMemoryCacheSize(): number {
+  pruneExpiredMemoryCache();
+  return storefrontMemoryCache.size;
 }
 
 export function invalidateStorefrontMemoryCache(tags?: readonly string[]): void {
@@ -140,7 +206,7 @@ export function invalidateStorefrontMemoryCache(tags?: readonly string[]): void 
     return;
   }
   const tagSet = new Set(tags);
-  if (tagSet.has('storefront')) {
+  if (tagSet.has('storefront') || tagSet.has('catalog')) {
     storefrontMemoryCache.clear();
     return;
   }
@@ -151,10 +217,8 @@ export function invalidateStorefrontMemoryCache(tags?: readonly string[]): void 
   }
 }
 
-export function getServerBffUrl(): string {
-  if (typeof window !== 'undefined') {
-    return '';
-  }
+function getServerBffUrl(): string {
+  if (typeof window !== 'undefined') return '';
   return (
     process.env.BFF_INTERNAL_URL?.replace(/\/+$/, '') ||
     'http://127.0.0.1:4000'
@@ -162,188 +226,384 @@ export function getServerBffUrl(): string {
 }
 
 export function getSiteBaseUrl(): string {
-  return (
-    process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, '') ||
-    process.env.STOREFRONT_URL?.replace(/\/$/, '') ||
-    'http://localhost:3000'
-  );
+  for (const raw of [process.env.NEXT_PUBLIC_SITE_URL, process.env.STOREFRONT_URL]) {
+    const trimmed = raw?.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return trimmed;
+      }
+    } catch {
+      // Ignore malformed env values
+    }
+  }
+  return 'http://localhost:3000';
 }
 
-const HERO_EYEBROW_CANONICAL =
-  'TRYVIBE FASHION STORE · SẴN KHO XS–XL · THỬ ĐỒ AI · HÀ NỘI';
+const DEFAULT_MENS_TAGLINE =
+  'Thời trang & Phụ kiện Nam phom F1–F5 · Quần 29–36 · Giày 39–45 · Nước hoa EDP · VIP 5–15% · Freeship từ 50.000₫';
 
-const STALE_BESPOKE_RE =
-  /may\s*đo|đặt\s*may|khâu\s*tay|ghé\s*xưởng|xưởng\s*may|dựng\s*rập|phan\s*đình\s*phùng|hàng\s*trống|nhà\s*mốt|fashion\s*atelier/i;
+const STALE_LEGACY_COPY_RE =
+  /may\s*đo|đặt\s*may|khâu\s*tay|xưởng\s*may|nhà\s*mốt|fashion\s*atelier|lụa\s*tơ\s*tằm|bảo\s*lộc|đầm|chân\s*váy|áo\s*dài/i;
 
 const EMPTY_FACET_DISTRIBUTION: CatalogFacetDistribution = {
   categories: [],
   colorFamilies: [],
+  fitCodes: [],
   occasions: [],
   seasons: [],
   priceRange: null,
 };
 
-function pickRetailCopy(
+function pickMensRetailCopy(
   candidate: string | null | undefined,
   fallbackValue: string,
 ): string {
   const trimmed = candidate?.trim();
-  if (!trimmed || STALE_BESPOKE_RE.test(trimmed)) {
-    return fallbackValue;
-  }
+  if (!trimmed || STALE_LEGACY_COPY_RE.test(trimmed)) return fallbackValue;
   return trimmed;
 }
 
-function sanitizeLiveMediaUrl(value: string | null | undefined): string | null {
-  if (!value) {
-    return null;
-  }
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('/bff/') ||
-    trimmed.startsWith('/api/')
-  ) {
-    return trimmed;
-  }
-  return null;
+function compactText(value: string | null | undefined, maxLen: number): string {
+  if (!value) return '';
+  const clean = value.replace(/\s+/g, ' ').trim();
+  return clean.length <= maxLen ? clean : `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
-const NEUTRAL_INTRO: CampaignIntro = {
-  monogramLeft: 'T',
-  monogramAmp: '&',
-  monogramRight: 'V',
-  tagline: 'Thời trang may sẵn cao cấp · Hà Nội',
-  brandName: 'TryVibe',
-  brandSub: 'Fashion Store',
-};
+export function toSlimHomeProduct(product: ProductSpuDto): ProductSpuDto {
+  const slimVariants = (product.variants ?? []).slice(0, 4).map((variant) => {
+    const lookbookMainUrl = normalizeMediaUrl(variant.lookbookMainUrl);
+    const rackBackUrl =
+      normalizeMediaUrl(variant.rackBackUrl) ??
+      (Array.isArray(variant.lookbookGalleryUrls)
+        ? variant.lookbookGalleryUrls
+            .map((u) => normalizeMediaUrl(u))
+            .find((u): u is string => Boolean(u) && u !== lookbookMainUrl)
+        : undefined);
+    const tryonFlatPreviewUrl = normalizeMediaUrl(variant.tryonFlatPreviewUrl);
+    const fallbackRackUrl = lookbookMainUrl
+      ? undefined
+      : normalizeMediaUrl(variant.rackFrontUrl);
+    const fallbackStudioUrl =
+      lookbookMainUrl || fallbackRackUrl
+        ? undefined
+        : normalizeMediaUrl(variant.studioLayerUrl);
 
-const NEUTRAL_HERO: StorefrontHeroView = {
-  eyebrow: HERO_EYEBROW_CANONICAL,
-  title: 'TryVibe',
-  lead: 'Tuyển chọn thiết kế lụa tơ tằm và linen hữu cơ may sẵn chuẩn phom dáng Việt — ướm thử dáng thật bằng AI trước khi đặt mua.',
-  primaryCtaLabel: 'Khám phá bộ sưu tập',
-  serviceNote: 'Sẵn size XS–XL · Đổi size miễn phí 7–14 ngày · Xóa ảnh AI sau 15 phút',
-  posterUrl: null,
+    const sortedSkus = sortByNaturalSizeOrder(
+      variant.skus ?? [],
+      (sku) => sku.sizeCode,
+    );
+
+    return {
+      id: variant.id,
+      productId: variant.productId,
+      colorName: variant.colorName,
+      colorHex: variant.colorHex,
+      lookbookMainUrl,
+      ...(rackBackUrl && rackBackUrl !== lookbookMainUrl ? { rackBackUrl } : {}),
+      rackFrontAssetId: null,
+      rackBackAssetId: null,
+      studioLayerAssetId: null,
+      tryonFlatPreviewUrl,
+      ...(fallbackRackUrl ? { rackFrontUrl: fallbackRackUrl } : {}),
+      ...(fallbackStudioUrl ? { studioLayerUrl: fallbackStudioUrl } : {}),
+      layerSpecJsonb: null,
+      skus: sortedSkus.map((sku) => ({
+        id: sku.id,
+        variantId: sku.variantId,
+        skuCode: sku.skuCode,
+        sizeCode: sku.sizeCode,
+        basePriceVnd: sku.basePriceVnd,
+        salePriceVnd: sku.salePriceVnd,
+        weightGrams: 0,
+        inStock: Boolean(sku.inStock),
+        isReturnable: Boolean(sku.isReturnable),
+        ...(sku.flashSale ? { flashSale: sku.flashSale } : {}),
+      })),
+    };
+  });
+
+  return {
+    id: product.id,
+    categoryId: product.categoryId,
+    categorySlug: product.categorySlug,
+    categoryName: product.categoryName,
+    ...(product.parentCategoryId
+      ? { parentCategoryId: product.parentCategoryId }
+      : {}),
+    ...(product.parentCategorySlug
+      ? { parentCategorySlug: product.parentCategorySlug }
+      : {}),
+    ...(product.parentCategoryName
+      ? { parentCategoryName: product.parentCategoryName }
+      : {}),
+    ...(Array.isArray(product.categorySlugs) && product.categorySlugs.length > 0
+      ? { categorySlugs: product.categorySlugs }
+      : {}),
+    slug: product.slug,
+    name: product.name,
+    brandName: product.brandName,
+    ...(product.brandSlug ? { brandSlug: product.brandSlug } : {}),
+    ...(product.productLineId ? { productLineId: product.productLineId } : {}),
+    ...(product.productLineSlug ? { productLineSlug: product.productLineSlug } : {}),
+    ...(product.productLineName ? { productLineName: product.productLineName } : {}),
+    description: '',
+    fabricComposition: compactText(product.fabricComposition, 96),
+    ...(product.fabricCompositionVi !== undefined
+      ? { fabricCompositionVi: product.fabricCompositionVi ?? null }
+      : {}),
+    fitType: product.fitType,
+    fitCode: product.fitCode ?? null,
+    stretchLevel: product.stretchLevel,
+    fabricWeight: compactText(String(product.fabricWeight ?? ''), 48),
+    gender: product.gender,
+    isTryonEnabled: Boolean(product.isTryonEnabled),
+    tryonGarmentCategory: product.tryonGarmentCategory,
+    tryonFlatAssetUrl: normalizeMediaUrl(product.tryonFlatAssetUrl),
+    fitCalibrationNote: null,
+    minPriceVnd: product.minPriceVnd,
+    stockStatusSummary: product.stockStatusSummary,
+    status: product.status,
+    sizeChartId: product.sizeChartId ?? null,
+    sizeChart: product.sizeChart ?? null,
+    ...(product.sizeMeasurementsOverride !== undefined
+      ? { sizeMeasurementsOverride: product.sizeMeasurementsOverride ?? null }
+      : {}),
+    packQty: product.packQty ?? null,
+    volumeMl: product.volumeMl ?? null,
+    physicalWidthCm: product.physicalWidthCm ?? null,
+    ...(product.warrantyDays !== undefined
+      ? { warrantyDays: product.warrantyDays }
+      : {}),
+    ...(product.warrantyPolicy !== undefined
+      ? { warrantyPolicy: product.warrantyPolicy }
+      : {}),
+    ...(product.exchangePolicy !== undefined
+      ? { exchangePolicy: product.exchangePolicy }
+      : {}),
+    occasionSlugs: [],
+    seasonSlugs: [],
+    ...(product.flashSale ? { flashSale: product.flashSale } : {}),
+    variants: slimVariants,
+    createdAt: product.createdAt ?? '',
+    updatedAt: '',
+  };
+}
+
+function normalizeProductNaturalSkuOrder(product: ProductSpuDto): ProductSpuDto {
+  if (!Array.isArray(product.variants) || product.variants.length === 0) {
+    return product;
+  }
+  return {
+    ...product,
+    variants: product.variants.map((variant) => ({
+      ...variant,
+      skus: sortByNaturalSizeOrder(variant.skus ?? [], (sku) => sku.sizeCode),
+    })),
+  };
+}
+
+const DEFAULT_MENS_HERO: StorefrontHeroView = {
+  eyebrow: 'TRYVIBE NAM · PHOM F1–F5 · VIP 5–15% · FREESHIP TỪ 50.000Đ',
+  title: 'Thời Trang & Phụ Kiện Nam Tối Giản',
+  lead: 'Áo thun, sơ mi, quần Jeans 29–36, giày dép 39–45, nước hoa EDP No.01–No.10 và phụ kiện nam bền bỉ — Mở bán mới giảm 20%, bảo hành 365 ngày.',
+  primaryCtaLabel: 'Khám phá thiết kế Nam',
+  serviceNote: 'S–XXL · Quần 29–36 · Giày 39–45 · Đổi hàng 14 ngày · Freeship từ 50.000₫',
+  posterUrl: '/campaigns/hero-left-mo-ban.webp',
   videoWebmUrl: null,
   videoMp4Url: null,
 };
 
-const NEUTRAL_FINALE: CampaignFinale = {
-  eyebrow: 'Showroom & Phòng Thử Đồ AI',
-  leadMain: 'Ghé showroom hoặc ướm thử trực tuyến —',
-  leadEmphasis: 'chọn chuẩn phom dáng ngay từ lần đầu.',
-  ctaLabel: 'Khám phá bộ sưu tập',
-  showroomInfo:
-    '28 Tràng Tiền, Hoàn Kiếm, Hà Nội & 14 Xuân Thủy, Thảo Điền, TP.HCM · 09:00 – 21:00 mỗi ngày',
-  wordmark: 'TryVibe',
-  featuredVoices: [],
-};
+export const fetchOccasionLookbooks = dedupeSsrRequest(
+  async (): Promise<OccasionLookbookDto[]> => {
+    const cacheKey = 'occasions';
+    const cached = getMemoryCached<OccasionLookbookDto[]>(cacheKey);
+    if (cached) return cached;
 
-export async function fetchRackCollection(): Promise<RackGarmentItemDto[]> {
-  const cacheKey = 'rack-collection';
-  const cached = getMemoryCached<RackGarmentItemDto[]>(cacheKey);
-  if (cached) return cached;
-
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(`${bffUrl}/bff/v1/storefront/rack-collection`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<
-        RackCollectionDto | RackGarmentItemDto[]
-      >;
-      if (json?.success && json.data) {
-        const items = Array.isArray(json.data)
-          ? json.data
-          : json.data.items ?? [];
-        if (items.length > 0) {
-          setMemoryCached(cacheKey, items, 120_000, ['storefront', 'rack']);
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(`${bffUrl}/bff/v1/storefront/occasions`, {
+        next: {
+          revalidate: 60,
+          tags: ['storefront', 'catalog', 'collections', 'occasions'],
+        },
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<
+          OccasionLookbookDto[] | { items: OccasionLookbookDto[] }
+        >;
+        if (json?.success && json.data) {
+          const list = rewriteMinioUrlsDeep(
+            Array.isArray(json.data) ? json.data : json.data.items ?? [],
+          ).map((season) => {
+            const rawHero = (season as { heroImageUrl?: string | null }).heroImageUrl;
+            return {
+              ...season,
+              heroImageUrl: resolveYaMeSeasonBannerUrl(season.slug, rawHero),
+            };
+          });
+          if (list.length > 0) {
+            setMemoryCached(cacheKey, list, HOME_SSR_MEMORY_TTL_MS, [
+              'storefront',
+              'catalog',
+              'collections',
+              'occasions',
+            ]);
+          }
+          return list;
         }
-        return items;
       }
+    } catch {
+      // Honest empty fallback when offline
     }
-  } catch {
-    // Return empty array when BFF is unreachable — never fabricate demo rack items
-  }
-  return [];
-}
+    return [];
+  },
+);
 
-export async function fetchOccasionLookbooks(): Promise<OccasionLookbookDto[]> {
-  const cacheKey = 'occasions';
-  const cached = getMemoryCached<OccasionLookbookDto[]>(cacheKey);
-  if (cached) return cached;
+export const fetchSeasonalCollections = dedupeSsrRequest(
+  async (): Promise<SeasonalCollectionDto[]> => {
+    const cacheKey = 'seasons';
+    const cached = getMemoryCached<SeasonalCollectionDto[]>(cacheKey);
+    if (cached) return cached;
 
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(`${bffUrl}/bff/v1/storefront/occasions`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<
-        OccasionLookbookDto[] | { items: OccasionLookbookDto[] }
-      >;
-      if (json?.success && json.data) {
-        const list = Array.isArray(json.data)
-          ? json.data
-          : json.data.items ?? [];
-        if (list.length > 0) {
-          setMemoryCached(cacheKey, list, 180_000, ['storefront', 'occasions']);
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(`${bffUrl}/bff/v1/storefront/seasons`, {
+        next: {
+          revalidate: 60,
+          tags: ['storefront', 'catalog', 'collections', 'seasons'],
+        },
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<
+          SeasonalCollectionDto[] | { items: SeasonalCollectionDto[] }
+        >;
+        if (json?.success && json.data) {
+          const list = rewriteMinioUrlsDeep(
+            Array.isArray(json.data) ? json.data : json.data.items ?? [],
+          ).map((season) => {
+            const rawHero = (season as { heroImageUrl?: string | null }).heroImageUrl;
+            return {
+              ...season,
+              heroImageUrl: resolveYaMeSeasonBannerUrl(season.slug, rawHero),
+            };
+          });
+          if (list.length > 0) {
+            setMemoryCached(cacheKey, list, HOME_SSR_MEMORY_TTL_MS, [
+              'storefront',
+              'catalog',
+              'collections',
+              'seasons',
+            ]);
+          }
+          return list;
         }
-        return list;
       }
+    } catch {
+      // Honest empty fallback when offline
     }
-  } catch {
-    // Return empty array when BFF is unreachable — never fabricate demo occasions
-  }
-  return [];
-}
+    return [];
+  },
+);
 
-export async function fetchSeasonalCollections(): Promise<
-  SeasonalCollectionDto[]
-> {
-  const cacheKey = 'seasons';
-  const cached = getMemoryCached<SeasonalCollectionDto[]>(cacheKey);
-  if (cached) return cached;
+const fetchStorefrontProductsCached = dedupeSsrRequest(
+  async (
+    qs: string,
+    requestedPage: number,
+    requestedPageSize: number,
+  ): Promise<StorefrontProductsResult> => {
+    const bffUrl = getServerBffUrl();
+    const cacheKey = `products:${qs}`;
+    const cached = getMemoryCached<StorefrontProductsResult>(cacheKey);
+    if (cached) return cached;
 
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(`${bffUrl}/bff/v1/storefront/seasons`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<
-        SeasonalCollectionDto[] | { items: SeasonalCollectionDto[] }
-      >;
-      if (json?.success && json.data) {
-        const list = Array.isArray(json.data)
-          ? json.data
-          : json.data.items ?? [];
-        if (list.length > 0) {
-          setMemoryCached(cacheKey, list, 180_000, ['storefront', 'seasons']);
+    try {
+      const res = await fetch(
+        `${bffUrl}/bff/v1/storefront/products${qs ? `?${qs}` : ''}`,
+        {
+          next: {
+            revalidate: 60,
+            tags: ['storefront', 'catalog', 'collections', 'products'],
+          },
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(2500),
+        },
+      );
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<unknown>;
+        if (json?.success) {
+          const parsed = extractCatalogQueryResult(
+            rewriteMinioUrlsDeep(json.data),
+            requestedPage,
+            requestedPageSize,
+          );
+          const result: StorefrontProductsResult = {
+            source: 'live-bff',
+            connectionError: null,
+            products: parsed.items.map(normalizeProductNaturalSkuOrder),
+            total: parsed.total,
+            page: parsed.page,
+            pageSize: parsed.pageSize,
+            totalPages: parsed.totalPages,
+            facetDistribution: parsed.facetDistribution,
+          };
+          if (parsed.items.length > 0) {
+            setMemoryCached(cacheKey, result, HOME_SSR_MEMORY_TTL_MS, [
+              'storefront',
+              'catalog',
+              'products',
+            ]);
+          }
+          return result;
         }
-        return list;
       }
+    } catch {
+      // Honest unavailable state when offline
     }
-  } catch {
-    // Return empty array when BFF is unreachable — never fabricate demo seasons
+
+    return {
+      source: 'bff-unavailable',
+      connectionError:
+        'Không thể kết nối tới máy chủ danh mục sản phẩm (BFF). Vui lòng kiểm tra kết nối hoặc thử tải lại trang sau giây lát.',
+      products: [],
+      total: 0,
+      page: requestedPage,
+      pageSize: requestedPageSize,
+      totalPages: 1,
+      facetDistribution: EMPTY_FACET_DISTRIBUTION,
+    };
+  },
+);
+
+export function buildCanonicalProductQueryString(
+  params: ProductQueryParams = {},
+): string {
+  const query = new URLSearchParams();
+  const record = params as Record<string, unknown>;
+  for (const key of ALLOWED_PRODUCT_QUERY_KEYS) {
+    const raw = record[key];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) continue;
+      query.set(key, String(raw));
+      continue;
+    }
+    const clean = String(raw).replace(/\s+/g, ' ').trim();
+    if (clean !== '') {
+      query.set(key, clean.slice(0, 160));
+    }
   }
-  return [];
+  return query.toString();
 }
 
 export async function fetchStorefrontProducts(
   params: ProductQueryParams = {},
 ): Promise<StorefrontProductsResult> {
-  const bffUrl = getServerBffUrl();
   const requestedPage = params.page && params.page > 0 ? params.page : 1;
   const requestedPageSize =
     params.pageSize && params.pageSize > 0
@@ -352,345 +612,224 @@ export async function fetchStorefrontProducts(
         ? params.limit
         : 12;
 
-  const query = new URLSearchParams();
-  if (params.categorySlug) query.set('categorySlug', params.categorySlug);
-  if (params.brandSlug) query.set('brandSlug', params.brandSlug);
-  if (params.productLineSlug) query.set('productLineSlug', params.productLineSlug);
-  if (params.q) query.set('q', params.q);
-  if (params.size) query.set('size', params.size);
-  if (params.color) query.set('color', params.color);
-  if (params.colorFamily) query.set('colorFamily', params.colorFamily);
-  if (params.occasion) query.set('occasion', params.occasion);
-  if (params.season) query.set('season', params.season);
-  if (params.minPrice) query.set('minPrice', params.minPrice);
-  if (params.maxPrice) query.set('maxPrice', params.maxPrice);
-  if (params.isTryonEnabled) query.set('isTryonEnabled', params.isTryonEnabled);
-  if (params.inStock) query.set('inStock', params.inStock);
-  if (params.sort) query.set('sort', params.sort);
-  if (params.page) query.set('page', String(params.page));
-  if (params.pageSize) query.set('pageSize', String(params.pageSize));
-  if (params.limit) query.set('limit', String(params.limit));
-
-  const qs = query.toString();
-  const cacheKey = `products:${qs}`;
-  const cached = getMemoryCached<StorefrontProductsResult>(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const res = await fetch(
-      `${bffUrl}/bff/v1/storefront/products${qs ? `?${qs}` : ''}`,
-      {
-        cache: 'no-store',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(2500),
-      },
-    );
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<unknown>;
-      if (json?.success) {
-        const parsed = extractCatalogQueryResult(
-          json.data,
-          requestedPage,
-          requestedPageSize,
-        );
-        const result: StorefrontProductsResult = {
-          source: 'live-bff',
-          connectionError: null,
-          products: parsed.items,
-          total: parsed.total,
-          page: parsed.page,
-          pageSize: parsed.pageSize,
-          totalPages: parsed.totalPages,
-          facetDistribution: parsed.facetDistribution,
-        };
-        if (parsed.items.length > 0) {
-          setMemoryCached(cacheKey, result, 120_000, ['storefront', 'products']);
-        }
-        return result;
-      }
-    }
-  } catch {
-    // BFF unreachable — return honest unavailable state (never cached, never fabricated)
-  }
-
-  return {
-    source: 'bff-unavailable',
-    connectionError:
-      'Không thể kết nối tới máy chủ danh mục sản phẩm (BFF). Vui lòng kiểm tra kết nối hoặc thử tải lại trang sau giây lát.',
-    products: [],
-    total: 0,
-    page: requestedPage,
-    pageSize: requestedPageSize,
-    totalPages: 1,
-    facetDistribution: EMPTY_FACET_DISTRIBUTION,
-  };
+  return fetchStorefrontProductsCached(
+    buildCanonicalProductQueryString(params),
+    requestedPage,
+    requestedPageSize,
+  );
 }
+
+const fetchPdpCompositeByCleanSlug = dedupeSsrRequest(
+  async (cleanSlug: string): Promise<PdpCompositeView | null> => {
+    const cacheKey = `pdp:${cleanSlug}`;
+    const cached = getMemoryCached<PdpCompositeView>(cacheKey);
+    if (cached) return cached;
+
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(
+        `${bffUrl}/bff/v1/storefront/products/${encodeURIComponent(cleanSlug)}`,
+        {
+          next: {
+            revalidate: 120,
+            tags: ['storefront', 'catalog', 'products', `product:${cleanSlug}`],
+          },
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(2500),
+        },
+      );
+      if (res.status === 404 || res.status === 410) return null;
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<
+          ProductSpuDto & {
+            product?: ProductSpuDto;
+            fitStats?: ProductFitStatsDto | null;
+            reviews?: VerifiedReviewDto[];
+            reviewsDegraded?: boolean;
+          }
+        >;
+        if (json?.success && json.data) {
+          const raw = rewriteMinioUrlsDeep(json.data);
+          const product: ProductSpuDto = normalizeProductNaturalSkuOrder(
+            raw.product ?? raw,
+          );
+          const view: PdpCompositeView = {
+            source: 'live-bff',
+            product,
+            fitStats: raw.fitStats ?? null,
+            reviews: Array.isArray(raw.reviews) ? raw.reviews : [],
+            reviewsDegraded: Boolean(raw.reviewsDegraded),
+          };
+          if (!view.reviewsDegraded) {
+            setMemoryCached(cacheKey, view, 60_000, [
+              'storefront',
+              'catalog',
+              'products',
+              `product:${cleanSlug}`,
+            ]);
+          }
+          return view;
+        }
+        if (json && !json.success && json.error?.code === 'NOT_FOUND') {
+          return null;
+        }
+      }
+    } catch {
+      // Honest null fallback when offline
+    }
+    return null;
+  },
+);
 
 export async function fetchPdpCompositeBySlug(
   slug: string,
 ): Promise<PdpCompositeView | null> {
   const cleanSlug = slug.trim();
-  if (!cleanSlug) return null;
-
-  const cacheKey = `pdp:${cleanSlug}`;
-  const cached = getMemoryCached<PdpCompositeView>(cacheKey);
-  if (cached) return cached;
-
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(
-      `${bffUrl}/bff/v1/storefront/products/${encodeURIComponent(cleanSlug)}`,
-      {
-        cache: 'no-store',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(2500),
-      },
-    );
-    if (res.status === 404 || res.status === 410) {
-      return null;
-    }
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<
-        ProductSpuDto & {
-          product?: ProductSpuDto;
-          fitStats?: ProductFitStatsDto | null;
-          reviews?: VerifiedReviewDto[];
-          reviewsDegraded?: boolean;
-        }
-      >;
-      if (json?.success && json.data) {
-        const raw = json.data;
-        const product: ProductSpuDto = raw.product ?? raw;
-        const view: PdpCompositeView = {
-          source: 'live-bff',
-          product,
-          fitStats: raw.fitStats ?? null,
-          reviews: Array.isArray(raw.reviews) ? raw.reviews : [],
-          reviewsDegraded: Boolean(raw.reviewsDegraded),
-        };
-        if (!view.reviewsDegraded) {
-          setMemoryCached(cacheKey, view, 120_000, [
-            'storefront',
-            'products',
-            `product:${cleanSlug}`,
-          ]);
-        }
-        return view;
-      }
-      if (json && !json.success && json.error?.code === 'NOT_FOUND') {
-        return null;
-      }
-    }
-  } catch {
-    // BFF unreachable — never fabricate fallback PDP items
-  }
-
-  return null;
+  return cleanSlug ? fetchPdpCompositeByCleanSlug(cleanSlug) : null;
 }
 
-export async function fetchStorefrontBootstrap(): Promise<StorefrontBootstrapView> {
-  const cacheKey = 'bootstrap';
-  const cached = getMemoryCached<StorefrontBootstrapView>(cacheKey);
-  if (cached) return cached;
-
-  const bffUrl = getServerBffUrl();
-
-  const unavailable: StorefrontBootstrapView = {
+export function createUnavailableBootstrap(
+  connectionError = 'Không thể kết nối tới máy chủ cửa hàng (BFF). Vui lòng kiểm tra hệ thống hoặc thử tải lại trang sau giây lát.',
+): StorefrontBootstrapView {
+  return {
     source: 'bff-unavailable',
-    connectionError:
-      'Không thể kết nối tới máy chủ cửa hàng (BFF). Vui lòng kiểm tra hệ thống hoặc thử tải lại trang sau giây lát.',
+    connectionError,
     bffUrl: '',
-    intro: NEUTRAL_INTRO,
-    hero: NEUTRAL_HERO,
-    atelierSteps: [],
-    finale: NEUTRAL_FINALE,
+    hero: DEFAULT_MENS_HERO,
+    tagline: DEFAULT_MENS_TAGLINE,
     rackPreviewCount: 0,
-    occasionsCount: 0,
     seasonsCount: 0,
     serviceStatus: 'Mất kết nối máy chủ cửa hàng (BFF)',
-    occasions: [],
-    seasons: [],
     featuredProducts: [],
     packagingOptions: [],
   };
+}
 
-  try {
-    const response = await fetch(`${bffUrl}/bff/v1/storefront/bootstrap`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
+const fetchStorefrontBootstrapCached = dedupeSsrRequest(
+  async (mode: 'compact' | 'full'): Promise<StorefrontBootstrapView> => {
+    const isCompact = mode === 'compact';
+    const cacheKey = isCompact ? 'bootstrap:compact' : 'bootstrap';
+    const cached = getMemoryCached<StorefrontBootstrapView>(cacheKey);
+    if (cached) return cached;
 
-    if (!response.ok) {
-      return unavailable;
-    }
+    const bffUrl = getServerBffUrl();
+    const unavailable = createUnavailableBootstrap();
 
-    const payload =
-      (await response.json()) as ApiResponse<StorefrontBootstrapDto>;
-    const data = payload?.data;
+    try {
+      const response = await fetch(
+        `${bffUrl}/bff/v1/storefront/bootstrap${isCompact ? '?compact=1' : ''}`,
+        {
+          next: { revalidate: 60, tags: ['storefront', 'catalog', 'bootstrap'] },
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(2500),
+        },
+      );
+      if (!response.ok) return unavailable;
 
-    if (!payload?.success || !data) {
-      return unavailable;
-    }
+      const payload =
+        (await response.json()) as ApiResponse<StorefrontBootstrapDto>;
+      const data = payload?.data ? rewriteMinioUrlsDeep(payload.data) : null;
+      if (!payload?.success || !data) return unavailable;
 
-    const hc = data.homepageCampaign;
-    const campaign = data.campaign;
+      const hc = data.homepageCampaign;
+      const campaign = data.campaign;
 
-    const intro: CampaignIntro = {
-      ...NEUTRAL_INTRO,
-      ...(hc?.intro ?? {}),
-      tagline: pickRetailCopy(hc?.intro?.tagline, NEUTRAL_INTRO.tagline),
-      brandSub: pickRetailCopy(hc?.intro?.brandSub, NEUTRAL_INTRO.brandSub),
-    };
-
-    const hero: StorefrontHeroView = {
-      ...NEUTRAL_HERO,
-      eyebrow: pickRetailCopy(
-        hc?.hero?.eyebrow || hc?.eyebrow || campaign?.eyebrow,
-        NEUTRAL_HERO.eyebrow,
-      ),
-      title:
-        hc?.hero?.title ||
-        hc?.heroTitle ||
-        hc?.title ||
-        campaign?.title ||
-        NEUTRAL_HERO.title,
-      lead: pickRetailCopy(
-        hc?.hero?.lead ||
-          hc?.heroSubtitle ||
-          hc?.subtitle ||
-          campaign?.subtitle,
-        NEUTRAL_HERO.lead,
-      ),
-      primaryCtaLabel: pickRetailCopy(
-        hc?.hero?.primaryCtaLabel || hc?.ctaLabel || campaign?.ctaLabel,
-        NEUTRAL_HERO.primaryCtaLabel,
-      ),
-      serviceNote: pickRetailCopy(
-        hc?.hero?.serviceNote || hc?.serviceNote || campaign?.serviceNote,
-        NEUTRAL_HERO.serviceNote,
-      ),
-      posterUrl: sanitizeLiveMediaUrl(
+      const rawPoster = normalizeMediaUrl(
         hc?.hero?.posterUrl ||
           hc?.heroPosterUrl ||
           hc?.heroImageUrl ||
           campaign?.heroPosterUrl,
-      ),
-      videoWebmUrl: sanitizeLiveMediaUrl(hc?.hero?.videoWebmUrl),
-      videoMp4Url: sanitizeLiveMediaUrl(hc?.hero?.videoMp4Url),
-    };
+      );
+      const hero: StorefrontHeroView = {
+        ...DEFAULT_MENS_HERO,
+        eyebrow: pickMensRetailCopy(
+          hc?.hero?.eyebrow || hc?.eyebrow || campaign?.eyebrow,
+          DEFAULT_MENS_HERO.eyebrow,
+        ),
+        title: pickMensRetailCopy(
+          hc?.hero?.title || hc?.heroTitle || hc?.title || campaign?.title,
+          DEFAULT_MENS_HERO.title,
+        ),
+        lead: pickMensRetailCopy(
+          hc?.hero?.lead || hc?.heroSubtitle || hc?.subtitle || campaign?.subtitle,
+          DEFAULT_MENS_HERO.lead,
+        ),
+        primaryCtaLabel: pickMensRetailCopy(
+          hc?.hero?.primaryCtaLabel || hc?.ctaLabel || campaign?.ctaLabel,
+          DEFAULT_MENS_HERO.primaryCtaLabel,
+        ),
+        serviceNote: pickMensRetailCopy(
+          hc?.hero?.serviceNote || hc?.serviceNote || campaign?.serviceNote,
+          DEFAULT_MENS_HERO.serviceNote,
+        ),
+        posterUrl:
+          rawPoster && !isObsoleteDemoAssetUrl(rawPoster)
+            ? rawPoster
+            : DEFAULT_MENS_HERO.posterUrl,
+        videoWebmUrl: normalizeMediaUrl(hc?.hero?.videoWebmUrl),
+        videoMp4Url: normalizeMediaUrl(hc?.hero?.videoMp4Url),
+      };
 
-    const atelierSteps: AtelierStep[] = Array.isArray(hc?.atelierSteps)
-      ? hc.atelierSteps.filter(
-          (step) =>
-            Boolean(step?.title?.trim()) &&
-            !STALE_BESPOKE_RE.test(step.title) &&
-            !STALE_BESPOKE_RE.test(step.description || '') &&
-            Boolean(sanitizeLiveMediaUrl(step.imageUrl)),
-        )
-      : [];
+      const rawSeasonCount = Array.isArray(data.seasonalCollections)
+        ? data.seasonalCollections.length
+        : Array.isArray(data.seasons)
+          ? data.seasons.length
+          : 0;
 
-    const finale: CampaignFinale = {
-      ...NEUTRAL_FINALE,
-      ...(hc?.finale ?? {}),
-      eyebrow: pickRetailCopy(hc?.finale?.eyebrow, NEUTRAL_FINALE.eyebrow),
-      leadMain: pickRetailCopy(hc?.finale?.leadMain, NEUTRAL_FINALE.leadMain),
-      leadEmphasis: pickRetailCopy(
-        hc?.finale?.leadEmphasis,
-        NEUTRAL_FINALE.leadEmphasis,
-      ),
-      showroomInfo: pickRetailCopy(
-        hc?.finale?.showroomInfo,
-        NEUTRAL_FINALE.showroomInfo,
-      ),
-      featuredVoices:
-        Array.isArray(hc?.finale?.featuredVoices) &&
-        hc.finale.featuredVoices.length > 0
-          ? hc.finale.featuredVoices.map((v) => ({
-              ...v,
-              quote: v.quote
-                .replace(/đặt\s+may/gi, 'đặt mua')
-                .replace(/nhà\s+may\s+thủ\s+công/gi, 'thời trang cao cấp'),
-            }))
-          : [],
-    };
+      let featuredProducts: ProductSpuDto[] =
+        Array.isArray(data.featuredProducts) && data.featuredProducts.length > 0
+          ? data.featuredProducts
+          : [];
 
-    const occasions: OccasionCard[] =
-      Array.isArray(data.occasions) && data.occasions.length > 0
-        ? data.occasions.map((occ) => ({
-            key: occ.key,
-            slug: occ.slug || occ.key,
-            title: occ.name,
-            tagline: occ.tagline,
-            paletteBg: occ.themeBg,
-            paletteInk: occ.themeInk,
-            accentHex: occ.themeAccent,
-            featuredCount: occ.itemCount,
-          }))
-        : [];
+      const bffHealth = (data.serviceStatus?.bff || '').toLowerCase();
+      let isDegraded = bffHealth === 'degraded';
 
-    const seasons: SeasonDrop[] =
-      Array.isArray(data.seasonalCollections) &&
-      data.seasonalCollections.length > 0
-        ? data.seasonalCollections.map((col) => ({
-            slug: col.slug,
-            months: col.months,
-            title: col.name,
-            note: col.note,
-            isCurrent: col.isCurrent,
-          }))
-        : [];
-
-    let featuredProducts: ProductSpuDto[] =
-      Array.isArray(data.featuredProducts) && data.featuredProducts.length > 0
-        ? data.featuredProducts
-        : [];
-
-    const bffHealth = (data.serviceStatus?.bff || '').toLowerCase();
-    let isDegraded = bffHealth === 'degraded';
-
-    if (featuredProducts.length === 0 && !isDegraded) {
-      const listRes = await fetchStorefrontProducts({ limit: 12 });
-      if (listRes.source === 'live-bff') {
-        featuredProducts = listRes.products;
-      } else {
-        isDegraded = true;
+      if (featuredProducts.length === 0 && !isDegraded) {
+        const listRes = await fetchStorefrontProducts({ limit: 12 });
+        if (listRes.source === 'live-bff') {
+          featuredProducts = listRes.products;
+        } else {
+          isDegraded = true;
+        }
       }
+
+      const view: StorefrontBootstrapView = {
+        source: isDegraded ? 'bff-unavailable' : 'live-bff',
+        connectionError: isDegraded
+          ? 'Một số dịch vụ dữ liệu cửa hàng đang tạm gián đoạn. Vui lòng thử tải lại trang sau giây lát.'
+          : null,
+        bffUrl: '',
+        hero,
+        tagline: pickMensRetailCopy(hc?.intro?.tagline, DEFAULT_MENS_TAGLINE),
+        rackPreviewCount: data.rackPreviewCount || featuredProducts.length,
+        seasonsCount: rawSeasonCount,
+        serviceStatus: data.serviceStatus
+          ? `Fashion BFF ${data.serviceStatus.bff.toUpperCase()} · Try-On ${data.serviceStatus.aiTryOnMode} (${data.serviceStatus.phase})`
+          : 'Fashion BFF OK',
+        featuredProducts,
+        packagingOptions: Array.isArray(data.packagingOptions)
+          ? data.packagingOptions
+          : [],
+      };
+
+      if (!isDegraded && featuredProducts.length > 0) {
+        setMemoryCached(cacheKey, view, HOME_SSR_MEMORY_TTL_MS, [
+          'storefront',
+          'catalog',
+          'bootstrap',
+        ]);
+      }
+      return view;
+    } catch {
+      return unavailable;
     }
+  },
+);
 
-    const view: StorefrontBootstrapView = {
-      source: isDegraded ? 'bff-unavailable' : 'live-bff',
-      connectionError: isDegraded
-        ? 'Một số dịch vụ dữ liệu cửa hàng đang tạm gián đoạn. Vui lòng thử tải lại trang sau giây lát.'
-        : null,
-      bffUrl: '',
-      intro,
-      hero,
-      atelierSteps,
-      finale,
-      rackPreviewCount: data.rackPreviewCount || featuredProducts.length,
-      occasionsCount: occasions.length,
-      seasonsCount: seasons.length,
-      serviceStatus: data.serviceStatus
-        ? `Fashion BFF ${data.serviceStatus.bff.toUpperCase()} · Try-On ${data.serviceStatus.aiTryOnMode} (${data.serviceStatus.phase})`
-        : 'Fashion BFF OK',
-      occasions,
-      seasons,
-      featuredProducts,
-      packagingOptions: Array.isArray(data.packagingOptions)
-        ? data.packagingOptions
-        : [],
-    };
-
-    // Only cache healthy non-empty live bootstrap responses
-    if (!isDegraded && featuredProducts.length > 0) {
-      setMemoryCached(cacheKey, view, 180_000, ['storefront', 'bootstrap']);
-    }
-
-    return view;
-  } catch {
-    return unavailable;
-  }
+export async function fetchStorefrontBootstrap(options?: {
+  compact?: boolean;
+}): Promise<StorefrontBootstrapView> {
+  return fetchStorefrontBootstrapCached(options?.compact ? 'compact' : 'full');
 }
 
 function extractCampaignsArray(raw: unknown): StorefrontCampaignView[] {
@@ -701,11 +840,17 @@ function extractCampaignsArray(raw: unknown): StorefrontCampaignView[] {
         (raw as { campaigns?: unknown[] }).campaigns ??
         [])
       : [];
-  if (!Array.isArray(list)) return [];
-  return list.filter(
-    (item): item is StorefrontCampaignView =>
-      Boolean(item && typeof item === 'object' && 'slug' in item && 'name' in item),
-  );
+  return Array.isArray(list)
+    ? list
+        .filter(
+          (item): item is StorefrontCampaignView =>
+            Boolean(item && typeof item === 'object' && 'slug' in item && 'name' in item),
+        )
+        .map((item) => ({
+          ...item,
+          heroBannerUrl: resolveYaMeCampaignBannerUrl(item),
+        }))
+    : [];
 }
 
 export async function fetchActiveCampaigns(): Promise<StorefrontCampaignView[]> {
@@ -718,12 +863,10 @@ export async function fetchActiveCampaigns(): Promise<StorefrontCampaignView[]> 
     });
     if (res.ok) {
       const json = (await res.json()) as ApiResponse<unknown>;
-      if (json?.success && json.data) {
-        return extractCampaignsArray(json.data);
-      }
+      if (json?.success && json.data) return extractCampaignsArray(json.data);
     }
   } catch {
-    // Graceful empty fallback when offline
+    // Graceful empty fallback
   }
   return [];
 }
@@ -746,15 +889,18 @@ export async function fetchCampaignBySlug(
         StorefrontCampaignView & { campaign?: StorefrontCampaignView }
       >;
       if (json?.success && json.data) {
-        const raw = json.data;
-        if (raw.campaign) {
-          return {
-            ...raw.campaign,
-            flashSales: raw.flashSales ?? raw.campaign.flashSales,
-            products: raw.products ?? raw.campaign.products,
-          };
-        }
-        return raw;
+        const raw = rewriteMinioUrlsDeep(json.data);
+        const merged = raw.campaign
+          ? {
+              ...raw.campaign,
+              flashSales: raw.flashSales ?? raw.campaign.flashSales,
+              products: raw.products ?? raw.campaign.products,
+            }
+          : raw;
+        return {
+          ...merged,
+          heroBannerUrl: resolveYaMeCampaignBannerUrl(merged),
+        };
       }
     }
   } catch {
@@ -763,25 +909,41 @@ export async function fetchCampaignBySlug(
   return null;
 }
 
-export async function fetchActiveFlashSales(): Promise<ActiveFlashSaleEventView[]> {
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(`${bffUrl}/bff/v1/storefront/flash-sales/active`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as ApiResponse<unknown>;
-      if (json?.success && json.data) {
-        return extractActiveFlashSales(json.data);
+export const fetchActiveFlashSales = dedupeSsrRequest(
+  async (): Promise<ActiveFlashSaleEventView[]> => {
+    const cacheKey = 'flash-sales:active';
+    const cached = getMemoryCached<ActiveFlashSaleEventView[]>(cacheKey);
+    if (cached) return cached;
+
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(`${bffUrl}/bff/v1/storefront/flash-sales/active`, {
+        next: {
+          revalidate: 60,
+          tags: ['storefront', 'catalog', 'collections', 'promotions'],
+        },
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<unknown>;
+        if (json?.success && json.data) {
+          const events = extractActiveFlashSales(rewriteMinioUrlsDeep(json.data));
+          setMemoryCached(cacheKey, events, HOME_SSR_MEMORY_TTL_MS, [
+            'storefront',
+            'catalog',
+            'collections',
+            'promotions',
+          ]);
+          return events;
+        }
       }
+    } catch {
+      // Graceful empty fallback
     }
-  } catch {
-    // Graceful empty fallback
-  }
-  return [];
-}
+    return [];
+  },
+);
 
 export interface HomeStagePreviewQuery {
   preview_campaign_id?: string;
@@ -790,10 +952,44 @@ export interface HomeStagePreviewQuery {
   token?: string;
 }
 
+const fetchLiveHomeStageCached = dedupeSsrRequest(
+  async (): Promise<HomeStageResponse | null> => {
+    const cacheKey = 'home-stage:live';
+    const cached = getMemoryCached<HomeStageResponse>(cacheKey);
+    if (cached) return cached;
+
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(`${bffUrl}/bff/v1/storefront/home-stage`, {
+        next: {
+          revalidate: 60,
+          tags: ['storefront', 'catalog', 'home-stage'],
+        },
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as ApiResponse<HomeStageResponse>;
+        if (json?.success && json.data?.activeSlot) {
+          const normalized = rewriteMinioUrlsDeep(json.data);
+          setMemoryCached(cacheKey, normalized, HOME_SSR_MEMORY_TTL_MS, [
+            'storefront',
+            'catalog',
+            'home-stage',
+          ]);
+          return normalized;
+        }
+      }
+    } catch {
+      // Graceful null fallback
+    }
+    return null;
+  },
+);
+
 export async function fetchStorefrontHomeStage(
   previewQuery?: HomeStagePreviewQuery,
 ): Promise<HomeStageResponse | null> {
-  const bffUrl = getServerBffUrl();
   const params = new URLSearchParams();
   if (previewQuery?.preview_campaign_id?.trim()) {
     params.set('preview_campaign_id', previewQuery.preview_campaign_id.trim());
@@ -801,31 +997,26 @@ export async function fetchStorefrontHomeStage(
   if (previewQuery?.preview_slot_id?.trim()) {
     params.set('preview_slot_id', previewQuery.preview_slot_id.trim());
   }
-  if (previewQuery?.at?.trim()) {
-    params.set('at', previewQuery.at.trim());
-  }
-  if (previewQuery?.token?.trim()) {
-    params.set('token', previewQuery.token.trim());
-  }
+  if (previewQuery?.at?.trim()) params.set('at', previewQuery.at.trim());
+  if (previewQuery?.token?.trim()) params.set('token', previewQuery.token.trim());
   const qs = params.toString();
+  if (!qs) return fetchLiveHomeStageCached();
 
+  const bffUrl = getServerBffUrl();
   try {
-    const res = await fetch(
-      `${bffUrl}/bff/v1/storefront/home-stage${qs ? `?${qs}` : ''}`,
-      {
-        cache: 'no-store',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(2500),
-      },
-    );
+    const res = await fetch(`${bffUrl}/bff/v1/storefront/home-stage?${qs}`, {
+      cache: 'no-store' as const,
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(2500),
+    });
     if (res.ok) {
       const json = (await res.json()) as ApiResponse<HomeStageResponse>;
-      if (json?.success && json.data && json.data.activeSlot) {
-        return json.data;
+      if (json?.success && json.data?.activeSlot) {
+        return rewriteMinioUrlsDeep(json.data);
       }
     }
   } catch {
-    // Graceful null fallback when offline — DynamicHeroStage renders bootstrap default poster
+    // Graceful null fallback
   }
   return null;
 }
@@ -847,9 +1038,7 @@ export async function fetchStorefrontEditorialArticles(params?: {
   const bffUrl = getServerBffUrl();
   const page = Math.max(1, params?.page ?? 1);
   const pageSize = Math.max(1, params?.pageSize ?? 24);
-  const qs = new URLSearchParams();
-  qs.set('page', String(page));
-  qs.set('pageSize', String(pageSize));
+  const qs = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
   if (params?.q?.trim()) qs.set('q', params.q.trim());
   if (params?.campaignId?.trim()) qs.set('campaignId', params.campaignId.trim());
 
@@ -898,14 +1087,7 @@ export async function fetchStorefrontEditorialArticles(params?: {
   } catch {
     // Graceful empty fallback
   }
-
-  return {
-    items: [],
-    total: 0,
-    page,
-    pageSize,
-    totalPages: 1,
-  };
+  return { items: [], total: 0, page, pageSize, totalPages: 1 };
 }
 
 export async function fetchStorefrontEditorialBySlug(
@@ -923,9 +1105,7 @@ export async function fetchStorefrontEditorialBySlug(
     );
     if (res.ok) {
       const json = (await res.json()) as ApiResponse<EditorialArticle>;
-      if (json?.success && json.data && json.data.slug) {
-        return json.data;
-      }
+      if (json?.success && json.data?.slug) return json.data;
     }
   } catch {
     // Graceful null fallback
@@ -940,14 +1120,24 @@ function normalizeBrandOverviewEntry(
   const rec = raw as Record<string, unknown>;
 
   if (rec.brand && typeof rec.brand === 'object') {
-    const brand = rec.brand as BrandDto;
-    if (!brand.slug || !brand.name) return null;
-    const rawLines = Array.isArray(rec.lines)
-      ? (rec.lines as BrandProductLineDto[])
-      : [];
+    const rawBrand = rec.brand as BrandDto;
+    if (!rawBrand.slug || !rawBrand.name) return null;
+    const brand: BrandDto = {
+      ...rawBrand,
+      coverImageUrl: resolveYaMeBrandCoverUrl(normalizeMediaUrl(rawBrand.coverImageUrl)),
+    };
+    const lines = (Array.isArray(rec.lines) ? (rec.lines as BrandProductLineDto[]) : []).map(
+      (line) => ({
+        ...line,
+        heroBannerUrl: resolveYaMeProductLineBannerUrl(
+          line.slug,
+          normalizeMediaUrl(line.heroBannerUrl),
+        ),
+      }),
+    );
     return {
       brand,
-      lines: rawLines,
+      lines,
       copyrightVerified:
         typeof rec.copyrightVerified === 'boolean' ? rec.copyrightVerified : true,
       copyrightBadgeLabelVi:
@@ -970,15 +1160,17 @@ function normalizeBrandOverviewEntry(
     };
   }
 
-  // Support flat BrandDto + optional lines array
   if (typeof rec.slug === 'string' && typeof rec.name === 'string') {
     const brand: BrandDto = {
       id: typeof rec.id === 'string' && rec.id ? rec.id : rec.slug,
       slug: rec.slug,
       name: rec.name,
       logoUrl: typeof rec.logoUrl === 'string' ? rec.logoUrl : null,
-      coverImageUrl:
-        typeof rec.coverImageUrl === 'string' ? rec.coverImageUrl : null,
+      coverImageUrl: resolveYaMeBrandCoverUrl(
+        typeof rec.coverImageUrl === 'string'
+          ? normalizeMediaUrl(rec.coverImageUrl)
+          : null,
+      ),
       originCountry:
         typeof rec.originCountry === 'string' && rec.originCountry
           ? rec.originCountry
@@ -1001,11 +1193,19 @@ function normalizeBrandOverviewEntry(
           ? rec.publishedProductCount
           : undefined,
     };
-    const rawLines = Array.isArray(rec.lines)
-      ? (rec.lines as BrandProductLineDto[])
-      : Array.isArray(rec.productLines)
-        ? (rec.productLines as BrandProductLineDto[])
-        : [];
+    const rawLines = (
+      Array.isArray(rec.lines)
+        ? (rec.lines as BrandProductLineDto[])
+        : Array.isArray(rec.productLines)
+          ? (rec.productLines as BrandProductLineDto[])
+          : []
+    ).map((line) => ({
+      ...line,
+      heroBannerUrl: resolveYaMeProductLineBannerUrl(
+        line.slug,
+        normalizeMediaUrl(line.heroBannerUrl),
+      ),
+    }));
     return {
       brand,
       lines: rawLines,
@@ -1013,7 +1213,6 @@ function normalizeBrandOverviewEntry(
       copyrightBadgeLabelVi: null,
     };
   }
-
   return null;
 }
 
@@ -1045,33 +1244,40 @@ export function unwrapStorefrontBrandsPayload(
   return normalized;
 }
 
-export async function fetchStorefrontBrands(): Promise<
-  StorefrontBrandOverviewDto[]
-> {
-  const cacheKey = 'storefront-brands';
-  const cached = getMemoryCached<StorefrontBrandOverviewDto[]>(cacheKey);
-  if (cached) return cached;
+export const fetchStorefrontBrands = dedupeSsrRequest(
+  async (): Promise<StorefrontBrandOverviewDto[]> => {
+    const cacheKey = 'storefront-brands';
+    const cached = getMemoryCached<StorefrontBrandOverviewDto[]>(cacheKey);
+    if (cached) return cached;
 
-  const bffUrl = getServerBffUrl();
-  try {
-    const res = await fetch(`${bffUrl}/bff/v1/storefront/brands`, {
-      cache: 'no-store',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as unknown;
-      const items = unwrapStorefrontBrandsPayload(json);
-      if (items.length > 0) {
-        setMemoryCached(cacheKey, items, 120_000, ['storefront', 'brands']);
+    const bffUrl = getServerBffUrl();
+    try {
+      const res = await fetch(`${bffUrl}/bff/v1/storefront/brands`, {
+        next: {
+          revalidate: 60,
+          tags: ['storefront', 'catalog', 'collections', 'brands'],
+        },
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const items = unwrapStorefrontBrandsPayload((await res.json()) as unknown);
+        if (items.length > 0) {
+          setMemoryCached(cacheKey, items, 120_000, [
+            'storefront',
+            'catalog',
+            'collections',
+            'brands',
+          ]);
+        }
+        return items;
       }
-      return items;
+    } catch {
+      // Graceful empty fallback
     }
-  } catch {
-    // Graceful empty fallback when BFF is offline
-  }
-  return [];
-}
+    return [];
+  },
+);
 
 export async function fetchStorefrontBrandOverview(
   brandSlug: string,
@@ -1089,16 +1295,15 @@ export async function fetchStorefrontBrandOverview(
         signal: AbortSignal.timeout(2500),
       },
     );
-    if (res.status === 404 || res.status === 410) {
-      return null;
-    }
+    if (res.status === 404 || res.status === 410) return null;
     if (res.ok) {
       const json = (await res.json()) as
         | ApiResponse<StorefrontBrandOverviewDto>
         | StorefrontBrandOverviewDto;
       if (json && typeof json === 'object' && 'success' in json) {
-        if (!json.success || !json.data) return null;
-        return normalizeBrandOverviewEntry(json.data);
+        return json.success && json.data
+          ? normalizeBrandOverviewEntry(json.data)
+          : null;
       }
       return normalizeBrandOverviewEntry(json);
     }
@@ -1113,7 +1318,7 @@ export async function fetchStorefrontBrandLineDetail(
   lineSlug: string,
 ): Promise<StorefrontBrandLineDetailDto | null> {
   const cleanBrand = brandSlug.trim();
-  const cleanLine = lineSlug.trim();
+  const cleanLine = resolveCanonicalYaMeLineSlug(lineSlug) || lineSlug.trim();
   if (!cleanBrand || !cleanLine) return null;
 
   const bffUrl = getServerBffUrl();
@@ -1126,9 +1331,7 @@ export async function fetchStorefrontBrandLineDetail(
         signal: AbortSignal.timeout(2500),
       },
     );
-    if (res.status === 404 || res.status === 410) {
-      return null;
-    }
+    if (res.status === 404 || res.status === 410) return null;
     if (res.ok) {
       const json = (await res.json()) as
         | ApiResponse<StorefrontBrandLineDetailDto>
@@ -1145,13 +1348,24 @@ export async function fetchStorefrontBrandLineDetail(
         'brand' in payload &&
         'line' in payload &&
         payload.brand &&
-        payload.line
+        payload.line &&
+        payload.line.status === BrandProductLineStatus.ACTIVE
       ) {
-        if (payload.line.status !== BrandProductLineStatus.ACTIVE) {
-          return null;
-        }
         return {
           ...payload,
+          brand: {
+            ...payload.brand,
+            coverImageUrl: resolveYaMeBrandCoverUrl(
+              normalizeMediaUrl(payload.brand.coverImageUrl),
+            ),
+          },
+          line: {
+            ...payload.line,
+            heroBannerUrl: resolveYaMeProductLineBannerUrl(
+              payload.line.slug,
+              normalizeMediaUrl(payload.line.heroBannerUrl),
+            ),
+          },
           products: Array.isArray(payload.products) ? payload.products : [],
           rackItems: Array.isArray(payload.rackItems) ? payload.rackItems : [],
           tryonProducts: Array.isArray(payload.tryonProducts)
@@ -1165,4 +1379,3 @@ export async function fetchStorefrontBrandLineDetail(
   }
   return null;
 }
-
